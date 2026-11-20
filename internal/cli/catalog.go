@@ -51,6 +51,7 @@ type toolGroup struct {
 	discoveryWarning string
 	refreshMCP       func(bool) error
 	promoted         map[string]bool
+	deferred         map[string]agent.Tool
 	tools            []agent.Tool
 	mu               sync.Mutex
 	mounted          map[string]bool
@@ -121,7 +122,7 @@ func (g *toolGroup) prepareTools(ctx context.Context, opts options, res *resourc
 		}
 	}
 	build := func(updatePrompt bool) error {
-		tools, mounted, err := g.buildTools(opts, res, target, scriptStore, builtins)
+		tools, mounted, deferred, err := g.buildTools(opts, res, target, scriptStore, builtins)
 		if err != nil {
 			return err
 		}
@@ -136,7 +137,7 @@ func (g *toolGroup) prepareTools(ctx context.Context, opts options, res *resourc
 				return err
 			}
 		}
-		g.tools, g.mounted = tools, mounted
+		g.tools, g.mounted, g.deferred = tools, mounted, deferred
 		return nil
 	}
 	if err := build(false); err != nil {
@@ -155,7 +156,7 @@ func (g *toolGroup) prepareTools(ctx context.Context, opts options, res *resourc
 	return nil
 }
 
-func (g *toolGroup) buildTools(opts options, res *resources.Resources, target toolSession, scriptStore codemode.Store, builtins []agent.Tool) ([]agent.Tool, map[string]bool, error) {
+func (g *toolGroup) buildTools(opts options, res *resources.Resources, target toolSession, scriptStore codemode.Store, builtins []agent.Tool) ([]agent.Tool, map[string]bool, map[string]agent.Tool, error) {
 	var mcpDirect []agent.Tool
 	var indirect []mcptools.ToolInfo
 	if g.mcp != nil {
@@ -170,14 +171,18 @@ func (g *toolGroup) buildTools(opts options, res *resources.Resources, target to
 		mcpDirect = append(mcpDirect, g.startup.DiscoveryTool(nil))
 	}
 	candidates := append(slices.Clone(builtins), mcpDirect...)
-	var deferred []string
+	var deferredNames []string
 	for _, info := range indirect {
 		if info.Exposure == mcptools.Deferred {
-			deferred = append(deferred, info.Name)
+			deferredNames = append(deferredNames, info.Name)
 		}
 	}
+	deferred := make(map[string]agent.Tool, len(deferredNames))
 	if g.mcp != nil {
-		candidates = append(candidates, g.mcp.DeferredTools(deferred...)...)
+		for _, tool := range g.mcp.DeferredTools(deferredNames...) {
+			deferred[tool.Spec().Name] = tool
+			candidates = append(candidates, tool)
+		}
 	}
 	defaults := []string{"read", "bash", "edit", "write"}
 	if opts.noBuiltins {
@@ -185,7 +190,7 @@ func (g *toolGroup) buildTools(opts options, res *resources.Resources, target to
 	}
 	selection, err := toolSelection(opts, res)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if g.catalog != nil {
 		for _, t := range g.catalog.Tools() {
@@ -207,20 +212,20 @@ func (g *toolGroup) buildTools(opts options, res *resources.Resources, target to
 	// only enabled ordinary tools and permitted MCP script tools.
 	code, err := codemode.New(nil)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	candidates = append(candidates, code)
 	seen := make(map[string]bool, len(candidates))
 	for _, candidate := range candidates {
 		name := candidate.Spec().Name
 		if seen[name] {
-			return nil, nil, fmt.Errorf("duplicate tool %q", name)
+			return nil, nil, nil, fmt.Errorf("duplicate tool %q", name)
 		}
 		seen[name] = true
 	}
 	names, err := selectNames(candidates, defaults, selection, splitSelection(opts.excludeTools), g.active || g.startup != nil)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	var tools []agent.Tool
 	mounted := make(map[string]bool)
@@ -268,7 +273,7 @@ func (g *toolGroup) buildTools(opts options, res *resources.Resources, target to
 		}
 		code, err := buildCode()
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if g.startup != nil {
 			if !g.active {
@@ -288,7 +293,7 @@ func (g *toolGroup) buildTools(opts options, res *resources.Resources, target to
 		g.discoveryHint, g.discoveryWarning = g.describeMCPDiscovery(mounted, indirect)
 	}
 	tools, err = g.hooks.WrapTools(tools)
-	return tools, mounted, err
+	return tools, mounted, deferred, err
 }
 
 func toolSelection(opts options, res *resources.Resources) ([]string, error) {
@@ -371,8 +376,8 @@ func (g *toolGroup) promote(target toolSession, names, selection []string, exclu
 		return errors.New("tool catalog was replaced; search again")
 	}
 	var added []agent.Tool
-	for _, tool := range g.mcp.DeferredTools(names...) {
-		if !g.mounted[tool.Spec().Name] && !matchesAny(exclude, tool.Spec().Name) && allowedMCP(selection, tool.Spec().Name) {
+	for _, name := range names {
+		if tool := g.deferred[name]; tool != nil && !g.mounted[name] && !matchesAny(exclude, name) && allowedMCP(selection, name) {
 			added = append(added, tool)
 		}
 	}
