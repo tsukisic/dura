@@ -306,7 +306,7 @@ func (r *Resources) loadLocalSettings(dir string, settings map[string]json.RawMe
 	for name, destination := range map[string]*string{"SYSTEM.md": &r.System, "APPEND_SYSTEM.md": &r.AppendSystem} {
 		path := filepath.Join(dir, name)
 		if data, err := readRegular(path); err == nil {
-			*destination = strings.TrimSpace(string(stripBOM(data)))
+			*destination = string(stripBOM(data))
 		} else if !errors.Is(err, os.ErrNotExist) {
 			r.diagnostic(err)
 		}

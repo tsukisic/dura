@@ -71,7 +71,12 @@ func walkSkills(dir, root string, shared bool, parents []os.FileInfo, inherited 
 		if info.IsDir() {
 			children, _ := walkSkills(path, root, shared, parents, rules)
 			files = append(files, children...)
-		} else if (dir != root) == shared && info.Mode().IsRegular() && isResource("skills", path) {
+			continue
+		}
+		// Shared roots collect markdown below the root. GoPi roots accept
+		// legacy loose markdown only at the root.
+		acceptMarkdown := shared && dir != root || !shared && dir == root
+		if acceptMarkdown && info.Mode().IsRegular() && isResource("skills", path) {
 			files = append(files, path)
 		}
 	}
