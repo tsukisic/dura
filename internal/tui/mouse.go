@@ -2,10 +2,12 @@ package tui
 
 import (
 	"image"
+	"os/exec"
 	"runtime"
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
 	uv "github.com/charmbracelet/ultraviolet"
