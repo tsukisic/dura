@@ -7,10 +7,23 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 )
 
 const resourceOverridesKey = "resourceOverrides"
+const EnableSkillCommandsSetting = "enableSkillCommands"
+
+func (r *Resources) settingBool(key string, fallback bool) bool {
+	var value *bool
+	if json.Unmarshal(r.Settings[key], &value) == nil && value != nil {
+		return *value
+	}
+	return fallback
+}
+
+// SkillCommandsEnabled reports whether skill names appear in autocomplete.
+func (r *Resources) SkillCommandsEnabled() bool {
+	return r.settingBool(EnableSkillCommandsSetting, true)
+}
 
 type resourceOverrides map[string]bool
 
@@ -47,18 +60,19 @@ func SetUserSetting(home, key string, value any) error {
 
 // ConfigResource is an installed resource and its effective enabled state.
 type ConfigResource struct {
-	Kind, Source, Path, Label string
-	Enabled                   bool
-	Override                  *bool
-	key                       string
+	Kind, Source, Path, Label, Name string
+	Enabled                         bool
+	Project                         bool
+	Override                        *bool
+	key                             string
 }
 
 func packageResource(entry packageEntry, kind, relative, file string) ConfigResource {
 	filters, exists := entry.filters[kind]
 	return ConfigResource{
 		Kind: kind, Source: entry.source, Path: file, Label: relative,
-		Enabled: !exists || matchRules(relative, filters),
-		key:     "package:" + entry.parsed.identity + "|" + kind + "|" + relative,
+		Enabled: !exists || matchRules(relative, filters), Project: entry.project,
+		key: "package:" + entry.parsed.identity + "|" + kind + "|" + relative,
 	}
 }
 
@@ -165,13 +179,40 @@ func SetResourceOverride(cwd, home string, item ConfigResource, project, trusted
 
 func (r *Resources) addConfiguredResource(item ConfigResource, replace bool) {
 	item = applyResourceOverrides(item, r.userOverrides, r.projectOverrides)
+	if item.Kind == "skills" {
+		resolved, err := filepath.EvalSymlinks(item.Path)
+		if err != nil {
+			r.diagnostic(err)
+			return
+		}
+		if r.configuredSkillFiles[resolved] {
+			return
+		}
+		skill, err := readSkill(item.Path)
+		if item.Enabled {
+			r.diagnostic(err)
+		}
+		if skill.Name == "" {
+			return
+		}
+		if r.configuredSkillFiles == nil {
+			r.configuredSkillFiles = make(map[string]bool)
+		}
+		r.configuredSkillFiles[resolved] = true
+		item.Name = skill.Name
+		r.configResources = append(r.configResources, item)
+		if item.Enabled {
+			r.Skills = putNamed(r.Skills, skill, skill.Name, replace, func(skill Skill) string { return skill.Name })
+		}
+		return
+	}
 	r.configResources = append(r.configResources, item)
 	if item.Enabled {
 		r.loadResource(item.Kind, item.Path, replace)
 	}
 }
 
-func (r *Resources) discoverConfiguredPaths(kind, path string, required, replace bool) {
+func (r *Resources) discoverConfiguredPaths(kind, path string, required, replace, project bool) {
 	paths, err := discover(kind, path)
 	if err != nil {
 		if required || !errors.Is(err, os.ErrNotExist) {
@@ -181,9 +222,52 @@ func (r *Resources) discoverConfiguredPaths(kind, path string, required, replace
 	}
 	for _, file := range paths {
 		item := localResource(kind, file)
-		if kind == "skills" && strings.HasSuffix(file, string(filepath.Separator)+"SKILL.md") {
-			item.Label = filepath.Dir(file)
-		}
+		item.Project = project
 		r.addConfiguredResource(item, replace)
 	}
+}
+
+// SkillConfig lists discovered skills, including those disabled in settings.
+func (r *Resources) SkillConfig() []ConfigResource {
+	var skills []ConfigResource
+	for _, item := range r.configResources {
+		if item.Kind == "skills" {
+			skills = append(skills, item)
+		}
+	}
+	return skills
+}
+
+// AddExtensionSkills records the extension's declared skills and applies saved file overrides.
+func (r *Resources) AddExtensionSkills(source string, skills []Skill) error {
+	project := false
+	for _, item := range r.configResources {
+		if item.Kind == "extensions" && item.Project {
+			if resolved, err := filepath.EvalSymlinks(item.Path); err == nil && resolved == source {
+				project = true
+				break
+			}
+		}
+	}
+	r.configResources = slices.Clip(r.configResources)
+	for _, skill := range skills {
+		if slices.ContainsFunc(r.configResources, func(item ConfigResource) bool {
+			return item.Kind == "skills" && item.Path == skill.Path
+		}) {
+			continue
+		}
+		item := localResource("skills", skill.Path)
+		item.Name, item.Source, item.Project = skill.Name, source, project
+		item = applyResourceOverrides(item, r.userOverrides, r.projectOverrides)
+		if item.Enabled {
+			for _, existing := range r.Skills {
+				if existing.Name == skill.Name && existing.Path != skill.Path {
+					return fmt.Errorf("extension %s: skills name %q conflicts between %s and %s", source, skill.Name, existing.Path, skill.Path)
+				}
+			}
+			r.Skills = putNamed(r.Skills, skill, skill.Name, false, func(skill Skill) string { return skill.Name })
+		}
+		r.configResources = append(r.configResources, item)
+	}
+	return nil
 }

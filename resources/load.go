@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"os"
 	"path/filepath"
 	"slices"
@@ -52,12 +53,23 @@ type Resources struct {
 
 	configResources                 []ConfigResource
 	userOverrides, projectOverrides resourceOverrides
+	configuredSkillFiles            map[string]bool
 	projectSettings                 map[string]json.RawMessage
+	loadOptions                     LoadOptions
 }
 
 // Load inventories resources on disk. trusted is the caller's effective
 // project decision for this session. Package installation is explicit.
 func Load(cwd, home string, trusted bool) (*Resources, error) {
+	return LoadWithOptions(cwd, home, trusted, LoadOptions{})
+}
+
+// LoadOptions skips automatic discovery when a caller supplies explicit inputs.
+type LoadOptions struct {
+	NoContextFiles, NoSkills bool
+}
+
+func LoadWithOptions(cwd, home string, trusted bool, options LoadOptions) (*Resources, error) {
 	cwd, err := canonicalDir(cwd)
 	if err != nil {
 		return nil, err
@@ -69,13 +81,12 @@ func Load(cwd, home string, trusted bool) (*Resources, error) {
 	if err != nil {
 		return nil, err
 	}
-	result := &Resources{CWD: cwd, Home: home, Trusted: trusted, Settings: make(map[string]json.RawMessage)}
+	result := &Resources{CWD: cwd, Home: home, Trusted: trusted, Settings: make(map[string]json.RawMessage), loadOptions: options}
 	dirs := []string{home}
 	project := filepath.Join(cwd, ProjectDir)
 	if trusted && project != home {
 		dirs = append(dirs, project)
 	}
-	result.loadContext()
 	var packages []packageEntry
 	var settingsByScope []map[string]json.RawMessage
 	for _, dir := range dirs {
@@ -100,14 +111,18 @@ func Load(cwd, home string, trusted bool) (*Resources, error) {
 		result.diagnostic(err)
 		packages = mergePackages(packages, entries)
 	}
+	if !options.NoContextFiles && !result.settingBool("noContextFiles", false) {
+		result.loadContext()
+	}
 	for i, dir := range dirs {
 		result.loadLocalSettings(dir, settingsByScope[i])
 	}
-	if trusted {
-		for _, dir := range ancestors(cwd) {
-			// Direct project resources take precedence over shared skill folders.
-			result.discoverConfiguredPaths("skills", filepath.Join(dir, ".agents", "skills"), false, false)
+	if !options.NoSkills {
+		skillProjectDir := ""
+		if trusted && project != home {
+			skillProjectDir = project
 		}
+		result.loadSkills(settingsByScope[0], result.projectSettings, skillProjectDir)
 	}
 	for _, entry := range packages {
 		pkg, manifest, err := entry.resolve(home)
@@ -131,12 +146,26 @@ func (r *Resources) ProjectSetting(key string) bool {
 
 // Refresh rebuilds the snapshot using the same per-session trust decision.
 func (r *Resources) Refresh() (*Resources, error) {
-	return Load(r.CWD, r.Home, r.Trusted)
+	return LoadWithOptions(r.CWD, r.Home, r.Trusted, r.loadOptions)
 }
 
 // SystemPrompt assembles the configured system prompt, append file, project
 // context and skill index. A nonempty base takes precedence over SYSTEM.md.
 func (r *Resources) SystemPrompt(base string) string {
+	return r.assembleSystemPrompt(base, "read")
+}
+
+// SystemPromptWithReader uses the configured prompt or the default preamble.
+// The selected reader determines how models can access the skill files.
+func (r *Resources) SystemPromptWithReader(defaultPrompt, reader string) string {
+	base := r.System
+	if base == "" {
+		base = defaultPrompt
+	}
+	return r.assembleSystemPrompt(base, reader)
+}
+
+func (r *Resources) assembleSystemPrompt(base, reader string) string {
 	var sections []string
 	if base == "" {
 		base = r.System
@@ -150,14 +179,29 @@ func (r *Resources) SystemPrompt(base string) string {
 	for _, context := range r.Context {
 		sections = append(sections, "## Project context: "+context.Path+"\n\n"+context.Content)
 	}
-	var skills []string
-	for _, skill := range r.Skills {
-		if !skill.DisableModelInvocation {
-			skills = append(skills, fmt.Sprintf("- %s: %s (%s)", skill.Name, skill.Description, skill.Path))
+	if reader != "" {
+		var skills []string
+		for _, skill := range r.Skills {
+			if !skill.DisableModelInvocation {
+				skills = append(skills, fmt.Sprintf("  <skill>\n    <name>%s</name>\n    <description>%s</description>\n    <location>%s</location>\n  </skill>",
+					html.EscapeString(skill.Name), html.EscapeString(skill.Description), html.EscapeString(skill.Path)))
+			}
+		}
+		if len(skills) != 0 {
+			instruction := "Load a skill's file when the task matches its description."
+			switch reader {
+			case "read":
+				instruction = "Use the read tool to load a skill's file when the task matches its description."
+			case "bash":
+				instruction = "Use bash to load a skill's file when the task matches its description."
+			}
+			sections = append(sections, "The following skills provide specialized instructions for specific tasks.\n"+instruction+
+				"\nResolve relative paths against the skill's directory (parent of SKILL.md). Use absolute paths in tool calls.\n\n"+
+				"<available_skills>\n"+strings.Join(skills, "\n")+"\n</available_skills>")
 		}
 	}
-	if len(skills) != 0 {
-		sections = append(sections, "## Available skills\nRead the skill file before using a matching skill.\n"+strings.Join(skills, "\n"))
+	if r.CWD != "" {
+		sections = append(sections, "<cwd>\n"+filepath.ToSlash(r.CWD)+"\n</cwd>")
 	}
 	return strings.Join(sections, "\n\n")
 }
@@ -207,6 +251,53 @@ func (r *Resources) loadContext() {
 			break
 		}
 	}
+	if main, worktree := linkedWorktreeScopes(r.CWD); main != "" {
+		for _, context := range r.Context {
+			if filepath.Dir(context.Path) == worktree {
+				shadowed := filepath.Join(main, filepath.Base(context.Path))
+				r.Context = slices.DeleteFunc(r.Context, func(file ContextFile) bool { return file.Path == shadowed })
+				break
+			}
+		}
+	}
+}
+
+// A nested linked worktree can hold its own copy of the main repo's instructions.
+func linkedWorktreeScopes(cwd string) (main, worktree string) {
+	for _, dir := range ancestors(cwd) {
+		git := filepath.Join(dir, ".git")
+		info, err := os.Stat(git)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil || !info.Mode().IsRegular() {
+			break
+		}
+		data, err := readRootFile(dir, ".git")
+		target, ok := strings.CutPrefix(strings.TrimSpace(string(data)), "gitdir:")
+		if err != nil || !ok {
+			break
+		}
+		gitDir, err := canonicalDir(absoluteFrom(dir, strings.TrimSpace(target)))
+		if err != nil {
+			break
+		}
+		// Git stores linked worktree metadata beneath the main .git/worktrees.
+		gitParent := filepath.Dir(gitDir)
+		common := filepath.Dir(gitParent)
+		repo := filepath.Dir(common)
+		relative, err := filepath.Rel(repo, dir)
+		if err != nil || relative == "." || !filepath.IsLocal(relative) ||
+			filepath.Base(gitParent) != "worktrees" || filepath.Base(common) != ".git" {
+			break
+		}
+		data, err = readRootFile(gitDir, "commondir")
+		if err == nil && absoluteFrom(gitDir, strings.TrimSpace(string(data))) == common {
+			return repo, dir
+		}
+		break
+	}
+	return "", ""
 }
 
 var resourceKinds = []string{"extensions", "skills", "prompts", "themes"}
@@ -227,7 +318,10 @@ func (r *Resources) loadLocalSettings(dir string, settings map[string]json.RawMe
 		r.diagnostic(err)
 	}
 	for _, kind := range resourceKinds {
-		r.discoverConfiguredPaths(kind, filepath.Join(dir, kind), false, true)
+		if kind == "skills" {
+			continue
+		}
+		r.discoverConfiguredPaths(kind, filepath.Join(dir, kind), false, true, dir != r.Home)
 		raw, ok := settings[kind]
 		if !ok {
 			continue
@@ -238,7 +332,7 @@ func (r *Resources) loadLocalSettings(dir string, settings map[string]json.RawMe
 			continue
 		}
 		for _, path := range paths {
-			r.discoverConfiguredPaths(kind, absoluteFrom(dir, path), true, true)
+			r.discoverConfiguredPaths(kind, absoluteFrom(dir, path), true, true, dir != r.Home)
 		}
 	}
 }

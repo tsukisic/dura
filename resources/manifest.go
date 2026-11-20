@@ -34,6 +34,9 @@ func (r *Resources) packageResources(entry packageEntry, pkg Package, manifest p
 		}
 	}
 	for _, kind := range resourceKinds {
+		if kind == "skills" && r.loadOptions.NoSkills {
+			continue
+		}
 		var files []string
 		if hasResources {
 			raw, ok := fields[kind]

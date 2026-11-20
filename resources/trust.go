@@ -104,18 +104,21 @@ func saveTrust(cwd, home string, trusted, parent bool) error {
 }
 
 // HasProjectResources reports whether cwd contains resources covered by trust.
-func HasProjectResources(cwd string) (bool, error) {
+func HasProjectResources(cwd, home string) (bool, error) {
 	cwd, err := canonicalDir(cwd)
 	if err != nil {
 		return false, err
 	}
 	root := filepath.Join(cwd, ProjectDir)
-	var paths []string
-	for _, name := range []string{"settings.json", "keybindings.json", "mcp.json", "models.json", "skills", "prompts", "themes", "extensions", "SYSTEM.md", "APPEND_SYSTEM.md"} {
-		paths = append(paths, filepath.Join(root, name))
+	paths := projectAgentsSkillDirs(cwd, userAgentsSkillDir())
+	userConfig, err := canonicalDir(home)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, err
 	}
-	for _, dir := range ancestors(cwd) {
-		paths = append(paths, filepath.Join(dir, ".agents", "skills"))
+	if root != userConfig {
+		for _, name := range []string{"settings.json", "keybindings.json", "mcp.json", "models.json", "skills", "prompts", "themes", "extensions", "SYSTEM.md", "APPEND_SYSTEM.md"} {
+			paths = append(paths, filepath.Join(root, name))
+		}
 	}
 	for _, path := range paths {
 		if _, err := os.Lstat(path); err == nil {

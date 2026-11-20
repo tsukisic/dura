@@ -12,6 +12,7 @@ import (
 
 func TestTrustAndRefresh(t *testing.T) {
 	root := t.TempDir()
+	t.Setenv("HOME", root)
 	home, cwd := filepath.Join(root, "home"), filepath.Join(root, "project")
 	project := filepath.Join(cwd, ProjectDir)
 	write := func(path, content string) {
@@ -36,7 +37,7 @@ func TestTrustAndRefresh(t *testing.T) {
 	write(filepath.Join(pkg, "templates", "show.md"), "Show")
 	write(filepath.Join(pkg, "templates", "skip.md"), "Skip")
 
-	hasResources, err := HasProjectResources(cwd)
+	hasResources, err := HasProjectResources(cwd, home)
 	if err != nil || !hasResources {
 		t.Fatalf("HasProjectResources = %v, %v", hasResources, err)
 	}

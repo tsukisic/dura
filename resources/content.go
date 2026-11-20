@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -41,7 +42,7 @@ func discover(kind, path string) ([]string, error) {
 		return nil, nil
 	}
 	if kind == "skills" {
-		return discoverSkills(path, true)
+		return discoverSkills(path, false)
 	}
 	entries, err := os.ReadDir(path)
 	if err != nil {
@@ -68,34 +69,6 @@ func discover(kind, path string) ([]string, error) {
 	return files, nil
 }
 
-func discoverSkills(dir string, top bool) ([]string, error) {
-	skill := filepath.Join(dir, "SKILL.md")
-	if info, err := os.Stat(skill); err == nil && info.Mode().IsRegular() {
-		return []string{skill}, nil
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, err
-	}
-	var files []string
-	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), ".") || entry.Name() == "node_modules" {
-			continue
-		}
-		path := filepath.Join(dir, entry.Name())
-		if entry.IsDir() {
-			children, err := discoverSkills(path, false)
-			if err != nil {
-				return files, err
-			}
-			files = append(files, children...)
-		} else if top && entry.Type().IsRegular() && isResource("skills", path) {
-			files = append(files, path)
-		}
-	}
-	return files, nil
-}
-
 func (r *Resources) loadResource(kind, path string, replace bool) {
 	if kind == "extensions" {
 		resolved, err := filepath.EvalSymlinks(path)
@@ -105,6 +78,14 @@ func (r *Resources) loadResource(kind, path string, replace bool) {
 		}
 		if !slices.Contains(r.Extensions, resolved) {
 			r.Extensions = append(r.Extensions, resolved)
+		}
+		return
+	}
+	if kind == "skills" {
+		skill, err := readSkill(path)
+		r.diagnostic(err)
+		if skill.Name != "" {
+			r.Skills = putNamed(r.Skills, skill, skill.Name, replace, func(skill Skill) string { return skill.Name })
 		}
 		return
 	}
@@ -137,21 +118,39 @@ func (r *Resources) loadResource(kind, path string, replace bool) {
 		r.Prompts = putNamed(r.Prompts, prompt, name, replace, func(prompt Prompt) string { return prompt.Name })
 		return
 	}
-	if filepath.Base(path) == "SKILL.md" {
-		name = filepath.Base(filepath.Dir(path))
+}
+
+func readSkill(path string) (Skill, error) {
+	data, err := readRegular(path)
+	if err != nil {
+		return Skill{}, err
 	}
+	meta, content := frontmatter(string(stripBOM(data)))
+	name := filepath.Base(filepath.Dir(path))
 	if meta["name"] != "" {
 		name = meta["name"]
 	}
-	if meta["description"] == "" {
-		r.diagnostic(fmt.Errorf("%s: skill description is required", path))
-		return
+	description := strings.TrimSpace(meta["description"])
+	if description == "" {
+		if filepath.Base(path) == "SKILL.md" {
+			return Skill{}, fmt.Errorf("%s: skill description is required", path)
+		}
+		return Skill{}, nil
 	}
-	skill := Skill{
-		Name: name, Description: meta["description"], Path: path, Content: content,
+	return Skill{
+		Name: name, Description: description, Path: path, Content: content,
 		DisableModelInvocation: strings.EqualFold(meta["disable-model-invocation"], "true"),
+	}, nil
+}
+
+// Render expands an explicit skill invocation with its reference directory.
+func (s Skill) Render(args string) string {
+	body := fmt.Sprintf("<skill name=%q location=%q>\nReferences are relative to %s.\n\n%s\n</skill>",
+		html.EscapeString(s.Name), html.EscapeString(s.Path), filepath.Dir(s.Path), strings.TrimSpace(s.Content))
+	if args != "" {
+		body += "\n\n" + args
 	}
-	r.Skills = putNamed(r.Skills, skill, name, replace, func(skill Skill) string { return skill.Name })
+	return body
 }
 
 func putNamed[T any](items []T, value T, name string, replace bool, key func(T) string) []T {
