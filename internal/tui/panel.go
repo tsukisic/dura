@@ -279,22 +279,13 @@ func (m *model) showSettings() {
 	p := &panel{title: "Settings"}
 	m.addSkillSettings(p)
 	m.addBasicSettings(p)
-	for _, option := range []struct {
-		name  string
-		value *bool
-	}{
-		{"Follow new output", &m.following},
-	} {
-		p.items = append(p.items, panelItem{
-			label: settingLabel(option.name, *option.value),
-			action: func() tea.Cmd {
-				*option.value = !*option.value
-				p.items[p.index].label = settingLabel(option.name, *option.value)
-				m.refresh()
-				return nil
-			},
-		})
-	}
+	const follow = "Follow new output"
+	p.items = append(p.items, panelItem{label: settingLabel(follow, m.following), action: func() tea.Cmd {
+		m.following = !m.following
+		p.items[p.index].label = settingLabel(follow, m.following)
+		m.refresh()
+		return nil
+	}})
 	m.openPanel(p)
 }
 
