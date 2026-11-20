@@ -1,0 +1,344 @@
+package durablesession
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+
+	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/gopi/durable"
+	"github.com/tsukisic/gopi/internal/providercap"
+	"github.com/tsukisic/gopi/session"
+)
+
+const (
+	compactionKind    = "gopi.conversation.compaction"
+	phaseSelect       = "select"
+	phaseSummarize    = "summarize"
+	phaseSummaryRetry = "retry"
+	compactionV1      = 1
+)
+
+type compactionInput struct {
+	Reason          string `json:"reason"`
+	Instructions    string `json:"instructions,omitempty"`
+	KeepLast        int    `json:"keepLast"`
+	Tail            string `json:"tail"`
+	Model           string `json:"model"`
+	RequestID       string `json:"requestId"`
+	ProviderVersion string `json:"providerVersion,omitempty"`
+	ProviderPinned  bool   `json:"providerPinned,omitempty"`
+}
+
+type summaryRequest struct {
+	FirstKept string    `json:"firstKept"`
+	Attempt   int       `json:"attempt,omitempty"`
+	Until     time.Time `json:"until,omitzero"`
+	Failure   string    `json:"failure,omitempty"`
+}
+
+type compactionResult struct {
+	EntryID      string         `json:"entryId,omitempty"`
+	SubmissionID durable.TaskID `json:"submissionId,omitempty"`
+}
+
+func (s *Session) registerCompaction() error {
+	return s.rt.Register(durable.TaskDefinition{
+		Kind: compactionKind, Version: compactionV1, InitialPhase: phaseSelect,
+		Phases: map[string]durable.PhaseFunc{phaseSelect: s.compactTask, phaseSummarize: s.compactTask, phaseSummaryRetry: s.resumeSummaryRetry},
+		Abort:  s.abortCompaction,
+	})
+}
+
+func newCompactionInput(
+	ctx context.Context, request requestState, tail string, keepLast int,
+) compactionInput {
+	reason, instructions := session.CompactionOptions(ctx)
+	return compactionInput{
+		Reason: reason, Instructions: instructions, KeepLast: keepLast, Tail: tail,
+		Model: request.Model, RequestID: request.ID,
+		ProviderVersion: request.ProviderVersion, ProviderPinned: request.ProviderPinned,
+	}
+}
+
+func (input compactionInput) submission(key string) durable.Submission {
+	return durable.Submission{Key: key, Kind: compactionKind, Version: compactionV1, Input: input}
+}
+
+func (s *Session) compactTask(ctx context.Context, task *durable.TaskContext) error {
+	snapshot := task.Task()
+	var input compactionInput
+	if err := json.Unmarshal(snapshot.Input, &input); err != nil {
+		return fmt.Errorf("decode compaction input: %w", err)
+	}
+	// The owner holds transcript admission while compaction selects and places
+	// its summary. The saved tail also fences placement against a stale branch.
+	if !snapshot.Background && s.Head() != input.Tail {
+		return s.settleCompaction(ctx, task, input, nil, session.ErrStoreConflict, agent.Usage{})
+	}
+	request := requestState{ID: input.RequestID}
+	if snapshot.Owner != 0 {
+		parent, err := task.GetTask(ctx, snapshot.Owner)
+		if err != nil {
+			return err
+		}
+		if parent.Kind != generationKind || parent.Phase != phaseCompaction {
+			return errors.New("compaction requires a waiting generation")
+		}
+		wait, err := readCompactionWait(parent)
+		if err != nil {
+			return err
+		}
+		// Rebuild the generation's entire provider and tool pin after reopen.
+		request = wait.Request
+	}
+	var provider agent.Provider
+	if snapshot.Background {
+		var release func()
+		provider, release = s.acquireBackgroundProvider()
+		defer release()
+	} else {
+		provider = s.pinRecoveredTools(request).provider
+	}
+	if request.ModelRouteVersion != "" && !request.providerAvailable(provider) {
+		err := errors.New("the compaction request's model route is unavailable")
+		return s.settleCompaction(ctx, task, input, nil, err, agent.Usage{})
+	}
+	if (input.ProviderPinned || input.ProviderVersion != "") && providerVersion(provider) != input.ProviderVersion {
+		err := errors.New("the compaction request's extension generation is unavailable")
+		return s.settleCompaction(ctx, task, input, nil, err, agent.Usage{})
+	}
+
+	hooks, _ := providercap.Find[agent.CompactionLifecycle](provider)
+	attempt := &compactionAttempt{Provider: provider, hooks: hooks, task: task}
+	if snapshot.Phase == phaseSummarize {
+		attempt.request = new(summaryRequest)
+		if err := json.Unmarshal(snapshot.Checkpoint, attempt.request); err != nil {
+			return fmt.Errorf("decode compaction range: %w", err)
+		}
+		attempt.request.Attempt = max(attempt.request.Attempt, 1)
+		if !snapshot.Background {
+			s.compactionStarted(snapshot.ID, agent.Event{Type: agent.EventCompactionStart, Reason: input.Reason})
+		}
+		if attempt.request.Attempt > 1 {
+			s.emit(agent.Event{Type: agent.EventSummaryRetryAttemptStart, Source: "compaction", Reason: input.Reason, Attempt: attempt.request.Attempt})
+		}
+	}
+
+	s.mu.Lock()
+	entries := slices.Clone(s.entries)
+	s.mu.Unlock()
+	if snapshot.Background {
+		tail := slices.IndexFunc(entries, func(entry session.Entry) bool { return entry.ID == input.Tail })
+		if tail < 0 {
+			return s.settleCompaction(ctx, task, input, nil, session.ErrStoreConflict, agent.Usage{})
+		}
+		entries = entries[:tail+1]
+	}
+	store := historyStore{entries: entries, commit: func(ctx context.Context, previousID string, entry session.Entry) error {
+		if previousID != input.Tail {
+			return session.ErrStoreConflict
+		}
+		attempt.commitErr = s.settleCompaction(ctx, task, input, &entry, nil, attempt.usage)
+		return attempt.commitErr
+	}}
+	history, err := session.OpenStore(ctx, store, session.Config{Provider: attempt, Model: input.Model, Controls: session.NewControls(false)})
+	if err != nil {
+		return err
+	}
+	end := agent.Event{Type: agent.EventCompactionEnd, Reason: input.Reason}
+	detach := history.Subscribe(func(event agent.Event) {
+		switch event.Type {
+		case agent.EventCompactionStart:
+			if snapshot.Background {
+				if snapshot.Phase == phaseSelect {
+					s.emit(event)
+				}
+			} else {
+				s.compactionStarted(snapshot.ID, event)
+			}
+		case agent.EventCompactionEnd:
+			end = event
+		default:
+			s.emit(event)
+		}
+	})
+	defer detach()
+	ctx = session.WithCompactionReason(session.WithCompactionInstructions(ctx, input.Instructions), input.Reason)
+	err = history.Compact(ctx, input.KeepLast)
+	if errors.Is(err, errCompactionSelected) {
+		return nil
+	}
+	if attempt.commitErr != nil {
+		return attempt.commitErr
+	}
+	if err == nil && !snapshot.Background {
+		entries, messages := history.Entries(), history.Messages()
+		s.mu.Lock()
+		s.entries, s.messages = entries, messages
+		s.mu.Unlock()
+	} else if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if attempt.request != nil {
+			delay, retry := s.controls.ModelRetryDelay(attempt.request.Attempt, err)
+			if retry {
+				return s.scheduleSummaryRetry(ctx, task, input, attempt, err, delay)
+			}
+		}
+		if commitErr := s.settleCompaction(ctx, task, input, nil, err, attempt.usage); commitErr != nil {
+			return commitErr
+		}
+	}
+	if attempt.request != nil && attempt.request.Attempt > 1 {
+		event := agent.Event{Type: agent.EventSummaryRetryFinished, Reason: input.Reason, Attempt: attempt.request.Attempt}
+		if err != nil {
+			event.Error = err.Error()
+		}
+		s.emit(event)
+	}
+	if (snapshot.Owner != 0 || snapshot.Background && err != nil) && !errors.Is(err, session.ErrNothingToCompact) {
+		s.emit(end)
+	}
+	return nil
+}
+
+func (s *Session) abortCompaction(ctx context.Context, task *durable.TaskContext) error {
+	snapshot := task.Task()
+	var input compactionInput
+	if err := json.Unmarshal(snapshot.Input, &input); err != nil {
+		return err
+	}
+	if err := task.Commit(ctx, func(tx *durable.Tx) error { return tx.Abort(nil) }); err != nil {
+		return err
+	}
+	if snapshot.Phase == phaseSummaryRetry {
+		s.emit(agent.Event{
+			Type: agent.EventSummaryRetryFinished, Reason: input.Reason, Error: snapshot.CancelReason,
+		})
+	}
+	s.mu.Lock()
+	started := s.active != nil && s.active.compactionStarted == snapshot.ID
+	s.mu.Unlock()
+	// These checkpoints are written only after compaction_start. After reopen,
+	// announce the saved attempt before reporting its cancellation.
+	if !started && snapshot.Owner != 0 && (snapshot.Phase == phaseSummarize || snapshot.Phase == phaseSummaryRetry) {
+		s.compactionStarted(snapshot.ID, agent.Event{Type: agent.EventCompactionStart, Reason: input.Reason})
+		started = true
+	}
+	if snapshot.Owner != 0 && started || snapshot.Background && snapshot.Phase == phaseSummaryRetry {
+		s.emit(agent.Event{
+			Type: agent.EventCompactionEnd, Reason: input.Reason, Error: snapshot.CancelReason,
+		})
+	}
+	return nil
+}
+
+func (s *Session) compactionStarted(id durable.TaskID, event agent.Event) {
+	s.mu.Lock()
+	started := s.active != nil && s.active.compactionStarted == id
+	if s.active != nil {
+		s.active.compactionStarted = id
+	}
+	s.mu.Unlock()
+	if !started {
+		s.emit(event)
+	}
+}
+
+func (s *Session) settleCompaction(
+	ctx context.Context, task *durable.TaskContext, input compactionInput, entry *session.Entry, reason error, usage agent.Usage,
+) error {
+	snapshot := task.Task()
+	if snapshot.Background {
+		return s.settleBackgroundCompaction(ctx, task, input, entry, reason, usage)
+	}
+	owner := snapshot.Owner
+	if owner == 0 {
+		owner = snapshot.ID
+	}
+	return task.Commit(ctx, func(tx *durable.Tx) error {
+		state, err := readState(tx)
+		if err != nil {
+			return err
+		}
+		if state.Active != owner || state.Aborted {
+			return context.Canceled
+		}
+		if entry != nil && state.head() != input.Tail {
+			return session.ErrStoreConflict
+		}
+		if err := recordCompactionUsage(tx, input.Model, usage); err != nil {
+			return err
+		}
+		var result compactionResult
+		if entry != nil {
+			if err := appendEntry(tx, &state, entry); err != nil {
+				return err
+			}
+			result.EntryID = entry.ID
+		}
+		if snapshot.Owner == 0 {
+			if err := tx.PutDocument(stateDocument, state.idle()); err != nil {
+				return err
+			}
+		}
+		return completeCompaction(tx, result, reason)
+	})
+}
+
+func completeCompaction(tx *durable.Tx, result compactionResult, reason error) error {
+	if reason != nil && !errors.Is(reason, session.ErrNothingToCompact) {
+		return tx.Fail(reason.Error(), nil)
+	}
+	return tx.Complete(result)
+}
+
+var errCompactionSelected = errors.New("compaction range checkpointed")
+
+// Compact already owns range selection, extension overrides, and projection.
+// Use its before hook to checkpoint the cut before calling the model. On replay
+// the same immutable tail and retention reproduce the cut, which we verify
+// before summarizing. The extension's decision runs only during selection.
+type compactionAttempt struct {
+	agent.Provider
+	hooks     agent.CompactionLifecycle
+	task      *durable.TaskContext
+	request   *summaryRequest
+	selected  bool
+	commitErr error
+	usage     agent.Usage
+}
+
+func (a *compactionAttempt) BeforeCompaction(ctx context.Context, event agent.CompactionEvent) (*agent.CompactionPatch, error) {
+	if a.request != nil {
+		if event.FirstKeptEntryID != a.request.FirstKept {
+			return nil, session.ErrStoreConflict
+		}
+		return nil, nil
+	}
+	if a.hooks != nil {
+		patch, err := a.hooks.BeforeCompaction(ctx, event)
+		if err != nil || patch != nil {
+			return patch, err
+		}
+	}
+	a.commitErr = a.task.Commit(ctx, func(tx *durable.Tx) error {
+		return tx.Checkpoint(phaseSummarize, summaryRequest{FirstKept: event.FirstKeptEntryID, Attempt: 1})
+	})
+	if a.commitErr != nil {
+		return nil, a.commitErr
+	}
+	a.selected = true
+	return nil, errCompactionSelected
+}
+
+func (a *compactionAttempt) AfterCompaction(event agent.CompactionEvent) {
+	if a.hooks != nil && !a.selected {
+		a.hooks.AfterCompaction(event)
+	}
+}

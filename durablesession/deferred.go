@@ -1,0 +1,243 @@
+package durablesession
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/gopi/durable"
+	"github.com/tsukisic/gopi/internal/providercap"
+	"github.com/tsukisic/gopi/session"
+)
+
+const phaseDeferred = "deferred_model"
+const deferredRetryCanceled = "Retry cancelled"
+
+type deferredModel struct {
+	Request    requestState `json:"request"`
+	Token      string       `json:"token"`
+	PollAt     time.Time    `json:"pollAt"`
+	RetryAt    *time.Time   `json:"retryAt,omitempty"`
+	RetryCount int          `json:"retryCount,omitempty"`
+	RetryError string       `json:"retryError,omitempty"`
+}
+
+func readDeferredModel(task durable.Task) (deferredModel, error) {
+	var pending deferredModel
+	if err := json.Unmarshal(task.Checkpoint, &pending); err != nil {
+		return pending, fmt.Errorf("decode deferred model checkpoint: %w", err)
+	}
+	if pending.Token == "" || pending.PollAt.IsZero() {
+		return pending, errors.New("deferred model checkpoint requires a token and poll deadline")
+	}
+	return pending, nil
+}
+
+func (s *Session) acceptDeferred(ctx context.Context, task *durable.TaskContext, request requestState, provider agent.Provider, handle *agent.DeferredResponse) error {
+	p := providercap.Deferred[agent.DeferredProvider](provider, request.Model)
+	if p == nil || handle == nil || handle.Token == "" {
+		return s.failModel(ctx, task, errors.New("a durable deferred response requires a token and an agent.DeferredProvider"))
+	}
+	pending := deferredModel{
+		Request: request, Token: handle.Token, PollAt: s.rt.Now().Add(handle.PollDelay()),
+	}
+	s.openDeferredTurn()
+	err := s.parkDeferred(ctx, task, pending)
+	if err != nil {
+		s.mu.Lock()
+		aborted := s.active.aborted
+		s.mu.Unlock()
+		if aborted {
+			s.cancelDeferred(context.WithoutCancel(ctx), p, pending)
+		}
+	}
+	return err
+}
+
+func (s *Session) parkDeferred(ctx context.Context, task *durable.TaskContext, pending deferredModel) error {
+	err := task.Commit(ctx, func(tx *durable.Tx) error {
+		return tx.Sleep(phaseDeferred, pending, pending.PollAt)
+	})
+	if err == nil {
+		s.emit(agent.Event{Type: agent.EventDeferredPoll, PollAt: pending.PollAt.UnixMilli()})
+	}
+	return err
+}
+
+func (s *Session) deferredProvider(request requestState) (agent.DeferredProvider, error) {
+	provider := s.pinRecoveredTools(request).provider
+	if !request.providerAvailable(provider) {
+		return nil, errors.New("the deferred model request's provider or extension generation is unavailable")
+	}
+	p := providercap.Deferred[agent.DeferredProvider](provider, request.Model)
+	if p == nil {
+		return nil, errors.New("the deferred model request requires an agent.DeferredProvider")
+	}
+	return p, nil
+}
+
+func (s *Session) pollDeferred(ctx context.Context, task *durable.TaskContext) error {
+	pending, err := readDeferredModel(task.Task())
+	if err != nil {
+		return err
+	}
+	provider, err := s.deferredProvider(pending.Request)
+	if err != nil {
+		return s.failModel(ctx, task, err)
+	}
+	// A resumed operation opens a new event stream. Within an operation the
+	// assistant message stays open while the provider has a pending response.
+	if s.openDeferredTurn() {
+		s.emit(agent.Event{Type: agent.EventTurnStart})
+		s.emit(agent.Event{Type: agent.EventMessageStart, Message: &agent.Message{Role: "assistant"}})
+	}
+	reply, pollErr := provider.PollDeferred(ctx, pending.Request.Model, pending.Token, func(block agent.Block) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		s.emit(agent.Event{Type: agent.EventMessageDelta, Block: &block})
+		return ctx.Err()
+	})
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if pollErr == nil && reply.StopReason == "deferred" {
+		if reply.Deferred == nil {
+			pollErr = errors.New("provider returned a deferred response without a handle")
+		} else {
+			if reply.Deferred.Token != "" {
+				pending.Token = reply.Deferred.Token
+			}
+			pending.PollAt = s.rt.Now().Add(reply.Deferred.PollDelay())
+			pending.RetryAt, pending.RetryError = nil, ""
+			return s.parkDeferred(ctx, task, pending)
+		}
+	}
+	if delay, retry := s.controls.ModelRetryDelay(pending.RetryCount+1, pollErr); retry {
+		pending.RetryCount++
+		retryAt := s.rt.Now().Add(delay)
+		pending.RetryAt, pending.RetryError = &retryAt, pollErr.Error()
+		err := task.Commit(ctx, func(tx *durable.Tx) error {
+			return tx.Sleep(phaseDeferred, pending, retryAt)
+		})
+		if err == nil {
+			s.endModelAttempt(pollErr, true)
+			s.closeDeferredTurn()
+		}
+		return err
+	}
+	var finalError string
+	if pollErr != nil {
+		finalError = pollErr.Error()
+	} else if session.ContextOverflowReason(reply.StopReason) {
+		finalError = fmt.Errorf("%w: %s", session.ErrContextOverflow, reply.StopReason).Error()
+	} else {
+		switch reply.StopReason {
+		case "aborted", "cancelled", "canceled":
+			finalError = deferredRetryCanceled
+		case "error", "pending":
+			finalError = fmt.Sprintf("model stopped with reason %q", reply.StopReason)
+		}
+	}
+	if finalError != "" {
+		s.cancelDeferred(ctx, provider, pending)
+	}
+	var retryEnd agent.Event
+	if pending.RetryCount != 0 {
+		retryEnd = agent.Event{Type: agent.EventAutoRetryEnd, Attempt: pending.RetryCount, Error: finalError}
+	}
+	return s.completeModel(ctx, task, pending.Request, reply, pollErr, retryEnd)
+}
+
+func (s *Session) openDeferredTurn() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	open := s.active.deferredTurnOpen
+	s.active.deferredTurnOpen = true
+	return !open
+}
+
+func (s *Session) closeDeferredTurn() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.active.deferredTurnOpen = false
+}
+
+func (s *Session) runDeferredUntilIdle(ctx context.Context, id durable.TaskID) error {
+	for {
+		if err := s.rt.RunForegroundUntilIdle(ctx, compactionKind); err != nil {
+			return err
+		}
+		task, err := s.rt.GetTask(ctx, id)
+		if err != nil {
+			return err
+		}
+		if task.Phase != phaseDeferred || task.Status != durable.Sleeping {
+			return nil
+		}
+		pending, err := readDeferredModel(task)
+		if err != nil {
+			return err
+		}
+		if pending.RetryAt != nil {
+			delay := pending.RetryAt.Sub(s.rt.Now())
+			err = s.controls.WaitModelRetry(ctx, delay, func() {
+				s.endModelAttempt(errors.New(pending.RetryError), true)
+				s.emit(agent.Event{Type: agent.EventAutoRetryStart, Attempt: pending.RetryCount,
+					MaxAttempts: session.MaxModelRetries, DelayMS: max(0, delay.Milliseconds()), Error: pending.RetryError})
+			})
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err != nil {
+				if err := s.rt.Cancel(ctx, id, deferredRetryCanceled); err != nil {
+					return err
+				}
+				continue
+			}
+			if s.setModelAttemptEnded(false) {
+				s.emit(agent.Event{Type: agent.EventAgentAttemptStart})
+			}
+			continue
+		}
+		timer := time.NewTimer(pending.PollAt.Sub(s.rt.Now()))
+		select {
+		case <-ctx.Done():
+		case <-timer.C:
+		}
+		timer.Stop()
+	}
+}
+
+func (s *Session) abortGeneration(ctx context.Context, task *durable.TaskContext) error {
+	snapshot := task.Task()
+	if snapshot.Phase == phaseDeferred {
+		pending, err := readDeferredModel(snapshot)
+		if err != nil {
+			return err
+		}
+		provider, err := s.deferredProvider(pending.Request)
+		if err != nil {
+			return err
+		}
+		s.cancelDeferred(ctx, provider, pending)
+		if pending.RetryCount != 0 && ctx.Err() == nil {
+			s.emit(agent.Event{Type: agent.EventAutoRetryEnd, Attempt: pending.RetryCount, Error: deferredRetryCanceled})
+		}
+	}
+	return task.Commit(ctx, func(tx *durable.Tx) error {
+		if snapshot.CancelReason == deferredRetryCanceled {
+			return tx.Fail(deferredRetryCanceled, nil)
+		}
+		return tx.Abort(nil)
+	})
+}
+
+func (s *Session) cancelDeferred(ctx context.Context, provider agent.DeferredProvider, pending deferredModel) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	_ = provider.CancelDeferred(ctx, pending.Request.Model, pending.Token)
+}

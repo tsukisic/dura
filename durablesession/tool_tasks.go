@@ -1,0 +1,467 @@
+package durablesession
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"sync"
+
+	"github.com/google/jsonschema-go/jsonschema"
+	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/gopi/durable"
+	"github.com/tsukisic/gopi/sdk/durabletool"
+	"github.com/tsukisic/gopi/session"
+)
+
+const (
+	toolTaskKind     = "gopi.conversation.tool"
+	toolCallPhase    = "call"
+	toolExecutePhase = "execute"
+	toolParkedPhase  = "parked"
+)
+
+type toolTaskIdentity struct {
+	RequestID string `json:"requestId"`
+	CallID    string `json:"callId"`
+	Name      string `json:"name"`
+	Index     int    `json:"index"`
+}
+
+type toolTaskInput struct {
+	toolTaskIdentity
+	Request requestState
+	Call    agent.ModelToolCall
+}
+
+type toolCheckpoint struct {
+	IntentID string               `json:"intentId,omitempty"`
+	Replay   durable.ReplayPolicy `json:"replay,omitempty"`
+	Park     json.RawMessage      `json:"park,omitempty"`
+	Wake     *durable.Wake        `json:"wake,omitempty"`
+}
+
+func (s *Session) toolDefinition() durable.TaskDefinition {
+	return durable.TaskDefinition{
+		Kind: toolTaskKind, Version: 1, InitialPhase: toolCallPhase, Concurrent: true,
+		Phases: map[string]durable.PhaseFunc{
+			toolCallPhase: s.runToolTask, toolExecutePhase: s.runToolTask, toolParkedPhase: s.runToolTask,
+		},
+		Abort: s.abortToolTask,
+	}
+}
+
+func loadToolTask(ctx context.Context, task *durable.TaskContext) (toolTaskInput, toolCheckpoint, error) {
+	var identity toolTaskIdentity
+	var point toolCheckpoint
+	snapshot := task.Task()
+	if err := json.Unmarshal(snapshot.Input, &identity); err != nil {
+		return toolTaskInput{}, point, err
+	}
+	if len(snapshot.Checkpoint) > 0 {
+		if err := json.Unmarshal(snapshot.Checkpoint, &point); err != nil {
+			return toolTaskInput{}, point, err
+		}
+	}
+	parent, err := task.GetTask(ctx, snapshot.Owner)
+	if err != nil {
+		return toolTaskInput{}, point, err
+	}
+	var turn turnState
+	if err := json.Unmarshal(parent.Checkpoint, &turn); err != nil {
+		return toolTaskInput{}, point, err
+	}
+	if turn.Request.ID != identity.RequestID || identity.Index < 0 || identity.Index >= len(turn.Calls) {
+		return toolTaskInput{}, point, errors.New("tool task does not match its round")
+	}
+	call := turn.Calls[identity.Index]
+	if call.Block.ID != identity.CallID || call.Block.Name != identity.Name {
+		return toolTaskInput{}, point, errors.New("tool task does not match its call")
+	}
+	return toolTaskInput{toolTaskIdentity: identity, Request: turn.Request, Call: call}, point, nil
+}
+
+func (request requestState) toolDeclaration(name string) (declaredTool, bool) {
+	for _, tool := range request.Tools {
+		if tool.Spec.Name == name {
+			return tool, true
+		}
+	}
+	return declaredTool{}, false
+}
+
+func (s *Session) runToolTask(ctx context.Context, task *durable.TaskContext) error {
+	snapshot := task.Task()
+	input, point, err := loadToolTask(ctx, task)
+	if err != nil {
+		return err
+	}
+	pin := s.pinRecoveredTools(input.Request)
+	declared, offered := input.Request.toolDeclaration(input.Name)
+	block := input.Call.Block
+	if input.Call.Error != "" {
+		return s.failToolTask(ctx, task, input, input.Call.Error)
+	}
+	if !offered {
+		return s.failToolTask(ctx, task, input, fmt.Sprintf("tool %q was not declared for this request", block.Name))
+	}
+	if !declared.Resumable {
+		return s.runOrdinaryToolTask(ctx, task, pin, input, false)
+	}
+	binding := pin.bindings[block.Name]
+	if binding.tool == nil {
+		return s.failToolTask(ctx, task, input, fmt.Sprintf("declared implementation of tool %q is unavailable", block.Name))
+	}
+	if snapshot.Phase == toolCallPhase {
+		if err := validateToolJSON(binding.arguments, toolArguments(input.Call)); err != nil {
+			return s.failToolTask(ctx, task, input, fmt.Sprintf("invalid tool arguments: %v", err))
+		}
+	}
+	if snapshot.Phase == toolExecutePhase {
+		if point.Replay != durable.ReplaySafe || binding.declaration.Replay != durable.ReplaySafe {
+			reason := "external outcome unknown after interrupted execution"
+			if point.Wake != nil {
+				reason = withCleanupError(reason, s.cancelToolInvocation(ctx, task, input, point, binding))
+			}
+			return s.failToolTask(ctx, task, input, reason)
+		}
+	} else {
+		point.IntentID = rand.Text()
+		point.Replay = binding.declaration.Replay
+		point.Wake = snapshot.Wake
+		if err := task.RecordIntent(ctx, toolExecutePhase, point); err != nil {
+			return err
+		}
+	}
+	if err := s.startToolProgress(ctx, snapshot.ID, input.RequestID, input.Index); err != nil {
+		return err
+	}
+	s.emit(agent.Event{Type: agent.EventToolExecutionStart, ToolCallID: block.ID, ToolName: block.Name, Block: &block})
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	invocation := s.toolInvocation(ctx, task, input, point)
+	submit := invocation.SubmitChild
+	var admission sync.Mutex
+	accepting := true
+	invocation.SubmitChild = func(ctx context.Context, submission durable.Submission) (durable.TaskID, error) {
+		admission.Lock()
+		defer admission.Unlock()
+		if !accepting {
+			return 0, durable.ErrPhaseEnded
+		}
+		return submit(ctx, submission)
+	}
+	execution, err := callDurableTool(toolExecutionContext(ctx, input.Call), binding.tool.(durabletool.DurableTool).ExecuteDurable, invocation)
+	admission.Lock()
+	accepting = false
+	admission.Unlock()
+	if execution.Park != nil && execution.Result == nil && err == nil {
+		// A cancel mark can win before this new checkpoint is committed.
+		// Cleanup receives the checkpoint returned by this invocation.
+		parkErr := s.parkTool(ctx, task, input, point.IntentID, *execution.Park)
+		if errors.Is(parkErr, durable.ErrTaskCanceled) || errors.Is(context.Cause(ctx), durable.ErrTaskCanceled) {
+			point.Park = execution.Park.Checkpoint
+			cleanupErr := s.cancelToolInvocation(task.ShutdownContext(), task, input, point, binding)
+			// The abort handler still owns settlement. Keep a local marker so
+			// it does not clean up the earlier park a second time in this process.
+			if task.ShutdownContext().Err() == nil {
+				s.rememberToolCleanup(snapshot.ID, cleanupErr)
+			}
+			return durable.ErrTaskCanceled
+		}
+		if parkErr == nil {
+			return nil
+		}
+		var invalid invalidToolPark
+		if errors.As(parkErr, &invalid) || errors.Is(parkErr, durable.ErrInvalidSleep) {
+			return s.failToolTask(ctx, task, input, invalid.Error())
+		}
+		return parkErr
+	}
+	if err == nil && execution.Result != nil && execution.Park == nil {
+		result, diagnostic := validateToolResult(binding, *execution.Result)
+		receipt := toolTaskResult{Result: result, Diagnostic: diagnostic}
+		err := task.CompleteTool(receipt, func(tx *durable.Tx) error {
+			return setToolProgressStatus(tx, input.RequestID, input.Index, ToolDone)
+		})
+		if err == nil {
+			s.emitToolTaskEnd(input, result)
+		}
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err != nil {
+		return s.failToolTask(ctx, task, input, err.Error())
+	}
+	return s.failToolTask(ctx, task, input, "tool must return exactly one result or park")
+}
+
+func callDurableTool(ctx context.Context, run func(context.Context, durabletool.ToolInvocation) (durabletool.ToolExecution, error), invocation durabletool.ToolInvocation) (result durabletool.ToolExecution, err error) {
+	defer func() {
+		if value := recover(); value != nil {
+			err = fmt.Errorf("tool panicked: %v", value)
+		}
+	}()
+	return run(ctx, invocation)
+}
+
+func (s *Session) toolInvocation(ctx context.Context, task *durable.TaskContext, input toolTaskInput, point toolCheckpoint) durabletool.ToolInvocation {
+	block := input.Call.Block
+	return durabletool.ToolInvocation{
+		TaskID: task.Task().ID, CallID: block.ID, IntentID: point.IntentID,
+		Arguments: bytes.Clone(toolArguments(input.Call)), Checkpoint: bytes.Clone(point.Park), Wake: cloneToolWake(point.Wake),
+		Progress: func(update string) {
+			s.reportToolProgress(ctx, input.RequestID, input.Index, block, update)
+		},
+		SubmitChild: func(ctx context.Context, submission durable.Submission) (durable.TaskID, error) {
+			var id durable.TaskID
+			err := task.Commit(ctx, func(tx *durable.Tx) error {
+				if submission.Kind == generationKind || submission.Kind == toolTaskKind {
+					return errors.New("session task kinds are reserved")
+				}
+				var err error
+				id, err = tx.Child(submission)
+				return err
+			})
+			return id, err
+		},
+	}
+}
+
+func cloneToolWake(wake *durable.Wake) *durable.Wake {
+	if wake == nil {
+		return nil
+	}
+	cloned := *wake
+	cloned.Value = bytes.Clone(wake.Value)
+	cloned.Children = slices.Clone(wake.Children)
+	cloned.Tasks = slices.Clone(wake.Tasks)
+	return &cloned
+}
+
+type invalidToolPark struct{ reason string }
+
+func (err invalidToolPark) Error() string { return "invalid_park: " + err.reason }
+
+func (s *Session) parkTool(ctx context.Context, task *durable.TaskContext, input toolTaskInput, intentID string, park durabletool.ToolPark) error {
+	sleep := !park.Until.IsZero() || len(park.Signals) > 0
+	wait := park.On != nil
+	if sleep == wait || (sleep && park.Policy != "") {
+		return invalidToolPark{"specify a deadline or signals, or owned tasks"}
+	}
+	if len(park.Checkpoint) > 0 && !json.Valid(park.Checkpoint) {
+		return invalidToolPark{"checkpoint must be JSON"}
+	}
+	point := toolCheckpoint{IntentID: intentID, Park: park.Checkpoint}
+	if sleep {
+		return task.Commit(ctx, func(tx *durable.Tx) error {
+			if err := setToolProgressStatus(tx, input.RequestID, input.Index, ToolSleeping); err != nil {
+				return err
+			}
+			return tx.Sleep(toolParkedPhase, point, park.Until, park.Signals...)
+		})
+	}
+	policy := park.Policy
+	switch policy {
+	case "":
+		policy = durable.WaitAllSettled
+	case durable.WaitAllSettled, durable.WaitAny, durable.WaitFailFast:
+	default:
+		return invalidToolPark{fmt.Sprintf("unknown wait policy %q", policy)}
+	}
+	return task.Commit(ctx, func(tx *durable.Tx) error {
+		for _, id := range park.On {
+			child, err := tx.GetTask(id)
+			if errors.Is(err, durable.ErrNotFound) || (err == nil && child.Owner != task.Task().ID) {
+				return invalidToolPark{fmt.Sprintf("task %d is not an owned child", id)}
+			}
+			if err != nil {
+				return err
+			}
+		}
+		if err := setToolProgressStatus(tx, input.RequestID, input.Index, ToolWaiting); err != nil {
+			return err
+		}
+		return tx.WaitTasks(toolParkedPhase, point, policy, park.On...)
+	})
+}
+
+func (s *Session) abortToolTask(ctx context.Context, task *durable.TaskContext) error {
+	snapshot := task.Task()
+	input, point, err := loadToolTask(ctx, task)
+	if err != nil {
+		return err
+	}
+	pin := s.pinRecoveredTools(input.Request)
+	declared, offered := input.Request.toolDeclaration(input.Name)
+	if offered && !declared.Resumable && input.Call.Error == "" {
+		return s.runOrdinaryToolTask(ctx, task, pin, input, true)
+	}
+	reason := "tool call aborted"
+	if !offered {
+		reason = fmt.Sprintf("tool %q was not declared for this request", input.Call.Block.Name)
+	} else if cleanupErr, done := s.takeToolCleanup(snapshot.ID); done {
+		reason = withCleanupError(reason, cleanupErr)
+	} else if snapshot.Phase == toolParkedPhase || point.Wake != nil {
+		reason = withCleanupError(reason, s.cancelToolInvocation(ctx, task, input, point, pin.bindings[input.Call.Block.Name]))
+	}
+	result := durabletool.ToolResult{IsError: true, Output: toolError(input.Call.Block.ID, reason).Content}
+	return s.settleToolTask(ctx, task, input, result, durable.Canceled)
+}
+
+func (s *Session) cancelToolInvocation(ctx context.Context, task *durable.TaskContext, input toolTaskInput, point toolCheckpoint, binding toolBinding) error {
+	if binding.tool == nil {
+		return errors.New("declared tool implementation is unavailable")
+	}
+	canceler, ok := binding.tool.(durabletool.ToolCanceler)
+	if !ok {
+		return nil
+	}
+	point.Wake = nil
+	invocation := s.toolInvocation(ctx, task, input, point)
+	invocation.SubmitChild = nil
+	_, err := callDurableTool(agent.WithToolCallID(ctx, invocation.CallID), func(ctx context.Context, invocation durabletool.ToolInvocation) (durabletool.ToolExecution, error) {
+		return durabletool.ToolExecution{}, canceler.CancelDurable(ctx, invocation)
+	}, invocation)
+	return err
+}
+
+func (s *Session) rememberToolCleanup(id durable.TaskID, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.toolCleanup == nil {
+		s.toolCleanup = make(map[durable.TaskID]error)
+	}
+	s.toolCleanup[id] = err
+}
+
+func (s *Session) takeToolCleanup(id durable.TaskID) (error, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	err, ok := s.toolCleanup[id]
+	delete(s.toolCleanup, id)
+	return err, ok
+}
+
+func withCleanupError(reason string, err error) string {
+	if err != nil {
+		return fmt.Sprintf("%s (tool cancel: %v)", reason, err)
+	}
+	return reason
+}
+
+func (s *Session) runOrdinaryToolTask(ctx context.Context, task *durable.TaskContext, pin *pinnedTools, input toolTaskInput, abort bool) error {
+	block := input.Call.Block
+	toolCtx := ctx
+	if abort {
+		var cancel context.CancelFunc
+		toolCtx, cancel = context.WithCancel(ctx)
+		cancel()
+	} else {
+		s.emit(agent.Event{Type: agent.EventToolExecutionStart, ToolCallID: block.ID, ToolName: block.Name, Block: &block})
+	}
+	var message agent.Message
+	err := task.ToolGroup(func(group *durable.ToolGroup) error {
+		turn := turnState{Request: input.Request, Calls: []agent.ModelToolCall{input.Call}}
+		var err error
+		message, err = s.executeTool(toolCtx, task.Task().ID, group, pin, turn, 0, input.Index)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	status := durable.Completed
+	if abort {
+		status = durable.Canceled
+	}
+	return s.settleToolTask(ctx, task, input, durabletool.ToolResult{Output: message.Content, IsError: message.IsError}, status)
+}
+
+func (s *Session) failToolTask(ctx context.Context, task *durable.TaskContext, input toolTaskInput, reason string) error {
+	result := durabletool.ToolResult{Output: toolError(input.Call.Block.ID, reason).Content, IsError: true}
+	return s.settleToolTask(ctx, task, input, result, durable.Failed)
+}
+
+type toolTaskResult struct {
+	Result     durabletool.ToolResult `json:"result"`
+	Diagnostic string                 `json:"diagnostic,omitempty"`
+}
+
+func (s *Session) settleToolTask(ctx context.Context, task *durable.TaskContext, input toolTaskInput, result durabletool.ToolResult, status durable.TaskStatus) error {
+	receipt := toolTaskResult{Result: result}
+	err := task.Commit(ctx, func(tx *durable.Tx) error {
+		if err := setToolProgressStatus(tx, input.RequestID, input.Index, ToolDone); err != nil {
+			return err
+		}
+		switch status {
+		case durable.Failed:
+			return tx.Fail(result.Output[0].Text, receipt)
+		case durable.Canceled:
+			return tx.Abort(receipt)
+		default:
+			return tx.Complete(receipt)
+		}
+	})
+	if err == nil {
+		s.emitToolTaskEnd(input, result)
+	}
+	return err
+}
+
+func (s *Session) emitToolTaskEnd(input toolTaskInput, result durabletool.ToolResult) {
+	message := toolResultMessage(input.Call.Block.ID, result)
+	entry := session.MessageEntry(message)
+	entry.ID = toolEntryID(input.Request, input.Index)
+	s.emit(entry.ToolEndEvent(input.Call.Block.Name))
+}
+
+func toolResultMessage(callID string, result durabletool.ToolResult) agent.Message {
+	return agent.Message{Role: "tool", ToolCallID: callID, Content: result.Output, IsError: result.IsError}
+}
+
+func resolveToolSchema(raw json.RawMessage) (*jsonschema.Resolved, error) {
+	var schema jsonschema.Schema
+	if err := json.Unmarshal(raw, &schema); err != nil {
+		return nil, err
+	}
+	return schema.Resolve(nil)
+}
+
+func validateToolJSON(schema *jsonschema.Resolved, raw json.RawMessage) error {
+	var value any
+	if !json.Valid(raw) {
+		return errors.New("value must be JSON")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	if err := decoder.Decode(&value); err != nil {
+		return err
+	}
+	return schema.Validate(value)
+}
+
+func validateToolResult(binding toolBinding, result durabletool.ToolResult) (durabletool.ToolResult, string) {
+	var err error
+	switch {
+	case len(result.StructuredOutput) == 0 && binding.output != nil && !result.IsError:
+		err = errors.New("the declared structured output is missing")
+	case len(result.StructuredOutput) > 0 && binding.output == nil:
+		err = errors.New("tool returned structured output without a schema")
+	case len(result.StructuredOutput) > 0:
+		err = validateToolJSON(binding.output, result.StructuredOutput)
+	}
+	if len(result.Details) > 0 && !json.Valid(result.Details) {
+		result.Details = nil
+	}
+	if err != nil {
+		result.StructuredOutput = nil
+		return result, "invalid_structured_output: " + err.Error()
+	}
+	return result, ""
+}

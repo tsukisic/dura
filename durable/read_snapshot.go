@@ -1,0 +1,62 @@
+package durable
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"net/url"
+	"path/filepath"
+)
+
+// ReadSnapshot reads committed global documents in one read-only transaction.
+// It neither starts the scheduler nor acquires the runtime ownership lock.
+func ReadSnapshot(ctx context.Context, path string, read func(func(DocumentDefinition) (Document, error)) error) (err error) {
+	if path == "" {
+		return errors.New("durable: a database file path is required")
+	}
+	path, err = databasePath(path)
+	if err != nil {
+		return err
+	}
+	dsn := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: "mode=ro&_pragma=busy_timeout%28200%29"}
+	db, err := sql.Open("sqlite", dsn.String())
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, db.Close()) }()
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var version int
+	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return err
+	}
+	if version < 1 || version > schemaVersion {
+		return fmt.Errorf("durable: unsupported schema version %d", version)
+	}
+	return read(func(def DocumentDefinition) (Document, error) {
+		if err := def.validate(); err != nil {
+			return Document{}, err
+		}
+		var doc Document
+		var err error
+		if version <= 2 {
+			doc.Key = def.Key
+			err = tx.QueryRowContext(ctx, `SELECT revision, version, value FROM documents
+				WHERE key = ? ORDER BY revision DESC LIMIT 1`, def.Key).Scan(&doc.Revision, &doc.Version, &doc.Value)
+			doc.StoredVersion = doc.Version
+			if errors.Is(err, sql.ErrNoRows) {
+				err = ErrNotFound
+			}
+		} else {
+			doc, err = scanDocument(tx.QueryRowContext(ctx, currentDocument, 0, def.Key))
+		}
+		if err != nil {
+			return Document{}, err
+		}
+		return def.materialize(doc)
+	})
+}
