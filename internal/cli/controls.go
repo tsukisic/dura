@@ -367,15 +367,15 @@ func (c *commandSet) ExpandPromptInput(text string) (string, bool) {
 	c.mu.RLock()
 	res := c.res
 	c.mu.RUnlock()
-	if expanded, ok := res.ExpandPrompt(text); ok {
-		return expanded, true
-	}
 	if skill, ok := strings.CutPrefix(name, "skill:"); ok {
 		for _, item := range res.Skills {
 			if item.Name == skill {
-				return item.Content + "\n\n" + args, true
+				return item.Render(args), true
 			}
 		}
+	}
+	if expanded, ok := res.ExpandPrompt(text); ok {
+		return expanded, true
 	}
 	return text, false
 }

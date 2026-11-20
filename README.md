@@ -58,6 +58,19 @@ git diff | ./gopi -p '总结改动'
 
 `GOPI_HOME` 指定用户配置和默认会话的根目录，默认取用户主目录下的 `.gopi`。会话按工作目录分组。项目的 `.gopi` 可包含设置、MCP 服务、提示模板、技能、主题和扩展。用 `gopi --trust yes` 为当前目录保存信任决定，用 `gopi --trust no` 撤销。项目上下文从目录层级内的指令文件读取。
 
+### 工作区信任、系统提示词和技能
+
+进入交互界面后，`/trust` 显示当前目录、最近一次保存的决定（含继承来源），以及本次会话实际采用的信任状态。可以选择信任当前目录、信任父目录或不信任。保存后用 `/reload` 在当前会话应用变更。
+
+| 用途 | 配置位置或入口 |
+| --- | --- |
+| 替换内建编码提示词 | 个人配置根目录的 `SYSTEM.md`，或可信项目的 `.gopi/SYSTEM.md`。项目文件优先，本次启动还可用 `--system-prompt` 覆盖。 |
+| 追加固定指令 | 对应目录的 `APPEND_SYSTEM.md`。可信项目的同名文件优先，`--append-system-prompt` 继续追加。 |
+| 项目开发约定 | 从目录层级读取 `AGENTS.md` 等项目指令。用 `--no-context-files` 跳过。 |
+| 自动发现个人技能 | 个人配置根目录的 `skills/`、操作系统用户主目录的 `.agents/skills/`。 |
+| 自动发现项目技能 | 信任后的项目 `.gopi/skills/` 和沿祖先查找的 `.agents/skills/`。Git 仓库以最近的仓库根为查找边界。 |
+| 查看和开闭技能 | 在 `/settings → Skills` 按路径查看、切换单项。单独关闭 `Skill command autocomplete` 会隐藏建议，已启用的技能仍可手动输入 `/skill:名称` 调用。 |
+
 `--session` 接受文件路径、完整 ID 或唯一 ID 前缀。ID 先匹配当前项目。其他项目的会话需要终端确认后复制到当前项目，脚本可直接用 `--fork ID`。传入 `./new.jsonl` 或 `./new.sqlite` 可创建显式路径的会话。
 
 `-v` 显示构建版本。`--offline` 或 `GOPI_OFFLINE=1` 保留本地 stdio MCP，跳过自动 HTTP MCP 连接、网关目录发现和包更新。模型请求仍可访问配置的服务。

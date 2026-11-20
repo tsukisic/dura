@@ -16,7 +16,6 @@ import (
 	"unicode"
 
 	"github.com/tsukisic/gopi/mcptools"
-	"github.com/tsukisic/gopi/resources"
 )
 
 const mcpUsage = `Usage: gopi mcp <command>
@@ -33,13 +32,13 @@ func mcpCommand(ctx context.Context, args []string, cwd, home string, out io.Wri
 	if len(args) == 0 || args[0] != "mcp" {
 		return false, nil
 	}
-	_, err := runMCPCommand(ctx, args[1:], cwd, home, out)
+	_, err := runMCPCommand(ctx, args[1:], cwd, home, trustUnresolved, out)
 	return true, err
 }
 
 // mcpSlash runs the same command grammar using a raw slash-command argument
 // string. On a successful change in the active scope it calls reload.
-func mcpSlash(ctx context.Context, args, cwd, home string, out io.Writer, reload func(context.Context) error) error {
+func mcpSlash(ctx context.Context, args, cwd, home string, trusted bool, out io.Writer, reload func(context.Context) error) error {
 	fields, err := splitMCPArgs(args)
 	if err != nil {
 		return err
@@ -50,7 +49,7 @@ func mcpSlash(ctx context.Context, args, cwd, home string, out io.Writer, reload
 		}
 		return nil
 	}
-	changed, err := runMCPCommand(ctx, fields, cwd, home, out)
+	changed, err := runMCPCommand(ctx, fields, cwd, home, trustState(trusted), out)
 	if !changed || reload == nil {
 		return err
 	}
@@ -66,7 +65,7 @@ type mcpArguments struct {
 	headers     map[string]string
 }
 
-func runMCPCommand(ctx context.Context, args []string, cwd, home string, out io.Writer) (changed bool, err error) {
+func runMCPCommand(ctx context.Context, args []string, cwd, home string, trust projectTrust, out io.Writer) (changed bool, err error) {
 	action := "list"
 	if len(args) != 0 {
 		action, args = args[0], args[1:]
@@ -92,10 +91,13 @@ func runMCPCommand(ctx context.Context, args []string, cwd, home string, out io.
 	if len(parsed.operands) != wantOperands {
 		return false, fmt.Errorf("invalid operands for mcp %s\n%s", action, mcpUsage)
 	}
-	trusted, _, err := resources.LookupTrust(cwd, home)
-	if err != nil {
-		return false, err
+	if trust == trustUnresolved {
+		trust, _, err = (options{}).resolveProjectTrust(cwd, home)
+		if err != nil {
+			return false, err
+		}
 	}
+	trusted := trust == trustAllowed
 	editor := mcptools.ConfigEditor{CWD: cwd, Home: home, Trusted: trusted}
 	if action == "list" {
 		list, err := editor.List(ctx, parsed.local)

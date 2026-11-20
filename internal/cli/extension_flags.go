@@ -214,4 +214,3 @@ func (o options) frontendMode(in, out *os.File) string {
 	}
 	return mode
 }
-

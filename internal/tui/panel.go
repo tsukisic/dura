@@ -14,6 +14,7 @@ import (
 
 type panel struct {
 	title      string
+	details    []string
 	items      []panelItem
 	index      int
 	offset     int
@@ -47,10 +48,11 @@ func (p *panel) setHeight(height int) {
 }
 
 func (p *panel) headingHeight() int {
+	height := 1 + len(p.details)
 	if p.input != nil && !p.anchored {
-		return 2
+		height++
 	}
-	return 1
+	return height
 }
 
 func (p *panel) move(delta int) {
@@ -63,6 +65,12 @@ func (p *panel) render(width, height int, colors palette) string {
 		return ""
 	}
 	lines := []string{clipLine(colors.heading.Render(p.title), width)}
+	for _, detail := range p.details {
+		if len(lines) == height {
+			return strings.Join(lines, "\n")
+		}
+		lines = append(lines, clipLine(colors.muted.Render(detail), width))
+	}
 	if p.input != nil && !p.anchored && height > 1 {
 		lines = append(lines, clipLine(p.input.View(), width))
 	}
@@ -106,7 +114,7 @@ func (p *panel) hint() string {
 	case p.title == "Theme":
 		return "↑/↓ navigate  Enter choose  Esc back"
 	case p.title == "Settings":
-		return "↑/↓ navigate  Enter toggle  Esc back"
+		return "↑/↓ navigate  Enter change  Esc back"
 	default:
 		return "↑/↓ scroll  Esc back"
 	}
@@ -269,12 +277,12 @@ func (m *model) showHelp() {
 
 func (m *model) showSettings() {
 	p := &panel{title: "Settings"}
+	m.addSkillSettings(p)
+	m.addBasicSettings(p)
 	for _, option := range []struct {
 		name  string
 		value *bool
 	}{
-		{"Tool details", &m.tools},
-		{"Thinking", &m.thinking},
 		{"Follow new output", &m.following},
 	} {
 		p.items = append(p.items, panelItem{
@@ -286,13 +294,6 @@ func (m *model) showSettings() {
 				return nil
 			},
 		})
-	}
-	if len(m.themes) > 0 {
-		label := "Theme  Configured theme"
-		if m.theme != "" {
-			label = "Theme  " + singleLine(m.theme)
-		}
-		p.items = append(p.items, panelItem{label: label, action: func() tea.Cmd { m.showThemes(); return nil }})
 	}
 	m.openPanel(p)
 }

@@ -15,10 +15,14 @@ func (o options) extensionResources(base *resources.Resources, declarations []ex
 	res.Skills, res.Prompts, res.Themes = slices.Clone(base.Skills), slices.Clone(base.Prompts), slices.Clone(base.Themes)
 	for _, d := range declarations {
 		if !o.noSkills {
-			err := addExtensionFiles(base.CWD, d.Source, "skills", d.SkillPaths, &res.Skills,
+			var skills []resources.Skill
+			err := addExtensionFiles(base.CWD, d.Source, "skills", d.SkillPaths, &skills,
 				func(r *resources.Resources) []resources.Skill { return r.Skills },
 				func(v resources.Skill) (string, string) { return v.Name, v.Path })
 			if err != nil {
+				return nil, err
+			}
+			if err := res.AddExtensionSkills(d.Source, skills); err != nil {
 				return nil, err
 			}
 		}

@@ -24,7 +24,7 @@ func TestRPCSlashPromptLifecycle(t *testing.T) {
 				defer cancel()
 				wantPrompt := "Review patch"
 				if outcome == "skill" {
-					wantPrompt = "Review a diff\n\npatch"
+					wantPrompt = "<skill name=\"diff\" location=\"/fixture/diff/SKILL.md\">\nReferences are relative to /fixture/diff.\n\nReview a diff\n</skill>\n\npatch"
 				}
 				calls := 0
 				streaming := make(chan struct{})
@@ -51,7 +51,7 @@ func TestRPCSlashPromptLifecycle(t *testing.T) {
 				defer w.Close()
 				cmds := &commandSet{session: w, res: &resources.Resources{
 					Prompts: []resources.Prompt{{Name: "review", Content: "Review $1"}},
-					Skills:  []resources.Skill{{Name: "diff", Content: "Review a diff"}},
+					Skills:  []resources.Skill{{Name: "diff", Path: "/fixture/diff/SKILL.md", Content: "Review a diff"}},
 				}}
 				in, commands := io.Pipe()
 				events, out := io.Pipe()

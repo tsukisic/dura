@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/gopi/internal/preferences"
 	"github.com/tsukisic/gopi/provider"
 	"github.com/tsukisic/gopi/resources"
 	"github.com/tsukisic/gopi/sdk"
@@ -25,6 +26,9 @@ type commandSet struct {
 	scopedModels      []provider.Model
 	memorySessionName string
 	theme             string
+	preferences       preferences.Values
+	themeExplicit     bool
+	tuiModeExplicit   bool
 	keys              map[string]string
 	routes            *modelRoutes
 	session           *workspace.Workspace
@@ -32,6 +36,8 @@ type commandSet struct {
 	mu                sync.RWMutex
 	res               *resources.Resources
 	reload            func(context.Context) error
+	saveTrust         func(string) (string, error)
+	projectTrusted    bool
 	external          sdk.Commands
 	mcpStatus         func() string
 	ui                *sdk.UI
@@ -187,7 +193,7 @@ func (c *commandSet) Run(ctx context.Context, name, args string) (string, error)
 	case "mcp":
 		if args != "" {
 			var text strings.Builder
-			err := mcpSlash(ctx, args, res.CWD, res.Home, &text, c.reload)
+			err := mcpSlash(ctx, args, res.CWD, res.Home, res.Trusted, &text, c.reload)
 			return text.String(), err
 		}
 		if status == nil {
@@ -204,18 +210,22 @@ func (c *commandSet) Run(ctx context.Context, name, args string) (string, error)
 		err := writeTranscript(dst, c.session)
 		return dst, err
 	case "trust":
-		switch args {
-		case "yes", "no":
-			err := resources.SetTrust(res.CWD, res.Home, args == "yes")
-			if err != nil {
-				return "", err
-			}
-			return "Saved project trust. Use /reload to apply it.", nil
-		case "":
-			return fmt.Sprintf("%s trusted=%t (use /trust yes or /trust no)", res.CWD, res.Trusted), nil
-		default:
-			return "", errors.New("usage: /trust [yes|no]")
+		if args != "" {
+			return c.saveTrust(args)
 		}
+		cwd, saved, trusted, err := c.ProjectTrust()
+		if err != nil {
+			return "", err
+		}
+		decision := "none"
+		if saved != nil {
+			label := "untrusted"
+			if saved.Trusted {
+				label = "trusted"
+			}
+			decision = fmt.Sprintf("%s (%s)", label, saved.Path)
+		}
+		return fmt.Sprintf("%s trusted=%t (saved: %s; use /trust yes, /trust parent, or /trust no)", cwd, trusted, decision), nil
 	case "reload":
 		if err := c.reload(ctx); err != nil {
 			return "", err

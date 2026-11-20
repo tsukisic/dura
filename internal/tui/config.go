@@ -11,6 +11,7 @@ import (
 	"charm.land/bubbles/v2/textarea"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/tsukisic/gopi/internal/preferences"
 )
 
 type palette struct {
@@ -102,7 +103,9 @@ func (m *model) loadConfig() {
 			maps.Copy(m.bindings, bindings.Keybindings())
 		}
 	}
-	if _, found := m.themes[m.theme]; !found {
+	if host := m.preferenceHost(); host != nil {
+		m.theme = host.Preferences().Theme
+	} else if _, found := m.themes[m.theme]; !found {
 		m.theme = ""
 	}
 	m.applyTheme()
@@ -128,8 +131,8 @@ func (m *model) resolveTheme() map[string]string {
 		}
 	}
 	selected := m.defaultColors
-	if m.theme != "" {
-		selected = m.themes[m.theme]
+	if theme, found := m.themes[m.theme]; found && m.theme != preferences.DefaultTheme {
+		selected = theme
 	}
 	maps.Copy(colors, selected)
 	return colors
@@ -253,27 +256,43 @@ func (m *model) bindKeys() {
 	}
 }
 
-func (m *model) showThemes() {
-	p := &panel{title: "Theme"}
+func (m *model) showThemes(back func(), save func(string) bool) {
+	p := &panel{title: "Theme", back: back}
 	choose := func(name string) panelItem {
 		label := name
 		if label == "" {
-			label = "Configured theme"
+			label = "Default"
+			if save == nil {
+				label = "Configured theme"
+			}
 		}
-		if name == m.theme {
+		if name == m.theme || name == "" && m.theme == preferences.DefaultTheme {
 			label += " [current]"
 			p.index = len(p.items)
 		}
 		return panelItem{label: label, action: func() tea.Cmd {
-			m.theme = name
-			m.applyTheme()
-			m.showSettings()
+			if save != nil {
+				selected := name
+				if selected == "" {
+					selected = preferences.DefaultTheme
+				}
+				if !save(selected) {
+					return nil
+				}
+				m.loadConfig()
+			} else {
+				m.theme = name
+				m.applyTheme()
+			}
+			back()
 			return nil
 		}}
 	}
 	p.items = append(p.items, choose(""))
 	for _, name := range slices.Sorted(maps.Keys(m.themes)) {
-		p.items = append(p.items, choose(name))
+		if save == nil || name != preferences.DefaultTheme {
+			p.items = append(p.items, choose(name))
+		}
 	}
 	m.openPanel(p)
 }

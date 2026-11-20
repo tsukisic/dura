@@ -37,8 +37,11 @@ func (o *options) resourceFlags(f *flag.FlagSet) {
 		return nil
 	})
 	f.BoolVar(&o.noContext, "no-context-files", false, "omit project instruction files")
+	f.BoolVar(&o.noContext, "nc", false, "omit project instruction files")
 	f.BoolVar(&o.noSkills, "no-skills", false, "skip discovered skills")
+	f.BoolVar(&o.noSkills, "ns", false, "skip discovered skills")
 	f.BoolVar(&o.noPrompts, "no-prompt-templates", false, "skip discovered prompt templates")
+	f.BoolVar(&o.noPrompts, "np", false, "skip discovered prompt templates")
 	f.BoolVar(&o.noThemes, "no-themes", false, "skip discovered themes")
 	f.BoolVar(&o.noBuiltins, "no-builtin-tools", false, "disable built-in coding tools")
 	f.BoolVar(&o.approve, "approve", false, "trust project resources for this invocation")
@@ -57,7 +60,7 @@ func promptText(text string) (string, error) {
 		return text, nil
 	}
 	data, err := os.ReadFile(text)
-	return string(data), err
+	return strings.TrimPrefix(string(data), "\ufeff"), err
 }
 
 func (o options) loadResources(cwd, home string) (*resources.Resources, error) {
@@ -65,15 +68,9 @@ func (o options) loadResources(cwd, home string) (*resources.Resources, error) {
 	if err != nil {
 		return nil, err
 	}
-	r, err := resources.Load(cwd, home, trusted)
+	r, err := o.loadResourceInventory(cwd, home, trusted)
 	if err != nil {
 		return nil, err
-	}
-	if o.noContext {
-		r.Context = nil
-	}
-	if o.noSkills {
-		r.Skills = nil
 	}
 	if o.noThemes {
 		r.Themes = nil
@@ -100,14 +97,24 @@ func (o options) loadResources(cwd, home string) (*resources.Resources, error) {
 			return nil, err
 		}
 	}
+	if len(o.appendSystem) != 0 {
+		r.AppendSystem = ""
+	}
 	for _, part := range o.appendSystem {
 		text, err := promptText(part)
 		if err != nil {
 			return nil, err
 		}
-		r.AppendSystem = strings.TrimSpace(r.AppendSystem + "\n\n" + text)
+		if r.AppendSystem != "" {
+			r.AppendSystem += "\n\n"
+		}
+		r.AppendSystem += text
 	}
 	return r, nil
+}
+
+func (o options) loadResourceInventory(cwd, home string, trusted bool) (*resources.Resources, error) {
+	return resources.LoadWithOptions(cwd, home, trusted, resources.LoadOptions{NoContextFiles: o.noContext, NoSkills: o.noSkills})
 }
 
 func (o options) addExtensionPaths(r *resources.Resources) error {

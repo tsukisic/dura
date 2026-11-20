@@ -46,7 +46,7 @@ func (o options) resolveProjectTrust(cwd, home string) (state projectTrust, ask 
 	if saved != nil {
 		return trustState(saved.Trusted), false, nil
 	}
-	hasResources, err := resources.HasProjectResources(cwd)
+	hasResources, err := resources.HasProjectResources(cwd, home)
 	if err != nil {
 		return trustDenied, false, err
 	}
@@ -127,13 +127,13 @@ func (c *commandSet) ProjectTrust() (cwd string, saved *resources.TrustDecision,
 func (h *toolHost) saveTrust(choice string) (string, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	decision, err := saveProjectTrust(h.cwd, h.home, choice)
+	_, err := saveProjectTrust(h.cwd, h.home, choice)
 	if err != nil {
 		return "", err
 	}
 	if h.options.approve || h.options.ignoreProject {
 		return "Saved project trust. The command-line trust override applies until restart.", nil
 	}
-	h.pendingTrust = decision
+	h.pendingTrust = true
 	return "Saved project trust. Use /reload to apply it.", nil
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/codemode"
 	"github.com/tsukisic/gopi/extensions"
+	"github.com/tsukisic/gopi/internal/preferences"
 	"github.com/tsukisic/gopi/mcptools"
 	"github.com/tsukisic/gopi/provider"
 	"github.com/tsukisic/gopi/resources"
@@ -38,10 +39,11 @@ type toolHost struct {
 	updateCtx   context.Context
 	stopUpdates context.CancelFunc
 
-	mu      sync.Mutex
-	current *toolGroup
-	retired sync.WaitGroup
-	closed  bool
+	mu           sync.Mutex
+	current      *toolGroup
+	retired      sync.WaitGroup
+	closed       bool
+	pendingTrust bool
 
 	eventMu         sync.Mutex
 	eventGeneration *extensionGeneration
@@ -56,7 +58,16 @@ func (h *toolHost) reload(ctx context.Context) error {
 	if h.closed {
 		return errors.New("tool host is closed")
 	}
-	base, err := h.options.loadResources(h.cwd, h.home)
+	options := h.options
+	if h.pendingTrust || options.sessionTrust == trustEmpty {
+		options.sessionTrust = trustUnresolved
+	}
+	trust, _, err := options.resolveProjectTrust(h.cwd, h.home)
+	if err != nil {
+		return err
+	}
+	options.sessionTrust = trust
+	base, err := options.loadResources(h.cwd, h.home)
 	if err != nil {
 		return err
 	}
@@ -85,7 +96,11 @@ func (h *toolHost) reload(ctx context.Context) error {
 	if err != nil {
 		return errors.Join(err, generation.host.Close())
 	}
-	return h.install(ctx, base, generation, catalog, modelBase, nil)
+	if err := h.install(ctx, base, generation, catalog, modelBase, nil, trust); err != nil {
+		return err
+	}
+	h.pendingTrust = false
+	return nil
 }
 
 func startExtensionGeneration(ctx context.Context, base *resources.Resources, ui *sdk.UI) (*extensionGeneration, error) {
@@ -134,11 +149,11 @@ func (h *toolHost) update(ctx context.Context, generation *extensionGeneration, 
 	if err != nil {
 		return err
 	}
-	return h.install(ctx, h.current.base, generation, catalog, h.current.modelBase, nil)
+	return h.install(ctx, h.current.base, generation, catalog, h.current.modelBase, nil, h.options.sessionTrust)
 }
 
 // install prepares the replacement before publishing it through the workspace.
-func (h *toolHost) install(ctx context.Context, base *resources.Resources, generation *extensionGeneration, catalog *extensions.Catalog, modelBase, registry *provider.Registry) (err error) {
+func (h *toolHost) install(ctx context.Context, base *resources.Resources, generation *extensionGeneration, catalog *extensions.Catalog, modelBase, registry *provider.Registry, trust projectTrust) (err error) {
 	g := &toolGroup{generation: generation, catalog: catalog, base: base, modelBase: modelBase}
 	if generation != nil {
 		generation.refs.Add(1)
@@ -248,17 +263,37 @@ func (h *toolHost) install(ctx context.Context, base *resources.Resources, gener
 	defer g.mu.Unlock()
 	h.commands.mu.Lock()
 	defer h.commands.mu.Unlock()
+	settings := h.commands.preferences
+	if old == nil || old.base != base {
+		settings, err = h.options.configuredPreferences(res)
+		if err != nil {
+			return err
+		}
+	}
 	theme := h.commands.theme
-	if theme != "" && theme != "default" {
-		if _, ok := res.Theme(theme); !ok {
-			return fmt.Errorf("unknown theme %q", theme)
+	if h.options.themeExplicit || res.ProjectSetting(preferences.Theme) {
+		theme = ""
+	}
+	selectedTheme := theme
+	if h.options.themeExplicit {
+		selectedTheme = settings.Theme
+	}
+	if selectedTheme != "" && selectedTheme != preferences.DefaultTheme {
+		if _, ok := res.Theme(selectedTheme); !ok {
+			if old == nil || !old.base.Trusted || base.Trusted {
+				return fmt.Errorf("unknown theme %q", selectedTheme)
+			}
+			theme = ""
+			if h.options.themeExplicit {
+				settings.Theme = preferences.DefaultTheme
+			}
 		}
 	}
 	if g.warming != nil {
 		g.detachCache = h.target.Subscribe(g.warming.onEvent)
 	}
 	executionProvider := g.hooks.WrapProvider(replacement)
-	system := res.SystemPrompt("You are a coding assistant. Use the available tools to inspect and edit the project, and report the outcome to the user.") + g.discoveryHint
+	system := res.SystemPromptWithReader(defaultCodingPrompt(g.tools), skillReader(g.tools)) + g.discoveryHint
 	h.eventMu.Lock()
 	done, err := h.target.SetExecution(executionProvider, system, g.tools)
 	var turnDone <-chan struct{}
@@ -280,6 +315,8 @@ func (h *toolHost) install(ctx context.Context, base *resources.Resources, gener
 	}
 	// mode was validated before publication.
 	_ = h.target.Controls().SetToolExecution(mode)
+	applyGenerationPreferences(h.target.Controls(), &h.commands.preferences, settings)
+	h.commands.preferences = settings
 	if hasRoutes {
 		routes.registry.live.Store(registry)
 		routes.warming.Store(g.warming)
@@ -320,6 +357,9 @@ func (h *toolHost) install(ctx context.Context, base *resources.Resources, gener
 	}
 	h.commands.keys = keys
 	h.commands.res = res
+	h.commands.theme = theme
+	h.commands.projectTrusted = trust == trustAllowed || trust == trustEmpty
+	h.options.sessionTrust = trust
 	h.commands.external = nil
 	if catalog != nil {
 		h.commands.external = catalog

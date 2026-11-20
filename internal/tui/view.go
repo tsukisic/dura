@@ -53,7 +53,7 @@ func (m *model) layout() {
 	if m.regularScreen && dialog == nil && (m.panel == nil || anchored) {
 		wanted := m.viewport.TotalLineCount()
 		if m.panel == nil && m.completion.available() {
-			wanted = max(wanted, completionRows)
+			wanted = max(wanted, min(m.autocompleteMaxVisible, len(m.completion.items)))
 		}
 		height = min(height, wanted)
 	}
@@ -140,7 +140,7 @@ func (m *model) view() tea.View {
 			body = m.panel.render(m.width, m.viewport.Height(), m.colors)
 		}
 	} else if m.completion.available() {
-		body = m.completion.render(body, m.width, m.viewport.Height(), m.colors)
+		body = m.completion.render(body, m.width, m.viewport.Height(), m.autocompleteMaxVisible, m.colors)
 	}
 	status := m.status()
 	var shortcuts []string

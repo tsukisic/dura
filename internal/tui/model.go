@@ -13,6 +13,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/gopi/internal/preferences"
 	"github.com/tsukisic/gopi/sdk"
 )
 
@@ -36,21 +37,22 @@ type queuedPrompt struct {
 }
 
 type model struct {
-	ctx           context.Context
-	convo         sdk.Conversation
-	inbox         *inbox
-	commands      []sdk.Commands
-	hostCancel    context.CancelFunc
-	bash          *bashRun
-	colors        palette
-	defaultColors map[string]string
-	themes        map[string]map[string]string
-	theme         string
-	bindings      map[string]string
-	actions       map[string]string
-	completion    *completion
-	completing    *completionRun
-	extensionUI   extensionUIState
+	ctx                    context.Context
+	convo                  sdk.Conversation
+	inbox                  *inbox
+	commands               []sdk.Commands
+	hostCancel             context.CancelFunc
+	bash                   *bashRun
+	colors                 palette
+	defaultColors          map[string]string
+	themes                 map[string]map[string]string
+	theme                  string
+	bindings               map[string]string
+	actions                map[string]string
+	completion             *completion
+	completing             *completionRun
+	autocompleteMaxVisible int
+	extensionUI            extensionUIState
 
 	editorRevision  uint64
 	editor          textarea.Model
@@ -116,6 +118,7 @@ func newModel(ctx context.Context, c sdk.Conversation, inbox *inbox, initial []a
 	m := &model{
 		ctx: ctx, convo: c, inbox: inbox, editor: editor, viewport: vp, commands: commands,
 		initial: slices.Clone(initial), following: true, historyIndex: -1,
+		autocompleteMaxVisible: preferences.DefaultAutocompleteMaxVisible,
 	}
 	if c.Busy() {
 		m.activity = "Working"
@@ -124,6 +127,7 @@ func newModel(ctx context.Context, c sdk.Conversation, inbox *inbox, initial []a
 	m.loadHistory()
 	m.loadInputHistory()
 	m.resize(80, 24)
+	m.loadPreferences()
 	m.loadConfig()
 	return m
 }

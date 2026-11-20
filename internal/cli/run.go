@@ -16,6 +16,7 @@ import (
 	"github.com/charmbracelet/x/term"
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/extensions"
+	"github.com/tsukisic/gopi/internal/preferences"
 	"github.com/tsukisic/gopi/resources"
 	"github.com/tsukisic/gopi/rpc"
 	"github.com/tsukisic/gopi/sdk"
@@ -66,16 +67,16 @@ func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer,
 	var extensionUI *sdk.UI
 	var specs []extensions.Flag
 	if loadExtensions {
+		bootstrap.sessionTrust, err = bootstrap.startupTrust(ctx, cwd, home, in, out)
+		if err != nil {
+			return err
+		}
 		mode := bootstrap.frontendMode(in, out)
 		if !bootstrap.listModels && (mode == "tui" || mode == "rpc") {
 			extensionUI = sdk.NewUI()
 			defer extensionUI.Close()
 		}
-		trusted, err := bootstrap.loadingTrust(cwd, home)
-		if err != nil {
-			return err
-		}
-		inventory, err := resources.Load(cwd, home, trusted)
+		inventory, err := bootstrap.loadResourceInventory(cwd, home, bootstrap.sessionTrust == trustAllowed)
 		if err != nil {
 			return err
 		}
@@ -99,6 +100,7 @@ func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer,
 	if err != nil {
 		return err
 	}
+	options.sessionTrust = bootstrap.sessionTrust
 	if options.version {
 		version := "devel"
 		if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" {
@@ -218,7 +220,13 @@ func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer,
 	if !options.compactTokensExplicit {
 		compaction.ModelReserveTokens = 16384
 	}
-	cfg := session.Config{Provider: routes, Controls: session.NewControls(true), Model: model, AutoCompaction: compaction}
+	settings, err := options.configuredPreferences(base)
+	if err != nil {
+		return err
+	}
+	controls := session.NewControls(true)
+	applyGenerationPreferences(controls, nil, settings)
+	cfg := session.Config{Provider: routes, Controls: controls, Model: model, AutoCompaction: compaction}
 	path := source.path
 	if !options.ephemeral && (path == "" || fork) {
 		path, err = options.sessionPath(home, cwd, in, stderr)
@@ -256,7 +264,10 @@ func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer,
 		return err
 	}
 	conversation := cliWorkspace{Workspace: s, routes: routes}
-	commands := &commandSet{session: s, theme: options.selectedTheme, routes: routes, dir: options.sessionDir, ui: extensionUI, interactive: mode == "tui"}
+	commands := &commandSet{
+		session: s, routes: routes, dir: options.sessionDir, ui: extensionUI, interactive: mode == "tui",
+		preferences: settings, themeExplicit: options.themeExplicit, tuiModeExplicit: options.tuiModeExplicit,
+	}
 	if commands.dir == "" {
 		commands.dir = sessionDirectory(home, cwd)
 	}
@@ -274,6 +285,7 @@ func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer,
 		}()
 	}
 	commands.reload = host.reload
+	commands.saveTrust = host.saveTrust
 	defer func() {
 		stopUpdates()
 		routes.warming.Load().stop()
@@ -287,7 +299,7 @@ func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer,
 	}
 	// install owns the prepared generation from here, including failure cleanup.
 	host.mu.Lock()
-	err = host.install(ctx, base, generation, catalog, routes.registry.base, registry)
+	err = host.install(ctx, base, generation, catalog, routes.registry.base, registry, options.sessionTrust)
 	generation = nil
 	startupTools := host.current
 	host.mu.Unlock()
@@ -316,9 +328,10 @@ func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer,
 			if err != nil {
 				return err
 			}
+			commands.expandMessagePrompts(initial)
 		}
 		return tui.RunWithOptions(ctx, conversation, in, out, initial, tui.Options{
-			UI: extensionUI, Regular: options.tuiMode == "regular",
+			UI: extensionUI, Regular: settings.TUIMode == preferences.Regular,
 		}, commands)
 	}
 	if mode == "rpc" {
@@ -341,18 +354,7 @@ func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer,
 			return err
 		}
 	}
-	commands.mu.RLock()
-	currentResources := commands.res
-	commands.mu.RUnlock()
-	for i := range prompts {
-		for j, block := range prompts[i].Content {
-			if block.Type == "text" {
-				if expanded, ok := currentResources.ExpandPrompt(block.Text); ok {
-					prompts[i].Content[j].Text = expanded
-				}
-			}
-		}
-	}
+	commands.expandMessagePrompts(prompts)
 	if mode == "json" {
 		id := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
 		if path == "" {

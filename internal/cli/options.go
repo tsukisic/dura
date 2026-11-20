@@ -27,6 +27,7 @@ type options struct {
 	version                                                    bool
 	offline                                                    bool
 	tuiMode                                                    string
+	tuiModeExplicit, themeExplicit                             bool
 	engineExplicit                                             bool // selected by the executable name or --engine
 	sourceFork, sessionName                                    string
 	compactTokens, keepMessages                                int
@@ -70,7 +71,7 @@ func newOptionsFlagSet(o *options, stderr io.Writer) *flag.FlagSet {
 	f.StringVar(&o.endpoint, "base-url", os.Getenv("GOPI_BASE_URL"), "model API base URL")
 	f.StringVar(&o.model, "model", os.Getenv("GOPI_MODEL"), "model ID sent to the provider")
 	f.StringVar(&o.session, "session", "", "open a session by path or ID prefix")
-	f.StringVar(&o.system, "system-prompt", "", "system instructions")
+	f.StringVar(&o.system, "system-prompt", "", "use system text or a file in place of the default prompt")
 	f.StringVar(&o.toolExecution, "tool-execution", "", "tool batch policy: parallel (default) or sequential")
 	f.StringVar(&o.tools, "tools", "read,write,edit,bash", "comma-separated tool names")
 	f.StringVar(&o.tools, "t", "read,write,edit,bash", "tool selection")
@@ -123,6 +124,12 @@ func parseOptions(args []string, stderr io.Writer, specs []extensions.Flag, laun
 	f.Visit(func(opt *flag.Flag) {
 		if opt.Name == "compact-at" {
 			o.compactTokensExplicit = true
+		}
+		if opt.Name == "tui-mode" {
+			o.tuiModeExplicit = true
+		}
+		if opt.Name == "use-theme" {
+			o.themeExplicit = true
 		}
 		if opt.Name == "engine" {
 			o.engineExplicit = true

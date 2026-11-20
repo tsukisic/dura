@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -27,7 +28,7 @@ func TestMCPShellAndSlashShareConfiguration(t *testing.T) {
 		reloaded++
 		return nil
 	}
-	if err := mcpSlash(ctx, `add -l demo --cwd "./some path" -- local-command "quoted arg" ""`, cwd, home, out, reload); err != nil {
+	if err := mcpSlash(ctx, `add -l demo --cwd "./some path" -- local-command "quoted arg" ""`, cwd, home, false, out, reload); err != nil {
 		t.Fatal(err)
 	}
 	if reloaded != 0 {
@@ -36,11 +37,14 @@ func TestMCPShellAndSlashShareConfiguration(t *testing.T) {
 	if err := resources.SetTrust(cwd, home, true); err != nil {
 		t.Fatal(err)
 	}
-	if err := mcpSlash(ctx, "disable -l demo", cwd, home, out, reload); err != nil {
+	if err := mcpSlash(ctx, "list --local", cwd, home, false, io.Discard, reload); !errors.Is(err, resources.ErrUntrusted) {
+		t.Fatalf("active session denial after saving trust: %v", err)
+	}
+	if err := mcpSlash(ctx, "disable -l demo", cwd, home, true, out, reload); err != nil {
 		t.Fatal(err)
 	}
 	out.Reset()
-	if err := mcpSlash(ctx, "list --json", cwd, home, out, reload); err != nil {
+	if err := mcpSlash(ctx, "list --json", cwd, home, true, out, reload); err != nil {
 		t.Fatal(err)
 	}
 	if reloaded != 1 {
@@ -67,7 +71,7 @@ func TestMCPShellAndSlashShareConfiguration(t *testing.T) {
 	if !bytes.Contains(out.Bytes(), []byte(`"state": "disabled"`)) {
 		t.Fatalf("list output = %s", out)
 	}
-	if err := mcpSlash(ctx, `add broken -- "unclosed`, cwd, home, out, reload); err == nil {
+	if err := mcpSlash(ctx, `add broken -- "unclosed`, cwd, home, true, out, reload); err == nil {
 		t.Fatal("malformed quoted argument was accepted")
 	}
 }

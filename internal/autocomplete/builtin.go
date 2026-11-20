@@ -74,7 +74,11 @@ func slashCommands(prefix string, convo sdk.Conversation, commands []sdk.Command
 		}); ok {
 			add("model")
 		}
-		add(host.Names()...)
+		if commands, ok := host.(interface{ AutocompleteNames() []string }); ok {
+			add(commands.AutocompleteNames()...)
+		} else {
+			add(host.Names()...)
+		}
 	}
 	names := slices.Sorted(maps.Keys(matching))
 	items := make([]sdk.UIAutocompleteItem, 0, len(names))

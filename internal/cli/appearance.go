@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/tsukisic/gopi/internal/preferences"
 	"github.com/tsukisic/gopi/resources"
 )
 
@@ -24,6 +25,9 @@ func (c *commandSet) ThemeNames() []string {
 func (c *commandSet) SetTheme(name string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if source := c.preferenceOverride(preferences.Theme); source != "" {
+		return fmt.Errorf("theme is set by %s", source)
+	}
 	if _, ok := c.res.Theme(name); name != "default" && !ok {
 		return fmt.Errorf("unknown theme %q", name)
 	}
@@ -34,11 +38,28 @@ func (c *commandSet) SetTheme(name string) error {
 func (c *commandSet) ThemeColors() map[string]string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	theme, ok := c.res.Theme(c.theme)
+	name := c.themeName()
+	if name == preferences.DefaultTheme {
+		return nil
+	}
+	theme, ok := c.res.Theme(name)
 	if !ok {
 		return nil
 	}
 	return resolvedColors(theme)
+}
+
+func (c *commandSet) themeName() string {
+	name := c.theme
+	if name == "" {
+		name = c.preferences.Theme
+	}
+	if name != preferences.DefaultTheme {
+		if theme, ok := c.res.Theme(name); ok {
+			return theme.Name
+		}
+	}
+	return preferences.DefaultTheme
 }
 
 func (c *commandSet) Themes() map[string]map[string]string {

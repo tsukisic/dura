@@ -37,8 +37,6 @@ type completionDone struct {
 
 type extensionAutocompleteReset struct{ scope string }
 
-const completionRows = 6
-
 func (m *model) completingSlash() bool {
 	_, slash := autocomplete.SlashPrefix(m.editor.Value())
 	return slash
@@ -221,8 +219,8 @@ func (m *model) runCompletedSlash(value, text string) (tea.Cmd, bool) {
 	return m.runSlash(value, name, "", commands)
 }
 
-func (c *completion) render(body string, width, height int, colors palette) string {
-	count := min(height, completionRows, len(c.items))
+func (c *completion) render(body string, width, height, maxVisible int, colors palette) string {
+	count := min(height, maxVisible, len(c.items))
 	if count <= 0 {
 		return body
 	}

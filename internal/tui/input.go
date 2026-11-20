@@ -209,6 +209,12 @@ func (m *model) runSlash(text, name, args string, commands sdk.Commands) (tea.Cm
 		} else {
 			m.acceptInput(text)
 		}
+		if name == "trust" && args == "" {
+			if host, ok := commands.(projectTrustHost); ok {
+				m.showProjectTrust(commands, host)
+				return nil, true
+			}
+		}
 		return m.runHost(commands, name, args, ""), true
 	}
 	cmd, handled := m.command(name, args)
@@ -387,6 +393,9 @@ func (m *model) hostResult(result hostDone) {
 		return
 	}
 	if result.name == "reload" || result.name == "mcp" {
+		m.loadPreferences()
+	}
+	if result.name == "reload" || result.name == "mcp" || result.name == "theme" {
 		m.loadConfig()
 	}
 	if result.previousPath != m.conversationPath() || result.name == "new" && m.conversationPath() == "" {

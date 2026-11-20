@@ -86,7 +86,7 @@ func TestLiveExtensionCatalogAcrossEngines(t *testing.T) {
 			go func() {
 				defer output.Close()
 				done <- Run(ctx, []string{"--mode", "rpc", "--engine", engine, "--no-session", "--no-approve",
-					"--no-builtin-tools", "--extension", manifest, "--model", "virtual-demo",
+					"--extension", manifest, "--model", "virtual-demo",
 					"--demo-label", "explicit", "--demo-enabled=false"}, in, output, io.Discard)
 			}()
 			encoder, decoder := json.NewEncoder(input), json.NewDecoder(out)
