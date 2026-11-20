@@ -45,7 +45,7 @@ type commandSet struct {
 }
 
 func (c *commandSet) builtinCommandNames() []string {
-	names := []string{"session", "export", "trust", "reload", "mcp", "new", "clone", "import", "sessions", "open", "continue", "scoped-models", "fork-at", "thinking", "models", "theme", "share", "name", "auth", "login", "logout"}
+	names := []string{"session", "export", "trust", "reload", "mcp", "new", "clone", "import", "sessions", "open", "continue", "scoped-models", "fork-at", "thinking", "models", "theme", "share", "name", "login", "logout"}
 	return names
 }
 
@@ -82,7 +82,7 @@ func (c *commandSet) Run(ctx context.Context, name, args string) (string, error)
 	res, ext, status := c.res, c.external, c.mcpStatus
 	c.mu.RUnlock()
 	switch name {
-	case "auth", "login", "logout":
+	case "login", "logout":
 		return runAuthUI(ctx, c.ui, res.Home, name, args, c.routes.registry.current())
 	case "fork-at":
 		for _, entry := range c.session.Entries() {

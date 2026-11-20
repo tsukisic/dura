@@ -217,6 +217,12 @@ func (m *model) runSlash(text, name, args string, commands sdk.Commands) (tea.Cm
 		}
 		return m.runHost(commands, name, args, ""), true
 	}
+	// Retired credential syntax must not fall through to a model prompt.
+	if name == "auth" {
+		m.acceptInput("")
+		m.notice = "Use /login or /logout here, or run gopi auth in your shell"
+		return nil, true
+	}
 	cmd, handled := m.command(name, args)
 	if handled {
 		m.acceptInput(text)

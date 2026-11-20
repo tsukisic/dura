@@ -252,6 +252,10 @@ func (s *server) prompt(req request) {
 			s.runHost(req, host, name, args, true)
 			return
 		}
+		if name == "auth" {
+			s.reply(req, nil, errors.New("use /login or /logout here, or run gopi auth in your shell"))
+			return
+		}
 	}
 	if req.StreamingBehavior != "" && s.activeOrBusy() {
 		s.queue(req, req.StreamingBehavior == "followUp")

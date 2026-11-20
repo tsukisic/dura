@@ -86,7 +86,7 @@ func TestAuthSlashOverRPCUsesPasswordDialog(t *testing.T) {
 			t.Fatalf("command response %+v, %v", response, err)
 		}
 	}
-	for _, name := range []string{"/auth login openai", "/login"} {
+	for _, name := range []string{"/login openai", "/login"} {
 		command("login", name)
 		var prompt sdk.UIRequest
 		if err := json.Unmarshal(read(), &prompt); err != nil || prompt.Type != sdk.UIRequestType ||
@@ -97,8 +97,15 @@ func TestAuthSlashOverRPCUsesPasswordDialog(t *testing.T) {
 		send(sdk.UIResponse{Type: sdk.UIResponseType, ID: prompt.ID, Value: &value})
 		expect("login", "Saved API key for openai")
 	}
-	command("status", "/auth check openai")
-	expect("status", "ready")
+	command("retired", "/auth login openai --api-key "+secret)
+	var retired struct {
+		ID      string
+		Success bool
+		Error   string
+	}
+	if err := json.Unmarshal(read(), &retired); err != nil || retired.ID != "retired" || retired.Success || !strings.Contains(retired.Error, "/login") {
+		t.Fatalf("retired command response %+v, %v", retired, err)
+	}
 	command("logout", "/logout openai")
 	expect("logout", "Removed saved API key for openai")
 	input.Close()
