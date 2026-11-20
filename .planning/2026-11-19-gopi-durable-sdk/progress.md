@@ -67,3 +67,9 @@ Go 1.27.1 的 go vet、go mod tidy -diff、gofmt、git diff --check 和全仓 go
 个人 PATH 中的 gop 和 god 通过相对链接启动同一个 gopi，分别选择 JSONL 和 SQLite 引擎。已从安装位置使用同一个 Magpie 模型在两边调用 read、导出会话，并向对方格式分叉；两边均可看到原工具结果。隔离 tmux 的两个入口都有六行斜杠菜单和同一个模型选择器。日志位于 /tmp/gopi-two-loops.lQZUiJ/installed.log、/tmp/gopi-two-loops.lQZUiJ/race.log。
 
 对照上游 Pi 1.6.0 源码提交 65dda7289b7116dbcf9c1ca50494b023fed391db：coding-agent 组装 agent-core 和资源加载器；Durable 由宿主注入模型、工具和注册表，p2 演示了完整宿主。普通 plan-mode 与 Durable 计划文档分别是两个包的示例。跨夜目标、常驻唤醒与多代理调度仍属产品设计。
+
+## 2026-11-21 共享资源、信任与终端默认交互
+
+已安装版本的独立 HTTP 探针对 gop 和 god 使用相同的隔离目录和回环端点。授信时两边都会收到项目技能和追加指令，普通启动、授信启动、显式 --system-prompt 三种情况下模型都收到内建前缀，个人共享技能目录也未按个人资源加载。脚本及原始请求的 system 内容在 /tmp/gopi-shared-basics.mgkBFw/check.py 和该目录 baseline-*.txt；HTTP 400 为测试端点主动结束请求。Pi 对照使用 1.6.0 提交 65dda7289b7116dbcf9c1ca50494b023fed391db 的 settings-selector、system-prompt、skills 和 project-trust。旧版 /settings 四项临时开关、条件主题行和裸 /trust 状态文本仅覆盖部分功能。
+
+本地 Git 基线 adab191 按请求保留了当时全部项目改动，包括在写的鼠标实现。a5f5076 单独删去 CLI 的 llama.cpp / GGUF router 管理，网关模型目录仍从 connect 加载。

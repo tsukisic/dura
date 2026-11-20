@@ -14,7 +14,7 @@ Pi Durable 已经提供一个更接近需求的参照：onYield 在回答产生�
 
 | 操作 | Pi 内建入口 | GoPi 所处位置 |
 |---|---|---|
-| 连接与选择模型 | /model、/thinking、/scoped-models、/login、/logout、/llama | 三种常用模型协议、端点凭据、llama.cpp 路由、可替换 provider。用户选择了 API key 接入。轮换集合选择的是平时要轮换的模型，只有一个 Magpie 地址也可以选其中两款。当前迭代将发现、选择、默认值及轮换接成一条路径。 |
+| 连接与选择模型 | /model、/thinking、/scoped-models、/login、/logout、/llama | 三种常用模型协议、端点凭据、网关目录发现和可替换 provider。内建 llama.cpp router 管理已按产品范围移除。用户选择了 API key 接入。轮换集合选择的是平时要轮换的模型，只有一个 Magpie 地址也可以选其中两款。当前迭代将发现、选择、默认值及轮换接成一条路径。 |
 | 工作现场 | /new、/resume、/name、/session | 可新建、命名、重开。GoPi TUI 恢复列表枚举当前会话目录；Pi 可以在“当前目录”和“全部会话”间切换。GoPi 的 /session 只显示路径和活动消息数，RPC 能数工具调用；Pi /session 有按模型归属的 token、缓存和费用。 |
 | 改变历史走向 | /tree、/fork、/clone | GoPi 有树、换枝、分支摘要、从旧提问派生新会话和复制会话。文件修改在工作区；换一个历史节点只会改变模型看到的历史。 |
 | 管理上下文 | /compact | 两引擎已有手动和自动压缩。GoPi TUI 参数是保留消息数，Pi 参数是自由文本摘要要求。GoPi 的 RPC/SDK 已能传摘要指令，可以在 UI 层补齐。 |
