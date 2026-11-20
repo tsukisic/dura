@@ -73,3 +73,7 @@ Go 1.27.1 的 go vet、go mod tidy -diff、gofmt、git diff --check 和全仓 go
 已安装版本的独立 HTTP 探针对 gop 和 god 使用相同的隔离目录和回环端点。授信时两边都会收到项目技能和追加指令，普通启动、授信启动、显式 --system-prompt 三种情况下模型都收到内建前缀，个人共享技能目录也未按个人资源加载。脚本及原始请求的 system 内容在 /tmp/gopi-shared-basics.mgkBFw/check.py 和该目录 baseline-*.txt；HTTP 400 为测试端点主动结束请求。Pi 对照使用 1.6.0 提交 65dda7289b7116dbcf9c1ca50494b023fed391db 的 settings-selector、system-prompt、skills 和 project-trust。旧版 /settings 四项临时开关、条件主题行和裸 /trust 状态文本仅覆盖部分功能。
 
 本地 Git 基线 adab191 按请求保留了当时全部项目改动，包括在写的鼠标实现。a5f5076 单独删去 CLI 的 llama.cpp / GGUF router 管理，网关模型目录仍从 connect 加载。
+
+默认全屏滚动和选择已由同一前端接管，regular 由终端接管。正式 PATH 中的 gop/god 在 macOS PTY + xterm.js 中完成滚轮、中文双击、跨行拖选释放即复制和文件链接目标验证。测试通过 macOS 剪贴板回读比较，并在退出时恢复原剪贴板。保存到文件的 regular 模式也通过。
+
+同一安装的真实双入口 HTTP 测试通过个人、项目及 CLI 三种系统前缀、APPEND、项目指令和技能的正负对照；使用本机个人配置、不信任项目且禁用扩展时各发现 15 个技能。交互面板验证授信、父目录继承、MCP 项目加载边界，以及 Settings → Skills 切换并在重开时验证持久值。个人 defaultProjectTrust 经实际菜单从 ask 切换至 never，隔离测试目录中成功保存，两入口结果一致。证据目录 /tmp/gopi-shared-basics.mgkBFw 的 installed-summary.log、installed-trust.log、installed-mouse.log、installed-policy.log、installed-skills.log、final-race.log。

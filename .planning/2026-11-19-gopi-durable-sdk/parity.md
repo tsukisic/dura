@@ -50,14 +50,14 @@ Gemini Carbon 复现了提示词后面的选项进入模型输入、热重载打
 
 | 上游命令 | 状态 | GoPi 对应 |
 |---|---|---|
-| `/settings` | 部分 | 旧版面板只有四个内存开关，另有条件显示的主题选择。Pi 1.6.0 的主选择器定义了 35 个带 ID 的设置项，部分取决于运行环境。逐项以实际配置读写和消费位置验收。 |
+| `/settings` | 简版 | 支持个人设置持久化、可信项目覆盖、技能管理、默认项目信任。已接入工具展开、思考块显示、TUI 模式、候选行数、两类队列、自动压缩和已配置主题。Follow new output 属于当前视图。Pi 1.6.0 主选择器的 35 项还包括独立的图像、Mermaid、终端显示及网络等选项，GoPi 当前只覆盖其中一部分。 |
 | `/model` | 完成 | TUI 模型选择和直接参数设置。 |
 | `/thinking` | 完成 | 更新模型 thinking 后缀。 |
 | `/new`、`/resume`、`/name`、`/session` | 完成 | workspace 新会话、TUI resume、sidecar name、当前会话信息。 |
 | `/tree`、`/fork` | 原生等价 | `/tree` 在会话树中导航，`/fork` 选择旧用户消息，将其之前的历史复制进新会话，并将选中的文本送回编辑器。 |
 | `/clone`、`/import`、`/compact` | 完成 | workspace clone/import 和两引擎 compact。 |
 | `/copy`、`/export`、`/share` | 完成 | TUI copy；HTML/JSONL export；`gh gist` share。 |
-| `/trust` | 部分 | 旧版会按最近祖先决定项目资源信任。`/trust yes` 和 `/trust no` 写当前目录，裸命令输出状态，应用资源变更需手动 reload。 |
+| `/trust` | 已验收 | 首次有项目资源时询问，支持仅本次授信、保存当前或父目录决定和拒绝。面板显示最近保存决定、继承来源及当前有效值；保存后 /reload 应用。个人全局默认、启动参数覆盖、非交互启动及 MCP 管理命令均遵守有效信任。 |
 | `/reload`、`/hotkeys`、`/quit` | 完成 | 资源/工具 reload、快捷键面板、退出。 |
 | `/mcp` | 完成 | `/mcp` 与 `gopi mcp` 共用 add/remove/list/enable/disable/exposure/login/logout 和 reload 配置路径。 |
 | `/scoped-models` | 完成 | slash command 和 `--models` 共用 model scope。 |
