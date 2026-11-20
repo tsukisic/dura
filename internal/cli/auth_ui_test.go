@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/tsukisic/gopi/sdk"
+	"github.com/tsukisic/gopi/session"
 )
 
 func TestAuthSlashOverRPCUsesPasswordDialog(t *testing.T) {
@@ -112,8 +113,12 @@ func TestAuthSlashOverRPCUsesPasswordDialog(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	data, err := os.ReadFile(sessionPath)
-	if err != nil || len(data) != 0 || strings.Contains(stderr.String(), secret) {
-		t.Fatalf("credential command changed the transcript or diagnostics: transcript bytes = %d, err = %v", len(data), err)
+	raw, err := os.ReadFile(sessionPath)
+	if err != nil || bytes.Contains(raw, []byte(secret)) {
+		t.Fatalf("credential appeared in session file or file was unreadable: %v", err)
+	}
+	entries, err := session.ReadEntries(ctx, sessionPath)
+	if err != nil || len(entries) != 0 || strings.Contains(stderr.String(), secret) {
+		t.Fatalf("credential command changed the transcript or diagnostics: transcript entries = %d, err = %v", len(entries), err)
 	}
 }

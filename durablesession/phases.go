@@ -244,6 +244,7 @@ func (s *Session) completeModel(ctx context.Context, task *durable.TaskContext, 
 	}
 	entry := messageEntry(agent.Message{Role: "assistant", Content: reply.Content})
 	entry.StopReason, entry.Usage = reply.StopReason, &reply.Usage
+	entry.ModelUsage = []agent.ModelUsage{reply.AccountedUsage(request.Model)}
 	turn := turnState{Request: request, StopReason: reply.StopReason, Usage: reply.Usage, Calls: calls}
 	next := phaseAdvance
 	if len(calls) > 0 {

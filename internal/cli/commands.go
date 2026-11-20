@@ -22,30 +22,34 @@ import (
 
 // commandSet binds project resources and local product commands to one session.
 type commandSet struct {
-	modelControlMu    sync.Mutex
-	scopedModels      []provider.Model
-	memorySessionName string
-	theme             string
-	preferences       preferences.Values
-	themeExplicit     bool
-	tuiModeExplicit   bool
-	keys              map[string]string
-	routes            *modelRoutes
-	session           *workspace.Workspace
-	dir               string
-	mu                sync.RWMutex
-	res               *resources.Resources
-	reload            func(context.Context) error
-	saveTrust         func(string) (string, error)
-	projectTrusted    bool
-	external          sdk.Commands
-	mcpStatus         func() string
-	ui                *sdk.UI
-	interactive       bool
+	modelControlMu     sync.Mutex
+	scopedModels       []provider.Model
+	memorySessionName  string
+	theme              string
+	preferences        preferences.Values
+	themeExplicit      bool
+	tuiModeExplicit    bool
+	keys               map[string]string
+	routes             *modelRoutes
+	session            *workspace.Workspace
+	dir                string
+	sessionDir         string
+	launchCWD          string
+	openProjectSession func(context.Context, string, string) error
+	resumeSession      func(context.Context) error
+	mu                 sync.RWMutex
+	res                *resources.Resources
+	reload             func(context.Context) error
+	saveTrust          func(string) (string, error)
+	projectTrusted     bool
+	external           sdk.Commands
+	mcpHost            *toolHost
+	ui                 *sdk.UI
+	interactive        bool
 }
 
 func (c *commandSet) builtinCommandNames() []string {
-	names := []string{"session", "export", "trust", "reload", "mcp", "new", "clone", "import", "sessions", "open", "continue", "scoped-models", "fork-at", "thinking", "models", "theme", "share", "name", "login", "logout"}
+	names := []string{"session", "export", "trust", "reload", "mcp", "new", "clone", "import", "effort", "name", "login", "logout"}
 	return names
 }
 
@@ -53,7 +57,7 @@ func (c *commandSet) builtinCommandNames() []string {
 // Templates, skills, and extension commands are inserted for further editing.
 func (c *commandSet) CanRunWithoutArgs(name string) bool {
 	switch name {
-	case "fork-at", "import", "open":
+	case "import":
 		return false
 	default:
 		return slices.Contains(c.builtinCommandNames(), name)
@@ -79,94 +83,35 @@ func (c *commandSet) Names() []string {
 
 func (c *commandSet) Run(ctx context.Context, name, args string) (string, error) {
 	c.mu.RLock()
-	res, ext, status := c.res, c.external, c.mcpStatus
+	res, ext, dir := c.res, c.external, c.dir
 	c.mu.RUnlock()
 	switch name {
 	case "login", "logout":
 		return runAuthUI(ctx, c.ui, res.Home, name, args, c.routes.registry.current())
-	case "fork-at":
-		for _, entry := range c.session.Entries() {
-			if entry.ID != args || entry.Message == nil || entry.Message.Role != "user" {
-				continue
-			}
-			if err := os.MkdirAll(c.dir, 0700); err != nil {
-				return "", err
-			}
-			dst := filepath.Join(c.dir, time.Now().Format("20060102-150405")+"-"+rand.Text()+c.suffix())
-			return dst, c.session.ForkSession(ctx, dst, entry.ID, "before")
-		}
-		return "", fmt.Errorf("unknown user message %q", args)
-	case "share":
-		return shareTranscript(ctx, c.session)
 	case "name":
 		return c.sessionName(args)
-	case "theme":
+	case "effort":
 		if args == "" {
-			return strings.Join(c.ThemeNames(), "\n"), nil
-		}
-		return args, c.SetTheme(args)
-	case "scoped-models":
-		if args != "" {
-			if err := c.SetScopedModels(splitSelection(args)); err != nil {
-				return "", err
+			if level := c.CurrentModel().Thinking; level != provider.ThinkingDefault {
+				return string(level), nil
 			}
+			return "provider default", nil
 		}
-		var selectors []string
-		for _, m := range c.ScopedModels() {
-			selectors = append(selectors, m.Selector())
-		}
-		return strings.Join(selectors, "\n"), nil
-	case "models":
-		c.mu.RLock()
-		models := c.routes.registry.List()
-		c.mu.RUnlock()
-		var names []string
-		for _, m := range models {
-			names = append(names, m.Selector())
-		}
-		return strings.Join(names, "\n"), nil
-	case "thinking":
-		c.modelControlMu.Lock()
-		defer c.modelControlMu.Unlock()
-		id, level := splitLevel(c.session.Model())
-		if args == "" {
-			if level == "" {
-				return "provider default", nil
-			}
-			return string(level), nil
-		}
-		if _, err := provider.ParseThinkingLevel(args); err != nil {
+		if err := c.SetEffort(args); err != nil {
 			return "", err
 		}
-		sel, err := c.routes.resolve(id + ":" + args)
-		if err != nil {
-			return "", err
-		}
-		return sel, c.setModel(sel)
-	case "continue":
-		return "", c.session.Resume(ctx)
-	case "sessions":
-		files, err := listSessions(c.dir)
-		var names []string
-		for _, f := range files {
-			names = append(names, f.path)
-		}
-		return strings.Join(names, "\n"), err
-	case "open":
-		if args == "" {
-			return "", errors.New("usage: /open PATH")
-		}
-		if _, err := os.Stat(args); err != nil {
-			return "", err
-		}
-		return args, c.session.Switch(ctx, args)
-	case "new", "clone", "import":
+		return c.session.Model(), nil
+	case "import":
+		return c.importSession(ctx, args)
+	case "new", "clone":
 		if name == "new" && args == "" && c.session.Path() == "" {
 			return "", c.newSession(ctx, "", "")
 		}
 		dst := args
-		if dst == "" || name == "import" {
-			dst = filepath.Join(c.dir, time.Now().Format("20060102-150405")+"-"+rand.Text()+c.suffix())
+		if dst == "" {
+			dst = filepath.Join(dir, time.Now().Format("20060102-150405")+"-"+rand.Text()+c.suffix())
+		} else {
+			dst = projectPath(res.CWD, dst)
 		}
 		if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
 			return "", err
@@ -176,37 +121,20 @@ func (c *commandSet) Run(ctx context.Context, name, args string) (string, error)
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return "", err
 		}
-		switch name {
-		case "new":
+		if name == "new" {
 			return dst, c.newSession(ctx, dst, "")
-		case "clone":
-			return dst, c.session.ForkSession(ctx, dst, "", "at")
-		case "import":
-			if args == "" {
-				return "", errors.New("usage: /import PATH")
-			}
-			if err := c.session.Import(ctx, args, dst); err != nil {
-				return "", err
-			}
 		}
-		return dst, c.session.Switch(ctx, dst)
+		return dst, c.session.ForkSession(ctx, dst, "", "at")
 	case "mcp":
-		if args != "" {
-			var text strings.Builder
-			err := mcpSlash(ctx, args, res.CWD, res.Home, res.Trusted, &text, c.reload)
-			return text.String(), err
-		}
-		if status == nil {
-			return "No MCP servers", nil
-		}
-		return status(), nil
+		return c.runMCPSlash(ctx, args, res)
 	case "session":
-		return fmt.Sprintf("%s\n%d messages in active context", c.session.Path(), len(c.session.Messages())), nil
+		return c.sessionInfo()
 	case "export":
 		dst := args
 		if dst == "" {
 			dst = strings.TrimSuffix(c.session.Path(), filepath.Ext(c.session.Path())) + ".html"
 		}
+		dst = projectPath(res.CWD, dst)
 		err := writeTranscript(dst, c.session)
 		return dst, err
 	case "trust":
@@ -275,4 +203,21 @@ func (c *commandSet) sessionName(name string) (string, error) {
 		return "", err
 	}
 	return name, os.Rename(tmp.Name(), path)
+}
+
+func (c *commandSet) ForkAt(ctx context.Context, id string) (string, error) {
+	c.mu.RLock()
+	dir := c.dir
+	c.mu.RUnlock()
+	for _, entry := range c.session.Entries() {
+		if entry.ID != id || entry.Message == nil || entry.Message.Role != "user" {
+			continue
+		}
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return "", err
+		}
+		dst := filepath.Join(dir, time.Now().Format("20060102-150405")+"-"+rand.Text()+c.suffix())
+		return dst, c.session.ForkSession(ctx, dst, entry.ID, "before")
+	}
+	return "", fmt.Errorf("unknown user message %q", id)
 }

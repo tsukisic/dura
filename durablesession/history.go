@@ -27,6 +27,7 @@ func (s *Session) Entries() []session.Entry {
 			usage := *entry.Usage
 			entry.Usage = &usage
 		}
+		entry.ModelUsage = agent.CloneModelUsage(entry.ModelUsage)
 		if entry.Compaction != nil {
 			compaction := *entry.Compaction
 			entry.Compaction = &compaction
@@ -43,10 +44,21 @@ func (s *Session) Entries() []session.Entry {
 func (s *Session) Head() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.head()
+}
+
+func (s *Session) head() string {
 	if len(s.entries) == 0 {
 		return ""
 	}
 	return s.entries[len(s.entries)-1].ID
+}
+
+func (s *Session) branchModel() string {
+	if model := session.BranchModel(s.entries, s.head()); model != "" {
+		return model
+	}
+	return s.baseModel
 }
 
 // Fork creates a new active branch at entryID. An empty ID selects the root.
@@ -109,7 +121,11 @@ func (s *Session) editHistory(
 	}
 	entries, messages := history.Entries(), history.Messages()
 	s.mu.Lock()
+	oldHead := s.head()
 	s.entries, s.messages = entries, messages
+	if s.head() != oldHead {
+		s.model = s.branchModel()
+	}
 	s.mu.Unlock()
 	return nil
 }
@@ -139,6 +155,7 @@ func (store historyStore) Append(ctx context.Context, previousID string, entry s
 		if state.head() != previousID {
 			return session.ErrStoreConflict
 		}
+		state.NextModel = ""
 		return appendEntry(tx, &state, &entry)
 	})
 }

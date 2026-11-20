@@ -27,6 +27,7 @@ var stateDocument = durable.DocumentDefinition{Key: "gopi.conversation", Version
 
 type persistedState struct {
 	Active           durable.TaskID    `json:"active,omitempty"`
+	NextModel        string            `json:"nextModel,omitempty"` // selection awaiting a transcript entry
 	Count            int               `json:"count"`
 	Head             string            `json:"head,omitempty"`
 	Steer            []agent.Message   `json:"steer,omitempty"`
@@ -44,7 +45,7 @@ func (state persistedState) head() string {
 }
 
 func (state persistedState) idle() persistedState {
-	return persistedState{Count: state.Count, Head: state.Head, LastToolTasks: state.LastToolTasks, CompactionWrites: state.CompactionWrites}
+	return persistedState{Count: state.Count, Head: state.Head, NextModel: state.NextModel, LastToolTasks: state.LastToolTasks, CompactionWrites: state.CompactionWrites}
 }
 
 func readState(tx *durable.Tx) (persistedState, error) {
@@ -88,7 +89,7 @@ func appendEntry(tx *durable.Tx, state *persistedState, entry *session.Entry) er
 	return tx.PutDocument(stateDocument, state)
 }
 
-func restore(ctx context.Context, rt *durable.Runtime) ([]session.Entry, durable.TaskID, error) {
+func restore(ctx context.Context, rt *durable.Runtime) ([]session.Entry, persistedState, error) {
 	var entries []session.Entry
 	var state persistedState
 	err := rt.Transaction(ctx, func(tx *durable.Tx) error {
@@ -96,7 +97,7 @@ func restore(ctx context.Context, rt *durable.Runtime) ([]session.Entry, durable
 		entries, state, err = readTranscript(tx.Document)
 		return err
 	})
-	return entries, state.Active, err
+	return entries, state, err
 }
 
 // ReadTranscript reads the last committed history from a saved session,

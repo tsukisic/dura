@@ -155,6 +155,7 @@ func chatImage(block agent.Block) map[string]any {
 }
 
 type chatUsage struct {
+	reportedCost
 	Input        int64        `json:"prompt_tokens"`
 	Output       int64        `json:"completion_tokens"`
 	CacheHit     *int64       `json:"prompt_cache_hit_tokens"`
@@ -171,6 +172,7 @@ func (u chatUsage) usage() agent.Usage {
 }
 
 type chatChunk struct {
+	Model   string `json:"model"`
 	Choices []struct {
 		Index  int    `json:"index"`
 		Finish string `json:"finish_reason"`
@@ -228,8 +230,12 @@ func readChat(body io.Reader, emit emitter) (agent.Reply, error) {
 		if chunk.Error != nil {
 			return agent.Reply{}, chunk.Error.apiError(0, "Chat Completions request failed")
 		}
+		if chunk.Model != "" {
+			reply.Model = chunk.Model
+		}
 		if chunk.Usage != nil {
 			reply.Usage = chunk.Usage.usage()
+			reply.CostUSD = chunk.Usage.usd()
 		}
 		for _, choice := range chunk.Choices {
 			if choice.Index != 0 {

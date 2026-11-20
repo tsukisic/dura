@@ -11,7 +11,6 @@ import (
 	"html/template"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -56,14 +55,14 @@ func exportTranscript(w io.Writer, path string, conversation sdk.Conversation) e
 	if !hasHead {
 		head = lastEntryID(entries)
 	}
-	archive, err := archiveEntries(source, entries)
+	archive, err := archiveEntries(context.Background(), source, entries)
 	if err != nil {
 		return err
 	}
 	return exportArchive(w, path, archive, head)
 }
 
-func archiveEntries(path string, entries []session.Entry) (pisession.Archive, error) {
+func archiveEntries(ctx context.Context, path string, entries []session.Entry) (pisession.Archive, error) {
 	cwd, err := os.Getwd()
 	if err != nil {
 		return pisession.Archive{}, err
@@ -79,6 +78,19 @@ func archiveEntries(path string, entries []session.Entry) (pisession.Archive, er
 	}
 	if id == "" {
 		id = rand.Text()
+	}
+	if path != "" {
+		metadata, _, err := workspace.ReadTranscriptMetadata(ctx, path)
+		if err != nil {
+			return pisession.Archive{}, err
+		}
+		id = metadata.ID
+		if metadata.CWD != "" {
+			cwd = metadata.CWD
+		}
+		if !metadata.Timestamp.IsZero() {
+			stamp = metadata.Timestamp
+		}
 	}
 	archive := pisession.Archive{ID: id, CWD: cwd, Timestamp: stamp, Entries: entries}
 	parent, err := workspace.ReadParentSession(path)
@@ -187,7 +199,7 @@ func readSavedArchive(ctx context.Context, path string) (pisession.Archive, erro
 		if err != nil {
 			return pisession.Archive{}, err
 		}
-		return archiveEntries(path, entries)
+		return archiveEntries(ctx, path, entries)
 	}
 
 	file, err := os.Open(path)
@@ -220,24 +232,5 @@ func readSavedArchive(ctx context.Context, path string) (pisession.Archive, erro
 	if err != nil {
 		return pisession.Archive{}, err
 	}
-	return archiveEntries(path, entries)
-}
-
-// shareTranscript publishes only when the user invokes /share.
-func shareTranscript(ctx context.Context, conversation sdk.Conversation) (string, error) {
-	dir, err := os.MkdirTemp("", "gopi-share-*")
-	if err != nil {
-		return "", err
-	}
-	defer os.RemoveAll(dir)
-	path := filepath.Join(dir, "session.jsonl")
-	if err := writeTranscript(path, conversation); err != nil {
-		return "", err
-	}
-	cmd := exec.CommandContext(ctx, "gh", "gist", "create", "--public=false", path)
-	data, err := cmd.CombinedOutput()
-	if err != nil {
-		return "", fmt.Errorf("share session: %w: %s", err, strings.TrimSpace(string(data)))
-	}
-	return strings.TrimSpace(string(data)), nil
+	return archiveEntries(ctx, path, entries)
 }

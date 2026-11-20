@@ -8,9 +8,9 @@ Pi Durable 已经提供一个更接近需求的参照：onYield 在回答产生�
 
 [上游最终回答处理](/tmp/gopi-research.F8oZz1Do/pi/packages/durable/src/harness/generation.ts:927) · [GoPi 回合结算](/Users/boobyyang/.t3/projects/gopi/durablesession/phases.go:394) · [实测输出](/tmp/gopi-harness-capabilities.WAtc57/baseline.txt) · [测试脚本](/tmp/gopi-harness-capabilities.WAtc57/old-behavior.py) · [恢复测试](/tmp/gopi-harness-capabilities.WAtc57/recovery.log)
 
-## Pi Coding Agent 的入口逐项归并
+## 改造前的命令基线
 
-基线为本机 Pi 1.5.2。表中纳入上游命令文档列出的全部内建项，动态资源单列一行。以用户操作和它改变的状态为单位。GoPi 的别名和 CLI/RPC 展开到相应行。
+本节保留改造前的实测差异。当前行为见 [Pi 1.6.0 命令对照](parity.md#slash-commands)。当时基线为本机 Pi 1.5.2。表中纳入上游命令文档列出的全部内建项，动态资源单列一行。以用户操作和它改变的状态为单位。GoPi 的别名和 CLI/RPC 展开到相应行。
 
 | 操作 | Pi 内建入口 | GoPi 所处位置 |
 |---|---|---|
@@ -28,7 +28,9 @@ Pi Durable 已经提供一个更接近需求的参照：onYield 在回答产生�
 
 模型选择还有一个持久性差异。Pi 会在分支中记录模型变更，重开时恢复所选节点的模型。GoPi 的 Enter 切换作用于当前打开的会话；两种引擎在已结算的会话关闭并重开后，历史仍在，下一条新请求采用启动时选出的模型。Durable 对未结算请求另有独立的模型检查点，重开时继续该请求所用模型。[普通引擎实测](/tmp/gopi-model-picker.Qyklfp/session-reopened-turns.txt) · [Durable 实测](/tmp/gopi-model-picker.Qyklfp/durable-reopened-turns.txt)
 
-## Pi Durable 单独对账
+## 第三方宿主可选择的 Durable 扩展点
+
+业务验收规则和预算由使用 SDK 的应用定义。以下对照供应用作者选型。
 
 GoPi 的 SQLite 运行时已经可以把工具意图与回执落库，按阶段重开运行，等待信号或子任务，处理取消与后台压缩。进程崩溃时，已提交的回执能复用；未提交的外部副作用按工具的重试策略处理。上游 Durable 历史还能一次导入 Go 格式。这些能力大多没有对应的斜杠命令。
 

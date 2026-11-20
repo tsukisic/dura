@@ -17,6 +17,38 @@ type modelHost interface {
 	CycleThinkingLevel() (provider.ThinkingLevel, error)
 }
 
+type effortHost interface {
+	CurrentModel() provider.Model
+	SetEffort(string) error
+}
+
+func (m *model) selectEffort(host effortHost) {
+	model := host.CurrentModel()
+	p := &panel{title: "Effort", keyHint: "↑/↓ navigate  Enter set effort  Esc back"}
+	add := func(level provider.ThinkingLevel, label, value string) {
+		if model.Thinking == level {
+			p.index = len(p.items)
+			label += "  [current]"
+		}
+		p.items = append(p.items, panelItem{label: label, action: func() tea.Cmd {
+			return m.setEffort(host, value)
+		}})
+	}
+	if len(model.ThinkingLevels) == 0 {
+		p.details = []string{"This model has no adjustable effort"}
+	} else {
+		add(provider.ThinkingDefault, "Default", "default")
+		for _, level := range model.ThinkingLevels {
+			add(level, string(level), string(level))
+		}
+	}
+	m.openPanel(p)
+}
+
+func (m *model) setEffort(host effortHost, level string) tea.Cmd {
+	return m.changeModel("Setting effort", "", func() error { return host.SetEffort(level) })
+}
+
 func (m *model) modelHost() modelHost {
 	for _, commands := range m.commands {
 		if host, ok := commands.(modelHost); ok {

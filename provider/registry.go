@@ -82,7 +82,8 @@ func (m Model) Selector() string {
 }
 
 func (m Model) WithThinking(level ThinkingLevel) (Model, error) {
-	if level != ThinkingDefault && !slices.Contains(m.ThinkingLevels, level) {
+	offWithoutReasoning := level == ThinkingOff && len(m.ThinkingLevels) == 0
+	if level != ThinkingDefault && !offWithoutReasoning && !slices.Contains(m.ThinkingLevels, level) {
 		return Model{}, fmt.Errorf("provider: %s/%s does not support thinking level %q", m.Provider, m.ID, level)
 	}
 	m.Thinking = level
@@ -550,14 +551,16 @@ func (r *Registry) Stream(ctx context.Context, req agent.Request, emit func(agen
 		return agent.Reply{}, err
 	}
 	if model.IsCallback() {
-		return model.StreamCallback(ctx, req, emit)
+		reply, err := model.StreamCallback(ctx, req, emit)
+		return r.AccountReply(model, reply), err
 	}
 	client, err := New(model.Config())
 	if err != nil {
 		return agent.Reply{}, err
 	}
 	req.Model = model.ID
-	return client.Stream(ctx, req, emit)
+	reply, err := client.Stream(ctx, req, emit)
+	return r.AccountReply(model, reply), err
 }
 
 // SelectModel resolves a turn override using the same registry as Stream.

@@ -269,7 +269,7 @@ func (m *model) sessionFooter() string {
 		items = append(items, m.colors.muted.Render(fmt.Sprintf("%.0f%% context", 100*float64(m.contextUsed)/float64(m.contextWindow))))
 	}
 	left := strings.Join(items, "   ")
-	help := "/help"
+	help := "/hotkeys"
 	if m.usage.Input > 0 || m.usage.Output > 0 {
 		usage := fmt.Sprintf("↑%d ↓%d", m.usage.Input, m.usage.Output)
 		if lipgloss.Width(left)+lipgloss.Width(usage)+len(help)+9 <= m.width {
@@ -308,7 +308,7 @@ func (m *model) status() string {
 		parts = append(parts, fmt.Sprintf("%d queued", len(m.pending)))
 	}
 	if m.startupPaused && len(m.initial) > 0 {
-		parts = append(parts, fmt.Sprintf("%d startup prompts paused (/start)", len(m.initial)))
+		parts = append(parts, fmt.Sprintf("%d startup prompts paused (Enter to continue)", len(m.initial)))
 	}
 	if !m.following && !m.viewport.AtBottom() {
 		parts = append(parts, strings.TrimSpace(m.scrollIndicator())+"  Ctrl+End to follow")

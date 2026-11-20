@@ -241,6 +241,15 @@ func (c *commandSet) SetThinkingLevel(value string) error {
 	return c.applyThinking(level)
 }
 
+func (c *commandSet) SetEffort(value string) error {
+	if strings.EqualFold(strings.TrimSpace(value), "default") {
+		c.modelControlMu.Lock()
+		defer c.modelControlMu.Unlock()
+		return c.applyThinking(provider.ThinkingDefault)
+	}
+	return c.SetThinkingLevel(value)
+}
+
 func (c *commandSet) CycleThinkingLevel() (provider.ThinkingLevel, error) {
 	c.modelControlMu.Lock()
 	defer c.modelControlMu.Unlock()
@@ -320,10 +329,13 @@ func (c *commandSet) WorkingDirectory() string {
 }
 
 func (c *commandSet) NewSession(ctx context.Context, parent string) (string, error) {
-	if err := os.MkdirAll(c.dir, 0700); err != nil {
+	c.mu.RLock()
+	dir := c.dir
+	c.mu.RUnlock()
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return "", err
 	}
-	path := filepath.Join(c.dir, time.Now().Format("20060102-150405")+"-"+rand.Text()+c.suffix())
+	path := filepath.Join(dir, time.Now().Format("20060102-150405")+"-"+rand.Text()+c.suffix())
 	return path, c.newSession(ctx, path, parent)
 }
 

@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/tsukisic/gopi/provider"
 	"github.com/tsukisic/gopi/session"
 )
 
@@ -71,6 +72,7 @@ func Decode(reader io.Reader) (Archive, error) {
 	archive := Archive{Records: make(map[string]json.RawMessage)}
 	input := bufio.NewReader(reader)
 	indices := make(map[string]int)
+	selections := map[string]modelSelection{"": {level: provider.ThinkingOff}}
 	var format int
 	for lineNumber := 1; ; lineNumber++ {
 		line, readErr := input.ReadBytes('\n')
@@ -83,7 +85,7 @@ func Decode(reader io.Reader) (Archive, error) {
 			if format == 0 {
 				format, err = decodeHeader(line, &archive)
 			} else {
-				err = decodeEntry(line, format, &archive, indices)
+				err = decodeEntry(line, format, &archive, indices, selections)
 			}
 			if err != nil {
 				return Archive{}, fmt.Errorf("Pi session line %d: %w", lineNumber, err)
@@ -124,7 +126,7 @@ func decodeHeader(line []byte, out *Archive) (int, error) {
 	return h.Version, nil
 }
 
-func decodeEntry(line []byte, format int, out *Archive, indices map[string]int) error {
+func decodeEntry(line []byte, format int, out *Archive, indices map[string]int, selections map[string]modelSelection) error {
 	var base record
 	if err := json.Unmarshal(line, &base); err != nil {
 		return err
@@ -159,6 +161,14 @@ func decodeEntry(line []byte, format int, out *Archive, indices map[string]int) 
 	entry, err := project(base, obj)
 	if err != nil {
 		return err
+	}
+	selection, err := projectModel(base, obj, entry.Model, selections[base.ParentID])
+	if err != nil {
+		return err
+	}
+	selections[base.ID] = selection
+	if entry.Model == "" && selection != selections[base.ParentID] {
+		entry.Model = selection.selector()
 	}
 	if entry.Compaction != nil {
 		entry.Compaction.FirstKeptID, err = usableAnchor(entry, out.Entries, indices)

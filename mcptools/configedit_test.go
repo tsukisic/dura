@@ -75,7 +75,7 @@ func TestConfigEditorPreservesLayers(t *testing.T) {
 	}
 }
 
-func TestConfigEditorOAuthPKCEAndReuse(t *testing.T) {
+func TestMCPManagerOAuthPKCEAndReuse(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	editor := mcptools.ConfigEditor{CWD: t.TempDir(), Home: t.TempDir()}
@@ -142,7 +142,18 @@ func TestConfigEditorOAuthPKCEAndReuse(t *testing.T) {
 	if !errors.Is(err, mcptools.ErrSignIn) || len(status.Servers) != 1 || status.Servers[0].State != "needs-auth" {
 		t.Fatalf("anonymous status = %+v, %v", status, err)
 	}
-	err = editor.Login(ctx, "fixture", false, func(browserURL string) error {
+	startup, err := mcptools.PrepareStartup(editor.CWD, editor.Home, []string{filepath.Join(editor.Home, "mcp.json")}, nil, mcptools.OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := startup.Manager
+	defer manager.Close()
+	startup.Run(ctx, nil)
+	live := manager.Status().Servers
+	if len(live) != 1 || live[0].State != "needs-auth" || !live[0].CanLogin {
+		t.Fatalf("live anonymous status = %+v", live)
+	}
+	err = manager.Login(ctx, "fixture", func(browserURL string) error {
 		authorize, err := url.Parse(browserURL)
 		if err != nil {
 			return err
@@ -183,11 +194,9 @@ func TestConfigEditorOAuthPKCEAndReuse(t *testing.T) {
 		t.Fatal(err)
 	}
 	rejectFirst.Store(true)
-	manager, err := mcptools.OpenWithCredentials(ctx, editor.CWD, editor.Home, []string{filepath.Join(editor.Home, "mcp.json")})
-	if err != nil {
+	if err := manager.Reconnect(ctx, "fixture", nil); err != nil {
 		t.Fatal(err)
 	}
-	defer manager.Close()
 	if len(manager.DirectTools()) != 2 || refreshes.Load() != 1 {
 		t.Fatalf("connected tools = %d, refreshes = %d", len(manager.DirectTools()), refreshes.Load())
 	}

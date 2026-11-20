@@ -6,7 +6,6 @@ import (
 	"os/exec"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"unicode"
 
@@ -173,6 +172,10 @@ func (m *model) submit(followUp bool) tea.Cmd {
 	text := m.editor.Value()
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" && len(m.images) == 0 {
+		if !followUp && m.startupPaused && len(m.initial) > 0 && !m.busy() && m.bash == nil {
+			m.startupPaused = false
+			return m.startInitial()
+		}
 		return nil
 	}
 	if rest, shell := strings.CutPrefix(trimmed, "!"); shell {
@@ -209,13 +212,28 @@ func (m *model) runSlash(text, name, args string, commands sdk.Commands) (tea.Cm
 		} else {
 			m.acceptInput(text)
 		}
+		if name == "effort" {
+			if host, ok := commands.(effortHost); ok {
+				if args == "" {
+					m.selectEffort(host)
+					return nil, true
+				}
+				return m.setEffort(host, args), true
+			}
+		}
+		if name == "mcp" && args == "" {
+			if host, ok := commands.(mcpManagerHost); ok {
+				m.notice = ""
+				return m.showMCPServers(host, ""), true
+			}
+		}
 		if name == "trust" && args == "" {
 			if host, ok := commands.(projectTrustHost); ok {
 				m.showProjectTrust(commands, host)
 				return nil, true
 			}
 		}
-		return m.runHost(commands, name, args, ""), true
+		return m.runHost(commands, name, args), true
 	}
 	// Retired credential syntax must not fall through to a model prompt.
 	if name == "auth" {
@@ -244,13 +262,17 @@ func (m *model) hostCommand(name string) sdk.Commands {
 	return nil
 }
 
-func (m *model) runHost(commands sdk.Commands, name, args, forkText string) tea.Cmd {
+func (m *model) runHost(commands sdk.Commands, name, args string) tea.Cmd {
+	return m.runHostOperation(name, "", func(ctx context.Context) (string, error) { return commands.Run(ctx, name, args) })
+}
+
+func (m *model) runHostOperation(name, forkText string, run func(context.Context) (string, error)) tea.Cmd {
 	ctx, cancel := context.WithCancel(m.ctx)
 	m.hostCancel = cancel
 	m.notice = "Running /" + name
 	previousPath := m.conversationPath()
 	return func() tea.Msg {
-		output, err := commands.Run(ctx, name, args)
+		output, err := run(ctx)
 		m.inbox.post(hostDone{name: name, output: output, previousPath: previousPath, forkText: forkText, err: err})
 		return nil
 	}
@@ -258,11 +280,11 @@ func (m *model) runHost(commands sdk.Commands, name, args, forkText string) tea.
 
 func (m *model) command(name, args string) (tea.Cmd, bool) {
 	switch name {
-	case "quit", "exit":
+	case "quit":
 		return m.quit(), true
-	case "help", "hotkeys":
+	case "hotkeys":
 		m.showHelp()
-	case "settings", "config":
+	case "settings":
 		m.showSettings()
 	case "tree":
 		m.showTree()
@@ -279,9 +301,8 @@ func (m *model) command(name, args string) (tea.Cmd, bool) {
 		return m.compact(args), true
 	case "resume":
 		return m.showResume(), true
-	case "start":
-		m.startupPaused = false
-		return m.startInitial(), true
+	case "debug":
+		return m.debug(), true
 	default:
 		return nil, false
 	}
@@ -364,18 +385,16 @@ func (m *model) compact(args string) tea.Cmd {
 		m.notice = "Wait for the conversation to finish before compacting"
 		return nil
 	}
-	keep := 4
+	const keep = 4
 	if args != "" {
-		var err error
-		keep, err = strconv.Atoi(args)
-		if err != nil || keep < 0 {
-			m.notice = "Usage: /compact [messages to keep]"
+		custom, ok := m.convo.(sdk.InstructedCompactor)
+		if !ok {
+			m.notice = "Custom compaction instructions are unavailable"
 			return nil
 		}
+		return m.startOperation("Compacting", func(ctx context.Context) error { return custom.CompactWithInstructions(ctx, keep, args) })
 	}
-	return m.startOperation("Compacting", func(ctx context.Context) error {
-		return c.Compact(ctx, keep)
-	})
+	return m.startOperation("Compacting", func(ctx context.Context) error { return c.Compact(ctx, keep) })
 }
 
 func (m *model) resume() tea.Cmd {
@@ -398,13 +417,12 @@ func (m *model) hostResult(result hostDone) {
 		m.notice = errorNotice(result.err, true)
 		return
 	}
-	if result.name == "reload" || result.name == "mcp" {
+	pathChanged := result.previousPath != m.conversationPath()
+	if pathChanged || result.name == "reload" || result.name == "mcp" {
 		m.loadPreferences()
-	}
-	if result.name == "reload" || result.name == "mcp" || result.name == "theme" {
 		m.loadConfig()
 	}
-	if result.previousPath != m.conversationPath() || result.name == "new" && m.conversationPath() == "" {
+	if pathChanged || result.name == "new" && m.conversationPath() == "" {
 		m.scrollback.next = 0
 		m.loadHistory()
 		m.loadInputHistory()
@@ -414,7 +432,7 @@ func (m *model) hostResult(result hostDone) {
 	}
 	m.updateCurrentModel("")
 	m.notice = ""
-	if result.name == "fork-at" && result.forkText != "" {
+	if result.name == "fork" && result.forkText != "" {
 		m.editorRevision++
 		m.editor.SetValue(result.forkText)
 		m.editor.MoveToEnd()

@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -207,14 +206,11 @@ func (o options) sessionMatches(dir, cwd, selector string, crossProject bool) (l
 		suffix := filepath.Ext(file.path)
 		id := strings.TrimSuffix(filepath.Base(file.path), suffix)
 		match := sessionMatch{path: file.path, crossProject: crossProject}
-		if suffix == ".jsonl" {
-			headerID, headerCWD := readSessionHeader(file.path)
-			if headerID != "" {
-				id = headerID
-			}
-			if headerCWD != "" {
-				match.cwd = headerCWD
-				match.crossProject = filepath.Clean(headerCWD) != cwd
+		if metadata, _, err := workspace.ReadTranscriptMetadata(context.Background(), file.path); err == nil {
+			id = metadata.ID
+			if metadata.CWD != "" {
+				match.cwd = metadata.CWD
+				match.crossProject = filepath.Clean(metadata.CWD) != cwd
 			}
 		}
 		if !strings.HasPrefix(id, selector) {
@@ -256,25 +252,6 @@ func uniqueSession(matches []indexedSession, selector string) (sessionMatch, err
 	default:
 		return sessionMatch{}, fmt.Errorf("ambiguous session ID %q (%d matches); specify a full path", selector, len(matches))
 	}
-}
-
-func readSessionHeader(path string) (id, cwd string) {
-	file, err := os.Open(path)
-	if err != nil {
-		return "", ""
-	}
-	defer file.Close()
-	// Session metadata is on the first line. Limit discovery work for native
-	// transcripts whose first record may contain a large message.
-	line, err := bufio.NewReaderSize(file, 16<<10).ReadSlice('\n')
-	if err != nil && !errors.Is(err, io.EOF) {
-		return "", ""
-	}
-	var header struct{ Type, ID, CWD string }
-	if json.Unmarshal([]byte(strings.TrimPrefix(string(line), "\ufeff")), &header) != nil || header.Type != "session" {
-		return "", ""
-	}
-	return header.ID, header.CWD
 }
 
 func confirmSessionFork(in *os.File, menu io.Writer, source sessionMatch) (bool, error) {

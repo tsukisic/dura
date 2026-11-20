@@ -231,13 +231,13 @@ func (m *model) showHelp() {
 		add("app.model.cycleBackward", "Previous model")
 		add("app.thinking.cycle", "Cycle thinking level")
 	}
-	lines = append(lines, "/tree              Browse conversation history", "/settings          Display settings", "/quit              Exit GoPi")
+	lines = append(lines, "/tree              Browse conversation history", "/settings          Display settings", "/debug             Save a local terminal diagnostic", "/quit              Exit GoPi")
 	if m.canSetModel() {
 		lines = append(lines, "/model [id]      Switch model")
 		add("app.model.select", "Open the model selector")
 	}
 	if _, ok := m.convo.(sdk.Compactor); ok {
-		lines = append(lines, "/compact [keep]  Summarize earlier conversation")
+		lines = append(lines, "/compact [instructions]  Summarize earlier conversation")
 	}
 	if m.savedSessionHost() != nil {
 		lines = append(lines, "/resume          Open a saved session")
@@ -268,7 +268,7 @@ func (m *model) showHelp() {
 			}
 		}
 	}
-	p := &panel{title: "Help"}
+	p := &panel{title: "Hotkeys and commands"}
 	for _, line := range lines {
 		p.items = append(p.items, panelItem{label: line})
 	}

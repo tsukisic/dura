@@ -16,14 +16,6 @@ type PromptCache struct {
 	Short int64 `json:"short"`
 }
 
-// TokenCost contains prices per million tokens, in USD.
-type TokenCost struct {
-	Input      float64 `json:"input"`
-	Output     float64 `json:"output"`
-	CacheRead  float64 `json:"cacheRead"`
-	CacheWrite float64 `json:"cacheWrite"`
-}
-
 func (m Model) validateCacheConfig() error {
 	if m.PromptCache != nil && (m.PromptCache.Short < 0 || m.PromptCache.Short > math.MaxInt64/int64(time.Second)) {
 		return fmt.Errorf("%s: promptCache.short must be a duration in seconds", m.Selector())

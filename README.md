@@ -30,7 +30,7 @@ mkdir -p "$bin" &&
 
 `gop` 等同于为本次启动指定 `--engine session`（JSONL），`god` 指定 `--engine durable`（SQLite）。两者共用 `gopi` 的可执行文件、子命令和配置。用 `-c`（`--continue`）或 `-r`（`--resume`）启动时，候选会话按本次选择的引擎筛选。显式 `--engine` 可覆盖短命令的选择，例如 `god --engine session -c`。
 
-`gopi` 创建会话时默认使用 JSONL。启动时省略 `--engine`，`gopi --continue` 和 `gopi --resume` 会在两种格式中选择，`gopi --session PATH` 会识别已有文件的格式。进入 TUI 后，任一入口都能用 `/open PATH` 或 `/resume` 切换到任一格式，新会话沿用切换后的引擎。
+`gopi` 创建会话时默认使用 JSONL。启动时省略 `--engine`，`gopi --continue` 和 `gopi --resume` 会在两种格式中选择，`gopi --session PATH` 会识别已有文件的格式。进入 TUI 后，任一入口都能用 `/resume` 切换到任一格式，新会话沿用切换后的引擎。
 
 重复执行上面的命令即可更新本地构建。通过带版本的 `go install` 安装的 `gopi` 也可使用同样两个链接，`update --self` 和 `update --all` 会更新共同的目标文件。
 
@@ -42,7 +42,16 @@ mkdir -p "$bin" &&
 
 输入 `/` 会在编辑框上方列出最多六个候选，按字母排序。用 ↑↓ 移动，Enter 确认高亮项，Tab 将候选填入草稿，Esc 收起菜单。需要路径或其他输入的命令可在草稿中补齐参数。
 
-在 `/model` 输入模型名搜索。Enter 切换当前会话，Ctrl+S 将高亮模型存为新会话默认，Ctrl+T 选择该模型的推理档位。Tab 进入轮换清单，Space 勾选，Ctrl+S 保存；回到对话后用 Ctrl+P 轮换。完整命令和快捷键见 `/help`。
+在 `/model` 输入模型名搜索。Enter 切换当前会话，Ctrl+S 将高亮模型存为新会话默认，Ctrl+T 调整高亮候选的档位。输入 `/effort` 可单独查看或修改当前模型的推理档位。Tab 进入轮换清单，Space 勾选，Ctrl+S 保存；回到对话后用 Ctrl+P 轮换。完整命令和快捷键见 `/hotkeys`。
+
+| 日常操作 | 用法 |
+|---|---|
+| 看这次会话花了多少 | `/session` 显示历史消息和工具次数、输入输出 token、缓存及各模型费用。价格缺失时显示 unknown，已知模型的费用仍可查。 |
+| 指定摘要保留什么 | `/compact 保留失败原因和已排除方案`，省略文字使用默认摘要。 |
+| 打开其他项目的会话 | `/resume` 默认显示当前项目，Tab 切换到全部项目，再按名称、路径或会话 ID 搜索。 |
+| 搬入 Pi 历史 | `/import PATH` 保留源会话 ID 和工作目录，选择 `/export` 可以再导出 JSONL 或 HTML。 |
+| 修复单个 MCP 连接 | `/mcp` 选择服务和 Reconnect。也可以直接输入 `/mcp reconnect NAME`。 |
+| 收集终端显示问题 | `/debug` 将窗口尺寸、滚动位置和当前对话视口写入本机临时 JSON 文件。返回的路径可直接打开，文件可能含屏上可见的会话内容。 |
 
 ```sh
 git diff | ./gopi -p '总结改动'
@@ -159,7 +168,7 @@ go test -race ./...
 
 ## 会话、配置与扩展
 
-- `workspace.Open(ctx, path, engine, cfg)` 为应用提供稳定的会话对象。`Switch`、终端 `/open` 和 RPC `switch_session` 根据文件内容识别 JSONL 或 SQLite。切换后沿用订阅，新建和克隆使用当前会话的引擎。
+- `workspace.Open(ctx, path, engine, cfg)` 为应用提供稳定的会话对象。`Switch`、终端 `/resume` 和 RPC `switch_session` 根据文件内容识别 JSONL 或 SQLite。切换后沿用订阅，新建和克隆使用当前会话的引擎。
 - `--compact-at N` 按估算的输入 token 数触发压缩，`--keep-messages N` 控制保留的最近消息数。`/tree` 可查看压缩前的消息，`/export transcript.jsonl` 导出 Pi v3 会话树。
 - `--list-models` 列出注册模型。个人配置目录内的 `models.json` 可以声明新的模型、端点和别名。在已受信任的项目中，项目目录内的 `.gopi/models.json` 可追加项目配置。
 - `gopi install SOURCE` 安装用户资源包，`--local` 安装到受信任的项目。用 `gopi list` 和 `gopi remove SOURCE` 查看和移除配置。用 `gopi config` 启用或停用资源，按 Tab 切换个人与项目设置。

@@ -169,9 +169,6 @@ func TestLiveExtensionCatalogAcrossEngines(t *testing.T) {
 			models(false)
 			commands("skill:old-skill", "skill:new-skill")
 			commands("old-prompt", "new-prompt")
-			if got := command("themes", "prompt", "/theme", "").Data.Text; !strings.Contains(got, "old-theme") {
-				t.Fatalf("startup theme list: %q", got)
-			}
 			command("held", "prompt", "hold", "")
 			delta("old stream")
 			command("conflict", "prompt", "/publish conflict", "already registered")
@@ -191,9 +188,6 @@ func TestLiveExtensionCatalogAcrossEngines(t *testing.T) {
 			models(true)
 			commands("skill:new-skill", "skill:old-skill")
 			commands("new-prompt", "old-prompt")
-			if got := command("themes", "prompt", "/theme", "").Data.Text; !strings.Contains(got, "new-theme") || strings.Contains(got, "old-theme") {
-				t.Fatalf("published theme list: %q", got)
-			}
 			if got := command("mcp-after", "mcp", "", "").Data.Text; got != "mcp__new__greet  direct" {
 				t.Fatalf("published MCP catalog: %q", got)
 			}

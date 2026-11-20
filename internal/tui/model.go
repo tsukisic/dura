@@ -169,6 +169,11 @@ func (m *model) Update(msg tea.Msg) (_ tea.Model, cmd tea.Cmd) {
 		m.lightBackground = light
 		m.applyTheme()
 		return m, m.scheduleExtensionRenders()
+	case mcpPanelTick:
+		if m.panel == msg.panel {
+			return m, msg.refresh()
+		}
+		return m, nil
 	case activityTick:
 		m.clockPending = false
 		return m, m.activityClock()
@@ -224,6 +229,8 @@ func (m *model) Update(msg tea.Msg) (_ tea.Model, cmd tea.Cmd) {
 				m.event(item)
 			case operationDone:
 				m.finishOperation(item.err)
+			case mcpActionDone:
+				cmds = append(cmds, m.finishMCPAction(item))
 			case hostDone:
 				m.hostResult(item)
 			case *bashRun:
@@ -352,7 +359,7 @@ func (m *model) event(ev agent.Event) {
 			m.loadHistory()
 			m.following = true
 			m.usage = agent.Usage{}
-
+			m.updateCurrentModel("")
 		}
 		m.endActivity(ev.Error, "Branch selected")
 	}

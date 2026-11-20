@@ -34,6 +34,7 @@ type remoteTool struct {
 	info       ToolInfo
 	manager    *Manager
 	generation *generation
+	server     *server
 }
 
 func namespace(server string) string {
@@ -107,7 +108,7 @@ func discover(ctx context.Context, name string, s *server) ([]toolDefinition, er
 	return tools, nil
 }
 
-func (g *generation) installTools(m *Manager, defs []toolDefinition) error {
+func (g *generation) installTools(m *Manager, owner *generation, defs []toolDefinition) error {
 	const nameLimit = 64
 	tools := make(map[string]*remoteTool, len(g.tools)+len(defs))
 	maps.Copy(tools, g.tools)
@@ -144,7 +145,7 @@ func (g *generation) installTools(m *Manager, defs []toolDefinition) error {
 			}
 		}
 		names = append(names, info.Name)
-		tools[info.Name] = &remoteTool{info: info, manager: m, generation: g}
+		tools[info.Name] = &remoteTool{info: info, manager: m, generation: owner, server: g.servers[info.Server]}
 	}
 	slices.Sort(names)
 	g.tools, g.names = tools, names
@@ -160,9 +161,7 @@ func (t *remoteTool) Spec() agent.ToolSpec { return cloneInfo(t.info).ToolSpec }
 
 // DurableToolVersion identifies the configured backend for recovered calls.
 func (t *remoteTool) DurableToolVersion() string {
-	t.manager.mu.Lock()
-	cfg := t.generation.servers[t.info.Server].config
-	t.manager.mu.Unlock()
+	cfg := t.server.config
 	key := struct {
 		CWD, Command, URL, RemoteName string
 		Args                          []string
@@ -173,13 +172,11 @@ func (t *remoteTool) DurableToolVersion() string {
 }
 
 func (t *remoteTool) Execute(ctx context.Context, args json.RawMessage, _ func(string)) ([]agent.Block, error) {
-	result, err := t.manager.call(ctx, t.generation, t.info.Name, args)
+	result, err := t.manager.call(ctx, t, t.info.Name, args)
 	if err != nil {
 		return nil, err
 	}
-	t.manager.mu.Lock()
-	readable := t.generation.servers[t.info.Server].resources
-	t.manager.mu.Unlock()
+	readable := t.server.resources
 	blocks, err := contentBlocks(result, t.info.Server, readable)
 	if err != nil {
 		return nil, err
@@ -195,7 +192,7 @@ func (t *remoteTool) Execute(ctx context.Context, args json.RawMessage, _ func(s
 }
 
 func (t *remoteTool) ExecuteStructured(ctx context.Context, args json.RawMessage) (json.RawMessage, error) {
-	result, err := t.manager.call(ctx, t.generation, t.info.Name, args)
+	result, err := t.manager.call(ctx, t, t.info.Name, args)
 	if err != nil {
 		return nil, err
 	}
@@ -222,7 +219,7 @@ func (s *Startup) Tools() []agent.Tool {
 func (m *Manager) tools(startup *Startup) []agent.Tool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	g := m.current
+	g := m.catalogLocked()
 	if g == nil {
 		return nil
 	}
@@ -238,11 +235,11 @@ func (m *Manager) tools(startup *Startup) []agent.Tool {
 		}
 	}
 	if hasDeferred {
-		tools = append(tools, m.searchTool(g, nil, nil))
+		tools = append(tools, m.searchTool(m.current, nil, nil))
 	}
 	for _, server := range g.servers {
 		if server.resources {
-			tools = append(tools, m.resourceTools(g, startup)...)
+			tools = append(tools, m.resourceTools(m.current, startup)...)
 			break
 		}
 	}
@@ -253,7 +250,7 @@ func (m *Manager) tools(startup *Startup) []agent.Tool {
 func (m *Manager) DirectTools() []agent.Tool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	g := m.current
+	g := m.catalogLocked()
 	if g == nil {
 		return nil
 	}
@@ -270,10 +267,10 @@ func (m *Manager) DirectTools() []agent.Tool {
 func (m *Manager) ResourceTools() []agent.Tool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if g := m.current; g != nil {
+	if g := m.catalogLocked(); g != nil {
 		for _, s := range g.servers {
 			if s.resources {
-				return m.resourceTools(g, nil)
+				return m.resourceTools(m.current, nil)
 			}
 		}
 	}
@@ -284,7 +281,7 @@ func (m *Manager) ResourceTools() []agent.Tool {
 func (m *Manager) Catalog() []ToolInfo {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	g := m.current
+	g := m.catalogLocked()
 	if g == nil {
 		return nil
 	}
@@ -302,7 +299,7 @@ func (m *Manager) Catalog() []ToolInfo {
 func (m *Manager) DeferredTools(names ...string) []agent.Tool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	g := m.current
+	g := m.catalogLocked()
 	if g == nil {
 		return nil
 	}
@@ -322,7 +319,7 @@ func (m *Manager) DeferredTools(names ...string) []agent.Tool {
 func (m *Manager) CodemodeEnabled() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	g := m.current
+	g := m.catalogLocked()
 	if g == nil || !g.autoCode {
 		return false
 	}
@@ -339,7 +336,7 @@ func (m *Manager) CodemodeEnabled() bool {
 func (m *Manager) CodemodeTools() []agent.Tool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	g := m.current
+	g := m.catalogLocked()
 	if g == nil {
 		return nil
 	}
@@ -358,20 +355,54 @@ func (m *Manager) Call(ctx context.Context, name string, args json.RawMessage) (
 	return m.call(ctx, nil, name, args)
 }
 
-func (m *Manager) call(ctx context.Context, expected *generation, name string, args json.RawMessage) (*mcp.CallToolResult, error) {
-	g, err := m.acquire(expected)
+func (m *Manager) acquireTool(ctx context.Context, expected *remoteTool, name string) (*remoteTool, error) {
+	for {
+		m.mu.Lock()
+		var owner *generation
+		if expected != nil {
+			owner = expected.generation
+		}
+		g, err := m.generationLocked(owner)
+		if err != nil {
+			m.mu.Unlock()
+			return nil, err
+		}
+		t := g.tools[name]
+		if expected != nil && t != expected {
+			var published <-chan struct{}
+			if m.proposed != nil && m.proposed.tools[name] == expected {
+				published = m.published
+			}
+			m.mu.Unlock()
+			if published == nil {
+				return nil, ErrRetired
+			}
+			// The host can start a turn as soon as it installs the proposed
+			// tools. Wait until the proposal has been committed.
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-published:
+				continue
+			}
+		}
+		if t == nil || t.info.Exposure == Hidden {
+			m.mu.Unlock()
+			return nil, fmt.Errorf("%w: tool %q", ErrUnknown, name)
+		}
+		t.server.calls.Add(1)
+		m.mu.Unlock()
+		return t, nil
+	}
+}
+
+func (m *Manager) call(ctx context.Context, expected *remoteTool, name string, args json.RawMessage) (*mcp.CallToolResult, error) {
+	t, err := m.acquireTool(ctx, expected, name)
 	if err != nil {
 		return nil, err
 	}
-	defer g.calls.Done()
-	m.mu.Lock()
-	t := g.tools[name]
-	if t == nil || t.info.Exposure == Hidden {
-		m.mu.Unlock()
-		return nil, fmt.Errorf("%w: tool %q", ErrUnknown, name)
-	}
-	s := g.servers[t.info.Server]
-	m.mu.Unlock()
+	s := t.server
+	defer s.calls.Done()
 	args = bytes.TrimSpace(args)
 	if len(args) == 0 {
 		args = json.RawMessage("{}")

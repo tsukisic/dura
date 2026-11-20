@@ -43,6 +43,16 @@ type Compactor interface {
 	Compact(ctx context.Context, keepLast int) error
 }
 
+// InstructedCompactor accepts a focus for the generated summary.
+type InstructedCompactor interface {
+	CompactWithInstructions(ctx context.Context, keepLast int, instructions string) error
+}
+
+// SessionForker opens a new session before the selected user message.
+type SessionForker interface {
+	ForkAt(ctx context.Context, entryID string) (string, error)
+}
+
 // Commands exposes host-specific actions to frontends. Names omits the leading
 // slash. Run returns text to display and may emit conversation events.
 type Commands interface {

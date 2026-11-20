@@ -12,29 +12,6 @@ import (
 	"github.com/tsukisic/gopi/resources"
 )
 
-func (c *commandSet) ThemeNames() []string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	names := []string{"default"}
-	for _, t := range c.res.Themes {
-		names = append(names, t.Name)
-	}
-	return names
-}
-
-func (c *commandSet) SetTheme(name string) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if source := c.preferenceOverride(preferences.Theme); source != "" {
-		return fmt.Errorf("theme is set by %s", source)
-	}
-	if _, ok := c.res.Theme(name); name != "default" && !ok {
-		return fmt.Errorf("unknown theme %q", name)
-	}
-	c.theme = name
-	return nil
-}
-
 func (c *commandSet) ThemeColors() map[string]string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()

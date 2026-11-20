@@ -93,7 +93,7 @@ func TestSlashCompletionRows(t *testing.T) {
 					labels = append(labels, strings.Fields(strings.TrimPrefix(line, "❯ "))[0])
 				}
 			}
-			want := []string{"/config", "/copy", "/exit", "/fork", "/help", "/hotkeys"}
+			want := []string{"/copy", "/debug", "/fork", "/hotkeys", "/model", "/quit"}
 			if height == 8 {
 				want = want[:4]
 				if regular {

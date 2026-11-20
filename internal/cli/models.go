@@ -287,7 +287,7 @@ func (r deferredModelRoute) Stream(ctx context.Context, req agent.Request, emit 
 
 func (r deferredModelRoute) PollDeferred(ctx context.Context, _ string, token string, emit func(agent.Block) error) (agent.Reply, error) {
 	reply, err := r.deferred.PollDeferred(ctx, r.route.modelID, token, emit)
-	return reply, redactAPIKeyError(err, r.route.apiKey)
+	return r.route.account(reply), redactAPIKeyError(err, r.route.apiKey)
 }
 
 func (r deferredModelRoute) CancelDeferred(ctx context.Context, _ string, token string) error {
@@ -299,15 +299,21 @@ type modelRoute struct {
 	modelID string
 	client  agent.Provider
 	apiKey  string
+	catalog *provider.Registry
 }
 
 func (r modelRoute) stream(ctx context.Context, req agent.Request, emit func(agent.Block) error) (agent.Reply, error) {
 	req.Model = r.modelID
 	if r.model.IsCallback() {
-		return r.model.StreamCallback(ctx, req, emit)
+		reply, err := r.model.StreamCallback(ctx, req, emit)
+		return r.account(reply), err
 	}
 	reply, err := r.client.Stream(ctx, req, emit)
-	return reply, redactAPIKeyError(err, r.apiKey)
+	return r.account(reply), redactAPIKeyError(err, r.apiKey)
+}
+
+func (r modelRoute) account(reply agent.Reply) agent.Reply {
+	return r.catalog.AccountReply(r.model, reply)
 }
 
 func (r *modelRoutes) stream(ctx context.Context, req agent.Request, emit func(agent.Block) error, registry *provider.Registry, warming *cacheWarmer) (agent.Reply, error) {
@@ -333,12 +339,14 @@ func (r *modelRoutes) route(selector string, registry *provider.Registry) (model
 		cfg = *r.direct
 		name = r.directProvider
 		route.modelID, cfg.Thinking = splitLevel(selector)
+		route.model = provider.Model{Provider: name, ID: route.modelID}
 	} else {
 		model, err := registry.Resolve(selector)
 		if err != nil {
 			return modelRoute{}, err
 		}
 		route.model, route.modelID = model, model.ID
+		route.catalog = registry
 		if model.IsCallback() {
 			return route, nil
 		}

@@ -19,13 +19,17 @@ var (
 
 // Manager maintains the active MCP connections and drains retired ones.
 type Manager struct {
-	cwd      string
-	reloadMu sync.Mutex
-	mu       sync.Mutex
-	current  *generation
-	closed   bool
-	retired  sync.WaitGroup
-	closeErr error
+	cwd        string
+	reloadMu   sync.Mutex
+	changeMu   sync.Mutex
+	mu         sync.Mutex
+	current    *generation
+	proposed   *generation
+	published  chan struct{}
+	closed     bool
+	retired    sync.WaitGroup
+	closeErr   error
+	configured *configuredServers
 }
 
 type generation struct {
@@ -34,7 +38,6 @@ type generation struct {
 	tools    map[string]*remoteTool
 	names    []string
 	autoCode bool
-	calls    sync.WaitGroup
 }
 
 type server struct {
@@ -42,6 +45,7 @@ type server struct {
 	session     *mcp.ClientSession
 	resources   bool
 	description string
+	calls       sync.WaitGroup
 }
 
 // Open connects servers declared in the explicitly approved config paths.
@@ -81,6 +85,7 @@ func (m *Manager) Reload(ctx context.Context, paths []string) error {
 	m.mu.Lock()
 	previous := m.current
 	m.current = g
+	m.configured = nil
 	m.mu.Unlock()
 	m.retire(previous)
 	return nil
@@ -111,35 +116,48 @@ func (m *Manager) prepare(ctx context.Context, cfg configuration) (*generation, 
 	if err := ctx.Err(); err != nil {
 		return nil, errors.Join(err, g.close())
 	}
-	if err := g.installTools(m, tools); err != nil {
+	if err := g.installTools(m, g, tools); err != nil {
 		return nil, errors.Join(err, g.close())
 	}
 	return g, nil
 }
 
-func (m *Manager) acquire(expected *generation) (*generation, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+// catalogLocked exposes the proposal while the host builds its tool catalog.
+func (m *Manager) catalogLocked() *generation {
+	if m.proposed != nil {
+		return m.proposed
+	}
+	return m.current
+}
+
+// generationLocked checks that a handle belongs to the current catalog.
+func (m *Manager) generationLocked(expected *generation) (*generation, error) {
 	if m.closed {
 		return nil, ErrClosed
 	}
 	if expected != nil && m.current != expected {
 		return nil, ErrRetired
 	}
-	g := m.current
-	g.calls.Add(1)
-	return g, nil
+	return m.current, nil
 }
 
 func (m *Manager) retire(g *generation) {
-	if g == nil {
+	if g != nil {
+		for _, name := range g.order {
+			m.retireServer(name, g.servers[name])
+		}
+	}
+}
+
+func (m *Manager) retireServer(name string, s *server) {
+	if s == nil {
 		return
 	}
 	m.retired.Go(func() {
-		g.calls.Wait()
-		if err := g.close(); err != nil {
+		s.calls.Wait()
+		if err := s.session.Close(); err != nil {
 			m.mu.Lock()
-			m.closeErr = errors.Join(m.closeErr, err)
+			m.closeErr = errors.Join(m.closeErr, fmt.Errorf("mcptools: close server %q: %w", name, err))
 			m.mu.Unlock()
 		}
 	})

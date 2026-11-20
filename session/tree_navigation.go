@@ -54,6 +54,9 @@ func (s *Session) NavigateTree(ctx context.Context, targetID string, options Tre
 	branch := Entry{Type: EntryBranch, ParentID: targetID}
 	if target.Message != nil && (target.Message.Role == "user" || target.Message.Role == "custom") {
 		branch.ParentID = target.ParentID
+		if target.Model != BranchModel(s.history.entries, target.ParentID) {
+			branch.Model = target.Model
+		}
 		draft = messageText(*target.Message)
 	}
 	if options.Summarize {
@@ -68,6 +71,7 @@ func (s *Session) NavigateTree(ctx context.Context, targetID string, options Tre
 			branch.Type = EntryBranchSummary
 			branch.BranchSummary = &BranchSummary{Summary: summary, FromID: head}
 			branch.StopReason, branch.Usage = reply.StopReason, &reply.Usage
+			branch.ModelUsage = []agent.ModelUsage{reply.AccountedUsage(model)}
 		}
 	}
 	event.EntryID, err = s.append(op.ctx, branch)

@@ -26,7 +26,7 @@ func (g *toolGroup) startMCP(ctx context.Context) {
 	g.mcpDone = make(chan struct{})
 	go func() {
 		defer close(g.mcpDone)
-		g.startup.Run(ctx, g.refreshMCP)
+		g.startup.Run(ctx, func() error { return g.refreshMCP(false) })
 	}()
 }
 
@@ -126,11 +126,10 @@ func (g *toolGroup) describeMCPDiscovery(mounted map[string]bool, catalog []mcpt
 		for _, server := range g.startup.IndirectServers() {
 			add(server.Namespace, server.Exposure, server.Description)
 		}
-	} else {
-		for _, info := range catalog {
-			if (info.Exposure == mcptools.Codemode || info.Exposure == mcptools.Deferred) && !mounted[info.Name] {
-				add("mcp__"+strings.ReplaceAll(info.Server, "-", "_"), info.Exposure, info.ServerDescription)
-			}
+	}
+	for _, info := range catalog {
+		if (info.Exposure == mcptools.Codemode || info.Exposure == mcptools.Deferred) && !mounted[info.Name] {
+			add("mcp__"+strings.ReplaceAll(info.Server, "-", "_"), info.Exposure, info.ServerDescription)
 		}
 	}
 	warning := ""

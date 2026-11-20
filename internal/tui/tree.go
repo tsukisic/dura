@@ -7,6 +7,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/gopi/sdk"
 	"github.com/tsukisic/gopi/session"
 )
 
@@ -83,7 +84,14 @@ func compactMessage(summary string) agent.Message {
 }
 
 func (m *model) showForkPicker() {
-	host, history := m.hostCommand("fork-at"), m.convo
+	var host sdk.SessionForker
+	for _, commands := range m.commands {
+		if forker, ok := commands.(sdk.SessionForker); ok {
+			host = forker
+			break
+		}
+	}
+	history := m.convo
 	entries, ok := history.(interface {
 		Entries() []session.Entry
 		Head() string
@@ -107,7 +115,7 @@ func (m *model) showForkPicker() {
 				return nil
 			}
 			m.panel = nil
-			return m.runHost(host, "fork-at", entry.ID, text)
+			return m.runHostOperation("fork", text, func(ctx context.Context) (string, error) { return host.ForkAt(ctx, entry.ID) })
 		}})
 	}
 	if len(p.items) == 0 {

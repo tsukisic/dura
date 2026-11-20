@@ -74,7 +74,7 @@ func (m *model) showProjectTrust(commands sdk.Commands, host projectTrustHost) {
 		}
 		p.items = append(p.items, panelItem{label: label, action: func() tea.Cmd {
 			m.panel = nil
-			return m.runHost(commands, "trust", option.choice, "")
+			return m.runHost(commands, "trust", option.choice)
 		}})
 	}
 	p.key = func(key string) (tea.Cmd, bool) {

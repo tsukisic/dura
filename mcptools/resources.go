@@ -52,11 +52,16 @@ type resourceServer struct {
 	server *server
 }
 
-func (m *Manager) resourceServers(g *generation, name, cursor string) ([]resourceServer, error) {
+func (m *Manager) acquireResourceServers(expected *generation, name, cursor string) ([]resourceServer, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	g, err := m.generationLocked(expected)
+	if err != nil {
+		return nil, err
+	}
 	if name != "" {
 		if s := g.servers[name]; s != nil && s.resources {
+			s.calls.Add(1)
 			return []resourceServer{{name, s}}, nil
 		}
 		return nil, fmt.Errorf("%w: resource server %q", ErrUnknown, name)
@@ -67,6 +72,7 @@ func (m *Manager) resourceServers(g *generation, name, cursor string) ([]resourc
 	var servers []resourceServer
 	for _, name := range g.order {
 		if s := g.servers[name]; s.resources {
+			s.calls.Add(1)
 			servers = append(servers, resourceServer{name, s})
 		}
 	}
@@ -74,14 +80,12 @@ func (m *Manager) resourceServers(g *generation, name, cursor string) ([]resourc
 }
 
 func (m *Manager) listResources(ctx context.Context, expected *generation, name, cursor string) (ResourcePage, error) {
-	g, err := m.acquire(expected)
+	servers, err := m.acquireResourceServers(expected, name, cursor)
 	if err != nil {
 		return ResourcePage{}, err
 	}
-	defer g.calls.Done()
-	servers, err := m.resourceServers(g, name, cursor)
-	if err != nil {
-		return ResourcePage{}, err
+	for _, entry := range servers {
+		defer entry.server.calls.Done()
 	}
 	page := ResourcePage{Resources: []Resource{}}
 	for _, entry := range servers {
@@ -119,14 +123,12 @@ func (m *Manager) listResources(ctx context.Context, expected *generation, name,
 }
 
 func (m *Manager) listTemplates(ctx context.Context, expected *generation, name, cursor string) (ResourceTemplatePage, error) {
-	g, err := m.acquire(expected)
+	servers, err := m.acquireResourceServers(expected, name, cursor)
 	if err != nil {
 		return ResourceTemplatePage{}, err
 	}
-	defer g.calls.Done()
-	servers, err := m.resourceServers(g, name, cursor)
-	if err != nil {
-		return ResourceTemplatePage{}, err
+	for _, entry := range servers {
+		defer entry.server.calls.Done()
 	}
 	page := ResourceTemplatePage{Templates: []ResourceTemplate{}}
 	for _, entry := range servers {
@@ -164,17 +166,15 @@ func (m *Manager) listTemplates(ctx context.Context, expected *generation, name,
 }
 
 func (m *Manager) readResource(ctx context.Context, expected *generation, name, uri string) (*mcp.ReadResourceResult, error) {
-	g, err := m.acquire(expected)
+	if name == "" {
+		return nil, fmt.Errorf("%w: resource server %q", ErrUnknown, name)
+	}
+	servers, err := m.acquireResourceServers(expected, name, "")
 	if err != nil {
 		return nil, err
 	}
-	defer g.calls.Done()
-	m.mu.Lock()
-	s := g.servers[name]
-	m.mu.Unlock()
-	if s == nil || !s.resources {
-		return nil, fmt.Errorf("%w: resource server %q", ErrUnknown, name)
-	}
+	s := servers[0].server
+	defer s.calls.Done()
 	if uri == "" {
 		return nil, errors.New("resource URI is required")
 	}

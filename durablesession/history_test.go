@@ -3,6 +3,7 @@ package durablesession
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -269,5 +270,61 @@ func TestConversationConfigurationAppliesToNextRequest(t *testing.T) {
 				t.Fatalf("request configuration = %+v", requests)
 			}
 		})
+	}
+}
+
+func TestReopenKeepsCheckpointModelAndLaterSelection(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.sqlite")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	requests := make(chan string, 3)
+	cfg := session.Config{
+		Model: "first:high",
+		Provider: historyProvider(func(ctx context.Context, req agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
+			requests <- req.Model
+			<-ctx.Done()
+			return agent.Reply{}, ctx.Err()
+		}),
+	}
+	s := openHistoryTest(t, path, cfg)
+	done := make(chan error, 1)
+	go func() { done <- s.Prompt(ctx, "checkpoint") }()
+	if got := <-requests; got != "first:high" {
+		t.Fatalf("original request used %q", got)
+	}
+	if err := s.SetModel("second:low"); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("interrupted prompt error = %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg.Model = "launch/default"
+	cfg.Provider = historyProvider(func(_ context.Context, req agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
+		requests <- req.Model
+		return historyReply("answer"), nil
+	})
+	s = openHistoryTest(t, path, cfg)
+	if !s.HasPending() || s.Model() != "second:low" {
+		t.Fatalf("reopened pending=%v model=%q", s.HasPending(), s.Model())
+	}
+	if err := s.Resume(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-requests; got != "first:high" {
+		t.Fatalf("checkpoint request used %q", got)
+	}
+	if got := session.BranchModel(s.Entries(), s.Head()); got != "second:low" {
+		t.Fatalf("settled branch recorded model %q", got)
+	}
+	if err := s.Prompt(t.Context(), "next"); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-requests; got != "second:low" {
+		t.Fatalf("new request used %q", got)
 	}
 }

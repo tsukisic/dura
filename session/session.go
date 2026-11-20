@@ -20,6 +20,7 @@ var (
 )
 
 type Config struct {
+	CWD            string // workspace for newly created transcripts
 	Provider       agent.Provider
 	Model          string
 	System         string
@@ -37,6 +38,7 @@ type Session struct {
 	mu          sync.Mutex
 	provider    agent.Provider
 	model       string
+	baseModel   string
 	system      string
 	catalog     *toolCatalog
 	requestDone chan struct{}
@@ -91,6 +93,7 @@ func newSession(config Config, store Store) (*Session, error) {
 		autoCompaction: config.AutoCompaction,
 		controls:       controls,
 		model:          config.Model,
+		baseModel:      config.Model,
 		catalog:        catalog,
 		history:        history{byID: make(map[string]int)},
 	}, nil
@@ -117,6 +120,13 @@ func OpenStore(ctx context.Context, store Store, config Config) (*Session, error
 	return s, nil
 }
 
+func (s *Session) branchModel() string {
+	if model := BranchModel(s.history.entries, s.history.head()); model != "" {
+		return model
+	}
+	return s.baseModel
+}
+
 // Model returns the model selected for subsequent requests.
 func (s *Session) Model() string {
 	s.mu.Lock()
@@ -130,9 +140,18 @@ func (s *Session) SetModel(model string) error {
 		return errors.New("session requires a model")
 	}
 	s.mu.Lock()
-	s.model = model
-	s.mu.Unlock()
-	return nil
+	defer s.mu.Unlock()
+	if s.active != nil {
+		s.model = model
+		return nil
+	}
+	head := s.history.head()
+	if BranchModel(s.history.entries, head) == model {
+		s.model = model
+		return nil
+	}
+	_, err := s.appendLocked(context.Background(), Entry{Type: EntryBranch, ParentID: head, Model: model})
+	return err
 }
 
 // SetSystemPrompt replaces the system instructions for subsequent requests.

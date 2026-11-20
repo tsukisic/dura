@@ -50,7 +50,7 @@ func slashCommands(prefix string, convo sdk.Conversation, commands []sdk.Command
 			}
 		}
 	}
-	add("help", "hotkeys", "settings", "config", "tree", "fork", "copy", "quit", "exit", "start")
+	add("hotkeys", "settings", "tree", "fork", "copy", "quit", "debug")
 	if _, ok := convo.(sdk.Compactor); ok {
 		add("compact")
 	}
@@ -64,9 +64,7 @@ func slashCommands(prefix string, convo sdk.Conversation, commands []sdk.Command
 		if host == nil {
 			continue
 		}
-		if _, ok := host.(interface {
-			SavedSessions() ([]sdk.SavedSession, error)
-		}); ok {
+		if _, ok := host.(sdk.SavedSessionHost); ok {
 			add("resume")
 		}
 		if _, ok := host.(interface {
@@ -93,8 +91,8 @@ func slashCommands(prefix string, convo sdk.Conversation, commands []sdk.Command
 var commandHelp = map[string]string{
 	"reload": "Reload project resources and extensions", "resume": "Open a saved conversation",
 	"tree": "Navigate the current conversation tree", "fork": "Start a branch from an earlier message",
-	"compact": "Summarize older messages", "model": "Choose the active model", "thinking": "Set the reasoning level",
-	"settings": "Change terminal and session settings", "help": "Show available commands and shortcuts",
+	"compact": "Summarize older messages", "model": "Choose the active model", "effort": "Choose the reasoning effort",
+	"settings": "Change terminal and session settings", "debug": "Save local terminal diagnostics",
 	"new": "Start a conversation", "session": "Show current session details", "export": "Export the current transcript",
 	"copy": "Copy the last assistant reply", "quit": "Exit GoPi", "hotkeys": "Show keyboard shortcuts",
 }

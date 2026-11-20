@@ -325,15 +325,17 @@ func mcpLoginTimeout(value string) (time.Duration, error) {
 	return time.Duration(seconds) * time.Second, nil
 }
 
-func openMCPBrowser(url string) {
+func openMCPBrowser(url string) error {
 	command := "xdg-open"
 	if runtime.GOOS == "darwin" {
 		command = "open"
 	}
 	process := exec.Command(command, url)
-	if process.Start() == nil {
-		go process.Wait()
+	if err := process.Start(); err != nil {
+		return err
 	}
+	go process.Wait()
+	return nil
 }
 
 func splitMCPArgs(input string) ([]string, error) {

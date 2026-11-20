@@ -24,18 +24,20 @@ const (
 // Entry is an immutable node in the transcript tree. A branch entry selects
 // ParentID as the ancestry for subsequent entries.
 type Entry struct {
-	ToolState     json.RawMessage `json:"toolState,omitempty"`
-	ToolPreview   json.RawMessage `json:"toolPreview,omitempty"`
-	ID            string          `json:"id"`
-	ParentID      string          `json:"parentId,omitempty"`
-	Type          EntryType       `json:"type"`
-	Time          time.Time       `json:"time"`
-	Message       *agent.Message  `json:"message,omitempty"`
-	StopReason    string          `json:"stopReason,omitempty"`
-	Usage         *agent.Usage    `json:"usage,omitempty"`
-	Compaction    *Compaction     `json:"compaction,omitempty"`
-	BranchSummary *BranchSummary  `json:"branchSummary,omitempty"`
-	Context       *BranchContext  `json:"context,omitempty"`
+	ToolState     json.RawMessage    `json:"toolState,omitempty"`
+	ToolPreview   json.RawMessage    `json:"toolPreview,omitempty"`
+	ID            string             `json:"id"`
+	ParentID      string             `json:"parentId,omitempty"`
+	Type          EntryType          `json:"type"`
+	Time          time.Time          `json:"time"`
+	Model         string             `json:"model,omitempty"` // selected model and effort at this node
+	Message       *agent.Message     `json:"message,omitempty"`
+	StopReason    string             `json:"stopReason,omitempty"`
+	Usage         *agent.Usage       `json:"usage,omitempty"`
+	ModelUsage    []agent.ModelUsage `json:"modelUsage,omitempty"`
+	Compaction    *Compaction        `json:"compaction,omitempty"`
+	BranchSummary *BranchSummary     `json:"branchSummary,omitempty"`
+	Context       *BranchContext     `json:"context,omitempty"`
 }
 
 // BranchContext selects an explicit model context at a branch entry. It lets
@@ -190,6 +192,21 @@ func (h *history) branch(head string) []Entry {
 	return branch
 }
 
+// BranchModel returns the last model selection on the ancestry of head.
+// An empty result means the transcript has no selection for that branch.
+func BranchModel(entries []Entry, head string) string {
+	for i := len(entries) - 1; i >= 0 && head != ""; i-- {
+		entry := entries[i]
+		if entry.ID == head {
+			if entry.Model != "" {
+				return entry.Model
+			}
+			head = entry.ParentID
+		}
+	}
+	return ""
+}
+
 // Branch returns the ancestry of head in root-to-tip order. An empty head
 // selects the root before the first entry.
 func Branch(entries []Entry, head string) ([]Entry, error) {
@@ -315,10 +332,17 @@ func cloneEntry(entry Entry) Entry {
 		usage := *entry.Usage
 		entry.Usage = &usage
 	}
+	entry.ModelUsage = agent.CloneModelUsage(entry.ModelUsage)
 	return entry
 }
 
 func (s *Session) append(ctx context.Context, entry Entry) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.appendLocked(ctx, entry)
+}
+
+func (s *Session) appendLocked(ctx context.Context, entry Entry) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -326,13 +350,15 @@ func (s *Session) append(ctx context.Context, entry Entry) (string, error) {
 		entry.ID = rand.Text()
 	}
 	entry.Time = time.Now().UTC()
-	s.mu.Lock()
 	previous := s.history.head()
-	if entry.Type != EntryBranch && entry.Type != EntryBranchSummary {
+	selectsBranch := entry.Type == EntryBranch || entry.Type == EntryBranchSummary
+	if !selectsBranch {
 		entry.ParentID = previous
+		if entry.Message != nil && entry.Model == "" {
+			entry.Model = s.model
+		}
 	}
 	err := s.history.validate(entry)
-	s.mu.Unlock()
 	if err != nil {
 		return "", err
 	}
@@ -341,9 +367,10 @@ func (s *Session) append(ctx context.Context, entry Entry) (string, error) {
 			return "", fmt.Errorf("append session entry: %w", err)
 		}
 	}
-	s.mu.Lock()
 	s.history.record(entry)
-	s.mu.Unlock()
+	if selectsBranch {
+		s.model = s.branchModel()
+	}
 	return entry.ID, nil
 }
 

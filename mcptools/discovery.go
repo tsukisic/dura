@@ -87,9 +87,9 @@ func (t localTool) Execute(ctx context.Context, args json.RawMessage, _ func(str
 func (m *Manager) DiscoveryTool(onSelect func([]string) error) agent.Tool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	g := m.current
+	g := m.catalogLocked()
 	if g != nil && len(g.search("", 1)) != 0 {
-		return m.searchTool(g, nil, onSelect)
+		return m.searchTool(m.current, nil, onSelect)
 	}
 	return nil
 }
@@ -122,14 +122,14 @@ func (m *Manager) searchTool(expected *generation, wait func(context.Context) er
 					return nil, err
 				}
 			}
-			g, err := m.acquire(expected)
+			m.mu.Lock()
+			g, err := m.generationLocked(expected)
 			if err != nil {
+				m.mu.Unlock()
 				return nil, err
 			}
-			m.mu.Lock()
 			matches := g.search(input.Query, min(input.Limit, 50))
 			m.mu.Unlock()
-			g.calls.Done()
 			if onSelect != nil && len(matches) != 0 {
 				names := make([]string, 0, len(matches))
 				for _, match := range matches {

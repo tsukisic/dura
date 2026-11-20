@@ -49,7 +49,7 @@ type toolGroup struct {
 	codeVersion      string
 	discoveryHint    string
 	discoveryWarning string
-	refreshMCP       func() error
+	refreshMCP       func(bool) error
 	promoted         map[string]bool
 	tools            []agent.Tool
 	mu               sync.Mutex
@@ -89,7 +89,7 @@ func splitSelection(text string) []string {
 	return names
 }
 
-func (g *toolGroup) prepareTools(ctx context.Context, opts options, res *resources.Resources, target toolSession, scriptStore codemode.Store, declarations []extensions.ResourceDeclarations, mcpOptions mcptools.OpenOptions, startup bool) error {
+func (g *toolGroup) prepareTools(ctx context.Context, opts options, res *resources.Resources, target toolSession, scriptStore codemode.Store, declarations []extensions.ResourceDeclarations, mcpOptions mcptools.OpenOptions, startup bool, updateExecution func([]agent.Tool, string) error) error {
 	g.promoted = make(map[string]bool)
 	if opts.noTools {
 		return nil
@@ -120,30 +120,36 @@ func (g *toolGroup) prepareTools(ctx context.Context, opts options, res *resourc
 			return err
 		}
 	}
-	build := func() error {
+	build := func(updatePrompt bool) error {
 		tools, mounted, err := g.buildTools(opts, res, target, scriptStore, builtins)
 		if err != nil {
 			return err
 		}
 		if g.active {
-			if _, err := target.SetTools(tools); err != nil {
+			if updatePrompt {
+				hint, _ := g.describeMCPDiscovery(mounted, g.mcp.Catalog())
+				err = updateExecution(tools, hint)
+			} else {
+				_, err = target.SetTools(tools)
+			}
+			if err != nil {
 				return err
 			}
 		}
 		g.tools, g.mounted = tools, mounted
 		return nil
 	}
-	if err := build(); err != nil {
+	if err := build(false); err != nil {
 		return err
 	}
-	if g.startup != nil {
-		g.refreshMCP = func() error {
+	if g.mcp != nil {
+		g.refreshMCP = func(updatePrompt bool) error {
 			g.mu.Lock()
 			defer g.mu.Unlock()
 			if !g.active {
 				return nil
 			}
-			return build()
+			return build(updatePrompt)
 		}
 	}
 	return nil
@@ -212,7 +218,7 @@ func (g *toolGroup) buildTools(opts options, res *resources.Resources, target to
 		}
 		seen[name] = true
 	}
-	names, err := selectNames(candidates, defaults, selection, splitSelection(opts.excludeTools), g.startup != nil)
+	names, err := selectNames(candidates, defaults, selection, splitSelection(opts.excludeTools), g.active || g.startup != nil)
 	if err != nil {
 		return nil, nil, err
 	}

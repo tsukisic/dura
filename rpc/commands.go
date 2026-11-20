@@ -93,7 +93,7 @@ func (s *server) handle(line []byte) {
 		s.reply(req, object{"text": text}, nil)
 	case "get_commands":
 		s.reply(req, object{"commands": s.listCommands()}, nil)
-	case "new_session", "switch_session", "clone", "import", "export", "export_html":
+	case "new_session", "open", "switch_session", "clone", "import", "export", "export_html":
 		s.workspaceCommand(req)
 	case "set_model":
 		s.setModel(req)
@@ -190,7 +190,22 @@ func (s *server) workspaceCommand(req request) {
 			return
 		}
 		name = "new"
-	case "switch_session":
+	case "open", "switch_session":
+		if host := capability[interface {
+			OpenSession(context.Context, string) error
+		}](s); host != nil {
+			s.start(req, false, func(ctx context.Context) (any, error) {
+				s.hostMu.Lock()
+				defer s.hostMu.Unlock()
+				err := host.OpenSession(ctx, req.hostArgs())
+				path := ""
+				if c, ok := s.convo.(interface{ Path() string }); ok {
+					path = c.Path()
+				}
+				return sessionTransitionReply(path, err)
+			})
+			return
+		}
 		name = "open"
 	case "export_html":
 		name = "export"
@@ -220,7 +235,7 @@ func (s *server) runHost(req request, host sdk.Commands, name, args string, viaP
 			data["disposition"] = "handled"
 		} else {
 			switch req.Type {
-			case "new_session", "switch_session", "clone", "import":
+			case "new_session", "open", "switch_session", "clone", "import":
 				data = object{"cancelled": false}
 				if c, ok := s.convo.(interface{ Path() string }); ok && c.Path() != "" {
 					data["path"] = c.Path()
@@ -424,9 +439,7 @@ func (s *server) compact(req request) {
 		tokensBefore := session.EstimateInputTokens(agent.Request{Messages: s.convo.Messages()})
 		var err error
 		if req.CustomInstructions != "" {
-			custom, ok := s.convo.(interface {
-				CompactWithInstructions(context.Context, int, string) error
-			})
+			custom, ok := s.convo.(sdk.InstructedCompactor)
 			if !ok {
 				return nil, errors.New("custom compaction instructions are unavailable")
 			}
@@ -455,7 +468,7 @@ func (s *server) compact(req request) {
 }
 
 func (s *server) fork(req request) {
-	host := s.command("fork-at")
+	host := capability[sdk.SessionForker](s)
 	history, ok := s.convo.(treeConversation)
 	if host == nil || !ok {
 		s.unavailable(req)
@@ -468,7 +481,7 @@ func (s *server) fork(req request) {
 	s.start(req, false, func(ctx context.Context) (any, error) {
 		for _, entry := range forkMessages(history) {
 			if entry.ID == *req.EntryID {
-				_, err := host.Run(ctx, "fork-at", entry.ID)
+				_, err := host.ForkAt(ctx, entry.ID)
 				if errors.Is(err, agent.ErrHookCanceled) {
 					return object{"cancelled": true}, nil
 				}

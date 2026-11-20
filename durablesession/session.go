@@ -30,6 +30,7 @@ type Session struct {
 	backgroundDone      chan error
 	detachSummaryRetry  func()
 	model               string
+	baseModel           string
 	system              string
 	catalog             map[string]toolBinding
 	specs               []declaredTool
@@ -91,7 +92,7 @@ func openSession(ctx context.Context, config session.Config, opts Options, openR
 	if err != nil {
 		return nil, err
 	}
-	s := &Session{provider: config.Provider, model: config.Model, system: config.System, autoCompaction: config.AutoCompaction, controls: controls}
+	s := &Session{provider: config.Provider, model: config.Model, baseModel: config.Model, system: config.System, autoCompaction: config.AutoCompaction, controls: controls}
 	if _, err := s.SetTools(config.Tools); err != nil {
 		return nil, err
 	}
@@ -126,8 +127,10 @@ func openSession(ctx context.Context, config session.Config, opts Options, openR
 		}
 		err = rt.Register(def)
 	}
+	var state persistedState
 	if err == nil {
-		s.entries, s.pending, err = restore(ctx, rt)
+		s.entries, state, err = restore(ctx, rt)
+		s.pending = state.Active
 	}
 	if err != nil {
 		return nil, errors.Join(err, rt.Close())
@@ -140,7 +143,14 @@ func openSession(ctx context.Context, config session.Config, opts Options, openR
 		return nil, errors.Join(err, rt.Close())
 	}
 	s.messages = projection.Messages()
+	s.model = s.branchModel()
+	if state.NextModel != "" {
+		s.model = state.NextModel
+	}
 	if _, err := s.flushIdleCompactionWrites(ctx); err != nil {
+		return nil, errors.Join(err, rt.Close())
+	}
+	if err := s.flushModelSelection(ctx); err != nil {
 		return nil, errors.Join(err, rt.Close())
 	}
 	if err := s.startBackgroundScheduler(ctx); err != nil {
@@ -190,12 +200,82 @@ func (s *Session) SetModel(model string) error {
 	if strings.TrimSpace(model) == "" {
 		return errors.New("durable session requires a model")
 	}
+	s.transcriptMu.Lock()
+	defer s.transcriptMu.Unlock()
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
+		s.mu.Unlock()
 		return durable.ErrClosed
 	}
+	head := s.head()
+	recorded := session.BranchModel(s.entries, head)
+	deferSelection := s.active != nil || s.pending != 0
+	if s.model == model && recorded == model {
+		s.mu.Unlock()
+		return nil
+	}
+	s.mu.Unlock()
+
+	entry := session.Entry{Type: session.EntryBranch, Model: model}
+	err := s.rt.Transaction(context.Background(), func(tx *durable.Tx) error {
+		state, err := readState(tx)
+		if err != nil {
+			return err
+		}
+		// Keep the transcript head and stored requests stable while work is
+		// pending. Record the selection on the branch when the work settles.
+		if deferSelection {
+			state.NextModel = model
+			if model == recorded {
+				state.NextModel = ""
+			}
+			return tx.PutDocument(stateDocument, state)
+		}
+		if state.Active != 0 || state.head() != head {
+			return session.ErrStoreConflict
+		}
+		state.NextModel = ""
+		return appendEntry(tx, &state, &entry)
+	})
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	if entry.ID != "" {
+		s.entries = append(s.entries, entry)
+	}
 	s.model = model
+	s.mu.Unlock()
+	return nil
+}
+
+// Called before the scheduler starts or with transcriptMu held. A generation
+// can settle without appending a message after a model change.
+func (s *Session) flushModelSelection(ctx context.Context) error {
+	s.mu.Lock()
+	current := s.model == s.branchModel()
+	s.mu.Unlock()
+	if current {
+		return nil
+	}
+	entry := session.Entry{Type: session.EntryBranch}
+	err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
+		state, err := readState(tx)
+		if err != nil || state.Active != 0 || state.NextModel == "" {
+			return err
+		}
+		entry.Model = state.NextModel
+		state.NextModel = ""
+		return appendEntry(tx, &state, &entry)
+	})
+	if err != nil {
+		return err
+	}
+	if entry.ID != "" {
+		s.mu.Lock()
+		s.entries = append(s.entries, entry)
+		s.mu.Unlock()
+	}
 	return nil
 }
 
@@ -354,6 +434,7 @@ func (s *Session) run(ctx context.Context, input *agent.Message) (err error) {
 	s.mu.Lock()
 	pin, request := s.newRequest()
 	s.mu.Unlock()
+	selectedModel := request.Model
 	modelRequest := request.modelRequest(nil)
 	message, patch, err := session.PrepareUserRequest(op.ctx, pin.provider, *input, modelRequest)
 	if err == nil {
@@ -370,7 +451,7 @@ func (s *Session) run(ctx context.Context, input *agent.Message) (err error) {
 		return err
 	}
 	start := generationStart{Request: request, SystemPrompt: patch.SystemPrompt}
-	id, entries, err := s.submit(op.ctx, append([]agent.Message{message}, patch.Messages...), start)
+	id, entries, err := s.submit(op.ctx, append([]agent.Message{message}, patch.Messages...), start, selectedModel)
 	if err != nil {
 		s.releasePin()
 		return err
@@ -388,12 +469,19 @@ func (s *Session) run(ctx context.Context, input *agent.Message) (err error) {
 	return s.drive(op, id)
 }
 
-func (s *Session) submit(ctx context.Context, messages []agent.Message, start generationStart) (durable.TaskID, []session.Entry, error) {
+func (s *Session) submit(ctx context.Context, messages []agent.Message, start generationStart, selectedModel string) (durable.TaskID, []session.Entry, error) {
 	var id durable.TaskID
 	var placements []compactionPlacement
 	entries := incompleteToolResults(s.Messages())
-	for _, message := range messages {
-		entries = append(entries, messageEntry(message))
+	s.mu.Lock()
+	lastSelection := session.BranchModel(s.entries, s.head())
+	s.mu.Unlock()
+	for i, message := range messages {
+		entry := messageEntry(message)
+		if i == 0 && lastSelection != selectedModel {
+			entry.Model = selectedModel
+		}
+		entries = append(entries, entry)
 	}
 	err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
 		state, err := readState(tx)
@@ -568,6 +656,9 @@ func (s *Session) endOperation(op *operation, event agent.Event, err error) erro
 	var placements []compactionPlacement
 	if err == nil && op.life.Err() == nil {
 		placements, err = s.flushIdleCompactionWrites(op.life)
+		if err == nil {
+			err = s.flushModelSelection(op.life)
+		}
 	}
 	defer close(op.done)
 	s.mu.Lock()

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -88,8 +89,22 @@ func Open(ctx context.Context, path, engine string, cfg session.Config) (*Worksp
 	// Future sessions use the shared live controls, including updates made
 	// while an earlier session was selected.
 	cfg.ToolExecution = ""
+	var rollback func() error
+	if path != "" && cfg.CWD != "" {
+		if _, statErr := os.Stat(path); errors.Is(statErr, os.ErrNotExist) {
+			rollback, err = prepareTranscript(ctx, path, engine, cfg, nil)
+			if err != nil && !errors.Is(err, os.ErrExist) {
+				return nil, err
+			}
+		} else if statErr != nil {
+			return nil, statErr
+		}
+	}
 	current, err := openBackend(ctx, path, engine, cfg)
 	if err != nil {
+		if rollback != nil {
+			err = errors.Join(err, rollback())
+		}
 		return nil, err
 	}
 	cfg.Tools = slices.Clone(cfg.Tools)
@@ -145,7 +160,7 @@ func (w *Workspace) Engine() string {
 
 // Switch selects another session using the current workspace configuration.
 func (w *Workspace) Switch(ctx context.Context, path string) error {
-	return w.replaceSession(ctx, path, agent.SessionTransition{Reason: "resume"}, "", nil)
+	return w.replaceSession(ctx, path, sessionChange{event: agent.SessionTransition{Reason: "resume"}})
 }
 
 // Close cancels and waits for the active operation, then closes the session.

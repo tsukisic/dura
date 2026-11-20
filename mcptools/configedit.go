@@ -394,6 +394,7 @@ type ServerStatus struct {
 	Resources bool                `json:"resources,omitempty"`
 	Tools     []string            `json:"tools"`
 	Overrides map[string]Exposure `json:"toolExposure,omitempty"`
+	CanLogin  bool                `json:"-"`
 	Error     string              `json:"error,omitempty"`
 }
 
@@ -447,9 +448,9 @@ func (e ConfigEditor) List(ctx context.Context, projectOnly bool) (ServerList, e
 	return result, errors.Join(failures...)
 }
 
-func probeServer(ctx context.Context, cwd, home string, entry serverEntry) (status ServerStatus, err error) {
+func statusForEntry(entry serverEntry) ServerStatus {
 	cfg := entry.cfg
-	status = ServerStatus{
+	status := ServerStatus{
 		Name: entry.name, Scope: "user", Source: entry.path, Enabled: cfg.enabled(), State: "disabled",
 		Exposure: cfg.Exposure, Tools: []string{},
 	}
@@ -460,35 +461,24 @@ func probeServer(ctx context.Context, cwd, home string, entry serverEntry) (stat
 	}
 	if entry.err != nil {
 		status.State, status.Error = "invalid", entry.err.Error()
+	}
+	status.CanLogin = entry.err == nil && canOAuth(cfg)
+	return status
+}
+
+func probeServer(ctx context.Context, cwd, home string, entry serverEntry) (status ServerStatus, err error) {
+	status = statusForEntry(entry)
+	if entry.err != nil {
 		return status, entry.err
 	}
 	if !status.Enabled {
 		return status, nil
 	}
-	connected, err := connectConfigured(ctx, cwd, home, entry, nil)
-	if err == nil {
+	connected, tools, err := openServer(ctx, cwd, home, entry)
+	if connected != nil {
 		defer connected.session.Close()
-		status.Resources = connected.resources
-		var tools []toolDefinition
-		tools, err = discover(ctx, entry.name, connected)
-		for _, tool := range tools {
-			status.Tools = append(status.Tools, tool.info.RemoteName)
-			if tool.info.Exposure != status.Exposure {
-				if status.Overrides == nil {
-					status.Overrides = make(map[string]Exposure)
-				}
-				status.Overrides[tool.info.RemoteName] = tool.info.Exposure
-			}
-		}
 	}
-	switch {
-	case err == nil:
-		status.State = "connected"
-	case errors.Is(err, ErrSignIn):
-		status.State, status.Error = "needs-auth", err.Error()
-	default:
-		status.State, status.Error = "error", err.Error()
-	}
+	status.recordConnection(connected, tools, err)
 	return status, err
 }
 
@@ -526,7 +516,7 @@ func OpenConfigured(ctx context.Context, cwd, home string, paths []string, decla
 	if err != nil {
 		return nil, err
 	}
-	m := &Manager{cwd: cwd}
+	m := &Manager{cwd: cwd, configured: newConfiguredServers(home, paths, declarations, opts, entries, nil)}
 	g := &generation{servers: make(map[string]*server), autoCode: autoCode}
 	fail := func(err error) (*Manager, error) { return nil, errors.Join(err, g.close()) }
 	var tools []toolDefinition
@@ -552,19 +542,28 @@ func OpenConfigured(ctx context.Context, cwd, home string, paths []string, decla
 				return fail(err)
 			}
 			opts.OnServerError(err)
+			status := m.configured.status[name]
+			status.recordConnection(nil, nil, err)
+			m.configured.status[name] = status
 			continue
 		}
 		g.order = append(g.order, name)
 		g.servers[name] = connected
 		tools = append(tools, discovered...)
+		status := m.configured.status[name]
+		status.recordConnection(connected, discovered, nil)
+		m.configured.status[name] = status
 	}
 	if err := ctx.Err(); err != nil {
 		return fail(err)
 	}
-	if err := g.installTools(m, tools); err != nil {
+	if err := g.installTools(m, g, tools); err != nil {
 		return fail(err)
 	}
 	m.current = g
+	for _, name := range g.order {
+		m.watchServer(g, name, g.servers[name])
+	}
 	return m, nil
 }
 
@@ -839,11 +838,15 @@ func (e ConfigEditor) loginEntry(name string, project bool) (serverEntry, error)
 	if entry.cfg.Command != "" {
 		return serverEntry{}, fmt.Errorf("MCP server %q uses stdio. Configure authentication in the server command or its environment. MCP OAuth applies to HTTP servers", name)
 	}
-	endpoint, _ := url.Parse(entry.cfg.URL)
-	if !safeOAuthURL(endpoint) || staticAuthorization(entry.cfg.Headers) {
+	if !canOAuth(entry.cfg) {
 		return serverEntry{}, errors.New("OAuth requires HTTPS or loopback HTTP and no static Authorization header")
 	}
 	return entry, nil
+}
+
+func canOAuth(cfg config) bool {
+	endpoint, err := url.Parse(cfg.URL)
+	return err == nil && safeOAuthURL(endpoint) && !staticAuthorization(cfg.Headers)
 }
 
 // Login runs the SDK's OAuth authorization code flow with PKCE and stores a
@@ -853,10 +856,38 @@ func (e ConfigEditor) Login(ctx context.Context, name string, project bool, open
 	if err != nil {
 		return err
 	}
+	return loginServer(ctx, e.CWD, e.Home, entry, openURL)
+}
+
+// Login authorizes the named server from the manager's approved sources.
+func (m *Manager) Login(ctx context.Context, name string, openURL func(string) error) error {
+	m.mu.Lock()
+	configured, closed := m.configured, m.closed
+	m.mu.Unlock()
+	if closed {
+		return ErrClosed
+	}
+	if configured == nil {
+		return errors.New("MCP server configuration is unavailable")
+	}
+	entry, err := configured.readEntry(name)
+	if err != nil {
+		return err
+	}
+	if entry.err != nil {
+		return entry.err
+	}
+	if configured.localOnly || !canOAuth(entry.cfg) {
+		return fmt.Errorf("OAuth is unavailable for MCP server %q in this session", name)
+	}
+	return loginServer(ctx, m.cwd, configured.home, entry, openURL)
+}
+
+func loginServer(ctx context.Context, cwd, home string, entry serverEntry, openURL func(string) error) error {
 	if openURL == nil {
 		return errors.New("OAuth login requires a browser URL handler")
 	}
-	store := credentialStore{home: e.Home, name: name, endpoint: entry.cfg.URL}
+	store := credentialStore{home: home, name: entry.name, endpoint: entry.cfg.URL}
 	options := OAuthConfig{}
 	if entry.oauth != nil {
 		options = *entry.oauth
@@ -943,7 +974,7 @@ func (e ConfigEditor) Login(ctx context.Context, name string, project bool, open
 		seconds := max(time.Until(deadline).Seconds(), 0.001)
 		entry.cfg.Timeout = &seconds
 	}
-	connected, err := connectConfigured(ctx, e.CWD, e.Home, entry, oauth)
+	connected, err := connectConfigured(ctx, cwd, home, entry, oauth)
 	if err != nil {
 		var response *oauth2.RetrieveError
 		if errors.As(err, &response) {

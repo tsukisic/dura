@@ -32,7 +32,12 @@ func Open(ctx context.Context, path string, config Config) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	return OpenStore(ctx, jsonlStore{path: absolutePath}, config)
+	s, err := OpenStore(ctx, jsonlStore{path: absolutePath}, config)
+	if err != nil {
+		return nil, err
+	}
+	s.model = s.branchModel()
+	return s, nil
 }
 
 func (store jsonlStore) open(ctx context.Context, flags, lock int) (*os.File, error) {
@@ -128,6 +133,11 @@ func (store jsonlStore) load(ctx context.Context, flags int) ([]Entry, error) {
 		if err != nil {
 			return nil, err
 		}
+		if lineNumber == 1 {
+			if _, native := DecodeTranscriptHeader(line); native {
+				continue
+			}
+		}
 		var entry Entry
 		if err := json.Unmarshal(line, &entry); err != nil {
 			return nil, fmt.Errorf("session JSONL line %d: %w", lineNumber, err)
@@ -197,6 +207,11 @@ func journalTail(file *os.File, size int64) (offset int64, id string, err error)
 	line := make([]byte, last-previous)
 	if _, err := file.ReadAt(line, previous+1); err != nil {
 		return 0, "", err
+	}
+	if previous == -1 {
+		if _, native := DecodeTranscriptHeader(line); native {
+			return last + 1, "", nil
+		}
 	}
 	var entry struct {
 		ID string `json:"id"`

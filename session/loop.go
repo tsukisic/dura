@@ -227,6 +227,7 @@ func (s *Session) turn(ctx context.Context, inputs []agent.Message, request agen
 	message := agent.Message{Role: "assistant", Content: reply.Content}
 	id, err := s.append(ctx, Entry{
 		Type: EntryMessage, Message: &message, StopReason: reply.StopReason, Usage: &reply.Usage,
+		ModelUsage: []agent.ModelUsage{reply.AccountedUsage(request.Model)},
 	})
 	if err != nil {
 		return false, false, err

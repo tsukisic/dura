@@ -107,6 +107,9 @@ type Reply struct {
 	Content    []Block
 	StopReason string
 	Usage      Usage
+	Provider   string
+	Model      string // Model ID returned by the provider, when available.
+	CostUSD    *float64
 	// Model limits, when known, let the session distinguish context pressure
 	// from a response that reached its intended output limit.
 	ContextWindow   int64

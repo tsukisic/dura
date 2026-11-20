@@ -199,6 +199,7 @@ type responseEvent struct {
 	Name         string          `json:"name"`
 	Item         json.RawMessage `json:"item"`
 	Response     struct {
+		Model      string            `json:"model"`
 		Status     string            `json:"status"`
 		Error      *wireError        `json:"error"`
 		Output     []json.RawMessage `json:"output"`
@@ -206,6 +207,7 @@ type responseEvent struct {
 			Reason string `json:"reason"`
 		} `json:"incomplete_details"`
 		Usage struct {
+			reportedCost
 			Input   int64        `json:"input_tokens"`
 			Output  int64        `json:"output_tokens"`
 			Details cacheDetails `json:"input_tokens_details"`
@@ -341,6 +343,7 @@ func (slot *responseSlot) replaceInput(input string) {
 
 func readResponses(body io.Reader, emit emitter, native map[string]string) (agent.Reply, error) {
 	stream := newSSE(body)
+	var model string
 	slots := make(map[int]*responseSlot)
 	slotAt := func(index int) *responseSlot {
 		slot := slots[index]
@@ -364,6 +367,9 @@ func readResponses(body io.Reader, emit emitter, native map[string]string) (agen
 		}
 		if event.Error != nil {
 			return agent.Reply{}, event.Error.apiError(0, "Responses request failed")
+		}
+		if event.Response.Model != "" {
+			model = event.Response.Model
 		}
 		switch event.Type {
 		case "error":
@@ -438,7 +444,9 @@ func readResponses(body io.Reader, emit emitter, native map[string]string) (agen
 				}
 			}
 			usage := event.Response.Usage
-			return finishResponses(emit, slots, stop, openAIUsage(usage.Input, usage.Output, usage.Details.readOr(0), usage.Details.Write), native)
+			reply, err := finishResponses(emit, slots, stop, openAIUsage(usage.Input, usage.Output, usage.Details.readOr(0), usage.Details.Write), native)
+			reply.Model, reply.CostUSD = model, usage.usd()
+			return reply, err
 		}
 		if err != nil {
 			return agent.Reply{}, err

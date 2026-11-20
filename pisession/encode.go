@@ -94,6 +94,20 @@ func encodeRecord(entry session.Entry, original json.RawMessage, prior []session
 	} else {
 		delete(obj, "gopiToolPreview")
 	}
+	if entry.Model != "" && (len(original) == 0 || originalEntry.Model != "") {
+		if err := put(obj, "gopiModel", entry.Model); err != nil {
+			return nil, err
+		}
+	}
+	if !reflect.DeepEqual(entry.ModelUsage, originalEntry.ModelUsage) {
+		if len(entry.ModelUsage) > 0 {
+			if err := put(obj, "gopiModelUsage", entry.ModelUsage); err != nil {
+				return nil, err
+			}
+		} else {
+			delete(obj, "gopiModelUsage")
+		}
+	}
 
 	switch entry.Type {
 	case session.EntryMessage:
@@ -101,7 +115,8 @@ func encodeRecord(entry session.Entry, original json.RawMessage, prior []session
 			return nil, errors.New("entry message is missing")
 		}
 		if originalEntry.Type == entry.Type && reflect.DeepEqual(originalEntry.Message, entry.Message) &&
-			reflect.DeepEqual(originalEntry.Usage, entry.Usage) && originalEntry.StopReason == entry.StopReason {
+			reflect.DeepEqual(originalEntry.Usage, entry.Usage) && originalEntry.StopReason == entry.StopReason &&
+			reflect.DeepEqual(originalEntry.ModelUsage, entry.ModelUsage) {
 			return obj, nil
 		}
 		return obj, encodeMessage(obj, entry, originalEntry, prior, indices)
@@ -125,6 +140,9 @@ func encodeRecord(entry session.Entry, original json.RawMessage, prior []session
 		if _, ok := obj["tokensBefore"]; !ok {
 			obj["tokensBefore"] = json.RawMessage("0")
 		}
+		if err := updateUsage(obj, entry, originalEntry); err != nil {
+			return nil, err
+		}
 		return obj, setFields(obj, map[string]any{
 			"type": "compaction", "summary": entry.Compaction.Summary, "firstKeptEntryId": anchor,
 		})
@@ -142,14 +160,7 @@ func encodeRecord(entry session.Entry, original json.RawMessage, prior []session
 		}); err != nil {
 			return nil, err
 		}
-		if !reflect.DeepEqual(entry.Usage, originalEntry.Usage) {
-			if entry.Usage == nil {
-				delete(obj, "usage")
-			} else if err := encodeUsage(obj, entry.Usage); err != nil {
-				return nil, err
-			}
-		}
-		return obj, nil
+		return obj, updateUsage(obj, entry, originalEntry)
 	default:
 		return nil, fmt.Errorf("unsupported GoPi entry type %q", entry.Type)
 	}
@@ -228,6 +239,8 @@ func encodeMessage(obj fields, entry, original session.Entry, prior []session.En
 		if err := assistantFields(msg, entry, original); err != nil {
 			return err
 		}
+	} else if err := updateUsage(msg, entry, original); err != nil {
+		return err
 	}
 	return setFields(obj, map[string]any{"type": "message", "message": msg})
 }
@@ -236,6 +249,19 @@ func assistantFields(msg fields, entry, original session.Entry) error {
 	for _, key := range []string{"api", "model", "provider"} {
 		if len(msg[key]) == 0 {
 			msg[key] = json.RawMessage(`"unknown"`)
+		}
+	}
+	if len(entry.ModelUsage) == 1 && !reflect.DeepEqual(entry.ModelUsage, original.ModelUsage) {
+		actual := entry.ModelUsage[0]
+		if actual.Provider != "" {
+			if err := put(msg, "provider", actual.Provider); err != nil {
+				return err
+			}
+		}
+		if actual.Model != "" {
+			if err := put(msg, "responseModel", actual.Model); err != nil {
+				return err
+			}
 		}
 	}
 	if entry.StopReason != original.StopReason || len(msg["stopReason"]) == 0 {
@@ -252,13 +278,24 @@ func assistantFields(msg fields, entry, original session.Entry) error {
 			return err
 		}
 	}
-	if reflect.DeepEqual(entry.Usage, original.Usage) && len(msg["usage"]) > 0 {
-		return nil
+	if len(msg["usage"]) == 0 {
+		return encodeUsage(msg, entry.Usage, entry.ModelUsage)
 	}
-	return encodeUsage(msg, entry.Usage)
+	return updateUsage(msg, entry, original)
 }
 
-func encodeUsage(msg fields, counts *agent.Usage) error {
+func updateUsage(obj fields, entry, original session.Entry) error {
+	if reflect.DeepEqual(entry.Usage, original.Usage) && reflect.DeepEqual(entry.ModelUsage, original.ModelUsage) {
+		return nil
+	}
+	if entry.Usage == nil && len(entry.ModelUsage) == 0 {
+		delete(obj, "usage")
+		return nil
+	}
+	return encodeUsage(obj, entry.Usage, entry.ModelUsage)
+}
+
+func encodeUsage(msg fields, counts *agent.Usage, records []agent.ModelUsage) error {
 	usage := make(fields)
 	if len(msg["usage"]) > 0 {
 		var err error
@@ -268,11 +305,25 @@ func encodeUsage(msg fields, counts *agent.Usage) error {
 		}
 	}
 	if len(usage["cost"]) == 0 {
-		usage["cost"] = json.RawMessage(`{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}`)
+		var total float64
+		for _, record := range records {
+			if record.CostUSD != nil {
+				total += *record.CostUSD
+			}
+		}
+		if err := put(usage, "cost", map[string]float64{
+			"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": total,
+		}); err != nil {
+			return err
+		}
 	}
 	var counted agent.Usage
 	if counts != nil {
 		counted = *counts
+	} else {
+		for _, record := range records {
+			counted.Add(record.Tokens)
+		}
 	}
 	if err := setFields(usage, map[string]any{
 		"input": counted.Input, "output": counted.Output, "cacheRead": counted.CacheRead, "cacheWrite": counted.CacheWrite,

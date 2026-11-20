@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"slices"
-	"strings"
 	"sync"
 
 	"github.com/tsukisic/gopi/agent"
@@ -19,6 +18,7 @@ import (
 	"github.com/tsukisic/gopi/resources"
 	"github.com/tsukisic/gopi/sdk"
 	"github.com/tsukisic/gopi/session"
+	"github.com/tsukisic/gopi/workspace"
 )
 
 type toolHost struct {
@@ -153,7 +153,11 @@ func (h *toolHost) update(ctx context.Context, generation *extensionGeneration, 
 }
 
 // install prepares the replacement before publishing it through the workspace.
-func (h *toolHost) install(ctx context.Context, base *resources.Resources, generation *extensionGeneration, catalog *extensions.Catalog, modelBase, registry *provider.Registry, trust projectTrust) (err error) {
+func (h *toolHost) install(ctx context.Context, base *resources.Resources, generation *extensionGeneration, catalog *extensions.Catalog, modelBase, registry *provider.Registry, trust projectTrust) error {
+	return h.installExecution(ctx, base, generation, catalog, modelBase, registry, trust, "", nil)
+}
+
+func (h *toolHost) installExecution(ctx context.Context, base *resources.Resources, generation *extensionGeneration, catalog *extensions.Catalog, modelBase, registry *provider.Registry, trust projectTrust, model string, switchSession workspace.SwitchExecution) (err error) {
 	g := &toolGroup{generation: generation, catalog: catalog, base: base, modelBase: modelBase}
 	if generation != nil {
 		generation.refs.Add(1)
@@ -233,11 +237,18 @@ func (h *toolHost) install(ctx context.Context, base *resources.Resources, gener
 		}
 		replacement = modelExecution{routes: routes, registry: registry, warming: g.warming}
 	}
+	executionProvider := g.hooks.WrapProvider(replacement)
+	updateExecution := func(tools []agent.Tool, hint string) error {
+		system := res.SystemPromptWithReader(defaultCodingPrompt(tools), skillReader(tools)) + hint
+		_, err := h.target.SetExecution(executionProvider, system, tools)
+		return err
+	}
 	mcpOptions := mcptools.OpenOptions{LocalOnly: h.options.offline}
-	if h.current == nil {
+	startup := h.current == nil || switchSession != nil
+	if startup {
 		mcpOptions.OnServerError = func(err error) { h.reportMCP(err.Error(), "warning") }
 	}
-	if err := g.prepareTools(ctx, h.options, res, h.target, h.scriptStore, declarations, mcpOptions, h.current == nil); err != nil {
+	if err := g.prepareTools(ctx, h.options, res, h.target, h.scriptStore, declarations, mcpOptions, startup, updateExecution); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
@@ -246,7 +257,7 @@ func (h *toolHost) install(ctx context.Context, base *resources.Resources, gener
 
 	h.commands.modelControlMu.Lock()
 	defer h.commands.modelControlMu.Unlock()
-	if h.current != nil && hasRoutes && routes.direct == nil && (!h.current.base.Trusted || base.Trusted) {
+	if h.current != nil && switchSession == nil && hasRoutes && routes.direct == nil && (!h.current.base.Trusted || base.Trusted) {
 		selector := h.commands.session.Model()
 		if selected, err := routes.registry.Resolve(selector); err == nil && (selected.FromExtension() || selected.UsesEndpointProfile()) {
 			if _, err := registry.Resolve(selector); err != nil {
@@ -271,7 +282,7 @@ func (h *toolHost) install(ctx context.Context, base *resources.Resources, gener
 		}
 	}
 	theme := h.commands.theme
-	if h.options.themeExplicit || res.ProjectSetting(preferences.Theme) {
+	if switchSession != nil || h.options.themeExplicit || res.ProjectSetting(preferences.Theme) {
 		theme = ""
 	}
 	selectedTheme := theme
@@ -292,10 +303,14 @@ func (h *toolHost) install(ctx context.Context, base *resources.Resources, gener
 	if g.warming != nil {
 		g.detachCache = h.target.Subscribe(g.warming.onEvent)
 	}
-	executionProvider := g.hooks.WrapProvider(replacement)
 	system := res.SystemPromptWithReader(defaultCodingPrompt(g.tools), skillReader(g.tools)) + g.discoveryHint
 	h.eventMu.Lock()
-	done, err := h.target.SetExecution(executionProvider, system, g.tools)
+	var done <-chan struct{}
+	if switchSession != nil {
+		done, err = switchSession(model, executionProvider, system, g.tools)
+	} else {
+		done, err = h.target.SetExecution(executionProvider, system, g.tools)
+	}
 	var turnDone <-chan struct{}
 	if err == nil {
 		if old != nil && old.generation != generation && h.turnGeneration == old.generation {
@@ -355,6 +370,13 @@ func (h *toolHost) install(ctx context.Context, base *resources.Resources, gener
 			return h.update(ctx, generation, update)
 		})
 	}
+	if switchSession != nil {
+		h.cwd = res.CWD
+		h.pendingTrust = false
+		if h.options.sessionDir == "" {
+			h.commands.dir = sessionDirectory(h.home, res.CWD)
+		}
+	}
 	h.commands.keys = keys
 	h.commands.res = res
 	h.commands.theme = theme
@@ -371,19 +393,6 @@ func (h *toolHost) install(ctx context.Context, base *resources.Resources, gener
 		h.reportMCP(g.discoveryWarning, "warning")
 	}
 	g.startMCP(h.updateCtx)
-	h.commands.mcpStatus = nil
-	if g.mcp != nil {
-		h.commands.mcpStatus = func() string {
-			var lines []string
-			for _, info := range g.mcp.Catalog() {
-				lines = append(lines, fmt.Sprintf("%s  %s", info.Name, info.Exposure))
-			}
-			if len(lines) == 0 {
-				return "No MCP tools"
-			}
-			return strings.Join(lines, "\n")
-		}
-	}
 	return nil
 }
 
@@ -434,4 +443,14 @@ func (h *toolHost) close() error {
 	}
 	h.retired.Wait()
 	return err
+}
+
+func (h *toolHost) prepareMCP(ctx context.Context) error {
+	h.mu.Lock()
+	g := h.current
+	h.mu.Unlock()
+	if g == nil {
+		return nil
+	}
+	return g.waitForMCP(ctx, h.reportMCP, mcpStartupWait)
 }

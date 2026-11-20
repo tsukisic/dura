@@ -15,7 +15,7 @@ import (
 // and readiness channels are available before any connection is opened.
 type Startup struct {
 	Manager     *Manager
-	home        string
+	configured  *configuredServers
 	entries     []startupServer
 	autoCode    bool
 	report      func(error)
@@ -34,8 +34,9 @@ func PrepareStartup(cwd, home string, paths []string, declarations []ServerDecla
 		return nil, err
 	}
 	entries, autoCode, readErr := readServerEntries(paths, declarations...)
-	m := &Manager{cwd: cwd, current: &generation{servers: make(map[string]*server), autoCode: autoCode}}
-	s := &Startup{Manager: m, home: home, autoCode: autoCode, report: opts.OnServerError}
+	configured := newConfiguredServers(home, paths, declarations, opts, entries, readErr)
+	m := &Manager{cwd: cwd, configured: configured, current: &generation{servers: make(map[string]*server), autoCode: autoCode}}
+	s := &Startup{Manager: m, configured: configured, autoCode: autoCode, report: opts.OnServerError}
 	if readErr != nil {
 		s.diagnostics = append(s.diagnostics, readErr)
 	}
@@ -44,16 +45,24 @@ func PrepareStartup(cwd, home string, paths []string, declarations []ServerDecla
 		if entry.err != nil {
 			s.diagnostics = append(s.diagnostics, entry.err)
 		} else if entry.cfg.enabled() && (!opts.LocalOnly || entry.cfg.URL == "") {
-			s.entries = append(s.entries, startupServer{entry: entry, ready: make(chan struct{})})
+			ready := make(chan struct{})
+			configured.ready[name] = ready
+			s.entries = append(s.entries, startupServer{entry: entry, ready: ready})
 		}
 	}
 	return s, nil
 }
 
 func (s *Startup) HasExposure(exposure Exposure) bool {
-	return slices.ContainsFunc(s.entries, func(server startupServer) bool {
-		return server.entry.cfg.hasExposure(exposure)
-	})
+	s.Manager.mu.Lock()
+	defer s.Manager.mu.Unlock()
+	for _, pending := range s.entries {
+		status := s.configured.status[pending.entry.name]
+		if status.State == "connecting" && pending.entry.cfg.hasExposure(exposure) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Startup) AutoCodemode() bool {
@@ -68,9 +77,14 @@ type IndirectServer struct {
 }
 
 func (s *Startup) IndirectServers() []IndirectServer {
+	s.Manager.mu.Lock()
+	defer s.Manager.mu.Unlock()
 	var servers []IndirectServer
 	for _, pending := range s.entries {
 		entry := pending.entry
+		if s.configured.status[entry.name].State != "connecting" {
+			continue
+		}
 		description, _, _ := strings.Cut(strings.TrimSpace(entry.cfg.Description), "\n")
 		for _, exposure := range []Exposure{Codemode, Deferred} {
 			if entry.cfg.hasExposure(exposure) {
@@ -95,26 +109,14 @@ func (s *Startup) Run(ctx context.Context, update func() error) {
 		s.reportError(ctx, err)
 	}
 	var workers sync.WaitGroup
-	var publish sync.Mutex
 	for _, pending := range s.entries {
 		workers.Go(func() {
 			defer close(pending.ready)
 			entry := pending.entry
-			connected, tools, err := openServer(ctx, s.Manager.cwd, s.home, entry)
-			if err == nil {
-				publish.Lock()
-				err = s.Manager.addServer(ctx, entry.name, connected, tools)
-				if err == nil && update != nil {
-					if err = update(); err != nil {
-						s.Manager.removeServer(entry.name)
-					}
-				}
-				publish.Unlock()
-				if err != nil {
-					err = errors.Join(err, connected.session.Close())
-				}
-			}
-			if err != nil {
+			connected, tools, connectErr := openServer(ctx, s.Manager.cwd, s.configured.home, entry)
+			status := s.configured.serverStatus(entry)
+			err := s.Manager.publishServer(ctx, s.configured, status, connected, tools, connectErr, update)
+			if err := errors.Join(connectErr, err); err != nil {
 				s.reportError(ctx, fmt.Errorf("mcptools: server %q: %w", entry.name, err))
 			}
 		})
@@ -184,43 +186,4 @@ func matchesNamespace(pattern, server string) bool {
 	literal := pattern[:i]
 	return strings.HasPrefix(literal, prefix) ||
 		i < len(pattern) && strings.HasPrefix(prefix, literal)
-}
-
-func (m *Manager) addServer(ctx context.Context, name string, connected *server, defs []toolDefinition) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if m.closed {
-		return ErrClosed
-	}
-	g := m.current
-	if err := g.installTools(m, defs); err != nil {
-		return err
-	}
-	g.servers[name] = connected
-	g.order = append(g.order, name)
-	slices.Sort(g.order)
-	return nil
-}
-
-// A host can reject the new tools, for example when an extension already owns
-// a name. Keep the existing catalog so later servers can still be published.
-func (m *Manager) removeServer(name string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	g := m.current
-	if g == nil {
-		return
-	}
-	delete(g.servers, name)
-	g.order = slices.DeleteFunc(g.order, func(server string) bool { return server == name })
-	g.names = slices.DeleteFunc(g.names, func(tool string) bool {
-		if g.tools[tool].info.Server == name {
-			delete(g.tools, tool)
-			return true
-		}
-		return false
-	})
 }

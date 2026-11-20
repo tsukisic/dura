@@ -21,7 +21,7 @@ func TestNewSessionUsesLatestSavedModel(t *testing.T) {
 			}})
 
 			send, read := startModelRPC(t, "--engine", engine, "--session-dir", dir, "--model", "fixture/original")
-			call := func(command string, fields map[string]string) modelRPCRecord {
+			call := func(command string, fields map[string]any) modelRPCRecord {
 				t.Helper()
 				send(command, command, fields)
 				record := read(func(r modelRPCRecord) bool { return r.ID == command })
@@ -46,7 +46,7 @@ func TestNewSessionUsesLatestSavedModel(t *testing.T) {
 			}
 			switchToOriginal := func() {
 				t.Helper()
-				call("set_model", map[string]string{"provider": "fixture", "modelId": "original"})
+				call("set_model", map[string]any{"provider": "fixture", "modelId": "original"})
 			}
 
 			assertState("original", "off", "", "")
@@ -61,14 +61,14 @@ func TestNewSessionUsesLatestSavedModel(t *testing.T) {
 
 			switchToOriginal()
 			parent := filepath.Join(dir, "parent")
-			call("prompt", map[string]string{"message": "/new " + parent})
+			call("prompt", map[string]any{"message": "/new " + parent})
 			assertState("preferred", "high", "", "")
 			if got, err := os.Stat(parent); err != nil || got.IsDir() {
 				t.Fatalf("slash command did not create transcript: %v, %v", got, err)
 			}
 
 			switchToOriginal()
-			child := call("new_session", map[string]string{"parentSession": parent}).Data.Path
+			child := call("new_session", map[string]any{"parentSession": parent}).Data.Path
 			if child == "" || child == parent {
 				t.Fatalf("child path = %q", child)
 			}
@@ -81,7 +81,7 @@ func TestNewSessionUsesLatestSavedModel(t *testing.T) {
 			}
 			assertState("original", "off", "", "")
 
-			call("switch_session", map[string]string{"sessionPath": parent})
+			call("switch_session", map[string]any{"sessionPath": parent})
 			assertState("original", "off", "", "")
 			fresh := call("new_session", nil).Data.Path
 			if fresh == "" || fresh == parent {
@@ -114,7 +114,7 @@ func TestNewSessionSkipsUnavailableSavedModels(t *testing.T) {
 		t.Fatal(err)
 	}
 	send, read := startModelRPC(t)
-	call := func(command string, fields map[string]string) modelRPCRecord {
+	call := func(command string, fields map[string]any) modelRPCRecord {
 		t.Helper()
 		send(command, command, fields)
 		record := read(func(r modelRPCRecord) bool { return r.ID == command })
@@ -131,14 +131,14 @@ func TestNewSessionSkipsUnavailableSavedModels(t *testing.T) {
 		}
 	}
 	assertModel("preferred")
-	call("set_model", map[string]string{"provider": "fixture", "modelId": "auto"})
+	call("set_model", map[string]any{"provider": "fixture", "modelId": "auto"})
 	writeModels("auto", "rotation")
-	call("prompt", map[string]string{"message": "/reload"})
+	call("prompt", map[string]any{"message": "/reload"})
 	call("new_session", nil)
 	assertModel("rotation")
-	call("set_model", map[string]string{"provider": "fixture", "modelId": "auto"})
+	call("set_model", map[string]any{"provider": "fixture", "modelId": "auto"})
 	writeModels("auto")
-	call("prompt", map[string]string{"message": "/reload"})
+	call("prompt", map[string]any{"message": "/reload"})
 	call("new_session", nil)
 	assertModel("auto")
 
@@ -154,7 +154,7 @@ func TestNewSessionKeepsExplicitDirectModel(t *testing.T) {
 		t.Fatal(err)
 	}
 	send, read := startModelRPC(t, "--api", "openai-completions", "--base-url", "http://127.0.0.1:9/v1", "--model", "direct")
-	send("select", "set_model", map[string]string{"modelId": "selected-direct"})
+	send("select", "set_model", map[string]any{"modelId": "selected-direct"})
 	if selected := read(func(r modelRPCRecord) bool { return r.ID == "select" }); !selected.Success {
 		t.Fatalf("set model: %+v", selected)
 	}

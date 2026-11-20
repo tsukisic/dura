@@ -92,11 +92,15 @@ func (s *Session) compactWithLifecycle(ctx context.Context, provider agent.Provi
 		var err error
 		summary, reply, err = summarize(ctx, controlledProvider{
 			next: provider, controls: s.controls, event: s.emit, reason: event.Reason,
-		}, model, messages)
+		}, model, messages, &entry.ModelUsage)
 		if err != nil {
 			return entry, err
 		}
-		entry.StopReason, entry.Usage = reply.StopReason, &reply.Usage
+		var total agent.Usage
+		for _, usage := range entry.ModelUsage {
+			total.Add(usage.Tokens)
+		}
+		entry.StopReason, entry.Usage = reply.StopReason, &total
 	}
 	entry.Type = EntryCompaction
 	entry.Compaction = &Compaction{Summary: summary, FirstKeptID: event.FirstKeptEntryID}

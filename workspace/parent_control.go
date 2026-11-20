@@ -19,7 +19,7 @@ func (w *Workspace) NewSession(ctx context.Context, path, parent string) error {
 // NewSessionWithModel selects model for the new session. An empty model uses
 // the current workspace model.
 func (w *Workspace) NewSessionWithModel(ctx context.Context, path, parent, model string) error {
-	return w.replaceSession(ctx, path, agent.SessionTransition{Reason: "new"}, model, func(ctx context.Context, cfg session.Config, _ backend, path string) (func() error, error) {
+	setup := func(ctx context.Context, cfg session.Config, _ backend, path string) (func() error, error) {
 		if parent == "" {
 			if path == "" {
 				return nil, nil
@@ -48,6 +48,11 @@ func (w *Workspace) NewSessionWithModel(ctx context.Context, path, parent, model
 		return func() error {
 			return errors.Join(rollback(), os.Remove(metadata))
 		}, nil
+	}
+	return w.replaceSession(ctx, path, sessionChange{
+		event: agent.SessionTransition{Reason: "new"},
+		model: model,
+		setup: setup,
 	})
 }
 

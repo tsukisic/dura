@@ -59,9 +59,26 @@ func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer,
 	if err != nil {
 		return err
 	}
+	launchCWD := cwd
 	home, err := agentHome()
 	if err != nil {
 		return err
+	}
+	if loadExtensions && !bootstrap.helpRequested && !bootstrap.listModels && bootstrap.sourceFork == "" && bootstrap.session != "" {
+		// An explicit existing transcript supplies the workspace before trust
+		// and extension flags are resolved. ID lookup retains its fork rules.
+		if _, statErr := os.Stat(bootstrap.session); statErr == nil {
+			metadata, _, err := workspace.ReadTranscriptMetadata(ctx, bootstrap.session)
+			if err != nil {
+				return err
+			}
+			if metadata.CWD != "" {
+				cwd, err = savedWorkspace(metadata.CWD)
+				if err != nil {
+					return err
+				}
+			}
+		}
 	}
 	var generation *extensionGeneration
 	var extensionUI *sdk.UI
@@ -101,6 +118,12 @@ func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer,
 		return err
 	}
 	options.sessionTrust = bootstrap.sessionTrust
+	if options.sessionDir != "" {
+		options.sessionDir, err = filepath.Abs(options.sessionDir)
+		if err != nil {
+			return err
+		}
+	}
 	if options.version {
 		version := "devel"
 		if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" {
@@ -226,7 +249,7 @@ func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer,
 	}
 	controls := session.NewControls(true)
 	applyGenerationPreferences(controls, nil, settings)
-	cfg := session.Config{Provider: routes, Controls: controls, Model: model, AutoCompaction: compaction}
+	cfg := session.Config{CWD: base.CWD, Provider: routes, Controls: controls, Model: model, AutoCompaction: compaction}
 	path := source.path
 	if !options.ephemeral && (path == "" || fork) {
 		path, err = options.sessionPath(home, cwd, in, stderr)
@@ -265,7 +288,7 @@ func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer,
 	}
 	conversation := cliWorkspace{Workspace: s, routes: routes}
 	commands := &commandSet{
-		session: s, routes: routes, dir: options.sessionDir, ui: extensionUI, interactive: mode == "tui",
+		session: s, routes: routes, dir: options.sessionDir, sessionDir: options.sessionDir, launchCWD: launchCWD, ui: extensionUI, interactive: mode == "tui",
 		preferences: settings, themeExplicit: options.themeExplicit, tuiModeExplicit: options.tuiModeExplicit,
 	}
 	if commands.dir == "" {
@@ -285,7 +308,9 @@ func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer,
 		}()
 	}
 	commands.reload = host.reload
+	commands.openProjectSession = host.openProjectSession
 	commands.saveTrust = host.saveTrust
+	commands.mcpHost = host
 	defer func() {
 		stopUpdates()
 		routes.warming.Load().stop()
@@ -301,11 +326,9 @@ func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer,
 	host.mu.Lock()
 	err = host.install(ctx, base, generation, catalog, routes.registry.base, registry, options.sessionTrust)
 	generation = nil
-	startupTools := host.current
 	host.mu.Unlock()
-	conversation.prepareMCP = func(ctx context.Context) error {
-		return startupTools.waitForMCP(ctx, host.reportMCP, mcpStartupWait)
-	}
+	conversation.prepareMCP = host.prepareMCP
+	commands.resumeSession = conversation.Resume
 	if err != nil {
 		return err
 	}
@@ -357,12 +380,26 @@ func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer,
 	commands.expandMessagePrompts(prompts)
 	if mode == "json" {
 		id := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
+		metadata := session.TranscriptMetadata{}
+		if path != "" {
+			metadata, _, err = workspace.ReadTranscriptMetadata(ctx, path)
+			if err != nil {
+				return err
+			}
+			id = metadata.ID
+		}
 		if path == "" {
 			id = rand.Text()
 		}
-		stamp := time.Now().UTC()
-		if entries := s.Entries(); len(entries) > 0 {
-			stamp = entries[0].Time
+		stamp := metadata.Timestamp
+		if stamp.IsZero() {
+			stamp = time.Now().UTC()
+			if entries := s.Entries(); len(entries) > 0 {
+				stamp = entries[0].Time
+			}
+		}
+		if metadata.CWD != "" {
+			cwd = metadata.CWD
 		}
 		if err := json.NewEncoder(out).Encode(map[string]any{"type": "session", "version": 3, "id": id, "cwd": cwd, "timestamp": stamp}); err != nil {
 			return err

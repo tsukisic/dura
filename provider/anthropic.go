@@ -171,6 +171,7 @@ type anthropicEvent struct {
 		StopReason string `json:"stop_reason"`
 	} `json:"delta"`
 	Message struct {
+		Model      string         `json:"model"`
 		Usage      anthropicUsage `json:"usage"`
 		StopReason string         `json:"stop_reason"`
 	} `json:"message"`
@@ -230,6 +231,7 @@ func readAnthropic(body io.Reader, emit emitter) (agent.Reply, error) {
 	stream := newSSE(body)
 	slots := make(map[int]*anthropicSlot)
 	var usage agent.Usage
+	var model string
 	var stop string
 	for {
 		raw, err := stream.next()
@@ -250,6 +252,7 @@ func readAnthropic(body io.Reader, emit emitter) (agent.Reply, error) {
 		case "error":
 			return agent.Reply{}, (&wireError{}).apiError(0, "Anthropic request failed")
 		case "message_start":
+			model = event.Message.Model
 			event.Message.Usage.update(&usage)
 			stop = event.Message.StopReason
 		case "content_block_start":
@@ -274,7 +277,9 @@ func readAnthropic(body io.Reader, emit emitter) (agent.Reply, error) {
 				stop = event.Delta.StopReason
 			}
 		case "message_stop":
-			return finishAnthropic(emit, slots, stop, usage)
+			reply, err := finishAnthropic(emit, slots, stop, usage)
+			reply.Model = model
+			return reply, err
 		}
 	}
 }

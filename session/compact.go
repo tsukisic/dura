@@ -99,8 +99,8 @@ func (s *Session) compact(ctx context.Context, keepLast int, model string, provi
 	return nil
 }
 
-func summarize(ctx context.Context, provider agent.Provider, model string, messages []agent.Message) (string, agent.Reply, error) {
-	content, reply, err := summarizeOnce(ctx, provider, model, messages)
+func summarize(ctx context.Context, provider agent.Provider, model string, messages []agent.Message, usage *[]agent.ModelUsage) (string, agent.Reply, error) {
+	content, reply, err := summarizeOnce(ctx, provider, model, messages, usage)
 	if !IsContextOverflow(err) {
 		return content, reply, err
 	}
@@ -120,27 +120,20 @@ func summarize(ctx context.Context, provider agent.Provider, model string, messa
 	if middle == 0 || middle == len(messages) {
 		return "", agent.Reply{}, err
 	}
-	first, firstReply, err := summarize(ctx, provider, model, messages[:middle])
+	first, _, err := summarize(ctx, provider, model, messages[:middle], usage)
 	if err != nil {
 		return "", agent.Reply{}, err
 	}
-	second, secondReply, err := summarize(ctx, provider, model, messages[middle:])
+	second, _, err := summarize(ctx, provider, model, messages[middle:], usage)
 	if err != nil {
 		return "", agent.Reply{}, err
 	}
-	content, reply, err = summarizeOnce(ctx, provider, model, []agent.Message{
+	return summarizeOnce(ctx, provider, model, []agent.Message{
 		textMessage("user", first), textMessage("user", second),
-	})
-	for _, usage := range []agent.Usage{firstReply.Usage, secondReply.Usage} {
-		reply.Usage.Input += usage.Input
-		reply.Usage.Output += usage.Output
-		reply.Usage.CacheRead += usage.CacheRead
-		reply.Usage.CacheWrite += usage.CacheWrite
-	}
-	return content, reply, err
+	}, usage)
 }
 
-func summarizeOnce(ctx context.Context, provider agent.Provider, model string, messages []agent.Message) (string, agent.Reply, error) {
+func summarizeOnce(ctx context.Context, provider agent.Provider, model string, messages []agent.Message, usage *[]agent.ModelUsage) (string, agent.Reply, error) {
 	prompt := "Summarize the conversation above for a later turn. Preserve the user's goals, decisions, constraints, important tool results, and pending work. Keep the summary concise."
 	if instructions := strings.TrimSpace(compactionInstructions(ctx)); instructions != "" {
 		prompt += "\n\nAdditional instructions: " + instructions
@@ -149,17 +142,20 @@ func summarizeOnce(ctx context.Context, provider agent.Provider, model string, m
 	reply, err := provider.Stream(ctx, agent.Request{
 		Model: model, System: "You summarize conversation history for continuity.", Messages: prefix,
 	}, func(agent.Block) error { return ctx.Err() })
+	if err == nil || reply.Usage != (agent.Usage{}) || reply.CostUSD != nil {
+		*usage = append(*usage, reply.AccountedUsage(model))
+	}
 	if ctx.Err() != nil {
 		return "", agent.Reply{}, ctx.Err()
 	}
 	if err != nil {
-		return "", agent.Reply{}, fmt.Errorf("summarize session: %w", err)
+		return "", reply, fmt.Errorf("summarize session: %w", err)
 	}
 	if ContextOverflowReason(reply.StopReason) {
-		return "", agent.Reply{}, fmt.Errorf("summarize session: %w", ErrContextOverflow)
+		return "", reply, fmt.Errorf("summarize session: %w", ErrContextOverflow)
 	}
 	if failedReply(reply.StopReason) || truncated(reply.StopReason) {
-		return "", agent.Reply{}, fmt.Errorf("summary stopped with reason %q", reply.StopReason)
+		return "", reply, fmt.Errorf("summary stopped with reason %q", reply.StopReason)
 	}
 	var summary strings.Builder
 	for _, block := range reply.Content {
@@ -169,7 +165,7 @@ func summarizeOnce(ctx context.Context, provider agent.Provider, model string, m
 	}
 	content := strings.TrimSpace(summary.String())
 	if content == "" {
-		return "", agent.Reply{}, errors.New("model returned an empty compaction summary")
+		return "", reply, errors.New("model returned an empty compaction summary")
 	}
 	return content, reply, nil
 }

@@ -22,7 +22,7 @@ Gemini Carbon 复现了提示词后面的选项进入模型输入、热重载打
 
 ## CLI
 
-公开命令以 [Pi 1.6.0](https://github.com/earendil-works/pi/blob/cb1205e4661723c7a8c9fb01acd38b7691f97797/packages/coding-agent/docs/slash-commands.md) 为准。核心注册 24 项，随附扩展另注册 mcp 和 llama。GoPi 在隔离配置下通过两个引擎的实际补全协议均返回 33 项，交集 23，额外 10，有意移除 3。项目资源注册的命令单列。
+公开命令以 [Pi 1.6.0](https://github.com/earendil-works/pi/blob/cb1205e4661723c7a8c9fb01acd38b7691f97797/packages/coding-agent/docs/slash-commands.md) 为准。隔离配置的两个 GoPi 入口均列出 22 条内建命令。技能、模板及扩展按当前加载资源增加条目。
 
 | 能力 | 状态 | GoPi 实现与差异 |
 |---|---|---|
@@ -46,29 +46,29 @@ Gemini Carbon 复现了提示词后面的选项进入模型输入、热重载打
 
 ## Slash Commands
 
-公开命令以 [Pi 1.6.0](https://github.com/earendil-works/pi/blob/cb1205e4661723c7a8c9fb01acd38b7691f97797/packages/coding-agent/docs/slash-commands.md) 为准。核心注册 24 项，随附扩展另注册 mcp 和 llama。GoPi 在隔离配置下通过两个引擎的实际补全协议均返回 33 项，交集 23，额外 10，有意移除 3。项目资源注册的命令单列。
+上游 RPC 命令与事件参照以下协议文档。
 
 | 上游命令 | 状态 | GoPi 对应 |
 |---|---|---|
 | `/settings` | 简版 | 支持个人设置持久化、可信项目覆盖、技能管理、默认项目信任。已接入工具展开、思考块显示、TUI 模式、候选行数、两类队列、自动压缩和已配置主题。Follow new output 属于当前视图。Pi 1.6.0 主选择器的 35 项还包括独立的图像、Mermaid、终端显示及网络等选项，GoPi 当前只覆盖其中一部分。 |
-| `/model` | 部分 | 支持选择、个人默认和轮换。已结算的分支重开后采用启动模型，Pi 可从所选历史节点恢复模型。 |
-| `/thinking` | 交互不同 | Pi 无参数打开档位选择器；GoPi 无参数显示当前值，选择器在 /model。 |
-| `/new`、`/resume`、`/name`、`/session` | 部分 | 可创建、命名和选择会话；恢复选择器枚举当前会话目录。Pi 可切所有项目。GoPi /session 输出路径和活动消息数，Pi 还有按模型归属的 token、缓存及费用。 |
+| `/model` | 选择、默认及轮换 | Enter 切换当前会话，Ctrl+S 保存个人默认值，Tab 编辑轮换。历史分支保存选中的模型。 |
+| `/thinking` | 更名 | GoPi 的 `/effort` 独立打开当前模型的推理档位选择器。 |
+| `/new`、`/resume`、`/name`、`/session` | 共享 | 可创建、命名及跨项目查找历史。会话统计按模型归集已记录的 token、缓存及费用。 |
 | `/tree`、`/fork` | 原生等价 | `/tree` 在会话树中导航，`/fork` 选择旧用户消息，将其之前的历史复制进新会话，并将选中的文本送回编辑器。 |
-| `/clone`、`/import`、`/compact` | 部分 | 可复制、导入和压缩。导入保留条目树，导出时采用目标会话 ID 和 cwd；Pi 导入保留原 ID 与 cwd。GoPi TUI /compact 接收保留消息数，Pi 接收摘要指令；GoPi 的 RPC/SDK 可传指令。 |
-| `/copy`、`/export`、`/share` | 部分 | 复制、导出 HTML/JSONL、通过 gh 创建 secret gist。Pi /share 也支持 Radius 及 viewer 链接。 |
+| `/clone`、`/import`、`/compact` | 共享 | /import 保留来源会话 ID 和 cwd。/compact 后的自由文本作为摘要指令。 |
+| `/copy`、`/export`、`/share` | 本地输出 | 保留复制和 HTML/JSONL 导出，按产品取舍移除会话上传。 |
 | `/trust` | 已验收 | 首次有项目资源时询问，支持仅本次授信、保存当前或父目录决定和拒绝。面板显示最近保存决定、继承来源及当前有效值；保存后 /reload 应用。个人全局默认、启动参数覆盖、非交互启动及 MCP 管理命令均遵守有效信任。 |
 | `/reload`、`/hotkeys`、`/quit` | 完成 | 资源/工具 reload、快捷键面板、退出。 |
-| `/mcp` | 部分 | GoPi 裸命令显示状态，通过参数管理服务器，并可 reload。Pi 打开交互管理器，可单独 reconnect 指定服务器。 |
-| `/scoped-models` | 交互不同 | 裸命令列轮换集合；交互勾选入口已并入 /model。Pi 裸命令打开选择器。 |
+| `/mcp` | 交互管理 | 按连接状态选择服务并单独重连。 |
+| `/scoped-models` | 并入 /model | Tab 打开轮换清单，Space 切换，Ctrl+S 保存。 |
 | `/login`、`/logout` | 完成（API key 范围） | 已支持 API-key 登录/登出和掩码输入；订阅认证由用户排除。 |
 | `/llama` | 按产品取舍移除 | 网关发现和模型切换由 `connect` 与 `/model` 提供。 |
 | 资源命令 | 完成 | prompt templates、`/skill:name`、扩展注册命令可进入 TUI 和 RPC host command 表。 |
-| GoPi 额外命令 | 10 | /config、/exit、/help、/models、/theme、/sessions、/open、/continue、/start、/fork-at。旧 /auth 来自 GoPi 对 shell auth 的包装，已从命令注册中移除。 |
+| `/debug` | 终端诊断 | 本机 JSON 包含终端尺寸、可见视口与每行单元格宽度。Pi 1.6.0 的交互分发也接受手输 /debug，GoPi 提供菜单候选。 |
 
 ## RPC Commands
 
-公开命令以 [Pi 1.6.0](https://github.com/earendil-works/pi/blob/cb1205e4661723c7a8c9fb01acd38b7691f97797/packages/coding-agent/docs/slash-commands.md) 为准。核心注册 24 项，随附扩展另注册 mcp 和 llama。GoPi 在隔离配置下通过两个引擎的实际补全协议均返回 33 项，交集 23，额外 10，有意移除 3。项目资源注册的命令单列。
+上游 RPC 命令与事件参照以下协议文档。
 `/tmp/gopi-research.F8oZz1Do/pi/packages/coding-agent/docs/rpc.md`
 和 `/tmp/gopi-research.F8oZz1Do/pi/packages/coding-agent/docs/rpc-commands.md`
 
@@ -91,7 +91,7 @@ Gemini Carbon 复现了提示词后面的选项进入模型输入、热重载打
 
 ## Extensions
 
-公开命令以 [Pi 1.6.0](https://github.com/earendil-works/pi/blob/cb1205e4661723c7a8c9fb01acd38b7691f97797/packages/coding-agent/docs/slash-commands.md) 为准。核心注册 24 项，随附扩展另注册 mcp 和 llama。GoPi 在隔离配置下通过两个引擎的实际补全协议均返回 33 项，交集 23，额外 10，有意移除 3。项目资源注册的命令单列。
+上游 RPC 命令与事件参照以下协议文档。
 `/tmp/gopi-research.F8oZz1Do/pi/packages/coding-agent/docs/extensions.md`
 
 | 能力 | 状态 | GoPi 实现与差异 |
@@ -117,7 +117,7 @@ Gemini Carbon 复现了提示词后面的选项进入模型输入、热重载打
 
 ## Durable Spec
 
-公开命令以 [Pi 1.6.0](https://github.com/earendil-works/pi/blob/cb1205e4661723c7a8c9fb01acd38b7691f97797/packages/coding-agent/docs/slash-commands.md) 为准。核心注册 24 项，随附扩展另注册 mcp 和 llama。GoPi 在隔离配置下通过两个引擎的实际补全协议均返回 33 项，交集 23，额外 10，有意移除 3。项目资源注册的命令单列。
+上游 RPC 命令与事件参照以下协议文档。
 `/tmp/gopi-research.F8oZz1Do/pi/packages/durable/docs/spec.md`
 
 完成：

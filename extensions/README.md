@@ -121,7 +121,7 @@ The optional `initialize.result.ui` declares shortcuts, a footer, an input edito
 
 | Pi API | GoPi process protocol |
 | --- | --- |
-| `registerShortcut` | Declare a function key or a modified key in `ui.shortcuts`. Handle `ui/action` with `kind: "shortcut"` and the normalized `key`. Include `description` to list the shortcut in `/help`. |
+| `registerShortcut` | Declare a function key or a modified key in `ui.shortcuts`. Handle `ui/action` with `kind: "shortcut"` and the normalized `key`. Include `description` to list the shortcut in `/hotkeys`. |
 | `ctx.ui.setFooter` | Declare `ui.footer` or send `ui/request` with `method: "setFooter"` and a `presentation`. Omit the presentation to release that footer. Dialogs and built-in panels show their own key hints. |
 | `registerMessageRenderer` | Declare `kind: "message"` with the saved message role as `name`, including `custom` for custom messages injected by `before_agent_start`. The action carries `message` and the available `entryId`. |
 | `registerEntryRenderer` | Declare `kind: "entry"` with `name: "compaction"` for saved compaction rows, or your own `customType` for `showEntry` rows. Send `ui/request` with `method: "showEntry"` and `entry: {customType, data, presentation}`. These custom entries are frontend-only and scoped to this process. The action receives the entry or, for a compaction, its summary message and ID. |

@@ -77,3 +77,9 @@ Go 1.27.1 的 go vet、go mod tidy -diff、gofmt、git diff --check 和全仓 go
 默认全屏滚动和选择已由同一前端接管，regular 由终端接管。正式 PATH 中的 gop/god 在 macOS PTY + xterm.js 中完成滚轮、中文双击、跨行拖选释放即复制和文件链接目标验证。测试通过 macOS 剪贴板回读比较，并在退出时恢复原剪贴板。保存到文件的 regular 模式也通过。
 
 同一安装的真实双入口 HTTP 测试通过个人、项目及 CLI 三种系统前缀、APPEND、项目指令和技能的正负对照；使用本机个人配置、不信任项目且禁用扩展时各发现 15 个技能。交互面板验证授信、父目录继承、MCP 项目加载边界，以及 Settings → Skills 切换并在重开时验证持久值。个人 defaultProjectTrust 经实际菜单从 ask 切换至 never，隔离测试目录中成功保存，两入口结果一致。证据目录 /tmp/gopi-shared-basics.mgkBFw 的 installed-summary.log、installed-trust.log、installed-mouse.log、installed-policy.log、installed-skills.log、final-race.log。
+
+## 2026-11-21 会话命令与双引擎交互
+
+从 Pi 1.6.0 的公开命令说明和交互分发对账。隔离个人配置、排除动态资源后，普通和 Durable 前端各返回同一组 22 个候选。轮换清单归入 /model，当前推理档位由 /effort 选择，终端诊断由 /debug 写本地文件。/share 的上传实现和菜单都已删除。/fork 与 RPC fork 按会话能力调用宿主，项目切换由 /resume 与 RPC switch_session 承接。
+
+macOS 双引擎证据目录为 /tmp/gopi-command-closeout。probe.py 驱动真实终端完成四轮提示、指定中文摘要要求、保存诊断和查看会话账目，保存回环 HTTP 模型收到的请求。history.py 验证 Pi v3 导入的会话 ID、cwd、分支条目、模型与推理档位，再重开两个后端。pickers.py 在实际终端修复失败的 stdio 服务，核验健康服务只启动一次，随后从所有项目进入来源会话并检查工作目录和模型。用量来自实际返回的 usage 和可用价格，旧条目缺少来源信息时标记未知。验收和预算由业务宿主决定。
