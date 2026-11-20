@@ -7,14 +7,19 @@ import (
 	tea "charm.land/bubbletea/v2"
 )
 
-func TestTerminalControlsSelectionAndBackground(t *testing.T) {
+func TestTerminalMouseMode(t *testing.T) {
 	m := newModel(t.Context(), idleConversation{}, nil, nil, nil)
-	for _, regular := range []bool{false, true} {
-		m.regularScreen = regular
-		if mode := m.View().MouseMode; mode != tea.MouseModeNone {
-			t.Fatalf("regular=%v, app captured mouse in mode %d", regular, mode)
-		}
+	if view := m.View(); !view.AltScreen || view.MouseMode != tea.MouseModeCellMotion {
+		t.Fatal("fullscreen must receive wheel and selection gestures by default")
 	}
+	m.regularScreen = true
+	if view := m.View(); view.AltScreen || view.MouseMode != tea.MouseModeNone {
+		t.Fatal("regular mode must leave scrolling and selection to the terminal")
+	}
+}
+
+func TestTerminalControlsBackground(t *testing.T) {
+	m := newModel(t.Context(), idleConversation{}, nil, nil, nil)
 	m.defaultColors["success"] = "#005533"
 	m.applyTheme()
 	darkBand := m.resolvedColors["userMessageBg"]

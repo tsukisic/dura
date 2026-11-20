@@ -174,9 +174,9 @@ func (m *model) Update(msg tea.Msg) (_ tea.Model, cmd tea.Cmd) {
 		m.resize(msg.Width, msg.Height)
 		return m, m.scheduleExtensionRenders()
 	case tea.KeyPressMsg:
-		if text := m.selectedText(); text != "" {
-			switch m.actions[normalizeKey(msg.Keystroke())] {
-			case "app.clear", "app.message.copy":
+		switch m.actions[normalizeKey(msg.Keystroke())] {
+		case "app.clear", "app.message.copy":
+			if text := m.selectedText(); strings.TrimSpace(text) != "" {
 				return m, m.copy(text)
 			}
 		}
@@ -274,6 +274,10 @@ func (m *model) Update(msg tea.Msg) (_ tea.Model, cmd tea.Cmd) {
 		}
 		m.notice = "Sent to terminal clipboard"
 		return m, tea.SetClipboard(msg.text)
+	case mouseLinkOpened:
+		if msg.err != nil {
+			m.notice = "Could not open link: " + msg.err.Error()
+		}
 	default:
 		return m, m.updateEditor(msg)
 	}
