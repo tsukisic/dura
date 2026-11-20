@@ -107,10 +107,7 @@ func ListResourceConfig(cwd, home string, project, trusted bool) ([]ConfigResour
 	if err != nil {
 		return nil, err
 	}
-	items := make([]ConfigResource, 0, len(res.configResources)+2)
-	for _, name := range []string{"llama", "mcp"} {
-		items = append(items, applyResourceOverrides(builtinResource(name), res.userOverrides, res.projectOverrides))
-	}
+	items := []ConfigResource{applyResourceOverrides(builtinResource("mcp"), res.userOverrides, res.projectOverrides)}
 	for _, item := range res.configResources {
 		if !slices.ContainsFunc(items, func(existing ConfigResource) bool { return existing.key == item.key }) {
 			items = append(items, item)

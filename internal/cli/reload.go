@@ -158,7 +158,7 @@ func (h *toolHost) install(ctx context.Context, base *resources.Resources, gener
 		return err
 	}
 	if catalog != nil {
-		reserved := append(h.commands.builtinCommandNames(), "llama")
+		reserved := h.commands.builtinCommandNames()
 		for _, prompt := range res.Prompts[len(base.Prompts):] {
 			if slices.Contains(reserved, prompt.Name) {
 				return fmt.Errorf("extension prompt /%s conflicts with a built-in command", prompt.Name)
@@ -286,9 +286,7 @@ func (h *toolHost) install(ctx context.Context, base *resources.Resources, gener
 		if routes.direct == nil {
 			var scoped []provider.Model
 			for _, entry := range h.commands.scopedModels {
-				if entry.Provider == llamaProvider && routes.llama.Load() != nil {
-					scoped = append(scoped, entry)
-				} else if resolved, err := registry.Resolve(entry.Selector()); err == nil {
+				if resolved, err := registry.Resolve(entry.Selector()); err == nil {
 					scoped = append(scoped, resolved)
 				}
 			}

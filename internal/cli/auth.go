@@ -512,7 +512,7 @@ func writeAuthCheck(out io.Writer, opts authOptions, name, status, reason, key s
 }
 
 func authProviderKnown(registry *provider.Registry, name string) bool {
-	return name == llamaProvider || registry.HasProvider(name)
+	return registry.HasProvider(name)
 }
 
 func (opts authOptions) modelSelector() string {

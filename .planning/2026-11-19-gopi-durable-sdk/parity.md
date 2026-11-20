@@ -62,7 +62,7 @@ Gemini Carbon 复现了提示词后面的选项进入模型输入、热重载打
 | `/mcp` | 完成 | `/mcp` 与 `gopi mcp` 共用 add/remove/list/enable/disable/exposure/login/logout 和 reload 配置路径。 |
 | `/scoped-models` | 完成 | slash command 和 `--models` 共用 model scope。 |
 | `/login`、`/logout` | 完成（API key 范围） | 已支持 API-key 登录/登出和掩码输入；订阅认证由用户排除。 |
-| `/llama` | 完成 | 支持 llama.cpp 模型的加载与卸载、Hugging Face GGUF 搜索、按量化选择下载、字节进度及取消。已用 macOS PTY 和隔离的服务验证。 |
+| `/llama` | 按产品取舍移除 | 网关发现和模型切换由 `connect` 与 `/model` 提供。 |
 | 资源命令 | 完成 | prompt templates、`/skill:name`、扩展注册命令可进入 TUI 和 RPC host command 表。 |
 | GoPi 额外命令 | 完成 | `/models`、`/sessions`、`/open`、`/continue`、`/fork-at`、`/theme`。 |
 

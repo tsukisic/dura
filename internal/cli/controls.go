@@ -34,7 +34,7 @@ func (c *commandSet) CurrentModel() provider.Model {
 func (c *commandSet) currentModel() provider.Model {
 	selector := c.session.Model()
 	if c.routes.direct == nil {
-		if model, err := c.routes.lookup(selector); err == nil {
+		if model, err := c.routes.registry.Resolve(selector); err == nil {
 			return model
 		}
 	}
@@ -74,7 +74,7 @@ func (c *commandSet) SetRPCModel(providerID, modelID string) (provider.Model, er
 	if providerID != "" && !strings.HasPrefix(selector, providerID+"/") {
 		selector = providerID + "/" + selector
 	}
-	model, err := c.routes.lookup(selector)
+	model, err := c.routes.registry.Resolve(selector)
 	if err != nil {
 		return provider.Model{}, err
 	}
@@ -101,7 +101,7 @@ func (c *commandSet) ModelPreferencesEnabled() bool {
 func (c *commandSet) DefaultModel() (string, error) {
 	preferences, err := loadModelPreferences(c.routes.home)
 	if err == nil && preferences.DefaultModel != "" && c.routes.direct == nil {
-		if model, resolveErr := c.routes.lookup(preferences.DefaultModel); resolveErr == nil {
+		if model, resolveErr := c.routes.registry.Resolve(preferences.DefaultModel); resolveErr == nil {
 			return model.Selector(), nil
 		}
 	}
@@ -170,7 +170,7 @@ func (c *commandSet) resolveScopedModels(selectors []string) ([]provider.Model, 
 
 func (c *commandSet) resolveModelPreference(selector string) (provider.Model, error) {
 	if c.routes.direct == nil {
-		return c.routes.lookup(selector)
+		return c.routes.registry.Resolve(selector)
 	}
 	current := c.CurrentModel()
 	id, effort := splitLevel(strings.TrimPrefix(selector, "custom/"))

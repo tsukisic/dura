@@ -25,7 +25,6 @@ type modelRoutes struct {
 	directProvider string
 	home           string
 	newProvider    func(provider.Config) (agent.Provider, error)
-	llama          atomic.Pointer[llamaCatalog]
 	warming        atomic.Pointer[cacheWarmer]
 }
 
@@ -52,9 +51,6 @@ func withExtensionModels(registry *provider.Registry, resources []extensions.Res
 		for name := range resource.Providers {
 			if !authProviderName.MatchString(name) {
 				return nil, fmt.Errorf("extension %s: invalid provider name %q", resource.Source, name)
-			}
-			if name == llamaProvider {
-				return nil, fmt.Errorf("extension %s: provider %q is reserved for the llama.cpp router", resource.Source, name)
 			}
 		}
 		var err error
@@ -165,7 +161,7 @@ func usableModelPreferences(saved modelPreferences, routes *modelRoutes, registr
 }
 
 func (r *modelRoutes) availableModels(current provider.Model) []provider.Model {
-	models := r.list()
+	models := r.registry.List()
 	if !r.registry.current().HasEndpointProfiles() {
 		return models
 	}
@@ -209,13 +205,8 @@ func (r *modelRoutes) resolve(selector string) (string, error) {
 }
 
 func (r *modelRoutes) resolveIn(selector string, registry *provider.Registry) (string, error) {
-	llama := strings.HasPrefix(selector, llamaProvider+"/")
-	if r.direct == nil || llama {
-		resolve := registry.Resolve
-		if llama {
-			resolve = r.lookup
-		}
-		model, err := resolve(selector)
+	if r.direct == nil {
+		model, err := registry.Resolve(selector)
 		if err != nil {
 			return "", err
 		}
@@ -338,17 +329,12 @@ func (r *modelRoutes) route(selector string, registry *provider.Registry) (model
 	var name string
 	var endpointKeyOnly bool
 	var route modelRoute
-	llama := strings.HasPrefix(selector, llamaProvider+"/")
-	if r.direct != nil && !llama {
+	if r.direct != nil {
 		cfg = *r.direct
 		name = r.directProvider
 		route.modelID, cfg.Thinking = splitLevel(selector)
 	} else {
-		resolve := registry.Resolve
-		if llama {
-			resolve = r.lookup
-		}
-		model, err := resolve(selector)
+		model, err := registry.Resolve(selector)
 		if err != nil {
 			return modelRoute{}, err
 		}
@@ -358,23 +344,6 @@ func (r *modelRoutes) route(selector string, registry *provider.Registry) (model
 		}
 		cfg, name = model.Config(), model.Provider
 		endpointKeyOnly = model.FromExtension() || model.UsesEndpointProfile()
-		if llama {
-			var router llamaRouter
-			if catalog := r.llama.Load(); catalog != nil {
-				router = catalog.router
-			} else if cfg.APIKey == "" {
-				router, err = r.llamaRouter()
-				if err != nil {
-					return modelRoute{}, err
-				}
-			}
-			if cfg.BaseURL == router.baseURL+"/v1" {
-				if cfg.APIKey == "" {
-					cfg.APIKey = router.apiKey
-				}
-				cfg.HTTPClient = &llamaHTTPClient
-			}
-		}
 	}
 	if cfg.APIKey == "" {
 		scope, err := authScopeForConfig(name, cfg)
@@ -446,7 +415,7 @@ func (e modelExecution) SelectModel(current string, selector, thinking *string) 
 }
 
 func (e modelExecution) ModelRouteVersion(selector string) string {
-	if e.routes.direct != nil && !strings.HasPrefix(selector, llamaProvider+"/") {
+	if e.routes.direct != nil {
 		cfg := *e.routes.direct
 		cfg.APIKey, cfg.HTTPClient = "", nil
 		identity, _ := json.Marshal(cfg)

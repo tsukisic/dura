@@ -60,7 +60,7 @@ git diff | ./gopi -p '总结改动'
 
 `--session` 接受文件路径、完整 ID 或唯一 ID 前缀。ID 先匹配当前项目。其他项目的会话需要终端确认后复制到当前项目，脚本可直接用 `--fork ID`。传入 `./new.jsonl` 或 `./new.sqlite` 可创建显式路径的会话。
 
-`-v` 显示构建版本。`--offline` 或 `GOPI_OFFLINE=1` 保留本地 stdio MCP，跳过自动 HTTP MCP 连接、网关目录发现和包更新。模型请求与显式调用的 `/llama` 仍可访问配置的服务。
+`-v` 显示构建版本。`--offline` 或 `GOPI_OFFLINE=1` 保留本地 stdio MCP，跳过自动 HTTP MCP 连接、网关目录发现和包更新。模型请求仍可访问配置的服务。
 
 默认的全屏模式下，Ctrl+F 搜索当前对话，Enter 和 Shift+Enter 切换匹配项，Ctrl+↑ 和 Ctrl+↓ 跳到前后提问。Ctrl+O 展开工具预览，可查看命令输出或逐行核对文件改动。模型重试时，界面显示倒计时并将错误留在当前终端对话中。
 
@@ -152,7 +152,6 @@ go test -race ./...
 - `gopi install SOURCE` 安装用户资源包，`--local` 安装到受信任的项目。用 `gopi list` 和 `gopi remove SOURCE` 查看和移除配置。用 `gopi config` 启用或停用资源，按 Tab 切换个人与项目设置。
 - `gopi update --extensions` 更新可见作用域的包，`gopi update SOURCE` 更新指定包。`gopi update --models` 从 models.dev 刷新 OpenAI、Anthropic 和 DeepSeek 的公开文本对话模型，缓存保存在 `GOPI_HOME` 下的 `models-cache.json`。启动时先合并内置与缓存模型，再应用个人和受信任项目的 `models.json`。`--offline` 跳过更新，仍可读取现有缓存。
 - `gopi update --self` 将用带版本号的 `go install github.com/tsukisic/gopi/cmd/gopi@VERSION` 安装的 GoPi 更新到 Go 模块的 `@latest`，`--force` 可重装相同版本。`gopi update --all` 更新包和 GoPi 本体。本地开发构建仍通过原安装方式更新。
-- 设置 `LLAMA_BASE_URL` 指向 llama.cpp router，身份验证可用 `LLAMA_API_KEY`。在终端输入 `/llama`，选择下载，搜索 Hugging Face GGUF 仓库并选择量化档位。下载由 router 执行，终端显示进度，Esc 向 router 请求取消。下载后在 `/llama` 加载模型，再用 `/model llama.cpp/ID` 切换。Hugging Face 客户端令牌用于官方站点的元数据请求。下载私有或 gated 模型时另在 router 进程配置有访问权的 `HF_TOKEN`。
 - `/reload` 重读项目上下文、技能、模板、主题、扩展和 MCP 配置。MCP 服务可选 stdio 或 streamable HTTP。服务的 `exposure` 可取 `direct`、`deferred`、`codemode` 或 `hidden`。与 Pi 一致，单独指定 `--tools read` 时，已配置为 direct 的 MCP 工具仍可用。只开放内置 read 时使用 `--no-mcp --no-extensions --tools read`。
 - `--tools +codemode` 启用沙箱 JavaScript。脚本可运行 `const r = await tools.read({path: "README.md"}); text(r)`。QuickJS 在进程内的 WebAssembly 沙箱中运行，宿主决定可用的工具并限制执行时间、内存与工具调用数量。
 

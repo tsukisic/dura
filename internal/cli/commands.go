@@ -40,9 +40,6 @@ type commandSet struct {
 
 func (c *commandSet) builtinCommandNames() []string {
 	names := []string{"session", "export", "trust", "reload", "mcp", "new", "clone", "import", "sessions", "open", "continue", "scoped-models", "fork-at", "thinking", "models", "theme", "share", "name", "auth", "login", "logout"}
-	if c.interactive {
-		names = append(names, "llama")
-	}
 	return names
 }
 
@@ -79,11 +76,6 @@ func (c *commandSet) Run(ctx context.Context, name, args string) (string, error)
 	res, ext, status := c.res, c.external, c.mcpStatus
 	c.mu.RUnlock()
 	switch name {
-	case "llama":
-		if !res.BuiltinEnabled("llama") {
-			return "", errors.New("llama.cpp extension is disabled in gopi config")
-		}
-		return c.llamaCommand(ctx, args)
 	case "auth", "login", "logout":
 		return runAuthUI(ctx, c.ui, res.Home, name, args, c.routes.registry.current())
 	case "fork-at":
@@ -120,7 +112,7 @@ func (c *commandSet) Run(ctx context.Context, name, args string) (string, error)
 		return strings.Join(selectors, "\n"), nil
 	case "models":
 		c.mu.RLock()
-		models := c.routes.list()
+		models := c.routes.registry.List()
 		c.mu.RUnlock()
 		var names []string
 		for _, m := range models {

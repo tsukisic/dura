@@ -39,7 +39,7 @@ var (
 )
 
 func (p EndpointProfile) normalized(name string) (EndpointProfile, error) {
-	if !endpointName.MatchString(name) || name == "llama.cpp" || name == "openai" || name == "anthropic" || name == "deepseek" {
+	if !endpointName.MatchString(name) || name == "openai" || name == "anthropic" || name == "deepseek" {
 		return EndpointProfile{}, fmt.Errorf("provider: invalid or reserved endpoint name %q", name)
 	}
 	root, err := url.Parse(p.BaseURL)
