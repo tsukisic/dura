@@ -25,7 +25,11 @@ func TestProjectCannotSetItsOwnDefaultTrust(t *testing.T) {
 		}
 	}
 	check(options{}, trustDenied, true)
-	if err := resources.SetUserSetting(home, "defaultProjectTrust", "always"); err != nil {
+	host := &commandSet{res: &resources.Resources{CWD: cwd, Home: home}}
+	if policy, err := host.DefaultTrustPolicy(); policy != "ask" || err != nil {
+		t.Fatalf("initial trust policy = %q, %v", policy, err)
+	}
+	if err := host.SaveDefaultTrustPolicy("always"); err != nil {
 		t.Fatal(err)
 	}
 	check(options{}, trustAllowed, false)

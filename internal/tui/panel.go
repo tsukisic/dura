@@ -279,6 +279,7 @@ func (m *model) showSettings() {
 	p := &panel{title: "Settings"}
 	m.addSkillSettings(p)
 	m.addBasicSettings(p)
+	m.addDefaultTrustSetting(p)
 	const follow = "Follow new output"
 	p.items = append(p.items, panelItem{label: settingLabel(follow, m.following), action: func() tea.Cmd {
 		m.following = !m.following

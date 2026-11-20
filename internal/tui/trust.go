@@ -147,3 +147,45 @@ func (m *startupTrustMenu) View() tea.View {
 	}
 	return tea.NewView(strings.Join(lines, "\n"))
 }
+
+type defaultTrustHost interface {
+	DefaultTrustPolicy() (string, error)
+	SaveDefaultTrustPolicy(string) error
+}
+
+func (m *model) addDefaultTrustSetting(p *panel) {
+	for _, commands := range m.commands {
+		host, ok := commands.(defaultTrustHost)
+		if !ok {
+			continue
+		}
+		current, err := host.DefaultTrustPolicy()
+		if err != nil {
+			m.notice = errorNotice(err, true)
+			return
+		}
+		p.items = append(p.items, panelItem{label: "Default project trust  " + current, action: func() tea.Cmd {
+			choices := &panel{title: "Default project trust", details: []string{"For new projects without a saved decision"}, back: m.showSettings, keyHint: "↑/↓ navigate  Enter save  Esc back"}
+			for _, option := range []struct{ value, label string }{
+				{"ask", "Ask when opening project resources"},
+				{"always", "Always trust project resources"},
+				{"never", "Keep project resources disabled"},
+			} {
+				if option.value == current {
+					choices.index = len(choices.items)
+				}
+				choices.items = append(choices.items, panelItem{label: option.label, action: func() tea.Cmd {
+					if err := host.SaveDefaultTrustPolicy(option.value); err != nil {
+						m.notice = errorNotice(err, true)
+						return nil
+					}
+					m.showSettings()
+					return nil
+				}})
+			}
+			m.openPanel(choices)
+			return nil
+		}})
+		return
+	}
+}

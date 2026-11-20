@@ -53,15 +53,9 @@ func (o options) resolveProjectTrust(cwd, home string) (state projectTrust, ask 
 	if !hasResources {
 		return trustEmpty, false, nil
 	}
-	settings, err := resources.ReadUserSettings(home)
+	policy, err := readDefaultTrust(home)
 	if err != nil {
 		return trustDenied, false, err
-	}
-	policy := "ask"
-	if raw := settings["defaultProjectTrust"]; raw != nil {
-		if err := json.Unmarshal(raw, &policy); err != nil {
-			return trustDenied, false, fmt.Errorf("defaultProjectTrust: %w", err)
-		}
 	}
 	switch policy {
 	case "ask":
@@ -136,4 +130,37 @@ func (h *toolHost) saveTrust(choice string) (string, error) {
 	}
 	h.pendingTrust = true
 	return "Saved project trust. Use /reload to apply it.", nil
+}
+
+func readDefaultTrust(home string) (string, error) {
+	settings, err := resources.ReadUserSettings(home)
+	if err != nil {
+		return "", err
+	}
+	policy := "ask"
+	if raw := settings["defaultProjectTrust"]; raw != nil {
+		if err := json.Unmarshal(raw, &policy); err != nil {
+			return "", fmt.Errorf("defaultProjectTrust: %w", err)
+		}
+	}
+	return policy, nil
+}
+
+func (c *commandSet) DefaultTrustPolicy() (string, error) {
+	c.mu.RLock()
+	home := c.res.Home
+	c.mu.RUnlock()
+	return readDefaultTrust(home)
+}
+
+func (c *commandSet) SaveDefaultTrustPolicy(policy string) error {
+	switch policy {
+	case "ask", "always", "never":
+		c.mu.RLock()
+		home := c.res.Home
+		c.mu.RUnlock()
+		return resources.SetUserSetting(home, "defaultProjectTrust", policy)
+	default:
+		return fmt.Errorf("unknown project trust policy %q", policy)
+	}
 }
