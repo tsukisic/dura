@@ -14,18 +14,19 @@ import (
 	"github.com/tsukisic/gopi/codingtools"
 	"github.com/tsukisic/gopi/provider"
 	"github.com/tsukisic/gopi/resources"
-	"github.com/tsukisic/gopi/session"
+	"github.com/tsukisic/gopi/sdk"
+	"github.com/tsukisic/gopi/transcript"
 	"github.com/tsukisic/gopi/workspace"
 )
 
 func TestSessionInfoLegacyUsageAndSyntheticContext(t *testing.T) {
 	user := agent.Message{Role: "user"}
 	assistant := agent.Message{Role: "assistant"}
-	out := formatSessionInfo("", "", []session.Entry{
-		{Type: session.EntryMessage, Message: &user},
-		{Type: session.EntryMessage, Message: &assistant, Usage: &agent.Usage{Input: 10, Output: 2, CacheRead: 5}},
-		{Type: session.EntryBranch, Context: &session.BranchContext{
-			Messages: []session.ContextMessage{{Message: user}, {Message: assistant}},
+	out := formatSessionInfo("", "", []transcript.Entry{
+		{Type: transcript.EntryMessage, Message: &user},
+		{Type: transcript.EntryMessage, Message: &assistant, Usage: &agent.Usage{Input: 10, Output: 2, CacheRead: 5}},
+		{Type: transcript.EntryBranch, Context: &transcript.BranchContext{
+			Messages: []transcript.ContextMessage{{Message: user}, {Message: assistant}},
 		}},
 	})
 	assertSessionInfo(t, out,
@@ -98,8 +99,8 @@ func TestSessionInfoUsageSurvivesReopenAndFork(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			routes := &modelRoutes{registry: &modelCatalog{base: reg}, home: dir}
-			cfg := session.Config{CWD: dir, Provider: routes, Model: "gateway/auto", Tools: tools}
+			routes := newModelRoutes(reg)
+			cfg := sdk.Config{CWD: dir, Provider: routes, Model: "gateway/auto", Tools: tools}
 			ext := ".jsonl"
 			if engine == "durable" {
 				ext = ".sqlite"

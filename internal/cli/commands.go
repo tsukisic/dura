@@ -16,18 +16,14 @@ import (
 	"github.com/tsukisic/gopi/internal/preferences"
 	"github.com/tsukisic/gopi/provider"
 	"github.com/tsukisic/gopi/resources"
-	"github.com/tsukisic/gopi/sdk"
 	"github.com/tsukisic/gopi/workspace"
 )
 
 // commandSet binds project resources and local product commands to one session.
 type commandSet struct {
 	modelControlMu     sync.Mutex
-	scopedModels       []provider.Model
 	memorySessionName  string
-	theme              string
 	preferences        preferences.Values
-	themeExplicit      bool
 	tuiModeExplicit    bool
 	keys               map[string]string
 	routes             *modelRoutes
@@ -36,25 +32,19 @@ type commandSet struct {
 	sessionDir         string
 	launchCWD          string
 	openProjectSession func(context.Context, string, string) error
-	resumeSession      func(context.Context) error
 	mu                 sync.RWMutex
 	res                *resources.Resources
-	reload             func(context.Context) error
 	saveTrust          func(string) (string, error)
 	projectTrusted     bool
-	external           sdk.Commands
-	mcpHost            *toolHost
-	ui                 *sdk.UI
 	interactive        bool
 }
 
 func (c *commandSet) builtinCommandNames() []string {
-	names := []string{"session", "export", "trust", "reload", "mcp", "new", "clone", "import", "effort", "name", "login", "logout"}
-	return names
+	return []string{"session", "export", "trust", "new", "clone", "import", "effort", "name"}
 }
 
 // CanRunWithoutArgs reports which commands offer a default action from the menu.
-// Templates, skills, and extension commands are inserted for further editing.
+// Skill invocations are inserted for further editing.
 func (c *commandSet) CanRunWithoutArgs(name string) bool {
 	switch name {
 	case "import":
@@ -68,14 +58,8 @@ func (c *commandSet) Names() []string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	names := c.builtinCommandNames()
-	for _, p := range c.res.Prompts {
-		names = append(names, p.Name)
-	}
 	for _, s := range c.res.Skills {
 		names = append(names, "skill:"+s.Name)
-	}
-	if c.external != nil {
-		names = append(names, c.external.Names()...)
 	}
 	slices.Sort(names)
 	return slices.Compact(names)
@@ -83,11 +67,9 @@ func (c *commandSet) Names() []string {
 
 func (c *commandSet) Run(ctx context.Context, name, args string) (string, error) {
 	c.mu.RLock()
-	res, ext, dir := c.res, c.external, c.dir
+	res, dir := c.res, c.dir
 	c.mu.RUnlock()
 	switch name {
-	case "login", "logout":
-		return runAuthUI(ctx, c.ui, res.Home, name, args, c.routes.registry.current())
 	case "name":
 		return c.sessionName(args)
 	case "effort":
@@ -125,8 +107,6 @@ func (c *commandSet) Run(ctx context.Context, name, args string) (string, error)
 			return dst, c.newSession(ctx, dst, "")
 		}
 		return dst, c.session.ForkSession(ctx, dst, "", "at")
-	case "mcp":
-		return c.runMCPSlash(ctx, args, res)
 	case "session":
 		return c.sessionInfo()
 	case "export":
@@ -154,17 +134,10 @@ func (c *commandSet) Run(ctx context.Context, name, args string) (string, error)
 			decision = fmt.Sprintf("%s (%s)", label, saved.Path)
 		}
 		return fmt.Sprintf("%s trusted=%t (saved: %s; use /trust yes, /trust parent, or /trust no)", cwd, trusted, decision), nil
-	case "reload":
-		if err := c.reload(ctx); err != nil {
-			return "", err
-		}
-		return "Reloaded project resources and tools", nil
+
 	}
-	if prompt, ok := c.ExpandPromptInput("/" + name + " " + args); ok {
-		return "", c.prompt(ctx, prompt)
-	}
-	if ext != nil && slices.Contains(ext.Names(), name) {
-		return ext.Run(ctx, name, args)
+	if skill, ok := c.ExpandSkillInput("/" + name + " " + args); ok {
+		return "", c.prompt(ctx, skill)
 	}
 	return "", fmt.Errorf("unknown command /%s", name)
 }

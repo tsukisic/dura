@@ -8,7 +8,6 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/sdk"
 )
 
 type toolArguments struct {
@@ -70,6 +69,8 @@ func renderToolGroup(title toolHeading, status string, lines []string, width int
 		marker = colors.warning.Render("○ Pending")
 	case "Running", "Canceling", "Saving":
 		marker = colors.warning.Render("◈ " + status)
+	case "pending", "running", "interrupted", "sleeping", "waiting", "done":
+		marker = colors.muted.Render("○ " + status)
 	}
 	action := title.action
 	target := singleLine(title.target)
@@ -89,7 +90,7 @@ func renderToolGroup(title toolHeading, status string, lines []string, width int
 	return append(result, prefixLines(lines, colors.muted.Render("  └ "), toolResultIndent, width)...)
 }
 
-func (tool *toolRun) render(width int, thinking, expanded bool, colors palette, callView, resultView *sdk.UIPresentation) []string {
+func (tool *toolRun) render(width int, thinking, expanded bool, colors palette) []string {
 	args := tool.args
 	if tool.preview.Path != "" {
 		args.Path = tool.preview.Path
@@ -101,20 +102,7 @@ func (tool *toolRun) render(width int, thinking, expanded bool, colors palette, 
 	}
 	resultWidth := toolResultWidth(width)
 	var lines []string
-	if callView != nil {
-		if callView.Title != "" {
-			title = toolHeading{target: callView.Title}
-		}
-		lines = extensionLines(sdk.UIPresentation{Lines: callView.Lines}, resultWidth, colors)
-	}
-	if resultView != nil {
-		if resultView.Title != "" {
-			title = toolHeading{target: resultView.Title}
-		}
-		lines = append(lines, extensionLines(sdk.UIPresentation{Lines: resultView.Lines}, resultWidth, colors)...)
-		return renderToolGroup(title, status, lines, width, expanded, colors)
-	}
-	if expanded && callView == nil && !isPreviewTool(tool.name) && len(tool.arguments) > 0 {
+	if expanded && !isPreviewTool(tool.name) && len(tool.arguments) > 0 {
 		lines = append(lines, wrapText(string(tool.arguments), resultWidth, colors.tool)...)
 	}
 	lines = append(lines, tool.resultPreview(resultWidth, thinking, expanded, colors)...)
@@ -126,7 +114,7 @@ func (tool *toolRun) resultPreview(width int, thinking, expanded bool, colors pa
 	if tool.status == "Failed" || tool.status == "Interrupted" {
 		var lines []string
 		if tool.message != nil {
-			lines = renderBlocks(tool.message.Content, width, thinking, expanded, colors, colors.tool, nil, nil)
+			lines = renderBlocks(tool.message.Content, width, thinking, expanded, colors, colors.tool, nil, false)
 		} else if tool.output != "" && tool.output != tool.err {
 			lines = wrapText(tool.output, width, colors.tool)
 		}
@@ -188,7 +176,7 @@ func (tool *toolRun) resultPreview(width int, thinking, expanded bool, colors pa
 			return nil
 		}
 	}
-	return renderBlocks(tool.message.Content, width, thinking, expanded, colors, colors.tool, nil, nil)
+	return renderBlocks(tool.message.Content, width, thinking, expanded, colors, colors.tool, nil, false)
 }
 
 func renderEditPreview(text string, width int, expanded bool, colors palette) []string {

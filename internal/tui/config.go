@@ -3,15 +3,11 @@ package tui
 import (
 	"image/color"
 	"maps"
-	"slices"
-	"strconv"
 	"strings"
 
 	"charm.land/bubbles/v2/key"
 	"charm.land/bubbles/v2/textarea"
-	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
-	"github.com/tsukisic/gopi/internal/preferences"
 )
 
 type palette struct {
@@ -19,135 +15,54 @@ type palette struct {
 	success, warning, failure, border, toolTitle, link lipgloss.Style
 }
 
-func themePalette(values map[string]string) palette {
-	foreground := func(style lipgloss.Style, roles ...string) lipgloss.Style {
-		for _, role := range roles {
-			if value := themeColor(values[role]); value != nil {
-				return style.Foreground(value)
-			}
+// The terminal owns the main text and background. Interface accents and the
+// user message band have fixed colors for light and dark terminal backgrounds.
+func terminalPalette(lightBackground bool) palette {
+	colorFor := func(dark, light string) color.Color {
+		if lightBackground {
+			return lipgloss.Color(light)
 		}
-		return style
+		return lipgloss.Color(dark)
 	}
 	plain := lipgloss.NewStyle()
+	accent := plain.Foreground(colorFor("#8ec2d6", "#275d76"))
+	user := plain.Foreground(colorFor("#e2ecf1", "#26363e")).
+		Background(colorFor("#29343c", "#e6eef1"))
 	return palette{
-		heading:   foreground(plain.Bold(true), "accent", "text"),
-		muted:     foreground(plain, "muted", "text"),
-		active:    foreground(plain.Reverse(true), "accent", "text"),
-		text:      foreground(plain, "text"),
-		user:      userBandStyle(foreground(plain, "userMessageText", "text"), themeColor(values["userMessageBg"])),
-		thinking:  foreground(plain, "thinkingText", "muted", "text"),
-		tool:      foreground(plain, "toolOutput", "muted", "text"),
-		link:      foreground(plain.Foreground(lipgloss.Color("12")), "mdLink"),
-		toolTitle: foreground(plain, "toolTitle", "toolTitleText", "text"),
-		success:   foreground(plain.Foreground(lipgloss.Color("2")), "success"),
-		warning:   foreground(plain.Foreground(lipgloss.Color("3")), "warning"),
-		failure:   foreground(plain.Foreground(lipgloss.Color("1")), "error"),
-		border:    foreground(plain, "borderMuted", "border", "muted"),
+		heading:   accent.Bold(true),
+		muted:     plain.Foreground(colorFor("#9da7ae", "#59646c")),
+		active:    accent.Reverse(true),
+		text:      plain,
+		user:      user,
+		thinking:  plain.Foreground(colorFor("#b7a8c8", "#6a527b")),
+		tool:      plain.Foreground(colorFor("#929fa7", "#5c696f")),
+		link:      plain.Foreground(colorFor("#7bb3da", "#3376a1")),
+		toolTitle: plain.Foreground(colorFor("#c2b195", "#735c42")),
+		success:   plain.Foreground(colorFor("#85c8a0", "#267249")),
+		warning:   plain.Foreground(colorFor("#e4b875", "#85590e")),
+		failure:   plain.Foreground(colorFor("#f08c92", "#b83240")),
+		border:    plain.Foreground(colorFor("#56646d", "#9ca9af")),
 	}
 }
 
-func userBandStyle(style lipgloss.Style, background color.Color) lipgloss.Style {
-	const dark = "#22252a"
-	const light = "#edeef0"
-	foreground := style.GetForeground()
-	_, unset := foreground.(lipgloss.NoColor)
-	if background == nil {
-		background = lipgloss.Color(dark)
-		if !unset && darkColor(foreground) {
-			background = lipgloss.Color(light)
-		}
-	}
-	if unset {
-		text := dark
-		if darkColor(background) {
-			text = light
-		}
-		style = style.Foreground(lipgloss.Color(text))
-	}
-	return style.Background(background)
-}
-
-func darkColor(value color.Color) bool {
-	r, g, b, _ := value.RGBA()
-	return (299*r+587*g+114*b)/1000 < 0x8000
-}
-
-func themeColor(value string) color.Color {
-	if strings.HasPrefix(value, "#") && (len(value) == 7 || len(value) == 4) {
-		if _, err := strconv.ParseUint(value[1:], 16, 32); err == nil {
-			return lipgloss.Color(value)
-		}
-	}
-	if _, err := strconv.ParseUint(value, 10, 8); err == nil {
-		return lipgloss.Color(value)
-	}
-	return nil
-}
-
-// Hosts supply resolved theme colors as hex or xterm palette numbers. Binding
-// values use Bubble Tea key names and Pi's action identifiers.
-func (m *model) loadConfig() {
-	m.themes = make(map[string]map[string]string)
-	m.defaultColors = make(map[string]string)
+// Binding values use Bubble Tea key names and Pi's action identifiers.
+func (m *model) loadBindings() {
 	m.bindings = make(map[string]string)
 	for _, commands := range m.commands {
-		if theme, ok := commands.(interface{ ThemeColors() map[string]string }); ok {
-			maps.Copy(m.defaultColors, theme.ThemeColors())
-		}
-		if themes, ok := commands.(interface {
-			Themes() map[string]map[string]string
-		}); ok {
-			maps.Copy(m.themes, themes.Themes())
-		}
 		if bindings, ok := commands.(interface{ Keybindings() map[string]string }); ok {
 			maps.Copy(m.bindings, bindings.Keybindings())
 		}
 	}
-	if host := m.preferenceHost(); host != nil {
-		m.theme = host.Preferences().Theme
-	} else if _, found := m.themes[m.theme]; !found {
-		m.theme = ""
-	}
-	m.applyTheme()
 	m.bindKeys()
 }
 
-// Defaults cover interface roles. The terminal owns the main text and background.
-func (m *model) resolveTheme() map[string]string {
-	var colors map[string]string
-	if m.lightBackground {
-		colors = map[string]string{
-			"accent": "#275d76", "muted": "#59646c", "borderMuted": "#9ca9af",
-			"userMessageText": "#26363e", "userMessageBg": "#e6eef1",
-			"mdLink": "#3376a1", "toolTitle": "#735c42", "toolOutput": "#5c696f", "thinkingText": "#6a527b",
-			"success": "#267249", "warning": "#85590e", "error": "#b83240",
-		}
-	} else {
-		colors = map[string]string{
-			"accent": "#8ec2d6", "muted": "#9da7ae", "borderMuted": "#56646d",
-			"userMessageText": "#e2ecf1", "userMessageBg": "#29343c",
-			"mdLink": "#7bb3da", "toolTitle": "#c2b195", "toolOutput": "#929fa7", "thinkingText": "#b7a8c8",
-			"success": "#85c8a0", "warning": "#e4b875", "error": "#f08c92",
-		}
-	}
-	selected := m.defaultColors
-	if theme, found := m.themes[m.theme]; found && m.theme != preferences.DefaultTheme {
-		selected = theme
-	}
-	maps.Copy(colors, selected)
-	return colors
-}
-
-func (m *model) applyTheme() {
-	colors := m.resolveTheme()
-	m.resolvedColors = colors
-	m.invalidateExtensionRenders()
-	m.colors = themePalette(colors)
+func (m *model) applyPalette() {
+	m.colors = terminalPalette(m.lightBackground)
 	styles := m.editor.Styles()
 	styles.Focused.Text = m.colors.text
 	styles.Focused.Prompt = m.colors.heading
 	styles.Focused.Placeholder = m.colors.muted
-	styles.Cursor.Color = themeColor(colors["accent"])
+	styles.Cursor.Color = m.colors.heading.GetForeground()
 	m.editor.SetStyles(styles)
 	m.refresh()
 }
@@ -165,8 +80,6 @@ var shortcuts = []shortcut{
 	{"app.exit", []string{"ctrl+d"}},
 	{"app.message.copy", []string{"ctrl+x", "ctrl+shift+c"}},
 	{"app.model.select", []string{"ctrl+l"}},
-	{"app.model.cycleForward", []string{"ctrl+p"}},
-	{"app.model.cycleBackward", []string{"ctrl+shift+p", "alt+p"}},
 	{"app.thinking.cycle", []string{"shift+tab"}},
 	{"app.clipboard.pasteImage", []string{"ctrl+v"}},
 	{"app.tools.expand", []string{"ctrl+o"}},
@@ -254,45 +167,4 @@ func (m *model) bindKeys() {
 	} {
 		binding.SetKeys(m.configuredKeys(action, binding.Keys()...)...)
 	}
-}
-
-func (m *model) showThemes(back func(), save func(string) bool) {
-	p := &panel{title: "Theme", back: back}
-	choose := func(name string) panelItem {
-		label := name
-		if label == "" {
-			label = "Default"
-			if save == nil {
-				label = "Configured theme"
-			}
-		}
-		if name == m.theme || name == "" && m.theme == preferences.DefaultTheme {
-			label += " [current]"
-			p.index = len(p.items)
-		}
-		return panelItem{label: label, action: func() tea.Cmd {
-			if save != nil {
-				selected := name
-				if selected == "" {
-					selected = preferences.DefaultTheme
-				}
-				if !save(selected) {
-					return nil
-				}
-				m.loadConfig()
-			} else {
-				m.theme = name
-				m.applyTheme()
-			}
-			back()
-			return nil
-		}}
-	}
-	p.items = append(p.items, choose(""))
-	for _, name := range slices.Sorted(maps.Keys(m.themes)) {
-		if save == nil || name != preferences.DefaultTheme {
-			p.items = append(p.items, choose(name))
-		}
-	}
-	m.openPanel(p)
 }

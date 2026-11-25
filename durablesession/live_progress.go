@@ -15,7 +15,7 @@ import (
 
 var liveDocument = durable.DocumentDefinition{
 	Key: "gopi.conversation.live", Version: 1,
-	History: durable.HistorySnapshot, Fork: durable.ForkInitial,
+	History: durable.HistorySnapshot,
 }
 
 const maxToolProgressBytes = 64 * 1024

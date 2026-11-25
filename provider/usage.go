@@ -108,6 +108,12 @@ func (c reportedCost) usd() *float64 {
 // only when it has an exact registration on the same route. A nil registry
 // denotes a direct endpoint.
 func (r *Registry) AccountReply(requested Model, reply agent.Reply) agent.Reply {
+	if reply.ContextWindow == 0 {
+		reply.ContextWindow = int64(requested.ContextWindow)
+	}
+	if reply.MaxOutputTokens == 0 {
+		reply.MaxOutputTokens = int64(requested.MaxTokens)
+	}
 	if reply.Provider == "" {
 		reply.Provider = requested.Provider
 	}
@@ -125,7 +131,7 @@ func (r *Registry) AccountReply(requested Model, reply agent.Reply) agent.Reply 
 			if i := r.index(reply.Provider, reply.Model); i >= 0 {
 				actual := r.models[i]
 				sameEndpoint := strings.TrimRight(actual.BaseURL, "/") == strings.TrimRight(requested.BaseURL, "/")
-				if sameEndpoint && actual.API == requested.API && actual.callbackName == requested.callbackName {
+				if sameEndpoint && actual.API == requested.API {
 					price = actual.Cost
 				}
 			}

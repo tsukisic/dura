@@ -5,34 +5,41 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 
+	"charm.land/bubbles/v2/textarea"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/session"
+	journal "github.com/tsukisic/gopi/transcript"
 )
 
 func (m *model) resize(width, height int) {
 	if width <= 0 || height <= 0 {
 		return
 	}
-	if width != m.width {
-		m.invalidateExtensionRenders()
-	}
 	m.width, m.height = width, height
 	m.editor.MaxHeight = min(6, max(1, height/4))
 	m.viewport.SetWidth(width)
-	m.applyExtensionEditor()
+	prompt := "› "
+	if width < 4 {
+		prompt = ""
+	}
+	m.editor.SetPromptFunc(lipgloss.Width(prompt), func(info textarea.PromptInfo) string {
+		if info.LineNumber == 0 {
+			return prompt
+		}
+		return ""
+	})
+	m.editor.SetWidth(width)
+	m.layout()
 	m.refresh()
 }
 
 func (m *model) layout() {
-	above, below := m.extensionWidgetLines()
-	dialog := m.extensionUI.current()
+	dialog := m.currentDialog()
 	anchored := dialog == nil && m.panel != nil && m.panel.anchored
 	editorHeight := m.editor.Height()
 	if anchored {
@@ -41,7 +48,7 @@ func (m *model) layout() {
 		search.input.SetWidth(max(1, m.width-20))
 		editorHeight = 2
 	}
-	height := max(0, m.height-editorHeight-2-m.footerHeight()-len(above)-len(below)-len(m.extensionEditorLines()))
+	height := max(0, m.height-editorHeight-2-1)
 	if m.regularScreen {
 		height = max(0, height-1)
 	}
@@ -73,7 +80,7 @@ func (m *model) layout() {
 		}
 	}
 	if dialog != nil {
-		dialog.resize(m.width, m.viewport.Height())
+		dialog.resize(m.width)
 	}
 }
 
@@ -126,12 +133,12 @@ func (m *model) view() tea.View {
 		return m.regularExitView()
 	}
 	body := m.viewport.View()
-	if !m.regularScreen && len(m.transcript.rows) == 0 && m.transcript.assistant == nil && m.bash == nil && m.viewport.Height() >= 3 {
+	if !m.regularScreen && len(m.transcript.rows) == 0 && m.transcript.assistant == nil && m.transcript.recovery == nil && m.bash == nil && m.viewport.Height() >= 3 {
 		lines := strings.Split(body, "\n")
 		lines[0] = clipLine(m.colors.muted.Render("/  commands     @  attach a file     !  run a shell command"), m.width)
 		body = strings.Join(lines, "\n")
 	}
-	dialog := m.extensionUI.current()
+	dialog := m.currentDialog()
 	anchored := dialog == nil && m.panel != nil && m.panel.anchored
 	if dialog != nil {
 		body = dialog.render(m.width, m.viewport.Height(), m.colors)
@@ -156,7 +163,7 @@ func (m *model) view() tea.View {
 	} else if m.bash != nil && m.bash.cancel != nil {
 		add("app.interrupt", "cancel shell")
 	} else if m.busy() && !m.canceling {
-		add("app.interrupt", "cancel")
+		add("app.interrupt", "stop waiting")
 		add("tui.input.submit", "steer")
 		add("app.message.followUp", "follow-up")
 	} else if m.completion.available() {
@@ -171,8 +178,6 @@ func (m *model) view() tea.View {
 
 	search := m.navigation.search
 	view := tea.NewView("")
-	above, below := m.extensionWidgetLines()
-	above = append(above, m.extensionEditorLines()...)
 	if m.height > 1 {
 		var content []string
 		if m.viewport.Height() > 0 {
@@ -184,7 +189,6 @@ func (m *model) view() tea.View {
 		if m.height > 2 {
 			content = append(content, clipLine(m.colors.text.Render(status), m.width))
 		}
-		content = append(content, above...)
 		if anchored {
 			content = append(content, clipLine(m.panel.input.View(), m.width))
 		} else if search != nil && dialog == nil && m.panel == nil {
@@ -195,11 +199,8 @@ func (m *model) view() tea.View {
 		if m.height > 3 {
 			content = append(content, m.composerRule())
 		}
-		content = append(content, below...)
 		if m.height > 3 {
-			if footer := m.extensionFooter(); dialog == nil && m.panel == nil && len(footer) > 0 {
-				content = append(content, footer...)
-			} else if hint == "" && dialog == nil && m.panel == nil {
+			if hint == "" && dialog == nil && m.panel == nil {
 				content = append(content, m.sessionFooter())
 			} else {
 				content = append(content, clipLine(m.colors.muted.Render(hint), m.width))
@@ -213,7 +214,7 @@ func (m *model) view() tea.View {
 	}
 	if anchored && m.height > 1 {
 		if cursor := m.panel.input.Cursor(); cursor != nil {
-			cursor.Y += m.viewport.Height() + m.panel.drawHeight + len(above)
+			cursor.Y += m.viewport.Height() + m.panel.drawHeight
 			if m.height > 2 {
 				cursor.Y++
 			}
@@ -221,7 +222,7 @@ func (m *model) view() tea.View {
 		}
 	} else if dialog == nil && m.panel != nil && m.panel.input != nil && m.viewport.Height() >= 2 {
 		if cursor := m.panel.input.Cursor(); cursor != nil {
-			cursor.Y++
+			cursor.Y += 1 + len(m.panel.details)
 			view.Cursor = cursor
 		}
 	}
@@ -231,7 +232,7 @@ func (m *model) view() tea.View {
 			cursor = search.input.Cursor()
 		}
 		if cursor != nil {
-			cursor.Y += m.viewport.Height() + len(above)
+			cursor.Y += m.viewport.Height()
 			if m.height > 2 {
 				cursor.Y++
 			}
@@ -285,9 +286,21 @@ func (m *model) sessionFooter() string {
 
 func (m *model) status() string {
 	var parts []string
+	if engine := m.sessionEngine(); engine != "" {
+		if engine == "session" {
+			engine = "jsonl"
+		}
+		switch {
+		case m.sessionStatus.Parked:
+			engine += " · parked"
+		case m.sessionStatus.HasPending:
+			engine += " · pending"
+		}
+		parts = append(parts, engine)
+	}
 	switch {
 	case m.canceling:
-		parts = append(parts, "Canceling…")
+		parts = append(parts, "Stopping wait…")
 	case m.activity != "":
 		label := m.activityLabel()
 		if !m.retryAt.IsZero() {
@@ -303,12 +316,18 @@ func (m *model) status() string {
 	if len(m.images) != 0 {
 		parts = append(parts, m.attachmentStatus())
 	}
-	parts = append(parts, m.extensionStatus()...)
 	if len(m.pending) > 0 {
 		parts = append(parts, fmt.Sprintf("%d queued", len(m.pending)))
 	}
 	if m.startupPaused && len(m.initial) > 0 {
-		parts = append(parts, fmt.Sprintf("%d startup prompts paused (Enter to continue)", len(m.initial)))
+		hint := "Enter to continue"
+		if m.hasPending() {
+			hint = "/resume to recover work"
+		}
+		parts = append(parts, fmt.Sprintf("%d startup prompts paused (%s)", len(m.initial), hint))
+	}
+	if m.sessionStatus.Parked {
+		parts = append(parts, parkedNotice)
 	}
 	if !m.following && !m.viewport.AtBottom() {
 		parts = append(parts, strings.TrimSpace(m.scrollIndicator())+"  Ctrl+End to follow")
@@ -319,42 +338,11 @@ func (m *model) status() string {
 	return strings.Join(parts, "  |  ")
 }
 
-func (t *transcript) renderRange(first, end int, live bool, width int, thinking, tools bool, colors palette, renders map[extensionRenderKey]extensionRenderResult, cwd string) []string {
+func (t *transcript) renderRange(first, end int, live bool, width int, thinking, tools bool, colors palette, cwd string) []string {
 	var lines []string
 	afterTool := first > 0 && t.rows[first-1].isToolRow()
-	callRows := make(map[*toolRun]int)
-	appendRow := func(index int, row transcriptRow, stream *agent.Message) {
-		for _, tool := range row.groupedCalls {
-			callRows[tool] = index
-		}
-		presentation := func(kind string, block int) *sdk.UIPresentation {
-			if len(renders) == 0 {
-				return nil
-			}
-			key := extensionRenderKey{row: index, block: block, kind: kind}
-			if row.tool != nil && kind == "toolCall" {
-				callRow, found := callRows[row.tool]
-				if !found {
-					// Regular mode can print the call and its result in separate batches.
-					callRow = slices.IndexFunc(t.rows[:first], func(previous transcriptRow) bool {
-						return slices.Contains(previous.groupedCalls, row.tool)
-					})
-					if callRow < 0 {
-						return nil
-					}
-				}
-				key.row, key.block = callRow, row.tool.callIndex
-			}
-			result := renders[key]
-			if row.tool != nil && kind == "toolResult" && result.partial != (row.tool.status == "Running") {
-				return nil
-			}
-			if result.scope != nil && result.scope.alive() && result.stream == stream {
-				return result.view
-			}
-			return nil
-		}
-		body := row.render(width, thinking, tools, colors, presentation, stream != nil, cwd)
+	appendRow := func(row transcriptRow, streaming bool) {
+		body := row.render(width, thinking, tools, colors, streaming, cwd)
 		if len(body) == 0 {
 			return
 		}
@@ -364,38 +352,81 @@ func (t *transcript) renderRange(first, end int, live bool, width int, thinking,
 		lines = append(lines, body...)
 		afterTool = row.isToolRow()
 	}
+	recovery := t.recovery
+	var recoveredTools map[string]*sdk.ToolProgress
+	if live && recovery != nil {
+		recoveredTools = make(map[string]*sdk.ToolProgress, len(recovery.Tools))
+		for i := range recovery.Tools {
+			tool := &recovery.Tools[i]
+			if run := t.tools[tool.CallID]; run == nil || run.message == nil {
+				recoveredTools[tool.CallID] = tool
+			}
+		}
+	}
 	for i := first; i < end; i++ {
-		appendRow(i, t.rows[i], nil)
+		row := t.rows[i]
+		if row.tool != nil && row.tool == t.tools[row.tool.id] {
+			if tool := recoveredTools[row.tool.id]; tool != nil {
+				delete(recoveredTools, tool.CallID)
+				lines = append(lines, renderRecoveredTool(*tool, width, tools, colors)...)
+				afterTool = true
+				continue
+			}
+		}
+		appendRow(row, false)
 	}
 	if live && t.assistant != nil && len(t.assistant.Content) > 0 {
-		appendRow(streamingAssistantRow, transcriptRow{message: *t.assistant}, t.assistant)
+		appendRow(transcriptRow{message: *t.assistant}, true)
+	}
+	if live && recovery != nil {
+		if a := recovery.Assistant; a != nil && t.assistant == nil {
+			label := "Assistant snapshot"
+			if a.Interrupted {
+				label = "Interrupted response"
+			}
+			appendRow(transcriptRow{message: a.Message, title: label}, false)
+		}
+		for _, tool := range recovery.Tools {
+			if recoveredTools[tool.CallID] != nil {
+				lines = append(lines, renderRecoveredTool(tool, width, tools, colors)...)
+				delete(recoveredTools, tool.CallID)
+			}
+		}
 	}
 	return lines
 }
 
 func (row transcriptRow) isToolRow() bool {
-	return row.tool != nil || row.message.Role == "tool" || row.message.Role == session.BashRole
+	return row.tool != nil || row.message.Role == "tool" || row.message.Role == journal.BashRole
 }
 
-func (row transcriptRow) render(width int, thinking, tools bool, colors palette, presentation func(string, int) *sdk.UIPresentation, streaming bool, cwd string) []string {
-	if presentation == nil {
-		presentation = func(string, int) *sdk.UIPresentation { return nil }
+func renderRecoveredTool(tool sdk.ToolProgress, width int, expanded bool, colors palette) []string {
+	resultWidth := toolResultWidth(width)
+	var lines []string
+	if tool.DroppedBytes != 0 || tool.DroppedLines != 0 {
+		notice := fmt.Sprintf("Earlier output truncated (%d bytes, %d lines)", tool.DroppedBytes, tool.DroppedLines)
+		lines = append(lines, wrapText(notice, resultWidth, colors.muted)...)
 	}
+	if tool.Output != "" {
+		output := wrapText(tool.Output, resultWidth, colors.tool)
+		if !expanded && len(output) > 3 {
+			lines = append(lines, wrapText(fmt.Sprintf("%d earlier lines hidden", len(output)-3), resultWidth, colors.muted)...)
+			output = output[len(output)-3:]
+		}
+		lines = append(lines, output...)
+	}
+	return renderToolGroup(toolHeading{target: tool.Name}, tool.Status, lines, width, expanded, colors)
+}
+
+func (row transcriptRow) render(width int, thinking, tools bool, colors palette, streaming bool, cwd string) []string {
 	if row.tool != nil {
-		return row.tool.render(width, thinking, tools, colors, presentation("toolCall", 0), presentation("toolResult", 0))
+		return row.tool.render(width, thinking, tools, colors)
 	}
-	if view := presentation("entry", 0); view != nil {
-		return append(extensionLines(*view, width, colors), "")
-	}
-	if row.extensionEntry != nil {
-		return append(extensionLines(row.extensionEntry.Presentation, width, colors), "")
-	}
-	view := presentation("message", 0)
-	if record, ok := session.DecodeBash(row.message); ok && view == nil {
+	if record, ok := journal.DecodeBash(row.message); ok {
 		return renderBash(record, "", width, tools, colors)
 	}
 	role := row.message.Role
-	userBand := role == "user" && row.title == "" && view == nil
+	userBand := role == "user" && row.title == ""
 	bodyWidth := width
 	if userBand {
 		bodyWidth -= min(2, max(0, width-1))
@@ -412,18 +443,7 @@ func (row transcriptRow) render(width int, thinking, tools bool, colors palette,
 			return lines
 		}
 	}
-	lines := renderBlocks(row.message.Content, bodyWidth, thinking, tools, colors, colors.text, renderText, func(index int, toolCall bool) (*sdk.UIPresentation, bool) {
-		if toolCall {
-			if len(row.groupedCalls) > 0 && row.message.Content[index].ID != "" {
-				return nil, false
-			}
-			return presentation("toolCall", index), true
-		}
-		return nil, view == nil
-	})
-	if view != nil {
-		return append(append(extensionLines(*view, width, colors), lines...), "")
-	}
+	lines := renderBlocks(row.message.Content, bodyWidth, thinking, tools, colors, colors.text, renderText, row.groupedCalls)
 	if userBand {
 		if len(lines) == 0 {
 			lines = []string{""}
@@ -438,7 +458,7 @@ func (row transcriptRow) render(width int, thinking, tools bool, colors palette,
 		case row.message.IsError:
 			lines = append([]string{clipLine(colors.failure.Bold(true).Render("× Failed"), width)}, lines...)
 		case row.title != "":
-			lines = append([]string{clipLine(colors.muted.Render("Partial response"), width)}, lines...)
+			lines = append([]string{clipLine(colors.muted.Render(row.title), width)}, lines...)
 		}
 		if len(lines) == 0 {
 			return nil
@@ -489,16 +509,11 @@ func prefixLines(lines []string, first, rest string, width int) []string {
 	return prefixed
 }
 
-func renderBlocks(blocks []agent.Block, width int, thinking, tools bool, colors palette, style lipgloss.Style, renderText func(string) []string, override func(int, bool) (*sdk.UIPresentation, bool)) []string {
+func renderBlocks(blocks []agent.Block, width int, thinking, tools bool, colors palette, style lipgloss.Style, renderText func(string) []string, groupedCalls bool) []string {
 	var lines []string
-	for index, block := range blocks {
-		var view *sdk.UIPresentation
-		if override != nil {
-			var visible bool
-			view, visible = override(index, block.Type == "tool_call")
-			if !visible {
-				continue
-			}
+	for _, block := range blocks {
+		if groupedCalls && block.Type == "tool_call" && block.ID != "" {
+			continue
 		}
 		switch block.Type {
 		case "thinking":
@@ -511,7 +526,7 @@ func renderBlocks(blocks []agent.Block, width int, thinking, tools bool, colors 
 			var args toolArguments
 			_ = json.Unmarshal(block.Arguments, &args)
 			tool := toolRun{name: block.Name, status: "Running", args: args, arguments: block.Arguments}
-			lines = append(lines, tool.render(width, thinking, tools, colors, view, nil)...)
+			lines = append(lines, tool.render(width, thinking, tools, colors)...)
 		case "image":
 			lines = append(lines, clipLine(colors.muted.Render(singleLine(imageLabel(block.MIMEType))), width))
 		default:

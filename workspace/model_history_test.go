@@ -6,7 +6,8 @@ import (
 	"testing"
 
 	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/session"
+	"github.com/tsukisic/gopi/sdk"
+	"github.com/tsukisic/gopi/transcript"
 	"github.com/tsukisic/gopi/workspace"
 )
 
@@ -17,7 +18,7 @@ func TestHistoricalModelSelection(t *testing.T) {
 			dir := t.TempDir()
 			path := filepath.Join(dir, "original"+suffix)
 			var requested string
-			cfg := session.Config{Model: "fixture/alpha:high", Provider: providerFunc(func(ctx context.Context, req agent.Request, emit func(agent.Block) error) (agent.Reply, error) {
+			cfg := sdk.Config{Model: "fixture/alpha:high", Provider: providerFunc(func(ctx context.Context, req agent.Request, emit func(agent.Block) error) (agent.Reply, error) {
 				requested = req.Model
 				return reply(ctx, req, emit)
 			})}
@@ -48,10 +49,10 @@ func TestHistoricalModelSelection(t *testing.T) {
 			cfg.Model = "launch/default"
 			w = open(path)
 			assertModel(w, "fixture/gamma:off")
-			_, err := w.NavigateTree(ctx, firstTip, session.TreeOptions{})
+			_, err := w.NavigateTree(ctx, firstTip, transcript.TreeOptions{})
 			checkModelHistoryError(t, err)
 			assertModel(w, "fixture/alpha:high")
-			_, err = w.NavigateTree(ctx, secondTip, session.TreeOptions{})
+			_, err = w.NavigateTree(ctx, secondTip, transcript.TreeOptions{})
 			checkModelHistoryError(t, err)
 			assertModel(w, "fixture/beta:low")
 

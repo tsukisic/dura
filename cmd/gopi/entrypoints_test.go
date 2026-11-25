@@ -21,7 +21,8 @@ func TestShortEntrypoints(t *testing.T) {
 		t.Setenv(key, "")
 	}
 	t.Setenv("GOPI_HOME", home)
-	build := exec.CommandContext(t.Context(), "go", "build", "-o", filepath.Join(bin, "gopi"), ".")
+	t.Setenv("GOPI_TEST_ENDPOINT_KEY", "fixture-key")
+	build := exec.CommandContext(t.Context(), "go", "build", "-buildvcs=false", "-o", filepath.Join(bin, "gopi"), ".")
 	if output, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build GoPi: %v\n%s", err, output)
 	}
@@ -45,6 +46,11 @@ func TestShortEntrypoints(t *testing.T) {
 		}
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer fixture-key" {
+			t.Errorf("%s did not receive the endpoint key", r.URL.Path)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
 		switch r.URL.Path {
 		case "/v1/models":
 			fmt.Fprint(w, `{"data":[{"id":"short-entry"}]}`)
@@ -56,14 +62,12 @@ func TestShortEntrypoints(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	check("gop", "", "discovered 1 models", "connect", server.URL+"/v1")
-	check("god", "fixture-key\n", "Saved API key for gateway", "auth", "login", "gateway", "--base-url", server.URL+"/v1", "--stdin")
-	check("gop", "", "Provide DEST when importing", "import-durable", "--help")
-	check("god", "", "gateway/short-entry", "--offline", "--list-models")
+	check("gop", "", "discovered 1 models", "connect", server.URL+"/v1", "--api-key-env", "GOPI_TEST_ENDPOINT_KEY")
+	check("god", "", "gateway/short-entry", "--list-models")
 
 	start := func(entry, want string, args ...string) {
 		t.Helper()
-		check(entry, "", want, append([]string{"--offline", "--no-approve", "--no-tools", "--session-dir", sessions, "-p"}, args...)...)
+		check(entry, "", want, append([]string{"--offline", "--model", "gateway/short-entry", "--no-approve", "--no-tools", "--session-dir", sessions, "-p"}, args...)...)
 	}
 	jsonl := filepath.Join(sessions, "plain.jsonl")
 	sqlite := filepath.Join(sessions, "durable.sqlite")

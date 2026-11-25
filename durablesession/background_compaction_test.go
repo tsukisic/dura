@@ -13,7 +13,8 @@ import (
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/durable"
 	"github.com/tsukisic/gopi/provider"
-	"github.com/tsukisic/gopi/session"
+	"github.com/tsukisic/gopi/sdk"
+	"github.com/tsukisic/gopi/transcript"
 )
 
 type compactionStream func(context.Context, agent.Request) (agent.Reply, error)
@@ -63,9 +64,9 @@ func TestBackgroundCompactionDoesNotBlockAndReopens(t *testing.T) {
 				return reply, nil
 			})
 			path := filepath.Join(t.TempDir(), "session.sqlite")
-			cfg := session.Config{
+			cfg := sdk.Config{
 				Model: "pinned", Provider: p,
-				AutoCompaction: session.AutoCompactionConfig{BackgroundThresholdTokens: 1, KeepLast: 1},
+				AutoCompaction: sdk.AutoCompactionConfig{BackgroundThresholdTokens: 1, KeepLast: 1},
 			}
 			s := openCompactionSession(t, path, cfg)
 			if err := s.Prompt(ctx, "first"); err != nil {
@@ -85,7 +86,7 @@ func TestBackgroundCompactionDoesNotBlockAndReopens(t *testing.T) {
 			}
 
 			cfg.Model = "current"
-			cfg.AutoCompaction = session.AutoCompactionConfig{KeepLast: 99}
+			cfg.AutoCompaction = sdk.AutoCompactionConfig{KeepLast: 99}
 			s = openCompactionSession(t, path, cfg)
 			detach := s.Subscribe(func(e agent.Event) {
 				if e.Type == agent.EventCompactionEnd {
@@ -112,7 +113,7 @@ func TestBackgroundCompactionDoesNotBlockAndReopens(t *testing.T) {
 			entries := s.Entries()
 			if branch == "advance" {
 				last := entries[len(entries)-1]
-				if last.Type != session.EntryCompaction || last.ParentID != tip ||
+				if last.Type != transcript.EntryCompaction || last.ParentID != tip ||
 					last.Compaction.FirstKeptID != second || end.EntryID != last.ID ||
 					len(s.Messages()) != 5 || last.Usage == nil || last.Usage.Output != 4 {
 					t.Fatalf("placement=%+v, history=%+v", end, s.Messages())
@@ -142,7 +143,7 @@ func TestCompactionRetryDeadlineAndUsageSurviveReopen(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "session.sqlite")
 	var requests []agent.Request
 	var retryAt time.Time
-	cfg := session.Config{Model: "pinned", Controls: session.NewControls(true), Provider: compactionStream(
+	cfg := sdk.Config{Model: "pinned", Controls: sdk.NewControls(true), Provider: compactionStream(
 		func(_ context.Context, r agent.Request) (agent.Reply, error) {
 			if r.System != summarySystem {
 				return compactionReply("answer"), nil
@@ -209,24 +210,11 @@ func TestCompactionRetryDeadlineAndUsageSurviveReopen(t *testing.T) {
 		t.Fatalf("requests=%+v retry=%v deadline=%v pending=%t", requests, retryAt, deadline, s.HasPending())
 	}
 	entries := s.Entries()
-	count := len(slices.DeleteFunc(entries, func(e session.Entry) bool { return e.Type != session.EntryCompaction }))
+	count := len(slices.DeleteFunc(entries, func(e transcript.Entry) bool { return e.Type != transcript.EntryCompaction }))
 	usage, err = s.CompactionUsage(ctx)
 	if err != nil || usage["pinned"] != (agent.Usage{Input: 18, Output: 3}) || count != 1 {
 		t.Fatalf("usage=%+v err=%v summaries=%d", usage, err, count)
 	}
-}
-
-type queuedCompactionProvider struct {
-	compactionStream
-	summarized chan agent.CompactionEvent
-}
-
-func (*queuedCompactionProvider) BeforeCompaction(context.Context, agent.CompactionEvent) (*agent.CompactionPatch, error) {
-	return nil, nil
-}
-
-func (p *queuedCompactionProvider) AfterCompaction(event agent.CompactionEvent) {
-	p.summarized <- event
 }
 
 func TestQueuedBackgroundCompactionPlacesAtRecoveredBoundary(t *testing.T) {
@@ -236,46 +224,69 @@ func TestQueuedBackgroundCompactionPlacesAtRecoveredBoundary(t *testing.T) {
 	summarizerStarted := make(chan struct{}, 1)
 	releaseSummary := make(chan struct{})
 	var generations, summaries atomic.Int32
-	p := &queuedCompactionProvider{
-		summarized: make(chan agent.CompactionEvent, 1),
-		compactionStream: func(ctx context.Context, r agent.Request) (agent.Reply, error) {
-			if r.System == summarySystem {
-				summaries.Add(1)
-				summarizerStarted <- struct{}{}
-				select {
-				case <-releaseSummary:
-					return compactionReply("summary"), nil
-				case <-ctx.Done():
-					return agent.Reply{}, ctx.Err()
-				}
-			}
-			if generations.Add(1) == 2 {
-				generationStarted <- struct{}{}
-				<-ctx.Done()
+	p := compactionStream(func(ctx context.Context, r agent.Request) (agent.Reply, error) {
+		if r.System == summarySystem {
+			summaries.Add(1)
+			summarizerStarted <- struct{}{}
+			select {
+			case <-releaseSummary:
+				reply := compactionReply("summary")
+				reply.Usage.Input = 1
+				return reply, nil
+			case <-ctx.Done():
 				return agent.Reply{}, ctx.Err()
 			}
-			return compactionReply("answer"), nil
-		},
-	}
+		}
+		if generations.Add(1) == 2 {
+			generationStarted <- struct{}{}
+			<-ctx.Done()
+			return agent.Reply{}, ctx.Err()
+		}
+		return compactionReply("answer"), nil
+	})
 	path := filepath.Join(t.TempDir(), "session.sqlite")
-	cfg := session.Config{Model: "test", Provider: p,
-		AutoCompaction: session.AutoCompactionConfig{BackgroundThresholdTokens: 1, KeepLast: 1},
+	cfg := sdk.Config{Model: "test", Provider: p,
+		AutoCompaction: sdk.AutoCompactionConfig{BackgroundThresholdTokens: 1, KeepLast: 1},
 	}
 	s := openCompactionSession(t, path, cfg)
 	if err := s.Prompt(ctx, "first"); err != nil {
 		t.Fatal(err)
 	}
+	backgroundEvents := make(chan agent.Event, 4)
+	detach := s.Subscribe(func(event agent.Event) {
+		if event.Type == agent.EventCompactionStart || event.Type == agent.EventCompactionEnd {
+			backgroundEvents <- event
+		}
+	})
+	defer detach()
 	promptDone := make(chan error, 1)
 	go func() { promptDone <- s.Prompt(ctx, "second") }()
 	receiveCompaction(t, ctx, generationStarted)
 	receiveCompaction(t, ctx, summarizerStarted)
-	close(releaseSummary)
-	draft := receiveCompaction(t, ctx, p.summarized)
-	if draft.Error != "" || draft.EntryID == "" {
-		t.Fatalf("summary did not settle: %+v", draft)
+	start := receiveCompaction(t, ctx, backgroundEvents)
+	if start.Type != agent.EventCompactionStart || !start.Background {
+		t.Fatalf("background compaction start: %+v", start)
 	}
-	if entries := s.Entries(); len(entries) != 3 || entries[2].Type != session.EntryMessage {
+	close(releaseSummary)
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		usage, err := s.CompactionUsage(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if usage["test"].Input == 1 {
+			break
+		}
+		receiveCompaction(t, ctx, ticker.C)
+	}
+	if entries := s.Entries(); len(entries) != 3 || entries[2].Type != transcript.EntryMessage {
 		t.Fatalf("summary was placed while the generation was active: %+v", entries)
+	}
+	select {
+	case end := <-backgroundEvents:
+		t.Fatalf("background compaction published before placing: %+v", end)
+	default:
 	}
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
@@ -284,13 +295,23 @@ func TestQueuedBackgroundCompactionPlacesAtRecoveredBoundary(t *testing.T) {
 		t.Fatalf("closed prompt returned %v", err)
 	}
 
-	cfg.AutoCompaction = session.AutoCompactionConfig{}
+	cfg.AutoCompaction = sdk.AutoCompactionConfig{}
 	s = openCompactionSession(t, path, cfg)
+	detachRecovered := s.Subscribe(func(event agent.Event) {
+		if event.Type == agent.EventCompactionEnd {
+			backgroundEvents <- event
+		}
+	})
+	defer detachRecovered()
 	if err := s.Resume(ctx); err != nil {
 		t.Fatal(err)
 	}
+	end := receiveCompaction(t, ctx, backgroundEvents)
+	if !end.Background || end.EstimatedTokensAfter == 0 || end.Error != "" {
+		t.Fatalf("background compaction placement: %+v", end)
+	}
 	entries := s.Entries()
-	if len(entries) != 5 || entries[4].ID != draft.EntryID || entries[4].ParentID != entries[3].ID ||
+	if len(entries) != 5 || entries[4].ParentID != entries[3].ID ||
 		entries[4].Compaction == nil || entries[4].Compaction.FirstKeptID != entries[2].ID ||
 		summaries.Load() != 1 {
 		t.Fatalf("recovered final boundary entries=%+v summary attempts=%d", entries, summaries.Load())
@@ -301,7 +322,7 @@ func TestCompactionRetryCanBeAbortedThroughControls(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
 	attempts := 0
-	cfg := session.Config{Model: "test", Controls: session.NewControls(true), Provider: compactionStream(
+	cfg := sdk.Config{Model: "test", Controls: sdk.NewControls(true), Provider: compactionStream(
 		func(_ context.Context, r agent.Request) (agent.Reply, error) {
 			if r.System != summarySystem {
 				return compactionReply("answer"), nil

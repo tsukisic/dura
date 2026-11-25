@@ -21,11 +21,9 @@ func (m *model) savedSessionHost() sdk.SavedSessionHost {
 
 func (m *model) showResume() tea.Cmd {
 	host := m.savedSessionHost()
-	if current, ok := m.convo.(interface{ HasPending() bool }); ok && current.HasPending() && m.conversationPath() == "" {
-		return m.resume()
-	}
 	if host == nil {
-		return m.resume()
+		m.notice = "Saved sessions are unavailable"
+		return nil
 	}
 	if m.busy() || m.hostCancel != nil || m.bash != nil {
 		m.notice = "Wait for the current work to finish before resuming a session"
@@ -85,8 +83,8 @@ func (m *model) showResume() tea.Cmd {
 				}
 				m.panel = nil
 				if saved.Path == m.conversationPath() {
-					if convo, ok := m.convo.(interface{ HasPending() bool }); ok && convo.HasPending() {
-						return m.resume()
+					if m.hasPending() {
+						return m.resumeCurrentOrSaved()
 					}
 					m.notice = "Session is already open"
 					return nil

@@ -8,7 +8,8 @@ import (
 
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/session"
+	"github.com/tsukisic/gopi/sdk"
+	"github.com/tsukisic/gopi/transcript"
 )
 
 func (s *Session) startManualCompaction(ctx context.Context, keepLast int) (err error) {
@@ -16,7 +17,7 @@ func (s *Session) startManualCompaction(ctx context.Context, keepLast int) (err 
 	if err != nil {
 		return err
 	}
-	reason, _ := session.CompactionOptions(ctx)
+	reason, _ := transcript.CompactionOptions(ctx)
 	end := agent.Event{Type: agent.EventCompactionEnd, Reason: reason}
 	defer func() { err = s.endOperation(op, end, err) }()
 	if keepLast < 0 {
@@ -24,7 +25,7 @@ func (s *Session) startManualCompaction(ctx context.Context, keepLast int) (err 
 	}
 
 	s.mu.Lock()
-	_, request := s.newRequest()
+	request := s.newRequest()
 	s.mu.Unlock()
 	var id durable.TaskID
 	err = s.rt.Transaction(op.ctx, func(tx *durable.Tx) error {
@@ -33,7 +34,7 @@ func (s *Session) startManualCompaction(ctx context.Context, keepLast int) (err 
 			return err
 		}
 		if state.Active != 0 {
-			return session.ErrBusy
+			return sdk.ErrBusy
 		}
 		input := newCompactionInput(ctx, request, state.head(), keepLast)
 		id, err = tx.Submit(input.submission(request.ID))
@@ -90,10 +91,8 @@ func readCompactionResult(task durable.Task) (compactionResult, error) {
 		return result, errors.New(task.Error)
 	case task.Status == durable.Canceled || task.Error == context.Canceled.Error():
 		return result, context.Canceled
-	case task.Error == agent.ErrHookCanceled.Error():
-		return result, agent.ErrHookCanceled
-	case task.Error == session.ErrStoreConflict.Error():
-		return result, session.ErrStoreConflict
+	case task.Error == transcript.ErrStoreConflict.Error():
+		return result, transcript.ErrStoreConflict
 	default:
 		return result, fmt.Errorf("durable compaction %d %s: %s", task.ID, task.Status, task.Error)
 	}

@@ -2,7 +2,9 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 
@@ -23,11 +25,11 @@ func skillReader(tools []agent.Tool) string {
 	return reader
 }
 
-func (c *commandSet) expandMessagePrompts(messages []agent.Message) {
+func (c *commandSet) expandMessageSkills(messages []agent.Message) {
 	for i := range messages {
 		for j, block := range messages[i].Content {
 			if block.Type == "text" {
-				if expanded, ok := c.ExpandPromptInput(block.Text); ok {
+				if expanded, ok := c.ExpandSkillInput(block.Text); ok {
 					messages[i].Content[j].Text = expanded
 				}
 			}
@@ -52,31 +54,27 @@ func (c *commandSet) SkillAutocomplete() (enabled, projectOverride bool) {
 }
 
 func (c *commandSet) SetSkillAutocomplete(ctx context.Context, enabled bool) error {
-	c.mu.RLock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	res := c.res
-	c.mu.RUnlock()
 	if res.ProjectSetting(resources.EnableSkillCommandsSetting) {
 		return errors.New("skill command autocomplete is set by project settings")
 	}
 	if err := resources.SetUserSetting(res.Home, resources.EnableSkillCommandsSetting, enabled); err != nil {
 		return err
 	}
-	return c.reload(ctx)
+	updated := *res
+	updated.Settings = maps.Clone(res.Settings)
+	if updated.Settings == nil {
+		updated.Settings = make(map[string]json.RawMessage)
+	}
+	updated.Settings[resources.EnableSkillCommandsSetting], _ = json.Marshal(enabled)
+	c.res = &updated
+	return nil
 }
 
 func (c *commandSet) SkillConfig() []resources.ConfigResource {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.res.SkillConfig()
-}
-
-func (c *commandSet) SetSkillEnabled(ctx context.Context, item resources.ConfigResource, enabled bool) error {
-	c.mu.RLock()
-	res := c.res
-	c.mu.RUnlock()
-	project := item.Project || item.Override != nil
-	if err := resources.SetResourceOverride(res.CWD, res.Home, item, project, res.Trusted, &enabled); err != nil {
-		return err
-	}
-	return c.reload(ctx)
 }

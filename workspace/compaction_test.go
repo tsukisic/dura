@@ -3,14 +3,18 @@ package workspace_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
+
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/session"
+	"github.com/tsukisic/gopi/sdk"
+	"github.com/tsukisic/gopi/transcript"
 	"github.com/tsukisic/gopi/workspace"
 )
 
@@ -57,12 +61,12 @@ func TestOverflowRetriesOnceAndRetainsLiveToolBatch(t *testing.T) {
 					default:
 						recoveryInputs = append(recoveryInputs, request.Messages)
 						if modelAttempts == 3 || !retrySucceeds {
-							return agent.Reply{}, session.ErrContextOverflow
+							return agent.Reply{}, transcript.ErrContextOverflow
 						}
 						return reply(ctx, request, emit)
 					}
 				})
-				w, err := workspace.Open(t.Context(), filepath.Join(t.TempDir(), "test"), engine, session.Config{
+				w, err := workspace.Open(t.Context(), filepath.Join(t.TempDir(), "test"), engine, sdk.Config{
 					Model: "test", Provider: provider, Tools: []agent.Tool{tool},
 				})
 				if err != nil {
@@ -86,7 +90,7 @@ func TestOverflowRetriesOnceAndRetainsLiveToolBatch(t *testing.T) {
 					t.Fatalf("recovery model input = %+v", retained)
 				}
 				entries := w.Entries()
-				got := slices.IndexFunc(entries, func(entry session.Entry) bool { return entry.Type == session.EntryCompaction })
+				got := slices.IndexFunc(entries, func(entry transcript.Entry) bool { return entry.Type == transcript.EntryCompaction })
 				if got < 0 || entries[got].Compaction.FirstKeptID != entries[3].ID {
 					t.Fatalf("compaction entry = %+v", entries)
 				}
@@ -99,8 +103,8 @@ func TestProactiveCompactionUsesConfiguredThreshold(t *testing.T) {
 	for _, engine := range []string{"session", "durable"} {
 		t.Run(engine, func(t *testing.T) {
 			var contexts [][]agent.Message
-			cfg := session.Config{
-				Model: "test", AutoCompaction: session.AutoCompactionConfig{ThresholdTokens: 1, KeepLast: 1},
+			cfg := sdk.Config{
+				Model: "test", AutoCompaction: sdk.AutoCompactionConfig{ThresholdTokens: 1, KeepLast: 1},
 				Provider: providerFunc(func(ctx context.Context, request agent.Request, emit func(agent.Block) error) (agent.Reply, error) {
 					if request.System == "" {
 						contexts = append(contexts, request.Messages)
@@ -130,7 +134,7 @@ func TestDurableOverflowRetryLimitSurvivesReopen(t *testing.T) {
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "session.sqlite")
 	attempts, summaries := 0, 0
-	cfg := session.Config{Model: "test", Provider: providerFunc(
+	cfg := sdk.Config{Model: "test", Provider: providerFunc(
 		func(ctx context.Context, request agent.Request, emit func(agent.Block) error) (agent.Reply, error) {
 			if request.System != "" {
 				summaries++
@@ -138,7 +142,7 @@ func TestDurableOverflowRetryLimitSurvivesReopen(t *testing.T) {
 			}
 			attempts++
 			if attempts > 1 {
-				return agent.Reply{}, session.ErrContextOverflow
+				return agent.Reply{}, transcript.ErrContextOverflow
 			}
 			return reply(ctx, request, emit)
 		},
@@ -177,5 +181,84 @@ func TestDurableOverflowRetryLimitSurvivesReopen(t *testing.T) {
 	}
 	if attempts != 3 || summaries != 1 {
 		t.Fatalf("attempts=%d summaries=%d", attempts, summaries)
+	}
+}
+
+func TestSetExecutionWaitsForBackgroundProviderAfterFailedSwitch(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	summarizing, releaseSummary := make(chan struct{}), make(chan struct{})
+	p := providerFunc(func(ctx context.Context, req agent.Request, emit func(agent.Block) error) (agent.Reply, error) {
+		if req.System == "You summarize conversation history for continuity." {
+			close(summarizing)
+			select {
+			case <-releaseSummary:
+			case <-ctx.Done():
+				return agent.Reply{}, ctx.Err()
+			}
+		}
+		return reply(ctx, req, emit)
+	})
+	dir := t.TempDir()
+	w, err := workspace.Open(ctx, filepath.Join(dir, "active.sqlite"), "durable", sdk.Config{
+		Model: "test", Provider: p,
+		AutoCompaction: sdk.AutoCompactionConfig{BackgroundThresholdTokens: 1, KeepLast: 1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	for _, prompt := range []string{"first", "second"} {
+		if err := w.Prompt(ctx, prompt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	select {
+	case <-summarizing:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	configuring, failConfigure := make(chan struct{}), make(chan struct{})
+	switchDone := make(chan error, 1)
+	configureErr := errors.New("project configuration failed")
+	go func() {
+		switchDone <- w.SwitchConfigured(ctx, filepath.Join(dir, "next.sqlite"), dir, func(ctx context.Context, _ workspace.SwitchExecution) error {
+			close(configuring)
+			select {
+			case <-failConfigure:
+				return configureErr
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+	}()
+	select {
+	case <-configuring:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	drained, err := w.SetExecution(providerFunc(reply), "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	close(failConfigure)
+	select {
+	case err := <-switchDone:
+		if !errors.Is(err, configureErr) {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	select {
+	case <-drained:
+		t.Fatal("old provider was reported drained while summarizing")
+	default:
+	}
+	close(releaseSummary)
+	select {
+	case <-drained:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
 	}
 }

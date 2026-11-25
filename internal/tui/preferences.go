@@ -6,7 +6,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/tsukisic/gopi/internal/preferences"
-	"github.com/tsukisic/gopi/session"
+	"github.com/tsukisic/gopi/sdk"
 )
 
 type preferenceHost interface {
@@ -62,7 +62,6 @@ func (m *model) addBasicSettings(p *panel) {
 	add(preferences.ExpandTools, settingLabel("Tool details", m.tools), func() {
 		if save(preferences.ExpandTools, !m.tools) {
 			m.tools = !m.tools
-			m.invalidateExtensionRenders()
 			m.refresh()
 			returnToSettings()
 		}
@@ -74,20 +73,6 @@ func (m *model) addBasicSettings(p *panel) {
 			returnToSettings()
 		}
 	})
-	if len(m.themes) > 0 {
-		theme := singleLine(m.theme)
-		var saveTheme func(string) bool
-		if host != nil {
-			saveTheme = func(name string) bool { return save(preferences.Theme, name) }
-		}
-		switch theme {
-		case preferences.DefaultTheme:
-			theme = "Default"
-		case "":
-			theme = "Configured theme"
-		}
-		add(preferences.Theme, "Theme  "+theme, func() { m.showThemes(returnToSettings, saveTheme) })
-	}
 	if host == nil {
 		return
 	}
@@ -123,9 +108,9 @@ func (m *model) addBasicSettings(p *panel) {
 		{preferences.FollowUpMode, "Follow-up queue", settings.FollowUpMode},
 	} {
 		add(queue.key, queue.label+"  "+queue.mode, func() {
-			next := session.QueueAll
-			if queue.mode == session.QueueAll {
-				next = session.QueueOne
+			next := sdk.QueueAll
+			if queue.mode == sdk.QueueAll {
+				next = sdk.QueueOne
 			}
 			if save(queue.key, next) {
 				returnToSettings()

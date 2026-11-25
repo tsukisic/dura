@@ -8,13 +8,13 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/session"
+	journal "github.com/tsukisic/gopi/transcript"
 )
 
-type sessionEntry = session.Entry
+type sessionEntry = journal.Entry
 
 type treeConversation interface {
-	Entries() []session.Entry
+	Entries() []journal.Entry
 	Head() string
 	Fork(context.Context, string) error
 }
@@ -26,15 +26,15 @@ type treeItem struct {
 	current bool
 }
 
-func buildTree(entries []session.Entry, head string) []treeItem {
+func buildTree(entries []journal.Entry, head string) []treeItem {
 	parentOfBranch := make(map[string]string)
-	children := make(map[string][]session.Entry)
+	children := make(map[string][]journal.Entry)
 	for _, entry := range entries {
 		parent := entry.ParentID
 		if target, hidden := parentOfBranch[parent]; hidden {
 			parent = target
 		}
-		if entry.Type == session.EntryBranch {
+		if entry.Type == journal.EntryBranch {
 			parentOfBranch[entry.ID] = parent
 			continue
 		}
@@ -93,7 +93,7 @@ func (m *model) showForkPicker() {
 	}
 	history := m.convo
 	entries, ok := history.(interface {
-		Entries() []session.Entry
+		Entries() []journal.Entry
 		Head() string
 	})
 	if host == nil || !ok {
@@ -127,7 +127,7 @@ func (m *model) showForkPicker() {
 }
 
 type treeNavigator interface {
-	NavigateTree(context.Context, string, session.TreeOptions) (string, error)
+	NavigateTree(context.Context, string, journal.TreeOptions) (string, error)
 }
 
 func (m *model) showTree() {
@@ -181,18 +181,18 @@ func (m *model) chooseTreeEntry(tree *panel, history treeConversation, item tree
 		})
 	}
 	p := &panel{title: "Summarize branch?", back: func() { m.openPanel(tree) }}
-	start := func(options session.TreeOptions) tea.Cmd {
+	start := func(options journal.TreeOptions) tea.Cmd {
 		return m.navigateTree(tree, navigator, item.id, options)
 	}
 	p.items = []panelItem{
-		{label: "No summary", action: func() tea.Cmd { return start(session.TreeOptions{}) }},
-		{label: "Summarize", action: func() tea.Cmd { return start(session.TreeOptions{Summarize: true}) }},
+		{label: "No summary", action: func() tea.Cmd { return start(journal.TreeOptions{}) }},
+		{label: "Summarize", action: func() tea.Cmd { return start(journal.TreeOptions{Summarize: true}) }},
 		{label: "Summarize with custom instructions", action: func() tea.Cmd {
 			input := newPanelInput("What should the summary focus on?")
 			m.openPanel(&panel{
 				title: "Custom summary instructions", input: &input, back: func() { m.openPanel(p) },
 				submitText: func(text string) tea.Cmd {
-					return start(session.TreeOptions{Summarize: true, Instructions: text})
+					return start(journal.TreeOptions{Summarize: true, Instructions: text})
 				},
 			})
 			return nil
@@ -202,7 +202,7 @@ func (m *model) chooseTreeEntry(tree *panel, history treeConversation, item tree
 	return nil
 }
 
-func (m *model) navigateTree(tree *panel, navigator treeNavigator, id string, options session.TreeOptions) tea.Cmd {
+func (m *model) navigateTree(tree *panel, navigator treeNavigator, id string, options journal.TreeOptions) tea.Cmd {
 	if m.busy() || m.hostCancel != nil || m.bash != nil {
 		m.notice = "Wait for the current work to finish before selecting a branch"
 		return nil

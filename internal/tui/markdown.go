@@ -208,8 +208,8 @@ func (r *markdownRenderer) linkAddress(out *markdownText, destination []byte, st
 	out.write(url, &r.colors.muted)
 }
 
-func markdownForeground(style, theme lipgloss.Style, fallback string) lipgloss.Style {
-	foreground := theme.GetForeground()
+func markdownForeground(style, role lipgloss.Style, fallback string) lipgloss.Style {
+	foreground := role.GetForeground()
 	if _, unset := foreground.(lipgloss.NoColor); unset {
 		foreground = lipgloss.Color(fallback)
 	}

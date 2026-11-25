@@ -11,21 +11,20 @@ import (
 
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/internal/userinput"
 	"github.com/tsukisic/gopi/sdk"
 	"github.com/tsukisic/gopi/sdk/durabletool"
-	"github.com/tsukisic/gopi/session"
+	"github.com/tsukisic/gopi/transcript"
 )
 
 type Session struct {
 	rt             *durable.Runtime
-	autoCompaction session.AutoCompactionConfig
-	controls       *session.Controls
+	autoCompaction sdk.AutoCompactionConfig
+	controls       *sdk.Controls
 
 	mu                  sync.Mutex
 	provider            agent.Provider
 	providerDone        chan struct{}
-	inputCalls          userinput.Calls
+	inputCalls          admissionCalls
 	backgroundProviders map[chan struct{}]struct{}
 	backgroundDone      chan error
 	detachSummaryRetry  func()
@@ -36,7 +35,7 @@ type Session struct {
 	specs               []declaredTool
 	pin                 *pinnedTools
 	toolCleanup         map[durable.TaskID]error
-	entries             []session.Entry
+	entries             []transcript.Entry
 	messages            []agent.Message
 	pending             durable.TaskID
 	active              *operation
@@ -67,28 +66,32 @@ type listener struct{ fn func(agent.Event) }
 var _ sdk.Conversation = (*Session)(nil)
 
 // Open opens a SQLite session and loads its committed transcript.
-func Open(ctx context.Context, path string, config session.Config) (*Session, error) {
+func Open(ctx context.Context, path string, config sdk.Config) (*Session, error) {
 	return openSession(ctx, config, Options{}, func() (*durable.Runtime, error) {
 		return durable.Open(path)
 	})
 }
 
 // OpenMemory creates an isolated SQLite session for the lifetime of the session.
-func OpenMemory(ctx context.Context, config session.Config) (*Session, error) {
+func OpenMemory(ctx context.Context, config sdk.Config) (*Session, error) {
 	return openSession(ctx, config, Options{}, durable.OpenMemory)
 }
 
-func openSession(ctx context.Context, config session.Config, opts Options, openRuntime func() (*durable.Runtime, error)) (*Session, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
+func executionControls(config sdk.Config) (*sdk.Controls, error) {
 	if config.Provider == nil || strings.TrimSpace(config.Model) == "" {
 		return nil, errors.New("durable session requires a provider and model")
 	}
 	if err := config.AutoCompaction.Validate(); err != nil {
 		return nil, err
 	}
-	controls, err := config.ExecutionControls()
+	return config.ExecutionControls()
+}
+
+func openSession(ctx context.Context, config sdk.Config, opts Options, openRuntime func() (*durable.Runtime, error)) (*Session, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	controls, err := executionControls(config)
 	if err != nil {
 		return nil, err
 	}
@@ -138,7 +141,7 @@ func openSession(ctx context.Context, config session.Config, opts Options, openR
 	if err := s.restoreProgress(ctx); err != nil {
 		return nil, errors.Join(err, rt.Close())
 	}
-	projection, err := s.openHistory(ctx)
+	projection, err := transcript.NewTree(ctx, s.entries)
 	if err != nil {
 		return nil, errors.Join(err, rt.Close())
 	}
@@ -208,7 +211,7 @@ func (s *Session) SetModel(model string) error {
 		return durable.ErrClosed
 	}
 	head := s.head()
-	recorded := session.BranchModel(s.entries, head)
+	recorded := transcript.BranchModel(s.entries, head)
 	deferSelection := s.active != nil || s.pending != 0
 	if s.model == model && recorded == model {
 		s.mu.Unlock()
@@ -216,7 +219,7 @@ func (s *Session) SetModel(model string) error {
 	}
 	s.mu.Unlock()
 
-	entry := session.Entry{Type: session.EntryBranch, Model: model}
+	entry := transcript.Entry{Type: transcript.EntryBranch, Model: model}
 	err := s.rt.Transaction(context.Background(), func(tx *durable.Tx) error {
 		state, err := readState(tx)
 		if err != nil {
@@ -232,7 +235,7 @@ func (s *Session) SetModel(model string) error {
 			return tx.PutDocument(stateDocument, state)
 		}
 		if state.Active != 0 || state.head() != head {
-			return session.ErrStoreConflict
+			return transcript.ErrStoreConflict
 		}
 		state.NextModel = ""
 		return appendEntry(tx, &state, &entry)
@@ -258,7 +261,7 @@ func (s *Session) flushModelSelection(ctx context.Context) error {
 	if current {
 		return nil
 	}
-	entry := session.Entry{Type: session.EntryBranch}
+	entry := transcript.Entry{Type: transcript.EntryBranch}
 	err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
 		state, err := readState(tx)
 		if err != nil || state.Active != 0 || state.NextModel == "" {
@@ -305,7 +308,7 @@ func (s *Session) Messages() []agent.Message {
 	defer s.mu.Unlock()
 	messages := make([]agent.Message, len(s.messages))
 	for i, message := range s.messages {
-		messages[i] = cloneMessage(message)
+		messages[i] = transcript.CloneMessage(message)
 	}
 	return messages
 }
@@ -370,14 +373,14 @@ func (s *Session) PromptMessage(ctx context.Context, message agent.Message) erro
 	if err := validatePrompt(message); err != nil {
 		return err
 	}
-	message = cloneMessage(message)
+	message = transcript.CloneMessage(message)
 	return s.run(ctx, &message)
 }
 
 // Resume drives the saved task to completion. It succeeds immediately when idle.
 func (s *Session) Resume(ctx context.Context) error { return s.run(ctx, nil) }
 
-func (s *Session) begin(ctx context.Context, editHistory bool) (*operation, durable.TaskID, error) {
+func (s *Session) begin(ctx context.Context, requiresIdle bool) (*operation, durable.TaskID, error) {
 	s.transcriptMu.Lock()
 	defer s.transcriptMu.Unlock()
 	s.mu.Lock()
@@ -385,8 +388,8 @@ func (s *Session) begin(ctx context.Context, editHistory bool) (*operation, dura
 	switch {
 	case s.closed:
 		return nil, 0, durable.ErrClosed
-	case s.active != nil || (editHistory && s.pending != 0):
-		return nil, 0, session.ErrBusy
+	case s.active != nil || (requiresIdle && s.pending != 0):
+		return nil, 0, sdk.ErrBusy
 	case ctx.Err() != nil:
 		return nil, 0, ctx.Err()
 	}
@@ -432,26 +435,9 @@ func (s *Session) run(ctx context.Context, input *agent.Message) (err error) {
 		return nil
 	}
 	s.mu.Lock()
-	pin, request := s.newRequest()
+	request := s.newRequest()
 	s.mu.Unlock()
-	selectedModel := request.Model
-	modelRequest := request.modelRequest(nil)
-	message, patch, err := session.PrepareUserRequest(op.ctx, pin.provider, *input, modelRequest)
-	if err == nil {
-		request.Model, err = agent.SelectModel(pin.provider, request.Model, patch.Model, patch.Thinking)
-	}
-	if err == nil && (patch.Model != nil || patch.Thinking != nil) {
-		request.ModelRouteVersion = agent.ModelRouteVersion(pin.provider, request.Model)
-	}
-	if err == nil {
-		request.Tools, err = agent.SelectTools(request.Tools, patch.ActiveTools, func(tool declaredTool) string { return tool.Spec.Name })
-	}
-	if err != nil {
-		s.releasePin()
-		return err
-	}
-	start := generationStart{Request: request, SystemPrompt: patch.SystemPrompt}
-	id, entries, err := s.submit(op.ctx, append([]agent.Message{message}, patch.Messages...), start, selectedModel)
+	id, entries, err := s.submit(op.ctx, *input, generationStart{Request: request})
 	if err != nil {
 		s.releasePin()
 		return err
@@ -469,27 +455,25 @@ func (s *Session) run(ctx context.Context, input *agent.Message) (err error) {
 	return s.drive(op, id)
 }
 
-func (s *Session) submit(ctx context.Context, messages []agent.Message, start generationStart, selectedModel string) (durable.TaskID, []session.Entry, error) {
+func (s *Session) submit(ctx context.Context, message agent.Message, start generationStart) (durable.TaskID, []transcript.Entry, error) {
 	var id durable.TaskID
 	var placements []compactionPlacement
 	entries := incompleteToolResults(s.Messages())
 	s.mu.Lock()
-	lastSelection := session.BranchModel(s.entries, s.head())
+	lastSelection := transcript.BranchModel(s.entries, s.head())
 	s.mu.Unlock()
-	for i, message := range messages {
-		entry := messageEntry(message)
-		if i == 0 && lastSelection != selectedModel {
-			entry.Model = selectedModel
-		}
-		entries = append(entries, entry)
+	entry := transcript.MessageEntry(message)
+	if lastSelection != start.Request.Model {
+		entry.Model = start.Request.Model
 	}
+	entries = append(entries, entry)
 	err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
 		state, err := readState(tx)
 		if err != nil {
 			return err
 		}
 		if state.Active != 0 {
-			return session.ErrBusy
+			return sdk.ErrBusy
 		}
 		placements, err = s.placeCompactionWrites(ctx, tx, &state, nil)
 		if err != nil {
@@ -553,7 +537,7 @@ func (s *Session) drive(op *operation, id durable.TaskID) error {
 			return err
 		}
 		if result.EntryID == "" {
-			return session.ErrNothingToCompact
+			return transcript.ErrNothingToCompact
 		}
 		return runErr
 	}
@@ -579,18 +563,18 @@ func (s *Session) drive(op *operation, id durable.TaskID) error {
 }
 
 func (s *Session) retire(ctx context.Context, task durable.Task) error {
-	var missing []session.Entry
+	var missing []transcript.Entry
 	if task.Kind == generationKind && task.Status != durable.Completed {
 		missing = incompleteToolResults(s.Messages())
 	}
-	var entries []session.Entry
+	var entries []transcript.Entry
 	if err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
 		state, err := readState(tx)
 		if err != nil || state.Active == 0 {
 			return err
 		}
 		if state.Active != task.ID {
-			return session.ErrStoreConflict
+			return transcript.ErrStoreConflict
 		}
 		// The scheduler can settle a task between the assistant's tool calls
 		// and their results. Close the tool exchange as we clear the generation.
@@ -702,13 +686,12 @@ func (s *Session) enqueueMessage(message agent.Message, steer bool) error {
 	}
 	if id == 0 || (op != nil && (op.aborted || op.ctx.Err() != nil)) {
 		s.mu.Unlock()
-		return session.ErrIdle
+		return sdk.ErrIdle
 	}
 	parent := context.Background()
 	if op != nil {
 		parent = op.ctx
 	}
-	provider := s.provider
 	ctx, done := s.inputCalls.Start(parent)
 	s.mu.Unlock()
 	defer func() {
@@ -723,20 +706,13 @@ func (s *Session) enqueueMessage(message agent.Message, steer bool) error {
 	}
 	task, err := s.rt.GetTask(ctx, id)
 	if ctx.Err() != nil {
-		return session.ErrIdle
+		return sdk.ErrIdle
 	}
 	if err != nil {
 		return err
 	}
 	if !acceptsInput(task) {
-		return session.ErrIdle
-	}
-	message, err = userinput.Transform(ctx, provider, message, validatePrompt)
-	if ctx.Err() != nil {
-		return session.ErrIdle
-	}
-	if err != nil {
-		return err
+		return sdk.ErrIdle
 	}
 	err = s.rt.Transaction(ctx, func(tx *durable.Tx) error {
 		state, err := readState(tx)
@@ -744,14 +720,14 @@ func (s *Session) enqueueMessage(message agent.Message, steer bool) error {
 			return err
 		}
 		if state.Active != id || state.Aborted {
-			return session.ErrIdle
+			return sdk.ErrIdle
 		}
 		task, err := tx.GetTask(id)
 		if err != nil {
 			return err
 		}
 		if !acceptsInput(task) {
-			return session.ErrIdle
+			return sdk.ErrIdle
 		}
 		if steer {
 			state.Steer = append(state.Steer, message)
@@ -761,19 +737,19 @@ func (s *Session) enqueueMessage(message agent.Message, steer bool) error {
 		return tx.PutDocument(stateDocument, state)
 	})
 	if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
-		return session.ErrIdle
+		return sdk.ErrIdle
 	}
 	return err
 }
 
-func (s *Session) publishMessage(entry session.Entry, start bool) {
+func (s *Session) publishMessage(entry transcript.Entry, start bool) {
 	s.publishTypedMessage(entry, start, "")
 }
 
-func (s *Session) publishTypedMessage(entry session.Entry, start bool, toolName string) {
+func (s *Session) publishTypedMessage(entry transcript.Entry, start bool, toolName string) {
 	s.mu.Lock()
 	s.entries = append(s.entries, entry)
-	if visible, included := session.ProjectMessage(*entry.Message); included {
+	if visible, included := transcript.ProjectMessage(*entry.Message); included {
 		s.messages = append(s.messages, visible)
 	}
 	s.mu.Unlock()
@@ -817,39 +793,8 @@ func (s *Session) deliver(event agent.Event) {
 	listeners := slices.Clone(s.listeners)
 	s.mu.Unlock()
 	for _, l := range listeners {
-		l.fn(cloneEvent(event))
+		l.fn(transcript.CloneEvent(event))
 	}
-}
-
-func cloneMessage(message agent.Message) agent.Message {
-	message.Content = slices.Clone(message.Content)
-	for i := range message.Content {
-		message.Content[i] = cloneBlock(message.Content[i])
-	}
-	return message
-}
-
-func cloneBlock(block agent.Block) agent.Block {
-	block.Arguments = slices.Clone(block.Arguments)
-	block.ToolPreview = slices.Clone(block.ToolPreview)
-	return block
-}
-
-func cloneEvent(event agent.Event) agent.Event {
-	event.ToolPreview = slices.Clone(event.ToolPreview)
-	if event.Block != nil {
-		block := cloneBlock(*event.Block)
-		event.Block = &block
-	}
-	if event.Message != nil {
-		message := cloneMessage(*event.Message)
-		event.Message = &message
-	}
-	if event.Usage != nil {
-		usage := *event.Usage
-		event.Usage = &usage
-	}
-	return event
 }
 
 func textMessage(role, text string) agent.Message {
@@ -878,4 +823,52 @@ func validatePrompt(message agent.Message) error {
 		return errors.New("prompt is empty")
 	}
 	return nil
+}
+
+// admissionCalls tracks SQLite queue admissions through abort and shutdown.
+// The session mutex protects registration and snapshots.
+type admissionCalls map[chan struct{}]context.CancelFunc
+
+func (calls *admissionCalls) Start(parent context.Context) (context.Context, chan struct{}) {
+	ctx, cancel := context.WithCancel(parent)
+	done := make(chan struct{})
+	if *calls == nil {
+		*calls = make(admissionCalls)
+	}
+	(*calls)[done] = cancel
+	return ctx, done
+}
+
+func (calls admissionCalls) Finish(done chan struct{}) {
+	calls[done]()
+	delete(calls, done)
+	close(done)
+}
+
+func (calls admissionCalls) Cancel() {
+	for _, cancel := range calls {
+		cancel()
+	}
+}
+
+// Drained waits for the calls and requests present at the time of the snapshot.
+func (calls admissionCalls) Drained(running ...<-chan struct{}) <-chan struct{} {
+	for done := range calls {
+		running = append(running, done)
+	}
+	if len(running) == 1 {
+		return running[0]
+	}
+	done := make(chan struct{})
+	if len(running) == 0 {
+		close(done)
+	} else {
+		go func() {
+			for _, operation := range running {
+				<-operation
+			}
+			close(done)
+		}()
+	}
+	return done
 }

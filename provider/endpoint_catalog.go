@@ -3,7 +3,6 @@ package provider
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +15,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 )
 
 // EndpointProfile describes a personal discoverable model endpoint.
@@ -39,7 +39,7 @@ var (
 )
 
 func (p EndpointProfile) normalized(name string) (EndpointProfile, error) {
-	if !endpointName.MatchString(name) || name == "openai" || name == "anthropic" || name == "deepseek" {
+	if !endpointName.MatchString(name) || name == "openai" || name == "deepseek" {
 		return EndpointProfile{}, fmt.Errorf("provider: invalid or reserved endpoint name %q", name)
 	}
 	root, err := url.Parse(p.BaseURL)
@@ -57,7 +57,7 @@ func (p EndpointProfile) normalized(name string) (EndpointProfile, error) {
 		p.API = OpenAIResponses
 	}
 	switch p.API {
-	case OpenAIResponses, OpenAIChatCompletions, AnthropicMessages:
+	case OpenAIResponses, OpenAIChatCompletions:
 	default:
 		return EndpointProfile{}, fmt.Errorf("provider: unsupported endpoint API %q", p.API)
 	}
@@ -86,17 +86,24 @@ func readPersonalModels(home string) (map[string]json.RawMessage, endpointProfil
 	if err := json.Unmarshal(data, &profiles); err != nil {
 		return nil, profiles, fmt.Errorf("%s: %w", path, err)
 	}
-	for name, profile := range profiles.Endpoints {
-		profile, err := profile.normalized(name)
-		if err != nil {
-			return nil, profiles, fmt.Errorf("%s: endpoint %q: %w", path, name, err)
-		}
-		profiles.Endpoints[name] = profile
+	if err := profiles.normalize(); err != nil {
+		return nil, profiles, fmt.Errorf("%s: %w", path, err)
 	}
 	if _, found := profiles.Endpoints[profiles.Default]; profiles.Default != "" && !found {
 		return nil, profiles, fmt.Errorf("%s: unknown default endpoint %q", path, profiles.Default)
 	}
 	return fields, profiles, nil
+}
+
+func (profiles endpointProfiles) normalize() error {
+	for name, profile := range profiles.Endpoints {
+		profile, err := profile.normalized(name)
+		if err != nil {
+			return fmt.Errorf("endpoint %q: %w", name, err)
+		}
+		profiles.Endpoints[name] = profile
+	}
+	return nil
 }
 
 // EndpointKey supplies an endpoint-scoped key when a profile has no available
@@ -158,9 +165,6 @@ func ConnectEndpoint(ctx context.Context, home, name string, profile EndpointPro
 	if err != nil {
 		return 0, err
 	}
-	if err := writeEndpointJSON(ctx, endpointCachePath(home, name, profile), models); err != nil {
-		return 0, err
-	}
 	if err := writeEndpointJSON(ctx, ModelConfigPath(home), fields); err != nil {
 		return 0, err
 	}
@@ -195,24 +199,12 @@ func checkEndpointName(name string, profile EndpointProfile, profiles endpointPr
 	return nil
 }
 
-// RefreshEndpointCatalogs fetches the personal endpoints. Each failed fetch
-// leaves that endpoint's last successful snapshot available to the registry.
-func RefreshEndpointCatalogs(ctx context.Context, home string, key EndpointKey) error {
-	_, profiles, err := readPersonalModels(home)
-	if err != nil {
-		return err
-	}
-	var errs []error
-	for name, profile := range profiles.Endpoints {
-		models, err := fetchEndpointModels(ctx, name, profile, key)
-		if err == nil {
-			err = writeEndpointJSON(ctx, endpointCachePath(home, name, profile), models)
-		}
-		if err != nil {
-			errs = append(errs, fmt.Errorf("model discovery for %s: %w", name, err))
-		}
-	}
-	return errors.Join(errs...)
+const maxModelCatalogSize = 32 << 20
+
+func catalogModelID(id string) bool {
+	return id != "" && !strings.ContainsFunc(id, func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsControl(r)
+	})
 }
 
 type endpointModel struct {
@@ -239,16 +231,19 @@ func fetchEndpointModels(ctx context.Context, name string, profile EndpointProfi
 			return nil, err
 		}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, profile.BaseURL+"/models", nil)
+	root, err := url.Parse(profile.BaseURL)
+	if err != nil {
+		return nil, errors.New("invalid model catalog URL")
+	}
+	path := strings.TrimRight(root.Path, "/")
+	path = strings.TrimSuffix(strings.TrimSuffix(path, "/chat/completions"), "/responses")
+	root.Path, root.RawPath = path+"/models", ""
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, root.String(), nil)
 	if err != nil {
 		return nil, err
 	}
 	if key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
-		if profile.API == AnthropicMessages {
-			req.Header.Set("x-api-key", key)
-			req.Header.Set("anthropic-version", "2023-06-01")
-		}
 	}
 	resp, err := endpointHTTP.Do(req)
 	if err != nil {
@@ -303,13 +298,11 @@ func (entry endpointModel) route(profile Model) Model {
 	model.ContextWindow = max(0, entry.ContextWindow)
 	model.MaxTokens = max(0, entry.MaxOutputTokens)
 	for _, path := range entry.NativeEndpoints {
-		switch path {
-		case "/v1/responses", "/responses":
+		switch {
+		case strings.HasSuffix(path, "/responses"):
 			model.API = OpenAIResponses
-		case "/v1/chat/completions", "/chat/completions":
+		case strings.HasSuffix(path, "/chat/completions"):
 			model.API = OpenAIChatCompletions
-		case "/v1/messages", "/messages":
-			model.API = AnthropicMessages
 		default:
 			continue
 		}
@@ -346,44 +339,8 @@ func (entry endpointModel) route(profile Model) Model {
 	return model
 }
 
-func endpointCachePath(home, name string, profile EndpointProfile) string {
-	digest := sha256.Sum256([]byte(name + "\x00" + profile.BaseURL))
-	return filepath.Join(home, "endpoint-models", fmt.Sprintf("%x.json", digest))
-}
-
-func (r *Registry) addEndpointModels(home string) error {
-	_, profiles, err := readPersonalModels(home)
-	if err != nil {
-		return err
-	}
-	r.defaultEndpoint = profiles.Default
-	r.endpointOrder = make(map[string][]string, len(profiles.Endpoints))
-	for name, profile := range profiles.Endpoints {
-		r.endpointOrder[name] = nil
-		path := endpointCachePath(home, name, profile)
-		defaults := Model{Provider: name, API: profile.API, BaseURL: profile.BaseURL, endpointProfile: &profile}
-		r.routes[name] = defaults
-		data, err := os.ReadFile(path)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		var entries []endpointModel
-		if err := json.Unmarshal(data, &entries); err != nil {
-			return fmt.Errorf("%s: %w", path, err)
-		}
-		for _, entry := range entries {
-			r.models = append(r.models, entry.route(defaults))
-			r.endpointOrder[name] = append(r.endpointOrder[name], entry.ID)
-		}
-	}
-	return nil
-}
-
 // HasEndpointProfiles reports whether any personal endpoints are configured.
-func (r *Registry) HasEndpointProfiles() bool { return len(r.endpointOrder) != 0 }
+func (r *Registry) HasEndpointProfiles() bool { return len(r.profiles) != 0 || r.flagEndpoint != "" }
 
 // DefaultEndpoint is the name of the active personal endpoint.
 func (r *Registry) DefaultEndpoint() string { return r.defaultEndpoint }
@@ -394,9 +351,6 @@ func (r *Registry) DefaultEndpoint() string { return r.defaultEndpoint }
 func (r *Registry) PreferredEndpointModel(name string) string {
 	if name == "" {
 		name = r.defaultEndpoint
-	}
-	if !r.routes[name].UsesEndpointProfile() {
-		return ""
 	}
 	for _, id := range r.endpointOrder[name] {
 		if i := r.index(name, id); i >= 0 {

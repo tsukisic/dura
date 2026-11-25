@@ -42,34 +42,27 @@ func ParseThinkingLevel(value string) (ThinkingLevel, error) {
 
 // Model describes a model and its route. Config resolves credentials when called.
 type Model struct {
-	Provider                   string          `json:"provider"`
-	ID                         string          `json:"id"`
-	Name                       string          `json:"name"`
-	Aliases                    []string        `json:"aliases,omitempty"`
-	API                        API             `json:"api"`
-	BaseURL                    string          `json:"baseUrl,omitempty"`
-	ContextWindow              int             `json:"contextWindow,omitempty"`
-	MaxTokens                  int             `json:"maxTokens,omitempty"`
-	Thinking                   ThinkingLevel   `json:"thinking,omitempty"`
-	ThinkingLevels             []ThinkingLevel `json:"thinkingLevels,omitempty"`
-	DeepSeekThinking           bool            `json:"deepSeekThinking,omitempty"`
-	SupportsOpenAIGrammarTools bool            `json:"supportsOpenAIGrammarTools,omitempty"`
-	PromptCache                *PromptCache    `json:"promptCache,omitempty"`
-	Cost                       *TokenCost      `json:"cost,omitempty"`
+	Provider         string          `json:"provider"`
+	ID               string          `json:"id"`
+	Name             string          `json:"name"`
+	Aliases          []string        `json:"aliases,omitempty"`
+	API              API             `json:"api"`
+	BaseURL          string          `json:"baseUrl,omitempty"`
+	ContextWindow    int             `json:"contextWindow,omitempty"`
+	MaxTokens        int             `json:"maxTokens,omitempty"`
+	Thinking         ThinkingLevel   `json:"thinking,omitempty"`
+	ThinkingLevels   []ThinkingLevel `json:"thinkingLevels,omitempty"`
+	DeepSeekThinking bool            `json:"deepSeekThinking,omitempty"`
+	Cost             *TokenCost      `json:"cost,omitempty"`
 
 	apiKey          string
+	literalKey      bool
 	apiKeyEnv       string
 	thinkingMap     map[ThinkingLevel]*string
-	extension       bool
-	callback        ExtensionStream
-	callbackName    string
 	endpointProfile *EndpointProfile
 }
 
-// FromExtension reports whether the model came from a live extension declaration.
-func (m Model) FromExtension() bool { return m.extension }
-
-// UsesEndpointProfile reports whether the route belongs to a discovered endpoint.
+// UsesEndpointProfile reports whether the route belongs to a configured endpoint.
 func (m Model) UsesEndpointProfile() bool { return m.endpointProfile != nil }
 
 // Selector returns the qualified model name, including an explicit thinking level.
@@ -96,7 +89,7 @@ func (m Model) Config() Config {
 		if m.apiKeyEnv != "" {
 			key = os.Getenv(m.apiKeyEnv)
 		}
-	} else if env, ok := strings.CutPrefix(key, "$"); ok {
+	} else if env, ok := strings.CutPrefix(key, "$"); ok && !m.literalKey {
 		if inner, ok := strings.CutPrefix(env, "{"); ok {
 			env = strings.TrimSuffix(inner, "}")
 		}
@@ -113,7 +106,6 @@ func (m Model) Config() Config {
 	config := Config{
 		API: m.API, BaseURL: m.BaseURL, APIKey: key, MaxTokens: m.MaxTokens,
 		Thinking: m.Thinking, ReasoningEffort: effort, DeepSeekThinking: m.DeepSeekThinking,
-		SupportsOpenAIGrammarTools: m.SupportsOpenAIGrammarTools,
 	}
 	if m.UsesEndpointProfile() {
 		client := endpointHTTP
@@ -122,40 +114,40 @@ func (m Model) Config() Config {
 	return config
 }
 
-// Registry is an immutable, reusable collection of model routes.
+// Registry holds model routes. Share it after applying configuration overrides.
 type Registry struct {
 	models          []Model
 	aliases         map[string]string
 	routes          map[string]Model
 	defaultEndpoint string
 	endpointOrder   map[string][]string
+	profiles        map[string]EndpointProfile
+	flagEndpoint    string
 }
 
 var _ agent.Provider = (*Registry)(nil)
 
 type registryFile struct {
+	endpointProfiles
 	Providers map[string]providerEntry `json:"providers"`
 	Aliases   map[string]string        `json:"aliases"`
 }
 
 type providerEntry struct {
 	routeEntry
-	Stream    string                `json:"stream"`
 	Models    []modelEntry          `json:"models"`
 	Overrides map[string]modelEntry `json:"modelOverrides"`
 }
 
 type routeEntry struct {
-	API                        API          `json:"api"`
-	BaseURL                    string       `json:"baseUrl"`
-	APIKey                     string       `json:"apiKey"`
-	APIKeyEnv                  string       `json:"apiKeyEnv"`
-	ContextWindow              *int         `json:"contextWindow"`
-	MaxTokens                  *int         `json:"maxTokens"`
-	DeepSeekThinking           *bool        `json:"deepSeekThinking"`
-	SupportsOpenAIGrammarTools *bool        `json:"supportsOpenAIGrammarTools"`
-	PromptCache                *PromptCache `json:"promptCache"`
-	Cost                       *TokenCost   `json:"cost"`
+	API              API        `json:"api"`
+	BaseURL          string     `json:"baseUrl"`
+	APIKey           string     `json:"apiKey"`
+	APIKeyEnv        string     `json:"apiKeyEnv"`
+	ContextWindow    *int       `json:"contextWindow"`
+	MaxTokens        *int       `json:"maxTokens"`
+	DeepSeekThinking *bool      `json:"deepSeekThinking"`
+	Cost             *TokenCost `json:"cost"`
 }
 
 type modelEntry struct {
@@ -175,48 +167,78 @@ func ModelConfigPath(home string) string { return filepath.Join(home, "models.js
 // LoadRegistry loads built-in routes and overlays each supplied models.json in
 // order. Missing paths are permitted so the default personal file is optional.
 func LoadRegistry(paths ...string) (*Registry, error) {
-	return loadRegistry(nil, "", paths...)
+	registry, _, err := loadRegistry(nil, paths)
+	return registry, err
 }
 
-func loadRegistry(catalog modelCache, home string, paths ...string) (*Registry, error) {
-	r := &Registry{aliases: make(map[string]string), models: builtinModels(), routes: make(map[string]Model)}
+// LoadDiscoveredRegistry loads config and discovers endpoint models in memory.
+// Discovery failures leave the configured routes usable.
+func LoadDiscoveredRegistry(ctx context.Context, paths ...string) (*Registry, error, error) {
+	return loadRegistry(ctx, paths)
+}
+
+func loadRegistry(ctx context.Context, paths []string) (*Registry, error, error) {
+	r := &Registry{
+		aliases: make(map[string]string), models: builtinModels(), routes: make(map[string]Model),
+		profiles: make(map[string]EndpointProfile), endpointOrder: make(map[string][]string),
+	}
 	for _, model := range r.models {
 		if _, exists := r.routes[model.Provider]; !exists {
-			model.ContextWindow = 0
-			r.routes[model.Provider] = model
+			r.routes[model.Provider] = Model{
+				Provider: model.Provider, API: model.API, apiKeyEnv: model.apiKeyEnv,
+				DeepSeekThinking: model.DeepSeekThinking,
+			}
 		}
 	}
-	r.addCachedModels(catalog)
-	if home != "" {
-		if err := r.addEndpointModels(home); err != nil {
-			return nil, err
-		}
-	}
-	for _, path := range paths {
+	files := make([]registryFile, len(paths))
+	for i, path := range paths {
 		data, err := os.ReadFile(path)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		var file registryFile
-		if err := json.Unmarshal(bytes.TrimPrefix(data, []byte("\ufeff")), &file); err != nil {
-			return nil, fmt.Errorf("%s: %w", path, err)
+		file := &files[i]
+		if err := json.Unmarshal(bytes.TrimPrefix(data, []byte("\ufeff")), file); err != nil {
+			return nil, nil, fmt.Errorf("%s: %w", path, err)
 		}
-		for name, route := range file.Providers {
-			if route.Stream != "" {
-				return nil, fmt.Errorf("%s: provider %q stream requires an extension process", path, name)
+		if err := file.normalize(); err != nil {
+			return nil, nil, fmt.Errorf("%s: %w", path, err)
+		}
+		maps.Copy(r.profiles, file.Endpoints)
+		if file.Default != "" {
+			r.defaultEndpoint = file.Default
+		}
+	}
+	if _, found := r.profiles[r.defaultEndpoint]; r.defaultEndpoint != "" && !found {
+		return nil, nil, fmt.Errorf("provider: unknown default endpoint %q", r.defaultEndpoint)
+	}
+	var discoveryErrors []error
+	for _, name := range slices.Sorted(maps.Keys(r.profiles)) {
+		profile := r.profiles[name]
+		route := Model{Provider: name, API: profile.API, BaseURL: profile.BaseURL, endpointProfile: &profile}
+		r.routes[name] = route
+		if ctx != nil {
+			entries, err := fetchEndpointModels(ctx, name, profile, nil)
+			if err != nil {
+				discoveryErrors = append(discoveryErrors, fmt.Errorf("model discovery for %s: %w", name, err))
+			}
+			for _, entry := range entries {
+				r.models = append(r.models, entry.route(route))
+				r.endpointOrder[name] = append(r.endpointOrder[name], entry.ID)
 			}
 		}
+	}
+	for i, file := range files {
 		if err := r.apply(file); err != nil {
-			return nil, fmt.Errorf("%s: %w", path, err)
+			return nil, nil, fmt.Errorf("%s: %w", paths[i], err)
 		}
 	}
 	if err := r.validate(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return r, nil
+	return r, errors.Join(discoveryErrors...), nil
 }
 
 func (r *Registry) validate() error {
@@ -227,13 +249,11 @@ func (r *Registry) validate() error {
 		if strings.HasPrefix(model.apiKey, "!") {
 			return fmt.Errorf("%s: apiKey must be a literal or an environment reference", model.Selector())
 		}
-		if err := model.validateCacheConfig(); err != nil {
-			return err
+		if c := model.Cost; c != nil && min(c.Input, c.Output, c.CacheRead, c.CacheWrite) < 0 {
+			return fmt.Errorf("%s: token costs must be nonnegative", model.Selector())
 		}
-		if !model.IsCallback() {
-			if _, err := New(model.Config()); err != nil {
-				return fmt.Errorf("%s: %w", model.Selector(), err)
-			}
+		if _, err := New(model.Config()); err != nil {
+			return fmt.Errorf("%s: %w", model.Selector(), err)
 		}
 		if _, err := model.WithThinking(model.Thinking); err != nil {
 			return err
@@ -257,10 +277,6 @@ func builtinModels() []Model {
 			ThinkingLevels: levels(ThinkingOff, ThinkingLow, ThinkingMedium, ThinkingHigh, ThinkingXHigh)},
 		{Provider: "openai", API: OpenAIResponses, ID: "gpt-6.2-sol", Name: "GPT-6.2 Sol", ContextWindow: 272000, apiKeyEnv: "OPENAI_API_KEY",
 			ThinkingLevels: levels(ThinkingOff, ThinkingLow, ThinkingMedium, ThinkingHigh, ThinkingXHigh)},
-		{Provider: "anthropic", API: AnthropicMessages, ID: "claude-sonnet-4-6", Name: "Claude Sonnet 4.6", ContextWindow: 1000000, Aliases: []string{"sonnet"}, apiKeyEnv: "ANTHROPIC_API_KEY",
-			ThinkingLevels: levels(ThinkingOff, ThinkingLow, ThinkingMedium, ThinkingHigh, ThinkingMax)},
-		{Provider: "anthropic", API: AnthropicMessages, ID: "claude-opus-5-5", Name: "Claude Opus 5.5", ContextWindow: 1000000, Aliases: []string{"opus"}, apiKeyEnv: "ANTHROPIC_API_KEY",
-			ThinkingLevels: levels(ThinkingOff, ThinkingLow, ThinkingMedium, ThinkingHigh, ThinkingXHigh, ThinkingMax)},
 		{Provider: "deepseek", API: OpenAIChatCompletions, ID: "deepseek-flash", Name: "DeepSeek Flash", ContextWindow: 1000000, Aliases: []string{"flash"}, apiKeyEnv: "DEEPSEEK_API_KEY",
 			DeepSeekThinking: true, ThinkingLevels: levels(ThinkingOff, ThinkingLow, ThinkingHigh, ThinkingMax)},
 		{Provider: "deepseek", API: OpenAIChatCompletions, ID: "deepseek-reasoner", Name: "DeepSeek Reasoner", apiKeyEnv: "DEEPSEEK_API_KEY",
@@ -278,9 +294,8 @@ func (r *Registry) apply(file registryFile) error {
 			Provider: name, API: configured.API, BaseURL: configured.BaseURL,
 			apiKey: configured.apiKey, apiKeyEnv: configured.apiKeyEnv,
 			DeepSeekThinking: configured.DeepSeekThinking, MaxTokens: configured.MaxTokens,
-			ContextWindow:              configured.ContextWindow,
-			SupportsOpenAIGrammarTools: configured.SupportsOpenAIGrammarTools,
-			PromptCache:                configured.PromptCache, Cost: configured.Cost,
+			ContextWindow:   configured.ContextWindow,
+			Cost:            configured.Cost,
 			endpointProfile: configured.endpointProfile,
 		}
 		applyRoute(&defaults, provider.routeEntry)
@@ -310,10 +325,18 @@ func (r *Registry) apply(file registryFile) error {
 			}
 		}
 		for id, entry := range provider.Overrides {
-			if idx := r.index(name, id); idx >= 0 {
-				if err := applyModel(&r.models[idx], entry); err != nil {
-					return err
+			idx := r.index(name, id)
+			if idx < 0 {
+				if defaults.API == "" || !catalogModelID(id) {
+					continue
 				}
+				model := defaults
+				model.ID, model.Name = id, id
+				r.models = append(r.models, model)
+				idx = len(r.models) - 1
+			}
+			if err := applyModel(&r.models[idx], entry); err != nil {
+				return err
 			}
 		}
 	}
@@ -331,7 +354,7 @@ func applyRoute(model *Model, entry routeEntry) {
 		model.API = entry.API
 	}
 	if entry.BaseURL != "" {
-		if model.UsesEndpointProfile() && strings.TrimRight(model.BaseURL, "/") != strings.TrimRight(entry.BaseURL, "/") {
+		if strings.TrimRight(model.BaseURL, "/") != strings.TrimRight(entry.BaseURL, "/") {
 			model.apiKey, model.apiKeyEnv = "", ""
 		}
 		model.BaseURL = entry.BaseURL
@@ -345,17 +368,11 @@ func applyRoute(model *Model, entry routeEntry) {
 	if entry.DeepSeekThinking != nil {
 		model.DeepSeekThinking = *entry.DeepSeekThinking
 	}
-	if entry.SupportsOpenAIGrammarTools != nil {
-		model.SupportsOpenAIGrammarTools = *entry.SupportsOpenAIGrammarTools
-	}
 	if entry.MaxTokens != nil {
 		model.MaxTokens = *entry.MaxTokens
 	}
 	if entry.ContextWindow != nil {
 		model.ContextWindow = *entry.ContextWindow
-	}
-	if entry.PromptCache != nil {
-		model.PromptCache = entry.PromptCache
 	}
 	if entry.Cost != nil {
 		model.Cost = entry.Cost
@@ -424,10 +441,6 @@ func (r *Registry) index(provider, id string) int {
 func cloneModel(model Model) Model {
 	model.Aliases = slices.Clone(model.Aliases)
 	model.ThinkingLevels = slices.Clone(model.ThinkingLevels)
-	if model.PromptCache != nil {
-		cache := *model.PromptCache
-		model.PromptCache = &cache
-	}
 	if model.Cost != nil {
 		cost := *model.Cost
 		model.Cost = &cost
@@ -450,10 +463,38 @@ func (r *Registry) HasProvider(name string) bool {
 	return ok
 }
 
+// DefaultSelector qualifies a native ID with the default endpoint. Explicit
+// endpoint prefixes and configured aliases keep their original meaning.
+func (r *Registry) DefaultSelector(selector string) string {
+	if r.defaultEndpoint == "" {
+		return selector
+	}
+	prefix, _, qualified := strings.Cut(selector, "/")
+	if qualified && r.HasProvider(prefix) {
+		return selector
+	}
+	if _, ok := r.aliases[selector]; ok {
+		return selector
+	}
+	if i := strings.LastIndexByte(selector, ':'); i >= 0 {
+		if _, ok := r.aliases[selector[:i]]; ok {
+			return selector
+		}
+	}
+	return r.defaultEndpoint + "/" + selector
+}
+
+// ErrUnknownModel indicates that a selector cannot be resolved.
+var ErrUnknownModel = errors.New("provider: unknown model")
+
 // Resolve selects a qualified provider/ID, unique bare ID or alias. A
 // :thinking suffix overrides the configured level.
 func (r *Registry) Resolve(selector string) (Model, error) {
 	selector = strings.TrimSpace(selector)
+	if r.flagEndpoint != "" && !strings.ContainsRune(selector, '/') {
+		// Direct CLI sessions historically stored bare IDs.
+		selector = r.flagEndpoint + "/" + selector
+	}
 	if target, ok := r.aliases[selector]; ok {
 		return r.resolveSelector(target)
 	}
@@ -477,24 +518,43 @@ func (r *Registry) resolveSelector(selector string) (Model, error) {
 				return model.WithThinking(level)
 			}
 			model, err := r.resolveName(base)
-			if err != nil {
-				return Model{}, err
+			if err == nil {
+				return model.WithThinking(level)
 			}
-			return model.WithThinking(level)
+			if errors.Is(err, ErrUnknownModel) {
+				if model, ok := r.unlistedModel(base); ok {
+					return model.WithThinking(level)
+				}
+			}
+			return Model{}, err
+		}
+	}
+	if errors.Is(err, ErrUnknownModel) {
+		if model, ok := r.unlistedModel(selector); ok {
+			return model, nil
 		}
 	}
 	return Model{}, err
 }
 
 func (r *Registry) resolveAliasTarget(target string) (Model, error) {
-	if model, err := r.resolveName(target); err == nil {
+	model, err := r.resolveName(target)
+	if !errors.Is(err, ErrUnknownModel) {
+		return model, err
+	}
+	if divider := strings.LastIndexByte(target, ':'); divider >= 0 {
+		if level, levelErr := ParseThinkingLevel(target[divider+1:]); levelErr == nil && level != ThinkingDefault {
+			target = target[:divider]
+			model, err = r.resolveName(target)
+			if !errors.Is(err, ErrUnknownModel) {
+				return model, err
+			}
+		}
+	}
+	if model, ok := r.unlistedModel(target); ok {
 		return model, nil
 	}
-	divider := strings.LastIndex(target, ":")
-	if divider >= 0 {
-		return r.resolveName(target[:divider])
-	}
-	return r.resolveName(target)
+	return Model{}, err
 }
 
 func (r *Registry) resolveName(selector string) (Model, error) {
@@ -504,16 +564,22 @@ func (r *Registry) resolveName(selector string) (Model, error) {
 		}
 	}
 	var matches []Model
+	endpoint, id, qualified := strings.Cut(selector, "/")
+	qualified = qualified && r.HasProvider(endpoint)
 	for _, model := range r.models {
-		provider, alias, qualified := strings.Cut(selector, "/")
-		if model.ID == selector || slices.Contains(model.Aliases, selector) ||
-			(qualified && provider == model.Provider && slices.Contains(model.Aliases, alias)) {
+		if qualified {
+			if endpoint == model.Provider && slices.Contains(model.Aliases, id) {
+				matches = append(matches, model)
+			}
+			continue
+		}
+		if model.ID == selector || slices.Contains(model.Aliases, selector) {
 			matches = append(matches, model)
 		}
 	}
 	switch len(matches) {
 	case 0:
-		return Model{}, fmt.Errorf("provider: unknown model %q", selector)
+		return Model{}, fmt.Errorf("%w %q", ErrUnknownModel, selector)
 	case 1:
 		return cloneModel(matches[0]), nil
 	default:
@@ -522,6 +588,29 @@ func (r *Registry) resolveName(selector string) (Model, error) {
 			names = append(names, model.Selector())
 		}
 		return Model{}, fmt.Errorf("provider: ambiguous model %q, use one of %s", selector, strings.Join(names, ", "))
+	}
+}
+
+// unlistedModel allows a native ID on a known route without a catalog.
+func (r *Registry) unlistedModel(selector string) (Model, bool) {
+	name, id, _ := strings.Cut(selector, "/")
+	model, ok := r.routes[name]
+	if !ok || model.API == "" || !catalogModelID(id) {
+		return Model{}, false
+	}
+	model.ID, model.Name = id, id
+	model.ThinkingLevels = defaultThinkingLevels(model)
+	return model, true
+}
+
+func defaultThinkingLevels(model Model) []ThinkingLevel {
+	switch {
+	case model.DeepSeekThinking:
+		return []ThinkingLevel{ThinkingOff, ThinkingLow, ThinkingHigh, ThinkingMax}
+	case model.API == OpenAIResponses || model.API == OpenAIChatCompletions:
+		return slices.Clone(thinkingOrder)
+	default:
+		return nil
 	}
 }
 
@@ -549,10 +638,6 @@ func (r *Registry) Stream(ctx context.Context, req agent.Request, emit func(agen
 	model, err := r.Resolve(req.Model)
 	if err != nil {
 		return agent.Reply{}, err
-	}
-	if model.IsCallback() {
-		reply, err := model.StreamCallback(ctx, req, emit)
-		return r.AccountReply(model, reply), err
 	}
 	client, err := New(model.Config())
 	if err != nil {
@@ -594,13 +679,85 @@ func (r *Registry) ModelRouteVersion(selector string) string {
 	if err != nil {
 		return ""
 	}
+	config := model.Config()
+	config.APIKey, config.HTTPClient = "", nil
+	config.BaseURL = strings.TrimRight(config.BaseURL, "/")
+	switch {
+	case config.Thinking == ThinkingDefault || config.DeepSeekThinking && config.Thinking == ThinkingOff:
+		config.ReasoningEffort = ""
+	case config.DeepSeekThinking:
+		config.ReasoningEffort = config.deepSeekEffort()
+	default:
+		config.ReasoningEffort = config.openAIEffort()
+	}
 	identity, err := json.Marshal(struct {
-		Model
-		Effort   *string
-		Callback string
-	}{model, model.thinkingMap[model.Thinking], model.callbackName})
+		Provider string
+		Model    string
+		Config   Config
+	}{model.Provider, model.ID, config})
 	if err != nil {
 		return ""
 	}
 	return fmt.Sprintf("%x", sha256.Sum256(identity))
+}
+
+// ConfigureCLI applies a URL override before publication. The override is
+// registered under the selector prefix supplied by the CLI.
+func (r *Registry) ConfigureCLI(ctx context.Context, name string, config Config, discover, pinAPI bool) (error, error) {
+	if !endpointName.MatchString(name) {
+		return nil, fmt.Errorf("provider: invalid endpoint name %q", name)
+	}
+	if _, err := New(config); err != nil {
+		return nil, err
+	}
+	profile := EndpointProfile{BaseURL: config.BaseURL, API: config.API}
+	route := Model{
+		Provider: name, BaseURL: config.BaseURL, API: config.API, apiKey: config.APIKey,
+		DeepSeekThinking: config.DeepSeekThinking, literalKey: true, endpointProfile: &profile,
+	}
+	r.flagEndpoint, r.defaultEndpoint = name, name
+	r.routes[name] = route
+	delete(r.endpointOrder, name)
+	r.models = slices.DeleteFunc(r.models, func(model Model) bool { return model.Provider == name })
+	if !discover {
+		return nil, nil
+	}
+	entries, err := fetchEndpointModels(ctx, name, profile, func(string, string) (string, error) {
+		return config.APIKey, nil
+	})
+	for _, entry := range entries {
+		model := entry.route(route)
+		if pinAPI {
+			model.API = config.API
+		}
+		if len(model.ThinkingLevels) == 0 {
+			model.ThinkingLevels = defaultThinkingLevels(model)
+		}
+		r.models = append(r.models, model)
+		r.endpointOrder[name] = append(r.endpointOrder[name], model.ID)
+	}
+	return err, nil
+}
+
+// OverrideModel applies command-line settings to the selected model only.
+func (r *Registry) OverrideModel(model Model, api API, key string, deepSeekThinking bool) error {
+	if api != "" {
+		model.API = api
+	}
+	if key != "" {
+		model.apiKey, model.literalKey = key, true
+	}
+	if deepSeekThinking {
+		model.DeepSeekThinking = true
+		model.ThinkingLevels = defaultThinkingLevels(model)
+	}
+	if _, err := New(model.Config()); err != nil {
+		return err
+	}
+	if i := r.index(model.Provider, model.ID); i >= 0 {
+		r.models[i] = model
+	} else {
+		r.models = append(r.models, model)
+	}
+	return nil
 }

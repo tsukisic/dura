@@ -10,7 +10,7 @@ import (
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/durable"
 	"github.com/tsukisic/gopi/internal/providercap"
-	"github.com/tsukisic/gopi/session"
+	"github.com/tsukisic/gopi/sdk"
 )
 
 const phaseDeferred = "deferred_model"
@@ -70,7 +70,7 @@ func (s *Session) parkDeferred(ctx context.Context, task *durable.TaskContext, p
 func (s *Session) deferredProvider(request requestState) (agent.DeferredProvider, error) {
 	provider := s.pinRecoveredTools(request).provider
 	if !request.providerAvailable(provider) {
-		return nil, errors.New("the deferred model request's provider or extension generation is unavailable")
+		return nil, errors.New("the deferred model request's provider configuration is unavailable")
 	}
 	p := providercap.Deferred[agent.DeferredProvider](provider, request.Model)
 	if p == nil {
@@ -132,8 +132,8 @@ func (s *Session) pollDeferred(ctx context.Context, task *durable.TaskContext) e
 	var finalError string
 	if pollErr != nil {
 		finalError = pollErr.Error()
-	} else if session.ContextOverflowReason(reply.StopReason) {
-		finalError = fmt.Errorf("%w: %s", session.ErrContextOverflow, reply.StopReason).Error()
+	} else if agent.ContextOverflowReason(reply.StopReason) {
+		finalError = fmt.Errorf("%w: %s", agent.ErrContextOverflow, reply.StopReason).Error()
 	} else {
 		switch reply.StopReason {
 		case "aborted", "cancelled", "canceled":
@@ -187,7 +187,7 @@ func (s *Session) runDeferredUntilIdle(ctx context.Context, id durable.TaskID) e
 			err = s.controls.WaitModelRetry(ctx, delay, func() {
 				s.endModelAttempt(errors.New(pending.RetryError), true)
 				s.emit(agent.Event{Type: agent.EventAutoRetryStart, Attempt: pending.RetryCount,
-					MaxAttempts: session.MaxModelRetries, DelayMS: max(0, delay.Milliseconds()), Error: pending.RetryError})
+					MaxAttempts: sdk.MaxModelRetries, DelayMS: max(0, delay.Milliseconds()), Error: pending.RetryError})
 			})
 			if ctx.Err() != nil {
 				return ctx.Err()

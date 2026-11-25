@@ -12,8 +12,8 @@ import (
 
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/codingtools"
-	"github.com/tsukisic/gopi/pisession"
-	"github.com/tsukisic/gopi/session"
+	"github.com/tsukisic/gopi/sdk"
+	"github.com/tsukisic/gopi/transcript"
 	"github.com/tsukisic/gopi/workspace"
 )
 
@@ -45,7 +45,7 @@ func TestToolPreviewStaysInTranscriptAcrossEnginesAndPi(t *testing.T) {
 				}
 				return agent.Reply{Content: []agent.Block{call}, StopReason: "tool_calls"}, emit(call)
 			})
-			cfg := session.Config{Model: "mock", Provider: provider, Tools: tools}
+			cfg := sdk.Config{Model: "mock", Provider: provider, Tools: tools}
 			path := filepath.Join(dir, "transcript")
 			open := func(path string) *workspace.Workspace {
 				t.Helper()
@@ -63,7 +63,7 @@ func TestToolPreviewStaysInTranscriptAcrossEnginesAndPi(t *testing.T) {
 					t.Fatalf("unexpected preview: %s", raw)
 				}
 			}
-			assertEntries := func(entries []session.Entry) {
+			assertEntries := func(entries []transcript.Entry) {
 				t.Helper()
 				for _, entry := range entries {
 					if entry.Message != nil && entry.Message.Role == "tool" {
@@ -104,21 +104,10 @@ func TestToolPreviewStaysInTranscriptAcrossEnginesAndPi(t *testing.T) {
 			reopened := open(path)
 			assertEntries(reopened.Entries())
 
-			piPath := filepath.Join(dir, "pi.jsonl")
-			var archive bytes.Buffer
-			if err := pisession.Encode(&archive, pisession.Archive{
-				ID: "preview", CWD: dir, Timestamp: time.Now(), Entries: reopened.Entries(),
-			}); err != nil {
-				t.Fatal(err)
-			}
-			if !bytes.Contains(archive.Bytes(), []byte(`"gopiToolPreview":{`)) || bytes.Contains(archive.Bytes(), []byte(`"textSignature"`)) {
-				t.Fatalf("Pi archive did not isolate preview at the entry level")
-			}
-			if err := os.WriteFile(piPath, archive.Bytes(), 0o600); err != nil {
-				t.Fatal(err)
-			}
+			journal := filepath.Join(dir, "native.jsonl")
+			writeNativeJournal(t, journal, transcript.TranscriptMetadata{ID: "preview", CWD: dir, Timestamp: time.Now()}, reopened.Entries())
 			importPath := filepath.Join(dir, "imported")
-			if err := workspace.ImportTranscript(ctx, piPath, importPath, engine, cfg); err != nil {
+			if err := workspace.ImportTranscript(ctx, journal, importPath, engine, cfg); err != nil {
 				t.Fatal(err)
 			}
 			imported := open(importPath)

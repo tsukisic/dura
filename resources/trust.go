@@ -116,7 +116,7 @@ func HasProjectResources(cwd, home string) (bool, error) {
 		return false, err
 	}
 	if root != userConfig {
-		for _, name := range []string{"settings.json", "keybindings.json", "mcp.json", "models.json", "skills", "prompts", "themes", "extensions", "SYSTEM.md", "APPEND_SYSTEM.md"} {
+		for _, name := range []string{"settings.json", "keybindings.json", "models.json", "skills", "SYSTEM.md", "APPEND_SYSTEM.md"} {
 			paths = append(paths, filepath.Join(root, name))
 		}
 	}

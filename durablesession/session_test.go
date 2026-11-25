@@ -16,7 +16,7 @@ import (
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/durable"
 	"github.com/tsukisic/gopi/durablesession"
-	"github.com/tsukisic/gopi/session"
+	"github.com/tsukisic/gopi/sdk"
 )
 
 const crashExitCode = 88
@@ -174,7 +174,7 @@ func TestReplaySafeAndUnsafeAcrossProcessCrash(t *testing.T) {
 				}
 				return agent.Reply{}, nil
 			}}
-			reopened, err := durablesession.Open(ctx, path, session.Config{
+			reopened, err := durablesession.Open(ctx, path, sdk.Config{
 				Provider: model, Model: "scripted", Tools: []agent.Tool{tool},
 			})
 			if err != nil {
@@ -230,7 +230,7 @@ func TestDurableSessionCrashProcess(t *testing.T) {
 		return toolReply("call-1", "external", `{}`)
 	}}
 	conversation, err := durablesession.Open(context.Background(), filepath.Join(dir, "session.sqlite"),
-		session.Config{Provider: model, Model: "scripted", Tools: []agent.Tool{tool}})
+		sdk.Config{Provider: model, Model: "scripted", Tools: []agent.Tool{tool}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -260,7 +260,7 @@ func TestSetToolsDrainsPinnedRequest(t *testing.T) {
 		}
 	}}
 	conversation, err := durablesession.Open(ctx, filepath.Join(t.TempDir(), "session.sqlite"),
-		session.Config{Provider: model, Model: "scripted", Tools: []agent.Tool{oldTool}})
+		sdk.Config{Provider: model, Model: "scripted", Tools: []agent.Tool{oldTool}})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -12,8 +12,8 @@ import (
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/durable"
 	"github.com/tsukisic/gopi/durablesession"
+	"github.com/tsukisic/gopi/sdk"
 	"github.com/tsukisic/gopi/sdk/durabletool"
-	"github.com/tsukisic/gopi/session"
 )
 
 func TestAbortKeepsSuccessfulToolResults(t *testing.T) {
@@ -65,7 +65,7 @@ func TestAbortKeepsSuccessfulToolResults(t *testing.T) {
 					})
 				}
 				continuations := make(chan []agent.Message, 1)
-				cfg := session.Config{Provider: batchModel(names, continuations), Model: "fixture", Tools: tools,
+				cfg := sdk.Config{Provider: batchModel(names, continuations), Model: "fixture", Tools: tools,
 					ToolExecution: agent.ToolExecutionParallel}
 				db := filepath.Join(dir, "session.sqlite")
 				s, err := durablesession.Open(ctx, db, cfg)
@@ -77,7 +77,7 @@ func TestAbortKeepsSuccessfulToolResults(t *testing.T) {
 				go func() { done <- s.Prompt(ctx, "run") }()
 				awaitBatch(t, ctx, started)
 				awaitBatch(t, ctx, started)
-				var toolsAPI durabletool.DurableTools = s
+				var toolsAPI durabletool.DurableTools = s.DurableTools()
 				if round == "with-park" {
 					for {
 						receipts, err := toolsAPI.ToolTasks(ctx)

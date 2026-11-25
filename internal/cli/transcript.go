@@ -1,8 +1,6 @@
 package cli
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -17,9 +15,9 @@ import (
 
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/durablesession"
-	"github.com/tsukisic/gopi/pisession"
 	"github.com/tsukisic/gopi/sdk"
 	"github.com/tsukisic/gopi/session"
+	"github.com/tsukisic/gopi/transcript"
 	"github.com/tsukisic/gopi/workspace"
 )
 
@@ -28,7 +26,12 @@ var transcriptPage = template.Must(template.New("transcript").Parse(`<!doctype h
 <title>GoPi conversation</title><style>body{font:16px/1.5 system-ui;max-width:54rem;margin:auto;padding:2rem}pre{white-space:pre-wrap;overflow-wrap:anywhere}article{border-top:1px solid #aaa}h2{font-size:1rem}</style></head>
 <body>{{range .}}<article><h2>{{.Role}}</h2>{{range .Content}}{{if eq .Type "tool_call"}}<pre>{{.Name}} {{printf "%s" .Arguments}}</pre>{{else if eq .Type "image"}}<p>Image ({{.MIMEType}})</p>{{else}}<pre>{{.Text}}</pre>{{end}}{{end}}</article>{{end}}</body></html>`))
 
-type historyReader interface{ Entries() []session.Entry }
+type transcriptArchive struct {
+	transcript.TranscriptMetadata
+	Entries []transcript.Entry
+}
+
+type historyReader interface{ Entries() []transcript.Entry }
 
 func exportTranscript(w io.Writer, path string, conversation sdk.Conversation) error {
 	tree, ok := conversation.(historyReader)
@@ -62,10 +65,10 @@ func exportTranscript(w io.Writer, path string, conversation sdk.Conversation) e
 	return exportArchive(w, path, archive, head)
 }
 
-func archiveEntries(ctx context.Context, path string, entries []session.Entry) (pisession.Archive, error) {
+func archiveEntries(ctx context.Context, path string, entries []transcript.Entry) (transcriptArchive, error) {
 	cwd, err := os.Getwd()
 	if err != nil {
-		return pisession.Archive{}, err
+		return transcriptArchive{}, err
 	}
 	stamp := time.Now().UTC()
 	if len(entries) > 0 && !entries[0].Time.IsZero() {
@@ -82,7 +85,7 @@ func archiveEntries(ctx context.Context, path string, entries []session.Entry) (
 	if path != "" {
 		metadata, _, err := workspace.ReadTranscriptMetadata(ctx, path)
 		if err != nil {
-			return pisession.Archive{}, err
+			return transcriptArchive{}, err
 		}
 		id = metadata.ID
 		if metadata.CWD != "" {
@@ -92,34 +95,23 @@ func archiveEntries(ctx context.Context, path string, entries []session.Entry) (
 			stamp = metadata.Timestamp
 		}
 	}
-	archive := pisession.Archive{ID: id, CWD: cwd, Timestamp: stamp, Entries: entries}
-	parent, err := workspace.ReadParentSession(path)
-	if err != nil {
-		return pisession.Archive{}, err
-	}
-	if parent != "" {
-		encoded, err := json.Marshal(parent)
-		if err != nil {
-			return pisession.Archive{}, err
-		}
-		archive.Metadata = map[string]json.RawMessage{"parentSession": encoded}
-	}
+	archive := transcriptArchive{TranscriptMetadata: transcript.TranscriptMetadata{ID: id, CWD: cwd, Timestamp: stamp}, Entries: entries}
 	return archive, nil
 }
 
-func lastEntryID(entries []session.Entry) string {
+func lastEntryID(entries []transcript.Entry) string {
 	if len(entries) == 0 {
 		return ""
 	}
 	return entries[len(entries)-1].ID
 }
 
-func exportArchive(w io.Writer, path string, archive pisession.Archive, head string) error {
+func exportArchive(w io.Writer, path string, archive transcriptArchive, head string) error {
 	switch strings.ToLower(filepath.Ext(path)) {
 	case ".html", ".htm":
 		// Render the selected branch's original messages, including those
 		// represented by a summary in the model's current context.
-		branch, err := session.Branch(archive.Entries, head)
+		branch, err := transcript.Branch(archive.Entries, head)
 		if err != nil {
 			return err
 		}
@@ -135,7 +127,16 @@ func exportArchive(w io.Writer, path string, archive pisession.Archive, head str
 		}
 		return transcriptPage.Execute(w, messages)
 	case ".jsonl":
-		return pisession.Encode(w, archive)
+		encoder := json.NewEncoder(w)
+		if err := transcript.EncodeTranscriptHeader(encoder, archive.TranscriptMetadata); err != nil {
+			return err
+		}
+		for _, entry := range archive.Entries {
+			if err := encoder.Encode(entry); err != nil {
+				return err
+			}
+		}
+		return nil
 	default:
 		return errors.New("choose an .html or .jsonl export path")
 	}
@@ -186,51 +187,25 @@ func exportSaved(ctx context.Context, o options, out io.Writer) error {
 	return err
 }
 
-func readSavedArchive(ctx context.Context, path string) (pisession.Archive, error) {
+func readSavedArchive(ctx context.Context, path string) (transcriptArchive, error) {
 	if err := ctx.Err(); err != nil {
-		return pisession.Archive{}, err
+		return transcriptArchive{}, err
 	}
 	engine, err := detectEngine(path)
 	if err != nil {
-		return pisession.Archive{}, err
+		return transcriptArchive{}, err
 	}
 	if engine == "durable" {
 		entries, err := durablesession.ReadTranscript(ctx, path)
 		if err != nil {
-			return pisession.Archive{}, err
+			return transcriptArchive{}, err
 		}
 		return archiveEntries(ctx, path, entries)
 	}
 
-	file, err := os.Open(path)
-	if err != nil {
-		return pisession.Archive{}, err
-	}
-	defer file.Close()
-	reader := bufio.NewReader(file)
-	for {
-		if err := ctx.Err(); err != nil {
-			return pisession.Archive{}, err
-		}
-		line, err := reader.ReadBytes('\n')
-		if err != nil && !errors.Is(err, io.EOF) {
-			return pisession.Archive{}, err
-		}
-		first := bytes.TrimSpace(bytes.TrimPrefix(line, []byte("\xef\xbb\xbf")))
-		if len(first) > 0 {
-			var header struct{ Type string }
-			if json.Unmarshal(first, &header) == nil && header.Type == "session" {
-				return pisession.Decode(io.MultiReader(bytes.NewReader(line), reader))
-			}
-			break
-		}
-		if errors.Is(err, io.EOF) {
-			break
-		}
-	}
 	entries, err := session.ReadEntries(ctx, path)
 	if err != nil {
-		return pisession.Archive{}, err
+		return transcriptArchive{}, err
 	}
 	return archiveEntries(ctx, path, entries)
 }

@@ -2,6 +2,7 @@ package durablesession
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,7 +11,8 @@ import (
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/durable"
 	"github.com/tsukisic/gopi/internal/providercap"
-	"github.com/tsukisic/gopi/session"
+	"github.com/tsukisic/gopi/sdk"
+	"github.com/tsukisic/gopi/transcript"
 )
 
 type requestState struct {
@@ -30,7 +32,7 @@ func (request requestState) providerAvailable(provider agent.Provider) bool {
 	if (request.ProviderPinned || request.ProviderVersion != "") && providerVersion(provider) != request.ProviderVersion {
 		return false
 	}
-	return request.ModelRouteVersion == "" || agent.ModelRouteVersion(provider, request.Model) == request.ModelRouteVersion
+	return request.ModelRouteVersion == "" || providercap.ModelRouteVersion(provider, request.Model) == request.ModelRouteVersion
 }
 
 func (request requestState) modelRequest(messages []agent.Message) agent.Request {
@@ -65,7 +67,7 @@ func (s *Session) prepare(ctx context.Context, task *durable.TaskContext) error 
 	// start snapshot and still prepare from the current configuration.
 	if request.ID == "" || (len(snapshot.Checkpoint) > 0 && string(snapshot.Checkpoint) != "null") {
 		s.mu.Lock()
-		_, request = s.newRequest()
+		request = s.newRequest()
 		s.mu.Unlock()
 	} else {
 		s.pinRecoveredTools(request)
@@ -105,7 +107,7 @@ func (s *Session) generate(ctx context.Context, task *durable.TaskContext) error
 	}
 	provider := s.pinRecoveredTools(request).provider
 	if !request.providerAvailable(provider) {
-		return s.failModel(ctx, task, errors.New("the model request's provider or extension generation is unavailable"))
+		return s.failModel(ctx, task, errors.New("the model request's provider configuration is unavailable"))
 	}
 	modelRequest := request.modelRequest(s.Messages())
 	if s.controls.AutoCompaction() && !request.PreflightDone && !request.OverflowRetried && s.autoCompaction.ShouldCompactForModel(modelRequest, provider) {
@@ -113,7 +115,7 @@ func (s *Session) generate(ctx context.Context, task *durable.TaskContext) error
 	}
 	if s.controls.AutoCompaction() && !request.PreflightDone && !request.OverflowRetried &&
 		s.autoCompaction.BackgroundThresholdTokens > 0 &&
-		session.EstimateInputTokens(modelRequest) >= s.autoCompaction.BackgroundThresholdTokens {
+		agent.EstimateInputTokens(modelRequest) >= s.autoCompaction.BackgroundThresholdTokens {
 		return s.startBackgroundCompaction(ctx, task, request)
 	}
 	if err := s.startAssistantProgress(ctx, task, request.ID); err != nil {
@@ -174,8 +176,8 @@ func (s *Session) completeModel(ctx context.Context, task *durable.TaskContext, 
 	}
 	defer finishRetry()
 	var stopError error
-	if err == nil && session.ContextOverflowReason(reply.StopReason) {
-		err = fmt.Errorf("%w: %s", session.ErrContextOverflow, reply.StopReason)
+	if err == nil && agent.ContextOverflowReason(reply.StopReason) {
+		err = fmt.Errorf("%w: %s", agent.ErrContextOverflow, reply.StopReason)
 	}
 	if err == nil {
 		switch reply.StopReason {
@@ -196,7 +198,7 @@ func (s *Session) completeModel(ctx context.Context, task *durable.TaskContext, 
 			finishRetry()
 		}
 	}
-	if s.controls.AutoCompaction() && session.IsContextOverflow(err) && !request.OverflowRetried {
+	if s.controls.AutoCompaction() && agent.IsContextOverflow(err) && !request.OverflowRetried {
 		if err := task.Commit(ctx, clearAssistantProgress); err != nil {
 			return err
 		}
@@ -206,9 +208,9 @@ func (s *Session) completeModel(ctx context.Context, task *durable.TaskContext, 
 		s.endModelAttempt(err, false)
 		return nil
 	}
-	if request.OverflowRetried && session.IsContextOverflow(err) {
+	if request.OverflowRetried && agent.IsContextOverflow(err) {
 		s.endModelAttempt(err, false)
-		s.emit(session.OverflowRecoveryFailed(err))
+		s.emit(transcript.OverflowRecoveryFailed(err))
 	}
 	if err != nil {
 		return s.failModel(ctx, task, fmt.Errorf("stream assistant response: %w", err))
@@ -220,29 +222,7 @@ func (s *Session) completeModel(ctx context.Context, task *durable.TaskContext, 
 	if err != nil {
 		return s.failModel(ctx, task, err)
 	}
-	// Journal the executor's arguments with the batch before admitting any effects.
-	pin := s.pinRecoveredTools(request)
-	for i := range calls {
-		call := &calls[i]
-		if call.Error != "" {
-			continue
-		}
-		if _, offered := request.toolDeclaration(call.Block.Name); !offered {
-			continue
-		}
-		if prepare, ok := pin.bindings[call.Block.Name].tool.(agent.ToolArgumentPreparer); ok {
-			args, err := prepare.PrepareToolArguments(agent.WithToolCallID(ctx, call.Block.ID), call.Block.Arguments)
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if err != nil {
-				call.Error = err.Error()
-			} else {
-				call.PreparedArguments = args
-			}
-		}
-	}
-	entry := messageEntry(agent.Message{Role: "assistant", Content: reply.Content})
+	entry := transcript.MessageEntry(agent.Message{Role: "assistant", Content: reply.Content})
 	entry.StopReason, entry.Usage = reply.StopReason, &reply.Usage
 	entry.ModelUsage = []agent.ModelUsage{reply.AccountedUsage(request.Model)}
 	turn := turnState{Request: request, StopReason: reply.StopReason, Usage: reply.Usage, Calls: calls}
@@ -331,22 +311,22 @@ func (s *Session) runTool(ctx context.Context, task *durable.TaskContext) error 
 	if turn.ToolMode == agent.ToolExecutionParallel {
 		count = len(turn.Calls) - first
 	}
-	entries := make([]session.Entry, count)
+	entries := make([]transcript.Entry, count)
 	err = task.ToolGroup(func(group *durable.ToolGroup) error {
 		return agent.RunToolBatch(turn.ToolMode, count, func(i int) {
 			block := turn.Calls[first+i].Block
 			s.emit(agent.Event{Type: agent.EventToolExecutionStart, ToolCallID: block.ID, ToolName: block.Name, Block: &block})
-		}, func(i int) (session.Entry, error) {
+		}, func(i int) (transcript.Entry, error) {
 			index := first + i
 			message, err := s.executeTool(toolCtx, task.Task().ID, group, pin, turn, index, index)
 			if err != nil {
-				return session.Entry{}, err
+				return transcript.Entry{}, err
 			}
-			entry := messageEntry(message)
+			entry := transcript.MessageEntry(message)
 			entry.ID = fmt.Sprintf("%s-tool-%d", turn.Request.ID, index)
 			s.emit(entry.ToolEndEvent(turn.Calls[index].Block.Name))
 			return entry, nil
-		}, func(i int, entry session.Entry) error {
+		}, func(i int, entry transcript.Entry) error {
 			entries[i] = entry
 			return nil
 		})
@@ -406,8 +386,8 @@ func (s *Session) advance(ctx context.Context, task *durable.TaskContext) error 
 		StopReason: turn.StopReason, Usage: &turn.Usage,
 	})
 
-	var entries []session.Entry
-	var handoff *session.Entry
+	var entries []transcript.Entry
+	var handoff *transcript.Entry
 	var placements []compactionPlacement
 	err := task.Commit(ctx, func(tx *durable.Tx) error {
 		state, err := readState(tx)
@@ -434,16 +414,16 @@ func (s *Session) advance(ctx context.Context, task *durable.TaskContext) error 
 		var inputs []agent.Message
 		switch {
 		case len(state.Steer) > 0:
-			inputs = session.TakeQueued(&state.Steer, steering)
+			inputs = sdk.TakeQueued(&state.Steer, steering)
 		case len(turn.Calls) > 0 && !turn.Terminate:
 			return tx.Checkpoint(phasePrepare, true)
 		case len(state.FollowUp) > 0:
-			inputs = session.TakeQueued(&state.FollowUp, followUp)
+			inputs = sdk.TakeQueued(&state.FollowUp, followUp)
 		default:
 			return finishTask(tx, &state, "")
 		}
 		for _, input := range inputs {
-			entry := messageEntry(input)
+			entry := transcript.MessageEntry(input)
 			if err := appendEntry(tx, &state, &entry); err != nil {
 				return err
 			}
@@ -468,4 +448,33 @@ func providerVersion(provider agent.Provider) string {
 		return versioned.DurableProviderVersion()
 	}
 	return ""
+}
+
+type generationStart struct {
+	Request requestState `json:"request"`
+	// Older submissions stored a separate override for the first request.
+	SystemPrompt *string `json:"systemPrompt,omitempty"`
+}
+
+func (s *Session) newRequest() requestState {
+	// Called under mu to pin the current provider and tools.
+	request := requestState{
+		ID: rand.Text(), Model: s.model, System: s.system, Tools: s.specs,
+		ToolExecution:   s.controls.ToolExecution(),
+		ProviderVersion: providerVersion(s.provider), ProviderPinned: true,
+		ModelRouteVersion: providercap.ModelRouteVersion(s.provider, s.model),
+	}
+	pin := &pinnedTools{requestID: request.ID, provider: s.provider, bindings: s.catalog, done: make(chan struct{})}
+	s.pin = pin
+	return request
+}
+
+func readGenerationStart(task durable.Task) (generationStart, error) {
+	var start generationStart
+	if len(task.Input) > 0 {
+		if err := json.Unmarshal(task.Input, &start); err != nil {
+			return start, fmt.Errorf("decode generation start: %w", err)
+		}
+	}
+	return start, nil
 }

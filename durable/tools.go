@@ -19,6 +19,11 @@ const (
 	ReplayUnsafe ReplayPolicy = "unsafe"
 )
 
+// ToolReplayPolicy is implemented by tools that declare their replay policy.
+type ToolReplayPolicy interface {
+	ReplayPolicy() ReplayPolicy
+}
+
 // ToolCall identifies one logical effect, scoped by its key within the task.
 type ToolCall struct {
 	Key       string
@@ -67,15 +72,11 @@ type ToolOutcome struct {
 // A successful result can be recorded even when the call returns a cancellation
 // error. A later call with the same key reads that receipt.
 func (t *TaskContext) Tool(ctx context.Context, call ToolCall, execute ToolFunc) (ToolOutcome, error) {
-	return t.tool(ctx, call, execute, false)
-}
-
-// ToolWithNestedEffects enables recovery of an orchestrating tool through
-// independently journaled effects. Executors obtain the journal from ctx.
-// Existing outer receipts and intents created before opt-in retain their
-// original recovery semantics.
-func (t *TaskContext) ToolWithNestedEffects(ctx context.Context, call ToolCall, execute ToolFunc) (ToolOutcome, error) {
-	return t.tool(ctx, call, execute, true)
+	if err := t.beginToolGroup(); err != nil {
+		return ToolOutcome{}, err
+	}
+	defer t.endToolGroup()
+	return t.runTool(ctx, call, execute, false, nil)
 }
 
 // ToolGroup runs independently journaled calls within one phase. The callback
@@ -107,14 +108,14 @@ type ToolGroup struct {
 	active sync.WaitGroup
 }
 
-func (g *ToolGroup) Run(ctx context.Context, call ToolCall, execute ToolFunc, nested bool) (ToolOutcome, error) {
-	return g.RunWithSettlement(ctx, call, execute, nested, nil)
+func (g *ToolGroup) Run(ctx context.Context, call ToolCall, execute ToolFunc) (ToolOutcome, error) {
+	return g.RunWithSettlement(ctx, call, execute, nil)
 }
 
 // RunWithSettlement writes application state in the same transaction as the
 // tool receipt. The callback runs for completed, interrupted, or skipped
 // calls, including for a receipt already stored before this invocation.
-func (g *ToolGroup) RunWithSettlement(ctx context.Context, call ToolCall, execute ToolFunc, nested bool, settle func(*Tx) error) (ToolOutcome, error) {
+func (g *ToolGroup) RunWithSettlement(ctx context.Context, call ToolCall, execute ToolFunc, settle func(*Tx) error) (ToolOutcome, error) {
 	g.mu.Lock()
 	if g.closed {
 		g.mu.Unlock()
@@ -128,7 +129,7 @@ func (g *ToolGroup) RunWithSettlement(ctx context.Context, call ToolCall, execut
 	g.active.Add(1)
 	g.mu.Unlock()
 	defer g.active.Done()
-	return g.task.runTool(ctx, call, execute, nested, true, settle)
+	return g.task.runTool(ctx, call, execute, true, settle)
 }
 
 func (t *TaskContext) beginToolGroup() error {
@@ -147,15 +148,7 @@ func (t *TaskContext) endToolGroup() {
 	t.inTool = false
 }
 
-func (t *TaskContext) tool(ctx context.Context, call ToolCall, execute ToolFunc, nested bool) (ToolOutcome, error) {
-	if err := t.beginToolGroup(); err != nil {
-		return ToolOutcome{}, err
-	}
-	defer t.endToolGroup()
-	return t.runTool(ctx, call, execute, nested, false, nil)
-}
-
-func (t *TaskContext) runTool(ctx context.Context, call ToolCall, execute ToolFunc, nested, settleCanceled bool, settle func(*Tx) error) (ToolOutcome, error) {
+func (t *TaskContext) runTool(ctx context.Context, call ToolCall, execute ToolFunc, settleCanceled bool, settle func(*Tx) error) (ToolOutcome, error) {
 	if call.Key == "" || call.Name == "" || execute == nil {
 		return ToolOutcome{}, errors.New("durable: a tool requires a key, name and executor")
 	}
@@ -174,7 +167,7 @@ func (t *TaskContext) runTool(ctx context.Context, call ToolCall, execute ToolFu
 	if settleCanceled {
 		journalCtx = t.ctx
 	}
-	outcome, scoped, fresh, err := t.prepareTool(journalCtx, ctx, call, args, nested, settle)
+	outcome, fresh, err := t.prepareTool(journalCtx, ctx, call, args, settle)
 	if err != nil || outcome.Status != toolIntent {
 		return outcome, err
 	}
@@ -192,15 +185,7 @@ func (t *TaskContext) runTool(ctx context.Context, call ToolCall, execute ToolFu
 		}
 	} else {
 		ctx = withToolIntent(ctx, outcome.Intent)
-		var scope *NestedEffects
-		if scoped {
-			scope = &NestedEffects{task: t, parent: outcome.Intent.ID}
-			ctx = context.WithValue(ctx, nestedEffectsContextKey{}, scope)
-		}
 		value, execErr := invokeTool(ctx, execute, cloneToolIntent(outcome.Intent))
-		if scope != nil {
-			scope.closed.Store(true)
-		}
 		success = execErr == nil
 		if success {
 			outcome = finishToolOutcome(context.WithoutCancel(ctx), outcome, value, nil)
@@ -215,12 +200,6 @@ func (t *TaskContext) runTool(ctx context.Context, call ToolCall, execute ToolFu
 		}
 	}
 	writeReceipt := func(tx *Tx) error {
-		if scoped {
-			if _, err := tx.exec(`UPDATE nested_tool_effects SET status = 'interrupted', error = ?
-				WHERE parent = ? AND status = 'intent'`, unknownEffectOutcome, outcome.Intent.ID); err != nil {
-				return err
-			}
-		}
 		return tx.settleToolOutcome(outcome, settle)
 	}
 	if success {
@@ -245,8 +224,8 @@ func (t *TaskContext) runTool(ctx context.Context, call ToolCall, execute ToolFu
 	return outcome, nil
 }
 
-func (t *TaskContext) prepareTool(ctx, executeCtx context.Context, call ToolCall, args []byte, nested bool, settle func(*Tx) error) (ToolOutcome, bool, bool, error) {
-	var scoped, fresh bool
+func (t *TaskContext) prepareTool(ctx, executeCtx context.Context, call ToolCall, args []byte, settle func(*Tx) error) (ToolOutcome, bool, error) {
+	var fresh bool
 	outcome := ToolOutcome{
 		Intent: ToolIntent{TaskID: t.task.ID, Key: call.Key},
 	}
@@ -276,10 +255,6 @@ func (t *TaskContext) prepareTool(ctx, executeCtx context.Context, call ToolCall
 			outcome.Status = toolIntent
 			_, err := tx.exec(`INSERT INTO tools (task_id, key, intent_id, name, arguments, replay, status)
 				VALUES (?, ?, ?, ?, ?, ?, 'intent')`, intent.TaskID, intent.Key, intent.ID, intent.Name, args, intent.Replay)
-			if err == nil && nested {
-				_, err = tx.exec("INSERT INTO nested_effect_scopes (parent) VALUES (?)", intent.ID)
-				scoped = err == nil
-			}
 			return err
 		case err != nil:
 			return err
@@ -290,12 +265,7 @@ func (t *TaskContext) prepareTool(ctx, executeCtx context.Context, call ToolCall
 		if intent.Name != call.Name || intent.Replay != call.Replay || !bytes.Equal(intent.Arguments, args) {
 			return fmt.Errorf("%w: tool call %q", ErrConflict, call.Key)
 		}
-		if outcome.Status == toolIntent && nested {
-			if err := tx.row("SELECT EXISTS(SELECT 1 FROM nested_effect_scopes WHERE parent = ?)", intent.ID).Scan(&scoped); err != nil {
-				return err
-			}
-		}
-		if outcome.Status == toolIntent && (executeCtx.Err() != nil || (intent.Replay == ReplayUnsafe && !scoped)) {
+		if outcome.Status == toolIntent && (executeCtx.Err() != nil || intent.Replay == ReplayUnsafe) {
 			outcome.Status = ToolInterrupted
 			outcome.Error = unknownEffectOutcome
 			return tx.settleToolOutcome(outcome, settle)
@@ -306,9 +276,9 @@ func (t *TaskContext) prepareTool(ctx, executeCtx context.Context, call ToolCall
 		return nil
 	})
 	if err != nil {
-		return ToolOutcome{}, false, false, err
+		return ToolOutcome{}, false, err
 	}
-	return outcome, scoped, fresh, nil
+	return outcome, fresh, nil
 }
 
 func (tx *Tx) settleToolOutcome(outcome ToolOutcome, settle func(*Tx) error) error {

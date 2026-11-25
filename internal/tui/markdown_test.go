@@ -13,7 +13,7 @@ import (
 )
 
 func TestMarkdownTranscriptRoles(t *testing.T) {
-	colors := themePalette(map[string]string{"text": "250", "accent": "33", "userMessageText": "214", "toolOutput": "70"})
+	colors := terminalPalette(false)
 	transcript := newTranscript()
 	source := "## Header\n\n**strong** and *emphasis*\n\n> See [docs](https://example.com).\n\n3. first\n   - nested\n\n| Name | Owner |\n| --- | --- |\n| parse | loader |\n\n~~~go\nfunc main() { println(\"ok\") }\n~~~"
 	content := []agent.Block{{Type: "text", Text: source}}
@@ -21,7 +21,7 @@ func TestMarkdownTranscriptRoles(t *testing.T) {
 	transcript.complete("assistant", agent.Message{Role: "assistant", Content: content})
 	transcript.complete("tool", agent.Message{Role: "tool", ToolCallID: "call", Content: content})
 
-	lines := transcript.renderRange(0, len(transcript.rows), true, 80, false, true, colors, nil, "")
+	lines := transcript.renderRange(0, len(transcript.rows), true, 80, false, true, colors, "")
 	for _, line := range lines {
 		if ansi.StringWidth(line) > 80 {
 			t.Fatalf("overflow: %q", line)
@@ -43,7 +43,7 @@ func TestMarkdownTranscriptRoles(t *testing.T) {
 		colors.text.Bold(true).Render("strong"),
 		colors.text.Italic(true).Render("emphasis"),
 		colors.text.Foreground(colors.link.GetForeground()).Render("docs"),
-		lipgloss.NewStyle().Foreground(lipgloss.Color("33")).Bold(true).Render("func"),
+		colors.text.Foreground(colors.heading.GetForeground()).Bold(true).Render("func"),
 		lipgloss.NewStyle().Foreground(lipgloss.Color("2")).Render("\"ok\""),
 		colors.user.Render("❯ ## Header" + strings.Repeat(" ", 69)),
 	} {
@@ -75,7 +75,7 @@ func TestMarkdownUnicodeWrap(t *testing.T) {
 			t.Errorf("wrapText(%q, %d) = %q, want %q", item.input, item.width, got, item.want)
 		}
 	}
-	got := renderMarkdown("terminal **win**dow and we can", 17, themePalette(nil), "")
+	got := renderMarkdown("terminal **win**dow and we can", 17, terminalPalette(false), "")
 	for i := range got {
 		got[i] = ansi.Strip(got[i])
 	}
@@ -85,7 +85,7 @@ func TestMarkdownUnicodeWrap(t *testing.T) {
 }
 
 func TestMarkdownNarrowTableAndCode(t *testing.T) {
-	colors := themePalette(nil)
+	colors := terminalPalette(false)
 	source := "| Key | Value |\n| --- | --- |\n| a | 中文标点。 | plus |\n\n~~~unknownlang\n   code here\n~~~"
 	for width := 1; width <= 20; width++ {
 		lines := renderMarkdown(source, width, colors, "")
@@ -108,7 +108,7 @@ func TestMarkdownLinkTargets(t *testing.T) {
 		"[direct](Makefile) [nested](src/main.go) [dot](./notes.md) " +
 		"[local](file://localhost/tmp/README.md) [query](https://[::1]/?x=月&amp;y=2) " +
 		"https://example.com/a/path?query=kept"
-	got := strings.Join(renderMarkdown(source, 100, themePalette(nil), "/workspace/project"), "\n")
+	got := strings.Join(renderMarkdown(source, 100, terminalPalette(false), "/workspace/project"), "\n")
 	for target, label := range map[string]string{
 		"file:///tmp/%E4%B8%AD%E6%96%87%20file.go": "absolute",
 		"file:///workspace/README.md#L2":           "sibling",
@@ -128,7 +128,7 @@ func TestMarkdownLinkTargets(t *testing.T) {
 }
 
 func TestMarkdownLinkWrapAndTable(t *testing.T) {
-	colors := themePalette(map[string]string{"text": "250", "accent": "220"})
+	colors := terminalPalette(true)
 	const url = "https://example.com"
 	const source = "| [Ref](./refs.md) | Other |\n| --- | --- |\n| [**Strong**and*italic*](https://example.com) | plain |"
 	for _, width := range []int{10, 80} {
@@ -169,7 +169,7 @@ func TestMarkdownLinkWrapAndTable(t *testing.T) {
 }
 
 func TestMarkdownStreamAndTerminalSafety(t *testing.T) {
-	colors := themePalette(nil)
+	colors := terminalPalette(false)
 	transcript := newTranscript()
 	source := "## Streaming\n\n**word**\n\n[docs](https://example.com)\n\n" +
 		"before\x1b]52;c;clipboard\x07after &#27;[1m &#x9b;2J " +
@@ -179,16 +179,16 @@ func TestMarkdownStreamAndTerminalSafety(t *testing.T) {
 	allowed := regexp.MustCompile("\x1b\\[[0-9;:]*m|\x1b]8;;[!-~]*\x07")
 	for _, char := range source {
 		transcript.delta(agent.Block{Type: "text", Text: string(char)})
-		rendered := strings.Join(transcript.renderRange(0, len(transcript.rows), true, 34, false, true, colors, nil, ""), "\n")
+		rendered := strings.Join(transcript.renderRange(0, len(transcript.rows), true, 34, false, true, colors, ""), "\n")
 		for _, r := range allowed.ReplaceAllString(rendered, "") {
 			if r != '\n' && unicode.IsControl(r) {
 				t.Fatalf("unexpected terminal control %U in %q", r, rendered)
 			}
 		}
 	}
-	streaming := transcript.renderRange(0, len(transcript.rows), true, 34, false, true, colors, nil, "")
+	streaming := transcript.renderRange(0, len(transcript.rows), true, 34, false, true, colors, "")
 	transcript.complete("assistant", agent.Message{Role: "assistant", Content: []agent.Block{{Type: "text", Text: source}}})
-	completed := transcript.renderRange(0, len(transcript.rows), true, 34, false, true, colors, nil, "")
+	completed := transcript.renderRange(0, len(transcript.rows), true, 34, false, true, colors, "")
 	if !slices.Equal(streaming, completed) {
 		t.Fatalf("stream differs from completed render")
 	}
@@ -203,20 +203,20 @@ func TestMarkdownStreamAndTerminalSafety(t *testing.T) {
 	}
 }
 
-func TestMarkdownCacheWidthThemeAndDirectory(t *testing.T) {
-	source := "## Cache width and theme [file](README.md)"
-	blue := themePalette(map[string]string{"accent": "33"})
-	yellow := themePalette(map[string]string{"accent": "220"})
-	wideBlue := assistantMarkdown(source, 80, blue, false, "/first")
-	narrowBlue := assistantMarkdown(source, 8, blue, false, "/first")
-	wideYellow := assistantMarkdown(source, 80, yellow, false, "/first")
-	if len(narrowBlue) <= len(wideBlue) || slices.Equal(wideBlue, wideYellow) {
-		t.Fatalf("cache reused completed output between widths or themes")
+func TestMarkdownCacheWidthPaletteAndDirectory(t *testing.T) {
+	source := "## Cache width and palette [file](README.md)"
+	dark := terminalPalette(false)
+	light := terminalPalette(true)
+	wideDark := assistantMarkdown(source, 80, dark, false, "/first")
+	narrowDark := assistantMarkdown(source, 8, dark, false, "/first")
+	wideLight := assistantMarkdown(source, 80, light, false, "/first")
+	if len(narrowDark) <= len(wideDark) || slices.Equal(wideDark, wideLight) {
+		t.Fatalf("cache reused completed output between widths or palettes")
 	}
-	if got := assistantMarkdown(source, 80, blue, false, "/first"); !slices.Equal(got, wideBlue) {
+	if got := assistantMarkdown(source, 80, dark, false, "/first"); !slices.Equal(got, wideDark) {
 		t.Fatalf("cache hit changed rendering")
 	}
-	other := strings.Join(assistantMarkdown(source, 80, blue, false, "/second"), "\n")
+	other := strings.Join(assistantMarkdown(source, 80, dark, false, "/second"), "\n")
 	if !strings.Contains(other, ansi.SetHyperlink("file:///second/README.md")) {
 		t.Fatalf("cache reused a target from another directory: %q", other)
 	}
@@ -224,7 +224,7 @@ func TestMarkdownCacheWidthThemeAndDirectory(t *testing.T) {
 
 func BenchmarkMarkdownTranscript(b *testing.B) {
 	source := strings.Repeat("A streaming paragraph with **emphasis** and 中文标点。\n", 1200)
-	colors := themePalette(nil)
+	colors := terminalPalette(false)
 	for _, streaming := range []bool{true, false} {
 		name := "completed"
 		if streaming {

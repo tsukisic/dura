@@ -5,19 +5,20 @@ import (
 
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/session"
+	"github.com/tsukisic/gopi/sdk"
+	"github.com/tsukisic/gopi/transcript"
 )
 
 // Queue reads or clears the pending steering and follow-up inputs in one
 // transaction. A paused task keeps the same queue after process restart.
-func (s *Session) Queue(ctx context.Context, clear bool) (session.Queue, error) {
-	var queue session.Queue
+func (s *Session) Queue(ctx context.Context, clear bool) (sdk.Queue, error) {
+	var queue sdk.Queue
 	err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
 		state, err := readState(tx)
 		if err != nil {
 			return err
 		}
-		queue = session.QueueText(state.Steer, state.FollowUp)
+		queue = sdk.QueueText(state.Steer, state.FollowUp)
 		if clear && (len(state.Steer) > 0 || len(state.FollowUp) > 0) {
 			state.Steer, state.FollowUp = nil, nil
 			return tx.PutDocument(stateDocument, state)
@@ -27,17 +28,32 @@ func (s *Session) Queue(ctx context.Context, clear bool) (session.Queue, error) 
 	return queue, err
 }
 
-func (s *Session) RecordBash(ctx context.Context, record session.BashRecord) error {
-	return s.editHistory(ctx, agent.EventMessageEnd, func(ctx context.Context, history *session.Session) error {
-		return history.RecordBash(ctx, record)
-	})
+func (s *Session) RecordBash(ctx context.Context, record transcript.BashRecord) (err error) {
+	op, _, err := s.begin(ctx, true)
+	if err != nil {
+		return err
+	}
+	end := agent.Event{Type: agent.EventMessageEnd}
+	defer func() { err = s.endOperation(op, end, err) }()
+
+	entry := transcript.BashEntry(record)
+	entry.Model = s.Model()
+	tree, err := s.historyTree(op.ctx)
+	if err != nil {
+		return err
+	}
+	end.EntryID, err = s.appendHistoryEntry(op.ctx, tree, entry)
+	if err == nil {
+		end.Message = entry.Message
+	}
+	return err
 }
 
 func (s *Session) CompactWithInstructions(ctx context.Context, keepLast int, instructions string) error {
-	return s.Compact(session.WithCompactionInstructions(ctx, instructions), keepLast)
+	return s.Compact(transcript.WithCompactionInstructions(ctx, instructions), keepLast)
 }
 
-func (s *Session) Controls() *session.Controls { return s.controls }
+func (s *Session) Controls() *sdk.Controls { return s.controls }
 
 // SteerMessage queues text and images for the next turn.
 func (s *Session) SteerMessage(message agent.Message) error { return s.enqueueMessage(message, true) }

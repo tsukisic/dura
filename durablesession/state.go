@@ -11,7 +11,7 @@ import (
 
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/session"
+	"github.com/tsukisic/gopi/transcript"
 )
 
 const (
@@ -71,11 +71,7 @@ func messageDocument(index int) durable.DocumentDefinition {
 	}
 }
 
-func messageEntry(message agent.Message) session.Entry {
-	return session.MessageEntry(message)
-}
-
-func appendEntry(tx *durable.Tx, state *persistedState, entry *session.Entry) error {
+func appendEntry(tx *durable.Tx, state *persistedState, entry *transcript.Entry) error {
 	if entry.ID == "" {
 		entry.ID = rand.Text()
 		entry.ParentID = state.head()
@@ -89,8 +85,8 @@ func appendEntry(tx *durable.Tx, state *persistedState, entry *session.Entry) er
 	return tx.PutDocument(stateDocument, state)
 }
 
-func restore(ctx context.Context, rt *durable.Runtime) ([]session.Entry, persistedState, error) {
-	var entries []session.Entry
+func restore(ctx context.Context, rt *durable.Runtime) ([]transcript.Entry, persistedState, error) {
+	var entries []transcript.Entry
 	var state persistedState
 	err := rt.Transaction(ctx, func(tx *durable.Tx) error {
 		var err error
@@ -102,8 +98,8 @@ func restore(ctx context.Context, rt *durable.Runtime) ([]session.Entry, persist
 
 // ReadTranscript reads the last committed history from a saved session,
 // including when the runtime is open. It leaves pending operations intact.
-func ReadTranscript(ctx context.Context, path string) ([]session.Entry, error) {
-	var entries []session.Entry
+func ReadTranscript(ctx context.Context, path string) ([]transcript.Entry, error) {
+	var entries []transcript.Entry
 	err := durable.ReadSnapshot(ctx, path, func(document func(durable.DocumentDefinition) (durable.Document, error)) error {
 		var err error
 		entries, _, err = readTranscript(document)
@@ -112,29 +108,91 @@ func ReadTranscript(ctx context.Context, path string) ([]session.Entry, error) {
 	if err != nil {
 		return nil, err
 	}
-	return entries, session.ValidateEntries(ctx, entries)
+	return entries, transcript.ValidateEntries(ctx, entries)
 }
 
-func readTranscript(document func(durable.DocumentDefinition) (durable.Document, error)) ([]session.Entry, persistedState, error) {
+// ReadSavedModel reads the selection from the active branch or, when
+// recovering a session, from its saved execution state.
+func ReadSavedModel(ctx context.Context, path string, recoverPending bool) (model string, err error) {
+	err = durable.ReadSnapshotWithTasks(ctx, path, func(document func(durable.DocumentDefinition) (durable.Document, error), getTask func(durable.TaskID) (durable.Task, error)) error {
+		entries, state, err := readTranscript(document)
+		if err != nil {
+			return err
+		}
+		if err := transcript.ValidateEntries(ctx, entries); err != nil {
+			return err
+		}
+		model = transcript.BranchModel(entries, state.head())
+		if !recoverPending {
+			return nil
+		}
+		if state.NextModel != "" {
+			model = state.NextModel
+		}
+		if model != "" || state.Active == 0 {
+			return nil
+		}
+		task, err := getTask(state.Active)
+		if err != nil || task.Status.Terminal() {
+			return err
+		}
+		model, err = pendingTaskModel(task)
+		return err
+	})
+	return model, err
+}
+
+func pendingTaskModel(task durable.Task) (string, error) {
+	switch task.Kind {
+	case generationKind:
+		// Prepare checkpoints store a boolean between turns. Other phases
+		// store either the request itself or a record containing the request.
+		if task.Phase != phasePrepare && len(task.Checkpoint) > 0 {
+			var checkpoint struct {
+				Model   string       `json:"model"`
+				Request requestState `json:"request"`
+			}
+			if err := json.Unmarshal(task.Checkpoint, &checkpoint); err != nil {
+				return "", fmt.Errorf("decode generation model checkpoint: %w", err)
+			}
+			if checkpoint.Request.Model != "" {
+				return checkpoint.Request.Model, nil
+			}
+			if checkpoint.Model != "" {
+				return checkpoint.Model, nil
+			}
+		}
+		start, err := readGenerationStart(task)
+		return start.Request.Model, err
+	case compactionKind:
+		var input compactionInput
+		err := json.Unmarshal(task.Input, &input)
+		return input.Model, err
+	default:
+		return "", nil
+	}
+}
+
+func readTranscript(document func(durable.DocumentDefinition) (durable.Document, error)) ([]transcript.Entry, persistedState, error) {
 	state, err := transcriptState(document)
 	if err != nil {
 		return nil, state, err
 	}
-	entries := make([]session.Entry, 0, state.Count)
+	entries := make([]transcript.Entry, 0, state.Count)
 	var previous string
 	for i := 1; i <= state.Count; i++ {
 		doc, err := document(messageDocument(i))
 		if err != nil {
 			return nil, state, fmt.Errorf("read transcript entry %d: %w", i, err)
 		}
-		var entry session.Entry
+		var entry transcript.Entry
 		if err := json.Unmarshal(doc.Value, &entry); err != nil {
 			return nil, state, fmt.Errorf("decode transcript entry %d: %w", i, err)
 		}
 		// Linear records stored the message without a tree node.
 		if entry.Type == "" && entry.ID == "" && entry.Message != nil {
 			entry.ID = strconv.Itoa(i)
-			entry.Type = session.EntryMessage
+			entry.Type = transcript.EntryMessage
 			entry.ParentID = previous
 		}
 		entries = append(entries, entry)

@@ -8,7 +8,7 @@ import (
 )
 
 // defaultCodingPrompt describes the configured coding tools. Other tools
-// publish their own request schemas, including dynamically discovered MCP tools.
+// publish their own request schemas.
 func defaultCodingPrompt(tools []agent.Tool) string {
 	var b strings.Builder
 	b.WriteString("You are a coding assistant running inside GoPi. Help the user inspect their project, run commands, and modify code.")

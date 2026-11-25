@@ -11,7 +11,6 @@ type skillSettings interface {
 	SkillAutocomplete() (enabled, projectOverride bool)
 	SetSkillAutocomplete(context.Context, bool) error
 	SkillConfig() []resources.ConfigResource
-	SetSkillEnabled(context.Context, resources.ConfigResource, bool) error
 }
 
 func (m *model) addSkillSettings(p *panel) {
@@ -49,11 +48,7 @@ func (m *model) showSkills(settings skillSettings, index int) {
 	}
 	for _, skill := range skills {
 		label := settingLabel(singleLine(skill.Name), skill.Enabled) + "  " + singleLine(skill.Path)
-		p.items = append(p.items, panelItem{label: label, action: func() tea.Cmd {
-			return m.changeSkillSetting(p, settings, func(ctx context.Context) error {
-				return settings.SetSkillEnabled(ctx, skill, !skill.Enabled)
-			})
-		}})
+		p.items = append(p.items, panelItem{label: label})
 	}
 	p.index = min(index, len(p.items)-1)
 	m.openPanel(p)

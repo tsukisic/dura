@@ -42,8 +42,8 @@ func TestRegistryRoutingAndThinking(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	models, err := registry.ResolveAll([]string{"sonnet", "local"})
-	if err != nil || len(models) != 2 || models[0].API != provider.AnthropicMessages || models[1].Thinking != provider.ThinkingHigh {
+	models, err := registry.ResolveAll([]string{"gpt", "local"})
+	if err != nil || len(models) != 2 || models[0].API != provider.OpenAIResponses || models[1].Thinking != provider.ThinkingHigh {
 		t.Fatalf("ResolveAll = %+v, %v", models, err)
 	}
 	if _, err := registry.Resolve("local:max"); err == nil {
@@ -91,5 +91,39 @@ func TestRetryStopsAtFirstBlock(t *testing.T) {
 				t.Fatalf("retry returned error %v after %d calls", err, calls.Load())
 			}
 		})
+	}
+}
+
+func TestModelRouteVersionIgnoresCredentialsAndHTTPClient(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "models.json")
+	load := func(config string) *provider.Registry {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(config), 0600); err != nil {
+			t.Fatal(err)
+		}
+		registry, err := provider.LoadRegistry(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return registry
+	}
+	t.Setenv("GOPI_VERSION_KEY", "key-from-env")
+	endpoint := load(`{"endpoints":{"local":{"baseUrl":"https://example.net/v1","apiKeyEnv":"GOPI_VERSION_KEY"}}}`)
+	explicit := load(`{"providers":{"local":{"baseUrl":"https://example.net/v1","api":"openai-responses","apiKey":"literal-key"}}}`)
+	selector := "local/same:off"
+	left, err := endpoint.Resolve(selector)
+	if err != nil {
+		t.Fatal(err)
+	}
+	right, err := explicit.Resolve(selector)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if left.Config().HTTPClient == nil || right.Config().HTTPClient != nil || left.Config().APIKey == right.Config().APIKey {
+		t.Fatal("fixture must resolve different credentials and clients")
+	}
+	a, b := endpoint.ModelRouteVersion(selector), explicit.ModelRouteVersion(selector)
+	if a == "" || a != b {
+		t.Fatalf("versions differ for identical route: %q, %q", a, b)
 	}
 }

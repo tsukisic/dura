@@ -52,6 +52,7 @@ type Event struct {
 	Source               string          `json:"source,omitempty"`
 	PollAt               int64           `json:"pollAt,omitempty"`
 	WillRetry            bool            `json:"willRetry,omitempty"`
+	Background           bool            `json:"background,omitempty"`
 	Aborted              bool            `json:"aborted,omitempty"`
 	FirstKeptEntryID     string          `json:"firstKeptEntryId,omitempty"`
 	TokensBefore         int             `json:"tokensBefore,omitempty"`

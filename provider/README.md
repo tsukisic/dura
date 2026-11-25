@@ -25,7 +25,7 @@ Load the personal configuration with `provider.LoadRegistry(provider.ModelConfig
 
 Set `apiKeyEnv` to the name of an environment variable when an endpoint requires a key, or set `apiKey` to a literal or a reference such as `$MY_MODEL_KEY`. Provider defaults can be overridden on an individual model.
 
-Set `supportsOpenAIGrammarTools` on an `openai-responses` provider or model when its endpoint and model support custom Lark tools. The default uses function tools with JSON arguments. For direct CLI endpoints, use `--openai-grammar-tools`. A tool declares its Lark grammar and names the JSON property that receives the source, so the same executor handles both forms.
+Use `endpoints` to name discoverable API roots and `defaultEndpoint` to select the default root. `provider.LoadDiscoveredRegistry` adds live model metadata to configured routes in memory. Pass a qualified selector such as `gateway/org/model` to address a model when discovery is unavailable. Set the endpoint's fallback `api` or declare model-specific protocol and limits under `providers` when offline execution requires them.
 
 `List()` returns the model catalog. `Resolve(selector)` accepts a qualified `provider/id`, a unique bare ID, or an alias, with an optional `:thinking` suffix. `ResolveAll(selectors)` preserves the caller's order. Each model exposes `Selector()`, `WithThinking(level)`, and `Config()`. The registry implements `agent.Provider`, so an existing session can switch provider or thinking level through its model selector.
 

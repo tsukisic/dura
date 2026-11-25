@@ -32,10 +32,10 @@ func (m *model) workingDirectory() string {
 	return ""
 }
 
-func (m *model) expandPrompt(text string) (string, bool) {
+func (m *model) expandSkill(text string) (string, bool) {
 	for _, commands := range m.commands {
-		if host, ok := commands.(interface{ ExpandPromptInput(string) (string, bool) }); ok {
-			if expanded, found := host.ExpandPromptInput(text); found {
+		if host, ok := commands.(interface{ ExpandSkillInput(string) (string, bool) }); ok {
+			if expanded, found := host.ExpandSkillInput(text); found {
 				return expanded, true
 			}
 		}
@@ -80,7 +80,7 @@ func (m *model) userMessage(draft string) (agent.Message, error) {
 			message.Content = attachments
 		}
 	}
-	text, _ = m.expandPrompt(text)
+	text, _ = m.expandSkill(text)
 	if strings.TrimSpace(text) != "" {
 		message.Content = append([]agent.Block{{Type: "text", Text: text}}, message.Content...)
 	}

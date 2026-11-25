@@ -4,6 +4,7 @@ import (
 	"slices"
 
 	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/gopi/transcript"
 )
 
 // Subscribe attaches a listener to the workspace across session switches.
@@ -33,28 +34,6 @@ func (w *Workspace) publish(event agent.Event) {
 	listeners := slices.Clone(w.listeners)
 	w.mu.Unlock()
 	for _, listener := range listeners {
-		listener.handle(cloneEvent(event))
+		listener.handle(transcript.CloneEvent(event))
 	}
-}
-
-func cloneEvent(event agent.Event) agent.Event {
-	if event.Block != nil {
-		block := *event.Block
-		block.Arguments = slices.Clone(block.Arguments)
-		event.Block = &block
-	}
-	if event.Message != nil {
-		message := *event.Message
-		message.Content = slices.Clone(message.Content)
-		for i := range message.Content {
-			block := &message.Content[i]
-			block.Arguments = slices.Clone(block.Arguments)
-		}
-		event.Message = &message
-	}
-	if event.Usage != nil {
-		usage := *event.Usage
-		event.Usage = &usage
-	}
-	return event
 }

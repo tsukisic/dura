@@ -9,21 +9,21 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/tsukisic/gopi/codingtools"
-	"github.com/tsukisic/gopi/session"
+	journal "github.com/tsukisic/gopi/transcript"
 )
 
 type bashRun struct {
 	command string
 	exclude bool
 	cancel  context.CancelFunc
-	result  *session.BashRecord
+	result  *journal.BashRecord
 
 	mu     sync.Mutex
 	tail   string
 	posted bool
 }
 
-type bashExited struct{ record session.BashRecord }
+type bashExited struct{ record journal.BashRecord }
 type bashDone struct{ err error }
 
 func (m *model) runBash(draft, command string, exclude bool) tea.Cmd {
@@ -35,18 +35,18 @@ func (m *model) runBash(draft, command string, exclude bool) tea.Cmd {
 		m.notice = "Enter a shell command after ! or !!"
 		return nil
 	}
-	var record func(context.Context, session.BashRecord) error
+	var record func(context.Context, journal.BashRecord) error
 	switch c := m.convo.(type) {
 	case interface {
 		Path() string
-		RecordBashFor(context.Context, string, session.BashRecord) error
+		RecordBashFor(context.Context, string, journal.BashRecord) error
 	}:
 		path := c.Path()
-		record = func(ctx context.Context, result session.BashRecord) error {
+		record = func(ctx context.Context, result journal.BashRecord) error {
 			return c.RecordBashFor(ctx, path, result)
 		}
 	case interface {
-		RecordBash(context.Context, session.BashRecord) error
+		RecordBash(context.Context, journal.BashRecord) error
 	}:
 		record = c.RecordBash
 	default:
@@ -67,7 +67,7 @@ func (m *model) runBash(draft, command string, exclude bool) tea.Cmd {
 			run.appendOutput(delta, m.inbox)
 		})
 		if err == nil {
-			entry := session.BashRecord{Command: command, ExcludeFromContext: exclude, BashResult: session.BashResult(result)}
+			entry := journal.BashRecord{Command: command, ExcludeFromContext: exclude, BashResult: journal.BashResult(result)}
 			m.inbox.post(bashExited{record: entry})
 			// Escape cancels the shell. Its partial output still belongs in history.
 			err = record(m.ctx, entry)
@@ -101,9 +101,9 @@ func (run *bashRun) render(m *model) []string {
 	run.mu.Lock()
 	tail := run.tail
 	run.mu.Unlock()
-	record := session.BashRecord{
+	record := journal.BashRecord{
 		Command: run.command, ExcludeFromContext: run.exclude,
-		BashResult: session.BashResult{Output: tail},
+		BashResult: journal.BashResult{Output: tail},
 	}
 	status := "Running"
 	if run.cancel == nil {
@@ -112,7 +112,7 @@ func (run *bashRun) render(m *model) []string {
 	return renderBash(record, status, m.width, m.tools, m.colors)
 }
 
-func renderBash(record session.BashRecord, status string, width int, expanded bool, colors palette) []string {
+func renderBash(record journal.BashRecord, status string, width int, expanded bool, colors palette) []string {
 	prefix := "!"
 	if record.ExcludeFromContext {
 		prefix = "!!"

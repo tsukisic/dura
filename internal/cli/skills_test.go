@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -16,7 +15,7 @@ import (
 	"github.com/tsukisic/gopi/resources"
 )
 
-func TestSkillAndPromptCLIRequestsAcrossEngines(t *testing.T) {
+func TestSkillCLIRequestsAcrossEngines(t *testing.T) {
 	root := t.TempDir()
 	home, cwd := filepath.Join(root, "gopi"), filepath.Join(root, "repo")
 	t.Setenv("HOME", filepath.Join(root, "personal"))
@@ -44,7 +43,6 @@ func TestSkillAndPromptCLIRequestsAcrossEngines(t *testing.T) {
 		"---\nname: personal\ndescription: Personal skill marker\n---\nPersonal skill body")
 	privateSkill := filepath.Join(home, "skills", "private", "SKILL.md")
 	write(privateSkill, "---\nname: private\ndescription: Private skill marker\ndisable-model-invocation: true\n---\nPrivate skill body")
-	write(filepath.Join(project, "prompts", "review.md"), `Review "$1".`)
 	t.Chdir(cwd)
 	in, err := os.Open(os.DevNull)
 	if err != nil {
@@ -84,7 +82,7 @@ func TestSkillAndPromptCLIRequestsAcrossEngines(t *testing.T) {
 				{"untrusted", "/skill:personal patch", "Personal skill body\n</skill>\n\npatch",
 					[]string{"--no-approve"}, []string{"Personal system marker", "Personal append marker", "Context marker", "Personal skill marker", "<cwd>"},
 					[]string{"Project system marker", "Project append marker", "Project skill marker", "Private skill marker"}},
-				{"trusted", `/review "sample patch"`, `Review "sample patch".`,
+				{"trusted", "/skill:project sample patch", "Project skill body\n</skill>\n\nsample patch",
 					[]string{"--approve"}, []string{"Project system marker", "Project append marker", "Context marker", "Project skill marker", "Personal skill marker"},
 					[]string{"Personal system marker", "Personal append marker", "Private skill marker"}},
 				{"cli", "/skill:private", "Private skill body\n</skill>",
@@ -95,7 +93,7 @@ func TestSkillAndPromptCLIRequestsAcrossEngines(t *testing.T) {
 					[]string{"Project system marker", "Context marker"}, []string{"<available_skills>"}},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
-					base := []string{"--engine", engine, "--mode", "text", "--no-session", "--no-mcp", "--offline",
+					base := []string{"--engine", engine, "--mode", "text", "--no-session", "--offline",
 						"--api", "openai-completions", "--base-url", server.URL + "/v1", "--model", "fixture", "--api-key", "fixture"}
 					if err := Run(t.Context(), append(append(base, tc.flags...), tc.input), in, out, io.Discard); err != nil {
 						t.Fatal(err)
@@ -143,42 +141,26 @@ func TestSkillSettingsPersistAndSeparateAutocomplete(t *testing.T) {
 	if err := os.WriteFile(skillPath, []byte("---\nname: sample\ndescription: Sample\n---\nRun sample"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	commands := &commandSet{}
-	commands.reload = func(_ context.Context) error {
-		var err error
-		commands.res, err = resources.Load(cwd, home, false)
-		return err
-	}
-	if err := commands.reload(t.Context()); err != nil {
+	res, err := resources.Load(cwd, home, false)
+	if err != nil {
 		t.Fatal(err)
 	}
+	commands := &commandSet{res: res}
 	if err := commands.SetSkillAutocomplete(t.Context(), false); err != nil {
 		t.Fatal(err)
 	}
 	if slices.Contains(commands.AutocompleteNames(), "skill:sample") || !slices.Contains(commands.Names(), "skill:sample") {
 		t.Fatal("disabled autocomplete should keep the skill callable")
 	}
-	if _, ok := commands.ExpandPromptInput("/skill:sample"); !ok {
+	if _, ok := commands.ExpandSkillInput("/skill:sample"); !ok {
 		t.Fatal("typing the skill command should still expand")
 	}
 	skills := commands.SkillConfig()
 	if len(skills) != 1 || !skills[0].Enabled || skills[0].Name != "sample" || skills[0].Path != skillPath {
 		t.Fatalf("unexpected skill catalog: %+v", skills)
 	}
-	if err := commands.SetSkillEnabled(t.Context(), skills[0], false); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := commands.ExpandPromptInput("/skill:sample"); ok || slices.Contains(commands.Names(), "skill:sample") || len(commands.res.Skills) != 0 {
-		t.Fatal("disabled skill was still loaded")
-	}
-	if err := commands.SetSkillEnabled(t.Context(), commands.SkillConfig()[0], true); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := commands.ExpandPromptInput("/skill:sample"); !ok {
-		t.Fatal("re-enabled skill did not load")
-	}
 	catalog, err := resources.Load(cwd, home, false)
 	if err != nil || catalog.SkillCommandsEnabled() || len(catalog.Skills) != 1 {
-		t.Fatalf("fresh resource snapshot does not reflect both saved settings: %+v, %v", catalog, err)
+		t.Fatalf("fresh resource snapshot does not preserve the autocomplete setting and loaded skill: %+v, %v", catalog, err)
 	}
 }

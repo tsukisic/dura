@@ -44,15 +44,11 @@ type model struct {
 	hostCancel             context.CancelFunc
 	bash                   *bashRun
 	colors                 palette
-	defaultColors          map[string]string
-	themes                 map[string]map[string]string
-	theme                  string
 	bindings               map[string]string
 	actions                map[string]string
 	completion             *completion
-	completing             *completionRun
 	autocompleteMaxVisible int
-	extensionUI            extensionUIState
+	dialogs                []*terminalDialog
 
 	editorRevision  uint64
 	editor          textarea.Model
@@ -60,6 +56,11 @@ type model struct {
 	viewport        viewport.Model
 	transcript      transcript
 	panel           *panel
+	sessionStatus   sdk.SessionStatus
+	statusRequest   uint64
+	sessionEpoch    uint64
+	selectionID     uint64
+	statusReady     bool
 	width           int
 	height          int
 	following       bool
@@ -67,7 +68,6 @@ type model struct {
 	tools           bool
 	selection       mouseSelection
 	lightBackground bool
-	resolvedColors  map[string]string
 	regularScreen   bool
 	navigation      transcriptNavigation
 	scrollback      regularScrollback
@@ -95,7 +95,7 @@ type model struct {
 
 func newModel(ctx context.Context, c sdk.Conversation, inbox *inbox, initial []agent.Message, commands []sdk.Commands) *model {
 	editor := textarea.New()
-	editor.Prompt = "❯ "
+	editor.Placeholder = "Message GoPi"
 	editor.Placeholder = "Message"
 	editor.ShowLineNumbers = false
 	editor.CharLimit = 0
@@ -128,7 +128,8 @@ func newModel(ctx context.Context, c sdk.Conversation, inbox *inbox, initial []a
 	m.loadInputHistory()
 	m.resize(80, 24)
 	m.loadPreferences()
-	m.loadConfig()
+	m.loadBindings()
+	m.applyPalette()
 	return m
 }
 
@@ -136,7 +137,7 @@ func (m *model) Init() tea.Cmd {
 	if m.regularScreen {
 		m.refresh()
 	}
-	return tea.Batch(m.inbox.wait(m.ctx), m.startInitial(), tea.RequestBackgroundColor)
+	return tea.Batch(m.inbox.wait(m.ctx), m.refreshSessionStatus(false), m.startInitial(), tea.RequestBackgroundColor)
 }
 
 func (m *model) Update(msg tea.Msg) (_ tea.Model, cmd tea.Cmd) {
@@ -167,12 +168,7 @@ func (m *model) Update(msg tea.Msg) (_ tea.Model, cmd tea.Cmd) {
 			return m, nil
 		}
 		m.lightBackground = light
-		m.applyTheme()
-		return m, m.scheduleExtensionRenders()
-	case mcpPanelTick:
-		if m.panel == msg.panel {
-			return m, msg.refresh()
-		}
+		m.applyPalette()
 		return m, nil
 	case activityTick:
 		m.clockPending = false
@@ -181,7 +177,7 @@ func (m *model) Update(msg tea.Msg) (_ tea.Model, cmd tea.Cmd) {
 		m.selection.reset()
 		m.scrollback.ready = true
 		m.resize(msg.Width, msg.Height)
-		return m, m.scheduleExtensionRenders()
+		return m, nil
 	case tea.KeyPressMsg:
 		switch m.actions[normalizeKey(msg.Keystroke())] {
 		case "app.clear", "app.message.copy":
@@ -190,28 +186,17 @@ func (m *model) Update(msg tea.Msg) (_ tea.Model, cmd tea.Cmd) {
 			}
 		}
 		m.selection.reset()
-		if dialog := m.extensionUI.current(); dialog != nil {
-			return m, tea.Batch(m.extensionKey(dialog, msg), m.drainExtensionEditorInput())
+		if dialog := m.currentDialog(); dialog != nil {
+			return m, m.dialogKey(dialog, msg)
 		}
 		if m.navigation.search != nil {
 			return m, m.searchTranscript(msg)
 		}
-		if m.pendingEditorInput(msg) {
-			return m, m.drainExtensionEditorInput()
-		}
-		revision := m.extensionUI.historyRevision
-		cmd := m.key(msg)
-		if revision != m.extensionUI.historyRevision {
-			cmd = tea.Batch(cmd, m.scheduleExtensionRenders())
-		}
-		return m, tea.Batch(cmd, m.drainExtensionEditorInput())
+		return m, m.key(msg)
 	case tea.PasteMsg:
 		m.selection.reset()
-		if m.navigation.search != nil && m.extensionUI.current() == nil {
+		if m.navigation.search != nil && m.currentDialog() == nil {
 			return m, m.searchTranscript(msg)
-		}
-		if m.pendingEditorInput(msg) {
-			return m, m.drainExtensionEditorInput()
 		}
 		return m, m.updateEditor(msg)
 	case tea.ModeReportMsg:
@@ -220,19 +205,35 @@ func (m *model) Update(msg tea.Msg) (_ tea.Model, cmd tea.Cmd) {
 		return m, m.handleMouse(msg)
 	case inboxBatch:
 		var cmds []tea.Cmd
+		var statuses []sessionStatusResult
+		var refreshStatus bool
 		for _, item := range msg {
 			switch item := item.(type) {
 			case agent.Event:
-				if item.Type == agent.EventBranchChanged && item.Error == "" {
+				switch {
+				case item.Type == agent.EventBranchChanged && item.Error == "":
+					m.sessionChanging()
 					m.scrollback.next = 0
+					refreshStatus = true
+				case (item.Type == agent.EventAgentEnd || item.Type == agent.EventCompactionEnd) && m.op.cancel == nil:
+					refreshStatus = true
 				}
 				m.event(item)
 			case operationDone:
 				m.finishOperation(item.err)
-			case mcpActionDone:
-				cmds = append(cmds, m.finishMCPAction(item))
+				refreshStatus = true
+				if p := m.panel; p != nil && p.title == "Tasks" && p.tasks != nil && !p.tasks.loading && !p.tasks.writing {
+					cmds = append(cmds, m.readTasks(p.tasks))
+				}
 			case hostDone:
 				m.hostResult(item)
+				refreshStatus = refreshStatus || changesSession(item.name)
+			case sessionStatusResult:
+				statuses = append(statuses, item)
+			case taskListResult:
+				m.applyTaskList(item)
+			case taskActionResult:
+				cmds = append(cmds, m.finishTaskAction(item))
 			case *bashRun:
 				item.mu.Lock()
 				item.posted = false
@@ -248,34 +249,22 @@ func (m *model) Update(msg tea.Msg) (_ tea.Model, cmd tea.Cmd) {
 					}
 				}
 				m.bash = nil
-			case extensionUIRequest:
-				cmds = append(cmds, m.extensionRequest(item.call))
-			case extensionUICanceled:
-				cmds = append(cmds, m.removeExtensionDialog(item.id))
-			case extensionAutocompleteReset:
-				cmds = append(cmds, m.removeAutocomplete(item.scope))
-			case extensionUIReset:
-				cmds = append(cmds, m.removeAutocomplete(item.scope))
-				cut := 0
-				for _, row := range m.transcript.rows[:m.scrollback.next] {
-					if row.extensionEntry != nil && row.scope == item.scope {
-						cut++
-					}
-				}
-				m.scrollback.next -= cut
-				cmds = append(cmds, m.resetExtensionScope(item.scope))
+			case dialogRequest:
+				cmds = append(cmds, m.openDialog(item.call))
+			case dialogCanceled:
+				cmds = append(cmds, m.removeDialog(item.id))
 			}
 		}
+		if refreshStatus {
+			cmds = append(cmds, m.refreshSessionStatus(false))
+		}
+		// A branch change later in the same batch must invalidate a status
+		// result before it can update the view or trigger Resume.
+		for _, status := range statuses {
+			cmds = append(cmds, m.applySessionStatus(status))
+		}
 		m.refresh()
-		return m, tea.Batch(append(cmds, m.inbox.wait(m.ctx), m.startInitial(), m.activityClock(), m.drainExtensionEditorInput(), m.scheduleExtensionRenders())...)
-	case extensionRenderTick:
-		return m, m.renderExtensions()
-	case completionDone:
-		m.finishAutocomplete(msg)
-	case extensionRenderDone:
-		return m, m.finishExtensionRenders(msg)
-	case extensionGestureDone:
-		return m, tea.Batch(tea.Sequence(m.finishExtensionGesture(msg), m.drainExtensionEditorInput()), m.scheduleExtensionRenders())
+		return m, tea.Batch(append(cmds, m.inbox.wait(m.ctx), m.startInitial(), m.activityClock())...)
 	case pastedClipboard:
 		return m, m.applyClipboard(msg)
 	case clipboardDone:
@@ -297,10 +286,23 @@ func (m *model) Update(msg tea.Msg) (_ tea.Model, cmd tea.Cmd) {
 
 func (m *model) event(ev agent.Event) {
 	switch ev.Type {
+	case agent.EventAgentStart, agent.EventAgentAttemptStart, agent.EventMessageStart,
+		agent.EventMessageDelta, agent.EventMessageEnd, agent.EventToolExecutionStart,
+		agent.EventToolExecutionDelta, agent.EventToolExecutionEnd:
+		m.sessionStatus.Progress = nil
+		m.transcript.recovery = nil
+		m.statusRequest++
+	}
+	switch ev.Type {
 	case agent.EventAgentStart:
+		m.sessionStatus.Parked = false
 		m.lastFailure = ""
 		m.workStarted = time.Now()
 		m.activity = "Working"
+	case agent.EventAgentAttemptStart:
+		if m.durableSession() {
+			m.transcript.assistant = nil
+		}
 	case agent.EventAutoRetryStart:
 		m.activity = fmt.Sprintf("Retry %d/%d", ev.Attempt, ev.MaxAttempts)
 		m.retryAt = time.Now().Add(time.Duration(ev.DelayMS) * time.Millisecond)
@@ -312,6 +314,9 @@ func (m *model) event(ev agent.Event) {
 		m.activity = "Waiting for model"
 	case agent.EventMessageStart:
 		if ev.Message != nil && ev.Message.Role == "assistant" {
+			if m.durableSession() {
+				m.transcript.assistant = nil
+			}
 			m.transcript.startAssistant(*ev.Message)
 		}
 	case agent.EventMessageDelta:
@@ -331,7 +336,7 @@ func (m *model) event(ev agent.Event) {
 			m.activity = "Running tool"
 		}
 	case agent.EventTurnEnd:
-		m.transcript.interruptAssistant()
+		m.interruptAssistant()
 		if ev.Usage != nil {
 			m.contextUsed = ev.Usage.Input + ev.Usage.CacheRead + ev.Usage.CacheWrite + ev.Usage.Output
 			m.usage.Input += ev.Usage.Input
@@ -340,12 +345,25 @@ func (m *model) event(ev agent.Event) {
 			m.usage.CacheWrite += ev.Usage.CacheWrite
 		}
 	case agent.EventAgentEnd:
-		m.transcript.interruptAssistant()
-		m.transcript.interruptTools()
+		m.interruptAssistant()
+		if !m.durableSession() && !parkedEvent(ev.Error) {
+			m.transcript.interruptTools()
+		}
 		m.restorePending()
-		m.endActivity(ev.Error, "")
+		switch {
+		case parkedEvent(ev.Error):
+			m.endActivity("", "")
+			m.markParked()
+		case m.canceling && m.durableSession():
+			// The typed operation result determines whether cancellation won.
+			m.endActivity("", "")
+		default:
+			m.endActivity(ev.Error, "")
+		}
 	case agent.EventCompactionStart:
-		m.activity = "Compacting"
+		if !ev.Background {
+			m.activity = "Compacting"
+		}
 	case agent.EventCompactionEnd:
 		if ev.Error == "" {
 			m.contextUsed = int64(ev.EstimatedTokensAfter)
@@ -353,7 +371,13 @@ func (m *model) event(ev agent.Event) {
 		if ev.Error == "" && ev.Message != nil {
 			m.transcript.appendMessage(ev.EntryID, *ev.Message, "Compaction")
 		}
-		m.endActivity(ev.Error, "Conversation compacted")
+		if ev.Background {
+			if ev.Error != "" && ev.Error != context.Canceled.Error() {
+				m.notice = ev.Error
+			}
+		} else {
+			m.endActivity(ev.Error, "Conversation compacted")
+		}
 	case agent.EventBranchChanged:
 		if ev.Error == "" {
 			m.loadHistory()
@@ -371,6 +395,7 @@ func (m *model) busy() bool {
 
 func (m *model) startOperation(name string, run func(context.Context) error) tea.Cmd {
 	ctx, cancel := context.WithCancel(m.ctx)
+	m.statusRequest++
 	m.lastFailure = ""
 	m.op = operationState{name: name, cancel: cancel}
 	m.notice = ""
@@ -388,18 +413,39 @@ func (m *model) finishOperation(err error) {
 		defer operation.whenDone(err)
 	}
 	m.activity = ""
+	m.workStarted, m.retryAt = time.Time{}, time.Time{}
 	wasCanceling := m.canceling
 	m.canceling = false
+	if (operation.name == "Resuming" || operation.name == abortRound) &&
+		(errors.Is(err, sdk.ErrSelectionChanged) || errors.Is(err, sdk.ErrGenerationChanged)) {
+		m.taskControlNotice(err)
+		return
+	}
 	if err != nil {
 		m.startupPaused = true
-		m.transcript.interruptAssistant()
-		m.transcript.interruptTools()
+		m.interruptAssistant()
+		if !m.durableSession() && !errors.Is(err, sdk.ErrSessionParked) {
+			m.transcript.interruptTools()
+		}
 		m.restorePending()
+		switch {
+		case errors.Is(err, sdk.ErrSessionParked):
+			m.markParked()
+			return
+		case wasCanceling && m.durableSession() && errors.Is(err, context.Canceled):
+			m.notice = "Stopped waiting"
+			return
+		case (operation.name == abortRound || operation.name == "Resuming") && m.taskControlNotice(err):
+			return
+		}
 		m.notice = errorNotice(err, wasCanceling)
 		if !errors.Is(err, context.Canceled) && m.notice != m.lastFailure {
 			m.showFailure("Error", m.notice)
 		}
 		return
+	}
+	if operation.name == abortRound {
+		m.notice = "Round aborted"
 	}
 	if operation.modelChange {
 		previous := m.currentModel
@@ -444,28 +490,29 @@ func (m *model) cancel() {
 		m.refresh()
 		return
 	}
-	if gesture := m.extensionUI.gesture; gesture != nil {
-		m.cancelExtensionGesture()
-		if gesture.action.Kind == "editor" {
-			gesture.scope.editorOff = true
-			m.applyExtensionEditor()
-		}
-	}
 	if m.hostCancel != nil {
 		m.hostCancel()
 	}
 	if m.canceling || !m.busy() {
 		return
 	}
+	if m.op.cancel == nil && m.hostCancel == nil && m.durableSession() {
+		m.notice = "Wait is owned by another caller"
+		return
+	}
 	m.canceling, m.startupPaused = true, true
 	if m.op.cancel != nil {
 		m.op.cancel()
+	} else if !m.durableSession() && m.hostCancel == nil {
+		m.convo.Abort()
 	}
-	m.convo.Abort()
 }
 
 func (m *model) startInitial() tea.Cmd {
-	if len(m.initial) == 0 || m.startupPaused || m.busy() || m.bash != nil {
+	if len(m.initial) == 0 || m.startupPaused || m.busy() || m.bash != nil || m.hostCancel != nil {
+		return nil
+	}
+	if _, ok := m.convo.(sdk.SessionStatusProvider); ok && !m.statusReady {
 		return nil
 	}
 	message := m.initial[0]
@@ -489,7 +536,19 @@ func (m *model) send(draft string, followUp bool) tea.Cmd {
 		m.notice = "Message is empty"
 		return nil
 	}
+	if m.hostCancel != nil && !m.statusReady {
+		m.notice = "Wait for the session switch before sending"
+		return nil
+	}
 	if !m.busy() {
+		if _, ok := m.convo.(sdk.SessionStatusProvider); ok && m.durableSession() && !m.statusReady {
+			m.notice = "Wait for session status before sending"
+			return nil
+		}
+		if m.durableSession() && m.sessionStatus.HasPending {
+			m.notice = "Use /resume or /tasks for pending work"
+			return nil
+		}
 		m.acceptInput(draft)
 		m.images = nil
 		return m.prompt(message)

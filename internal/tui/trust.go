@@ -131,7 +131,7 @@ func (m *startupTrustMenu) View() tea.View {
 		"Trust project folder?",
 		safeTrustPath(m.cwd),
 		"",
-		"Trust allows GoPi to load project settings and run project extensions and MCP servers.",
+		"Trust allows GoPi to load project settings.",
 		"",
 	}
 	for i, option := range m.options {

@@ -13,7 +13,8 @@ import (
 	"time"
 )
 
-const taskColumns = "id, coalesce(owner, 0), kind, version, input, status, phase, checkpoint, park, wake, result, error, held_status, cancel_requested, cancel_reason, background, restarts"
+const baseTaskColumns = "id, coalesce(owner, 0), kind, version, input, status, phase, checkpoint, park, wake, result, error, held_status"
+const taskColumns = baseTaskColumns + ", cancel_requested, cancel_reason, background, restarts"
 
 type storedTask struct {
 	Task

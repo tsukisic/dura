@@ -9,11 +9,12 @@ import (
 
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/durable"
+	"github.com/tsukisic/gopi/sdk"
 )
 
 // ErrSessionParked means the active generation has no runnable work. Signal a
 // tool or wait for its deadline, then call Resume to drive the generation.
-var ErrSessionParked = errors.New("durable session is parked")
+var ErrSessionParked = sdk.ErrSessionParked
 
 var ErrDurableToolRequiresSession = errors.New("tool requires a durable session")
 

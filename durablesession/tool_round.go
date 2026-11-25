@@ -10,7 +10,7 @@ import (
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/durable"
 	"github.com/tsukisic/gopi/sdk/durabletool"
-	"github.com/tsukisic/gopi/session"
+	"github.com/tsukisic/gopi/transcript"
 )
 
 const phaseToolTasks = "tool-tasks"
@@ -54,7 +54,7 @@ func (s *Session) finishToolTasks(ctx context.Context, task *durable.TaskContext
 	if err := json.Unmarshal(task.Task().Checkpoint, &turn); err != nil {
 		return err
 	}
-	var entries []session.Entry
+	var entries []transcript.Entry
 	err := task.Commit(ctx, func(tx *durable.Tx) error {
 		state, err := readState(tx)
 		if err != nil {
@@ -76,7 +76,7 @@ func (s *Session) finishToolTasks(ctx context.Context, task *durable.TaskContext
 			if receipt.Status == durable.Completed && receipt.Result.Control.Handoff != nil {
 				turn.Handoff = receipt.Result.Control.Handoff
 			}
-			entry := messageEntry(toolResultMessage(call.Block.ID, *receipt.Result))
+			entry := transcript.MessageEntry(toolResultMessage(call.Block.ID, *receipt.Result))
 			entry.ID = toolEntryID(turn.Request, index)
 			entry.ParentID = state.head()
 			entry.Time = s.rt.Now()
@@ -129,18 +129,18 @@ func roundToolReceipt(tx *durable.Tx, turn turnState, index int) (durabletool.To
 	}, nil
 }
 
-func appendHandoff(tx *durable.Tx, state *persistedState, text string, now time.Time) (session.Entry, error) {
-	entry := session.Entry{
-		ID: rand.Text(), ParentID: state.head(), Type: session.EntryBranch, Time: now,
-		Context: &session.BranchContext{},
+func appendHandoff(tx *durable.Tx, state *persistedState, text string, now time.Time) (transcript.Entry, error) {
+	entry := transcript.Entry{
+		ID: rand.Text(), ParentID: state.head(), Type: transcript.EntryBranch, Time: now,
+		Context: &transcript.BranchContext{},
 	}
 	if text != "" {
-		entry.Context.Messages = []session.ContextMessage{{EntryID: entry.ID, Message: textMessage("user", text)}}
+		entry.Context.Messages = []transcript.ContextMessage{{EntryID: entry.ID, Message: textMessage("user", text)}}
 	}
 	return entry, appendEntry(tx, state, &entry)
 }
 
-func (s *Session) publishHandoff(entry session.Entry) {
+func (s *Session) publishHandoff(entry transcript.Entry) {
 	s.mu.Lock()
 	s.entries = append(s.entries, entry)
 	s.messages = nil

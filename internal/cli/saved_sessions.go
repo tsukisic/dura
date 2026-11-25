@@ -129,9 +129,6 @@ func (c *commandSet) OpenSession(ctx context.Context, path string) error {
 	path = projectPath(cwd, path)
 	if path == c.session.Path() {
 		if c.session.HasPending() {
-			if c.resumeSession != nil {
-				return c.resumeSession(ctx)
-			}
 			return c.session.Resume(ctx)
 		}
 		return nil

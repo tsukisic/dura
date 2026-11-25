@@ -16,20 +16,18 @@ import (
 type transcript struct {
 	rows             []transcriptRow
 	seen             map[string]bool
-	toolCalls        map[string]transcriptToolCall
 	tools            map[string]*toolRun
 	assistant        *agent.Message
 	assistantVersion uint64
+	recovery         *sdk.SessionProgress
 }
 
 type transcriptRow struct {
-	id             string
-	scope          string
-	extensionEntry *sdk.UITranscriptEntry
-	message        agent.Message
-	title          string
-	tool           *toolRun
-	groupedCalls   []*toolRun
+	id           string
+	message      agent.Message
+	title        string
+	tool         *toolRun
+	groupedCalls bool
 }
 
 type toolRun struct {
@@ -41,23 +39,18 @@ type toolRun struct {
 	err         string
 	version     uint64
 	started     bool
+	declared    bool
 	arguments   json.RawMessage
 	args        toolArguments
 	preview     codingtools.ToolPreview
 	hasPreview  bool
-	callIndex   int
 	startedAt   time.Time
 	elapsed     time.Duration
 }
 
-type transcriptToolCall struct {
-	block agent.Block
-	run   *toolRun
-}
-
 func newTranscript() transcript {
 	return transcript{
-		seen: make(map[string]bool), toolCalls: make(map[string]transcriptToolCall), tools: make(map[string]*toolRun),
+		seen: make(map[string]bool), tools: make(map[string]*toolRun),
 	}
 }
 
@@ -86,7 +79,7 @@ func (t *transcript) delta(block agent.Block) {
 
 func (t *transcript) interruptAssistant() {
 	if t.assistant != nil && len(t.assistant.Content) > 0 {
-		t.appendMessage("", *t.assistant, "Assistant (partial)")
+		t.appendMessage("", *t.assistant, "Partial response")
 	}
 	t.assistant = nil
 }
@@ -98,7 +91,6 @@ func (t *transcript) interruptTools() {
 			tool.version++
 		}
 	}
-	clear(t.tools)
 }
 
 func (t *transcript) complete(id string, message agent.Message) bool {
@@ -135,13 +127,16 @@ func (t *transcript) appendMessage(id string, message agent.Message, title strin
 	t.markSeen(id)
 	index := len(t.rows)
 	t.rows = append(t.rows, transcriptRow{id: id, message: message, title: title})
-	for blockIndex, block := range message.Content {
+	for _, block := range message.Content {
 		if block.Type == "tool_call" && block.ID != "" {
-			t.toolCalls[block.ID] = transcriptToolCall{block: block}
-			delete(t.tools, block.ID)
+			if previous := t.tools[block.ID]; previous != nil && previous.declared {
+				// A different committed assistant entry can reuse a call ID.
+				delete(t.tools, block.ID)
+			}
 			tool := t.getTool(block.ID, block.Name)
-			tool.callIndex = blockIndex
-			t.rows[index].groupedCalls = append(t.rows[index].groupedCalls, tool)
+			tool.declared = true
+			tool.setArguments(block.Arguments)
+			t.rows[index].groupedCalls = true
 		}
 	}
 	return true
@@ -150,11 +145,7 @@ func (t *transcript) appendMessage(id string, message agent.Message, title strin
 func (t *transcript) getTool(id, name string) *toolRun {
 	tool := t.tools[id]
 	if tool == nil {
-		call := t.toolCalls[id]
-		tool = &toolRun{id: id, name: call.block.Name, status: "Running"}
-		tool.setArguments(call.block.Arguments)
-		call.run = tool
-		t.toolCalls[id] = call
+		tool = &toolRun{id: id, status: "Running"}
 		t.tools[id] = tool
 		t.rows = append(t.rows, transcriptRow{tool: tool})
 	}
@@ -179,10 +170,11 @@ func (t *transcript) toolEvent(ev agent.Event) {
 	switch ev.Type {
 	case agent.EventToolExecutionStart:
 		tool.started = true
+		tool.status = "Running"
+		tool.output = ""
 		tool.startedAt = time.Now()
 		tool.version++
 		if ev.Block != nil {
-			t.toolCalls[id] = transcriptToolCall{block: *ev.Block, run: tool}
 			tool.setArguments(ev.Block.Arguments)
 		}
 		if ev.Block != nil && tool.name == "" {

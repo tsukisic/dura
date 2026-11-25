@@ -24,7 +24,7 @@
 // Switch opens or creates a session with the workspace's current model, system
 // prompt, and tools. Existing subscribers stay attached and receive a branch
 // change event after the replacement is ready. Switch returns
-// session.ErrBusy while a conversation operation is running. Close cancels and
+// sdk.ErrBusy while a conversation operation is running. Close cancels and
 // waits for a running operation before releasing the selected session.
 //
 // Clone(ctx, newPath) copies the committed transcript tree to a new file.
@@ -33,6 +33,6 @@
 // compactions and return an error if the destination already exists. The
 // resulting session can be selected with Switch. Durable
 // tasks and tool receipts belong to their original session.
-// Set session.Config.AutoCompaction when opening either engine to configure
+// Set sdk.Config.AutoCompaction when opening either engine to configure
 // proactive compaction. The configuration follows subsequent workspace switches.
 package workspace

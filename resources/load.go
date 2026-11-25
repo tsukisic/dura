@@ -1,4 +1,4 @@
-// Package resources discovers GoPi configuration, context and package resources.
+// Package resources discovers GoPi configuration, context and local resources.
 package resources
 
 import (
@@ -23,19 +23,8 @@ type Skill struct {
 	DisableModelInvocation           bool
 }
 
-type Prompt struct {
-	Name, Description, ArgumentHint, Path, Content string
-}
-
-type Theme struct {
-	Name, Path string
-	Colors     map[string]json.RawMessage
-	Vars       map[string]json.RawMessage
-	Data       json.RawMessage
-}
-
 // Resources is a snapshot of the visible configuration. Diagnostics carry
-// individual file or package errors that did not prevent discovery.
+// individual file errors that did not prevent discovery.
 type Resources struct {
 	CWD, Home    string
 	Trusted      bool
@@ -43,23 +32,17 @@ type Resources struct {
 	AppendSystem string
 	Context      []ContextFile
 	Skills       []Skill
-	Prompts      []Prompt
-	Themes       []Theme
-	Extensions   []string
-	MCPPaths     []string
 	Settings     map[string]json.RawMessage
-	Packages     []Package
 	Diagnostics  []error
 
-	configResources                 []ConfigResource
-	userOverrides, projectOverrides resourceOverrides
-	configuredSkillFiles            map[string]bool
-	projectSettings                 map[string]json.RawMessage
-	loadOptions                     LoadOptions
+	configResources      []ConfigResource
+	configuredSkillFiles map[string]bool
+	projectSettings      map[string]json.RawMessage
+	loadOptions          LoadOptions
 }
 
 // Load inventories resources on disk. trusted is the caller's effective
-// project decision for this session. Package installation is explicit.
+// project decision for this session.
 func Load(cwd, home string, trusted bool) (*Resources, error) {
 	return LoadWithOptions(cwd, home, trusted, LoadOptions{})
 }
@@ -87,53 +70,32 @@ func LoadWithOptions(cwd, home string, trusted bool, options LoadOptions) (*Reso
 	if trusted && project != home {
 		dirs = append(dirs, project)
 	}
-	var packages []packageEntry
-	var settingsByScope []map[string]json.RawMessage
+	var userSettings map[string]json.RawMessage
 	for _, dir := range dirs {
 		projectScope := dir != home
 		settings, err := readSettings(dir)
 		result.diagnostic(err)
-		overrides, err := readResourceOverrides(settings)
-		result.diagnostic(err)
 		if projectScope {
-			result.projectOverrides = overrides
 			result.projectSettings = settings
 		} else {
-			result.userOverrides = overrides
+			userSettings = settings
 		}
-		settingsByScope = append(settingsByScope, settings)
 		for key, value := range settings {
-			if key != "packages" && key != resourceOverridesKey {
-				result.Settings[key] = value
-			}
+			result.Settings[key] = value
 		}
-		entries, err := configuredPackages(settings, dir, projectScope)
-		result.diagnostic(err)
-		packages = mergePackages(packages, entries)
 	}
 	if !options.NoContextFiles && !result.settingBool("noContextFiles", false) {
 		result.loadContext()
 	}
-	for i, dir := range dirs {
-		result.loadLocalSettings(dir, settingsByScope[i])
+	for _, dir := range dirs {
+		result.loadSystemFiles(dir)
 	}
 	if !options.NoSkills {
 		skillProjectDir := ""
 		if trusted && project != home {
 			skillProjectDir = project
 		}
-		result.loadSkills(settingsByScope[0], result.projectSettings, skillProjectDir)
-	}
-	for _, entry := range packages {
-		pkg, manifest, err := entry.resolve(home)
-		result.Packages = append(result.Packages, pkg)
-		if err != nil {
-			result.diagnostic(err)
-			continue
-		}
-		for _, item := range result.packageResources(entry, pkg, manifest) {
-			result.addConfiguredResource(item, false)
-		}
+		result.loadSkills(userSettings, result.projectSettings, skillProjectDir)
 	}
 	return result, nil
 }
@@ -204,19 +166,6 @@ func (r *Resources) assembleSystemPrompt(base, reader string) string {
 		sections = append(sections, "<cwd>\n"+filepath.ToSlash(r.CWD)+"\n</cwd>")
 	}
 	return strings.Join(sections, "\n\n")
-}
-
-// Theme returns the named theme, or the configured theme when name is empty.
-func (r *Resources) Theme(name string) (Theme, bool) {
-	if name == "" {
-		_ = json.Unmarshal(r.Settings["theme"], &name)
-	}
-	for _, theme := range r.Themes {
-		if theme.Name == name {
-			return theme, true
-		}
-	}
-	return Theme{}, false
 }
 
 func (r *Resources) loadContext() {
@@ -300,39 +249,13 @@ func linkedWorktreeScopes(cwd string) (main, worktree string) {
 	return "", ""
 }
 
-var resourceKinds = []string{"extensions", "skills", "prompts", "themes"}
-
-func (r *Resources) loadLocalSettings(dir string, settings map[string]json.RawMessage) {
+func (r *Resources) loadSystemFiles(dir string) {
 	for name, destination := range map[string]*string{"SYSTEM.md": &r.System, "APPEND_SYSTEM.md": &r.AppendSystem} {
 		path := filepath.Join(dir, name)
 		if data, err := readRegular(path); err == nil {
 			*destination = string(stripBOM(data))
 		} else if !errors.Is(err, os.ErrNotExist) {
 			r.diagnostic(err)
-		}
-	}
-	mcp := filepath.Join(dir, "mcp.json")
-	if info, err := os.Stat(mcp); err == nil && info.Mode().IsRegular() {
-		r.MCPPaths = append(r.MCPPaths, mcp)
-	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-		r.diagnostic(err)
-	}
-	for _, kind := range resourceKinds {
-		if kind == "skills" {
-			continue
-		}
-		r.discoverConfiguredPaths(kind, filepath.Join(dir, kind), false, true, dir != r.Home)
-		raw, ok := settings[kind]
-		if !ok {
-			continue
-		}
-		var paths []string
-		if err := json.Unmarshal(raw, &paths); err != nil {
-			r.diagnostic(fmt.Errorf("%s %s: %w", dir, kind, err))
-			continue
-		}
-		for _, path := range paths {
-			r.discoverConfiguredPaths(kind, absoluteFrom(dir, path), true, true, dir != r.Home)
 		}
 	}
 }

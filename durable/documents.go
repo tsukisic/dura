@@ -15,7 +15,6 @@ type DocumentDefinition struct {
 	Key     string
 	Version int
 	History DocumentHistory
-	Fork    DocumentForkMode
 	Migrate func(value json.RawMessage, fromVersion int) (any, error)
 }
 

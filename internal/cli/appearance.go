@@ -8,74 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/tsukisic/gopi/internal/preferences"
 	"github.com/tsukisic/gopi/resources"
 )
-
-func (c *commandSet) ThemeColors() map[string]string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	name := c.themeName()
-	if name == preferences.DefaultTheme {
-		return nil
-	}
-	theme, ok := c.res.Theme(name)
-	if !ok {
-		return nil
-	}
-	return resolvedColors(theme)
-}
-
-func (c *commandSet) themeName() string {
-	name := c.theme
-	if name == "" {
-		name = c.preferences.Theme
-	}
-	if name != preferences.DefaultTheme {
-		if theme, ok := c.res.Theme(name); ok {
-			return theme.Name
-		}
-	}
-	return preferences.DefaultTheme
-}
-
-func (c *commandSet) Themes() map[string]map[string]string {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	themes := make(map[string]map[string]string)
-	for _, t := range c.res.Themes {
-		themes[t.Name] = resolvedColors(t)
-	}
-	return themes
-}
-
-func resolvedColors(theme resources.Theme) map[string]string {
-	colors := make(map[string]string, len(theme.Colors))
-	for key, raw := range theme.Colors {
-		seen := make(map[string]bool)
-		for {
-			var color string
-			if err := json.Unmarshal(raw, &color); err != nil {
-				var index uint8
-				if json.Unmarshal(raw, &index) == nil {
-					colors[key] = fmt.Sprint(index)
-				}
-				break
-			}
-			v, ok := theme.Vars[color]
-			if !ok {
-				colors[key] = color
-				break
-			}
-			if seen[color] {
-				break
-			}
-			seen[color] = true
-			raw = v
-		}
-	}
-	return colors
-}
 
 func loadKeybindings(res *resources.Resources) (map[string]string, error) {
 	dirs := []string{res.Home}

@@ -4,37 +4,30 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/durable"
 	"github.com/tsukisic/gopi/durablesession"
-	"github.com/tsukisic/gopi/session"
+	"github.com/tsukisic/gopi/sdk"
+	"github.com/tsukisic/gopi/transcript"
 )
 
 const summarySystem = "You summarize conversation history for continuity."
 
 type compactionProvider struct {
 	stream func(context.Context, agent.Request) (agent.Reply, error)
-	before []agent.CompactionEvent
-	after  []agent.CompactionEvent
 }
 
 func (p *compactionProvider) Stream(ctx context.Context, r agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
 	return p.stream(ctx, r)
-}
-
-func (p *compactionProvider) BeforeCompaction(_ context.Context, event agent.CompactionEvent) (*agent.CompactionPatch, error) {
-	p.before = append(p.before, event)
-	return nil, nil
-}
-
-func (p *compactionProvider) AfterCompaction(event agent.CompactionEvent) {
-	p.after = append(p.after, event)
 }
 
 func compactionReply(text string) agent.Reply {
@@ -50,7 +43,7 @@ func (tool *compactionTool) Execute(context.Context, json.RawMessage, func(strin
 	return []agent.Block{{Type: "text", Text: "receipt"}}, nil
 }
 
-func openCompactionSession(t *testing.T, path string, config session.Config) *durablesession.Session {
+func openCompactionSession(t *testing.T, path string, config sdk.Config) *durablesession.Session {
 	t.Helper()
 	s, err := durablesession.Open(t.Context(), path, config)
 	if err != nil {
@@ -85,7 +78,7 @@ func TestCompactionRestoresPinnedRequest(t *testing.T) {
 				}
 				if reason == "overflow" && len(r.Messages) == 3 {
 					priorOverflow++
-					return agent.Reply{}, session.ErrContextOverflow
+					return agent.Reply{}, agent.ErrContextOverflow
 				}
 				finalRequests = append(finalRequests, r)
 				if reason == "threshold" && len(r.Messages) == 2 {
@@ -95,9 +88,9 @@ func TestCompactionRestoresPinnedRequest(t *testing.T) {
 				}
 				return compactionReply("answer"), nil
 			}}
-			config := session.Config{Model: "pinned-model", Provider: p, Tools: []agent.Tool{tool}}
+			config := sdk.Config{Model: "pinned-model", Provider: p, Tools: []agent.Tool{tool}}
 			if reason == "threshold" {
-				config.AutoCompaction = session.AutoCompactionConfig{ThresholdTokens: 1, KeepLast: 1}
+				config.AutoCompaction = sdk.AutoCompactionConfig{ThresholdTokens: 1, KeepLast: 1}
 			}
 			s := openCompactionSession(t, path, config)
 			if err := s.Prompt(ctx, "first"); err != nil {
@@ -117,19 +110,15 @@ func TestCompactionRestoresPinnedRequest(t *testing.T) {
 				}
 				err = s.CompactWithInstructions(runCtx, 2, "retain the outcome")
 			} else {
-				instructed := session.WithCompactionInstructions(runCtx, "retain the outcome")
+				instructed := transcript.WithCompactionInstructions(runCtx, "retain the outcome")
 				err = s.Prompt(instructed, "latest")
 			}
 			if !errors.Is(err, context.Canceled) || !s.HasPending() || len(summaryRequests) != 1 {
 				t.Fatalf("interrupted compaction returned %v, pending=%t, attempts=%d", err, s.HasPending(), len(summaryRequests))
 			}
 			tail := s.Head()
-			if len(p.before) != 1 || p.before[0].Reason != reason || p.before[0].CustomInstructions != "retain the outcome" {
-				t.Fatalf("selection hook saw %+v", p.before)
-			}
-			boundary := p.before[0].FirstKeptEntryID
-			if boundary == "" || slices.ContainsFunc(s.Entries(), func(e session.Entry) bool { return e.Type == session.EntryCompaction }) {
-				t.Fatalf("boundary=%q entries=%+v", boundary, s.Entries())
+			if slices.ContainsFunc(s.Entries(), func(e transcript.Entry) bool { return e.Type == transcript.EntryCompaction }) {
+				t.Fatalf("compaction committed before reopen: %+v", s.Entries())
 			}
 			if err := s.Close(); err != nil {
 				t.Fatal(err)
@@ -159,16 +148,27 @@ func TestCompactionRestoresPinnedRequest(t *testing.T) {
 					}
 				}
 			}
-			if err := rt.Close(); err != nil {
-				t.Fatal(err)
-			}
 			if taskID == 0 {
 				t.Fatalf("no persisted summarize phase in %+v", graph.Tasks)
 			}
+			saved, err := rt.GetTask(ctx, taskID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var checkpoint struct {
+				FirstKept string `json:"firstKept"`
+			}
+			if err := json.Unmarshal(saved.Checkpoint, &checkpoint); err != nil || checkpoint.FirstKept == "" {
+				t.Fatalf("invalid persisted compaction boundary: %s, %v", saved.Checkpoint, err)
+			}
+			boundary := checkpoint.FirstKept
+			if err := rt.Close(); err != nil {
+				t.Fatal(err)
+			}
 
 			config.Model = "current-model"
-			config.AutoCompaction = session.AutoCompactionConfig{KeepLast: 99}
-			config.Controls = session.NewControls(false)
+			config.AutoCompaction = sdk.AutoCompactionConfig{KeepLast: 99}
+			config.Controls = sdk.NewControls(false)
 			config.Controls.SetAutoCompaction(false)
 			s = openCompactionSession(t, path, config)
 			if !s.HasPending() {
@@ -178,8 +178,8 @@ func TestCompactionRestoresPinnedRequest(t *testing.T) {
 				t.Fatal(err)
 			}
 			if len(summaryRequests) != 2 || !reflect.DeepEqual(summaryRequests[0], summaryRequests[1]) ||
-				summaryRequests[1].Model != "pinned-model" || len(p.before) != 1 {
-				t.Fatalf("recovered requests=%+v, hooks=%+v", summaryRequests, p.before)
+				summaryRequests[1].Model != "pinned-model" {
+				t.Fatalf("recovered requests=%+v", summaryRequests)
 			}
 			for _, m := range summaryRequests[1].Messages {
 				for _, b := range m.Content {
@@ -191,17 +191,14 @@ func TestCompactionRestoresPinnedRequest(t *testing.T) {
 			if reason == "overflow" && priorOverflow != 1 {
 				t.Fatalf("overflowing request ran %d times", priorOverflow)
 			}
-			var summaries []session.Entry
+			var summaries []transcript.Entry
 			for _, entry := range s.Entries() {
-				if entry.Type == session.EntryCompaction {
+				if entry.Type == transcript.EntryCompaction {
 					summaries = append(summaries, entry)
 				}
 			}
 			if len(summaries) != 1 || summaries[0].ParentID != tail || summaries[0].Compaction.FirstKeptID != boundary {
 				t.Fatalf("committed summaries=%+v, tail=%q boundary=%q", summaries, tail, boundary)
-			}
-			if len(p.after) != 2 || !p.after[0].Cancelled || p.after[1].EntryID != summaries[0].ID {
-				t.Fatalf("compaction completion hooks=%+v", p.after)
 			}
 			if reason != "manual" {
 				r := finalRequests[1]
@@ -238,6 +235,57 @@ func TestCompactionRestoresPinnedRequest(t *testing.T) {
 	}
 }
 
+func TestCompactionSelectionSurvivesProcessCrash(t *testing.T) {
+	if path := os.Getenv("GOPI_COMPACTION_CRASH_DB"); path != "" {
+		cfg := sdk.Config{Model: "pinned", Provider: &compactionProvider{stream: func(_ context.Context, r agent.Request) (agent.Reply, error) {
+			if r.System == summarySystem {
+				// The first summary starts only after the cut is checkpointed.
+				os.Exit(crashExitCode)
+			}
+			return compactionReply("answer"), nil
+		}}}
+		s := openCompactionSession(t, path, cfg)
+		if err := s.Prompt(t.Context(), "question"); err != nil {
+			t.Fatal(err)
+		}
+		t.Fatalf("crash child returned from Compact: %v", s.CompactWithInstructions(t.Context(), 1, "remember the question"))
+	}
+
+	path := filepath.Join(t.TempDir(), "session.sqlite")
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	command := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestCompactionSelectionSurvivesProcessCrash$")
+	command.Env = append(os.Environ(), "GOPI_COMPACTION_CRASH_DB="+path)
+	output, err := command.CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != crashExitCode {
+		t.Fatalf("crash process = %v\n%s", err, output)
+	}
+	var requests int
+	cfg := sdk.Config{Model: "after reopen", Provider: &compactionProvider{stream: func(_ context.Context, r agent.Request) (agent.Reply, error) {
+		requests++
+		if r.System != summarySystem || r.Model != "pinned" || len(r.Messages) != 2 ||
+			r.Messages[0].Content[0].Text != "question" || !strings.Contains(r.Messages[1].Content[0].Text, "remember the question") {
+			t.Errorf("recovered summary request = %+v", r)
+		}
+		return compactionReply("recap"), nil
+	}}}
+	s := openCompactionSession(t, path, cfg)
+	tail := s.Head()
+	if !s.HasPending() || len(s.Entries()) != 2 {
+		t.Fatalf("reopened with pending=%t, entries=%+v", s.HasPending(), s.Entries())
+	}
+	if err := s.Resume(ctx); err != nil {
+		t.Fatal(err)
+	}
+	entries := s.Entries()
+	last := entries[len(entries)-1]
+	if requests != 1 || s.HasPending() || len(entries) != 3 || last.ParentID != tail ||
+		last.Compaction == nil || last.Compaction.FirstKeptID != tail {
+		t.Fatalf("resumed with %d requests, pending=%t, entries=%+v", requests, s.HasPending(), entries)
+	}
+}
+
 func TestCompactionFailureAndEmptySelection(t *testing.T) {
 	for _, reason := range []string{"manual", "threshold", "overflow"} {
 		t.Run(reason, func(t *testing.T) {
@@ -249,18 +297,18 @@ func TestCompactionFailureAndEmptySelection(t *testing.T) {
 				}
 				if reason == "overflow" && len(r.Messages) >= 3 {
 					overflows++
-					return agent.Reply{}, session.ErrContextOverflow
+					return agent.Reply{}, agent.ErrContextOverflow
 				}
 				return compactionReply("answer"), nil
 			}}
-			config := session.Config{Model: "test", Provider: p}
+			config := sdk.Config{Model: "test", Provider: p}
 			if reason == "threshold" {
-				config.AutoCompaction = session.AutoCompactionConfig{ThresholdTokens: 1, KeepLast: 1}
+				config.AutoCompaction = sdk.AutoCompactionConfig{ThresholdTokens: 1, KeepLast: 1}
 			}
 			path := filepath.Join(t.TempDir(), "session.sqlite")
 			s := openCompactionSession(t, path, config)
 			ctx := t.Context()
-			if err := s.Compact(ctx, 1); !errors.Is(err, session.ErrNothingToCompact) || s.HasPending() || summarizations != 0 {
+			if err := s.Compact(ctx, 1); !errors.Is(err, transcript.ErrNothingToCompact) || s.HasPending() || summarizations != 0 {
 				t.Fatalf("empty compaction returned %v, pending=%t, attempts=%d", err, s.HasPending(), summarizations)
 			}
 			if err := s.Prompt(ctx, "first"); err != nil {
@@ -280,12 +328,12 @@ func TestCompactionFailureAndEmptySelection(t *testing.T) {
 			} else if err == nil || !strings.Contains(err.Error(), "summary provider failed") {
 				t.Fatalf("compaction error=%v", err)
 			}
-			if reason == "overflow" && (overflows != 1 || !session.IsContextOverflow(err)) {
+			if reason == "overflow" && (overflows != 1 || !agent.IsContextOverflow(err)) {
 				t.Fatalf("overflow attempts=%d error=%v", overflows, err)
 			}
 			entries := s.Entries()
 			if s.HasPending() || summarizations != 1 || !reflect.DeepEqual(before, entries[:len(before)]) ||
-				slices.ContainsFunc(entries, func(e session.Entry) bool { return e.Type == session.EntryCompaction }) {
+				slices.ContainsFunc(entries, func(e transcript.Entry) bool { return e.Type == transcript.EntryCompaction }) {
 				t.Fatalf("pending=%t attempts=%d entries=%+v", s.HasPending(), summarizations, entries)
 			}
 			if err := s.Close(); err != nil {

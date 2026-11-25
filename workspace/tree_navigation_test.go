@@ -3,6 +3,7 @@ package workspace_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -11,8 +12,9 @@ import (
 	"time"
 
 	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/pisession"
+	"github.com/tsukisic/gopi/sdk"
 	"github.com/tsukisic/gopi/session"
+	"github.com/tsukisic/gopi/transcript"
 	"github.com/tsukisic/gopi/workspace"
 )
 
@@ -23,7 +25,7 @@ func TestNavigateTreeSummarizesAbandonedPath(t *testing.T) {
 			var request agent.Request
 			var responseErr error
 			var cancel context.CancelFunc
-			cfg := session.Config{Model: "fixture", Provider: providerFunc(func(_ context.Context, req agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
+			cfg := sdk.Config{Model: "fixture", Provider: providerFunc(func(_ context.Context, req agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
 				request = req
 				if cancel != nil {
 					cancel()
@@ -34,26 +36,20 @@ func TestNavigateTreeSummarizesAbandonedPath(t *testing.T) {
 			path := filepath.Join(dir, "source")
 			fixture := filepath.Join(dir, "fixture.jsonl")
 			stamp := time.Now().UTC()
-			message := func(id, parent, role, text string) session.Entry {
-				return session.Entry{ID: id, ParentID: parent, Time: stamp, Type: session.EntryMessage,
+			message := func(id, parent, role, text string) transcript.Entry {
+				return transcript.Entry{ID: id, ParentID: parent, Time: stamp, Type: transcript.EntryMessage,
 					Message: &agent.Message{Role: role, Content: []agent.Block{{Type: "text", Text: text}}}}
 			}
-			entries := []session.Entry{
+			entries := []transcript.Entry{
 				message("root", "", "user", "shared goal"),
 				message("common", "root", "assistant", "shared answer"),
 				message("target", "common", "user", "destination draft"),
 				message("left", "common", "user", "abandoned question"),
 				message("right", "left", "assistant", "abandoned answer"),
-				{ID: "compact", ParentID: "right", Time: stamp, Type: session.EntryCompaction,
-					Compaction: &session.Compaction{Summary: "previous recap"}},
+				{ID: "compact", ParentID: "right", Time: stamp, Type: transcript.EntryCompaction,
+					Compaction: &transcript.Compaction{Summary: "previous recap"}},
 			}
-			var archive bytes.Buffer
-			if err := pisession.Encode(&archive, pisession.Archive{ID: "fixture", CWD: dir, Timestamp: stamp, Entries: entries}); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(fixture, archive.Bytes(), 0600); err != nil {
-				t.Fatal(err)
-			}
+			writeNativeJournal(t, fixture, transcript.TranscriptMetadata{ID: "fixture", CWD: dir, Timestamp: stamp}, entries)
 			if err := workspace.ImportTranscript(ctx, fixture, path, engine, cfg); err != nil {
 				t.Fatal(err)
 			}
@@ -62,7 +58,7 @@ func TestNavigateTreeSummarizesAbandonedPath(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer w.Close()
-			options := session.TreeOptions{Summarize: true, Instructions: "focus on decisions"}
+			options := transcript.TreeOptions{Summarize: true, Instructions: "focus on decisions"}
 			responseErr = errors.New("model failed")
 			if _, err := w.NavigateTree(ctx, "target", options); !errors.Is(err, responseErr) || w.Head() != "compact" {
 				t.Fatalf("failed summary changed the head to %q, error %v", w.Head(), err)
@@ -96,23 +92,17 @@ func TestNavigateTreeSummarizesAbandonedPath(t *testing.T) {
 			saved := w.Entries()
 			tip := saved[len(saved)-1]
 			if len(saved) != len(entries)+1 || tip.ID != w.Head() || tip.ParentID != "common" ||
-				tip.Type != session.EntryBranchSummary || tip.BranchSummary.FromID != "compact" {
+				tip.Type != transcript.EntryBranchSummary || tip.BranchSummary.FromID != "compact" {
 				t.Fatalf("unexpected new tip: %+v", tip)
 			}
-			archive.Reset()
-			if err := pisession.Encode(&archive, pisession.Archive{ID: "fixture", CWD: dir, Timestamp: stamp, Entries: saved}); err != nil {
-				t.Fatal(err)
-			}
-			decoded, err := pisession.Decode(bytes.NewReader(archive.Bytes()))
+			writeNativeJournal(t, fixture, transcript.TranscriptMetadata{ID: "fixture", CWD: dir, Timestamp: stamp}, saved)
+			decoded, err := session.ReadEntries(ctx, fixture)
 			if err != nil {
 				t.Fatal(err)
 			}
-			last := decoded.Entries[len(decoded.Entries)-1]
+			last := decoded[len(decoded)-1]
 			if last.ParentID != "common" || last.BranchSummary == nil || *last.BranchSummary != *tip.BranchSummary {
 				t.Fatalf("round-trip tip = %+v", last)
-			}
-			if err := os.WriteFile(fixture, archive.Bytes(), 0600); err != nil {
-				t.Fatal(err)
 			}
 			importedPath := filepath.Join(dir, "round-trip")
 			if err := workspace.ImportTranscript(ctx, fixture, importedPath, engine, cfg); err != nil {
@@ -140,9 +130,26 @@ func TestNavigateTreeSummarizesAbandonedPath(t *testing.T) {
 				t.Fatalf("reopened head %q, context %v", reopened.Head(), messages)
 			}
 			request = agent.Request{}
-			if _, err := reopened.NavigateTree(ctx, "left", session.TreeOptions{}); err != nil || request.Model != "" {
+			if _, err := reopened.NavigateTree(ctx, "left", transcript.TreeOptions{}); err != nil || request.Model != "" {
 				t.Fatalf("navigation without a summary sent a model request or failed: %v", err)
 			}
 		})
+	}
+}
+
+func writeNativeJournal(t *testing.T, file string, metadata transcript.TranscriptMetadata, entries []transcript.Entry) {
+	t.Helper()
+	var journal bytes.Buffer
+	encoder := json.NewEncoder(&journal)
+	if err := transcript.EncodeTranscriptHeader(encoder, metadata); err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if err := encoder.Encode(entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(file, journal.Bytes(), 0600); err != nil {
+		t.Fatal(err)
 	}
 }

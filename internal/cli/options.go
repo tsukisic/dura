@@ -12,22 +12,15 @@ import (
 	"strings"
 
 	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/extensions"
-	"github.com/tsukisic/gopi/provider"
 )
 
 type options struct {
-	models           string
-	modelsExplicit   bool
-	modelPreferences modelPreferences
-	flagOverrides    extensions.FlagOverrides
-	sessionTrust     projectTrust
-	helpRequested    bool
+	sessionTrust projectTrust
 	resourceOptions
 	version                                                    bool
 	offline                                                    bool
 	tuiMode                                                    string
-	tuiModeExplicit, themeExplicit                             bool
+	tuiModeExplicit                                            bool
 	engineExplicit                                             bool // selected by the executable name or --engine
 	sourceFork, sessionName                                    string
 	compactTokens, keepMessages                                int
@@ -39,8 +32,7 @@ type options struct {
 	excludeTools                                               string
 	mode, engine, api, endpoint, model, session, system, tools string
 	print, ephemeral, deepSeekThinking                         bool
-	openAIGrammarTools                                         bool
-	latest, resume, noTools, noMCP, noExtensions               bool
+	latest, resume, noTools                                    bool
 	sessionID, sessionDir, exportPath, trust                   string
 	args                                                       []string
 }
@@ -54,7 +46,6 @@ func newOptionsFlagSet(o *options, stderr io.Writer) *flag.FlagSet {
 		o.engine = "session"
 	}
 	o.resourceFlags(f)
-	f.StringVar(&o.models, "models", "", "comma-separated models to cycle in this session")
 	f.StringVar(&o.sourceFork, "fork", "", "start a new session from a saved transcript")
 	f.StringVar(&o.sessionName, "name", "", "display name for this session")
 	f.IntVar(&o.compactTokens, "compact-at", 0, "override the model's automatic compaction threshold in input tokens (0 disables proactive compaction)")
@@ -63,11 +54,11 @@ func newOptionsFlagSet(o *options, stderr io.Writer) *flag.FlagSet {
 	f.StringVar(&o.providerName, "provider", "", "provider name from models.json")
 	f.StringVar(&o.apiKey, "api-key", "", "API key override")
 	f.BoolVar(&o.listModels, "list-models", false, "list registered models and exit")
-	f.StringVar(&o.mode, "mode", "auto", "auto, tui, text, json or rpc")
+	f.StringVar(&o.mode, "mode", "auto", "auto, tui, text or json")
 	f.StringVar(&o.tuiMode, "tui-mode", "", "terminal display: fullscreen or regular")
 	f.BoolVar(&o.offline, "offline", offlineEnv(), "skip automatic network activity")
 	f.StringVar(&o.engine, "engine", o.engine, "session or durable")
-	f.StringVar(&o.api, "api", os.Getenv("GOPI_API"), "openai-responses, openai-completions or anthropic-messages")
+	f.StringVar(&o.api, "api", os.Getenv("GOPI_API"), "openai-responses or openai-completions")
 	f.StringVar(&o.endpoint, "base-url", os.Getenv("GOPI_BASE_URL"), "model API base URL")
 	f.StringVar(&o.model, "model", os.Getenv("GOPI_MODEL"), "model ID sent to the provider")
 	f.StringVar(&o.session, "session", "", "open a session by path or ID prefix")
@@ -79,7 +70,6 @@ func newOptionsFlagSet(o *options, stderr io.Writer) *flag.FlagSet {
 	f.BoolVar(&o.ephemeral, "no-session", false, "use an ephemeral session")
 	f.BoolVar(&o.print, "print", false, "print the final reply")
 	f.BoolVar(&o.print, "p", false, "print the final reply")
-	f.BoolVar(&o.openAIGrammarTools, "openai-grammar-tools", false, "enable native grammar tools on the direct OpenAI Responses endpoint")
 	f.BoolVar(&o.deepSeekThinking, "deepseek-thinking", false, "enable DeepSeek thinking with Chat Completions")
 	f.BoolVar(&o.latest, "continue", false, "continue the most recent session in this directory")
 	f.BoolVar(&o.latest, "c", false, "continue the most recent session")
@@ -90,37 +80,27 @@ func newOptionsFlagSet(o *options, stderr io.Writer) *flag.FlagSet {
 	f.StringVar(&o.exportPath, "export", "", "export a saved session to HTML or JSONL and exit")
 	f.StringVar(&o.trust, "trust", "", "save the project trust decision (yes or no)")
 	f.BoolVar(&o.noTools, "no-tools", false, "disable all tool calls")
-	f.BoolVar(&o.noMCP, "no-mcp", false, "disable MCP servers")
-	f.BoolVar(&o.noExtensions, "no-extensions", false, "disable executable extensions")
 	f.BoolVar(&o.version, "version", false, "print build version")
 	f.BoolVar(&o.version, "v", false, "print build version")
 	f.Usage = func() {
 		fmt.Fprintln(stderr, "Usage: gopi [options] [@file ...] [prompt ...]")
-		fmt.Fprintln(stderr, "       gopi install|remove SOURCE [--local]")
-		fmt.Fprintln(stderr, "       gopi list | config [--local]")
 		fmt.Fprintln(stderr, "      ", connectUsage)
-		fmt.Fprintln(stderr, "       gopi update [--extensions | --models | --self | --all | SOURCE]")
-		fmt.Fprintln(stderr, "       gopi mcp add|remove|list|enable|disable|exposure|login|logout")
-		fmt.Fprintln(stderr, "      ", importDurableUsage)
 		f.PrintDefaults()
 	}
 	return f
 }
 
-func parseOptions(args []string, stderr io.Writer, specs []extensions.Flag, launchEngine string) (options, error) {
+func parseOptions(args []string, stderr io.Writer, launchEngine string) (options, error) {
 	o := options{engine: launchEngine, engineExplicit: launchEngine != ""}
 	f := newOptionsFlagSet(&o, stderr)
-	if err := addExtensionFlags(f, specs, stderr); err != nil {
-		return o, err
-	}
-	flags, operands := splitArguments(f, args, false)
-	if err := validateExtensionFlagSyntax(f, flags, specs); err != nil {
-		return o, err
-	}
+	flags, operands := splitArguments(f, args)
 	if err := f.Parse(flags); err != nil {
 		return o, err
 	}
 	o.args = operands
+	if o.apiKey == "" {
+		o.apiKey = os.Getenv("GOPI_API_KEY")
+	}
 	f.Visit(func(opt *flag.Flag) {
 		if opt.Name == "compact-at" {
 			o.compactTokensExplicit = true
@@ -128,30 +108,23 @@ func parseOptions(args []string, stderr io.Writer, specs []extensions.Flag, laun
 		if opt.Name == "tui-mode" {
 			o.tuiModeExplicit = true
 		}
-		if opt.Name == "use-theme" {
-			o.themeExplicit = true
-		}
 		if opt.Name == "engine" {
 			o.engineExplicit = true
-		}
-		if opt.Name == "models" {
-			o.modelsExplicit = true
 		}
 		if opt.Name == "tools" || opt.Name == "t" {
 			o.toolsExplicit = true
 		}
 	})
-	o.flagOverrides = extensionFlagOverrides(f, specs)
 	if o.print {
 		if o.mode == "auto" {
 			o.mode = "text"
 		}
-		if o.mode == "tui" || o.mode == "rpc" {
+		if o.mode == "tui" {
 			return o, errors.New("--print conflicts with --mode " + o.mode)
 		}
 	}
 	switch o.mode {
-	case "auto", "text", "json", "rpc", "tui":
+	case "auto", "text", "json", "tui":
 	default:
 		return o, fmt.Errorf("unknown mode %q", o.mode)
 	}
@@ -192,9 +165,6 @@ func parseOptions(args []string, stderr io.Writer, specs []extensions.Flag, laun
 	if o.trust != "" && o.trust != "yes" && o.trust != "no" {
 		return o, errors.New("--trust expects yes or no")
 	}
-	if o.mode == "rpc" && len(o.args) > 0 {
-		return o, errors.New("RPC reads commands from stdin")
-	}
 	if o.noTools {
 		o.tools = ""
 	}
@@ -210,53 +180,6 @@ func offlineEnv() bool {
 	}
 }
 
-func (o options) explicitEndpoint() bool {
-	return o.endpoint != "" || o.api != "" || o.deepSeekThinking || o.apiKey != "" || os.Getenv("GOPI_API_KEY") != ""
-}
-
-func (o options) providerConfig() (provider.Config, string, error) {
-	api := provider.API(o.api)
-	if api == "" {
-		api = provider.OpenAIResponses
-	}
-	model := o.model
-	key := os.Getenv("GOPI_API_KEY")
-	if o.endpoint == "" {
-		switch api {
-		case provider.AnthropicMessages:
-			if key == "" {
-				key = os.Getenv("ANTHROPIC_API_KEY")
-			}
-			if model == "" {
-				model = "claude-opus-5-5"
-			}
-		case provider.OpenAIResponses, provider.OpenAIChatCompletions:
-			if o.deepSeekThinking {
-				if key == "" {
-					key = os.Getenv("DEEPSEEK_API_KEY")
-				}
-				if model == "" {
-					model = "deepseek-flash"
-				}
-			} else {
-				if key == "" {
-					key = os.Getenv("OPENAI_API_KEY")
-				}
-				if model == "" {
-					model = "gpt-6.2-sol"
-				}
-			}
-		}
-	}
-	if strings.TrimSpace(model) == "" {
-		return provider.Config{}, "", errors.New("set --model or GOPI_MODEL for this endpoint")
-	}
-	return provider.Config{
-		API: api, BaseURL: o.endpoint, APIKey: key, DeepSeekThinking: o.deepSeekThinking,
-		SupportsOpenAIGrammarTools: o.openAIGrammarTools,
-	}, model, nil
-}
-
 func agentHome() (string, error) {
 	if dir := os.Getenv("GOPI_HOME"); dir != "" {
 		return filepath.Abs(dir)
@@ -266,4 +189,53 @@ func agentHome() (string, error) {
 		return "", err
 	}
 	return filepath.Join(home, ".gopi"), nil
+}
+
+func splitOption(arg string) (name string, inline bool) {
+	if arg == "-" || arg == "--" || !strings.HasPrefix(arg, "-") {
+		return "", false
+	}
+	name, _, inline = strings.Cut(strings.TrimPrefix(strings.TrimPrefix(arg, "-"), "-"), "=")
+	return name, inline
+}
+
+func boolOption(f *flag.Flag) bool {
+	b, ok := f.Value.(interface{ IsBoolFlag() bool })
+	return ok && b.IsBoolFlag()
+}
+
+// splitArguments keeps command-owned arguments and everything after -- literal.
+func splitArguments(f *flag.FlagSet, args []string) (flags, operands []string) {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			operands = append(operands, args[i+1:]...)
+			break
+		}
+		name, inline := splitOption(arg)
+		if name == "" {
+			operands = append(operands, arg)
+			continue
+		}
+		flags = append(flags, arg)
+		if inline || i+1 == len(args) {
+			continue
+		}
+		opt := f.Lookup(name)
+		if opt != nil && !boolOption(opt) {
+			i++
+			flags = append(flags, args[i])
+		}
+	}
+	return flags, operands
+}
+func (o options) frontendMode(in, out *os.File) string {
+	mode := o.mode
+	if mode == "auto" || (mode == "text" && !o.print) {
+		if !o.print && isTerminal(in) && isTerminal(out) {
+			return "tui"
+		}
+		return "text"
+	}
+	return mode
 }

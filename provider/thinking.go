@@ -27,13 +27,3 @@ func (c Config) deepSeekEffort() string {
 		return "high"
 	}
 }
-
-func (c Config) anthropicEffort() string {
-	if c.ReasoningEffort != "" {
-		return c.ReasoningEffort
-	}
-	if c.Thinking == ThinkingMinimal {
-		return "low"
-	}
-	return string(c.Thinking)
-}

@@ -8,10 +8,13 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/durable"
+	"github.com/tsukisic/gopi/sdk"
 	"github.com/tsukisic/gopi/session"
+	"github.com/tsukisic/gopi/transcript"
 )
 
 type historyProvider func(context.Context, agent.Request, func(agent.Block) error) (agent.Reply, error)
@@ -42,7 +45,7 @@ func TestLegacyLinearHistoryForkAndCompactReopen(t *testing.T) {
 	legacy := []agent.Message{textMessage("user", "old question"), textMessage("assistant", "old answer")}
 	seedLinearHistory(t, ctx, path, legacy)
 	var requests []agent.Request
-	config := session.Config{Model: "test", Provider: historyProvider(func(_ context.Context, r agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
+	config := sdk.Config{Model: "test", Provider: historyProvider(func(_ context.Context, r agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
 		requests = append(requests, r)
 		if r.System == "You summarize conversation history for continuity." {
 			return historyReply("old question summarized"), nil
@@ -103,7 +106,7 @@ func TestLegacyLinearHistoryForkAndCompactReopen(t *testing.T) {
 	compacted := s.Head()
 	entries = s.Entries()
 	entry := entries[len(entries)-1]
-	if entry.Type != session.EntryCompaction || entry.ParentID != branchTip || entry.Compaction.FirstKeptID != entries[3].ID {
+	if entry.Type != transcript.EntryCompaction || entry.ParentID != branchTip || entry.Compaction.FirstKeptID != entries[3].ID {
 		t.Fatalf("compaction entry = %+v, compaction = %+v", entry, entry.Compaction)
 	}
 	if err := s.Close(); err != nil {
@@ -127,6 +130,117 @@ func TestLegacyLinearHistoryForkAndCompactReopen(t *testing.T) {
 	}
 	if !reflect.DeepEqual(s.Messages(), legacy) {
 		t.Fatalf("restored sibling context = %+v, want %+v", s.Messages(), legacy)
+	}
+}
+
+func TestSQLiteHistoryEditsPublishCommittedProjection(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "session.sqlite")
+	cfg := sdk.Config{Model: "default", Provider: historyProvider(func(_ context.Context, r agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
+		if r.Model != "new" || len(r.Tools) != 0 {
+			t.Fatalf("summary request = %+v", r)
+		}
+		return agent.Reply{StopReason: "deferred", Deferred: &agent.DeferredResponse{
+			PollAfter: time.Nanosecond,
+			Poll: func(context.Context, func(agent.Block) error) (agent.Reply, error) {
+				return historyReply("recap"), nil
+			},
+		}}, nil
+	})}
+	root := transcript.MessageEntry(textMessage("user", "question"))
+	root.ID, root.Model = "root", "old"
+	draft := transcript.MessageEntry(textMessage("user", "edit me"))
+	draft.ID, draft.ParentID = "draft", root.ID
+	answer := transcript.MessageEntry(textMessage("assistant", "answer"))
+	answer.ID, answer.ParentID, answer.Model = "answer", root.ID, "new"
+	if err := SeedTranscript(ctx, path, cfg, []transcript.Entry{root, draft, answer}); err != nil {
+		t.Fatal(err)
+	}
+	s := openHistoryTest(t, path, cfg)
+	var events []agent.EventType
+	s.Subscribe(func(event agent.Event) {
+		events = append(events, event.Type)
+		if event.Type == agent.EventDeferredPoll {
+			return
+		}
+		saved, err := ReadTranscript(ctx, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tip := saved[len(saved)-1]
+		if s.Busy() || tip.ID != s.Head() || tip.ID != event.EntryID || tip.Time.IsZero() || event.Error != "" {
+			t.Fatalf("event %+v, persisted tip %+v, cached head %q, busy %t", event, tip, s.Head(), s.Busy())
+		}
+		tree, err := transcript.NewTree(ctx, saved)
+		if err != nil || !reflect.DeepEqual(tree.Messages(), s.Messages()) || tree.Model() != s.Model() {
+			t.Fatalf("invalid cached projection after %q: %v", event.Type, err)
+		}
+		if event.Type == agent.EventMessageEnd && !reflect.DeepEqual(event.Message, tip.Message) {
+			t.Fatalf("message event %+v differs from persisted message %+v", event.Message, tip.Message)
+		}
+	})
+	if err := s.RecordBash(ctx, transcript.BashRecord{Command: "pwd", BashResult: transcript.BashResult{Output: "/example"}}); err != nil {
+		t.Fatal(err)
+	}
+	bashHead := s.Head()
+	if got := historyTexts(s.Messages()); !reflect.DeepEqual(got, []string{"user:question", "assistant:answer", "user:Ran `pwd`\n/example"}) {
+		t.Fatalf("bash projection = %v", got)
+	}
+	if got, err := s.NavigateTree(ctx, draft.ID, transcript.TreeOptions{Summarize: true}); err != nil || got != "edit me" || s.Model() != "old" {
+		t.Fatalf("navigate draft %q, model %q, error %v", got, s.Model(), err)
+	}
+	entries := s.Entries()
+	branch := entries[len(entries)-1]
+	if branch.ParentID != root.ID || branch.BranchSummary == nil || branch.BranchSummary.FromID != bashHead {
+		t.Fatalf("summary branch = %+v", branch)
+	}
+	if err := s.Fork(ctx, answer.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := historyTexts(s.Messages()); !reflect.DeepEqual(got, []string{"user:question", "assistant:answer"}) || s.Model() != "new" {
+		t.Fatalf("fork projection = %v, model = %q", got, s.Model())
+	}
+	want := []agent.EventType{agent.EventMessageEnd, agent.EventDeferredPoll, agent.EventBranchChanged, agent.EventBranchChanged}
+	if !reflect.DeepEqual(events, want) {
+		t.Fatalf("history events = %v, want %v", events, want)
+	}
+}
+
+func TestNavigateTreeRejectsChangedSQLiteHead(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "session.sqlite")
+	var s *Session
+	cfg := sdk.Config{Model: "fixture", Provider: historyProvider(func(ctx context.Context, _ agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
+		err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
+			state, err := readState(tx)
+			if err != nil {
+				return err
+			}
+			entry := transcript.ForkEntry("")
+			entry.ID, entry.Time = "other-head", time.Now().UTC()
+			state.NextModel = "queued"
+			return appendEntry(tx, &state, &entry)
+		})
+		return historyReply("stale summary"), err
+	})}
+	message := transcript.MessageEntry(textMessage("user", "abandoned"))
+	message.ID = "initial-head"
+	if err := SeedTranscript(ctx, path, cfg, []transcript.Entry{message}); err != nil {
+		t.Fatal(err)
+	}
+	s = openHistoryTest(t, path, cfg)
+	var event agent.Event
+	s.Subscribe(func(got agent.Event) { event = got })
+	_, err := s.NavigateTree(ctx, "", transcript.TreeOptions{Summarize: true})
+	if !errors.Is(err, transcript.ErrStoreConflict) || s.Head() != message.ID || len(s.Entries()) != 1 {
+		t.Fatalf("stale navigate returned %v with cached head %q", err, s.Head())
+	}
+	if event.Type != agent.EventBranchChanged || event.EntryID != "" || event.Error != err.Error() {
+		t.Fatalf("stale branch event = %+v", event)
+	}
+	state, err := s.readTaskState(ctx)
+	if err != nil || state.head() != "other-head" || state.Count != 2 || state.NextModel != "queued" {
+		t.Fatalf("SQLite state after conflict = %+v, error = %v", state, err)
 	}
 }
 
@@ -157,7 +271,7 @@ func seedLinearHistory(t *testing.T, ctx context.Context, path string, messages 
 	}
 }
 
-func openHistoryTest(t *testing.T, path string, config session.Config) *Session {
+func openHistoryTest(t *testing.T, path string, config sdk.Config) *Session {
 	t.Helper()
 	s, err := Open(t.Context(), path, config)
 	if err != nil {
@@ -184,7 +298,7 @@ func TestForkInsideToolTurnPreservesModelProtocol(t *testing.T) {
 	ctx := t.Context()
 	tool := &historyTool{}
 	var requests []agent.Request
-	config := session.Config{
+	config := sdk.Config{
 		Model: "test",
 		Tools: []agent.Tool{tool},
 		Provider: historyProvider(func(_ context.Context, r agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
@@ -233,7 +347,7 @@ func TestConversationConfigurationAppliesToNextRequest(t *testing.T) {
 		t.Run(engine, func(t *testing.T) {
 			var requests []agent.Request
 			var conversation configurableConversation
-			cfg := session.Config{Model: "first", System: "old instructions", Provider: historyProvider(
+			cfg := sdk.Config{Model: "first", System: "old instructions", Provider: historyProvider(
 				func(_ context.Context, r agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
 					requests = append(requests, r)
 					if len(requests) == 1 {
@@ -278,7 +392,7 @@ func TestReopenKeepsCheckpointModelAndLaterSelection(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	requests := make(chan string, 3)
-	cfg := session.Config{
+	cfg := sdk.Config{
 		Model: "first:high",
 		Provider: historyProvider(func(ctx context.Context, req agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
 			requests <- req.Model
@@ -318,7 +432,7 @@ func TestReopenKeepsCheckpointModelAndLaterSelection(t *testing.T) {
 	if got := <-requests; got != "first:high" {
 		t.Fatalf("checkpoint request used %q", got)
 	}
-	if got := session.BranchModel(s.Entries(), s.Head()); got != "second:low" {
+	if got := transcript.BranchModel(s.Entries(), s.Head()); got != "second:low" {
 		t.Fatalf("settled branch recorded model %q", got)
 	}
 	if err := s.Prompt(t.Context(), "next"); err != nil {
@@ -326,5 +440,47 @@ func TestReopenKeepsCheckpointModelAndLaterSelection(t *testing.T) {
 	}
 	if got := <-requests; got != "second:low" {
 		t.Fatalf("new request used %q", got)
+	}
+}
+
+func TestReadSavedModelRecoversGenerationBeforeFirstTranscriptEntry(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "pending.sqlite")
+	const want = "gateway/pending"
+	var called bool
+	config := sdk.Config{Model: "unused", Provider: historyProvider(func(_ context.Context, req agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
+		called = true
+		if req.Model != want {
+			t.Errorf("resumed model %q, want %q", req.Model, want)
+		}
+		return historyReply("recovered"), nil
+	})}
+	s := openHistoryTest(t, path, config)
+	if err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
+		id, err := tx.Submit(durable.Submission{
+			Kind: generationKind, Version: schemaVersion,
+			Input: generationStart{Request: requestState{ID: "pending", Model: want}},
+		})
+		if err != nil {
+			return err
+		}
+		return tx.PutDocument(stateDocument, persistedState{Active: id})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if model, err := ReadSavedModel(ctx, path, false); err != nil || model != "" {
+		t.Fatalf("committed history selection = %q, %v", model, err)
+	}
+	model, err := ReadSavedModel(ctx, path, true)
+	if err != nil || model != want {
+		t.Fatalf("recoverable session selection = %q, %v", model, err)
+	}
+	config.Model = model
+	s = openHistoryTest(t, path, config)
+	if err := s.Resume(ctx); err != nil || s.HasPending() || !called {
+		t.Fatalf("resume: called=%v pending=%v err=%v", called, s.HasPending(), err)
 	}
 }

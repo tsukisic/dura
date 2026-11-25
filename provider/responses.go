@@ -12,22 +12,7 @@ import (
 	"github.com/tsukisic/gopi/agent"
 )
 
-func responsesCodec(config Config, req agent.Request) (map[string]any, func(io.Reader, emitter) (agent.Reply, error)) {
-	native := make(map[string]string)
-	if config.SupportsOpenAIGrammarTools {
-		for _, tool := range req.Tools {
-			if tool.OpenAILarkGrammar != "" && tool.RawInputProperty != "" {
-				native[tool.Name] = tool.RawInputProperty
-			}
-		}
-	}
-	return responsesRequest(config, req, native), func(body io.Reader, emit emitter) (agent.Reply, error) {
-		return readResponses(body, emit, native)
-	}
-}
-
-func responsesRequest(config Config, req agent.Request, native map[string]string) map[string]any {
-	customCalls := make(map[string]bool)
+func responsesRequest(config Config, req agent.Request) map[string]any {
 	input := make([]map[string]any, 0, len(req.Messages))
 	for _, message := range req.Messages {
 		switch message.Role {
@@ -53,31 +38,18 @@ func responsesRequest(config Config, req agent.Request, native map[string]string
 						input = append(input, item)
 					}
 				case "tool_call":
-					delete(customCalls, block.ID)
 					item := map[string]any{
 						"type": "function_call", "call_id": block.ID, "name": block.Name, "arguments": arguments(block),
 					}
-					if source, ok := rawToolInput(block, native[block.Name]); ok {
-						item["type"] = "custom_tool_call"
-						item["input"] = source
-						delete(item, "arguments")
-						customCalls[block.ID] = true
-						if strings.HasPrefix(block.Signature, "ctc_") {
-							item["id"] = block.Signature
-						}
-					} else if strings.HasPrefix(block.Signature, "fc_") {
+					if strings.HasPrefix(block.Signature, "fc_") {
 						item["id"] = block.Signature
 					}
 					input = append(input, item)
 				}
 			}
 		case "tool":
-			kind := "function_call_output"
-			if customCalls[message.ToolCallID] {
-				kind = "custom_tool_call_output"
-			}
 			input = append(input, map[string]any{
-				"type": kind, "call_id": message.ToolCallID, "output": responsesToolOutput(message),
+				"type": "function_call_output", "call_id": message.ToolCallID, "output": responsesToolOutput(message),
 			})
 		default:
 			input = append(input, map[string]any{"role": message.Role, "content": responsesInput(message.Content)})
@@ -103,13 +75,6 @@ func responsesRequest(config Config, req agent.Request, native map[string]string
 	if len(req.Tools) != 0 {
 		tools := make([]map[string]any, 0, len(req.Tools))
 		for _, tool := range req.Tools {
-			if native[tool.Name] != "" {
-				tools = append(tools, map[string]any{
-					"type": "custom", "name": tool.Name, "description": tool.Description,
-					"format": map[string]string{"type": "grammar", "syntax": "lark", "definition": tool.OpenAILarkGrammar},
-				})
-				continue
-			}
 			tools = append(tools, map[string]any{
 				"type": "function", "name": tool.Name, "description": tool.Description,
 				"parameters": toolSchema(tool), "strict": false,
@@ -118,22 +83,6 @@ func responsesRequest(config Config, req agent.Request, native map[string]string
 		body["tools"] = tools
 	}
 	return body
-}
-
-// Calls with legacy arguments other than the raw input still replay as functions.
-func rawToolInput(block agent.Block, property string) (string, bool) {
-	if property == "" {
-		return "", false
-	}
-	var args map[string]json.RawMessage
-	if json.Unmarshal(block.Arguments, &args) != nil || len(args) != 1 {
-		return "", false
-	}
-	var source *string
-	if json.Unmarshal(args[property], &source) != nil || source == nil {
-		return "", false
-	}
-	return *source, true
 }
 
 func responsesInput(content []agent.Block) []map[string]any {
@@ -178,7 +127,6 @@ type responseItem struct {
 	CallID    string         `json:"call_id"`
 	Name      string         `json:"name"`
 	Arguments *string        `json:"arguments"`
-	Input     *string        `json:"input"`
 	Phase     string         `json:"phase"`
 	Status    string         `json:"status"`
 	Content   []responsePart `json:"content"`
@@ -195,7 +143,6 @@ type responseEvent struct {
 	Text         string          `json:"text"`
 	Refusal      string          `json:"refusal"`
 	Arguments    *string         `json:"arguments"`
-	Input        *string         `json:"input"`
 	Name         string          `json:"name"`
 	Item         json.RawMessage `json:"item"`
 	Response     struct {
@@ -223,7 +170,6 @@ type responseSlot struct {
 	parts       map[int]*strings.Builder
 	args        strings.Builder
 	argComplete bool
-	inputKind   string
 	encrypted   bool
 }
 
@@ -300,10 +246,10 @@ func (slot *responseSlot) item(emit emitter, raw json.RawMessage, done bool) err
 				}
 			}
 		}
-	case "function_call", "custom_tool_call":
-		if err := slot.setInputKind(item.Type); err != nil {
-			return err
-		}
+	case "custom_tool_call":
+		return fmt.Errorf("provider: Responses returned unsupported custom tool %q", item.Name)
+	case "function_call":
+		slot.block.Type = "tool_call"
 		if item.CallID != "" {
 			slot.block.ID = item.CallID
 		}
@@ -313,12 +259,8 @@ func (slot *responseSlot) item(emit emitter, raw json.RawMessage, done bool) err
 		if item.ID != "" {
 			slot.block.Signature = item.ID
 		}
-		value := item.Arguments
-		if item.Type == "custom_tool_call" {
-			value = item.Input
-		}
-		if value != nil && (item.Type == "custom_tool_call" || *value != "") && (done || slot.args.Len() == 0) {
-			slot.replaceInput(*value)
+		if item.Arguments != nil && *item.Arguments != "" && (done || slot.args.Len() == 0) {
+			slot.replaceInput(*item.Arguments)
 		}
 		if done && item.Status != "incomplete" && item.Status != "in_progress" {
 			slot.argComplete = true
@@ -327,21 +269,12 @@ func (slot *responseSlot) item(emit emitter, raw json.RawMessage, done bool) err
 	return nil
 }
 
-func (slot *responseSlot) setInputKind(kind string) error {
-	if slot.inputKind != "" && slot.inputKind != kind {
-		return fmt.Errorf("provider: Responses mixed %s and %s for one tool call", slot.inputKind, kind)
-	}
-	slot.inputKind = kind
-	slot.block.Type = "tool_call"
-	return nil
-}
-
 func (slot *responseSlot) replaceInput(input string) {
 	slot.args.Reset()
 	slot.args.WriteString(input)
 }
 
-func readResponses(body io.Reader, emit emitter, native map[string]string) (agent.Reply, error) {
+func readResponses(body io.Reader, emit emitter) (agent.Reply, error) {
 	stream := newSSE(body)
 	var model string
 	slots := make(map[int]*responseSlot)
@@ -396,29 +329,20 @@ func readResponses(body io.Reader, emit emitter, native map[string]string) (agen
 			err = slotAt(event.Index).textDelta(emit, "thinking", event.ContentIndex, event.Delta)
 		case "response.reasoning_text.done":
 			err = slotAt(event.Index).textDone(emit, "thinking", event.ContentIndex, event.Text)
-		case "response.function_call_arguments.delta", "response.custom_tool_call_input.delta":
+		case "response.custom_tool_call_input.delta", "response.custom_tool_call_input.done":
+			return agent.Reply{}, errors.New("provider: Responses returned unsupported custom tool input")
+		case "response.function_call_arguments.delta":
 			slot := slotAt(event.Index)
-			kind := "function_call"
-			if event.Type == "response.custom_tool_call_input.delta" {
-				kind = "custom_tool_call"
-			}
-			if err = slot.setInputKind(kind); err == nil {
-				slot.args.WriteString(event.Delta)
-			}
-		case "response.function_call_arguments.done", "response.custom_tool_call_input.done":
+			slot.block.Type = "tool_call"
+			slot.args.WriteString(event.Delta)
+		case "response.function_call_arguments.done":
 			slot := slotAt(event.Index)
-			kind, value := "function_call", event.Arguments
-			if event.Type == "response.custom_tool_call_input.done" {
-				kind, value = "custom_tool_call", event.Input
-			}
-			if err = slot.setInputKind(kind); err != nil {
-				break
-			}
+			slot.block.Type = "tool_call"
 			if event.Name != "" {
 				slot.block.Name = event.Name
 			}
-			if value != nil {
-				slot.replaceInput(*value)
+			if event.Arguments != nil {
+				slot.replaceInput(*event.Arguments)
 			}
 			slot.argComplete = true
 		case "response.completed", "response.incomplete":
@@ -444,7 +368,7 @@ func readResponses(body io.Reader, emit emitter, native map[string]string) (agen
 				}
 			}
 			usage := event.Response.Usage
-			reply, err := finishResponses(emit, slots, stop, openAIUsage(usage.Input, usage.Output, usage.Details.readOr(0), usage.Details.Write), native)
+			reply, err := finishResponses(emit, slots, stop, openAIUsage(usage.Input, usage.Output, usage.Details.readOr(0), usage.Details.Write))
 			reply.Model, reply.CostUSD = model, usage.usd()
 			return reply, err
 		}
@@ -454,7 +378,7 @@ func readResponses(body io.Reader, emit emitter, native map[string]string) (agen
 	}
 }
 
-func finishResponses(emit emitter, slots map[int]*responseSlot, stop string, usage agent.Usage, native map[string]string) (agent.Reply, error) {
+func finishResponses(emit emitter, slots map[int]*responseSlot, stop string, usage agent.Usage) (agent.Reply, error) {
 	reply := agent.Reply{StopReason: stop, Usage: usage}
 	for _, index := range slices.Sorted(maps.Keys(slots)) {
 		slot := slots[index]
@@ -465,17 +389,6 @@ func finishResponses(emit emitter, slots map[int]*responseSlot, stop string, usa
 				continue
 			}
 			args := slot.args.String()
-			if slot.inputKind == "custom_tool_call" && (stop == "stop" || stop == "length") {
-				property := native[block.Name]
-				if property == "" {
-					return agent.Reply{}, fmt.Errorf("provider: Responses returned undeclared custom tool %q", block.Name)
-				}
-				encoded, err := json.Marshal(map[string]string{property: args})
-				if err != nil {
-					return agent.Reply{}, err
-				}
-				args = string(encoded)
-			}
 			if stop == "length" {
 				reply.Content = appendTruncatedTool(reply.Content, block, args)
 				continue

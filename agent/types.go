@@ -19,7 +19,7 @@ type Block struct {
 	MIMEType  string          `json:"mimeType,omitempty"`
 	Data      string          `json:"data,omitempty"`
 	Signature string          `json:"signature,omitempty"`
-	// ToolState is committed with a successful tool result in session history.
+	// ToolState preserves state carried by older tool receipts.
 	ToolState json.RawMessage `json:"toolState,omitempty"`
 	// ToolPreview on the first result block travels with the execution receipt.
 	// Session entries lift it out of the model-facing content.
@@ -51,20 +51,6 @@ func TakeToolState(content []Block) ([]Block, json.RawMessage) {
 	return content, state
 }
 
-// WithToolState attaches state to a successful tool's output, or to a
-// placeholder when a tool result hook removed the entire output.
-func WithToolState(content []Block, state json.RawMessage) []Block {
-	if len(state) == 0 {
-		return content
-	}
-	if len(content) == 0 {
-		return []Block{{ToolState: state}}
-	}
-	content = slices.Clone(content)
-	content[0].ToolState = state
-	return content
-}
-
 type Message struct {
 	Role       string  `json:"role"`
 	Content    []Block `json:"content"`
@@ -75,17 +61,6 @@ type ToolSpec struct {
 	Name        string          `json:"name"`
 	Description string          `json:"description"`
 	Parameters  json.RawMessage `json:"parameters"`
-	// OutputSchema describes the value returned to Codemode scripts.
-	OutputSchema json.RawMessage `json:"outputSchema,omitempty"`
-	// Namespace groups tools for discovery even when they are omitted from
-	// Codemode's model-facing description.
-	Namespace            string `json:"namespace,omitempty"`
-	NamespaceDescription string `json:"namespaceDescription,omitempty"`
-	CodemodeDeferred     bool   `json:"codemodeDeferred,omitempty"`
-	// OpenAILarkGrammar constrains the raw input on supported Responses routes.
-	OpenAILarkGrammar string `json:"openaiLarkGrammar,omitempty"`
-	// RawInputProperty receives the raw input in the ordinary JSON arguments.
-	RawInputProperty string `json:"rawInputProperty,omitempty"`
 	// ExecutionMode controls batch scheduling locally.
 	ExecutionMode ToolExecutionMode `json:"executionMode,omitempty"`
 }
@@ -93,7 +68,6 @@ type ToolSpec struct {
 // Clone copies the schema bytes owned by the tool declaration.
 func (t ToolSpec) Clone() ToolSpec {
 	t.Parameters = bytes.Clone(t.Parameters)
-	t.OutputSchema = bytes.Clone(t.OutputSchema)
 	return t
 }
 
@@ -162,9 +136,8 @@ type Tool interface {
 	Execute(context.Context, json.RawMessage, func(string)) ([]Block, error)
 }
 
-// StructuredTool exposes the JSON value of a nested tool call. Direct calls
-// use Execute and its model-facing blocks.
-type StructuredTool interface {
-	Tool
-	ExecuteStructured(context.Context, json.RawMessage) (json.RawMessage, error)
+// ReplaySafeTool may be implemented by a Tool whose execution is safe to
+// replay automatically after an interrupted durable attempt.
+type ReplaySafeTool interface {
+	ReplaySafe() bool
 }

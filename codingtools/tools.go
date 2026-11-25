@@ -14,7 +14,6 @@ import (
 	"strings"
 
 	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/durable"
 )
 
 type tool struct {
@@ -29,12 +28,12 @@ func (t tool) Spec() agent.ToolSpec {
 	return spec
 }
 
-func (t tool) ReplayPolicy() durable.ReplayPolicy {
+func (t tool) ReplaySafe() bool {
 	switch t.spec.Name {
 	case "read", "grep", "find", "ls":
-		return durable.ReplaySafe
+		return true
 	default:
-		return durable.ReplayUnsafe
+		return false
 	}
 }
 
@@ -74,11 +73,7 @@ func New(cwd string, names []string) ([]agent.Tool, error) {
 		}
 		seen[name] = true
 		t.cwd = cwd
-		if name == "bash" {
-			result = append(result, scriptBashTool{t})
-		} else {
-			result = append(result, t)
-		}
+		result = append(result, t)
 	}
 	return result, nil
 }

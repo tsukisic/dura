@@ -100,17 +100,13 @@ func (tx *Tx) expireSignal(id TaskID, key string) error {
 	return err
 }
 
-func (tx *Tx) wakeSleeping(task storedTask, now time.Time) (bool, *Wake, error) {
+func (tx *Tx) sleepingWake(task storedTask, now time.Time) (bool, *Wake, error) {
 	for _, key := range task.park.Signals {
 		state, value, err := tx.signalState(task.ID, key)
 		if err != nil {
 			return false, nil, err
 		}
 		if state == "delivered" {
-			if _, err := tx.exec(`UPDATE signals SET state = 'consumed' WHERE task_id = ? AND key = ?`,
-				task.ID, key); err != nil {
-				return false, nil, err
-			}
 			return true, &Wake{Reason: WakeSignal, Signal: key, Value: value}, nil
 		}
 	}
@@ -120,10 +116,21 @@ func (tx *Tx) wakeSleeping(task storedTask, now time.Time) (bool, *Wake, error) 
 	if len(task.park.Signals) == 0 {
 		return true, &Wake{Reason: WakeTime}, nil
 	}
-	for _, key := range task.park.Signals {
-		if err := tx.expireSignal(task.ID, key); err != nil {
-			return false, nil, err
+	return true, &Wake{Reason: WakeExpired}, nil
+}
+
+func (tx *Tx) recordSleepingWake(task storedTask, wake *Wake) error {
+	switch wake.Reason {
+	case WakeSignal:
+		_, err := tx.exec(`UPDATE signals SET state = 'consumed' WHERE task_id = ? AND key = ?`,
+			task.ID, wake.Signal)
+		return err
+	case WakeExpired:
+		for _, key := range task.park.Signals {
+			if err := tx.expireSignal(task.ID, key); err != nil {
+				return err
+			}
 		}
 	}
-	return true, &Wake{Reason: WakeExpired}, nil
+	return nil
 }

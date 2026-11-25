@@ -13,6 +13,7 @@ import (
 	"github.com/tsukisic/gopi/durablesession"
 	"github.com/tsukisic/gopi/sdk"
 	"github.com/tsukisic/gopi/session"
+	"github.com/tsukisic/gopi/transcript"
 )
 
 // ErrClosed indicates that the workspace has closed.
@@ -20,6 +21,7 @@ var ErrClosed = errors.New("workspace is closed")
 
 type backend interface {
 	sdk.Conversation
+	sdk.SessionStatusProvider
 	SteerMessage(agent.Message) error
 	FollowUpMessage(agent.Message) error
 	Model() string
@@ -27,15 +29,15 @@ type backend interface {
 	SetSystemPrompt(string)
 	SetTools([]agent.Tool) (<-chan struct{}, error)
 	SetExecution(agent.Provider, string, []agent.Tool) (<-chan struct{}, error)
-	Entries() []session.Entry
+	Entries() []transcript.Entry
 	Head() string
 	Compact(context.Context, int) error
 	Fork(context.Context, string) error
-	NavigateTree(context.Context, string, session.TreeOptions) (string, error)
+	NavigateTree(context.Context, string, transcript.TreeOptions) (string, error)
 	Resume(context.Context) error
 	HasPending() bool
-	Queue(context.Context, bool) (session.Queue, error)
-	RecordBash(context.Context, session.BashRecord) error
+	Queue(context.Context, bool) (sdk.Queue, error)
+	RecordBash(context.Context, transcript.BashRecord) error
 	Close() error
 }
 
@@ -47,15 +49,17 @@ func (jsonlBackend) Close() error { return nil }
 type Workspace struct {
 	// control serializes session replacement, configuration updates and close.
 	// Model callbacks and subscriber delivery use mu independently.
-	control sync.Mutex
-	mu      sync.Mutex
-	cfg     session.Config
-	engine  string
-	path    string
-	current backend
-	detach  func()
-	active  *operation
-	closed  bool
+	control     sync.Mutex
+	mu          sync.Mutex
+	cfg         sdk.Config
+	engine      string
+	path        string
+	current     backend
+	selectionID uint64
+	detach      func()
+	active      *operation
+	closed      bool
+	reopening   bool
 
 	listeners []*listener
 	closeOnce sync.Once
@@ -74,7 +78,7 @@ type listener struct{ handle func(agent.Event) }
 var _ sdk.Conversation = (*Workspace)(nil)
 
 // Open selects the engine and opens or creates the session at path.
-func Open(ctx context.Context, path, engine string, cfg session.Config) (*Workspace, error) {
+func Open(ctx context.Context, path, engine string, cfg sdk.Config) (*Workspace, error) {
 	path, err := canonicalPath(path)
 	if err != nil {
 		return nil, err
@@ -108,7 +112,7 @@ func Open(ctx context.Context, path, engine string, cfg session.Config) (*Worksp
 		return nil, err
 	}
 	cfg.Tools = slices.Clone(cfg.Tools)
-	w := &Workspace{engine: engine, cfg: cfg, path: path, current: current}
+	w := &Workspace{engine: engine, cfg: cfg, path: path, current: current, selectionID: 1}
 	w.detach = current.Subscribe(w.publish)
 	return w, nil
 }
@@ -120,7 +124,7 @@ func canonicalPath(path string) (string, error) {
 	return filepath.Abs(path)
 }
 
-func openBackend(ctx context.Context, path, engine string, cfg session.Config) (backend, error) {
+func openBackend(ctx context.Context, path, engine string, cfg sdk.Config) (backend, error) {
 	switch engine {
 	case "session":
 		var s *session.Session
@@ -160,7 +164,7 @@ func (w *Workspace) Engine() string {
 
 // Switch selects another session using the current workspace configuration.
 func (w *Workspace) Switch(ctx context.Context, path string) error {
-	return w.replaceSession(ctx, path, sessionChange{event: agent.SessionTransition{Reason: "resume"}})
+	return w.replaceSession(ctx, path, sessionChange{})
 }
 
 // Close cancels and waits for the active operation, then closes the session.
@@ -174,7 +178,7 @@ func (w *Workspace) Close() error {
 			active.cancel()
 		}
 		w.mu.Unlock()
-		// Keep configuration and lifecycle callbacks free to return while
+		// Keep configuration callbacks free to return while
 		// waiting for the last forwarded event.
 		w.control.Unlock()
 		if active != nil {
@@ -193,14 +197,21 @@ func (w *Workspace) selected() backend {
 }
 
 func (w *Workspace) perform(ctx context.Context, run func(context.Context, backend) error) error {
+	return w.performSelected(ctx, nil, run)
+}
+
+func (w *Workspace) performSelected(ctx context.Context, selectionID *uint64, run func(context.Context, backend) error) error {
 	w.mu.Lock()
 	switch {
 	case w.closed:
 		w.mu.Unlock()
 		return ErrClosed
+	case selectionID != nil && w.selectionID != *selectionID:
+		w.mu.Unlock()
+		return sdk.ErrSelectionChanged
 	case w.active != nil:
 		w.mu.Unlock()
-		return session.ErrBusy
+		return sdk.ErrBusy
 	case ctx.Err() != nil:
 		w.mu.Unlock()
 		return ctx.Err()
@@ -276,17 +287,20 @@ func (w *Workspace) Abort() {
 	w.mu.Unlock()
 	current.Abort()
 }
-func (w *Workspace) Messages() []agent.Message { return w.selected().Messages() }
-func (w *Workspace) Model() string             { return w.selected().Model() }
-func (w *Workspace) Entries() []session.Entry  { return w.selected().Entries() }
-func (w *Workspace) Head() string              { return w.selected().Head() }
-func (w *Workspace) HasPending() bool          { return w.selected().HasPending() }
+func (w *Workspace) Messages() []agent.Message   { return w.selected().Messages() }
+func (w *Workspace) Model() string               { return w.selected().Model() }
+func (w *Workspace) Entries() []transcript.Entry { return w.selected().Entries() }
+func (w *Workspace) Head() string                { return w.selected().Head() }
+func (w *Workspace) HasPending() bool            { return w.selected().HasPending() }
 
 func (w *Workspace) SetModel(model string) error {
 	w.control.Lock()
 	defer w.control.Unlock()
 	if w.closed {
 		return ErrClosed
+	}
+	if w.reopening {
+		return sdk.ErrBusy
 	}
 	if err := w.current.SetModel(model); err != nil {
 		return err
@@ -299,7 +313,9 @@ func (w *Workspace) SetSystemPrompt(system string) {
 	w.control.Lock()
 	defer w.control.Unlock()
 	if !w.closed {
-		w.current.SetSystemPrompt(system)
+		if !w.reopening {
+			w.current.SetSystemPrompt(system)
+		}
 		w.cfg.System = system
 	}
 }
@@ -309,6 +325,9 @@ func (w *Workspace) SetTools(tools []agent.Tool) (<-chan struct{}, error) {
 	defer w.control.Unlock()
 	if w.closed {
 		return nil, ErrClosed
+	}
+	if w.reopening {
+		return nil, sdk.ErrBusy
 	}
 	tools = slices.Clone(tools)
 	drained, err := w.current.SetTools(tools)
@@ -328,6 +347,9 @@ func (w *Workspace) SetExecution(provider agent.Provider, system string, tools [
 	if w.closed {
 		return nil, ErrClosed
 	}
+	if w.reopening {
+		return nil, sdk.ErrBusy
+	}
 	tools = slices.Clone(tools)
 	drained, err := w.current.SetExecution(provider, system, tools)
 	if err != nil {
@@ -335,9 +357,19 @@ func (w *Workspace) SetExecution(provider agent.Provider, system string, tools [
 	}
 	w.cfg.Provider, w.cfg.System, w.cfg.Tools = provider, system, tools
 	w.mu.Lock()
-	if active := w.active; active != nil && active.sessionTransition {
-		drained = active.done
-	}
+	active := w.active
 	w.mu.Unlock()
-	return drained, nil
+	if active == nil || !active.sessionTransition {
+		return drained, nil
+	}
+	if drained == nil {
+		return active.done, nil
+	}
+	done := make(chan struct{})
+	go func() {
+		<-drained
+		<-active.done
+		close(done)
+	}()
+	return done, nil
 }

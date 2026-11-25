@@ -78,8 +78,10 @@ func (m *model) quit() tea.Cmd {
 		return tea.Quit
 	}
 	m.scrollback.closing = true
-	m.transcript.interruptAssistant()
-	m.transcript.interruptTools()
+	m.interruptAssistant()
+	if !m.durableSession() {
+		m.transcript.interruptTools()
+	}
 	m.refresh()
 	return nil
 }

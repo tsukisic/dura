@@ -245,7 +245,7 @@ func TestDeferredStorageFailureSealsRuntime(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	def := DocumentDefinition{Key: "progress", Version: 1, History: HistoryLatest, Fork: ForkInitial}
+	def := DocumentDefinition{Key: "progress", Version: 1, History: HistoryLatest}
 	put := func(tx *Tx) error { return tx.PutDocument(def, "held") }
 	if err := r.Transaction(ctx, func(tx *Tx) error { return tx.PutDocument(def, "baseline") }); err != nil {
 		t.Fatal(err)

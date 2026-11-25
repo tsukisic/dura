@@ -51,7 +51,7 @@ func (m *model) handleMouse(msg tea.MouseMsg) tea.Cmd {
 	switch msg.(type) {
 	case tea.MouseWheelMsg:
 		selection.reset()
-		if m.extensionUI.current() != nil {
+		if m.currentDialog() != nil {
 			return nil
 		}
 		lines := 3
@@ -143,13 +143,8 @@ func (m *model) releaseMouse(point image.Point) tea.Cmd {
 	if link != "" {
 		return m.openMouseLink(link)
 	}
-	if m.panel != nil && m.extensionUI.current() == nil {
-		revision := m.extensionUI.historyRevision
-		cmd := m.selectPanelItem(point.Y)
-		if revision != m.extensionUI.historyRevision {
-			cmd = tea.Batch(cmd, m.scheduleExtensionRenders())
-		}
-		return cmd
+	if m.panel != nil && m.currentDialog() == nil {
+		return m.selectPanelItem(point.Y)
 	}
 	return nil
 }

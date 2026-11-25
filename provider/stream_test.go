@@ -41,19 +41,6 @@ func TestStreamTruncatedToolCall(t *testing.T) {
 				`[DONE]`,
 			},
 		},
-		{
-			name: "anthropic-messages",
-			api:  provider.AnthropicMessages,
-			path: "/v1/messages",
-			events: []string{
-				`{"type":"message_start","message":{"usage":{"input_tokens":10}}}`,
-				`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_1","name":"nonce","input":{}}}`,
-				`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"nonce\":"}}`,
-				`{"type":"content_block_stop","index":0}`,
-				`{"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":8}}`,
-				`{"type":"message_stop"}`,
-			},
-		},
 	}
 
 	for _, test := range tests {
@@ -148,13 +135,6 @@ func TestStreamInStreamError(t *testing.T) {
 			events: []string{`{"error":{"code":"rate_limit","message":"quota exhausted"}}`},
 			code:   "rate_limit",
 		},
-		{
-			name:   "anthropic-messages",
-			api:    provider.AnthropicMessages,
-			path:   "/v1/messages",
-			events: []string{`{"type":"error","error":{"type":"rate_limit","message":"quota exhausted"}}`},
-			code:   "rate_limit",
-		},
 	}
 
 	for _, test := range tests {
@@ -201,15 +181,6 @@ func TestStreamEOFBeforeTerminalEvent(t *testing.T) {
 			api:    provider.OpenAIChatCompletions,
 			path:   "/v1/chat/completions",
 			events: []string{`{"choices":[{"index":0,"delta":{"content":"partial"},"finish_reason":null}]}`},
-		},
-		{
-			name: "anthropic-messages",
-			api:  provider.AnthropicMessages,
-			path: "/v1/messages",
-			events: []string{
-				`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
-				`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}`,
-			},
 		},
 	}
 

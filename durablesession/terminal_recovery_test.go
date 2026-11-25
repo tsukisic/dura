@@ -11,7 +11,8 @@ import (
 
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/session"
+	"github.com/tsukisic/gopi/sdk"
+	"github.com/tsukisic/gopi/transcript"
 )
 
 type terminalRecoveryProvider func(context.Context, agent.Request) (agent.Reply, error)
@@ -39,7 +40,7 @@ func TestTerminalGenerationRecovery(t *testing.T) {
 			seedTerminalGeneration(t, ctx, path, tc.status, tc.reason)
 
 			var requests []agent.Request
-			config := session.Config{Model: "test", Provider: terminalRecoveryProvider(
+			config := sdk.Config{Model: "test", Provider: terminalRecoveryProvider(
 				func(_ context.Context, request agent.Request) (agent.Reply, error) {
 					requests = append(requests, request)
 					return agent.Reply{
@@ -149,7 +150,7 @@ func seedTerminalGeneration(t *testing.T, ctx context.Context, path string, stat
 			}},
 			{Role: "tool", ToolCallID: "first", Content: []agent.Block{{Type: "text", Text: "recorded result"}}},
 		} {
-			entry := messageEntry(message)
+			entry := transcript.MessageEntry(message)
 			if err := appendEntry(tx, &state, &entry); err != nil {
 				return err
 			}

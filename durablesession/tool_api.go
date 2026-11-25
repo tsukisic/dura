@@ -7,8 +7,8 @@ import (
 
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/durable"
+	"github.com/tsukisic/gopi/sdk"
 	"github.com/tsukisic/gopi/sdk/durabletool"
-	"github.com/tsukisic/gopi/session"
 )
 
 // Options registers application-owned task definitions for durable tools.
@@ -17,16 +17,59 @@ type Options struct {
 }
 
 // OpenWithOptions opens a durable session with application task definitions.
-func OpenWithOptions(ctx context.Context, path string, cfg session.Config, opts Options) (*Session, error) {
+func OpenWithOptions(ctx context.Context, path string, cfg sdk.Config, opts Options) (*Session, error) {
 	return openSession(ctx, cfg, opts, func() (*durable.Runtime, error) { return durable.Open(path) })
 }
 
 // OpenMemoryWithOptions opens an isolated in-memory durable session.
-func OpenMemoryWithOptions(ctx context.Context, cfg session.Config, opts Options) (*Session, error) {
+func OpenMemoryWithOptions(ctx context.Context, cfg sdk.Config, opts Options) (*Session, error) {
 	return openSession(ctx, cfg, opts, durable.OpenMemory)
 }
 
-var _ durabletool.DurableTools = (*Session)(nil)
+type legacyToolControls struct{ *Session }
+
+var _ durabletool.DurableTools = legacyToolControls{}
+
+// DurableTools provides the original receipt-based API for this session.
+func (s *Session) DurableTools() durabletool.DurableTools { return legacyToolControls{s} }
+
+func (s legacyToolControls) AbortPending(ctx context.Context) error {
+	return s.Session.abortPending(ctx, 0)
+}
+
+func (s *Session) Tasks(ctx context.Context) (sdk.TaskList, error) {
+	receipts, generationID, err := s.toolTaskSnapshot(ctx)
+	if err != nil {
+		return sdk.TaskList{}, err
+	}
+	list := sdk.TaskList{SelectionID: selectionID, GenerationID: generationID}
+	for _, receipt := range receipts {
+		list.Tasks = append(list.Tasks, sdk.TaskInfo{
+			TaskID: int64(receipt.TaskID), CallID: receipt.CallID, Name: receipt.Name,
+			Status: string(receipt.Status), Diagnostic: receipt.Diagnostic,
+			HasResult: receipt.Result != nil, IsError: receipt.Result != nil && receipt.Result.IsError,
+		})
+	}
+	return list, nil
+}
+
+func (s *Session) SignalTask(ctx context.Context, selected uint64, id int64, key string, value json.RawMessage) (sdk.TaskSignalResult, error) {
+	if selected != selectionID {
+		return "", sdk.ErrSelectionChanged
+	}
+	result, err := s.SignalTool(ctx, durable.TaskID(id), key, value)
+	if err != nil {
+		return "", err
+	}
+	return sdk.TaskSignalResult(result), nil
+}
+
+func (s *Session) CancelTask(ctx context.Context, selected uint64, id int64) error {
+	if selected != selectionID {
+		return sdk.ErrSelectionChanged
+	}
+	return s.CancelTool(ctx, durable.TaskID(id))
+}
 
 func decodeToolReceipt(task durable.Task) (durabletool.ToolReceipt, error) {
 	if task.Kind != toolTaskKind {
@@ -43,7 +86,8 @@ func decodeToolReceipt(task durable.Task) (durabletool.ToolReceipt, error) {
 			return durabletool.ToolReceipt{}, err
 		}
 		receipt.Result, receipt.Diagnostic = &value.Result, value.Diagnostic
-	} else if task.Status.Terminal() {
+	}
+	if receipt.Diagnostic == "" && task.Status.Terminal() {
 		receipt.Diagnostic = task.Error
 	}
 	return receipt, nil
@@ -51,7 +95,13 @@ func decodeToolReceipt(task durable.Task) (durabletool.ToolReceipt, error) {
 
 // ToolTasks lists the current or most recent independent round in call order.
 func (s *Session) ToolTasks(ctx context.Context) ([]durabletool.ToolReceipt, error) {
+	receipts, _, err := s.toolTaskSnapshot(ctx)
+	return receipts, err
+}
+
+func (s *Session) toolTaskSnapshot(ctx context.Context) ([]durabletool.ToolReceipt, int64, error) {
 	var receipts []durabletool.ToolReceipt
+	var generationID int64
 	err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
 		state, err := readState(tx)
 		if err != nil {
@@ -62,6 +112,9 @@ func (s *Session) ToolTasks(ctx context.Context) ([]durabletool.ToolReceipt, err
 			task, err := tx.GetTask(state.Active)
 			if err != nil {
 				return err
+			}
+			if task.Kind == generationKind && !task.Status.Terminal() {
+				generationID = int64(state.Active)
 			}
 			if task.Phase == phaseToolTasks {
 				var turn turnState
@@ -84,7 +137,7 @@ func (s *Session) ToolTasks(ctx context.Context) ([]durabletool.ToolReceipt, err
 		}
 		return nil
 	})
-	return receipts, err
+	return receipts, generationID, err
 }
 
 // ToolReceipt reads any previously admitted session tool, including completed rounds.
@@ -133,13 +186,35 @@ func (s *Session) CancelTool(ctx context.Context, id durable.TaskID) error {
 }
 
 // AbortPending settles a parked generation and runs its tools' cleanup.
-func (s *Session) AbortPending(ctx context.Context) (err error) {
+func (s *Session) AbortPending(ctx context.Context, selected uint64, generationID int64) error {
+	if selected != selectionID {
+		return sdk.ErrSelectionChanged
+	}
+	if generationID <= 0 {
+		return sdk.ErrGenerationChanged
+	}
+	return s.abortPending(ctx, durable.TaskID(generationID))
+}
+
+func (s *Session) abortPending(ctx context.Context, expectedGen durable.TaskID) (err error) {
 	op, id, err := s.begin(ctx, false)
 	if err != nil {
 		return err
 	}
 	var end agent.Event
 	defer func() { err = s.endOperation(op, end, err) }()
+	if expectedGen != 0 {
+		if id != expectedGen {
+			return sdk.ErrGenerationChanged
+		}
+		task, err := s.rt.GetTask(op.life, id)
+		if err != nil {
+			return err
+		}
+		if task.Kind != generationKind || task.Status.Terminal() {
+			return sdk.ErrGenerationChanged
+		}
+	}
 	if id == 0 {
 		return nil
 	}

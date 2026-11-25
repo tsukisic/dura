@@ -1,7 +1,6 @@
 package durablesession_test
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,10 +16,9 @@ import (
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/durable"
 	"github.com/tsukisic/gopi/durablesession"
-	"github.com/tsukisic/gopi/extensions"
-	"github.com/tsukisic/gopi/rpc"
+	"github.com/tsukisic/gopi/sdk"
 	"github.com/tsukisic/gopi/sdk/durabletool"
-	"github.com/tsukisic/gopi/session"
+	"github.com/tsukisic/gopi/transcript"
 	"github.com/tsukisic/gopi/workspace"
 )
 
@@ -41,7 +39,7 @@ func appendAttempt(path, value string) error {
 	return errors.Join(writeErr, file.Close())
 }
 
-func parkCrashConfig(dir string, safe, crash bool, model agent.Provider) session.Config {
+func parkCrashConfig(dir string, safe, crash bool, model agent.Provider) sdk.Config {
 	policy := durable.ReplayUnsafe
 	if safe {
 		policy = durable.ReplaySafe
@@ -88,7 +86,7 @@ func parkCrashConfig(dir string, safe, crash bool, model agent.Provider) session
 		err := appendAttempt(filepath.Join(dir, "ordinary-attempts"), intent.ID)
 		return []agent.Block{{Type: "text", Text: "ordinary receipt"}}, err
 	}}
-	return session.Config{Model: "fixture", Provider: model, Tools: []agent.Tool{park, sibling}}
+	return sdk.Config{Model: "fixture", Provider: model, Tools: []agent.Tool{park, sibling}}
 }
 
 func TestDurableToolParkProcess(t *testing.T) {
@@ -251,7 +249,7 @@ func TestDurableToolRoundControls(t *testing.T) {
 				}
 			}
 			path := filepath.Join(t.TempDir(), "context.sqlite")
-			config := session.Config{Provider: model, Model: "fixture", Tools: []agent.Tool{
+			config := sdk.Config{Provider: model, Model: "fixture", Tools: []agent.Tool{
 				makeTool("first", "first handoff", end), makeTool("last", "last handoff", true),
 			}}
 			s, err := durablesession.Open(ctx, path, config)
@@ -283,7 +281,7 @@ func TestDurableToolRoundControls(t *testing.T) {
 				}
 			}
 			entries := s.Entries()
-			if entries[2].Message.ToolCallID != "first-call" || entries[3].Message.ToolCallID != "last-call" || entries[4].Type != session.EntryBranch {
+			if entries[2].Message.ToolCallID != "first-call" || entries[3].Message.ToolCallID != "last-call" || entries[4].Type != transcript.EntryBranch {
 				t.Fatalf("transcript order = %+v", entries)
 			}
 			projection := s.Messages()
@@ -331,7 +329,7 @@ func TestDurableToolWaitsOnOwnedTask(t *testing.T) {
 		},
 	}
 	results := make(chan []agent.Message, 1)
-	s, err := durablesession.OpenMemoryWithOptions(ctx, session.Config{
+	s, err := durablesession.OpenMemoryWithOptions(ctx, sdk.Config{
 		Provider: batchModel([]string{"work"}, results), Model: "fixture", Tools: []agent.Tool{tool},
 	}, durablesession.Options{Tasks: []durable.TaskDefinition{work}})
 	if err != nil {
@@ -368,20 +366,8 @@ func TestDurableToolCancelRacingPark(t *testing.T) {
 		},
 	}
 	results := make(chan []agent.Message, 1)
-	wrapped, err := (extensions.Hooks{
-		Version: "cancel-fixture",
-		ToolCall: func(_ context.Context, call extensions.ToolCall) error {
-			if call.ID != "park-call" {
-				return fmt.Errorf("unexpected gate call: %+v", call)
-			}
-			return nil
-		},
-	}).WrapTools([]agent.Tool{tool})
-	if err != nil {
-		t.Fatal(err)
-	}
-	s, err := durablesession.OpenMemory(ctx, session.Config{
-		Provider: batchModel([]string{"park"}, results), Model: "fixture", Tools: wrapped,
+	s, err := durablesession.OpenMemory(ctx, sdk.Config{
+		Provider: batchModel([]string{"park"}, results), Model: "fixture", Tools: []agent.Tool{tool},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -403,35 +389,12 @@ func TestDurableToolCancelRacingPark(t *testing.T) {
 	}
 }
 
-func TestDurableToolWorkspaceRPC(t *testing.T) {
+func TestDurableToolWorkspaceRecovery(t *testing.T) {
 	ctx := t.Context()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "session.sqlite")
 	results := make(chan []agent.Message, 1)
 	cfg := parkCrashConfig(dir, false, false, batchModel([]string{"park", "ordinary"}, results))
-	var err error
-	cfg.Tools, err = (extensions.Hooks{
-		Version: "rpc-fixture",
-		ToolResult: func(_ context.Context, result extensions.ToolResult) (extensions.ToolResult, error) {
-			if result.Name == "park" {
-				if result.ID != "park-call" || string(result.StructuredOutput) != `{"approved":true}` {
-					return result, fmt.Errorf("unexpected durable hook result: %+v", result)
-				}
-				result.Content[0].Text = "edited by hook"
-				result.StructuredOutput = json.RawMessage(`{"approved":false}`)
-			}
-			return result, nil
-		},
-	}).WrapTools(cfg.Tools)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := cfg.Tools[1].(durabletool.DurableTool); ok {
-		t.Fatal("wrapper advertised resumable execution for an ordinary tool")
-	}
-	if _, ok := cfg.Tools[1].(durabletool.ToolCanceler); ok {
-		t.Fatal("wrapper advertised cancellation for an ordinary tool")
-	}
 	open := func() *workspace.Workspace {
 		w, err := workspace.Open(ctx, path, "durable", cfg)
 		if err != nil {
@@ -440,57 +403,42 @@ func TestDurableToolWorkspaceRPC(t *testing.T) {
 		t.Cleanup(func() { _ = w.Close() })
 		return w
 	}
-	exchange := func(w *workspace.Workspace, commands string) string {
-		t.Helper()
-		var output bytes.Buffer
-		if err := rpc.Run(ctx, w, strings.NewReader(commands), &output); err != nil {
-			t.Fatal(err)
-		}
-		return output.String()
-	}
 
 	w := open()
-	wire := exchange(w, `{"type":"prompt","message":"run"}`+"\n")
-	if !strings.Contains(wire, durabletool.ErrSessionParked.Error()) {
-		t.Fatalf("RPC prompt did not park: %s", wire)
+	if err := w.Prompt(ctx, "run"); !errors.Is(err, durabletool.ErrSessionParked) {
+		t.Fatalf("prompt did not park: %v", err)
 	}
 	if err := w.Close(); err != nil {
 		t.Fatal(err)
 	}
 	w = open()
-	wire = exchange(w, `{"type":"get_tool_tasks"}`+"\n")
-	var listed struct {
-		Success bool
-		Data    struct{ Tasks []durabletool.ToolReceipt }
+	tools := w.DurableTools()
+	listed, err := tools.ToolTasks(ctx)
+	if err != nil || len(listed) != 2 {
+		t.Fatalf("tool tasks: %v, %v", listed, err)
 	}
-	if err := json.Unmarshal([]byte(wire), &listed); err != nil || !listed.Success || len(listed.Data.Tasks) != 2 {
-		t.Fatalf("RPC tasks = %s, %v", wire, err)
-	}
-	id := listed.Data.Tasks[0].TaskID
-	wire = exchange(w, fmt.Sprintf("{\"type\":\"signal_tool\",\"taskId\":%d,\"key\":\"approval\",\"value\":true}\n{\"type\":\"resume\"}\n", id))
-	if !strings.Contains(wire, `"status":"delivered"`) {
-		t.Fatalf("RPC signal = %s", wire)
+	id := listed[0].TaskID
+	result, err := tools.SignalTool(ctx, id, "approval", json.RawMessage("true"))
+	if err != nil || result != durable.SignalDelivered {
+		t.Fatalf("signal: %+v, %v", result, err)
 	}
 	var resultNames []string
-	decoder := json.NewDecoder(strings.NewReader(wire))
-	for decoder.More() {
-		var event struct {
-			Type    string
-			Message struct{ Role, ToolName string }
+	detach := w.Subscribe(func(event agent.Event) {
+		if event.Type == agent.EventMessageEnd && event.Message != nil && event.Message.Role == "tool" {
+			resultNames = append(resultNames, strings.TrimSuffix(event.Message.ToolCallID, "-call"))
 		}
-		if err := decoder.Decode(&event); err != nil {
-			t.Fatal(err)
-		}
-		if event.Type == "message_end" && event.Message.Role == "toolResult" {
-			resultNames = append(resultNames, event.Message.ToolName)
-		}
+	})
+	if err := w.Resume(ctx); err != nil {
+		t.Fatal(err)
 	}
+	detach()
 	if !reflect.DeepEqual(resultNames, []string{"park", "ordinary"}) {
-		t.Fatalf("reopened RPC result names = %v", resultNames)
+		t.Fatalf("result names: %v", resultNames)
 	}
-	wire = exchange(w, fmt.Sprintf("{\"type\":\"get_tool_receipt\",\"taskId\":%d}\n", id))
-	if !strings.Contains(wire, `"structuredOutput":{"approved":false}`) || !strings.Contains(wire, "edited by hook") {
-		t.Fatalf("RPC tool receipt = %s", wire)
+	receipt, err := tools.ToolReceipt(ctx, id)
+	if err != nil || receipt.Result == nil || string(receipt.Result.StructuredOutput) != `{"approved":true}` ||
+		len(receipt.Result.Output) == 0 || receipt.Result.Output[0].Text != "approved" {
+		t.Fatalf("tool receipt: %+v, %v", receipt, err)
 	}
 }
 
@@ -514,7 +462,7 @@ func TestDurableToolHandoffWithParkedSteering(t *testing.T) {
 			return durabletool.ToolExecution{Result: &durabletool.ToolResult{Control: durabletool.ToolControl{Handoff: &summary}}}, nil
 		},
 	}
-	s, err := durablesession.OpenMemory(ctx, session.Config{Provider: provider, Model: "fixture", Tools: []agent.Tool{tool}})
+	s, err := durablesession.OpenMemory(ctx, sdk.Config{Provider: provider, Model: "fixture", Tools: []agent.Tool{tool}})
 	if err != nil {
 		t.Fatal(err)
 	}

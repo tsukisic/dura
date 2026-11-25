@@ -10,8 +10,8 @@ import (
 
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/durablesession"
+	"github.com/tsukisic/gopi/sdk"
 	"github.com/tsukisic/gopi/sdk/durabletool"
-	"github.com/tsukisic/gopi/session"
 )
 
 type model struct{}
@@ -59,7 +59,7 @@ func approvalTool() durabletool.ToolRegistration {
 }
 
 func run(ctx context.Context, path, command string) (err error) {
-	s, err := durablesession.Open(ctx, path, session.Config{
+	s, err := durablesession.Open(ctx, path, sdk.Config{
 		Provider: model{}, Model: "fixture", Tools: []agent.Tool{approvalTool()},
 	})
 	if err != nil {
@@ -92,7 +92,7 @@ func run(ctx context.Context, path, command string) (err error) {
 		if err := s.Resume(ctx); err != nil {
 			return err
 		}
-	} else if err := s.AbortPending(ctx); err != nil {
+	} else if err := s.DurableTools().AbortPending(ctx); err != nil {
 		return err
 	}
 	receipt, err := s.ToolReceipt(ctx, id)

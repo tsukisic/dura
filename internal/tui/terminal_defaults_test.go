@@ -20,15 +20,14 @@ func TestTerminalMouseMode(t *testing.T) {
 
 func TestTerminalControlsBackground(t *testing.T) {
 	m := newModel(t.Context(), idleConversation{}, nil, nil, nil)
-	m.defaultColors["success"] = "#005533"
-	m.applyTheme()
-	darkBand := m.resolvedColors["userMessageBg"]
+	darkBand := m.colors.user.GetBackground()
+	darkStatus := m.colors.success.GetForeground()
 	m.Update(tea.BackgroundColorMsg{Color: color.White})
-	if m.resolvedColors["userMessageBg"] == darkBand || m.resolvedColors["success"] != "#005533" {
-		t.Fatalf("light terminal with custom success color: %v", m.resolvedColors)
+	if m.colors.user.GetBackground() == darkBand || m.colors.success.GetForeground() == darkStatus {
+		t.Fatal("light terminal did not apply the light palette")
 	}
 	m.Update(tea.BackgroundColorMsg{Color: color.Black})
-	if m.resolvedColors["userMessageBg"] != darkBand {
-		t.Fatalf("dark terminal used %q for user input", m.resolvedColors["userMessageBg"])
+	if m.colors.user.GetBackground() != darkBand || m.colors.success.GetForeground() != darkStatus {
+		t.Fatal("dark terminal did not restore the dark palette")
 	}
 }

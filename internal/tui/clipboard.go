@@ -74,7 +74,7 @@ func (m *model) pasteClipboard() tea.Cmd {
 
 func (m *model) applyClipboard(paste pastedClipboard) tea.Cmd {
 	if m.editorRevision != paste.revision || m.editorOffset() != paste.offset ||
-		m.panel != nil || m.extensionUI.current() != nil {
+		m.panel != nil || m.currentDialog() != nil {
 		return nil
 	}
 	if paste.err != nil {

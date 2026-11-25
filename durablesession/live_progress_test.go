@@ -16,8 +16,8 @@ import (
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/durable"
 	"github.com/tsukisic/gopi/durablesession"
+	"github.com/tsukisic/gopi/sdk"
 	"github.com/tsukisic/gopi/sdk/durabletool"
-	"github.com/tsukisic/gopi/session"
 )
 
 type progressProvider func(context.Context, agent.Request, func(agent.Block) error) (agent.Reply, error)
@@ -70,7 +70,7 @@ func TestPublicProgressWatchAndAtomicCleanup(t *testing.T) {
 					},
 				}
 			}
-			s, err := durablesession.OpenMemory(ctx, session.Config{Provider: provider, Model: "progress", Tools: []agent.Tool{tool}})
+			s, err := durablesession.OpenMemory(ctx, sdk.Config{Provider: provider, Model: "progress", Tools: []agent.Tool{tool}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -106,6 +106,17 @@ func TestPublicProgressWatchAndAtomicCleanup(t *testing.T) {
 			current, err := s.Progress(ctx)
 			if err != nil || current.Assistant.Message.Content[0].Text != "working" {
 				t.Fatalf("progress is detached: %+v, %v", current, err)
+			}
+			status, err := s.SessionStatus(ctx)
+			if err != nil || !status.HasPending || status.Parked || status.Progress == nil ||
+				status.Progress.Assistant == nil || status.Progress.Assistant.Message.Content[0].Text != "working" {
+				t.Fatalf("streaming status: %+v, progress=%+v, err=%v", status, status.Progress, err)
+			}
+			status.Progress.Assistant.Message.Content[0].Text = "mutated SDK snapshot"
+			status, err = s.SessionStatus(ctx)
+			if err != nil || status.Progress == nil || status.Progress.Assistant == nil ||
+				status.Progress.Assistant.Message.Content[0].Text != "working" {
+				t.Fatalf("SDK progress is detached: %+v, %v", status, err)
 			}
 			if got := s.Messages(); len(got) != 1 || got[0].Role != "user" {
 				t.Fatalf("transcript during stream %+v", got)
@@ -194,7 +205,7 @@ func TestLiveProgressProcessRecovery(t *testing.T) {
 				t.Fatalf("crash subprocess: %v\n%s", err, output)
 			}
 
-			cfg := session.Config{Model: "progress", Provider: progressProvider(func(_ context.Context, req agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
+			cfg := sdk.Config{Model: "progress", Provider: progressProvider(func(_ context.Context, req agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
 				if slices.ContainsFunc(req.Messages, func(m agent.Message) bool {
 					return slices.ContainsFunc(m.Content, func(b agent.Block) bool { return strings.Contains(b.Text, "stored progress") })
 				}) {
@@ -283,7 +294,7 @@ func TestLiveProgressCrashProcess(t *testing.T) {
 		os.Exit(liveProgressCrashExit)
 		return nil
 	}
-	cfg := session.Config{Model: "progress", Provider: progressProvider(func(_ context.Context, _ agent.Request, emit func(agent.Block) error) (agent.Reply, error) {
+	cfg := sdk.Config{Model: "progress", Provider: progressProvider(func(_ context.Context, _ agent.Request, emit func(agent.Block) error) (agent.Reply, error) {
 		if mode == "tool" {
 			reply, _ := toolReply("call", "progress-tool", "{}")
 			return reply, nil
@@ -315,7 +326,7 @@ func TestAbortedAssistantClearsProgress(t *testing.T) {
 		<-ctx.Done()
 		return agent.Reply{}, ctx.Err()
 	})
-	s, err := durablesession.OpenMemory(ctx, session.Config{Provider: provider, Model: "progress"})
+	s, err := durablesession.OpenMemory(ctx, sdk.Config{Provider: provider, Model: "progress"})
 	if err != nil {
 		t.Fatal(err)
 	}

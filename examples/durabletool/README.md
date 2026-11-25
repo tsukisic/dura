@@ -15,4 +15,4 @@ go build -o "$demo_dir/approval" ./examples/durabletool
 
 另一个 Go 模块可以复制 `main.go`，用 `go mod edit -require=github.com/tsukisic/gopi@v0.0.0 -replace=github.com/tsukisic/gopi=/绝对路径/gopi` 接入本地代码，再运行 `go mod tidy` 和 `go build`。
 
-Workspace 的 RPC 客户端可用 `get_tool_tasks` 发现任务，用 `signal_tool` 提交含 `taskId`、`key` 和 `value` 的信号，再发 `resume` 推进会话。`get_tool_receipt` 按 `taskId` 查询结果。`cancel_tool` 只取消指定调用，随后由 `resume` 执行清理。`abort` 可直接取消并结算停驻的整个会话。
+通过 `Workspace.DurableTools()` 获取控制接口。用 `ToolTasks` 查询任务，用 `SignalTool` 提交信号，再调用会话的 `Resume`。用 `ToolReceipt` 查询回执。用 `CancelTool` 取消指定任务并在恢复时执行清理，或用 `AbortPending` 终止整个停驻会话。

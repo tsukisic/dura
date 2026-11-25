@@ -7,7 +7,7 @@ import (
 	"strings"
 
 	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/session"
+	"github.com/tsukisic/gopi/transcript"
 )
 
 type usageTotal struct {
@@ -46,12 +46,12 @@ func (c *commandSet) sessionInfo() (string, error) {
 	return formatSessionInfo(c.session.Path(), name, c.session.Entries()), nil
 }
 
-func formatSessionInfo(path, name string, entries []session.Entry) string {
+func formatSessionInfo(path, name string, entries []transcript.Entry) string {
 	var messages, users, assistants, calls, results int
 	total := usageTotal{}
 	models := make(map[string]usageTotal)
 	for _, entry := range entries {
-		if msg := entry.Message; entry.Type == session.EntryMessage && msg != nil {
+		if msg := entry.Message; entry.Type == transcript.EntryMessage && msg != nil {
 			messages++
 			switch msg.Role {
 			case "user":

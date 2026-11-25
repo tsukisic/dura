@@ -5,14 +5,13 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"github.com/tsukisic/gopi/session"
+	"github.com/tsukisic/gopi/sdk"
 )
 
 const (
 	ShowThinking           = "showThinking"
 	ExpandTools            = "expandTools"
 	TUIMode                = "tuiMode"
-	Theme                  = "theme"
 	AutocompleteMaxVisible = "autocompleteMaxVisible"
 	SteeringMode           = "steeringMode"
 	FollowUpMode           = "followUpMode"
@@ -20,23 +19,22 @@ const (
 
 	Fullscreen                    = "fullscreen"
 	Regular                       = "regular"
-	DefaultTheme                  = "default"
 	DefaultAutocompleteMaxVisible = 6
 )
 
 type Values struct {
-	ShowThinking, ExpandTools, AutoCompaction  bool
-	TUIMode, Theme, SteeringMode, FollowUpMode string
-	AutocompleteMaxVisible                     int
+	ShowThinking, ExpandTools, AutoCompaction bool
+	TUIMode, SteeringMode, FollowUpMode       string
+	AutocompleteMaxVisible                    int
 }
 
 func Read(raw map[string]json.RawMessage) (Values, error) {
 	p := Values{
-		TUIMode: Fullscreen, Theme: DefaultTheme,
+		TUIMode:                Fullscreen,
 		AutocompleteMaxVisible: DefaultAutocompleteMaxVisible,
-		SteeringMode:           session.QueueOne, FollowUpMode: session.QueueOne, AutoCompaction: true,
+		SteeringMode:           sdk.QueueOne, FollowUpMode: sdk.QueueOne, AutoCompaction: true,
 	}
-	for _, key := range []string{ShowThinking, ExpandTools, TUIMode, Theme, AutocompleteMaxVisible, SteeringMode, FollowUpMode, AutoCompaction} {
+	for _, key := range []string{ShowThinking, ExpandTools, TUIMode, AutocompleteMaxVisible, SteeringMode, FollowUpMode, AutoCompaction} {
 		if value, ok := raw[key]; ok {
 			if err := p.read(key, value); err != nil {
 				return Values{}, err
@@ -64,8 +62,6 @@ func (p *Values) read(key string, raw json.RawMessage) error {
 		dest = &p.ExpandTools
 	case TUIMode:
 		dest = &p.TUIMode
-	case Theme:
-		dest = &p.Theme
 	case AutocompleteMaxVisible:
 		dest = &p.AutocompleteMaxVisible
 	case SteeringMode:
@@ -91,7 +87,7 @@ func (p *Values) read(key string, raw json.RawMessage) error {
 		}
 	case SteeringMode, FollowUpMode:
 		mode := *dest.(*string)
-		if mode != session.QueueOne && mode != session.QueueAll {
+		if mode != sdk.QueueOne && mode != sdk.QueueAll {
 			return fmt.Errorf("%s: use one-at-a-time or all", key)
 		}
 	}

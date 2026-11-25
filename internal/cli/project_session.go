@@ -2,12 +2,16 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
+	"sync"
 
 	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/sdk"
+	"github.com/tsukisic/gopi/resources"
+	"github.com/tsukisic/gopi/tui"
 	"github.com/tsukisic/gopi/workspace"
 )
 
@@ -15,9 +19,6 @@ func (h *toolHost) openProjectSession(ctx context.Context, path, cwd string) err
 	return h.commands.session.SwitchConfigured(ctx, path, cwd, func(ctx context.Context, apply workspace.SwitchExecution) error {
 		h.mu.Lock()
 		defer h.mu.Unlock()
-		if h.closed {
-			return errors.New("tool host is closed")
-		}
 		if cwd == h.cwd {
 			_, err := apply("", nil, "", nil)
 			return err
@@ -42,57 +43,26 @@ func (h *toolHost) openProjectSession(ctx context.Context, path, cwd string) err
 		if err := errors.Join(base.Diagnostics...); err != nil {
 			return err
 		}
-		routes, model, err := modelSetup(options, cwd, h.home)
+		if options.endpoint == "" {
+			// Model overrides apply to the launch project's routes.
+			options.model, options.providerName, options.thinking = "", "", ""
+			options.api, options.apiKey, options.deepSeekThinking = "", "", false
+		}
+		routes, model, err := modelSetup(ctx, options, cwd, h.home, h.stderr)
 		if err != nil {
 			return err
 		}
-		generation, err := startExtensionGeneration(ctx, base, h.ui)
-		if err != nil {
-			return err
-		}
-		// The installer owns the extension once all project inputs are ready.
-		installed := false
-		defer func() {
-			if generation != nil && !installed {
-				if err := generation.host.Close(); err != nil {
-					fmt.Fprintln(h.stderr, err)
-				}
-			}
-		}()
-		catalog, err := generation.discover(ctx, base.CWD, "startup", options.flagOverrides)
-		if err != nil {
-			return err
-		}
-		registry := routes.registry.base
-		if catalog != nil {
-			registry, err = withExtensionModels(registry, catalog.Resources())
+		if model == "" {
+			model, err = savedModelOrError(ctx, path, true, options, routes.registry.Load())
 			if err != nil {
 				return err
 			}
 		}
-		if routes.direct == nil {
-			options.modelPreferences = usableModelPreferences(options.modelPreferences, routes, registry, h.stderr)
-			model, err = options.initialRegistryModel(registry, model)
-			if err != nil {
-				return err
-			}
-		}
-		model, err = routes.resolveIn(model, registry)
-		if err != nil {
-			return err
-		}
-		if routes.direct == nil && options.thinking != "" {
-			model, err = registry.SelectModel(model, nil, &options.thinking)
-			if err != nil {
-				return err
-			}
-		}
-		installed = true
-		return h.installExecution(ctx, base, generation, catalog, routes.registry.base, registry, trust, model, apply)
+		return h.installExecution(ctx, base, routes, trust, model, apply)
 	})
 }
 
-func askSessionTrust(ctx context.Context, ui *sdk.UI, cwd, home string) (projectTrust, error) {
+func askSessionTrust(ctx context.Context, ui *tui.UI, cwd, home string) (projectTrust, error) {
 	const (
 		deny   = "Open with project resources disabled"
 		once   = "Trust for this session"
@@ -103,7 +73,7 @@ func askSessionTrust(ctx context.Context, ui *sdk.UI, cwd, home string) (project
 	if filepath.Dir(cwd) != cwd {
 		options = append(options, parent)
 	}
-	call, err := ui.Submit(ctx, sdk.UIRequest{Method: sdk.UISelect, Title: "Trust project folder? " + cwd, Options: options})
+	call, err := ui.Submit(ctx, tui.UIRequest{Method: tui.UISelect, Title: "Trust project folder? " + cwd, Options: options})
 	if err != nil {
 		return trustDenied, err
 	}
@@ -112,7 +82,7 @@ func askSessionTrust(ctx context.Context, ui *sdk.UI, cwd, home string) (project
 		if err := ctx.Err(); err != nil {
 			return trustDenied, err
 		}
-		return trustDenied, agent.ErrHookCanceled
+		return trustDenied, context.Canceled
 	}
 	switch *result.Value {
 	case once:
@@ -124,4 +94,77 @@ func askSessionTrust(ctx context.Context, ui *sdk.UI, cwd, home string) (project
 	default:
 		return trustDenied, nil
 	}
+}
+
+// toolHost prepares the execution configuration at startup and project switches.
+type toolHost struct {
+	mu        sync.Mutex
+	cwd, home string
+	options   options
+	stderr    io.Writer
+	target    *workspace.Workspace
+	commands  *commandSet
+	ui        *tui.UI
+}
+
+func (h *toolHost) installExecution(ctx context.Context, res *resources.Resources, routes *modelRoutes, trust projectTrust, model string, switchSession workspace.SwitchExecution) error {
+	if h.options.verbose {
+		fmt.Fprintf(h.stderr, "%d context files, %d skills\n", len(res.Context), len(res.Skills))
+	}
+	mode := agent.ToolExecutionMode(h.options.toolExecution)
+	if mode == "" {
+		if raw := res.Settings["toolExecution"]; raw != nil {
+			if err := json.Unmarshal(raw, &mode); err != nil {
+				return fmt.Errorf("toolExecution: %w", err)
+			}
+		}
+	}
+	if err := mode.Validate(); err != nil {
+		return err
+	}
+	keys, err := loadKeybindings(res)
+	if err != nil {
+		return err
+	}
+	tools, err := prepareTools(h.options, res)
+	if err != nil {
+		return err
+	}
+	settings, err := h.options.configuredPreferences(res)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c := h.commands
+	c.modelControlMu.Lock()
+	defer c.modelControlMu.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	registry := routes.registry.Load()
+	execution := routes.execution()
+	system := res.SystemPromptWithReader(defaultCodingPrompt(tools), skillReader(tools))
+	if switchSession != nil {
+		_, err = switchSession(model, execution, system, tools)
+	} else {
+		_, err = h.target.SetExecution(execution, system, tools)
+	}
+	if err != nil {
+		return err
+	}
+	_ = h.target.Controls().SetToolExecution(mode)
+	applyGenerationPreferences(h.target.Controls(), &c.preferences, settings)
+	c.preferences = settings
+	c.routes.registry.Store(registry)
+	if switchSession != nil {
+		h.cwd = res.CWD
+		if h.options.sessionDir == "" {
+			c.dir = sessionDirectory(h.home, res.CWD)
+		}
+	}
+	c.keys, c.res = keys, res
+	c.projectTrusted = trust == trustAllowed || trust == trustEmpty
+	h.options.sessionTrust = trust
+	return nil
 }

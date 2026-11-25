@@ -11,13 +11,13 @@ import (
 	"testing"
 
 	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/session"
+	"github.com/tsukisic/gopi/sdk"
 	"github.com/tsukisic/gopi/workspace"
 )
 
 func TestSwitchAcrossTranscriptFormats(t *testing.T) {
 	ctx := t.Context()
-	cfg := session.Config{Provider: providerFunc(reply), Model: "test"}
+	cfg := sdk.Config{Provider: providerFunc(reply), Model: "test"}
 	dir := t.TempDir()
 	// Misleading extensions exercise content detection.
 	jsonl := filepath.Join(dir, "jsonl.sqlite")
@@ -101,7 +101,7 @@ func TestSwitchAcrossTranscriptFormats(t *testing.T) {
 
 func TestSwitchInfersEngineForNewPath(t *testing.T) {
 	ctx := t.Context()
-	cfg := session.Config{Provider: providerFunc(reply), Model: "test"}
+	cfg := sdk.Config{Provider: providerFunc(reply), Model: "test"}
 	w, err := workspace.Open(ctx, "", "session", cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -144,7 +144,7 @@ func TestCancelledWorkspaceSetupRollsBackPublishedFiles(t *testing.T) {
 	for _, engine := range []string{"session", "durable"} {
 		t.Run(engine, func(t *testing.T) {
 			ctx := t.Context()
-			cfg := session.Config{Provider: providerFunc(reply), Model: "test"}
+			cfg := sdk.Config{Provider: providerFunc(reply), Model: "test"}
 			probe := &setupProbe{}
 			cfg.Tools = []agent.Tool{probe}
 			w, err := workspace.Open(ctx, "", engine, cfg)

@@ -70,7 +70,7 @@ CREATE TABLE tools (
 	PRIMARY KEY (task_id, key)
 );
 
-` + documentSchema + nestedEffectSchema
+` + documentSchema
 
 const documentSchema = `
 CREATE TABLE commits (
@@ -388,11 +388,6 @@ func (r *Runtime) initialize(ctx context.Context, journalMode string) error {
 			return err
 		}
 	}
-	if version >= 1 && version <= 3 {
-		if _, err := tx.ExecContext(ctx, nestedEffectSchema); err != nil {
-			return err
-		}
-	}
 	if version >= 1 && version < 5 {
 		if _, err := tx.ExecContext(ctx, `
 			ALTER TABLE tasks ADD COLUMN background INTEGER NOT NULL DEFAULT 0;
@@ -541,7 +536,6 @@ type Tx struct {
 	seq          CommitSeq
 	taskChanges  map[TaskID]struct{}
 	docChanges   map[DocumentID]DocumentChange
-	forkSources  map[DocumentID]struct{}
 	cancelIDs    []TaskID
 	statements   []sqlMutation
 	otherWrites  bool
@@ -576,11 +570,6 @@ func (tx *Tx) finish() error {
 	if tx.next != nil {
 		if err := tx.applyTransition(); err != nil {
 			return err
-		}
-	}
-	for id := range tx.forkSources {
-		if _, changed := tx.docChanges[id]; changed {
-			return fmt.Errorf("%w: fork source document %d changed in the same transaction", ErrConflict, id)
 		}
 	}
 	return nil

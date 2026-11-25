@@ -15,7 +15,7 @@ func (m *model) renderTranscriptRange(first, end int, live bool) []string {
 	if first == end && !live {
 		return nil
 	}
-	return m.transcript.renderRange(first, end, live, m.width, m.thinking, m.tools, m.colors, m.extensionUI.renders, m.workingDirectory())
+	return m.transcript.renderRange(first, end, live, m.width, m.thinking, m.tools, m.colors, m.workingDirectory())
 }
 
 type transcriptNavigation struct {
@@ -83,7 +83,6 @@ func (m *model) openTranscriptSearch() tea.Cmd {
 	if m.regularScreen {
 		return nil
 	}
-	m.cancelAutocomplete()
 	m.completion = nil
 	input := textinput.New()
 	input.Prompt = "Find "

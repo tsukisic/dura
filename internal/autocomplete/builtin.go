@@ -15,7 +15,7 @@ type attachmentLoader interface {
 	LoadAttachment(string) (agent.Block, error)
 }
 
-func Builtin(input sdk.UIAutocompleteInput, convo sdk.Conversation, commands []sdk.Commands) []sdk.UIAutocompleteItem {
+func Builtin(input Input, convo sdk.Conversation, commands []sdk.Commands) []Item {
 	if prefix, slash := SlashPrefix(input.Draft); slash {
 		return slashCommands(prefix, convo, commands)
 	}
@@ -41,7 +41,7 @@ func SlashPrefix(draft string) (string, bool) {
 	return prefix, slash && !strings.ContainsRune(prefix, '/') && !strings.ContainsFunc(prefix, unicode.IsSpace)
 }
 
-func slashCommands(prefix string, convo sdk.Conversation, commands []sdk.Commands) []sdk.UIAutocompleteItem {
+func slashCommands(prefix string, convo sdk.Conversation, commands []sdk.Commands) []Item {
 	matching := make(map[string]bool)
 	add := func(names ...string) {
 		for _, name := range names {
@@ -50,7 +50,7 @@ func slashCommands(prefix string, convo sdk.Conversation, commands []sdk.Command
 			}
 		}
 	}
-	add("hotkeys", "settings", "tree", "fork", "copy", "quit", "debug")
+	add("hotkeys", "settings", "tree", "fork", "copy", "quit", "debug", "tasks")
 	if _, ok := convo.(sdk.Compactor); ok {
 		add("compact")
 	}
@@ -79,18 +79,19 @@ func slashCommands(prefix string, convo sdk.Conversation, commands []sdk.Command
 		}
 	}
 	names := slices.Sorted(maps.Keys(matching))
-	items := make([]sdk.UIAutocompleteItem, 0, len(names))
+	items := make([]Item, 0, len(names))
 	for _, name := range names {
 		value := "/" + name
-		items = append(items, sdk.UIAutocompleteItem{Value: value, Label: value, Description: commandHelp[name],
-			Edit: &sdk.UIAutocompleteEdit{End: len(prefix) + 1, Text: value + " "}})
+		items = append(items, Item{Value: value, Label: value, Description: commandHelp[name],
+			Edit: &Edit{End: len(prefix) + 1, Text: value + " "}})
 	}
 	return items
 }
 
 var commandHelp = map[string]string{
-	"reload": "Reload project resources and extensions", "resume": "Open a saved conversation",
-	"tree": "Navigate the current conversation tree", "fork": "Start a branch from an earlier message",
+	"resume": "Continue interrupted work. Use /resume list for saved sessions",
+	"tasks":  "Inspect, signal, or cancel durable work",
+	"tree":   "Navigate the current conversation tree", "fork": "Start a branch from an earlier message",
 	"compact": "Summarize older messages", "model": "Choose the active model", "effort": "Choose the reasoning effort",
 	"settings": "Change terminal and session settings", "debug": "Save local terminal diagnostics",
 	"new": "Start a conversation", "session": "Show current session details", "export": "Export the current transcript",

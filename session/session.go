@@ -3,37 +3,21 @@ package session
 import (
 	"context"
 	"errors"
-	"fmt"
 	"slices"
 	"strings"
 	"sync"
 
 	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/internal/userinput"
 	"github.com/tsukisic/gopi/sdk"
+	"github.com/tsukisic/gopi/transcript"
 )
 
-var (
-	ErrBusy           = errors.New("session operation in progress")
-	ErrIdle           = errors.New("session is not accepting queued input")
-	ErrNoContinuation = errors.New("session has no pending conversation to resume")
-)
-
-type Config struct {
-	CWD            string // workspace for newly created transcripts
-	Provider       agent.Provider
-	Model          string
-	System         string
-	Tools          []agent.Tool
-	ToolExecution  agent.ToolExecutionMode
-	AutoCompaction AutoCompactionConfig
-	Controls       *Controls
-}
+var ErrNoContinuation = errors.New("session has no pending conversation to resume")
 
 type Session struct {
 	store          Store
-	autoCompaction AutoCompactionConfig
-	controls       *Controls
+	autoCompaction sdk.AutoCompactionConfig
+	controls       *sdk.Controls
 
 	mu          sync.Mutex
 	provider    agent.Provider
@@ -42,9 +26,8 @@ type Session struct {
 	system      string
 	catalog     *toolCatalog
 	requestDone chan struct{}
-	inputCalls  userinput.Calls
 	active      *operation
-	history     history
+	history     transcript.Tree
 	subscribers []*subscriber
 	emitMu      sync.Mutex
 }
@@ -95,7 +78,6 @@ func newSession(config Config, store Store) (*Session, error) {
 		model:          config.Model,
 		baseModel:      config.Model,
 		catalog:        catalog,
-		history:        history{byID: make(map[string]int)},
 	}, nil
 }
 
@@ -112,16 +94,16 @@ func OpenStore(ctx context.Context, store Store, config Config) (*Session, error
 	if err != nil {
 		return nil, err
 	}
-	for _, entry := range entries {
-		if err := s.history.add(cloneEntry(entry)); err != nil {
-			return nil, fmt.Errorf("load session entry %q: %w", entry.ID, err)
-		}
+	tree, err := transcript.NewTree(ctx, transcript.CloneEntries(entries))
+	if err != nil {
+		return nil, err
 	}
+	s.history = *tree
 	return s, nil
 }
 
 func (s *Session) branchModel() string {
-	if model := BranchModel(s.history.entries, s.history.head()); model != "" {
+	if model := s.history.Model(); model != "" {
 		return model
 	}
 	return s.baseModel
@@ -145,8 +127,8 @@ func (s *Session) SetModel(model string) error {
 		s.model = model
 		return nil
 	}
-	head := s.history.head()
-	if BranchModel(s.history.entries, head) == model {
+	head := s.history.Head()
+	if s.history.Model() == model {
 		s.model = model
 		return nil
 	}
@@ -191,7 +173,7 @@ func (s *Session) deliver(event agent.Event) {
 	subscribers := slices.Clone(s.subscribers)
 	s.mu.Unlock()
 	for _, subscriber := range subscribers {
-		subscriber.listen(cloneEvent(event))
+		subscriber.listen(transcript.CloneEvent(event))
 	}
 }
 
@@ -216,7 +198,7 @@ func (s *Session) begin(ctx context.Context, accepting bool) (*operation, error)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.active != nil {
-		return nil, ErrBusy
+		return nil, sdk.ErrBusy
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -266,33 +248,15 @@ func (s *Session) enqueueMessage(message agent.Message, steer bool) error {
 		return err
 	}
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	op := s.active
 	if op == nil || !op.accepting || op.ctx.Err() != nil {
-		s.mu.Unlock()
-		return ErrIdle
-	}
-	provider := s.provider
-	ctx, done := s.inputCalls.Start(op.ctx)
-	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		s.inputCalls.Finish(done)
-	}()
-
-	message, err := userinput.Transform(ctx, provider, message, validatePrompt)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.active != op || !op.accepting || ctx.Err() != nil {
-		return ErrIdle
-	}
-	if err != nil {
-		return err
+		return sdk.ErrIdle
 	}
 	if steer {
-		op.steer = append(op.steer, message)
+		op.steer = append(op.steer, transcript.CloneMessage(message))
 	} else {
-		op.followUp = append(op.followUp, message)
+		op.followUp = append(op.followUp, transcript.CloneMessage(message))
 	}
 	return nil
 }
@@ -303,13 +267,13 @@ func (s *Session) next(op *operation, moreTools bool) ([]agent.Message, bool) {
 	if op.ctx.Err() == nil {
 		steering, followUp := s.controls.QueueModes()
 		if len(op.steer) > 0 {
-			return TakeQueued(&op.steer, steering), true
+			return sdk.TakeQueued(&op.steer, steering), true
 		}
 		if moreTools {
 			return nil, true
 		}
 		if len(op.followUp) > 0 {
-			return TakeQueued(&op.followUp, followUp), true
+			return sdk.TakeQueued(&op.followUp, followUp), true
 		}
 	}
 	op.accepting = false
@@ -318,35 +282,4 @@ func (s *Session) next(op *operation, moreTools bool) ([]agent.Message, bool) {
 
 func textMessage(role, text string) agent.Message {
 	return agent.Message{Role: role, Content: []agent.Block{{Type: "text", Text: text}}}
-}
-
-func cloneBlock(block agent.Block) agent.Block {
-	block.Arguments = slices.Clone(block.Arguments)
-	block.ToolPreview = slices.Clone(block.ToolPreview)
-	return block
-}
-
-func cloneMessage(message agent.Message) agent.Message {
-	message.Content = slices.Clone(message.Content)
-	for i := range message.Content {
-		message.Content[i] = cloneBlock(message.Content[i])
-	}
-	return message
-}
-
-func cloneEvent(event agent.Event) agent.Event {
-	event.ToolPreview = slices.Clone(event.ToolPreview)
-	if event.Message != nil {
-		message := cloneMessage(*event.Message)
-		event.Message = &message
-	}
-	if event.Block != nil {
-		block := cloneBlock(*event.Block)
-		event.Block = &block
-	}
-	if event.Usage != nil {
-		usage := *event.Usage
-		event.Usage = &usage
-	}
-	return event
 }

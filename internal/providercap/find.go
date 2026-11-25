@@ -1,19 +1,18 @@
 package providercap
 
-// Find discovers optional hooks through transparent provider wrappers.
+import "github.com/tsukisic/gopi/agent"
+
+// Find discovers optional capabilities through transparent provider wrappers.
 func Find[T any](provider any) (T, bool) {
-	for provider != nil {
-		if capability, ok := provider.(T); ok {
-			return capability, true
-		}
-		wrapper, ok := provider.(interface{ ProviderBase() any })
-		if !ok {
-			break
-		}
-		provider = wrapper.ProviderBase()
+	return agent.FindProviderCapability[T](provider)
+}
+
+// ModelRouteVersion identifies the selected route across a durable reopen.
+func ModelRouteVersion(provider any, selector string) string {
+	if versioner, ok := Find[interface{ ModelRouteVersion(string) string }](provider); ok {
+		return versioner.ModelRouteVersion(selector)
 	}
-	var zero T
-	return zero, false
+	return ""
 }
 
 // Deferred resolves the optional capability for the selected route.

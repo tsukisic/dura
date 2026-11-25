@@ -15,7 +15,7 @@ import (
 )
 
 var progressDocument = durable.DocumentDefinition{
-	Key: "test.progress", Version: 1, History: durable.HistoryLatest, Fork: durable.ForkInitial,
+	Key: "test.progress", Version: 1, History: durable.HistoryLatest,
 }
 
 func openCommitBackend(t *testing.T, backend string, opts durable.Options) *durable.Runtime {

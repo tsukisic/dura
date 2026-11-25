@@ -1,5 +1,5 @@
 // Package durablesession implements sdk.Conversation with SQLite-backed
-// generation tasks. It accepts the same session.Config, agent.Provider,
+// generation tasks. It accepts the same sdk.Config, agent.Provider,
 // and agent.Tool implementations as the in-memory engine.
 //
 //	s, err := durablesession.Open(ctx, path, config)

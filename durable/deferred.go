@@ -19,7 +19,7 @@ const (
 const DeferUntilFlush time.Duration = -1
 
 // CommitOptions configures one transaction. A deferred transaction holds only
-// updates to existing, unowned HistoryLatest or HistorySnapshot documents with ForkInitial at
+// updates to existing, unowned HistoryLatest or HistorySnapshot documents at
 // their stored version. All other writes are stored before the call returns.
 // Within defaults to Runtime Options.PersistWithin. A pointer to zero
 // requests immediate persistence, and DeferUntilFlush sets no deadline.
@@ -102,7 +102,7 @@ func (tx *Tx) setDocumentPolicy(doc Document, def DocumentDefinition) {
 		return
 	}
 	canDefer := def.History == HistoryLatest || def.History == HistorySnapshot
-	if doc.StoredVersion != def.Version || !canDefer || def.Fork != ForkInitial {
+	if doc.StoredVersion != def.Version || !canDefer {
 		delete(tx.policies, doc.Record.ID)
 		return
 	}

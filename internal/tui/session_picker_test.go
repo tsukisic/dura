@@ -41,7 +41,7 @@ func TestResumePickerTogglesScopeAndUsesTypedOpen(t *testing.T) {
 	host := &resumePickerHost{}
 	m := newModel(t.Context(), idleConversation{}, &inbox{ready: make(chan struct{}, 1)}, nil, []sdk.Commands{host})
 	m.Update(tea.WindowSizeMsg{Width: 100, Height: 20})
-	m.showResume()
+	m.command("resume", "list")
 	if view := ansi.Strip(m.View().Content); !strings.Contains(view, "current project") || !strings.Contains(view, "local.jsonl") || strings.Contains(view, "remote.sqlite") {
 		t.Fatalf("current project view: %s", view)
 	}
@@ -76,7 +76,7 @@ func TestResumePickerContinuesSelectedPendingSession(t *testing.T) {
 	host := &resumePickerHost{}
 	conversation := &pendingPickerConversation{}
 	m := newModel(t.Context(), conversation, &inbox{ready: make(chan struct{}, 1)}, nil, []sdk.Commands{host})
-	m.showResume()
+	m.command("resume", "list")
 	_, cmd := m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter}))
 	if cmd == nil || m.op.name != "Resuming" {
 		t.Fatal("selecting the pending session did not start resume")

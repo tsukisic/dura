@@ -220,10 +220,7 @@ func (r *Runtime) reserve(ctx context.Context, last TaskID, scope scheduleScope,
 			worked = true
 			return nil
 		}
-		background := make(map[TaskID]bool, len(candidates))
-		for _, row := range candidates {
-			background[row.ID] = row.Background || background[row.Owner]
-		}
+		background := backgroundTasks(candidates)
 		r.mu.Lock()
 		active := make(map[TaskID]bool, len(r.active))
 		var foregroundBusy, foregroundExclusive bool
@@ -290,6 +287,11 @@ func (r *Runtime) reserve(ctx context.Context, last TaskID, scope scheduleScope,
 					}
 					continue
 				}
+				if row.Status == Sleeping {
+					if err := tx.recordSleepingWake(row, wake); err != nil {
+						return err
+					}
+				}
 				row.Wake = wake
 			}
 			var data []byte
@@ -315,6 +317,14 @@ func (r *Runtime) reserve(ctx context.Context, last TaskID, scope scheduleScope,
 		return nil
 	})
 	return task, worked, deadline, timedWait, err
+}
+
+func backgroundTasks(candidates []storedTask) map[TaskID]bool {
+	background := make(map[TaskID]bool, len(candidates))
+	for _, row := range candidates {
+		background[row.ID] = row.Background || background[row.Owner]
+	}
+	return background
 }
 
 func (tx *Tx) liveTasks() ([]storedTask, error) {
@@ -393,7 +403,7 @@ func (tx *Tx) ready(task storedTask, now time.Time) (bool, *Wake, error) {
 		}
 		return true, &Wake{Reason: WakeTasks, Tasks: terminal}, nil
 	case Sleeping:
-		return tx.wakeSleeping(task, now)
+		return tx.sleepingWake(task, now)
 	default:
 		return false, nil, fmt.Errorf("durable: unsupported task status %q", task.Status)
 	}
@@ -401,36 +411,45 @@ func (tx *Tx) ready(task storedTask, now time.Time) (bool, *Wake, error) {
 
 func (tx *Tx) reconcileFailFast(candidates []storedTask) error {
 	for _, waiter := range candidates {
-		if waiter.Status != Waiting || waiter.CancelRequested || waiter.park.Policy != WaitFailFast {
-			continue
+		targets, err := tx.failFastTargets(waiter)
+		if err != nil {
+			return err
 		}
-		var failed bool
-		var remaining []TaskID
-		for _, id := range waiter.park.On {
-			var status, held TaskStatus
-			var canceled bool
-			if err := tx.row("SELECT status, held_status, cancel_requested FROM tasks WHERE id = ?", id).
-				Scan(&status, &held, &canceled); err != nil {
+		for _, id := range targets {
+			if err := tx.cancelTree(id, "", false); err != nil {
 				return err
-			}
-			switch {
-			case status.Terminal():
-				failed = failed || status != Completed
-			case status == Completing && held != Completed:
-				failed = true
-			case !canceled:
-				remaining = append(remaining, id)
-			}
-		}
-		if failed {
-			for _, id := range remaining {
-				if err := tx.cancelTree(id, "", false); err != nil {
-					return err
-				}
 			}
 		}
 	}
 	return nil
+}
+
+func (tx *Tx) failFastTargets(waiter storedTask) ([]TaskID, error) {
+	if waiter.Status != Waiting || waiter.CancelRequested || waiter.park.Policy != WaitFailFast {
+		return nil, nil
+	}
+	var failed bool
+	var remaining []TaskID
+	for _, id := range waiter.park.On {
+		var status, held TaskStatus
+		var canceled bool
+		if err := tx.row("SELECT status, held_status, cancel_requested FROM tasks WHERE id = ?", id).
+			Scan(&status, &held, &canceled); err != nil {
+			return nil, err
+		}
+		switch {
+		case status.Terminal():
+			failed = failed || status != Completed
+		case status == Completing && held != Completed:
+			failed = true
+		case !canceled:
+			remaining = append(remaining, id)
+		}
+	}
+	if failed {
+		return remaining, nil
+	}
+	return nil, nil
 }
 
 func (t *TaskContext) invoke(runCtx context.Context) error {

@@ -7,7 +7,7 @@ import (
 
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/session"
+	"github.com/tsukisic/gopi/transcript"
 )
 
 func (s *Session) startBackgroundScheduler(ctx context.Context) error {
@@ -32,7 +32,7 @@ func (s *Session) startBackgroundScheduler(ctx context.Context) error {
 }
 
 func (s *Session) startBackgroundCompaction(ctx context.Context, task *durable.TaskContext, request requestState) error {
-	ctx = session.WithCompactionReason(ctx, "threshold")
+	ctx = transcript.WithCompactionReason(ctx, "threshold")
 	return task.Commit(ctx, func(tx *durable.Tx) error {
 		state, err := readState(tx)
 		if err != nil {
@@ -50,10 +50,10 @@ func (s *Session) startBackgroundCompaction(ctx context.Context, task *durable.T
 }
 
 type compactionWrite struct {
-	TaskID durable.TaskID `json:"taskId"`
-	Tail   string         `json:"tail"`
-	Reason string         `json:"reason"`
-	Entry  session.Entry  `json:"entry"`
+	TaskID durable.TaskID   `json:"taskId"`
+	Tail   string           `json:"tail"`
+	Reason string           `json:"reason"`
+	Entry  transcript.Entry `json:"entry"`
 }
 
 type compactionPlacement struct {
@@ -63,17 +63,18 @@ type compactionPlacement struct {
 
 func (p compactionPlacement) event() agent.Event {
 	entry := p.write.Entry
-	event := agent.Event{Type: agent.EventCompactionEnd, Reason: p.write.Reason, Usage: entry.Usage}
+	event := agent.Event{Type: agent.EventCompactionEnd, Reason: p.write.Reason, Background: true, Usage: entry.Usage}
 	if p.messages == nil {
 		event.Error = "compaction selection is stale"
 		return event
 	}
 	event.EntryID, event.StopReason, event.Message = entry.ID, entry.StopReason, &p.messages[0]
+	event.EstimatedTokensAfter = agent.EstimateInputTokens(agent.Request{Messages: p.messages})
 	return event
 }
 
 func (s *Session) settleBackgroundCompaction(
-	ctx context.Context, task *durable.TaskContext, input compactionInput, entry *session.Entry, reason error, usage agent.Usage,
+	ctx context.Context, task *durable.TaskContext, input compactionInput, entry *transcript.Entry, reason error, usage agent.Usage,
 ) error {
 	s.transcriptMu.Lock()
 	var placements []compactionPlacement
@@ -119,38 +120,37 @@ func (s *Session) settleBackgroundCompaction(
 
 // Called with exclusive transcript access, either from a generation boundary
 // or while transcriptMu prevents a new operation from starting.
-func (s *Session) placeCompactionWrites(ctx context.Context, tx *durable.Tx, state *persistedState, prior *session.Entry) ([]compactionPlacement, error) {
+func (s *Session) placeCompactionWrites(ctx context.Context, tx *durable.Tx, state *persistedState, prior *transcript.Entry) ([]compactionPlacement, error) {
 	if len(state.CompactionWrites) == 0 {
 		return nil, nil
 	}
 	s.mu.Lock()
-	entries, provider, model := slices.Clone(s.entries), s.provider, s.model
+	entries := slices.Clone(s.entries)
 	s.mu.Unlock()
 	if prior != nil {
 		entries = append(entries, *prior)
 	}
+	tree, err := transcript.NewTree(ctx, entries)
+	if err != nil {
+		return nil, err
+	}
+	if tree.Head() != state.head() {
+		return nil, transcript.ErrStoreConflict
+	}
 	var placements []compactionPlacement
 	for _, write := range state.CompactionWrites {
-		projection, err := session.OpenStore(ctx, historyStore{entries: entries}, session.Config{Provider: provider, Model: model})
-		if err != nil {
-			return nil, err
-		}
-		if projection.Head() != state.head() {
-			return nil, session.ErrStoreConflict
-		}
 		placement := compactionPlacement{write: write}
-		if projection.CanPlaceCompaction(write.Tail, write.Entry.Compaction.FirstKeptID) {
+		if tree.CanPlaceCompaction(write.Tail, write.Entry.Compaction.FirstKeptID) {
 			entry := &placement.write.Entry
 			entry.ParentID = state.head()
+			if err := tree.ValidateAppend(*entry); err != nil {
+				return nil, err
+			}
 			if err := appendEntry(tx, state, entry); err != nil {
 				return nil, err
 			}
-			entries = append(entries, *entry)
-			history, err := session.OpenStore(ctx, historyStore{entries: entries}, session.Config{Provider: provider, Model: model})
-			if err != nil {
-				return nil, err
-			}
-			placement.messages = history.Messages()
+			tree.AppendValidated(*entry)
+			placement.messages = tree.Messages()
 		}
 		placements = append(placements, placement)
 	}

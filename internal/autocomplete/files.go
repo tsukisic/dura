@@ -8,8 +8,6 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
-
-	"github.com/tsukisic/gopi/sdk"
 )
 
 // FileReferences visits standalone @path and @"path with spaces" tokens,
@@ -51,11 +49,11 @@ func FileReference(path string) string {
 	return "@" + path
 }
 
-func files(draft string, cursor int, cwd string) []sdk.UIAutocompleteItem {
+func files(draft string, cursor int, cwd string) []Item {
 	if strings.HasPrefix(strings.TrimSpace(draft), "!") {
 		return nil
 	}
-	var items []sdk.UIAutocompleteItem
+	var items []Item
 	_ = FileReferences(draft, func(start, end int, token string) error {
 		if cursor < start+1 || cursor > end {
 			return nil
@@ -78,9 +76,9 @@ func files(draft string, cursor int, cwd string) []sdk.UIAutocompleteItem {
 			if directory && strings.HasSuffix(text, "\"") {
 				at-- // Continue typing inside the quotes of a directory reference.
 			}
-			items = append(items, sdk.UIAutocompleteItem{
+			items = append(items, Item{
 				Value: path, Label: "@" + path, Continue: directory,
-				Edit: &sdk.UIAutocompleteEdit{Start: start, End: end, Text: text, Cursor: &at},
+				Edit: &Edit{Start: start, End: end, Text: text, Cursor: &at},
 			})
 		}
 		return nil

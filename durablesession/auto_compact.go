@@ -8,7 +8,7 @@ import (
 
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/session"
+	"github.com/tsukisic/gopi/transcript"
 )
 
 const phaseCompaction = "compaction"
@@ -29,7 +29,7 @@ func (s *Session) startModelCompaction(
 	} else {
 		wait.Request.PreflightDone = true
 	}
-	ctx = session.WithCompactionReason(ctx, reason)
+	ctx = transcript.WithCompactionReason(ctx, reason)
 	return task.Commit(ctx, func(tx *durable.Tx) error {
 		state, err := readState(tx)
 		if err != nil {
@@ -70,7 +70,7 @@ func (s *Session) afterModelCompaction(ctx context.Context, task *durable.TaskCo
 			return s.failModel(ctx, task, fmt.Errorf("stream assistant response: %w", reason))
 		}
 		if result.EntryID == "" {
-			reason := errors.Join(errors.New(wait.OverflowError), session.ErrNothingToCompact)
+			reason := errors.Join(errors.New(wait.OverflowError), transcript.ErrNothingToCompact)
 			return s.failModel(ctx, task, fmt.Errorf("stream assistant response: %w", reason))
 		}
 	}

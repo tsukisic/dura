@@ -19,19 +19,10 @@ func TestResponseAccounting(t *testing.T) {
 			name: "responses",
 			read: func() (agent.Reply, error) {
 				return readResponses(strings.NewReader("data: "+`{"type":"response.created","response":{"model":"actual"}}`+"\n\n"+
-					"data: "+`{"type":"response.completed","response":{"usage":{"input_tokens":20,"output_tokens":2,"input_tokens_details":{"cached_tokens":8},"cost":0.25,"is_byok":true,"cost_details":{"upstream_inference_cost":0.5}}}}`+"\n\n"), emitter{ctx: t.Context()}, nil)
+					"data: "+`{"type":"response.completed","response":{"usage":{"input_tokens":20,"output_tokens":2,"input_tokens_details":{"cached_tokens":8},"cost":0.25,"is_byok":true,"cost_details":{"upstream_inference_cost":0.5}}}}`+"\n\n"), emitter{ctx: t.Context()})
 			},
 			tokens: agent.Usage{Input: 12, Output: 2, CacheRead: 8},
 			cost:   new(0.75),
-		},
-		{
-			name: "anthropic",
-			read: func() (agent.Reply, error) {
-				return readAnthropic(strings.NewReader("data: "+`{"type":"message_start","message":{"model":"actual","usage":{"input_tokens":20,"cache_read_input_tokens":8,"cache_creation_input_tokens":3}}}`+"\n\n"+
-					"data: "+`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}`+"\n\n"+
-					"data: "+`{"type":"message_stop"}`+"\n\n"), emitter{ctx: t.Context()})
-			},
-			tokens: agent.Usage{Input: 20, Output: 2, CacheRead: 8, CacheWrite: 3},
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {

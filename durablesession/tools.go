@@ -7,18 +7,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/durable"
 	"github.com/tsukisic/gopi/sdk/durabletool"
+	"github.com/tsukisic/gopi/transcript"
 )
 
-// ToolReplayPolicy is implemented by tools that explicitly support replay.
-type ToolReplayPolicy interface {
-	ReplayPolicy() durable.ReplayPolicy
-}
+// ToolReplayPolicy is the durable replay policy declaration.
+type ToolReplayPolicy = durable.ToolReplayPolicy
 
 // ToolVersion identifies tool behavior across reopen, including backend changes.
 type ToolVersion interface {
@@ -135,15 +133,12 @@ func bindTool(tool agent.Tool) (toolBinding, error) {
 		return toolBinding{}, errors.New("tool is nil")
 	}
 	spec := tool.Spec()
-	if strings.TrimSpace(spec.Name) == "" {
-		return toolBinding{}, errors.New("tool name is empty")
+	if err := transcript.ValidateToolName(spec.Name); err != nil {
+		return toolBinding{}, err
 	}
-	if err := spec.ExecutionMode.Validate(); err != nil {
-		return toolBinding{}, fmt.Errorf("tool %q: %w", spec.Name, err)
-	}
-	spec = spec.Clone()
-	if len(spec.Parameters) == 0 {
-		spec.Parameters = json.RawMessage(`{"type":"object"}`)
+	spec, err := transcript.NormalizeToolSpec(spec)
+	if err != nil {
+		return toolBinding{}, err
 	}
 	var encoded bytes.Buffer
 	if err := json.Compact(&encoded, spec.Parameters); err != nil {
@@ -151,8 +146,10 @@ func bindTool(tool agent.Tool) (toolBinding, error) {
 	}
 	spec.Parameters = encoded.Bytes()
 	policy := durable.ReplayUnsafe
-	if replay, ok := tool.(ToolReplayPolicy); ok {
+	if replay, ok := tool.(durable.ToolReplayPolicy); ok {
 		policy = replay.ReplayPolicy()
+	} else if replay, ok := tool.(agent.ReplaySafeTool); ok && replay.ReplaySafe() {
+		policy = durable.ReplaySafe
 	}
 	if policy != durable.ReplaySafe && policy != durable.ReplayUnsafe {
 		return toolBinding{}, fmt.Errorf("tool %q has invalid replay policy %q", spec.Name, policy)
@@ -247,8 +244,6 @@ func (s *Session) executeTool(
 		return toolError(block.ID, fmt.Sprintf("tool %q was not declared for this request", block.Name)), nil
 	}
 	binding := pin.bindings[block.Name]
-	nestedTool, supportsNested := binding.tool.(interface{ DurableNestedEffects() bool })
-	nested := supportsNested && nestedTool.DurableNestedEffects()
 	result, err := group.RunWithSettlement(ctx, durable.ToolCall{
 		Key:  fmt.Sprintf("%s/%d", turn.Request.ID, index),
 		Name: block.Name, Arguments: toolArguments(call), Replay: declared.Replay,
@@ -259,7 +254,6 @@ func (s *Session) executeTool(
 		if err := s.startToolProgress(ctx, taskID, turn.Request.ID, progressIndex); err != nil {
 			return nil, err
 		}
-		ctx = toolExecutionContext(ctx, call)
 		content, err := binding.tool.Execute(ctx, bytes.Clone(intent.Arguments), func(update string) {
 			s.reportToolProgress(ctx, turn.Request.ID, progressIndex, block, update)
 		})
@@ -268,7 +262,7 @@ func (s *Session) executeTool(
 			return agent.ToolResultMessage(block.ID, content, err), nil
 		}
 		return content, err
-	}, nested, func(tx *durable.Tx) error {
+	}, func(tx *durable.Tx) error {
 		return setToolProgressStatus(tx, turn.Request.ID, progressIndex, ToolDone)
 	})
 	if err != nil {
@@ -304,12 +298,4 @@ func toolArguments(call agent.ModelToolCall) json.RawMessage {
 		return call.PreparedArguments
 	}
 	return call.Block.Arguments
-}
-
-func toolExecutionContext(ctx context.Context, call agent.ModelToolCall) context.Context {
-	ctx = agent.WithToolCallID(ctx, call.Block.ID)
-	if call.PreparedArguments != nil {
-		ctx = agent.WithPreparedToolArguments(ctx)
-	}
-	return ctx
 }

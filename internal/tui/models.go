@@ -13,7 +13,6 @@ type modelHost interface {
 	AvailableModels() []provider.Model
 	CurrentModel() provider.Model
 	SetRPCModel(string, string) (provider.Model, error)
-	CycleModel() (*provider.Model, bool, error)
 	CycleThinkingLevel() (provider.ThinkingLevel, error)
 }
 
@@ -100,27 +99,6 @@ func (m *model) setModel(modelID string) tea.Cmd {
 func (m *model) setModelFromHost(host modelHost, providerID, modelID string) tea.Cmd {
 	return m.changeModel("Switching model", modelID, func() error {
 		_, err := host.SetRPCModel(providerID, modelID)
-		return err
-	})
-}
-
-func (m *model) cycleModel(backward bool) tea.Cmd {
-	host := m.modelHost()
-	if host == nil {
-		return nil
-	}
-	cycle := host.CycleModel
-	if backward {
-		reverse, ok := host.(interface {
-			CycleModelBackward() (*provider.Model, bool, error)
-		})
-		if !ok {
-			return nil
-		}
-		cycle = reverse.CycleModelBackward
-	}
-	return m.changeModel("Cycling model", "", func() error {
-		_, _, err := cycle()
 		return err
 	})
 }

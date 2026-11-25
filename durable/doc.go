@@ -58,11 +58,6 @@
 // returned on subsequent calls. For external deduplication, use ToolIntent.ID
 // as the receiver's idempotency key.
 //
-// An orchestrating tool can use TaskContext.ToolWithNestedEffects. Its
-// executor obtains NestedEffects from its context, admits calls by position,
-// and runs each one with its own intent and receipt. The outer receipt remains
-// authoritative. Nested recovery applies to outer intents created with opt-in.
-//
 // Transaction(context.Context, func(*Tx) error) can atomically submit
 // tasks, deliver signals, and put documents. Use the Tx methods inside the
 // callback so reads see its writes and callback failure rolls back all changes.
@@ -71,8 +66,8 @@
 // each stored transaction in sequence.
 //
 // TransactionWithOptions and TaskContext.CommitWithOptions accept
-// CommitOptions. PersistDeferred allows existing root documents with ForkInitial
-// and HistoryLatest or HistorySnapshot to publish live progress before it reaches storage.
+// CommitOptions. PersistDeferred allows existing root documents with HistoryLatest
+// or HistorySnapshot to publish live progress before it reaches storage.
 // Snapshot and WatchDocument expose this state with Document.Deferred.
 // Historical reads and WatchCommits follow stored revisions. A transaction
 // that reads a held value and writes a durable result stores both together.
@@ -99,11 +94,4 @@
 // created in that transaction. A task in Completing still owns its documents.
 // WatchTaskDocument delivers retirement as a final event. Retiring and later
 // recreating a key gives it a new DocumentID.
-//
-// Runtime.ForkDocument(ctx, source, revision, target) creates an independent
-// revision-one document from the stored source snapshot. Revision zero selects
-// the latest committed source. ForkDocumentWithOptions additionally supports
-// initial (the target remains absent for lazy initialization), current, and
-// asOf by commit sequence. Copies preserve the source's stored version. The Tx
-// variants stage copies atomically with other changes.
 package durable

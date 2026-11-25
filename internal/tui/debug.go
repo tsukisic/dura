@@ -20,7 +20,6 @@ type terminalDiagnostics struct {
 	Width       int         `json:"width"`
 	Height      int         `json:"height"`
 	Mode        string      `json:"mode"`
-	Theme       string      `json:"theme"`
 	Model       string      `json:"model"`
 	SessionPath string      `json:"sessionPath,omitempty"`
 	Offset      int         `json:"scrollOffset"`
@@ -39,7 +38,7 @@ func (m *model) debug() tea.Cmd {
 		mode = "regular"
 	}
 	d := terminalDiagnostics{
-		Width: m.width, Height: m.height, Mode: mode, Theme: m.theme,
+		Width: m.width, Height: m.height, Mode: mode,
 		Model: m.currentModel, SessionPath: m.conversationPath(), Offset: m.viewport.YOffset(),
 		Following: m.following, Messages: len(m.convo.Messages()),
 	}

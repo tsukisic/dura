@@ -7,6 +7,9 @@ import (
 	"strings"
 
 	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/gopi/internal/providercap"
+	"github.com/tsukisic/gopi/sdk"
+	"github.com/tsukisic/gopi/transcript"
 )
 
 // Prompt runs a text prompt and any tool or queued turns it produces.
@@ -19,7 +22,7 @@ func (s *Session) PromptMessage(ctx context.Context, message agent.Message) erro
 	if err := validatePrompt(message); err != nil {
 		return err
 	}
-	return s.run(ctx, cloneMessage(message))
+	return s.run(ctx, transcript.CloneMessage(message))
 }
 
 func validatePrompt(message agent.Message) error {
@@ -67,24 +70,11 @@ func (s *Session) run(ctx context.Context, input agent.Message) (err error) {
 		}
 	}()
 	var inputs []agent.Message
-	var start agent.AgentStartPatch
 	if input.Role != "" {
-		input, start, err = PrepareUserRequest(op.ctx, provider, input, request)
-		if err != nil {
+		if err := op.ctx.Err(); err != nil {
 			return err
 		}
-		request.Model, err = agent.SelectModel(provider, request.Model, start.Model, start.Thinking)
-		if err != nil {
-			return fmt.Errorf("before agent start: %w", err)
-		}
-		if start.ActiveTools != nil {
-			request.Tools, err = agent.SelectTools(request.Tools, start.ActiveTools, func(spec agent.ToolSpec) string { return spec.Name })
-			if err != nil {
-				return fmt.Errorf("before agent start: %w", err)
-			}
-			catalog = catalog.selectSpecs(request.Tools)
-		}
-		inputs = append([]agent.Message{input}, start.Messages...)
+		inputs = []agent.Message{input}
 	}
 	end.Type = agent.EventAgentEnd
 	s.emit(agent.Event{Type: agent.EventAgentStart})
@@ -96,14 +86,11 @@ func (s *Session) run(ctx context.Context, input agent.Message) (err error) {
 	}
 
 	for {
-		if start.SystemPrompt != nil {
-			request.System = *start.SystemPrompt
-		}
 		moreTools, postCompact, err := s.turn(op.ctx, inputs, request, catalog, provider, s.controls.ToolExecution())
 		if postCompact && op.ctx.Err() == nil {
 			s.emit(agent.Event{Type: agent.EventAgentAttemptEnd})
 			// The answer completed successfully. Keep it in context even if compaction fails.
-			_ = s.compactInTurn(WithCompactionReason(op.ctx, "overflow"), 1, request.Model, provider, false)
+			_ = s.compactInTurn(transcript.WithCompactionReason(op.ctx, "overflow"), 1, request.Model, provider, false)
 		}
 		s.releaseRequest()
 		pinned = false
@@ -159,7 +146,7 @@ func (s *Session) turn(ctx context.Context, inputs []agent.Message, request agen
 
 	request.Messages = s.Messages()
 	if s.controls.AutoCompaction() && s.autoCompaction.ShouldCompactForModel(request, provider) {
-		err := s.compactInTurn(WithCompactionReason(ctx, "threshold"), s.autoCompaction.Retain(), request.Model, provider, false)
+		err := s.compactInTurn(transcript.WithCompactionReason(ctx, "threshold"), s.autoCompaction.Retain(), request.Model, provider, false)
 		if err == nil {
 			request.Messages = s.Messages()
 		} else if ctx.Err() != nil {
@@ -192,12 +179,12 @@ func (s *Session) turn(ctx context.Context, inputs []agent.Message, request agen
 		endAttempt(overflowError(reply, err), false)
 		finishRetry()
 	}
-	streamEvents := retryEvents{emit: report, failed: func(err error) { endAttempt(err, true) }, restart: startAttempt, retryPartial: true}
+	streamEvents := sdk.RetryEvents{Emit: report, Failed: func(err error) { endAttempt(err, true) }, Restart: startAttempt, RetryPartial: true}
 	reply, err := s.stream(ctx, request, provider, streamEvents)
 	if s.controls.AutoCompaction() && needsOverflowRetry(reply, err) && ctx.Err() == nil {
 		recoveryErr := overflowError(reply, err)
 		endOverflowAttempt(reply, err)
-		compressionErr := s.compactInTurn(WithCompactionReason(ctx, "overflow"), 1, request.Model, provider, true)
+		compressionErr := s.compactInTurn(transcript.WithCompactionReason(ctx, "overflow"), 1, request.Model, provider, true)
 		if compressionErr != nil {
 			return false, false, errors.Join(recoveryErr, compressionErr)
 		}
@@ -209,7 +196,7 @@ func (s *Session) turn(ctx context.Context, inputs []agent.Message, request agen
 		reply, err = s.stream(ctx, request, provider, streamEvents)
 		if needsOverflowRetry(reply, err) && ctx.Err() == nil {
 			endOverflowAttempt(reply, err)
-			s.emit(OverflowRecoveryFailed(err))
+			s.emit(transcript.OverflowRecoveryFailed(err))
 			return false, false, overflowError(reply, err)
 		}
 	}
@@ -241,11 +228,11 @@ func (s *Session) turn(ctx context.Context, inputs []agent.Message, request agen
 	if err := s.executeTools(ctx, catalog, calls, mode); err != nil {
 		return false, false, err
 	}
-	return len(calls) > 0, s.controls.AutoCompaction() && completedOverflow(reply), ctx.Err()
+	return len(calls) > 0, s.controls.AutoCompaction() && transcript.CompletedOverflow(reply), ctx.Err()
 }
 
 func needsOverflowRetry(reply agent.Reply, err error) bool {
-	return IsContextOverflow(err) || (err == nil && recoverableLength(reply))
+	return transcript.IsContextOverflow(err) || (err == nil && transcript.RecoverableLength(reply))
 }
 
 func overflowError(reply agent.Reply, err error) error {
@@ -255,9 +242,9 @@ func overflowError(reply agent.Reply, err error) error {
 	return fmt.Errorf("truncated assistant response: %s", reply.StopReason)
 }
 
-func (s *Session) stream(ctx context.Context, request agent.Request, provider agent.Provider, events retryEvents) (agent.Reply, error) {
-	var pending deferredRequest
-	defer pending.cancel(ctx)
+func (s *Session) stream(ctx context.Context, request agent.Request, provider agent.Provider, events sdk.RetryEvents) (agent.Reply, error) {
+	var pending providercap.DeferredRequest
+	defer pending.Cancel(ctx)
 	startMessage := func() {
 		s.emit(agent.Event{Type: agent.EventMessageStart, Message: &agent.Message{Role: "assistant"}})
 	}
@@ -265,15 +252,15 @@ func (s *Session) stream(ctx context.Context, request agent.Request, provider ag
 	if err := ctx.Err(); err != nil {
 		return agent.Reply{}, err
 	}
-	restart := events.restart
-	events.restart = func() {
+	restart := events.Restart
+	events.Restart = func() {
 		restart()
 		startMessage()
 	}
-	reply, err := s.controls.streamWithRetry(ctx, func(ctx context.Context, emit func(agent.Block) error) (agent.Reply, error) {
-		reply, err := pending.stream(ctx, provider, request, emit, s.emit)
-		if err == nil && ContextOverflowReason(reply.StopReason) {
-			err = fmt.Errorf("%w: %s", ErrContextOverflow, reply.StopReason)
+	reply, err := s.controls.StreamWithRetry(ctx, func(ctx context.Context, emit func(agent.Block) error) (agent.Reply, error) {
+		reply, err := pending.Stream(ctx, provider, request, emit, s.emit)
+		if err == nil && transcript.ContextOverflowReason(reply.StopReason) {
+			err = fmt.Errorf("%w: %s", transcript.ErrContextOverflow, reply.StopReason)
 		} else if err == nil {
 			switch reply.StopReason {
 			case "aborted", "cancelled", "canceled":
@@ -300,13 +287,4 @@ func (s *Session) stream(ctx context.Context, request agent.Request, provider ag
 		return agent.Reply{}, fmt.Errorf("stream assistant response: %w", err)
 	}
 	return reply, nil
-}
-
-func failedReply(reason string) bool {
-	switch reason {
-	case "error", "aborted", "cancelled", "canceled":
-		return true
-	default:
-		return false
-	}
 }

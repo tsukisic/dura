@@ -9,7 +9,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/session"
+	journal "github.com/tsukisic/gopi/transcript"
 )
 
 type panel struct {
@@ -20,6 +20,7 @@ type panel struct {
 	offset     int
 	height     int
 	input      *textinput.Model
+	tasks      *taskPanel
 	filter     func(string) []panelItem
 	empty      string
 	back       func()
@@ -111,8 +112,6 @@ func (p *panel) hint() string {
 		return "↑/↓ navigate  Enter fork  Ctrl+X copy  Esc back"
 	case p.title == "Summarize branch?":
 		return "↑/↓ navigate  Enter select  Esc back"
-	case p.title == "Theme":
-		return "↑/↓ navigate  Enter choose  Esc back"
 	case p.title == "Settings":
 		return "↑/↓ navigate  Enter change  Esc back"
 	default:
@@ -214,8 +213,8 @@ func (m *model) showHelp() {
 	for _, key := range m.configuredKeys("tui.input.newLine", "shift+enter", "ctrl+j") {
 		lines = append(lines, fmt.Sprintf("%-18s Insert a newline", key))
 	}
-	add("app.interrupt", "Cancel active work or close suggestions")
-	add("app.clear", "Copy selection, cancel, clear, or quit")
+	add("app.interrupt", "Stop waiting or close suggestions")
+	add("app.clear", "Copy selection, stop waiting, clear, or quit")
 	add("app.exit", "Quit when the editor is empty")
 	add("tui.altScreen.pageUp", "Scroll transcript up")
 	add("tui.altScreen.pageDown", "Scroll transcript down")
@@ -227,8 +226,6 @@ func (m *model) showHelp() {
 	add("tui.input.tab", "Complete the current input")
 	add("app.clipboard.pasteImage", "Paste text, files, or an image")
 	if m.modelHost() != nil {
-		add("app.model.cycleForward", "Next model")
-		add("app.model.cycleBackward", "Previous model")
 		add("app.thinking.cycle", "Cycle thinking level")
 	}
 	lines = append(lines, "/tree              Browse conversation history", "/settings          Display settings", "/debug             Save a local terminal diagnostic", "/quit              Exit GoPi")
@@ -239,23 +236,13 @@ func (m *model) showHelp() {
 	if _, ok := m.convo.(sdk.Compactor); ok {
 		lines = append(lines, "/compact [instructions]  Summarize earlier conversation")
 	}
-	if m.savedSessionHost() != nil {
-		lines = append(lines, "/resume          Open a saved session")
-	} else if _, ok := m.convo.(sdk.Resumer); ok {
+	if _, ok := m.convo.(sdk.Resumer); ok {
 		lines = append(lines, "/resume          Continue interrupted conversation")
 	}
-	keys := make(map[string]bool)
-	for _, scope := range m.extensionUI.scopes {
-		if scope.config == nil || !scope.alive() {
-			continue
-		}
-		for _, shortcut := range scope.config.Request.Config.Shortcuts {
-			if m.actions[shortcut.Key] == "" && !keys[shortcut.Key] {
-				keys[shortcut.Key] = true
-				lines = append(lines, fmt.Sprintf("%-18s %s", shortcut.Key, singleLine(shortcut.Description)))
-			}
-		}
+	if m.savedSessionHost() != nil {
+		lines = append(lines, "/resume list     Open a saved session")
 	}
+	lines = append(lines, "/tasks           Inspect, signal, or cancel durable work")
 	names := make(map[string]bool)
 	for _, commands := range m.commands {
 		if commands == nil {
@@ -316,8 +303,7 @@ func (m *model) selectPanelItem(y int) tea.Cmd {
 
 func (m *model) loadHistory() {
 	m.transcript = newTranscript()
-	m.contextUsed = int64(session.EstimateInputTokens(agent.Request{Messages: m.convo.Messages()}))
-	m.invalidateExtensionRenders()
+	m.contextUsed = int64(journal.EstimateInputTokens(agent.Request{Messages: m.convo.Messages()}))
 	if history, ok := m.convo.(treeConversation); ok {
 		entries := history.Entries()
 		head := history.Head()

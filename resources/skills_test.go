@@ -4,11 +4,10 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 )
 
-func TestSkillDiscoveryScopesAndOverrides(t *testing.T) {
+func TestSkillDiscoveryScopesAndFilters(t *testing.T) {
 	root, err := canonicalDir(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -79,19 +78,7 @@ func TestSkillDiscoveryScopesAndOverrides(t *testing.T) {
 	if !near.Enabled || !near.Project || near.Path == "" {
 		t.Fatalf("near config = %+v", near)
 	}
-	disabled := false
-	if err := SetResourceOverride(cwd, home, near, true, true, &disabled); err != nil {
-		t.Fatal(err)
-	}
-	fresh := load(true, "explicit", "legacy", "linked", "repo", "scoped", "shared")
-	if !slices.ContainsFunc(fresh.SkillConfig(), func(item ConfigResource) bool {
-		return item.Name == "near" && !item.Enabled && item.Path == near.Path
-	}) {
-		t.Fatal("disabled skill is missing from the configuration list")
-	}
-	if strings.Contains(fresh.SystemPrompt(""), "near description") {
-		t.Fatal("disabled skill leaked into the system prompt")
-	}
+
 }
 
 func TestNestedWorktreeUsesItsOwnContextAtTheRepositoryScope(t *testing.T) {
@@ -126,5 +113,15 @@ func TestNestedWorktreeUsesItsOwnContextAtTheRepositoryScope(t *testing.T) {
 	refreshed, err := r.Refresh()
 	if err != nil || len(refreshed.Context) != 0 {
 		t.Fatalf("context after changing settings = %v, %v", refreshed, err)
+	}
+}
+
+func writeConfigFixture(t *testing.T, path, contents string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
+		t.Fatal(err)
 	}
 }

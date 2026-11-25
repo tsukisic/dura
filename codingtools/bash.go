@@ -88,89 +88,7 @@ func (args bashArgs) interruptionStatus(ctx context.Context, result processResul
 	return status
 }
 
-type scriptBashTool struct{ tool }
-
-// ExecuteStructured is the codemode result. The same process and transcript
-// collector serve the direct bash tool and its script counterpart.
-func (t scriptBashTool) ExecuteStructured(ctx context.Context, raw json.RawMessage) (json.RawMessage, error) {
-	started := time.Now()
-	args, err := decodeBashArgs(raw)
-	if err != nil {
-		return nil, err
-	}
-	ctx, cancel := args.context(ctx)
-	defer cancel()
-	output, process, err := runBashOutput(ctx, t.cwd, *args.Command, bashOutput{keepTranscript: true})
-	if err != nil {
-		return nil, err
-	}
-	// Interrupted calls can still refer to a truncated direct display.
-	keepSpool := output.truncated()
-	defer func() {
-		if !keepSpool && output.spool != nil {
-			_ = os.Remove(output.spool.Name())
-		}
-	}()
-	if process.interrupted != nil {
-		return nil, fmt.Errorf("%s: %w", withStatus(output.result(), args.interruptionStatus(ctx, process)), process.interrupted)
-	}
-	if process.outputErr != nil {
-		return nil, process.outputErr
-	}
-	code := exitCode(process.waitErr)
-	if code < 0 {
-		return nil, process.waitErr
-	}
-	text, path, err := output.scriptResult()
-	if err != nil {
-		return nil, err
-	}
-	keepSpool = path != ""
-	return json.Marshal(struct {
-		Output          string  `json:"output"`
-		Truncated       bool    `json:"truncated"`
-		FullOutputPath  string  `json:"full_output_path,omitempty"`
-		ExitCode        int     `json:"exit_code"`
-		WallTimeSeconds float64 `json:"wall_time_seconds"`
-	}{text, path != "", path, code, time.Since(started).Seconds()})
-}
-
-func (o *bashOutput) scriptResult() (text, path string, err error) {
-	const half = 512 * 1024
-	if o.spool == nil {
-		return strings.ToValidUTF8(o.raw.String(), "�"), "", nil
-	}
-	transcript := o.spool.Name()
-	defer func() {
-		if path == "" {
-			_ = os.Remove(transcript)
-		}
-	}()
-	file, err := os.Open(transcript)
-	if err != nil {
-		return "", "", err
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return "", "", err
-	}
-	if info.Size() <= 2*half {
-		full, err := io.ReadAll(io.LimitReader(file, 2*half))
-		return strings.ToValidUTF8(string(full), "�"), "", err
-	}
-	head, tail := make([]byte, half), make([]byte, half)
-	if _, err := file.ReadAt(head, 0); err != nil {
-		return "", "", err
-	}
-	if _, err := file.ReadAt(tail, info.Size()-half); err != nil {
-		return "", "", err
-	}
-	message := fmt.Sprintf("\n\n[Omitted %d bytes]\n\n", info.Size()-2*half)
-	return strings.ToValidUTF8(string(head), "�") + message + strings.ToValidUTF8(string(tail), "�"), transcript, nil
-}
-
-// ShellResult reports process completion, including nonzero exit status.
+// ShellResult records the outcome of a shell command.
 type ShellResult struct {
 	Output         string
 	ExitCode       *int
@@ -179,7 +97,7 @@ type ShellResult struct {
 	FullOutputPath string
 }
 
-// RunBash executes a foreground command and streams UTF-8 output as it arrives.
+// RunBash executes a shell command and captures its display output.
 func RunBash(ctx context.Context, cwd, command string, update func(string)) (ShellResult, error) {
 	output, process, err := runBash(ctx, cwd, command, update)
 	if err != nil {
@@ -237,8 +155,7 @@ func withStatus(output, status string) string {
 }
 
 type bashOutput struct {
-	update         func(string)
-	keepTranscript bool
+	update func(string)
 
 	// Raw bytes are needed for the full transcript. The decoded tail is
 	// sufficient for the model and the update callback.
@@ -342,7 +259,7 @@ func (o *bashOutput) finish() error {
 	}
 	if o.spool != nil {
 		o.err = errors.Join(o.err, o.spool.Close())
-		if o.err != nil || !o.keepTranscript && !o.truncated() {
+		if o.err != nil || !o.truncated() {
 			os.Remove(o.spool.Name())
 		}
 	}

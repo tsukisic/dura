@@ -7,33 +7,23 @@ import (
 
 	"github.com/tsukisic/gopi/internal/preferences"
 	"github.com/tsukisic/gopi/resources"
-	"github.com/tsukisic/gopi/session"
+	"github.com/tsukisic/gopi/sdk"
 )
 
 func (o options) configuredPreferences(res *resources.Resources) (preferences.Values, error) {
 	raw := res.Settings
-	if o.themeExplicit || o.tuiModeExplicit {
-		raw = make(map[string]json.RawMessage, len(res.Settings)+2)
-		maps.Copy(raw, res.Settings)
-		if o.themeExplicit {
-			name := o.selectedTheme
-			if name == "" {
-				name = preferences.DefaultTheme
-			}
-			raw[preferences.Theme], _ = json.Marshal(name)
+	if o.tuiModeExplicit {
+		raw = maps.Clone(res.Settings)
+		mode := o.tuiMode
+		if mode == "" {
+			mode = preferences.Fullscreen
 		}
-		if o.tuiModeExplicit {
-			mode := o.tuiMode
-			if mode == "" {
-				mode = preferences.Fullscreen
-			}
-			raw[preferences.TUIMode], _ = json.Marshal(mode)
-		}
+		raw[preferences.TUIMode], _ = json.Marshal(mode)
 	}
 	return preferences.Read(raw)
 }
 
-func applyGenerationPreferences(controls *session.Controls, old *preferences.Values, next preferences.Values) {
+func applyGenerationPreferences(controls *sdk.Controls, old *preferences.Values, next preferences.Values) {
 	if old == nil || old.SteeringMode != next.SteeringMode {
 		_ = controls.SetQueueMode(true, next.SteeringMode)
 	}
@@ -49,8 +39,8 @@ func (c *commandSet) Preferences() preferences.Values {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	p := c.preferences
-	p.Theme = c.themeName()
-	controls := c.session.Controls()
+	w := c.session
+	controls := w.Controls()
 	p.SteeringMode, p.FollowUpMode = controls.QueueModes()
 	p.AutoCompaction = controls.AutoCompaction()
 	return p
@@ -64,8 +54,6 @@ func (c *commandSet) PreferenceOverride(key string) string {
 
 func (c *commandSet) preferenceOverride(key string) string {
 	switch {
-	case key == preferences.Theme && c.themeExplicit:
-		return "--use-theme"
 	case key == preferences.TUIMode && c.tuiModeExplicit:
 		return "--tui-mode"
 	case c.res.ProjectSetting(key):
@@ -85,20 +73,14 @@ func (c *commandSet) SavePreference(key string, value any) error {
 	if err := next.Set(key, value); err != nil {
 		return err
 	}
-	if key == preferences.Theme && next.Theme != preferences.DefaultTheme {
-		if _, ok := c.res.Theme(next.Theme); !ok {
-			return fmt.Errorf("unknown theme %q", next.Theme)
-		}
-	}
 	if err := resources.SetUserSetting(c.res.Home, key, value); err != nil {
 		return err
 	}
-	// Reapply an explicitly selected generation setting even if an RPC
+	// Reapply an explicitly selected generation setting even if a UI
 	// command temporarily changed its live value.
-	controls := c.session.Controls()
+	w := c.session
+	controls := w.Controls()
 	switch key {
-	case preferences.Theme:
-		c.theme = ""
 	case preferences.SteeringMode:
 		_ = controls.SetQueueMode(true, next.SteeringMode)
 	case preferences.FollowUpMode:

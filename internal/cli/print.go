@@ -7,27 +7,31 @@ import (
 	"strings"
 
 	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/rpc"
 	"github.com/tsukisic/gopi/sdk"
 )
 
 // Print runs prompts sequentially. JSON mode streams the same execution events
 // consumed by embedded clients; text mode emits the final assistant reply.
-func Print(ctx context.Context, conversation sdk.Conversation, prompts []agent.Message, output io.Writer, jsonMode bool) error {
+func Print(ctx context.Context, conversation sdk.Conversation, prompts []agent.Message, output io.Writer, jsonMode bool) (runErr error) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	if jsonMode {
-		detach := rpc.WriteEvents(conversation, output, cancel)
-		defer detach()
+		detach := writePrintEvents(conversation, output, cancel)
+		defer func() {
+			if err := detach(); err != nil {
+				runErr = err
+			}
+		}()
 	}
 	if pending, ok := conversation.(interface {
 		HasPending() bool
 		Resume(context.Context) error
 	}); ok && pending.HasPending() {
-		if err := pending.Resume(ctx); err != nil {
-			if cause := context.Cause(ctx); cause != nil {
-				return cause
-			}
+		err := pending.Resume(ctx)
+		if cause := context.Cause(ctx); cause != nil {
+			return cause
+		}
+		if err != nil {
 			return err
 		}
 	}

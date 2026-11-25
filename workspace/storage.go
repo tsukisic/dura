@@ -16,8 +16,9 @@ import (
 	"github.com/tsukisic/gopi/durable"
 
 	"github.com/tsukisic/gopi/durablesession"
-	"github.com/tsukisic/gopi/pisession"
+	"github.com/tsukisic/gopi/sdk"
 	"github.com/tsukisic/gopi/session"
+	"github.com/tsukisic/gopi/transcript"
 )
 
 // DetectEngine reads existing transcript content. A missing path returns the
@@ -69,7 +70,7 @@ func (w *Workspace) Import(ctx context.Context, source, dest string) error {
 }
 
 // ImportTranscript copies committed history and source identity into a new file.
-func ImportTranscript(ctx context.Context, source, dest, engine string, cfg session.Config) error {
+func ImportTranscript(ctx context.Context, source, dest, engine string, cfg sdk.Config) error {
 	metadata, entries, err := readTranscript(ctx, source)
 	if err != nil {
 		return err
@@ -82,7 +83,7 @@ func ImportTranscript(ctx context.Context, source, dest, engine string, cfg sess
 
 // CloneTranscript copies committed history into a new session in the
 // destination workspace.
-func CloneTranscript(ctx context.Context, source, dest, engine string, cfg session.Config) error {
+func CloneTranscript(ctx context.Context, source, dest, engine string, cfg sdk.Config) error {
 	_, entries, err := readTranscript(ctx, source)
 	if err != nil {
 		return err
@@ -90,16 +91,16 @@ func CloneTranscript(ctx context.Context, source, dest, engine string, cfg sessi
 	return writeTranscript(ctx, dest, engine, cfg, entries)
 }
 
-func readTranscript(ctx context.Context, path string) (session.TranscriptMetadata, []session.Entry, error) {
+func readTranscript(ctx context.Context, path string) (transcript.TranscriptMetadata, []transcript.Entry, error) {
 	metadata, engine, err := ReadTranscriptMetadata(ctx, path)
 	if err != nil {
 		return metadata, nil, err
 	}
-	var entries []session.Entry
+	var entries []transcript.Entry
 	if engine == "durable" {
 		entries, err = durablesession.ReadTranscript(ctx, path)
 	} else {
-		entries, err = readImport(ctx, path)
+		entries, err = session.ReadEntries(ctx, path)
 	}
 	if metadata.Timestamp.IsZero() && len(entries) > 0 {
 		metadata.Timestamp = entries[0].Time
@@ -107,13 +108,29 @@ func readTranscript(ctx context.Context, path string) (session.TranscriptMetadat
 	return metadata, entries, err
 }
 
-// ReadTranscriptMetadata reads identity without loading the conversation.
-func ReadTranscriptMetadata(ctx context.Context, path string) (session.TranscriptMetadata, string, error) {
+// ReadSavedModel reads an existing transcript without starting its backend.
+func ReadSavedModel(ctx context.Context, path string, recoverPending bool) (string, error) {
 	engine, err := DetectEngine(path)
 	if err != nil {
-		return session.TranscriptMetadata{}, "", err
+		return "", err
 	}
-	var metadata session.TranscriptMetadata
+	if engine == "durable" {
+		return durablesession.ReadSavedModel(ctx, path, recoverPending)
+	}
+	entries, err := session.ReadEntries(ctx, path)
+	if err != nil || len(entries) == 0 {
+		return "", err
+	}
+	return transcript.BranchModel(entries, entries[len(entries)-1].ID), nil
+}
+
+// ReadTranscriptMetadata reads identity without loading the conversation.
+func ReadTranscriptMetadata(ctx context.Context, path string) (transcript.TranscriptMetadata, string, error) {
+	engine, err := DetectEngine(path)
+	if err != nil {
+		return transcript.TranscriptMetadata{}, "", err
+	}
+	var metadata transcript.TranscriptMetadata
 	if engine == "durable" {
 		metadata, err = durablesession.ReadTranscriptMetadata(ctx, path)
 	} else {
@@ -129,10 +146,10 @@ func transcriptID(path string) string {
 	return strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
 }
 
-func readJSONLMetadata(path string) (session.TranscriptMetadata, error) {
+func readJSONLMetadata(path string) (transcript.TranscriptMetadata, error) {
 	file, err := os.Open(path)
 	if err != nil {
-		return session.TranscriptMetadata{}, err
+		return transcript.TranscriptMetadata{}, err
 	}
 	defer file.Close()
 	// Skip large message records without loading them during discovery.
@@ -140,54 +157,20 @@ func readJSONLMetadata(path string) (session.TranscriptMetadata, error) {
 	for {
 		line, err := reader.ReadSlice('\n')
 		if errors.Is(err, bufio.ErrBufferFull) {
-			return session.TranscriptMetadata{}, nil
+			return transcript.TranscriptMetadata{}, nil
 		}
 		if err != nil && !errors.Is(err, io.EOF) {
-			return session.TranscriptMetadata{}, err
+			return transcript.TranscriptMetadata{}, err
 		}
 		line = bytes.TrimSpace(bytes.TrimPrefix(line, []byte("\xef\xbb\xbf")))
 		if len(line) != 0 || errors.Is(err, io.EOF) {
-			metadata, _ := session.DecodeTranscriptHeader(line)
+			metadata, _ := transcript.DecodeTranscriptHeader(line)
 			return metadata, nil
 		}
 	}
 }
 
-func readImport(ctx context.Context, path string) ([]session.Entry, error) {
-	file, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-	reader := bufio.NewReader(file)
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		line, err := reader.ReadBytes('\n')
-		if err != nil && !errors.Is(err, io.EOF) {
-			return nil, err
-		}
-		line = bytes.TrimSpace(bytes.TrimPrefix(line, []byte("\xef\xbb\xbf")))
-		if len(line) != 0 {
-			var header struct{ Type string }
-			if json.Unmarshal(line, &header) == nil && header.Type == "session" {
-				if _, err := file.Seek(0, io.SeekStart); err != nil {
-					return nil, err
-				}
-				archive, err := pisession.Decode(file)
-				return archive.Entries, err
-			}
-			break
-		}
-		if errors.Is(err, io.EOF) {
-			break
-		}
-	}
-	return session.ReadEntries(ctx, path)
-}
-
-func (w *Workspace) writeTranscript(ctx context.Context, path string, entries []session.Entry) error {
+func (w *Workspace) writeTranscript(ctx context.Context, path string, entries []transcript.Entry) error {
 	w.control.Lock()
 	cfg := w.cfg
 	engine := w.engine
@@ -195,22 +178,22 @@ func (w *Workspace) writeTranscript(ctx context.Context, path string, entries []
 	return writeTranscript(ctx, path, engine, cfg, entries)
 }
 
-func prepareTranscript(ctx context.Context, path, engine string, cfg session.Config, entries []session.Entry) (func() error, error) {
+func prepareTranscript(ctx context.Context, path, engine string, cfg sdk.Config, entries []transcript.Entry) (func() error, error) {
 	if err := writeTranscript(ctx, path, engine, cfg, entries); err != nil {
 		return nil, err
 	}
 	return func() error { return os.Remove(path) }, nil
 }
 
-func writeTranscript(ctx context.Context, path, engine string, cfg session.Config, entries []session.Entry) error {
-	var metadata session.TranscriptMetadata
+func writeTranscript(ctx context.Context, path, engine string, cfg sdk.Config, entries []transcript.Entry) error {
+	var metadata transcript.TranscriptMetadata
 	if path != "" && cfg.CWD != "" {
-		metadata = session.TranscriptMetadata{ID: transcriptID(path), CWD: cfg.CWD, Timestamp: time.Now().UTC()}
+		metadata = transcript.TranscriptMetadata{ID: transcriptID(path), CWD: cfg.CWD, Timestamp: time.Now().UTC()}
 	}
 	return writeTranscriptWithMetadata(ctx, path, engine, metadata, entries)
 }
 
-func writeTranscriptWithMetadata(ctx context.Context, path, engine string, metadata session.TranscriptMetadata, entries []session.Entry) error {
+func writeTranscriptWithMetadata(ctx context.Context, path, engine string, metadata transcript.TranscriptMetadata, entries []transcript.Entry) error {
 	if path == "" {
 		return errors.New("a new session file path is required")
 	}
@@ -253,11 +236,11 @@ func writeTranscriptWithMetadata(ctx context.Context, path, engine string, metad
 	return os.Link(staged, path)
 }
 
-func writeJSONL(ctx context.Context, file *os.File, metadata session.TranscriptMetadata, entries []session.Entry) (err error) {
+func writeJSONL(ctx context.Context, file *os.File, metadata transcript.TranscriptMetadata, entries []transcript.Entry) (err error) {
 	defer func() { err = errors.Join(err, file.Close()) }()
 	encoder := json.NewEncoder(file)
-	if metadata != (session.TranscriptMetadata{}) {
-		if err := session.EncodeTranscriptHeader(encoder, metadata); err != nil {
+	if metadata != (transcript.TranscriptMetadata{}) {
+		if err := transcript.EncodeTranscriptHeader(encoder, metadata); err != nil {
 			return err
 		}
 	}

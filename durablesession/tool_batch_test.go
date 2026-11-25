@@ -2,13 +2,11 @@ package durablesession_test
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,7 +18,6 @@ import (
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/durable"
 	"github.com/tsukisic/gopi/durablesession"
-	"github.com/tsukisic/gopi/rpc"
 	"github.com/tsukisic/gopi/sdk"
 	"github.com/tsukisic/gopi/session"
 )
@@ -45,7 +42,7 @@ type batchSession interface {
 	SetTools([]agent.Tool) (<-chan struct{}, error)
 }
 
-func openBatchSession(t *testing.T, ctx context.Context, engine string, cfg session.Config) batchSession {
+func openBatchSession(t *testing.T, ctx context.Context, engine string, cfg sdk.Config) batchSession {
 	t.Helper()
 	if engine == "durable" {
 		s, err := durablesession.Open(ctx, filepath.Join(t.TempDir(), "session.sqlite"), cfg)
@@ -128,11 +125,8 @@ func TestToolBatchScheduling(t *testing.T) {
 						return []agent.Block{{Type: "text", Text: name}}, nil
 					}}
 				}
-				s := openBatchSession(t, ctx, engine, session.Config{Provider: batchModel([]string{"first", "second"}, delivered), Model: "test",
+				s := openBatchSession(t, ctx, engine, sdk.Config{Provider: batchModel([]string{"first", "second"}, delivered), Model: "test",
 					Tools: []agent.Tool{newTool("first", ""), newTool("second", tc.tool)}, ToolExecution: tc.global})
-				var wire bytes.Buffer
-				detach := rpc.WriteEvents(s, &wire, func(err error) { t.Error(err) })
-				defer detach()
 				s.Subscribe(func(event agent.Event) {
 					switch {
 					case event.Type == agent.EventToolExecutionEnd:
@@ -203,57 +197,8 @@ func TestToolBatchScheduling(t *testing.T) {
 						t.Fatalf("result %d = %v; message end = %v; live IDs = %v", i, results, msg, ids)
 					}
 				}
-				assertBatchRPC(t, &wire, []string{firstEnd.ToolCallID, secondEnd.ToolCallID}, ids)
 			})
 		}
-	}
-}
-
-func assertBatchRPC(t *testing.T, wire io.Reader, endOrder []string, entryIDs map[string]string) {
-	t.Helper()
-	type toolResult struct {
-		Role       string
-		ToolCallID string `json:"toolCallId"`
-		ToolName   string `json:"toolName"`
-	}
-	var endCalls, messageCalls []string
-	decoder := json.NewDecoder(wire)
-	for {
-		var event struct {
-			Type        string
-			EntryID     string `json:"entryId"`
-			ToolCallID  string `json:"toolCallId"`
-			Message     toolResult
-			ToolResults []toolResult `json:"toolResults"`
-		}
-		if err := decoder.Decode(&event); err != nil {
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			t.Fatal(err)
-		}
-		switch event.Type {
-		case "tool_execution_end":
-			endCalls = append(endCalls, event.ToolCallID)
-			if event.EntryID != entryIDs[event.ToolCallID] {
-				t.Fatalf("RPC completion entry ID = %q for %q", event.EntryID, event.ToolCallID)
-			}
-		case "message_end":
-			if event.Message.Role == "toolResult" {
-				messageCalls = append(messageCalls, event.Message.ToolCallID)
-				if event.EntryID != entryIDs[event.Message.ToolCallID] || event.Message.ToolName+"-call" != event.Message.ToolCallID {
-					t.Fatalf("RPC result metadata = %+v", event)
-				}
-			}
-		case "turn_end":
-			if results := event.ToolResults; len(results) > 0 &&
-				(len(results) != 2 || results[0].ToolCallID != "first-call" || results[1].ToolCallID != "second-call") {
-				t.Fatalf("RPC turn results = %+v", results)
-			}
-		}
-	}
-	if !reflect.DeepEqual(endCalls, endOrder) || !reflect.DeepEqual(messageCalls, []string{"first-call", "second-call"}) {
-		t.Fatalf("RPC completion order = %v, result order = %v", endCalls, messageCalls)
 	}
 }
 
@@ -284,7 +229,7 @@ func TestToolBatchAbortBoundaries(t *testing.T) {
 						},
 					})
 				}
-				s := openBatchSession(t, ctx, engine, session.Config{Provider: batchModel(names, make(chan []agent.Message, 1)), Model: "test", Tools: tools, ToolExecution: tc.mode})
+				s := openBatchSession(t, ctx, engine, sdk.Config{Provider: batchModel(names, make(chan []agent.Message, 1)), Model: "test", Tools: tools, ToolExecution: tc.mode})
 				if tc.started == 0 {
 					s.Subscribe(func(event agent.Event) {
 						if event.Type == agent.EventToolExecutionStart && event.ToolCallID == "second-call" {
@@ -366,7 +311,7 @@ func TestToolBatchCrashProcess(t *testing.T) {
 		names = []string{"settled", "unsafe", "safe"}
 	}
 	s, err := durablesession.Open(t.Context(), filepath.Join(dir, "session.sqlite"),
-		session.Config{Model: "test", Provider: batchModel(names, make(chan []agent.Message, 1)), Tools: crashBatchTools(dir, true), ToolExecution: mode})
+		sdk.Config{Model: "test", Provider: batchModel(names, make(chan []agent.Message, 1)), Tools: crashBatchTools(dir, true), ToolExecution: mode})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -475,7 +420,7 @@ func TestToolBatchProcessCrashAndReopen(t *testing.T) {
 			}
 
 			delivered := make(chan []agent.Message, 1)
-			s, err := durablesession.Open(ctx, path, session.Config{
+			s, err := durablesession.Open(ctx, path, sdk.Config{
 				Provider: batchModel(names, delivered), Model: "test", Tools: crashBatchTools(dir, false),
 			})
 			if err != nil {

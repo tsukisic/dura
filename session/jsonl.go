@@ -1,7 +1,6 @@
 package session
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -12,6 +11,8 @@ import (
 	"path/filepath"
 	"syscall"
 	"time"
+
+	"github.com/tsukisic/gopi/transcript"
 )
 
 type jsonlStore struct {
@@ -104,11 +105,8 @@ func ReadEntries(ctx context.Context, path string) ([]Entry, error) {
 	if err != nil {
 		return nil, err
 	}
-	h := history{byID: make(map[string]int)}
-	for _, entry := range entries {
-		if err := h.add(entry); err != nil {
-			return nil, fmt.Errorf("load session entry %q: %w", entry.ID, err)
-		}
+	if err := transcript.ValidateEntries(ctx, entries); err != nil {
+		return nil, err
 	}
 	return entries, nil
 }
@@ -119,31 +117,7 @@ func (store jsonlStore) load(ctx context.Context, flags int) ([]Entry, error) {
 		return nil, err
 	}
 	defer file.Close()
-	reader := bufio.NewReader(file)
-	var entries []Entry
-	for lineNumber := 1; ; lineNumber++ {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		line, err := reader.ReadBytes('\n')
-		if errors.Is(err, io.EOF) {
-			// A line without its terminating newline was interrupted in flight.
-			return entries, nil
-		}
-		if err != nil {
-			return nil, err
-		}
-		if lineNumber == 1 {
-			if _, native := DecodeTranscriptHeader(line); native {
-				continue
-			}
-		}
-		var entry Entry
-		if err := json.Unmarshal(line, &entry); err != nil {
-			return nil, fmt.Errorf("session JSONL line %d: %w", lineNumber, err)
-		}
-		entries = append(entries, entry)
-	}
+	return transcript.ReadEntries(ctx, file)
 }
 
 func (store jsonlStore) Append(ctx context.Context, previousID string, entry Entry) error {
@@ -209,7 +183,7 @@ func journalTail(file *os.File, size int64) (offset int64, id string, err error)
 		return 0, "", err
 	}
 	if previous == -1 {
-		if _, native := DecodeTranscriptHeader(line); native {
+		if _, native := transcript.DecodeTranscriptHeader(line); native {
 			return last + 1, "", nil
 		}
 	}

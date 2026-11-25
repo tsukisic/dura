@@ -3,13 +3,12 @@ package session
 import (
 	"context"
 	"crypto/rand"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 
 	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/gopi/transcript"
 )
 
 type toolCatalog struct {
@@ -28,38 +27,23 @@ func newToolCatalog(tools []agent.Tool) (*toolCatalog, error) {
 			return nil, errors.New("tool is nil")
 		}
 		spec := tool.Spec()
-		if strings.TrimSpace(spec.Name) == "" {
-			return nil, errors.New("tool name is empty")
+		if err := transcript.ValidateToolName(spec.Name); err != nil {
+			return nil, err
 		}
 		if _, exists := catalog.byName[spec.Name]; exists {
 			return nil, fmt.Errorf("duplicate tool %q", spec.Name)
 		}
-		if len(spec.Parameters) == 0 {
-			spec.Parameters = json.RawMessage(`{"type":"object"}`)
-		}
-		if !json.Valid(spec.Parameters) {
-			return nil, fmt.Errorf("tool %q has invalid parameters JSON", spec.Name)
-		}
-		if err := spec.ExecutionMode.Validate(); err != nil {
-			return nil, fmt.Errorf("tool %q: %w", spec.Name, err)
+		spec, err := transcript.NormalizeToolSpec(spec)
+		if err != nil {
+			return nil, err
 		}
 		if spec.ExecutionMode != "" {
 			catalog.modes[spec.Name] = spec.ExecutionMode
 		}
-		spec = spec.Clone()
 		catalog.specs = append(catalog.specs, spec)
 		catalog.byName[spec.Name] = tool
 	}
 	return catalog, nil
-}
-
-func (c *toolCatalog) selectSpecs(specs []agent.ToolSpec) *toolCatalog {
-	selected := &toolCatalog{specs: specs, byName: make(map[string]agent.Tool, len(specs)), modes: make(map[string]agent.ToolExecutionMode, len(specs))}
-	for _, spec := range specs {
-		selected.byName[spec.Name] = c.byName[spec.Name]
-		selected.modes[spec.Name] = c.modes[spec.Name]
-	}
-	return selected
 }
 
 // SetTools replaces the catalog for future requests. The returned channel
@@ -92,9 +76,11 @@ func (s *Session) SetExecution(provider agent.Provider, system string, tools []a
 func (s *Session) replaceCatalog(catalog *toolCatalog) <-chan struct{} {
 	s.catalog = catalog
 	if s.requestDone != nil {
-		return s.inputCalls.Drained(s.requestDone)
+		return s.requestDone
 	}
-	return s.inputCalls.Drained()
+	done := make(chan struct{})
+	close(done)
+	return done
 }
 
 func (s *Session) request() (agent.Request, *toolCatalog, agent.Provider) {
@@ -127,15 +113,6 @@ func (s *Session) releaseRequest() {
 	s.requestDone = nil
 }
 
-func truncated(reason string) bool {
-	switch reason {
-	case "length", "max_tokens", "max_output_tokens":
-		return true
-	default:
-		return false
-	}
-}
-
 type toolResult struct {
 	content []agent.Block
 	err     error
@@ -151,8 +128,8 @@ func (s *Session) executeTools(ctx context.Context, catalog *toolCatalog, calls 
 	}, func(i int) (Entry, error) {
 		block := calls[i].Block
 		result := s.executeTool(ctx, catalog, calls[i])
-		message := cloneMessage(agent.ToolResultMessage(block.ID, result.content, result.err))
-		entry := MessageEntry(message)
+		message := transcript.CloneMessage(agent.ToolResultMessage(block.ID, result.content, result.err))
+		entry := transcript.MessageEntry(message)
 		entry.ID = rand.Text()
 		s.emit(entry.ToolEndEvent(block.Name))
 		return entry, nil
@@ -180,7 +157,7 @@ func (s *Session) executeTool(ctx context.Context, catalog *toolCatalog, call ag
 			result = toolResult{err: fmt.Errorf("tool panicked: %v", value)}
 		}
 	}()
-	result.content, result.err = tool.Execute(agent.WithToolCallID(ctx, block.ID), slices.Clone(block.Arguments), func(update string) {
+	result.content, result.err = tool.Execute(ctx, slices.Clone(block.Arguments), func(update string) {
 		s.emit(agent.Event{
 			Type: agent.EventToolExecutionDelta, ToolCallID: block.ID,
 			ToolName: block.Name, Output: update,
@@ -202,7 +179,7 @@ func (s *Session) appendToolResult(ctx context.Context, entry Entry) error {
 }
 
 func (s *Session) recoverTools(ctx context.Context) error {
-	for _, block := range pendingToolCalls(s.Messages()) {
+	for _, block := range transcript.PendingToolCalls(s.Messages()) {
 		unknown := "no tool result was recorded before interruption; verify its outcome before repeating it"
 		message := agent.ToolResultMessage(block.ID, nil, errors.New(unknown))
 		entry := Entry{Type: EntryMessage, ID: rand.Text(), Message: &message}
@@ -212,22 +189,4 @@ func (s *Session) recoverTools(ctx context.Context) error {
 		}
 	}
 	return nil
-}
-
-func pendingToolCalls(messages []agent.Message) []agent.Block {
-	resolved := make(map[string]bool)
-	i := len(messages) - 1
-	for ; i >= 0 && messages[i].Role == "tool"; i-- {
-		resolved[messages[i].ToolCallID] = true
-	}
-	if i < 0 || messages[i].Role != "assistant" {
-		return nil
-	}
-	var pending []agent.Block
-	for _, block := range messages[i].Content {
-		if block.Type == "tool_call" && !resolved[block.ID] {
-			pending = append(pending, block)
-		}
-	}
-	return pending
 }

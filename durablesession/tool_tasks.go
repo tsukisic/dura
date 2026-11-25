@@ -14,7 +14,7 @@ import (
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/durable"
 	"github.com/tsukisic/gopi/sdk/durabletool"
-	"github.com/tsukisic/gopi/session"
+	"github.com/tsukisic/gopi/transcript"
 )
 
 const (
@@ -155,7 +155,7 @@ func (s *Session) runToolTask(ctx context.Context, task *durable.TaskContext) er
 		}
 		return submit(ctx, submission)
 	}
-	execution, err := callDurableTool(toolExecutionContext(ctx, input.Call), binding.tool.(durabletool.DurableTool).ExecuteDurable, invocation)
+	execution, err := callDurableTool(ctx, binding.tool.(durabletool.DurableTool).ExecuteDurable, invocation)
 	admission.Lock()
 	accepting = false
 	admission.Unlock()
@@ -326,7 +326,7 @@ func (s *Session) cancelToolInvocation(ctx context.Context, task *durable.TaskCo
 	point.Wake = nil
 	invocation := s.toolInvocation(ctx, task, input, point)
 	invocation.SubmitChild = nil
-	_, err := callDurableTool(agent.WithToolCallID(ctx, invocation.CallID), func(ctx context.Context, invocation durabletool.ToolInvocation) (durabletool.ToolExecution, error) {
+	_, err := callDurableTool(ctx, func(ctx context.Context, invocation durabletool.ToolInvocation) (durabletool.ToolExecution, error) {
 		return durabletool.ToolExecution{}, canceler.CancelDurable(ctx, invocation)
 	}, invocation)
 	return err
@@ -416,7 +416,7 @@ func (s *Session) settleToolTask(ctx context.Context, task *durable.TaskContext,
 
 func (s *Session) emitToolTaskEnd(input toolTaskInput, result durabletool.ToolResult) {
 	message := toolResultMessage(input.Call.Block.ID, result)
-	entry := session.MessageEntry(message)
+	entry := transcript.MessageEntry(message)
 	entry.ID = toolEntryID(input.Request, input.Index)
 	s.emit(entry.ToolEndEvent(input.Call.Block.Name))
 }

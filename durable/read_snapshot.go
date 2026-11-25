@@ -11,7 +11,15 @@ import (
 
 // ReadSnapshot reads committed global documents in one read-only transaction.
 // It neither starts the scheduler nor acquires the runtime ownership lock.
-func ReadSnapshot(ctx context.Context, path string, read func(func(DocumentDefinition) (Document, error)) error) (err error) {
+func ReadSnapshot(ctx context.Context, path string, read func(func(DocumentDefinition) (Document, error)) error) error {
+	return ReadSnapshotWithTasks(ctx, path, func(document func(DocumentDefinition) (Document, error), _ func(TaskID) (Task, error)) error {
+		return read(document)
+	})
+}
+
+// ReadSnapshotWithTasks reads committed documents and task receipts in one
+// read-only transaction, without taking ownership of the scheduler.
+func ReadSnapshotWithTasks(ctx context.Context, path string, read func(func(DocumentDefinition) (Document, error), func(TaskID) (Task, error)) error) (err error) {
 	if path == "" {
 		return errors.New("durable: a database file path is required")
 	}
@@ -37,7 +45,7 @@ func ReadSnapshot(ctx context.Context, path string, read func(func(DocumentDefin
 	if version < 1 || version > schemaVersion {
 		return fmt.Errorf("durable: unsupported schema version %d", version)
 	}
-	return read(func(def DocumentDefinition) (Document, error) {
+	document := func(def DocumentDefinition) (Document, error) {
 		if err := def.validate(); err != nil {
 			return Document{}, err
 		}
@@ -58,5 +66,17 @@ func ReadSnapshot(ctx context.Context, path string, read func(func(DocumentDefin
 			return Document{}, err
 		}
 		return def.materialize(doc)
-	})
+	}
+	task := func(id TaskID) (Task, error) {
+		columns := taskColumns
+		switch {
+		case version == 1:
+			columns = baseTaskColumns + ", 0, '', 0, 0"
+		case version < 5:
+			columns = baseTaskColumns + ", cancel_requested, cancel_reason, 0, 0"
+		}
+		stored, err := scanTask(tx.QueryRowContext(ctx, "SELECT "+columns+" FROM tasks WHERE id = ?", id))
+		return stored.Task, err
+	}
+	return read(document, task)
 }

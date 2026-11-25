@@ -16,7 +16,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tsukisic/gopi/session"
+	"github.com/tsukisic/gopi/sdk"
 	"github.com/tsukisic/gopi/workspace"
 )
 
@@ -188,7 +188,7 @@ func (o options) findSession(home, cwd, selector string) (sessionMatch, error) {
 	return uniqueSession(remote, selector)
 }
 
-func forkSavedSession(ctx context.Context, source, dest, engine string, cfg session.Config) error {
+func forkSavedSession(ctx context.Context, source, dest, engine string, cfg sdk.Config) error {
 	return workspace.CloneTranscript(ctx, source, dest, engine, cfg)
 }
 

@@ -76,7 +76,7 @@ func (o options) startupTrust(ctx context.Context, cwd, home string, in, out *os
 		return trustState(o.trust == "yes"), nil
 	}
 	state, ask, err := o.resolveProjectTrust(cwd, home)
-	if err != nil || !ask || o.helpRequested || o.listModels ||
+	if err != nil || !ask || o.listModels ||
 		o.frontendMode(in, out) != "tui" || !isTerminal(in) || !isTerminal(out) {
 		return state, err
 	}
@@ -128,8 +128,7 @@ func (h *toolHost) saveTrust(choice string) (string, error) {
 	if h.options.approve || h.options.ignoreProject {
 		return "Saved project trust. The command-line trust override applies until restart.", nil
 	}
-	h.pendingTrust = true
-	return "Saved project trust. Use /reload to apply it.", nil
+	return "Saved project trust. Restart GoPi to apply it.", nil
 }
 
 func readDefaultTrust(home string) (string, error) {

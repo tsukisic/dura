@@ -3,11 +3,11 @@ package workspace
 import (
 	"context"
 
-	"github.com/tsukisic/gopi/session"
+	"github.com/tsukisic/gopi/transcript"
 )
 
 // NavigateTree selects a branch of the current transcript.
-func (w *Workspace) NavigateTree(ctx context.Context, id string, options session.TreeOptions) (draft string, err error) {
+func (w *Workspace) NavigateTree(ctx context.Context, id string, options transcript.TreeOptions) (draft string, err error) {
 	err = w.perform(ctx, func(ctx context.Context, current backend) error {
 		var err error
 		draft, err = current.NavigateTree(ctx, id, options)

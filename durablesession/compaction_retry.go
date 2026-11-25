@@ -9,7 +9,7 @@ import (
 
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/session"
+	"github.com/tsukisic/gopi/sdk"
 )
 
 func (a *compactionAttempt) Stream(ctx context.Context, req agent.Request, emit func(agent.Block) error) (agent.Reply, error) {
@@ -39,8 +39,8 @@ func (s *Session) scheduleSummaryRetry(
 	})
 	if err == nil {
 		s.emit(agent.Event{
-			Type: agent.EventSummaryRetryScheduled, Reason: input.Reason, Error: reason.Error(),
-			Attempt: point.Attempt, MaxAttempts: session.MaxModelRetries, DelayMS: delay.Milliseconds(),
+			Type: agent.EventSummaryRetryScheduled, Background: task.Task().Background, Reason: input.Reason, Error: reason.Error(),
+			Attempt: point.Attempt, MaxAttempts: sdk.MaxModelRetries, DelayMS: delay.Milliseconds(),
 		})
 	}
 	return err
@@ -56,7 +56,14 @@ func (s *Session) resumeSummaryRetry(ctx context.Context, task *durable.TaskCont
 		if err := json.Unmarshal(task.Task().Input, &input); err != nil {
 			return fmt.Errorf("decode compaction input: %w", err)
 		}
-		return s.settleCompaction(ctx, task, input, nil, errors.New(point.Failure), agent.Usage{})
+		if err := s.settleCompaction(ctx, task, input, nil, errors.New(point.Failure), agent.Usage{}); err != nil {
+			return err
+		}
+		if task.Task().Background {
+			s.emit(agent.Event{Type: agent.EventSummaryRetryFinished, Reason: input.Reason, Error: point.Failure, Attempt: point.Attempt, Background: true})
+			s.emit(agent.Event{Type: agent.EventCompactionEnd, Reason: input.Reason, Error: point.Failure, Background: true})
+		}
+		return nil
 	}
 	return task.Commit(ctx, func(tx *durable.Tx) error {
 		if s.rt.Now().Before(point.Until) {

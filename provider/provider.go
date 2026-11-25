@@ -23,8 +23,6 @@ type API string
 const (
 	OpenAIResponses       API = "openai-responses"
 	OpenAIChatCompletions API = "openai-completions"
-	AnthropicMessages     API = "anthropic-messages"
-	ExtensionCallback     API = "extension"
 )
 
 // Config configures a streaming client for one API.
@@ -33,19 +31,15 @@ type Config struct {
 	// BaseURL is the API root (including any version prefix), or the full
 	// endpoint URL. The zero value selects the public API.
 	BaseURL string
-	// APIKey supplies bearer auth for OpenAI-compatible APIs and x-api-key
-	// for Anthropic. Leave it empty for a local service without auth.
+	// APIKey supplies bearer auth. Leave it empty for a local service without auth.
 	APIKey string
 	// HTTPClient defaults to http.DefaultClient.
 	HTTPClient *http.Client
-	// MaxTokens limits output. Anthropic defaults to 4096 when it is zero.
+	// MaxTokens limits output.
 	MaxTokens int
 	// DeepSeekThinking enables DeepSeek's thinking mode on Chat Completions.
 	// It also selects api.deepseek.com when BaseURL is empty.
 	DeepSeekThinking bool
-	// SupportsOpenAIGrammarTools enables custom Lark tools on a Responses
-	// route whose model and endpoint implement that protocol.
-	SupportsOpenAIGrammarTools bool
 	// Thinking controls the request-level effort. The zero value leaves it
 	// to the endpoint, while ThinkingOff explicitly disables thinking.
 	Thinking ThinkingLevel
@@ -74,8 +68,6 @@ func New(config Config) (*Client, error) {
 		if config.DeepSeekThinking {
 			defaultURL = "https://api.deepseek.com"
 		}
-	case AnthropicMessages:
-		defaultURL, path = "https://api.anthropic.com/v1", "/messages"
 	default:
 		return nil, fmt.Errorf("provider: unknown API %q", config.API)
 	}
@@ -84,9 +76,6 @@ func New(config Config) (*Client, error) {
 	}
 	if config.DeepSeekThinking && config.API != OpenAIChatCompletions {
 		return nil, errors.New("provider: DeepSeekThinking requires Chat Completions")
-	}
-	if config.SupportsOpenAIGrammarTools && config.API != OpenAIResponses {
-		return nil, errors.New("provider: grammar tools require OpenAI Responses")
 	}
 	if config.Thinking != ThinkingDefault {
 		level, err := ParseThinkingLevel(string(config.Thinking))
@@ -192,11 +181,9 @@ func (c *Client) Stream(ctx context.Context, req agent.Request, emit func(agent.
 	var read func(io.Reader, emitter) (agent.Reply, error)
 	switch c.config.API {
 	case OpenAIResponses:
-		payload, read = responsesCodec(c.config, req)
+		payload, read = responsesRequest(c.config, req), readResponses
 	case OpenAIChatCompletions:
 		payload, read = chatRequest(c.config, req), readChat
-	case AnthropicMessages:
-		payload, read = anthropicRequest(c.config, req), readAnthropic
 	default:
 		return agent.Reply{}, errors.New("provider: initialize Client with New")
 	}
@@ -204,28 +191,13 @@ func (c *Client) Stream(ctx context.Context, req agent.Request, emit func(agent.
 	if err != nil {
 		return agent.Reply{}, fmt.Errorf("provider: encode request: %w", err)
 	}
-	body, err = agent.TransformProviderRequest(ctx, agent.ProviderRequest{
-		API: string(c.config.API), Model: req.Model, Payload: body,
-	})
-	if err != nil {
-		return agent.Reply{}, fmt.Errorf("before provider request: %w", err)
-	}
-	return c.streamBody(ctx, req.Model, body, read, emit)
-}
-
-func (c *Client) streamBody(ctx context.Context, model string, body []byte, read func(io.Reader, emitter) (agent.Reply, error), emit func(agent.Block) error) (agent.Reply, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
 	if err != nil {
 		return agent.Reply{}, err
 	}
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "text/event-stream")
-	if c.config.API == AnthropicMessages {
-		request.Header.Set("anthropic-version", "2023-06-01")
-		if c.config.APIKey != "" {
-			request.Header.Set("x-api-key", c.config.APIKey)
-		}
-	} else if c.config.APIKey != "" {
+	if c.config.APIKey != "" {
 		request.Header.Set("Authorization", "Bearer "+c.config.APIKey)
 	}
 
@@ -237,9 +209,6 @@ func (c *Client) streamBody(ctx context.Context, model string, body []byte, read
 		return agent.Reply{}, err
 	}
 	defer response.Body.Close()
-	agent.NotifyProviderResponse(ctx, agent.ProviderResponse{
-		Model: model, Status: response.StatusCode, Headers: responseHookHeaders(response.Header),
-	})
 
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		err := httpError(response)

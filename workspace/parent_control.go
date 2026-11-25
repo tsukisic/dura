@@ -6,8 +6,7 @@ import (
 	"io"
 	"os"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/session"
+	"github.com/tsukisic/gopi/sdk"
 )
 
 // NewSession creates a fresh transcript and records its optional parent path
@@ -19,7 +18,7 @@ func (w *Workspace) NewSession(ctx context.Context, path, parent string) error {
 // NewSessionWithModel selects model for the new session. An empty model uses
 // the current workspace model.
 func (w *Workspace) NewSessionWithModel(ctx context.Context, path, parent, model string) error {
-	setup := func(ctx context.Context, cfg session.Config, _ backend, path string) (func() error, error) {
+	setup := func(ctx context.Context, cfg sdk.Config, _ backend, path string) (func() error, error) {
 		if parent == "" {
 			if path == "" {
 				return nil, nil
@@ -50,7 +49,6 @@ func (w *Workspace) NewSessionWithModel(ctx context.Context, path, parent, model
 		}, nil
 	}
 	return w.replaceSession(ctx, path, sessionChange{
-		event: agent.SessionTransition{Reason: "new"},
 		model: model,
 		setup: setup,
 	})

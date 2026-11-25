@@ -11,7 +11,6 @@ import (
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/durablesession"
 	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/session"
 	"github.com/tsukisic/gopi/tui"
 )
 
@@ -33,17 +32,17 @@ func TestEmbeddingCancellation(t *testing.T) {
 			}
 			initial := []agent.Message{{Role: "user", Content: []agent.Block{{Type: "text", Text: "start"}}}}
 			run := make(chan error, 1)
-			ui := sdk.NewUI()
+			ui := tui.NewUI()
 			var detached chan struct{}
 			if engine == "durable" {
-				c, err := durablesession.Open(limit, filepath.Join(t.TempDir(), "session.sqlite"), session.Config{
+				c, err := durablesession.Open(limit, filepath.Join(t.TempDir(), "session.sqlite"), sdk.Config{
 					Provider: blockingProvider{prompt}, Model: "test",
 				})
 				if err != nil {
 					t.Fatal(err)
 				}
 				defer c.Close()
-				go func() { run <- tui.RunWithUI(ctx, c, nil, io.Discard, initial, ui) }()
+				go func() { run <- tui.RunWithOptions(ctx, c, nil, io.Discard, initial, tui.Options{UI: ui}) }()
 			} else {
 				detached = make(chan struct{})
 				c := customConversation{prompt: prompt, detached: detached}
@@ -56,6 +55,14 @@ func TestEmbeddingCancellation(t *testing.T) {
 				t.Fatalf("frontend exited before sending the startup prompt: %v", err)
 			case <-limit.Done():
 				t.Fatal("startup prompt did not reach the conversation")
+			}
+			var dialog *tui.UICall
+			if engine == "durable" {
+				var err error
+				dialog, err = ui.Submit(limit, tui.UIRequest{Method: tui.UISelect, Options: []string{"Continue"}})
+				if err != nil {
+					t.Fatal(err)
+				}
 			}
 			stop()
 			select {
@@ -81,7 +88,10 @@ func TestEmbeddingCancellation(t *testing.T) {
 				select {
 				case <-ui.Done():
 				default:
-					t.Fatal("frontend left its extension UI open")
+					t.Fatal("frontend left its dialog host open")
+				}
+				if result := dialog.Wait(); !result.Cancelled {
+					t.Fatalf("frontend exit did not cancel the dialog: %+v", result)
 				}
 			}
 		})

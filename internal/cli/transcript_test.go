@@ -13,18 +13,19 @@ import (
 
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/durablesession"
-	"github.com/tsukisic/gopi/pisession"
+	"github.com/tsukisic/gopi/sdk"
 	"github.com/tsukisic/gopi/session"
+	"github.com/tsukisic/gopi/transcript"
 )
 
 func TestExportSavedNativeJSONL(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "native.jsonl")
 	stamp := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-	entries := []session.Entry{
-		{ID: "root", Type: session.EntryMessage, Time: stamp, Message: &agent.Message{
+	entries := []transcript.Entry{
+		{ID: "root", Type: transcript.EntryMessage, Time: stamp, Message: &agent.Message{
 			Role: "user", Content: []agent.Block{{Type: "text", Text: "<native>"}},
 		}},
-		{ID: "compact", ParentID: "root", Type: session.EntryCompaction, Time: stamp, Compaction: &session.Compaction{
+		{ID: "compact", ParentID: "root", Type: transcript.EntryCompaction, Time: stamp, Compaction: &transcript.Compaction{
 			Summary: "earlier conversation",
 		}},
 	}
@@ -42,8 +43,9 @@ func TestExportSavedNativeJSONL(t *testing.T) {
 	if !bytes.Contains(html, []byte("&lt;native&gt;")) {
 		t.Fatalf("HTML omitted the original pre-compaction message: %s", html)
 	}
-	data := runSavedExport(t, path, filepath.Join(filepath.Dir(path), "native-v3.jsonl"))
-	archive, err := pisession.Decode(bytes.NewReader(data))
+	destination := filepath.Join(filepath.Dir(path), "native-export.jsonl")
+	runSavedExport(t, path, destination)
+	archive, err := readSavedArchive(t.Context(), destination)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,33 +56,6 @@ func TestExportSavedNativeJSONL(t *testing.T) {
 	unchanged, err := os.ReadFile(path)
 	if err != nil || !bytes.Equal(unchanged, journal.Bytes()) {
 		t.Fatalf("native source changed during export: %v", err)
-	}
-}
-
-func TestExportSavedPiPreservesRawMetadataAndBranches(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "upstream.data")
-	data := "\xef\xbb\xbf\n\n" + `{"type":"session","version":3,"id":"pi-original","cwd":"/original/project","timestamp":"2026-01-02T03:04:05Z","parentSession":"parent.jsonl"}
-{"type":"message","id":"root","parentId":null,"timestamp":"2026-01-02T03:04:05Z","message":{"role":"user","content":"root message","timestamp":1767323045000}}
-{"type":"message","id":"left","parentId":"root","timestamp":"2026-01-02T03:04:06Z","message":{"role":"assistant","responseId":"provider-response","content":[{"type":"text","text":"abandoned branch"}],"timestamp":1767323046000}}
-{"type":"message","id":"right","parentId":"root","timestamp":"2026-01-02T03:04:07Z","message":{"role":"user","content":"selected branch","timestamp":1767323047000}}`
-	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
-		t.Fatal(err)
-	}
-
-	html := string(runSavedExport(t, path, filepath.Join(filepath.Dir(path), "pi.html")))
-	if !strings.Contains(html, "root message") || !strings.Contains(html, "selected branch") || strings.Contains(html, "abandoned branch") {
-		t.Fatalf("HTML did not follow the active branch: %s", html)
-	}
-	exported := runSavedExport(t, path, filepath.Join(filepath.Dir(path), "pi-v3.jsonl"))
-	archive, err := pisession.Decode(bytes.NewReader(exported))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if archive.ID != "pi-original" || archive.CWD != "/original/project" ||
-		string(archive.Metadata["parentSession"]) != `"parent.jsonl"` || len(archive.Entries) != 3 ||
-		!bytes.Contains(archive.Records["left"], []byte(`"responseId":"provider-response"`)) ||
-		archive.Entries[2].ParentID != "root" {
-		t.Fatalf("Pi metadata or branch lost: %+v", archive)
 	}
 }
 
@@ -96,7 +71,7 @@ func TestExportSavedSQLiteLeavesPendingPromptSuspended(t *testing.T) {
 	promptCtx, suspend := context.WithCancel(ctx)
 	defer suspend()
 	calls := 0
-	cfg := session.Config{Model: "fixture", Provider: exportTestProvider(func(context.Context, agent.Request, func(agent.Block) error) (agent.Reply, error) {
+	cfg := sdk.Config{Model: "fixture", Provider: exportTestProvider(func(context.Context, agent.Request, func(agent.Block) error) (agent.Reply, error) {
 		calls++
 		suspend()
 		return agent.Reply{}, context.Canceled
@@ -116,8 +91,9 @@ func TestExportSavedSQLiteLeavesPendingPromptSuspended(t *testing.T) {
 	if !bytes.Contains(html, []byte("pending request")) {
 		t.Fatalf("HTML omitted the saved prompt: %s", html)
 	}
-	data := runSavedExport(t, path, filepath.Join(filepath.Dir(path), "durable-v3.jsonl"))
-	archive, err := pisession.Decode(bytes.NewReader(data))
+	destination := filepath.Join(filepath.Dir(path), "durable-export.jsonl")
+	runSavedExport(t, path, destination)
+	archive, err := readSavedArchive(t.Context(), destination)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,23 +101,9 @@ func TestExportSavedSQLiteLeavesPendingPromptSuspended(t *testing.T) {
 		t.Fatalf("SQLite entries: %+v", archive.Entries)
 	}
 	forkDir := t.TempDir()
-	output, err := os.CreateTemp(t.TempDir(), "fork-stdout-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer output.Close()
-	input, err := os.Open(os.DevNull)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer input.Close()
-	var stderr bytes.Buffer
-	args := []string{"--fork", path, "--engine", "session", "--session-dir", forkDir, "--session-id", "fork",
-		"--mode", "rpc", "--model", "fixture", "--api", "openai-completions", "--base-url", "http://127.0.0.1:1",
-		"--no-extensions", "--no-mcp", "--no-tools"}
-	if err := Run(t.Context(), args, input, output, &stderr); err != nil {
-		t.Fatalf("CLI --fork from open SQLite into JSONL: %v, %s", err, &stderr)
-	}
+	_, closeFrontend := startTestFrontend(t, t.Context(), "--fork", path, "--engine", "session", "--session-dir", forkDir,
+		"--session-id", "fork", "--model", "fixture", "--api", "openai-completions", "--base-url", "http://127.0.0.1:1", "--no-tools")
+	closeFrontend()
 	files, err := os.ReadDir(forkDir)
 	if err != nil || len(files) != 1 {
 		t.Fatalf("fork directory: %v, %v", files, err)
@@ -197,7 +159,7 @@ type selectedExportHistory struct {
 func (s selectedExportHistory) Head() string { return s.head }
 
 func TestLiveHTMLUsesSelectedHead(t *testing.T) {
-	s, err := session.New(session.Config{Model: "fixture", Provider: exportTestProvider(func(context.Context, agent.Request, func(agent.Block) error) (agent.Reply, error) {
+	s, err := session.New(sdk.Config{Model: "fixture", Provider: exportTestProvider(func(context.Context, agent.Request, func(agent.Block) error) (agent.Reply, error) {
 		return agent.Reply{Content: []agent.Block{{Type: "text", Text: "assistant answer"}}}, nil
 	})})
 	if err != nil {

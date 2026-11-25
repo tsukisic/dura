@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 )
@@ -76,7 +77,7 @@ func walkSkills(dir, root string, shared bool, parents []os.FileInfo, inherited 
 		// Shared roots collect markdown below the root. GoPi roots accept
 		// legacy loose markdown only at the root.
 		acceptMarkdown := shared && dir != root || !shared && dir == root
-		if acceptMarkdown && info.Mode().IsRegular() && isResource("skills", path) {
+		if acceptMarkdown && info.Mode().IsRegular() && filepath.Ext(path) == ".md" {
 			files = append(files, path)
 		}
 	}
@@ -171,7 +172,7 @@ func (r *Resources) discoverSkillPath(path, base string, entries []string, share
 	if shared {
 		files, err = discoverSkills(path, true)
 	} else {
-		files, err = discover("skills", path)
+		files, err = discoverSkillFiles(path)
 	}
 	if err != nil {
 		if required || !errors.Is(err, os.ErrNotExist) {
@@ -180,10 +181,10 @@ func (r *Resources) discoverSkillPath(path, base string, entries []string, share
 		return
 	}
 	for _, file := range files {
-		item := localResource("skills", file)
+		item := localSkill(file)
 		item.Enabled = skillEnabled(file, base, entries)
 		item.Project = project
-		r.addConfiguredResource(item, false)
+		r.addConfiguredSkill(item)
 	}
 }
 
@@ -228,4 +229,33 @@ func expandResourceHome(path string) string {
 		}
 	}
 	return path
+}
+
+func globMatch(pattern, value string) bool {
+	parts, names := strings.Split(pattern, "/"), strings.Split(value, "/")
+	for len(parts) != 0 {
+		part := parts[0]
+		parts = parts[1:]
+		if part == "**" {
+			if len(parts) == 0 {
+				return true
+			}
+			tail := strings.Join(parts, "/")
+			for index := 0; index <= len(names); index++ {
+				if globMatch(tail, strings.Join(names[index:], "/")) {
+					return true
+				}
+			}
+			return false
+		}
+		if len(names) == 0 {
+			return false
+		}
+		match, _ := path.Match(part, names[0])
+		if !match {
+			return false
+		}
+		names = names[1:]
+	}
+	return len(names) == 0
 }

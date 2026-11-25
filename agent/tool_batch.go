@@ -41,6 +41,7 @@ func ToolBatchMode(mode ToolExecutionMode, calls []ModelToolCall, declared func(
 
 // ModelToolCall is a complete model call or the validation error to feed back.
 type ModelToolCall struct {
+	// PreparedArguments preserves the effect arguments saved by older tasks.
 	PreparedArguments json.RawMessage `json:"preparedArguments,omitempty"`
 	Block             Block           `json:"block"`
 	Error             string          `json:"error,omitempty"`

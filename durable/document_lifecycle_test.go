@@ -2,7 +2,6 @@ package durable_test
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -141,7 +140,7 @@ func TestTaskDocumentsRetireWithTerminalOwner(t *testing.T) {
 	}
 }
 
-func TestDocumentForkPoliciesAndLifetimeRollback(t *testing.T) {
+func TestDocumentLifetimeAcrossReopen(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "policies.sqlite")
 	r := openRuntime(t, path)
@@ -166,23 +165,7 @@ func TestDocumentForkPoliciesAndLifetimeRollback(t *testing.T) {
 		t.Fatalf("replacement: %+v, %v", replacement, err)
 	}
 
-	for _, test := range []struct {
-		key  string
-		opts durable.DocumentForkOptions
-		want string
-	}{
-		{"as-of", durable.DocumentForkOptions{Mode: durable.ForkAsOf, AsOf: first.Commit}, `"first"`},
-		{"current", durable.DocumentForkOptions{Mode: durable.ForkCurrent}, `"replacement"`},
-	} {
-		src, err := r.ForkDocumentWithOptions(ctx, source.Key, test.key, test.opts)
-		if err != nil || string(src.Value) != test.want || src.Revision != 1 {
-			t.Fatalf("%s fork: %+v, %v", test.key, src, err)
-		}
-	}
 	initial := durable.DocumentDefinition{Key: "initial", Version: 2}
-	if got, err := r.ForkDocumentWithOptions(ctx, source.Key, initial.Key, durable.DocumentForkOptions{Mode: durable.ForkInitial}); err != nil || got.Record.ID != 0 {
-		t.Fatalf("initial fork: %+v, %v", got, err)
-	}
 	if _, err := r.Snapshot(ctx, initial); !errors.Is(err, durable.ErrNotFound) {
 		t.Fatalf("initial fork created a document: %v", err)
 	}
@@ -193,30 +176,11 @@ func TestDocumentForkPoliciesAndLifetimeRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	before, err := r.LatestCommit(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = r.Transaction(ctx, func(tx *durable.Tx) error {
-		if _, err := tx.ForkDocumentWithOptions(source.Key, "rolled-back", durable.DocumentForkOptions{Mode: durable.ForkCurrent}); err != nil {
-			return err
-		}
-		return tx.RetireDocument(source.Key)
-	})
-	if !errors.Is(err, durable.ErrConflict) {
-		t.Fatalf("same-transaction retirement and copy: %v", err)
-	}
 	if err := r.Close(); err != nil {
 		t.Fatal(err)
 	}
 
 	r = openRuntime(t, path)
-	if after, err := r.LatestCommit(ctx); err != nil || after != before {
-		t.Fatalf("rollback sequence: %d, %v", after, err)
-	}
-	if _, err := r.Snapshot(ctx, durable.DocumentDefinition{Key: "rolled-back", Version: 1}); !errors.Is(err, durable.ErrNotFound) {
-		t.Fatalf("target survived rollback: %v", err)
-	}
 	history, err := r.SnapshotAsOf(ctx, source, first.Commit)
 	if err != nil || history.Record.ID != first.Record.ID || history.Record.RetiredAt != replacement.Commit || string(history.Value) != `"first"` {
 		t.Fatalf("historical source: %+v, %v", history, err)
@@ -225,10 +189,5 @@ func TestDocumentForkPoliciesAndLifetimeRollback(t *testing.T) {
 	if err != nil || current.Record.ID != replacement.Record.ID || string(current.Value) != `"replacement"` {
 		t.Fatalf("current source: %+v, %v", current, err)
 	}
-	migratedCopy, err := r.Snapshot(ctx, durable.DocumentDefinition{Key: "as-of", Version: 2, Migrate: func(value json.RawMessage, _ int) (any, error) {
-		return map[string]json.RawMessage{"result": value}, nil
-	}})
-	if err != nil || migratedCopy.StoredVersion != 1 || string(migratedCopy.Value) != `{"result":"first"}` {
-		t.Fatalf("copied stored version: %+v, %v", migratedCopy, err)
-	}
+
 }

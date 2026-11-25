@@ -11,7 +11,7 @@ import (
 	"testing"
 
 	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/session"
+	"github.com/tsukisic/gopi/sdk"
 	"github.com/tsukisic/gopi/workspace"
 )
 
@@ -45,7 +45,7 @@ func TestSwitchPreservesConfigurationAndSubscription(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "first")
 			next := filepath.Join(t.TempDir(), "second")
 			started, gate := make(chan struct{}), make(chan struct{})
-			cfg := session.Config{Model: "first", Provider: providerFunc(func(ctx context.Context, request agent.Request, emit func(agent.Block) error) (agent.Reply, error) {
+			cfg := sdk.Config{Model: "first", Provider: providerFunc(func(ctx context.Context, request agent.Request, emit func(agent.Block) error) (agent.Reply, error) {
 				if request.Model == "first" {
 					close(started)
 					select {
@@ -72,7 +72,7 @@ func TestSwitchPreservesConfigurationAndSubscription(t *testing.T) {
 			done := make(chan error, 1)
 			go func() { done <- w.Prompt(ctx, "before switch") }()
 			<-started
-			if err := w.Switch(ctx, next); !errors.Is(err, session.ErrBusy) {
+			if err := w.Switch(ctx, next); !errors.Is(err, sdk.ErrBusy) {
 				t.Fatalf("busy Switch error = %v", err)
 			}
 			close(gate)
@@ -124,7 +124,7 @@ func TestSwitchPreservesConfigurationAndSubscription(t *testing.T) {
 
 func TestCloneAndImportPreserveTranscriptTree(t *testing.T) {
 	ctx := t.Context()
-	cfg := session.Config{Provider: providerFunc(reply), Model: "test"}
+	cfg := sdk.Config{Provider: providerFunc(reply), Model: "test"}
 	dir := t.TempDir()
 	jsonl := filepath.Join(dir, "source.jsonl")
 	source, err := workspace.Open(ctx, jsonl, "session", cfg)
@@ -195,51 +195,9 @@ func TestCloneAndImportPreserveTranscriptTree(t *testing.T) {
 	}
 }
 
-func TestImportPiSessionHeader(t *testing.T) {
-	ctx := t.Context()
-	dir := t.TempDir()
-	source := filepath.Join(dir, "pi.jsonl")
-	const transcript = "\xef\xbb\xbf" + `{"type":"session","id":"pi","version":3,"timestamp":"2025-07-01T00:00:00Z","cwd":"/work"}
-{"type":"message","id":"root","parentId":null,"timestamp":"2025-07-01T00:00:00Z","message":{"role":"user","content":"Pi prompt","timestamp":1751328000000}}
-{"type":"message","id":"left","parentId":"root","timestamp":"2025-07-01T00:00:01Z","message":{"role":"user","content":"left branch","timestamp":1751328001000}}
-{"type":"message","id":"right","parentId":"root","timestamp":"2025-07-01T00:00:02Z","message":{"role":"user","content":"right branch","timestamp":1751328002000}}`
-	if err := os.WriteFile(source, []byte(transcript), 0600); err != nil {
-		t.Fatal(err)
-	}
-	for _, engine := range []string{"session", "durable"} {
-		t.Run(engine, func(t *testing.T) {
-			w, err := workspace.Open(ctx, filepath.Join(dir, engine+"-source"), engine, session.Config{
-				Provider: providerFunc(reply), Model: "test",
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer w.Close()
-			destination := filepath.Join(dir, engine+"-from-pi")
-			if err := w.Import(ctx, source, destination); err != nil {
-				t.Fatal(err)
-			}
-			if err := w.Switch(ctx, destination); err != nil {
-				t.Fatal(err)
-			}
-			messages := w.Messages()
-			if w.Head() != "right" || len(messages) != 2 || messages[1].Content[0].Text != "right branch" {
-				t.Fatalf("unexpected Pi head or context: %q, %+v", w.Head(), messages)
-			}
-			if err := w.Fork(ctx, "left"); err != nil {
-				t.Fatal(err)
-			}
-			messages = w.Messages()
-			if len(messages) != 2 || messages[1].Content[0].Text != "left branch" {
-				t.Fatalf("unexpected Pi sibling branch: %+v", messages)
-			}
-		})
-	}
-}
-
 func TestDurableMemoryWorkspaceTransitions(t *testing.T) {
 	ctx := t.Context()
-	cfg := session.Config{Model: "test", Provider: providerFunc(reply)}
+	cfg := sdk.Config{Model: "test", Provider: providerFunc(reply)}
 	w, err := workspace.Open(ctx, "", "durable", cfg)
 	if err != nil {
 		t.Fatal(err)

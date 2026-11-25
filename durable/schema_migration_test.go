@@ -37,10 +37,6 @@ func TestV1AndV2DocumentsUpgradeToCommitBaseline(t *testing.T) {
 			if err != nil || current.Record.ID != baseline.Record.ID || current.Revision != 3 || current.Commit != 1 {
 				t.Fatalf("first post-upgrade revision: %+v, %v", current, err)
 			}
-			legacyCopy, err := r.ForkDocument(ctx, def.Key, 1, "legacy-copy")
-			if err != nil || legacyCopy.Revision != 1 || string(legacyCopy.Value) != `"before"` {
-				t.Fatalf("legacy fork: %+v, %v", legacyCopy, err)
-			}
 		})
 	}
 }
@@ -88,7 +84,7 @@ func TestV4RunningTaskUpgradePreservesCheckpoint(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Exec(legacyTaskSchema() + documentSchema + nestedEffectSchema + `
+	if _, err := db.Exec(legacyTaskSchema() + documentSchema + `
 		INSERT INTO tasks (id, request_key, kind, version, input, status, phase, checkpoint)
 		VALUES (1, 'request', 'legacy-task', 1, '{"input":1}', 'running', 'resume', '42');
 		PRAGMA user_version = 4;

@@ -52,25 +52,6 @@ func TestStreamToolRoundTrip(t *testing.T) {
 			},
 			replay: []string{`"id":"call_1"`, `"arguments":"{\"city\":\"B\"}"`, `"tool_call_id":"call_1"`, `"content":"found"`, `"reasoning_content":"plan"`, `"thinking":{"type":"enabled"}`},
 		},
-		{
-			api:  provider.AnthropicMessages,
-			path: "/v1/messages",
-			auth: "X-Api-Key",
-			events: []string{
-				`{"type":"message_start","message":{"usage":{"input_tokens":15,"cache_read_input_tokens":5}}}`,
-				`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}`,
-				`{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan"}}`,
-				`{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"signed"}}`,
-				`{"type":"content_block_stop","index":0}`,
-				`{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call_1","name":"lookup","input":{}}}`,
-				`{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"city\":"}}`,
-				`{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"\"B\"}"}}`,
-				`{"type":"content_block_stop","index":1}`,
-				`{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":3}}`,
-				`{"type":"message_stop"}`,
-			},
-			replay: []string{`"id":"call_1"`, `"input":{"city":"B"}`, `"tool_use_id":"call_1"`, `"text":"found"`, `"signature":"signed"`},
-		},
 	}
 
 	for _, test := range tests {
