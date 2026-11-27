@@ -6,4 +6,5 @@
 
 | Plan | Status | Phases | Follows | Parallel |
 |------|--------|--------|---------|----------|
-| 2026-11-19-gopi-durable-sdk | in_progress | 0/3 | - | - |
+| 2026-11-19-gopi-durable-sdk | complete | 3/3 | - | - |
+| 2026-11-24-gopi-harness-v2 | complete | 5/5 | - | - |

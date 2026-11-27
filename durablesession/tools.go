@@ -23,6 +23,10 @@ type ToolVersion interface {
 	DurableToolVersion() string
 }
 
+type containedTool interface {
+	ToolRecovery() *durable.ToolRecovery
+}
+
 // ToolIntentFromContext returns the committed intent for an executing tool.
 func ToolIntentFromContext(ctx context.Context) (durable.ToolIntent, bool) {
 	return durable.ToolIntentFromContext(ctx)
@@ -151,8 +155,15 @@ func bindTool(tool agent.Tool) (toolBinding, error) {
 	} else if replay, ok := tool.(agent.ReplaySafeTool); ok && replay.ReplaySafe() {
 		policy = durable.ReplaySafe
 	}
-	if policy != durable.ReplaySafe && policy != durable.ReplayUnsafe {
+	if policy != durable.ReplaySafe && policy != durable.ReplayUnsafe && policy != durable.ReplayContained {
 		return toolBinding{}, fmt.Errorf("tool %q has invalid replay policy %q", spec.Name, policy)
+	}
+	if policy == durable.ReplayContained {
+		ct, ok := tool.(containedTool)
+		if !ok || ct.ToolRecovery() == nil {
+			return toolBinding{}, fmt.Errorf("tool %q declares contained replay without recovery hooks", spec.Name)
+		}
+		spec.ExecutionMode = agent.ToolExecutionSequential
 	}
 	version := ""
 	if versioned, ok := tool.(ToolVersion); ok {
@@ -244,9 +255,13 @@ func (s *Session) executeTool(
 		return toolError(block.ID, fmt.Sprintf("tool %q was not declared for this request", block.Name)), nil
 	}
 	binding := pin.bindings[block.Name]
+	var recovery *durable.ToolRecovery
+	if ct, ok := binding.tool.(containedTool); ok {
+		recovery = ct.ToolRecovery()
+	}
 	result, err := group.RunWithSettlement(ctx, durable.ToolCall{
 		Key:  fmt.Sprintf("%s/%d", turn.Request.ID, index),
-		Name: block.Name, Arguments: toolArguments(call), Replay: declared.Replay,
+		Name: block.Name, Arguments: toolArguments(call), Replay: declared.Replay, Recovery: recovery,
 	}, func(ctx context.Context, intent durable.ToolIntent) (any, error) {
 		if binding.tool == nil {
 			return nil, fmt.Errorf("declared implementation of tool %q is unavailable", block.Name)
@@ -254,7 +269,8 @@ func (s *Session) executeTool(
 		if err := s.startToolProgress(ctx, taskID, turn.Request.ID, progressIndex); err != nil {
 			return nil, err
 		}
-		content, err := binding.tool.Execute(ctx, bytes.Clone(intent.Arguments), func(update string) {
+		execCtx := agent.WithToolIdentity(s.identityContext(ctx), block.ID, intent.ID)
+		content, err := binding.tool.Execute(execCtx, bytes.Clone(intent.Arguments), func(update string) {
 			s.reportToolProgress(ctx, turn.Request.ID, progressIndex, block, update)
 		})
 		var resultErr *agent.ToolResultError

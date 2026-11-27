@@ -155,7 +155,8 @@ func (s *Session) runToolTask(ctx context.Context, task *durable.TaskContext) er
 		}
 		return submit(ctx, submission)
 	}
-	execution, err := callDurableTool(ctx, binding.tool.(durabletool.DurableTool).ExecuteDurable, invocation)
+	execCtx := agent.WithToolIdentity(s.identityContext(ctx), block.ID, point.IntentID)
+	execution, err := callDurableTool(execCtx, binding.tool.(durabletool.DurableTool).ExecuteDurable, invocation)
 	admission.Lock()
 	accepting = false
 	admission.Unlock()

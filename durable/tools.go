@@ -15,13 +15,21 @@ import (
 type ReplayPolicy string
 
 const (
-	ReplaySafe   ReplayPolicy = "safe"
-	ReplayUnsafe ReplayPolicy = "unsafe"
+	ReplaySafe      ReplayPolicy = "safe"
+	ReplayUnsafe    ReplayPolicy = "unsafe"
+	ReplayContained ReplayPolicy = "contained"
 )
 
 // ToolReplayPolicy is implemented by tools that declare their replay policy.
 type ToolReplayPolicy interface {
 	ReplayPolicy() ReplayPolicy
+}
+
+// ToolRecovery supplies opaque baseline snapshot and rollback hooks for ReplayContained tools.
+type ToolRecovery struct {
+	Prepare func(ctx context.Context, key string) (snapshotRef string, err error)
+	Recover func(ctx context.Context, intent ToolIntent) error
+	Cleanup func(ctx context.Context, snapshotRef string)
 }
 
 // ToolCall identifies one logical effect, scoped by its key within the task.
@@ -30,16 +38,18 @@ type ToolCall struct {
 	Name      string
 	Arguments any
 	Replay    ReplayPolicy
+	Recovery  *ToolRecovery
 }
 
 // ToolIntent contains the durable operation ID and the original arguments.
 type ToolIntent struct {
-	ID        string
-	TaskID    TaskID
-	Key       string
-	Name      string
-	Arguments json.RawMessage
-	Replay    ReplayPolicy
+	ID          string
+	TaskID      TaskID
+	Key         string
+	Name        string
+	Arguments   json.RawMessage
+	Replay      ReplayPolicy
+	SnapshotRef string
 }
 
 // ToolFunc runs the effect outside SQLite. Use the intent ID as an external
@@ -61,10 +71,12 @@ const toolIntent ToolStatus = "intent"
 // ToolOutcome is returned both after execution and on subsequent calls with
 // the same key. Interrupted means the effect's external outcome is unknown.
 type ToolOutcome struct {
-	Intent ToolIntent
-	Status ToolStatus
-	Result json.RawMessage
-	Error  string
+	Intent    ToolIntent
+	Status    ToolStatus
+	Result    json.RawMessage
+	Error     string
+	Reused    bool
+	Recovered bool
 }
 
 // Tool commits intent, calls execute, and commits the result in three separate
@@ -152,8 +164,11 @@ func (t *TaskContext) runTool(ctx context.Context, call ToolCall, execute ToolFu
 	if call.Key == "" || call.Name == "" || execute == nil {
 		return ToolOutcome{}, errors.New("durable: a tool requires a key, name and executor")
 	}
-	if call.Replay != ReplaySafe && call.Replay != ReplayUnsafe {
+	if call.Replay != ReplaySafe && call.Replay != ReplayUnsafe && call.Replay != ReplayContained {
 		return ToolOutcome{}, fmt.Errorf("durable: invalid tool replay policy %q", call.Replay)
+	}
+	if call.Replay == ReplayContained && (call.Recovery == nil || call.Recovery.Prepare == nil || call.Recovery.Recover == nil) {
+		return ToolOutcome{}, errors.New("durable: contained tool requires prepare and recover hooks")
 	}
 	args, err := json.Marshal(call.Arguments)
 	if err != nil {
@@ -167,12 +182,48 @@ func (t *TaskContext) runTool(ctx context.Context, call ToolCall, execute ToolFu
 	if settleCanceled {
 		journalCtx = t.ctx
 	}
-	outcome, fresh, err := t.prepareTool(journalCtx, ctx, call, args, settle)
-	if err != nil || outcome.Status != toolIntent {
-		return outcome, err
+	var preparedSnapshot string
+	if call.Replay == ReplayContained && ctx.Err() == nil {
+		exists, err := t.toolExists(journalCtx, call.Key)
+		if err != nil {
+			return ToolOutcome{}, err
+		}
+		if !exists {
+			preparedSnapshot, err = call.Recovery.Prepare(ctx, call.Key)
+			if err != nil {
+				return ToolOutcome{}, fmt.Errorf("durable: prepare snapshot for %q: %w", call.Key, err)
+			}
+			if preparedSnapshot == "" {
+				return ToolOutcome{}, fmt.Errorf("durable: prepare snapshot for %q returned empty ref", call.Key)
+			}
+		}
+	}
+	outcome, fresh, err := t.prepareTool(journalCtx, ctx, call, args, preparedSnapshot, settle)
+	if err != nil {
+		if preparedSnapshot != "" && call.Recovery != nil && call.Recovery.Cleanup != nil {
+			call.Recovery.Cleanup(context.WithoutCancel(ctx), preparedSnapshot)
+		}
+		return ToolOutcome{}, err
+	}
+	if preparedSnapshot != "" && (!fresh || outcome.Intent.SnapshotRef != preparedSnapshot) && call.Recovery != nil && call.Recovery.Cleanup != nil {
+		call.Recovery.Cleanup(context.WithoutCancel(ctx), preparedSnapshot)
+	}
+	if outcome.Status != toolIntent {
+		return outcome, nil
 	}
 	if err := t.ctx.Err(); err != nil {
 		return ToolOutcome{}, err
+	}
+	if !fresh && outcome.Intent.Replay == ReplayContained {
+		if outcome.Intent.SnapshotRef == "" || call.Recovery == nil || call.Recovery.Recover == nil {
+			return ToolOutcome{}, fmt.Errorf("durable: contained intent %s lacks snapshot recovery", outcome.Intent.ID)
+		}
+		if err := call.Recovery.Recover(journalCtx, cloneToolIntent(outcome.Intent)); err != nil {
+			return ToolOutcome{}, fmt.Errorf("durable: recover contained intent %s: %w", outcome.Intent.ID, err)
+		}
+		outcome.Recovered = true
+	} else if !fresh {
+		outcome.Recovered = true
 	}
 	success := false
 	if err := ctx.Err(); err != nil {
@@ -190,6 +241,11 @@ func (t *TaskContext) runTool(ctx context.Context, call ToolCall, execute ToolFu
 		if success {
 			outcome = finishToolOutcome(context.WithoutCancel(ctx), outcome, value, nil)
 		} else {
+			if outcome.Intent.Replay == ReplayContained && (ctx.Err() != nil || t.ctx.Err() != nil) {
+				if rbErr := call.Recovery.Recover(context.WithoutCancel(ctx), cloneToolIntent(outcome.Intent)); rbErr != nil {
+					return ToolOutcome{}, fmt.Errorf("durable: rollback canceled contained intent %s: %w", outcome.Intent.ID, rbErr)
+				}
+			}
 			if err := t.ctx.Err(); err != nil {
 				return ToolOutcome{}, err
 			}
@@ -215,6 +271,9 @@ func (t *TaskContext) runTool(ctx context.Context, call ToolCall, execute ToolFu
 	if err != nil {
 		return ToolOutcome{}, err
 	}
+	if outcome.Intent.Replay == ReplayContained && outcome.Intent.SnapshotRef != "" && call.Recovery != nil && call.Recovery.Cleanup != nil {
+		call.Recovery.Cleanup(context.WithoutCancel(ctx), outcome.Intent.SnapshotRef)
+	}
 	if err := t.ctx.Err(); err != nil {
 		return outcome, err
 	}
@@ -224,7 +283,15 @@ func (t *TaskContext) runTool(ctx context.Context, call ToolCall, execute ToolFu
 	return outcome, nil
 }
 
-func (t *TaskContext) prepareTool(ctx, executeCtx context.Context, call ToolCall, args []byte, settle func(*Tx) error) (ToolOutcome, bool, error) {
+func (t *TaskContext) toolExists(ctx context.Context, key string) (bool, error) {
+	var exists bool
+	err := t.runtime.Transaction(ctx, func(tx *Tx) error {
+		return tx.row(`SELECT EXISTS(SELECT 1 FROM tools WHERE task_id = ? AND key = ?)`, t.task.ID, key).Scan(&exists)
+	})
+	return exists, err
+}
+
+func (t *TaskContext) prepareTool(ctx, executeCtx context.Context, call ToolCall, args []byte, snapshotRef string, settle func(*Tx) error) (ToolOutcome, bool, error) {
 	var fresh bool
 	outcome := ToolOutcome{
 		Intent: ToolIntent{TaskID: t.task.ID, Key: call.Key},
@@ -235,9 +302,9 @@ func (t *TaskContext) prepareTool(ctx, executeCtx context.Context, call ToolCall
 		}
 		intent := &outcome.Intent
 		var arguments, result []byte
-		err := tx.row(`SELECT intent_id, name, arguments, replay, status, result, error
+		err := tx.row(`SELECT intent_id, name, arguments, replay, status, result, error, snapshot_ref
 			FROM tools WHERE task_id = ? AND key = ?`, intent.TaskID, intent.Key).
-			Scan(&intent.ID, &intent.Name, &arguments, &intent.Replay, &outcome.Status, &result, &outcome.Error)
+			Scan(&intent.ID, &intent.Name, &arguments, &intent.Replay, &outcome.Status, &result, &outcome.Error, &intent.SnapshotRef)
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
 			if executeCtx.Err() != nil {
@@ -252,9 +319,10 @@ func (t *TaskContext) prepareTool(ctx, executeCtx context.Context, call ToolCall
 			intent.Name = call.Name
 			intent.Arguments = args
 			intent.Replay = call.Replay
+			intent.SnapshotRef = snapshotRef
 			outcome.Status = toolIntent
-			_, err := tx.exec(`INSERT INTO tools (task_id, key, intent_id, name, arguments, replay, status)
-				VALUES (?, ?, ?, ?, ?, ?, 'intent')`, intent.TaskID, intent.Key, intent.ID, intent.Name, args, intent.Replay)
+			_, err := tx.exec(`INSERT INTO tools (task_id, key, intent_id, name, arguments, replay, status, snapshot_ref)
+				VALUES (?, ?, ?, ?, ?, ?, 'intent', ?)`, intent.TaskID, intent.Key, intent.ID, intent.Name, args, intent.Replay, intent.SnapshotRef)
 			return err
 		case err != nil:
 			return err
@@ -265,13 +333,16 @@ func (t *TaskContext) prepareTool(ctx, executeCtx context.Context, call ToolCall
 		if intent.Name != call.Name || intent.Replay != call.Replay || !bytes.Equal(intent.Arguments, args) {
 			return fmt.Errorf("%w: tool call %q", ErrConflict, call.Key)
 		}
-		if outcome.Status == toolIntent && (executeCtx.Err() != nil || intent.Replay == ReplayUnsafe) {
+		if outcome.Status == toolIntent && intent.Replay != ReplayContained && (executeCtx.Err() != nil || intent.Replay == ReplayUnsafe) {
 			outcome.Status = ToolInterrupted
 			outcome.Error = unknownEffectOutcome
 			return tx.settleToolOutcome(outcome, settle)
 		}
-		if outcome.Status != toolIntent && settle != nil {
-			return settle(tx)
+		if outcome.Status != toolIntent {
+			outcome.Reused = true
+			if settle != nil {
+				return settle(tx)
+			}
 		}
 		return nil
 	})

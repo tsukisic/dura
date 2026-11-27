@@ -157,7 +157,8 @@ func (s *Session) executeTool(ctx context.Context, catalog *toolCatalog, call ag
 			result = toolResult{err: fmt.Errorf("tool panicked: %v", value)}
 		}
 	}()
-	result.content, result.err = tool.Execute(ctx, slices.Clone(block.Arguments), func(update string) {
+	toolCtx := agent.WithToolIdentity(ctx, block.ID, "")
+	result.content, result.err = tool.Execute(toolCtx, slices.Clone(block.Arguments), func(update string) {
 		s.emit(agent.Event{
 			Type: agent.EventToolExecutionDelta, ToolCallID: block.ID,
 			ToolName: block.Name, Output: update,

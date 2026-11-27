@@ -103,7 +103,13 @@ func New(config Config) (*Client, error) {
 	if client == nil {
 		client = http.DefaultClient
 	}
-	return &Client{config: config, endpoint: endpoint.String(), http: client}, nil
+	noRedirect := *client
+	if noRedirect.CheckRedirect == nil {
+		noRedirect.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return errors.New("provider: HTTP redirects are disabled")
+		}
+	}
+	return &Client{config: config, endpoint: endpoint.String(), http: &noRedirect}, nil
 }
 
 // APIError reports an HTTP or in-stream error from the model service.
@@ -197,8 +203,25 @@ func (c *Client) Stream(ctx context.Context, req agent.Request, emit func(agent.
 	}
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "text/event-stream")
-	if c.config.APIKey != "" {
-		request.Header.Set("Authorization", "Bearer "+c.config.APIKey)
+	id := agent.IdentityFromContext(ctx)
+	if id.TraceID != "" {
+		request.Header.Set("X-Trace-Id", id.TraceID)
+	}
+	if id.AgentID != "" {
+		request.Header.Set("X-Agent-Id", id.AgentID)
+	}
+	if id.ParentAgentID != "" {
+		request.Header.Set("X-Parent-Agent-Id", id.ParentAgentID)
+	}
+	if id.ToolCallID != "" {
+		request.Header.Set("X-Tool-Call-Id", id.ToolCallID)
+	}
+	token, err := c.resolveBearerToken(ctx, id)
+	if err != nil {
+		return agent.Reply{}, redactSecrets(err, c.config.APIKey)
+	}
+	if token != "" {
+		request.Header.Set("Authorization", "Bearer "+token)
 	}
 
 	response, err := c.http.Do(request)
@@ -206,7 +229,7 @@ func (c *Client) Stream(ctx context.Context, req agent.Request, emit func(agent.
 		if ctx.Err() != nil {
 			return agent.Reply{}, ctx.Err()
 		}
-		return agent.Reply{}, err
+		return agent.Reply{}, redactSecrets(err, token, c.config.APIKey)
 	}
 	defer response.Body.Close()
 
@@ -215,16 +238,72 @@ func (c *Client) Stream(ctx context.Context, req agent.Request, emit func(agent.
 		if ctx.Err() != nil {
 			return agent.Reply{}, ctx.Err()
 		}
-		return agent.Reply{}, err
+		return agent.Reply{}, redactSecrets(err, token, c.config.APIKey)
 	}
 	reply, err := read(response.Body, emitter{ctx: ctx, callback: emit})
 	if ctx.Err() != nil {
 		return agent.Reply{}, ctx.Err()
 	}
 	if err != nil {
-		return agent.Reply{}, err
+		return agent.Reply{}, redactSecrets(err, token, c.config.APIKey)
 	}
 	return reply, nil
+}
+
+func (c *Client) resolveBearerToken(ctx context.Context, id agent.RequestIdentity) (string, error) {
+	if fn := agent.CredentialFuncFromContext(ctx); fn != nil {
+		token, err := fn(ctx, agent.CredentialRequest{TargetURL: c.endpoint, Identity: id})
+		if err != nil {
+			return "", fmt.Errorf("provider: resolve delegated credential: %w", err)
+		}
+		if token != "" {
+			return token, nil
+		}
+	}
+	return c.config.APIKey, nil
+}
+
+type redactedError struct {
+	message string
+	cause   error
+}
+
+func (e redactedError) Error() string { return e.message }
+func (e redactedError) Unwrap() error { return e.cause }
+
+func redactSecrets(err error, secrets ...string) error {
+	if err == nil {
+		return nil
+	}
+	var apiErr *APIError
+	isAPI := errors.As(err, &apiErr)
+	var safeAPI APIError
+	if isAPI {
+		safeAPI = *apiErr
+	}
+	msg := err.Error()
+	changed := false
+	for _, secret := range secrets {
+		if secret == "" {
+			continue
+		}
+		if isAPI && (strings.Contains(safeAPI.Code, secret) || strings.Contains(safeAPI.Message, secret)) {
+			safeAPI.Code = strings.ReplaceAll(safeAPI.Code, secret, "[redacted]")
+			safeAPI.Message = strings.ReplaceAll(safeAPI.Message, secret, "[redacted]")
+			changed = true
+		}
+		if strings.Contains(msg, secret) {
+			msg = strings.ReplaceAll(msg, secret, "[redacted]")
+			changed = true
+		}
+	}
+	if !changed {
+		return err
+	}
+	if isAPI {
+		return &safeAPI
+	}
+	return redactedError{message: msg, cause: err}
 }
 
 func toolSchema(tool agent.ToolSpec) json.RawMessage {

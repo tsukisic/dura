@@ -1,0 +1,195 @@
+package mcpclient
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/tsukisic/gopi/agent"
+)
+
+func TestClientHandshakePaginationCallsAndSafety(t *testing.T) {
+	var seenSession string
+	var seenHeaders map[string]http.Header = make(map[string]http.Header)
+	initialized := false
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     *int64          `json:"id"`
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		switch req.Method {
+		case "initialize":
+			w.Header().Set("Mcp-Session-Id", "sess-42")
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"gw-mcp","version":"1.0"}}}`, *req.ID)
+		case "notifications/initialized":
+			seenSession = r.Header.Get("Mcp-Session-Id")
+			initialized = true
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			var p struct{ Cursor string `json:"cursor"` }
+			_ = json.Unmarshal(req.Params, &p)
+			w.Header().Set("Content-Type", "application/json")
+			if p.Cursor == "" {
+				fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"tools":[{"name":"search","description":"read kb"}],"nextCursor":"p2"}}`, *req.ID)
+			} else {
+				fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"tools":[{"name":"save","description":"write kb"}]}}`, *req.ID)
+			}
+		case "tools/call":
+			var p struct {
+				Name      string          `json:"name"`
+				Arguments json.RawMessage `json:"arguments"`
+			}
+			_ = json.Unmarshal(req.Params, &p)
+			seenHeaders[p.Name] = r.Header.Clone()
+			switch p.Name {
+			case "search":
+				// Test SSE response path.
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprintf(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"kb://doc/1\"}]}}\n\n", *req.ID)
+			case "save":
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"content":[{"type":"text","text":"saved"}]}}`, *req.ID)
+			case "fail_tool":
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"isError":true,"content":[{"type":"text","text":"validation failed"}]}}`, *req.ID)
+			default:
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"error":{"code":-32601,"message":"unknown tool"}}`, *req.ID)
+			}
+		}
+	}))
+	defer server.Close()
+
+	client, err := New(Config{
+		Endpoint:          server.URL,
+		Trusted:           true,
+		ContractVersion:   "v1",
+		ReadOnlyAllowlist: map[string]string{"search": "v1"},
+		BearerToken:       "static-fallback-token",
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := client.Initialize(context.Background()); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	if !initialized || seenSession != "sess-42" {
+		t.Fatalf("handshake state initialized=%v session=%q", initialized, seenSession)
+	}
+
+	tools, err := client.Tools(context.Background())
+	if err != nil {
+		t.Fatalf("Tools: %v", err)
+	}
+	if len(tools) != 2 {
+		t.Fatalf("expected 2 paginated tools, got %d", len(tools))
+	}
+
+	byName := map[string]agent.Tool{}
+	for _, tl := range tools {
+		byName[tl.Spec().Name] = tl
+	}
+	if !byName["search"].(agent.ReplaySafeTool).ReplaySafe() {
+		t.Fatal("allowlisted trusted read-only tool should be ReplaySafe")
+	}
+	if byName["save"].(agent.ReplaySafeTool).ReplaySafe() {
+		t.Fatal("non-allowlisted write tool must remain ReplayUnsafe")
+	}
+
+	ctx := agent.WithIdentity(context.Background(), agent.RequestIdentity{
+		TraceID:    "tr-mcp",
+		AgentID:    "root",
+		ToolCallID: "call-save",
+		IntentID:   "intent-save-1",
+	})
+	ctx = agent.WithCredentialFunc(ctx, func(context.Context, agent.CredentialRequest) (string, error) {
+		return "delegated-mcp-jwt", nil
+	})
+
+	blocks, err := byName["search"].Execute(ctx, json.RawMessage(`{"q":"test"}`), nil)
+	if err != nil || len(blocks) != 1 || blocks[0].Text != "kb://doc/1" {
+		t.Fatalf("search execute: blocks=%+v err=%v", blocks, err)
+	}
+	blocks, err = byName["save"].Execute(ctx, json.RawMessage(`{"body":"x"}`), nil)
+	if err != nil || len(blocks) != 1 || blocks[0].Text != "saved" {
+		t.Fatalf("save execute: blocks=%+v err=%v", blocks, err)
+	}
+	h := seenHeaders["save"]
+	if h.Get("X-Trace-Id") != "tr-mcp" || h.Get("X-Tool-Call-Id") != "call-save" ||
+		h.Get("X-Idempotency-Key") != "intent-save-1" || h.Get("Authorization") != "Bearer delegated-mcp-jwt" {
+		t.Fatalf("unexpected MCP headers: %+v", h)
+	}
+
+	// Tool isError maps to *agent.ToolResultError.
+	_, err = client.CallTool(ctx, "fail_tool", nil)
+	var toolErr *agent.ToolResultError
+	if !errors.As(err, &toolErr) || !strings.Contains(err.Error(), "validation failed") {
+		t.Fatalf("expected ToolResultError, got %v", err)
+	}
+	// JSON-RPC error returns regular error.
+	_, err = client.CallTool(ctx, "missing", nil)
+	if err == nil || !strings.Contains(err.Error(), "RPC error -32601") {
+		t.Fatalf("expected RPC error, got %v", err)
+	}
+}
+
+func TestClientSecurityFailClosedRedirectsRedactionAndUntrusted(t *testing.T) {
+	// Untrusted endpoint never allows ReplaySafe even if listed.
+	untrusted, err := New(Config{
+		Endpoint:          "http://127.0.0.1:1/mcp",
+		Trusted:           false,
+		ContractVersion:   "v1",
+		ReadOnlyAllowlist: map[string]string{"search": "v1"},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if untrusted.isReplaySafe("search") {
+		t.Fatal("untrusted endpoint must never allow ReplaySafe")
+	}
+
+	// Redirect rejection + dynamic credential error fail-closed + error redaction.
+	echoServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redir" {
+			http.Redirect(w, r, "https://evil.invalid", http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprintf(w, "denied %s", strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+	}))
+	defer echoServer.Close()
+
+	redirClient, _ := New(Config{Endpoint: echoServer.URL + "/redir"})
+	if err := redirClient.Initialize(context.Background()); err == nil || !strings.Contains(err.Error(), "redirects are disabled") {
+		t.Fatalf("expected redirect rejection, got %v", err)
+	}
+
+	c, _ := New(Config{Endpoint: echoServer.URL, BearerToken: "static-key"})
+	failCtx := agent.WithCredentialFunc(context.Background(), func(context.Context, agent.CredentialRequest) (string, error) {
+		return "", errors.New("expired")
+	})
+	if err := c.Initialize(failCtx); err == nil || !strings.Contains(err.Error(), "expired") {
+		t.Fatalf("expected credential error, got %v", err)
+	}
+
+	secret := "mcp-secret-token-777"
+	echoCtx := agent.WithCredentialFunc(context.Background(), func(context.Context, agent.CredentialRequest) (string, error) {
+		return secret, nil
+	})
+	err = c.Initialize(echoCtx)
+	if err == nil || strings.Contains(err.Error(), secret) || !strings.Contains(err.Error(), "[redacted]") {
+		t.Fatalf("expected redacted error, got %v", err)
+	}
+}

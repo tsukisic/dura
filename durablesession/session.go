@@ -38,6 +38,7 @@ type Session struct {
 	entries             []transcript.Entry
 	messages            []agent.Message
 	pending             durable.TaskID
+	traceID             string
 	active              *operation
 	closed              bool
 
@@ -134,6 +135,7 @@ func openSession(ctx context.Context, config sdk.Config, opts Options, openRunti
 	if err == nil {
 		s.entries, state, err = restore(ctx, rt)
 		s.pending = state.Active
+		s.traceID = state.TraceID
 	}
 	if err != nil {
 		return nil, errors.Join(err, rt.Close())
@@ -455,8 +457,29 @@ func (s *Session) run(ctx context.Context, input *agent.Message) (err error) {
 	return s.drive(op, id)
 }
 
+// TraceID returns the persisted trace identifier for this session, if set.
+func (s *Session) TraceID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.traceID
+}
+
+func (s *Session) identityContext(ctx context.Context) context.Context {
+	id := agent.IdentityFromContext(ctx)
+	if id.TraceID == "" {
+		id.TraceID = s.TraceID()
+	}
+	if id.AgentID == "" {
+		id.AgentID = "root"
+	}
+	id.ToolCallID = ""
+	id.IntentID = ""
+	return agent.WithIdentity(ctx, id)
+}
+
 func (s *Session) submit(ctx context.Context, message agent.Message, start generationStart) (durable.TaskID, []transcript.Entry, error) {
 	var id durable.TaskID
+	var traceID string
 	var placements []compactionPlacement
 	entries := incompleteToolResults(s.Messages())
 	s.mu.Lock()
@@ -486,6 +509,12 @@ func (s *Session) submit(ctx context.Context, message agent.Message, start gener
 			return err
 		}
 		state.Active = id
+		if reqTrace := agent.IdentityFromContext(ctx).TraceID; reqTrace != "" {
+			state.TraceID = reqTrace
+		} else if state.TraceID == "" {
+			state.TraceID = rand.Text()
+		}
+		traceID = state.TraceID
 		for i := range entries {
 			if err := appendEntry(tx, &state, &entries[i]); err != nil {
 				return err
@@ -494,6 +523,9 @@ func (s *Session) submit(ctx context.Context, message agent.Message, start gener
 		return nil
 	})
 	if err == nil {
+		s.mu.Lock()
+		s.traceID = traceID
+		s.mu.Unlock()
 		s.publishCompactionPlacements(placements)
 	}
 	return id, entries, err

@@ -18,9 +18,8 @@ import (
 	"modernc.org/sqlite"
 )
 
-// Version 6 persists task waits with policies. A v5 reader would treat
-// them as empty child waits and resume them early.
-const schemaVersion = 6
+// Version 7 adds snapshot_ref to tools for ReplayContained rollback recovery.
+const schemaVersion = 7
 
 const schema = `
 CREATE TABLE tasks (
@@ -67,6 +66,7 @@ CREATE TABLE tools (
 	status TEXT NOT NULL,
 	result BLOB,
 	error TEXT NOT NULL DEFAULT '',
+	snapshot_ref TEXT NOT NULL DEFAULT '',
 	PRIMARY KEY (task_id, key)
 );
 
@@ -370,7 +370,7 @@ func (r *Runtime) initialize(ctx context.Context, journalMode string) error {
 		`); err != nil {
 			return err
 		}
-	case 2, 3, 4, 5, schemaVersion:
+	case 2, 3, 4, 5, 6, schemaVersion:
 	default:
 		return fmt.Errorf("unsupported schema version %d", version)
 	}
@@ -398,6 +398,17 @@ func (r *Runtime) initialize(ctx context.Context, journalMode string) error {
 			return err
 		}
 	}
+	if version >= 1 && version < 7 {
+		hasCol, err := tableHasColumn(ctx, tx, "tools", "snapshot_ref")
+		if err != nil {
+			return err
+		}
+		if !hasCol {
+			if _, err := tx.ExecContext(ctx, `ALTER TABLE tools ADD COLUMN snapshot_ref TEXT NOT NULL DEFAULT ''`); err != nil {
+				return err
+			}
+		}
+	}
 	if version != schemaVersion {
 		if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version=%d", schemaVersion)); err != nil {
 			return err
@@ -413,6 +424,27 @@ func (r *Runtime) initialize(ctx context.Context, journalMode string) error {
 		}
 	}
 	return tx.Commit()
+}
+
+func tableHasColumn(ctx context.Context, tx *sql.Tx, table, column string) (bool, error) {
+	rows, err := tx.QueryContext(ctx, "PRAGMA table_info("+table+")")
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return false, err
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 // Close seals the runtime, cancels active phases, and waits for the scheduler

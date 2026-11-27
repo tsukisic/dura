@@ -72,6 +72,7 @@ func createLegacyDatabase(t *testing.T, path string, version int) {
 func legacyTaskSchema() string {
 	base, _, _ := strings.Cut(schema, "CREATE TABLE commits")
 	base = strings.Replace(base, liveTask, "status NOT IN ('completed', 'failed', 'canceled')", 1)
+	base = strings.Replace(base, "\tsnapshot_ref TEXT NOT NULL DEFAULT '',\n", "", 1)
 	return strings.Replace(base, ",\n\tbackground INTEGER NOT NULL DEFAULT 0,\n\trestarts INTEGER NOT NULL DEFAULT 0,\n\tabort_running INTEGER NOT NULL DEFAULT 0", "", 1)
 }
 
@@ -115,7 +116,8 @@ func TestV5ChildWaitUpgradesWithoutChangingWake(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if _, err := db.Exec(schema + `
+	v5Schema := strings.Replace(schema, "\tsnapshot_ref TEXT NOT NULL DEFAULT '',\n", "", 1)
+	if _, err := db.Exec(v5Schema + `
 		INSERT INTO tasks (id, request_key, kind, version, input, status, phase, park)
 		VALUES (1, 'request', 'legacy-wait', 1, 'null', 'waiting', 'resume', '{"children":[2]}');
 		INSERT INTO tasks (id, owner, request_key, kind, version, input, status, phase)

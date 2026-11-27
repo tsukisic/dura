@@ -27,6 +27,7 @@ var stateDocument = durable.DocumentDefinition{Key: "gopi.conversation", Version
 
 type persistedState struct {
 	Active           durable.TaskID    `json:"active,omitempty"`
+	TraceID          string            `json:"traceId,omitempty"`
 	NextModel        string            `json:"nextModel,omitempty"` // selection awaiting a transcript entry
 	Count            int               `json:"count"`
 	Head             string            `json:"head,omitempty"`
@@ -45,7 +46,7 @@ func (state persistedState) head() string {
 }
 
 func (state persistedState) idle() persistedState {
-	return persistedState{Count: state.Count, Head: state.Head, NextModel: state.NextModel, LastToolTasks: state.LastToolTasks, CompactionWrites: state.CompactionWrites}
+	return persistedState{TraceID: state.TraceID, Count: state.Count, Head: state.Head, NextModel: state.NextModel, LastToolTasks: state.LastToolTasks, CompactionWrites: state.CompactionWrites}
 }
 
 func readState(tx *durable.Tx) (persistedState, error) {

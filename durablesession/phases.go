@@ -137,7 +137,8 @@ func (s *Session) generate(ctx context.Context, task *durable.TaskContext) error
 		}
 		s.emit(event)
 	}
-	reply, err := s.controls.Stream(ctx, provider, modelRequest, func(block agent.Block) error {
+	modelCtx := s.identityContext(ctx)
+	reply, err := s.controls.Stream(modelCtx, provider, modelRequest, func(block agent.Block) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
