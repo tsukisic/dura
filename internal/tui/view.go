@@ -284,8 +284,22 @@ func (m *model) sessionFooter() string {
 	return clipLine(left, m.width)
 }
 
+func (m *model) statusBadge() string {
+	for _, cmd := range m.commands {
+		if b, ok := cmd.(interface{ StatusBadge() string }); ok {
+			if text := singleLine(b.StatusBadge()); text != "" {
+				return text
+			}
+		}
+	}
+	return ""
+}
+
 func (m *model) status() string {
 	var parts []string
+	if badge := m.statusBadge(); badge != "" {
+		parts = append(parts, badge)
+	}
 	if engine := m.sessionEngine(); engine != "" {
 		if engine == "session" {
 			engine = "jsonl"

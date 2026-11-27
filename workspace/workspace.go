@@ -293,6 +293,14 @@ func (w *Workspace) Entries() []transcript.Entry { return w.selected().Entries()
 func (w *Workspace) Head() string                { return w.selected().Head() }
 func (w *Workspace) HasPending() bool            { return w.selected().HasPending() }
 
+// TraceID returns the persisted trace identifier if the active engine supports one.
+func (w *Workspace) TraceID() string {
+	if t, ok := w.selected().(interface{ TraceID() string }); ok {
+		return t.TraceID()
+	}
+	return ""
+}
+
 func (w *Workspace) SetModel(model string) error {
 	w.control.Lock()
 	defer w.control.Unlock()

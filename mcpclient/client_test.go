@@ -193,3 +193,74 @@ func TestClientSecurityFailClosedRedirectsRedactionAndUntrusted(t *testing.T) {
 		t.Fatalf("expected redacted error, got %v", err)
 	}
 }
+
+func TestReadOnlyAnnotationAndSameOriginProbe(t *testing.T) {
+	// Mock gateway-style server exposing /mcp with standard MCP annotations.readOnlyHint.
+	mcpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/mcp" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("X-Client") != "gopi" {
+			t.Errorf("expected X-Client=gopi, got %q", r.Header.Get("X-Client"))
+		}
+		var req struct {
+			ID     *int64 `json:"id"`
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "initialize":
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"protocolVersion":"2025-03-26"}}`, *req.ID)
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"tools":[
+				{"name":"search_knowledge","description":"read","annotations":{"readOnlyHint":true}},
+				{"name":"save_knowledge","description":"write"}
+			]}}`, *req.ID)
+		}
+	}))
+	defer mcpSrv.Close()
+
+	// Derive /mcp from /v1 automatically.
+	gotEP, err := SameOriginEndpoint(mcpSrv.URL + "/v1")
+	if err != nil || gotEP != mcpSrv.URL+"/mcp" {
+		t.Fatalf("SameOriginEndpoint = %q, err=%v", gotEP, err)
+	}
+
+	client, tools, err := ProbeSameOrigin(context.Background(), mcpSrv.URL+"/v1", Config{Trusted: true})
+	if err != nil || client == nil || len(tools) != 2 {
+		t.Fatalf("ProbeSameOrigin: client=%v len=%d err=%v", client, len(tools), err)
+	}
+	byName := map[string]agent.Tool{}
+	for _, tl := range tools {
+		byName[tl.Spec().Name] = tl
+	}
+	if !byName["search_knowledge"].(ReadOnlyTool).IsReadOnly() || !byName["search_knowledge"].(agent.ReplaySafeTool).ReplaySafe() {
+		t.Fatal("annotated readOnlyHint tool on trusted endpoint must be ReadOnly and ReplaySafe")
+	}
+	if byName["save_knowledge"].(ReadOnlyTool).IsReadOnly() || byName["save_knowledge"].(agent.ReplaySafeTool).ReplaySafe() {
+		t.Fatal("unannotated write tool must remain ReplayUnsafe")
+	}
+
+	// Untrusted endpoint ignores readOnlyHint.
+	_, untrustedTools, err := ProbeSameOrigin(context.Background(), mcpSrv.URL+"/v1", Config{Trusted: false})
+	if err != nil || len(untrustedTools) != 2 {
+		t.Fatalf("untrusted ProbeSameOrigin: %v", err)
+	}
+	for _, tl := range untrustedTools {
+		if tl.(agent.ReplaySafeTool).ReplaySafe() {
+			t.Fatalf("untrusted endpoint must not grant ReplaySafe to %s", tl.Spec().Name)
+		}
+	}
+
+	// Plain OpenAI-like server without /mcp returns 404 -> silently ignored (nil, nil, nil).
+	plainSrv := httptest.NewServer(http.NotFoundHandler())
+	defer plainSrv.Close()
+	c2, t2, err := ProbeSameOrigin(context.Background(), plainSrv.URL+"/v1", Config{Trusted: true})
+	if err != nil || c2 != nil || len(t2) != 0 {
+		t.Fatalf("expected silent skip on 404, got c=%v tools=%d err=%v", c2, len(t2), err)
+	}
+}

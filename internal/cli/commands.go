@@ -32,6 +32,7 @@ type commandSet struct {
 	sessionDir         string
 	launchCWD          string
 	openProjectSession func(context.Context, string, string) error
+	host               *toolHost
 	mu                 sync.RWMutex
 	res                *resources.Resources
 	saveTrust          func(string) (string, error)
@@ -39,8 +40,15 @@ type commandSet struct {
 	interactive        bool
 }
 
+func (c *commandSet) StatusBadge() string {
+	if c.host == nil {
+		return ""
+	}
+	return c.host.statusBadge()
+}
+
 func (c *commandSet) builtinCommandNames() []string {
-	return []string{"session", "export", "trust", "new", "clone", "import", "effort", "name"}
+	return []string{"session", "export", "trust", "new", "clone", "import", "effort", "name", "mode", "diff", "trace"}
 }
 
 // CanRunWithoutArgs reports which commands offer a default action from the menu.
@@ -83,11 +91,46 @@ func (c *commandSet) Run(ctx context.Context, name, args string) (string, error)
 			return "", err
 		}
 		return c.session.Model(), nil
+	case "mode":
+		if c.host == nil {
+			return "", errors.New("execution mode control is unavailable")
+		}
+		return c.host.modeCommand(ctx, args)
+	case "diff":
+		if c.host == nil {
+			return "", errors.New("diff is unavailable")
+		}
+		return c.host.diffCommand(ctx, args)
+	case "trace":
+		if c.host == nil {
+			return "", errors.New("trace is unavailable")
+		}
+		return c.host.traceCommand(args)
 	case "import":
 		return c.importSession(ctx, args)
 	case "new", "clone":
+		var requestedMode execMode
+		var hasRequestedMode bool
+		if name == "new" && strings.TrimSpace(args) != "" {
+			fields := strings.Fields(args)
+			if isExecModeArg(fields[0]) {
+				m, err := parseExecMode(fields[0])
+				if err != nil {
+					return "", err
+				}
+				requestedMode = m
+				hasRequestedMode = true
+				args = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(args), fields[0]))
+			}
+		}
 		if name == "new" && args == "" && c.session.Path() == "" {
-			return "", c.newSession(ctx, "", "")
+			if err := c.newSession(ctx, "", ""); err != nil {
+				return "", err
+			}
+			if hasRequestedMode && c.host != nil {
+				return c.host.switchExecMode(ctx, requestedMode, "", true, true)
+			}
+			return "", nil
 		}
 		dst := args
 		if dst == "" {
@@ -104,7 +147,17 @@ func (c *commandSet) Run(ctx context.Context, name, args string) (string, error)
 			return "", err
 		}
 		if name == "new" {
-			return dst, c.newSession(ctx, dst, "")
+			if err := c.newSession(ctx, dst, ""); err != nil {
+				return "", err
+			}
+			if hasRequestedMode && c.host != nil {
+				notice, err := c.host.switchExecMode(ctx, requestedMode, "", true, true)
+				if err != nil {
+					return dst, err
+				}
+				return dst + " (" + notice + ")", nil
+			}
+			return dst, nil
 		}
 		return dst, c.session.ForkSession(ctx, dst, "", "at")
 	case "session":

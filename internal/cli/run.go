@@ -233,6 +233,8 @@ func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer,
 		commands.dir = sessionDirectory(home, cwd)
 	}
 	host := &toolHost{cwd: cwd, home: home, options: options, stderr: stderr, target: s, commands: commands, ui: dialogUI}
+	defer func() { runErr = errors.Join(runErr, host.close()) }()
+	commands.host = host
 	commands.openProjectSession = host.openProjectSession
 	commands.saveTrust = host.saveTrust
 	if options.sessionName != "" {

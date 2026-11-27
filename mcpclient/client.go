@@ -42,11 +42,22 @@ type Config struct {
 	MaxResponseBytes  int64
 }
 
+// ToolAnnotations captures standard MCP tool behavior hints.
+type ToolAnnotations struct {
+	ReadOnlyHint bool `json:"readOnlyHint,omitempty"`
+}
+
 // ToolDefinition describes one remote MCP tool returned by tools/list.
 type ToolDefinition struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description,omitempty"`
-	InputSchema json.RawMessage `json:"inputSchema,omitempty"`
+	Name        string           `json:"name"`
+	Description string           `json:"description,omitempty"`
+	InputSchema json.RawMessage  `json:"inputSchema,omitempty"`
+	Annotations *ToolAnnotations `json:"annotations,omitempty"`
+}
+
+// ReadOnlyTool is implemented by MCP tools discovered as read-only on a trusted endpoint.
+type ReadOnlyTool interface {
+	IsReadOnly() bool
 }
 
 // Client speaks the Streamable HTTP MCP subset:
@@ -218,6 +229,7 @@ func (c *Client) Tools(ctx context.Context) ([]agent.Tool, error) {
 		if len(bytes.TrimSpace(schema)) == 0 {
 			schema = json.RawMessage(`{"type":"object","properties":{}}`)
 		}
+		readOnly := c.isReadOnly(def)
 		tools = append(tools, remoteTool{
 			client: c,
 			spec: agent.ToolSpec{
@@ -225,11 +237,69 @@ func (c *Client) Tools(ctx context.Context) ([]agent.Tool, error) {
 				Description: def.Description,
 				Parameters:  schema,
 			},
-			replaySafe: c.isReplaySafe(def.Name),
+			readOnly:   readOnly,
+			replaySafe: readOnly,
 			version:    c.toolVersion(def.Name),
 		})
 	}
 	return tools, nil
+}
+
+// SameOriginEndpoint derives the standard /mcp endpoint from a model API base URL (e.g. .../v1 -> .../mcp).
+func SameOriginEndpoint(baseURL string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return "", errors.New("mcpclient: invalid base URL for same-origin MCP probe")
+	}
+	u.User, u.RawQuery, u.Fragment = nil, "", ""
+	p := strings.TrimRight(u.Path, "/")
+	for _, suffix := range []string{"/v1/chat/completions", "/v1/responses", "/v1"} {
+		if strings.HasSuffix(p, suffix) {
+			p = strings.TrimSuffix(p, suffix)
+			break
+		}
+	}
+	u.Path = p + "/mcp"
+	return u.String(), nil
+}
+
+// ProbeSameOrigin attempts a standard MCP initialize + tools/list against the same-origin
+// /mcp path derived from baseURL. Missing/non-MCP endpoints (e.g. 404/405) return (nil, nil, nil).
+func ProbeSameOrigin(ctx context.Context, baseURL string, cfg Config) (*Client, []agent.Tool, error) {
+	endpoint, err := SameOriginEndpoint(baseURL)
+	if err != nil {
+		return nil, nil, nil
+	}
+	cfg.Endpoint = endpoint
+	if cfg.HTTPClient == nil {
+		cfg.HTTPClient = &http.Client{Timeout: 3 * time.Second}
+	}
+	c, err := New(cfg)
+	if err != nil {
+		return nil, nil, nil
+	}
+	if err := c.Initialize(ctx); err != nil {
+		var statusErr *httpStatusError
+		if errors.As(err, &statusErr) && (statusErr.code == http.StatusNotFound || statusErr.code == http.StatusMethodNotAllowed || statusErr.code == http.StatusNotImplemented) {
+			return nil, nil, nil
+		}
+		return nil, nil, err
+	}
+	tools, err := c.Tools(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	return c, tools, nil
+}
+
+func (c *Client) isReadOnly(def ToolDefinition) bool {
+	if !c.cfg.Trusted {
+		return false
+	}
+	if def.Annotations != nil && def.Annotations.ReadOnlyHint {
+		return true
+	}
+	return c.isReplaySafe(def.Name)
 }
 
 func (c *Client) isReplaySafe(name string) bool {
@@ -250,11 +320,13 @@ func (c *Client) toolVersion(name string) string {
 type remoteTool struct {
 	client     *Client
 	spec       agent.ToolSpec
+	readOnly   bool
 	replaySafe bool
 	version    string
 }
 
 func (t remoteTool) Spec() agent.ToolSpec          { return t.spec.Clone() }
+func (t remoteTool) IsReadOnly() bool              { return t.readOnly }
 func (t remoteTool) ReplaySafe() bool              { return t.replaySafe }
 func (t remoteTool) DurableToolVersion() string    { return t.version }
 func (t remoteTool) Execute(ctx context.Context, args json.RawMessage, _ func(string)) ([]agent.Block, error) {
@@ -279,6 +351,15 @@ func (e *rpcError) Error() string {
 	return fmt.Sprintf("mcpclient: RPC error %d: %s", e.Code, e.Message)
 }
 
+type httpStatusError struct {
+	code int
+	body string
+}
+
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("mcpclient: HTTP %d: %s", e.code, e.body)
+}
+
 func (c *Client) notify(ctx context.Context, method string, params any) error {
 	body, err := json.Marshal(rpcEnvelope{JSONRPC: "2.0", Method: method, Params: params})
 	if err != nil {
@@ -291,7 +372,7 @@ func (c *Client) notify(ctx context.Context, method string, params any) error {
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return redactSecrets(fmt.Errorf("mcpclient: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg))), token, c.cfg.BearerToken)
+		return redactSecrets(&httpStatusError{code: resp.StatusCode, body: strings.TrimSpace(string(msg))}, token, c.cfg.BearerToken)
 	}
 	return nil
 }
@@ -309,7 +390,7 @@ func (c *Client) rpc(ctx context.Context, method string, params any, withIdempot
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return nil, nil, redactSecrets(fmt.Errorf("mcpclient: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg))), token, c.cfg.BearerToken)
+		return nil, nil, redactSecrets(&httpStatusError{code: resp.StatusCode, body: strings.TrimSpace(string(msg))}, token, c.cfg.BearerToken)
 	}
 	var env rpcEnvelope
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
@@ -334,6 +415,7 @@ func (c *Client) post(ctx context.Context, body []byte, withIdempotency bool) (*
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("X-Client", "gopi")
 	c.mu.RLock()
 	proto, sid := c.protocol, c.sessionID
 	c.mu.RUnlock()

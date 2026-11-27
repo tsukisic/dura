@@ -31,6 +31,8 @@ type options struct {
 	toolsExplicit                                              bool
 	excludeTools                                               string
 	mode, engine, api, endpoint, model, session, system, tools string
+	execMode, sandboxImage, mcpURL, mcpTokenEnv, traceFile     string
+	subagents                                                  bool
 	print, ephemeral, deepSeekThinking                         bool
 	latest, resume, noTools                                    bool
 	sessionID, sessionDir, exportPath, trust                   string
@@ -64,6 +66,12 @@ func newOptionsFlagSet(o *options, stderr io.Writer) *flag.FlagSet {
 	f.StringVar(&o.session, "session", "", "open a session by path or ID prefix")
 	f.StringVar(&o.system, "system-prompt", "", "use system text or a file in place of the default prompt")
 	f.StringVar(&o.toolExecution, "tool-execution", "", "tool batch policy: parallel (default) or sequential")
+	f.StringVar(&o.execMode, "exec-mode", "", "execution mode: host (default), readonly, or sandbox")
+	f.StringVar(&o.sandboxImage, "sandbox-image", os.Getenv("GOPI_SANDBOX_IMAGE"), "Docker image for sandbox execution mode")
+	f.StringVar(&o.mcpURL, "mcp-url", os.Getenv("GOPI_MCP_URL"), "external Streamable HTTP MCP endpoint URL")
+	f.StringVar(&o.mcpTokenEnv, "mcp-token-env", os.Getenv("GOPI_MCP_TOKEN_ENV"), "environment variable holding bearer token for --mcp-url")
+	f.StringVar(&o.traceFile, "trace-file", os.Getenv("GOPI_TRACE_FILE"), "path to whitelist JSONL execution trace file")
+	f.BoolVar(&o.subagents, "subagents", false, "enable read-only concurrent spawn_subagents tool")
 	f.StringVar(&o.tools, "tools", "read,write,edit,bash", "comma-separated tool names")
 	f.StringVar(&o.tools, "t", "read,write,edit,bash", "tool selection")
 	f.StringVar(&o.excludeTools, "exclude-tools", "", "tool patterns to disable")
@@ -134,6 +142,9 @@ func parseOptions(args []string, stderr io.Writer, launchEngine string) (options
 		return o, fmt.Errorf("unknown TUI mode %q (use fullscreen or regular)", o.tuiMode)
 	}
 	if err := agent.ToolExecutionMode(o.toolExecution).Validate(); err != nil {
+		return o, err
+	}
+	if _, err := parseExecMode(o.execMode); err != nil {
 		return o, err
 	}
 	switch o.engine {

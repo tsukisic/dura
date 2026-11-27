@@ -98,13 +98,24 @@ func askSessionTrust(ctx context.Context, ui *tui.UI, cwd, home string) (project
 
 // toolHost prepares the execution configuration at startup and project switches.
 type toolHost struct {
-	mu        sync.Mutex
-	cwd, home string
-	options   options
-	stderr    io.Writer
-	target    *workspace.Workspace
-	commands  *commandSet
-	ui        *tui.UI
+	mu                 sync.Mutex
+	cwd, home          string
+	options            options
+	stderr             io.Writer
+	target             *workspace.Workspace
+	commands           *commandSet
+	ui                 *tui.UI
+	runtime            *modeRuntime
+	runtimeInitialized bool
+}
+
+func (h *toolHost) close() error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.runtime == nil {
+		return nil
+	}
+	return h.runtime.close()
 }
 
 func (h *toolHost) installExecution(ctx context.Context, res *resources.Resources, routes *modelRoutes, trust projectTrust, model string, switchSession workspace.SwitchExecution) error {
@@ -126,7 +137,15 @@ func (h *toolHost) installExecution(ctx context.Context, res *resources.Resource
 	if err != nil {
 		return err
 	}
-	tools, err := prepareTools(h.options, res)
+	if switchSession != nil && h.runtime != nil {
+		// Switching project directory invalidates any previous project's private sandbox copy.
+		h.runtime.sandboxWS = nil
+		h.runtime.sandboxState = ""
+	}
+	if err := h.initRuntimeFromSettings(ctx, res, routes); err != nil {
+		return err
+	}
+	tools, err := h.buildModeTools(res, routes)
 	if err != nil {
 		return err
 	}
