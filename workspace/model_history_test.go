@@ -12,7 +12,7 @@ import (
 )
 
 func TestHistoricalModelSelection(t *testing.T) {
-	for engine, suffix := range map[string]string{"session": ".jsonl", "durable": ".sqlite"} {
+	for engine, suffix := range map[string]string{"durable": ".sqlite"} {
 		t.Run(engine, func(t *testing.T) {
 			ctx := t.Context()
 			dir := t.TempDir()

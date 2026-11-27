@@ -123,7 +123,7 @@ func (m *model) scroll(lines int) {
 func (m *model) View() tea.View {
 	view := m.view()
 	if view.AltScreen && m.selection.active() {
-		view.SetContent(m.selection.highlight(view.Content))
+		view.SetContent(m.selection.highlightView(view.Content, m.viewport.GetContent(), m.viewport.YOffset(), m.viewport.Height()))
 	}
 	return view
 }

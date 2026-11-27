@@ -19,7 +19,6 @@ import (
 	"github.com/tsukisic/gopi/durable"
 	"github.com/tsukisic/gopi/durablesession"
 	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/session"
 )
 
 type batchTool struct {
@@ -42,20 +41,13 @@ type batchSession interface {
 	SetTools([]agent.Tool) (<-chan struct{}, error)
 }
 
-func openBatchSession(t *testing.T, ctx context.Context, engine string, cfg sdk.Config) batchSession {
+func openBatchSession(t *testing.T, ctx context.Context, _ string, cfg sdk.Config) batchSession {
 	t.Helper()
-	if engine == "durable" {
-		s, err := durablesession.Open(ctx, filepath.Join(t.TempDir(), "session.sqlite"), cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = s.Close() })
-		return s
-	}
-	s, err := session.New(cfg)
+	s, err := durablesession.Open(ctx, filepath.Join(t.TempDir(), "session.sqlite"), cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = s.Close() })
 	return s
 }
 

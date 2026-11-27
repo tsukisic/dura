@@ -28,21 +28,14 @@ func Run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer)
 	return RunExecutable(ctx, "gopi", args, in, out, stderr)
 }
 
-// RunExecutable applies the engine selected by the executable's invocation name.
-func RunExecutable(ctx context.Context, executable string, args []string, in, out *os.File, stderr io.Writer) error {
-	var engine string
-	switch filepath.Base(executable) {
-	case "gop":
-		engine = "session"
-	case "god":
-		engine = "durable"
-	}
-	return run(ctx, args, in, out, stderr, engine, tui.RunWithOptions)
+// RunExecutable runs GoPi using the unified durable SQLite engine.
+func RunExecutable(ctx context.Context, _ string, args []string, in, out *os.File, stderr io.Writer) error {
+	return run(ctx, args, in, out, stderr, tui.RunWithOptions)
 }
 
 type tuiRunner func(context.Context, sdk.Conversation, io.Reader, io.Writer, []agent.Message, tui.Options, ...sdk.Commands) error
 
-func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer, launchEngine string, runTUI tuiRunner) (runErr error) {
+func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer, runTUI tuiRunner) (runErr error) {
 	if len(args) > 0 && args[0] == "connect" {
 		return connectCommand(ctx, args[1:], out, stderr)
 	}
@@ -58,7 +51,7 @@ func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer,
 	if err != nil {
 		return err
 	}
-	options, err := parseOptions(args, stderr, launchEngine)
+	options, err := parseOptions(args, stderr)
 	if err != nil {
 		return err
 	}
@@ -150,12 +143,6 @@ func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer,
 				return err
 			}
 		}
-		if !options.engineExplicit {
-			options.engine, err = detectEngine(source.path)
-			if err != nil {
-				return err
-			}
-		}
 	}
 	compaction := sdk.AutoCompactionConfig{ThresholdTokens: options.compactTokens, KeepLast: options.keepMessages}
 	if !options.compactTokensExplicit {
@@ -174,20 +161,14 @@ func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer,
 			return err
 		}
 	}
-	if !options.engineExplicit && (options.latest || options.resume) {
-		options.engine, err = detectEngine(path)
-		if err != nil {
-			return err
-		}
-	}
 	if path != "" {
-		if options.engineExplicit && !fork {
-			actual, err := workspace.DetectEngine(path)
-			if err == nil && actual != options.engine {
-				return fmt.Errorf("session %q uses the %s engine (selected %s). Use --engine %s with --session to open this file", path, actual, options.engine, actual)
+		if !fork {
+			actual, detectErr := workspace.DetectEngine(path)
+			if detectErr == nil && actual != "durable" {
+				return fmt.Errorf("session %q is a JSONL archive; use --fork or /import to open it as a durable SQLite session", path)
 			}
-			if err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
+			if detectErr != nil && !errors.Is(detectErr, os.ErrNotExist) {
+				return detectErr
 			}
 		}
 		if err = os.MkdirAll(filepath.Dir(path), 0700); err != nil {
@@ -206,11 +187,11 @@ func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer,
 	}
 	cfg := sdk.Config{CWD: base.CWD, Provider: routes, Controls: controls, Model: model, AutoCompaction: compaction}
 	if fork {
-		if err := forkSavedSession(ctx, source.path, path, options.engine, cfg); err != nil {
+		if err := forkSavedSession(ctx, source.path, path, cfg); err != nil {
 			return err
 		}
 	}
-	s, err := workspace.Open(ctx, path, options.engine, cfg)
+	s, err := workspace.Open(ctx, path, "durable", cfg)
 	if err != nil {
 		return err
 	}

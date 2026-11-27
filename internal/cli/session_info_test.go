@@ -74,7 +74,7 @@ func TestSessionInfoUsageSurvivesReopenAndFork(t *testing.T) {
 		fmt.Fprint(w, "data: [DONE]\n\n")
 	}))
 	t.Cleanup(server.Close)
-	for _, engine := range []string{"session", "durable"} {
+	for _, engine := range []string{"durable"} {
 		t.Run(engine, func(t *testing.T) {
 			dir := t.TempDir()
 			configPath := filepath.Join(dir, "models.json")

@@ -144,7 +144,7 @@ func TestConnectRoutesAndOfflineCatalog(t *testing.T) {
 		t.Fatalf("unexpected endpoint catalog on disk: %v", err)
 	}
 	routes := newModelRoutes(registry)
-	s, err := workspace.Open(ctx, "", "session", sdk.Config{Model: "gateway/group/ds-flash", Provider: routes})
+	s, err := workspace.Open(ctx, "", "durable", sdk.Config{Model: "gateway/group/ds-flash", Provider: routes})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -334,7 +334,7 @@ func TestModelRoutesReadAPIKeysAndRedactErrors(t *testing.T) {
 	local := options{offline: true, model: "plain", endpoint: server.URL + "/v1", api: string(provider.OpenAIChatCompletions)}
 	stream(local, "")
 	t.Setenv("GOPI_API_KEY", gatewayKey)
-	parsed, err := parseOptions(nil, io.Discard, "")
+	parsed, err := parseOptions(nil, io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}

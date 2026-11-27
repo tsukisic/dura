@@ -16,9 +16,7 @@ import (
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/codingtools"
 	"github.com/tsukisic/gopi/durablesession"
-	"github.com/tsukisic/gopi/sandbox"
 	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/session"
 	"github.com/tsukisic/gopi/trace"
 )
 
@@ -26,7 +24,6 @@ import (
 type Engine string
 
 const (
-	EngineSession Engine = "session"
 	EngineDurable Engine = "durable"
 )
 
@@ -34,13 +31,13 @@ const (
 type AgentSpec struct {
 	AgentID     string
 	Engine      Engine
-	SessionPath string // optional JSONL (session) or SQLite (durable) path; empty uses in-memory
+	SessionPath string // optional SQLite durable path; empty uses in-memory
 	Provider    agent.Provider
 	Model       string
 	System      string
 	Mode        codingtools.Mode
-	Workspace   *sandbox.WorkspaceHandle
-	Backend     codingtools.Backend // optional explicit backend (e.g. sandbox.DockerBackend)
+	WorkDir     string              // optional host root confined via RestrictedHostBackend
+	Backend     codingtools.Backend // optional explicit execution backend
 	ExtraTools  []agent.Tool
 	MaxTurns    int
 }
@@ -104,19 +101,16 @@ func (p *Pool) OpenAgent(ctx context.Context, spec AgentSpec) (sdk.Conversation,
 	if p.allowedMode == codingtools.ModeReadOnly && mode != codingtools.ModeReadOnly {
 		return nil, nil, fmt.Errorf("orchestrate: mode %q exceeds host policy ceiling %q", mode, p.allowedMode)
 	}
-	if spec.Workspace != nil && spec.Workspace.ReadOnly() && mode != codingtools.ModeReadOnly {
-		return nil, nil, errors.New("orchestrate: execute mode requires a writable workspace handle")
+	if spec.Backend != nil && spec.Backend.ReadOnly() && mode != codingtools.ModeReadOnly {
+		return nil, nil, errors.New("orchestrate: execute mode requires a writable backend")
 	}
 
 	var tools []agent.Tool
-	if spec.Backend != nil || spec.Workspace != nil {
+	if spec.Backend != nil || strings.TrimSpace(spec.WorkDir) != "" {
 		backend := spec.Backend
 		if backend == nil {
-			workDir, err := spec.Workspace.WorkDir()
-			if err != nil {
-				return nil, nil, err
-			}
-			backend, err = codingtools.NewRestrictedHostBackend(workDir, mode == codingtools.ModeReadOnly)
+			var err error
+			backend, err = codingtools.NewRestrictedHostBackend(spec.WorkDir, mode == codingtools.ModeReadOnly)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -141,40 +135,24 @@ func (p *Pool) OpenAgent(ctx context.Context, spec AgentSpec) (sdk.Conversation,
 	}
 	engine := spec.Engine
 	if engine == "" {
-		engine = EngineSession
+		engine = EngineDurable
 	}
-	switch engine {
-	case EngineSession:
-		var (
-			s   *session.Session
-			err error
-		)
-		if spec.SessionPath == "" {
-			s, err = session.New(cfg)
-		} else {
-			s, err = session.Open(ctx, spec.SessionPath, cfg)
-		}
-		if err != nil {
-			return nil, nil, err
-		}
-		return s, func() error { return nil }, nil
-	case EngineDurable:
-		var (
-			s   *durablesession.Session
-			err error
-		)
-		if spec.SessionPath == "" {
-			s, err = durablesession.OpenMemory(ctx, cfg)
-		} else {
-			s, err = durablesession.Open(ctx, spec.SessionPath, cfg)
-		}
-		if err != nil {
-			return nil, nil, err
-		}
-		return s, s.Close, nil
-	default:
-		return nil, nil, fmt.Errorf("orchestrate: unknown engine %q", engine)
+	if engine != EngineDurable {
+		return nil, nil, fmt.Errorf("orchestrate: unsupported engine %q (only durable is supported)", engine)
 	}
+	var (
+		s   *durablesession.Session
+		err error
+	)
+	if spec.SessionPath == "" {
+		s, err = durablesession.OpenMemory(ctx, cfg)
+	} else {
+		s, err = durablesession.Open(ctx, spec.SessionPath, cfg)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	return s, s.Close, nil
 }
 
 // RunAgent executes one prompt on an autonomous agent within the bounded concurrency pool,
@@ -182,7 +160,7 @@ func (p *Pool) OpenAgent(ctx context.Context, spec AgentSpec) (sdk.Conversation,
 func (p *Pool) RunAgent(ctx context.Context, spec AgentSpec, prompt string) (Result, error) {
 	started := time.Now()
 	if spec.Engine == "" {
-		spec.Engine = EngineSession
+		spec.Engine = EngineDurable
 	}
 	if spec.AgentID == "" {
 		spec.AgentID = "agent-" + rand.Text()[:8]

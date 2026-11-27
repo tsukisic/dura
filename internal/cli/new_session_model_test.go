@@ -11,7 +11,7 @@ import (
 )
 
 func TestNewSessionInheritsActiveModel(t *testing.T) {
-	for _, engine := range []string{"session", "durable"} {
+	for _, engine := range []string{"durable"} {
 		t.Run(engine, func(t *testing.T) {
 			home := connectTestHome(t)
 			dir := t.TempDir()
@@ -21,7 +21,7 @@ func TestNewSessionInheritsActiveModel(t *testing.T) {
 				}},
 			}})
 
-			front, _ := startTestFrontend(t, t.Context(), "--no-session", "--no-tools", "--offline", "--engine", engine, "--session-dir", dir, "--model", "fixture/original")
+			front, _ := startTestFrontend(t, t.Context(), "--no-session", "--no-tools", "--offline", "--session-dir", dir, "--model", "fixture/original")
 			c := front.commands
 			assertState := func(model, thinking, path, parent string) {
 				t.Helper()

@@ -73,7 +73,7 @@ func TestSkillCLIRequestsAcrossEngines(t *testing.T) {
 		fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
 	}))
 	defer server.Close()
-	for _, engine := range []string{"session", "durable"} {
+	for _, engine := range []string{"durable"} {
 		t.Run(engine, func(t *testing.T) {
 			for _, tc := range []struct {
 				name, input, wantInput string
@@ -93,7 +93,7 @@ func TestSkillCLIRequestsAcrossEngines(t *testing.T) {
 					[]string{"Project system marker", "Context marker"}, []string{"<available_skills>"}},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
-					base := []string{"--engine", engine, "--mode", "text", "--no-session", "--offline",
+					base := []string{"--mode", "text", "--no-session", "--offline",
 						"--api", "openai-completions", "--base-url", server.URL + "/v1", "--model", "fixture", "--api-key", "fixture"}
 					if err := Run(t.Context(), append(append(base, tc.flags...), tc.input), in, out, io.Discard); err != nil {
 						t.Fatal(err)

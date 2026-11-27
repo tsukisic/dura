@@ -15,7 +15,6 @@ import (
 	"github.com/tsukisic/gopi/durablesession"
 	"github.com/tsukisic/gopi/sdk"
 	"github.com/tsukisic/gopi/sdk/durabletool"
-	"github.com/tsukisic/gopi/session"
 )
 
 type queuedInputSession interface {
@@ -26,15 +25,6 @@ type queuedInputSession interface {
 
 func testQueuedInputEngines(t *testing.T, test func(*testing.T, func(context.Context, agent.Provider) queuedInputSession)) {
 	t.Helper()
-	t.Run("ordinary", func(t *testing.T) {
-		test(t, func(_ context.Context, provider agent.Provider) queuedInputSession {
-			s, err := session.New(sdk.Config{Provider: provider, Model: "fixture"})
-			if err != nil {
-				t.Fatal(err)
-			}
-			return s
-		})
-	})
 	t.Run("durable", func(t *testing.T) {
 		test(t, func(ctx context.Context, provider agent.Provider) queuedInputSession {
 			s, err := durablesession.OpenMemory(ctx, sdk.Config{Provider: provider, Model: "fixture"})

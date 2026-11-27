@@ -8,11 +8,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/gopi/durable"
 	"github.com/tsukisic/gopi/provider"
 	"github.com/tsukisic/gopi/resources"
 	"github.com/tsukisic/gopi/sdk"
@@ -20,13 +21,12 @@ import (
 	"github.com/tsukisic/gopi/workspace"
 )
 
-func TestModeHotSwitchGuardrailDiffApplyNewAndTrace(t *testing.T) {
+func TestModeHotSwitchHostContainedJournalReadOnlyAndTrace(t *testing.T) {
 	ctx := context.Background()
 	cwd := t.TempDir()
 	home := t.TempDir()
 
-	// Initialize a minimal git repo so `/diff apply` (git apply) works cleanly.
-	_ = exec.Command("git", "init", cwd).Run()
+	// No git repo or container required: single-file ReplayContained works in arbitrary directories.
 	if err := os.WriteFile(filepath.Join(cwd, "app.txt"), []byte("hello\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -85,10 +85,9 @@ func TestModeHotSwitchGuardrailDiffApplyNewAndTrace(t *testing.T) {
 
 	commands := &commandSet{session: s, routes: routes, dir: filepath.Join(home, "sessions"), launchCWD: cwd}
 	opts := options{
-		sandboxImage: "nginx:1.27-alpine",
-		traceFile:    tracePath,
-		subagents:    true,
-		tools:        "read,write,edit,bash",
+		traceFile: tracePath,
+		subagents: true,
+		tools:     "read,write,edit,bash",
 	}
 	host := &toolHost{cwd: cwd, home: home, options: opts, stderr: io.Discard, target: s, commands: commands}
 	defer host.close()
@@ -107,12 +106,42 @@ func TestModeHotSwitchGuardrailDiffApplyNewAndTrace(t *testing.T) {
 		t.Fatalf("expected 2 auto-discovered same-origin MCP tools, got %d", len(host.runtime.mcpTools))
 	}
 
+	// Default host mode exposes 3-tier durable replay policies out of the box:
+	// read -> ReplaySafe, write/edit -> ReplayContained (file-journal), bash -> ReplayUnsafe.
+	hostTools, err := host.buildModeTools(ctx, res, routes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]agent.Tool{}
+	for _, tl := range hostTools {
+		byName[tl.Spec().Name] = tl
+	}
+	if rp, ok := byName["read"].(agent.ReplaySafeTool); !ok || !rp.ReplaySafe() {
+		t.Fatal("host read must be ReplaySafe")
+	}
+	for _, name := range []string{"write", "edit"} {
+		rp, ok := byName[name].(durable.ToolReplayPolicy)
+		if !ok || rp.ReplayPolicy() != durable.ReplayContained {
+			t.Fatalf("host %s must declare ReplayContained", name)
+		}
+	}
+	if rp, ok := byName["bash"].(durable.ToolReplayPolicy); ok && rp.ReplayPolicy() != durable.ReplayUnsafe {
+		t.Fatalf("host bash must stay ReplayUnsafe, got %q", rp.ReplayPolicy())
+	}
+	if _, err := byName["edit"].Execute(ctx, json.RawMessage(`{"path":"app.txt","edits":[{"oldText":"hello","newText":"hello host"}]}`), nil); err != nil {
+		t.Fatalf("host edit: %v", err)
+	}
+	realBytes, _ := os.ReadFile(filepath.Join(cwd, "app.txt"))
+	if string(realBytes) != "hello host\n" {
+		t.Fatalf("host edit did not update file: %q", string(realBytes))
+	}
+
 	// Hot-switch host -> readonly: write/edit/bash and write MCP tool must disappear.
 	out, err := commands.Run(ctx, "mode", "readonly")
 	if err != nil || !strings.Contains(out, "mode=readonly") || commands.StatusBadge() != "[readonly]" {
 		t.Fatalf("/mode readonly: out=%q badge=%q err=%v", out, commands.StatusBadge(), err)
 	}
-	roTools, err := host.buildModeTools(res, routes)
+	roTools, err := host.buildModeTools(ctx, res, routes)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,49 +156,21 @@ func TestModeHotSwitchGuardrailDiffApplyNewAndTrace(t *testing.T) {
 		t.Fatalf("readonly mode missing expected read/subagent tools: %+v", roSet)
 	}
 
-	// Hot-switch readonly -> sandbox.
-	out, err = commands.Run(ctx, "mode", "sandbox")
-	if err != nil || !strings.Contains(out, "mode=sandbox") || commands.StatusBadge() != "[sandbox]" {
-		t.Fatalf("/mode sandbox: out=%q badge=%q err=%v", out, commands.StatusBadge(), err)
+	// Removed sandbox mode must be rejected cleanly.
+	if _, err := commands.Run(ctx, "mode", "sandbox"); err == nil {
+		t.Fatal("expected /mode sandbox to fail after removing Docker sandbox layer")
 	}
 
-	// Mutate file inside private sandbox copy; real cwd must stay untouched.
-	workDir, err := host.runtime.sandboxWS.WorkDir()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(workDir, "app.txt"), []byte("hello sandbox\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	// Leaving sandbox with unapplied diff must be blocked unless explicitly discarded.
-	if _, err := commands.Run(ctx, "mode", "host"); err == nil || !strings.Contains(err.Error(), "unapplied changes") {
-		t.Fatalf("expected unapplied diff guardrail error, got %v", err)
-	}
-
-	// /diff displays unified diff, /diff apply applies it to real checkout.
-	diffOut, err := commands.Run(ctx, "diff", "")
-	if err != nil || !strings.Contains(diffOut, "-hello") || !strings.Contains(diffOut, "+hello sandbox") {
-		t.Fatalf("unexpected /diff output: %q err=%v", diffOut, err)
-	}
-	if _, err := commands.Run(ctx, "diff", "apply"); err != nil {
-		t.Fatalf("/diff apply: %v", err)
-	}
-	realBytes, _ := os.ReadFile(filepath.Join(cwd, "app.txt"))
-	if string(realBytes) != "hello sandbox\n" {
-		t.Fatalf("real checkout not updated by /diff apply: %q", string(realBytes))
-	}
-
-	// Explicit discard allows switching back to host cleanly.
-	out, err = commands.Run(ctx, "mode", "host discard")
+	// Switching back to host succeeds cleanly.
+	out, err = commands.Run(ctx, "mode", "host")
 	if err != nil || commands.StatusBadge() != "[host]" {
-		t.Fatalf("/mode host discard: out=%q badge=%q err=%v", out, commands.StatusBadge(), err)
+		t.Fatalf("/mode host: out=%q badge=%q err=%v", out, commands.StatusBadge(), err)
 	}
 
-	// /new sandbox starts a clean session directly in sandbox mode.
-	out, err = commands.Run(ctx, "new", "sandbox")
-	if err != nil || commands.StatusBadge() != "[sandbox]" {
-		t.Fatalf("/new sandbox: out=%q badge=%q err=%v", out, commands.StatusBadge(), err)
+	// /new readonly starts a clean session directly in readonly mode.
+	out, err = commands.Run(ctx, "new", "readonly")
+	if err != nil || commands.StatusBadge() != "[readonly]" {
+		t.Fatalf("/new readonly: out=%q badge=%q err=%v", out, commands.StatusBadge(), err)
 	}
 
 	// /trace reads trace events cleanly.

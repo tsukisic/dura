@@ -48,7 +48,7 @@ func (c *commandSet) StatusBadge() string {
 }
 
 func (c *commandSet) builtinCommandNames() []string {
-	return []string{"session", "export", "trust", "new", "clone", "import", "effort", "name", "mode", "diff", "trace"}
+	return []string{"session", "export", "trust", "new", "clone", "import", "effort", "name", "mode", "trace"}
 }
 
 // CanRunWithoutArgs reports which commands offer a default action from the menu.
@@ -96,11 +96,6 @@ func (c *commandSet) Run(ctx context.Context, name, args string) (string, error)
 			return "", errors.New("execution mode control is unavailable")
 		}
 		return c.host.modeCommand(ctx, args)
-	case "diff":
-		if c.host == nil {
-			return "", errors.New("diff is unavailable")
-		}
-		return c.host.diffCommand(ctx, args)
 	case "trace":
 		if c.host == nil {
 			return "", errors.New("trace is unavailable")
@@ -128,7 +123,7 @@ func (c *commandSet) Run(ctx context.Context, name, args string) (string, error)
 				return "", err
 			}
 			if hasRequestedMode && c.host != nil {
-				return c.host.switchExecMode(ctx, requestedMode, "", true, true)
+				return c.host.switchExecMode(ctx, requestedMode)
 			}
 			return "", nil
 		}
@@ -151,7 +146,7 @@ func (c *commandSet) Run(ctx context.Context, name, args string) (string, error)
 				return "", err
 			}
 			if hasRequestedMode && c.host != nil {
-				notice, err := c.host.switchExecMode(ctx, requestedMode, "", true, true)
+				notice, err := c.host.switchExecMode(ctx, requestedMode)
 				if err != nil {
 					return dst, err
 				}
@@ -200,10 +195,7 @@ func (c *commandSet) prompt(ctx context.Context, text string) error {
 }
 
 func (c *commandSet) suffix() string {
-	if c.session.Engine() == "durable" {
-		return ".sqlite"
-	}
-	return ".jsonl"
+	return ".sqlite"
 }
 
 func (c *commandSet) sessionName(name string) (string, error) {

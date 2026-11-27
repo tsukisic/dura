@@ -9,7 +9,7 @@ import (
 func TestOptionsAfterPrompt(t *testing.T) {
 	args := []string{"first", "--no-session", "--api-key", "test-key", "--tools", "read", "second", "--", "--no-tools"}
 	want := []string{"first", "second", "--no-tools"}
-	opts, err := parseOptions(args, io.Discard, "")
+	opts, err := parseOptions(args, io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}

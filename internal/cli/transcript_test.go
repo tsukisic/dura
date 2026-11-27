@@ -14,8 +14,8 @@ import (
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/durablesession"
 	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/session"
 	"github.com/tsukisic/gopi/transcript"
+	"github.com/tsukisic/gopi/workspace"
 )
 
 func TestExportSavedNativeJSONL(t *testing.T) {
@@ -101,16 +101,16 @@ func TestExportSavedSQLiteLeavesPendingPromptSuspended(t *testing.T) {
 		t.Fatalf("SQLite entries: %+v", archive.Entries)
 	}
 	forkDir := t.TempDir()
-	_, closeFrontend := startTestFrontend(t, t.Context(), "--fork", path, "--engine", "session", "--session-dir", forkDir,
+	_, closeFrontend := startTestFrontend(t, t.Context(), "--fork", path, "--session-dir", forkDir,
 		"--session-id", "fork", "--model", "fixture", "--api", "openai-completions", "--base-url", "http://127.0.0.1:1", "--no-tools")
 	closeFrontend()
 	files, err := os.ReadDir(forkDir)
 	if err != nil || len(files) != 1 {
 		t.Fatalf("fork directory: %v, %v", files, err)
 	}
-	entries, err := session.ReadEntries(ctx, filepath.Join(forkDir, files[0].Name()))
+	_, entries, err := workspace.ReadTranscript(ctx, filepath.Join(forkDir, files[0].Name()))
 	if err != nil || len(entries) != 1 || entries[0].Message.Content[0].Text != "pending request" {
-		t.Fatalf("forked JSONL transcript: %+v, %v", entries, err)
+		t.Fatalf("forked durable transcript: %+v, %v", entries, err)
 	}
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
@@ -152,19 +152,20 @@ func runSavedExport(t *testing.T, path, destination string) []byte {
 
 // An SDK history can select an older leaf or the root without appending an entry.
 type selectedExportHistory struct {
-	*session.Session
+	*durablesession.Session
 	head string
 }
 
 func (s selectedExportHistory) Head() string { return s.head }
 
 func TestLiveHTMLUsesSelectedHead(t *testing.T) {
-	s, err := session.New(sdk.Config{Model: "fixture", Provider: exportTestProvider(func(context.Context, agent.Request, func(agent.Block) error) (agent.Reply, error) {
+	s, err := durablesession.OpenMemory(t.Context(), sdk.Config{Model: "fixture", Provider: exportTestProvider(func(context.Context, agent.Request, func(agent.Block) error) (agent.Reply, error) {
 		return agent.Reply{Content: []agent.Block{{Type: "text", Text: "assistant answer"}}}, nil
 	})})
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer s.Close()
 	if err := s.Prompt(t.Context(), "earlier selection"); err != nil {
 		t.Fatal(err)
 	}

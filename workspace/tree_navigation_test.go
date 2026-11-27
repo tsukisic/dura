@@ -13,13 +13,12 @@ import (
 
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/session"
 	"github.com/tsukisic/gopi/transcript"
 	"github.com/tsukisic/gopi/workspace"
 )
 
 func TestNavigateTreeSummarizesAbandonedPath(t *testing.T) {
-	for _, engine := range []string{"session", "durable"} {
+	for _, engine := range []string{"durable"} {
 		t.Run(engine, func(t *testing.T) {
 			ctx := t.Context()
 			var request agent.Request
@@ -96,7 +95,7 @@ func TestNavigateTreeSummarizesAbandonedPath(t *testing.T) {
 				t.Fatalf("unexpected new tip: %+v", tip)
 			}
 			writeNativeJournal(t, fixture, transcript.TranscriptMetadata{ID: "fixture", CWD: dir, Timestamp: stamp}, saved)
-			decoded, err := session.ReadEntries(ctx, fixture)
+			_, decoded, err := workspace.ReadTranscript(ctx, fixture)
 			if err != nil {
 				t.Fatal(err)
 			}

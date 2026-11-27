@@ -18,7 +18,7 @@ import (
 )
 
 func TestToolPreviewStaysInTranscriptAcrossEnginesAndPi(t *testing.T) {
-	for _, engine := range []string{"session", "durable"} {
+	for _, engine := range []string{"durable"} {
 		t.Run(engine, func(t *testing.T) {
 			ctx, dir := t.Context(), t.TempDir()
 			if err := os.WriteFile(filepath.Join(dir, "input"), []byte("before\n"), 0o600); err != nil {

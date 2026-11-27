@@ -6,9 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"slices"
-	"strings"
 
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/sdk"
@@ -96,15 +94,12 @@ func (w *Workspace) replaceSession(ctx context.Context, path string, change sess
 		} else if path != "" {
 			detected, detectErr := DetectEngine(path)
 			switch {
+			case detectErr == nil && detected == "durable":
+				engine = "durable"
 			case detectErr == nil:
-				engine = detected
+				err = fmt.Errorf("%s is a JSONL archive; use /import to open it as a durable SQLite session", path)
 			case errors.Is(detectErr, os.ErrNotExist) && change.configure == nil:
-				switch strings.ToLower(filepath.Ext(path)) {
-				case ".sqlite":
-					engine = "durable"
-				case ".jsonl":
-					engine = "session"
-				}
+				engine = "durable"
 				rollback, err = prepareTranscript(ctx, path, engine, cfg, nil)
 			default:
 				err = detectErr

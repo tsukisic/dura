@@ -31,7 +31,7 @@ func startTestFrontend(t *testing.T, ctx context.Context, args ...string) (testF
 	done := make(chan error, 1)
 	go func() {
 		defer in.Close()
-		done <- run(ctx, append([]string{"--mode", "tui"}, args...), in, in, io.Discard, "",
+		done <- run(ctx, append([]string{"--mode", "tui"}, args...), in, in, io.Discard,
 			func(ctx context.Context, conversation sdk.Conversation, _ io.Reader, _ io.Writer, _ []agent.Message, opts tui.Options, commands ...sdk.Commands) error {
 				select {
 				case ready <- testFrontend{conversation, commands[0].(*commandSet), opts.UI}:

@@ -35,7 +35,7 @@ func messageText(m agent.Message) string {
 }
 
 func TestOverflowRetriesOnceAndRetainsLiveToolBatch(t *testing.T) {
-	for _, engine := range []string{"session", "durable"} {
+	for _, engine := range []string{"durable"} {
 		for _, retrySucceeds := range []bool{true, false} {
 			name := engine + "/success"
 			if !retrySucceeds {
@@ -100,7 +100,7 @@ func TestOverflowRetriesOnceAndRetainsLiveToolBatch(t *testing.T) {
 }
 
 func TestProactiveCompactionUsesConfiguredThreshold(t *testing.T) {
-	for _, engine := range []string{"session", "durable"} {
+	for _, engine := range []string{"durable"} {
 		t.Run(engine, func(t *testing.T) {
 			var contexts [][]agent.Message
 			cfg := sdk.Config{

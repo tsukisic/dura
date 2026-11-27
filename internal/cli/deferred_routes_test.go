@@ -13,7 +13,6 @@ import (
 	"github.com/tsukisic/gopi/internal/providercap"
 	"github.com/tsukisic/gopi/provider"
 	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/session"
 )
 
 type deferredRouteFixture struct {
@@ -100,23 +99,13 @@ func TestSDKDeferredModelRoutes(t *testing.T) {
 				t.Fatalf("plain route resolved deferred capability: %T", deferred)
 			}
 			sessionConfig := sdk.Config{Provider: wrapped, Model: selector, System: "fixture"}
-			if pinned {
-				s, err := durablesession.OpenMemory(t.Context(), sessionConfig)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer s.Close()
-				if err := s.Prompt(t.Context(), "route this"); err != nil {
-					t.Fatal(err)
-				}
-			} else {
-				s, err := session.New(sessionConfig)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := s.Prompt(t.Context(), "route this"); err != nil {
-					t.Fatal(err)
-				}
+			s, err := durablesession.OpenMemory(t.Context(), sessionConfig)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			if err := s.Prompt(t.Context(), "route this"); err != nil {
+				t.Fatal(err)
 			}
 			deferred := providercap.Deferred[agent.DeferredProvider](wrapped, selector)
 			if deferred == nil {

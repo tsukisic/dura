@@ -73,3 +73,37 @@ func TestFullscreenDoubleClickCopiesWord(t *testing.T) {
 		t.Fatalf("changed frame retained stale selection %q", text)
 	}
 }
+
+func TestFullscreenDragWithWheelContinuesSelection(t *testing.T) {
+	m := newModel(t.Context(), idleConversation{}, nil, nil, nil)
+	lines := make([]string, 60)
+	for i := range lines {
+		lines[i] = fmt.Sprintf("line %02d payload", i)
+	}
+	m.viewport.SetContentLines(lines)
+	m.viewport.GotoBottom()
+	startOffset := m.viewport.YOffset()
+
+	// Press near the bottom of the viewport, then scroll up while holding the mouse button.
+	startRow := m.viewport.Height() - 2
+	startContentLine := startOffset + startRow
+	m.Update(tea.MouseClickMsg{X: 15, Y: startRow, Button: tea.MouseLeft})
+	m.Update(tea.MouseWheelMsg{X: 0, Y: 0, Button: tea.MouseWheelUp})
+	m.Update(tea.MouseWheelMsg{X: 0, Y: 0, Button: tea.MouseWheelUp})
+
+	if !m.selection.pressed || !m.selection.active() {
+		t.Fatalf("wheel during drag broke selection: pressed=%v active=%v", m.selection.pressed, m.selection.active())
+	}
+	endOffset := m.viewport.YOffset()
+	if endOffset >= startOffset {
+		t.Fatalf("expected viewport to scroll up: start=%d end=%d", startOffset, endOffset)
+	}
+
+	_, copyCmd := m.Update(tea.MouseReleaseMsg{X: 0, Y: 0, Button: tea.MouseLeft})
+	got := m.selectedText()
+	wantFirst := fmt.Sprintf("line %02d payload", endOffset)
+	wantLast := fmt.Sprintf("line %02d payload", startContentLine)
+	if copyCmd == nil || !strings.HasPrefix(got, wantFirst) || !strings.HasSuffix(got, wantLast) {
+		t.Fatalf("drag+wheel selection = %q (copyCmd=%v), want range %q .. %q", got, copyCmd != nil, wantFirst, wantLast)
+	}
+}

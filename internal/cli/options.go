@@ -19,19 +19,18 @@ type options struct {
 	resourceOptions
 	version                                                    bool
 	offline                                                    bool
-	tuiMode                                                    string
-	tuiModeExplicit                                            bool
-	engineExplicit                                             bool // selected by the executable name or --engine
-	sourceFork, sessionName                                    string
-	compactTokens, keepMessages                                int
-	compactTokensExplicit                                      bool
-	thinking, providerName, apiKey                             string
-	listModels                                                 bool
-	toolExecution                                              string
-	toolsExplicit                                              bool
-	excludeTools                                               string
-	mode, engine, api, endpoint, model, session, system, tools string
-	execMode, sandboxImage, mcpURL, mcpTokenEnv, traceFile     string
+	tuiMode                                            string
+	tuiModeExplicit                                    bool
+	sourceFork, sessionName                            string
+	compactTokens, keepMessages                        int
+	compactTokensExplicit                              bool
+	thinking, providerName, apiKey                     string
+	listModels                                         bool
+	toolExecution                                      string
+	toolsExplicit                                      bool
+	excludeTools                                       string
+	mode, api, endpoint, model, session, system, tools string
+	execMode, mcpURL, mcpTokenEnv, traceFile           string
 	subagents                                                  bool
 	print, ephemeral, deepSeekThinking                         bool
 	latest, resume, noTools                                    bool
@@ -44,9 +43,6 @@ var validSessionID = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9_.-]*[a-zA-Z0-9]
 func newOptionsFlagSet(o *options, stderr io.Writer) *flag.FlagSet {
 	f := flag.NewFlagSet("gopi", flag.ContinueOnError)
 	f.SetOutput(stderr)
-	if o.engine == "" {
-		o.engine = "session"
-	}
 	o.resourceFlags(f)
 	f.StringVar(&o.sourceFork, "fork", "", "start a new session from a saved transcript")
 	f.StringVar(&o.sessionName, "name", "", "display name for this session")
@@ -59,15 +55,13 @@ func newOptionsFlagSet(o *options, stderr io.Writer) *flag.FlagSet {
 	f.StringVar(&o.mode, "mode", "auto", "auto, tui, text or json")
 	f.StringVar(&o.tuiMode, "tui-mode", "", "terminal display: fullscreen or regular")
 	f.BoolVar(&o.offline, "offline", offlineEnv(), "skip automatic network activity")
-	f.StringVar(&o.engine, "engine", o.engine, "session or durable")
 	f.StringVar(&o.api, "api", os.Getenv("GOPI_API"), "openai-responses or openai-completions")
 	f.StringVar(&o.endpoint, "base-url", os.Getenv("GOPI_BASE_URL"), "model API base URL")
 	f.StringVar(&o.model, "model", os.Getenv("GOPI_MODEL"), "model ID sent to the provider")
 	f.StringVar(&o.session, "session", "", "open a session by path or ID prefix")
 	f.StringVar(&o.system, "system-prompt", "", "use system text or a file in place of the default prompt")
 	f.StringVar(&o.toolExecution, "tool-execution", "", "tool batch policy: parallel (default) or sequential")
-	f.StringVar(&o.execMode, "exec-mode", "", "execution mode: host (default), readonly, or sandbox")
-	f.StringVar(&o.sandboxImage, "sandbox-image", os.Getenv("GOPI_SANDBOX_IMAGE"), "Docker image for sandbox execution mode")
+	f.StringVar(&o.execMode, "exec-mode", "", "execution mode: host (default) or readonly")
 	f.StringVar(&o.mcpURL, "mcp-url", os.Getenv("GOPI_MCP_URL"), "external Streamable HTTP MCP endpoint URL")
 	f.StringVar(&o.mcpTokenEnv, "mcp-token-env", os.Getenv("GOPI_MCP_TOKEN_ENV"), "environment variable holding bearer token for --mcp-url")
 	f.StringVar(&o.traceFile, "trace-file", os.Getenv("GOPI_TRACE_FILE"), "path to whitelist JSONL execution trace file")
@@ -98,8 +92,8 @@ func newOptionsFlagSet(o *options, stderr io.Writer) *flag.FlagSet {
 	return f
 }
 
-func parseOptions(args []string, stderr io.Writer, launchEngine string) (options, error) {
-	o := options{engine: launchEngine, engineExplicit: launchEngine != ""}
+func parseOptions(args []string, stderr io.Writer) (options, error) {
+	var o options
 	f := newOptionsFlagSet(&o, stderr)
 	flags, operands := splitArguments(f, args)
 	if err := f.Parse(flags); err != nil {
@@ -115,9 +109,6 @@ func parseOptions(args []string, stderr io.Writer, launchEngine string) (options
 		}
 		if opt.Name == "tui-mode" {
 			o.tuiModeExplicit = true
-		}
-		if opt.Name == "engine" {
-			o.engineExplicit = true
 		}
 		if opt.Name == "tools" || opt.Name == "t" {
 			o.toolsExplicit = true
@@ -146,11 +137,6 @@ func parseOptions(args []string, stderr io.Writer, launchEngine string) (options
 	}
 	if _, err := parseExecMode(o.execMode); err != nil {
 		return o, err
-	}
-	switch o.engine {
-	case "session", "durable":
-	default:
-		return o, fmt.Errorf("unknown engine %q", o.engine)
 	}
 	selectors := 0
 	for _, flag := range []bool{o.ephemeral, o.latest, o.resume, o.session != "", o.sessionID != ""} {

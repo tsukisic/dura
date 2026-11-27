@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -89,30 +91,31 @@ func findTool(ctx context.Context, cwd string, raw json.RawMessage, _ func(strin
 	if _, err := os.Stat(root); err != nil {
 		return nil, searchPathError(root, err)
 	}
+	limit := resultLimit(args.Limit, 1000)
+	rawPattern := trimDotSlash(pattern)
 	fd, err := exec.LookPath("fd")
 	if err != nil {
 		fd, err = exec.LookPath("fdfind")
-		if err != nil {
-			return nil, errors.New("find requires fd or fdfind on PATH")
-		}
 	}
-	limit := resultLimit(args.Limit, 1000)
+	if err != nil {
+		return findWalkFallback(ctx, root, rawPattern, limit)
+	}
 	flags := []string{"--color=never", "--hidden", "--glob", "--print0", "--max-results", strconv.Itoa(limit + 1)}
 	if !withinGit(root) {
 		flags = append(flags, "--no-require-git")
 	}
-	pattern = trimDotSlash(pattern)
-	if strings.ContainsRune(pattern, '/') {
+	fdPattern := rawPattern
+	if strings.ContainsRune(fdPattern, '/') {
 		flags = append(flags, "--full-path")
-		if !filepath.IsAbs(pattern) {
-			if pattern == strings.ToLower(pattern) {
+		if !filepath.IsAbs(fdPattern) {
+			if fdPattern == strings.ToLower(fdPattern) {
 				flags = append(flags, "--ignore-case")
 			}
 			escape := strings.NewReplacer("\\", "\\\\", "*", "\\*", "?", "\\?", "[", "\\[", "]", "\\]", "{", "\\{", "}", "\\}")
-			pattern = escape.Replace(strings.TrimRight(filepath.ToSlash(root), "/")) + "/" + pattern
+			fdPattern = escape.Replace(strings.TrimRight(filepath.ToSlash(root), "/")) + "/" + fdPattern
 		}
 	}
-	flags = append(flags, "--", pattern, root)
+	flags = append(flags, "--", fdPattern, root)
 
 	var output headOutput
 	count := 0
@@ -148,7 +151,10 @@ func findTool(ctx context.Context, cwd string, raw json.RawMessage, _ func(strin
 		}
 	})
 	if err != nil {
-		return nil, err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return findWalkFallback(ctx, root, rawPattern, limit)
 	}
 	if result.interrupted != nil {
 		return nil, result.interrupted
@@ -157,7 +163,8 @@ func findTool(ctx context.Context, cwd string, raw json.RawMessage, _ func(strin
 		return nil, result.outputErr
 	}
 	if result.waitErr != nil && count == 0 {
-		return nil, stderr.commandError("fd", result.waitErr)
+		// Fall back to pure-Go walk when fd is a broken shim (e.g. unset mise version) or fails.
+		return findWalkFallback(ctx, root, rawPattern, limit)
 	}
 	if count == 0 {
 		return textResult("No files found matching pattern"), nil
@@ -167,6 +174,108 @@ func findTool(ctx context.Context, cwd string, raw json.RawMessage, _ func(strin
 		notices = append(notices, fmt.Sprintf("%d results limit reached. Use limit=%d for more, or refine pattern", limit, limit*2))
 	}
 	return textResult(output.withNotices(notices...)), nil
+}
+
+func findWalkFallback(ctx context.Context, root, pattern string, limit int) ([]agent.Block, error) {
+	fullPath := strings.ContainsRune(pattern, '/')
+	ignoreCase := pattern == strings.ToLower(pattern)
+	matchPattern := pattern
+	if ignoreCase {
+		matchPattern = strings.ToLower(matchPattern)
+	}
+	var output headOutput
+	count := 0
+	stopWalk := errors.New("limit reached")
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			// Skip unreadable entries (e.g. protected folders inside $HOME) rather than aborting find.
+			if p == root {
+				return walkErr
+			}
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(root, p)
+		if err != nil || rel == "." {
+			return nil
+		}
+		if d.IsDir() && d.Name() == ".git" {
+			return filepath.SkipDir
+		}
+		slashRel := filepath.ToSlash(rel)
+		candidate := d.Name()
+		if fullPath {
+			candidate = slashRel
+		}
+		if ignoreCase {
+			candidate = strings.ToLower(candidate)
+		}
+		if !globMatch(matchPattern, candidate) {
+			return nil
+		}
+		count++
+		if count > limit {
+			return stopWalk
+		}
+		entry := slashRel
+		if d.IsDir() && !strings.HasSuffix(entry, "/") {
+			entry += "/"
+		}
+		output.add(entry, len(entry))
+		return nil
+	})
+	if err != nil && !errors.Is(err, stopWalk) {
+		return nil, err
+	}
+	if count == 0 {
+		return textResult("No files found matching pattern"), nil
+	}
+	var notices []string
+	if count > limit {
+		notices = append(notices, fmt.Sprintf("%d results limit reached. Use limit=%d for more, or refine pattern", limit, limit*2))
+	}
+	return textResult(output.withNotices(notices...)), nil
+}
+
+// globMatch matches slash-separated paths supporting ** recursive wildcards
+// alongside path.Match's *, ?, and [...] syntax.
+func globMatch(pattern, name string) bool {
+	if !strings.Contains(pattern, "**") {
+		ok, _ := path.Match(pattern, name)
+		return ok
+	}
+	return matchSegments(strings.Split(pattern, "/"), strings.Split(name, "/"))
+}
+
+func matchSegments(pat, segs []string) bool {
+	for len(pat) > 0 {
+		if pat[0] == "**" {
+			for len(pat) > 1 && pat[1] == "**" {
+				pat = pat[1:]
+			}
+			if len(pat) == 1 {
+				return true
+			}
+			for i := 0; i <= len(segs); i++ {
+				if matchSegments(pat[1:], segs[i:]) {
+					return true
+				}
+			}
+			return false
+		}
+		if len(segs) == 0 {
+			return false
+		}
+		ok, err := path.Match(pat[0], segs[0])
+		if err != nil || !ok {
+			return false
+		}
+		pat = pat[1:]
+		segs = segs[1:]
+	}
+	return len(segs) == 0
 }
 
 func grepTool(ctx context.Context, cwd string, raw json.RawMessage, _ func(string)) ([]agent.Block, error) {

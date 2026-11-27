@@ -13,7 +13,6 @@ import (
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/durable"
 	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/session"
 	"github.com/tsukisic/gopi/transcript"
 )
 
@@ -83,23 +82,6 @@ func TestLegacyLinearHistoryForkAndCompactReopen(t *testing.T) {
 	}
 	branchTip := s.Head()
 
-	// Run the same compaction over the same branch context in the JSONL engine.
-	ordinary, err := session.Open(ctx, filepath.Join(t.TempDir(), "session.jsonl"), config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := ordinary.Prompt(ctx, "old question"); err != nil {
-		t.Fatal(err)
-	}
-	if err := ordinary.Fork(ctx, ordinary.Entries()[0].ID); err != nil {
-		t.Fatal(err)
-	}
-	if err := ordinary.Prompt(ctx, "new question"); err != nil {
-		t.Fatal(err)
-	}
-	if err := ordinary.Compact(ctx, 2); err != nil {
-		t.Fatal(err)
-	}
 	if err := s.Compact(ctx, 2); err != nil {
 		t.Fatal(err)
 	}
@@ -109,12 +91,12 @@ func TestLegacyLinearHistoryForkAndCompactReopen(t *testing.T) {
 	if entry.Type != transcript.EntryCompaction || entry.ParentID != branchTip || entry.Compaction.FirstKeptID != entries[3].ID {
 		t.Fatalf("compaction entry = %+v, compaction = %+v", entry, entry.Compaction)
 	}
+	expected := s.Messages()
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
 
 	s = openHistoryTest(t, path, config)
-	expected := ordinary.Messages()
 	if s.Head() != compacted || !reflect.DeepEqual(s.Messages(), expected) {
 		t.Fatalf("compact restore head=%q context=%v, want %v", s.Head(), historyTexts(s.Messages()), historyTexts(expected))
 	}
@@ -337,53 +319,35 @@ func TestForkInsideToolTurnPreservesModelProtocol(t *testing.T) {
 }
 
 func TestConversationConfigurationAppliesToNextRequest(t *testing.T) {
-	type configurableConversation interface {
-		Prompt(context.Context, string) error
-		Model() string
-		SetModel(string) error
-		SetSystemPrompt(string)
+	var requests []agent.Request
+	var conversation *Session
+	cfg := sdk.Config{Model: "first", System: "old instructions", Provider: historyProvider(
+		func(_ context.Context, r agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
+			requests = append(requests, r)
+			if len(requests) == 1 {
+				if err := conversation.SetModel("second"); err != nil {
+					return agent.Reply{}, err
+				}
+				conversation.SetSystemPrompt("new instructions")
+			}
+			return historyReply("answer"), nil
+		},
+	)}
+	conversation = openHistoryTest(t, filepath.Join(t.TempDir(), "session.sqlite"), cfg)
+	if got := conversation.Model(); got != "first" {
+		t.Fatalf("initial Model() = %q", got)
 	}
-	for _, engine := range []string{"jsonl", "sqlite"} {
-		t.Run(engine, func(t *testing.T) {
-			var requests []agent.Request
-			var conversation configurableConversation
-			cfg := sdk.Config{Model: "first", System: "old instructions", Provider: historyProvider(
-				func(_ context.Context, r agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
-					requests = append(requests, r)
-					if len(requests) == 1 {
-						if err := conversation.SetModel("second"); err != nil {
-							return agent.Reply{}, err
-						}
-						conversation.SetSystemPrompt("new instructions")
-					}
-					return historyReply("answer"), nil
-				},
-			)}
-			if engine == "jsonl" {
-				s, err := session.Open(t.Context(), filepath.Join(t.TempDir(), "session.jsonl"), cfg)
-				if err != nil {
-					t.Fatal(err)
-				}
-				conversation = s
-			} else {
-				conversation = openHistoryTest(t, filepath.Join(t.TempDir(), "session.sqlite"), cfg)
-			}
-			if got := conversation.Model(); got != "first" {
-				t.Fatalf("initial Model() = %q", got)
-			}
-			for _, prompt := range []string{"one", "two"} {
-				if err := conversation.Prompt(t.Context(), prompt); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if got := conversation.Model(); got != "second" {
-				t.Fatalf("updated Model() = %q", got)
-			}
-			if requests[0].Model != "first" || requests[0].System != "old instructions" ||
-				requests[1].Model != "second" || requests[1].System != "new instructions" {
-				t.Fatalf("request configuration = %+v", requests)
-			}
-		})
+	for _, prompt := range []string{"one", "two"} {
+		if err := conversation.Prompt(t.Context(), prompt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := conversation.Model(); got != "second" {
+		t.Fatalf("updated Model() = %q", got)
+	}
+	if requests[0].Model != "first" || requests[0].System != "old instructions" ||
+		requests[1].Model != "second" || requests[1].System != "new instructions" {
+		t.Fatalf("request configuration = %+v", requests)
 	}
 }
 

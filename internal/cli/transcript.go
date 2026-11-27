@@ -14,9 +14,7 @@ import (
 	"time"
 
 	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/durablesession"
 	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/session"
 	"github.com/tsukisic/gopi/transcript"
 	"github.com/tsukisic/gopi/workspace"
 )
@@ -191,19 +189,7 @@ func readSavedArchive(ctx context.Context, path string) (transcriptArchive, erro
 	if err := ctx.Err(); err != nil {
 		return transcriptArchive{}, err
 	}
-	engine, err := detectEngine(path)
-	if err != nil {
-		return transcriptArchive{}, err
-	}
-	if engine == "durable" {
-		entries, err := durablesession.ReadTranscript(ctx, path)
-		if err != nil {
-			return transcriptArchive{}, err
-		}
-		return archiveEntries(ctx, path, entries)
-	}
-
-	entries, err := session.ReadEntries(ctx, path)
+	_, entries, err := workspace.ReadTranscript(ctx, path)
 	if err != nil {
 		return transcriptArchive{}, err
 	}

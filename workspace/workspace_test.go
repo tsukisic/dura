@@ -39,7 +39,7 @@ func (t tool) Execute(context.Context, json.RawMessage, func(string)) ([]agent.B
 }
 
 func TestSwitchPreservesConfigurationAndSubscription(t *testing.T) {
-	for _, engine := range []string{"session", "durable"} {
+	for _, engine := range []string{"durable"} {
 		t.Run(engine, func(t *testing.T) {
 			ctx := t.Context()
 			path := filepath.Join(t.TempDir(), "first")
@@ -126,8 +126,8 @@ func TestCloneAndImportPreserveTranscriptTree(t *testing.T) {
 	ctx := t.Context()
 	cfg := sdk.Config{Provider: providerFunc(reply), Model: "test"}
 	dir := t.TempDir()
-	jsonl := filepath.Join(dir, "source.jsonl")
-	source, err := workspace.Open(ctx, jsonl, "session", cfg)
+	srcPath := filepath.Join(dir, "source.sqlite")
+	source, err := workspace.Open(ctx, srcPath, "durable", cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,25 +146,22 @@ func TestCloneAndImportPreserveTranscriptTree(t *testing.T) {
 		t.Fatal(err)
 	}
 	entries, messages, head := source.Entries(), source.Messages(), source.Head()
-	for _, engine := range []string{"session", "durable"} {
+	for _, engine := range []string{"durable"} {
 		t.Run(engine, func(t *testing.T) {
 			initial := filepath.Join(dir, engine+"-initial")
-			if engine == "session" {
-				initial = ""
-			}
 			w, err := workspace.Open(ctx, initial, engine, cfg)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer w.Close()
 			imported := filepath.Join(dir, engine+"-imported")
-			if err := w.Import(ctx, jsonl, imported); err != nil {
+			if err := w.Import(ctx, srcPath, imported); err != nil {
 				t.Fatal(err)
 			}
 			if w.Path() != initial {
 				t.Fatalf("Import selected another session: %s", w.Path())
 			}
-			if err := w.Import(ctx, jsonl, imported); !errors.Is(err, os.ErrExist) {
+			if err := w.Import(ctx, srcPath, imported); !errors.Is(err, os.ErrExist) {
 				t.Fatalf("import over existing file: %v", err)
 			}
 			if err := w.Switch(ctx, imported); err != nil {

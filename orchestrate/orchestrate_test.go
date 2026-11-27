@@ -15,7 +15,6 @@ import (
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/codingtools"
 	"github.com/tsukisic/gopi/durablesession"
-	"github.com/tsukisic/gopi/sandbox"
 	"github.com/tsukisic/gopi/sdk"
 	"github.com/tsukisic/gopi/trace"
 )
@@ -29,10 +28,6 @@ func (f providerFunc) Stream(ctx context.Context, req agent.Request, emit func(a
 func TestPoolSupportsBothEnginesPolicyCeilingAndChildIdentityIsolation(t *testing.T) {
 	dir := t.TempDir()
 	_ = os.WriteFile(filepath.Join(dir, "note.txt"), []byte("hello from workspace\n"), 0o644)
-	ws, err := sandbox.OpenReadOnly(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
 	tracePath := filepath.Join(t.TempDir(), "trace.jsonl")
 	rec, err := trace.OpenRecorder(tracePath)
 	if err != nil {
@@ -48,15 +43,15 @@ func TestPoolSupportsBothEnginesPolicyCeilingAndChildIdentityIsolation(t *testin
 
 	// Host ceiling must reject privilege escalation to ModeExecute.
 	if _, _, err := pool.OpenAgent(context.Background(), AgentSpec{
-		Provider:  providerFunc(func(context.Context, agent.Request, func(agent.Block) error) (agent.Reply, error) { return agent.Reply{}, nil }),
-		Model:     "m",
-		Mode:      codingtools.ModeExecute,
-		Workspace: ws,
+		Provider: providerFunc(func(context.Context, agent.Request, func(agent.Block) error) (agent.Reply, error) { return agent.Reply{}, nil }),
+		Model:    "m",
+		Mode:     codingtools.ModeExecute,
+		WorkDir:  dir,
 	}); err == nil {
 		t.Fatal("expected policy ceiling error for ModeExecute")
 	}
 
-	// Both session and durable engines work seamlessly through the same Pool.
+	// Durable engine works seamlessly through Pool (both in-memory and on-disk).
 	var mu sync.Mutex
 	var seenIDs []agent.RequestIdentity
 	prov := providerFunc(func(ctx context.Context, req agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
@@ -73,20 +68,27 @@ func TestPoolSupportsBothEnginesPolicyCeilingAndChildIdentityIsolation(t *testin
 		IntentID:   "parent-intent-must-not-leak",
 	})
 
-	for _, engine := range []Engine{EngineSession, EngineDurable} {
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{name: "memory", path: ""},
+		{name: "sqlite", path: filepath.Join(t.TempDir(), "worker.sqlite")},
+	} {
 		res, err := pool.RunAgent(parentCtx, AgentSpec{
-			AgentID:   "worker-" + string(engine),
-			Engine:    engine,
-			Provider:  prov,
-			Model:     "test-model",
-			Mode:      codingtools.ModeReadOnly,
-			Workspace: ws,
+			AgentID:     "worker-" + tc.name,
+			Engine:      EngineDurable,
+			SessionPath: tc.path,
+			Provider:    prov,
+			Model:       "test-model",
+			Mode:        codingtools.ModeReadOnly,
+			WorkDir:     dir,
 		}, "inspect")
 		if err != nil {
-			t.Fatalf("engine %s RunAgent: %v", engine, err)
+			t.Fatalf("mode %s RunAgent: %v", tc.name, err)
 		}
-		if res.Output != "answer" || res.ParentAgentID != "root" || res.Engine != engine {
-			t.Fatalf("unexpected result for %s: %+v", engine, res)
+		if res.Output != "answer" || res.ParentAgentID != "root" || res.Engine != EngineDurable {
+			t.Fatalf("unexpected result for %s: %+v", tc.name, res)
 		}
 	}
 	_ = rec.Close()
@@ -136,7 +138,7 @@ func TestForkJoinThreeStateCascadingCancelZeroLeak(t *testing.T) {
 
 	pool := NewPool(PoolConfig{MaxConcurrency: 2, AllowedMode: codingtools.ModeReadOnly})
 	fj := NewForkJoinTool(pool, AgentSpec{
-		Engine:     EngineSession,
+		Engine:     EngineDurable,
 		Provider:   prov,
 		Model:      "m",
 		ExtraTools: []agent.Tool{blockingTool},
@@ -196,7 +198,7 @@ func TestForkJoinDurableParentInterruptDoesNotRebillCompletedChildren(t *testing
 	})
 
 	pool := NewPool(PoolConfig{MaxConcurrency: 3, AllowedMode: codingtools.ModeReadOnly})
-	fj := NewForkJoinTool(pool, AgentSpec{Engine: EngineSession, Provider: childProv, Model: "m"})
+	fj := NewForkJoinTool(pool, AgentSpec{Engine: EngineDurable, Provider: childProv, Model: "m"})
 
 	var parentTurn atomic.Int32
 	var toolResultSeen string

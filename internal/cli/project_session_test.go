@@ -22,8 +22,12 @@ import (
 )
 
 func TestCrossProjectResumeAndImport(t *testing.T) {
-	for _, engine := range []string{"session", "durable"} {
-		t.Run(engine, func(t *testing.T) {
+	for _, customDir := range []bool{false, true} {
+		name := "default-dir"
+		if customDir {
+			name = "session-dir"
+		}
+		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
 			home := t.TempDir()
 			a := projectTestDir(t, "A", "read")
@@ -51,13 +55,13 @@ func TestCrossProjectResumeAndImport(t *testing.T) {
 				fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"answer"},"finish_reason":"stop"}]}`+"\n\ndata: [DONE]\n\n")
 			}))
 			t.Cleanup(server.Close)
-			opts, err := parseOptions([]string{"--offline", "--api", "openai-completions", "--base-url", server.URL, "--model", "fixture"}, io.Discard, "")
+			opts, err := parseOptions([]string{"--offline", "--api", "openai-completions", "--base-url", server.URL, "--model", "fixture"}, io.Discard)
 			if err != nil {
 				t.Fatal(err)
 			}
 			aDir := sessionDirectory(home, a)
 			bDir := sessionDirectory(home, b)
-			if engine == "durable" {
+			if customDir {
 				opts.sessionDir = t.TempDir()
 				aDir, bDir = opts.sessionDir, opts.sessionDir
 			}
@@ -66,12 +70,9 @@ func TestCrossProjectResumeAndImport(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			aPath, bPath := filepath.Join(aDir, "a.jsonl"), filepath.Join(bDir, "b.sqlite")
-			aEngine, bEngine := "session", "durable"
-			if engine == "session" {
-				aPath, bPath = filepath.Join(aDir, "a.sqlite"), filepath.Join(bDir, "b.jsonl")
-				aEngine, bEngine = "durable", "session"
-			}
+			engine := "durable"
+			aPath, bPath := filepath.Join(aDir, "a.sqlite"), filepath.Join(bDir, "b.sqlite")
+			aEngine, bEngine := "durable", "durable"
 			routes, model, err := modelSetup(ctx, opts, a, home, io.Discard)
 			if err != nil {
 				t.Fatal(err)
@@ -311,12 +312,12 @@ func TestCrossProjectModelRoutesFollowTrust(t *testing.T) {
 	}
 	prompt("/personal/responses Bearer launch-key")
 
-	path := filepath.Join(b, "prior.jsonl")
+	path := filepath.Join(b, "prior.sqlite")
 	registry, err := provider.LoadRegistry()
 	if err != nil {
 		t.Fatal(err)
 	}
-	before, err := workspace.Open(ctx, path, "session", sdk.Config{CWD: b, Model: defaultModel, Provider: registry})
+	before, err := workspace.Open(ctx, path, "durable", sdk.Config{CWD: b, Model: defaultModel, Provider: registry})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -365,18 +366,7 @@ func TestCrossProjectSwitchRequiresSavedModelWhenGatewayHasNoDefault(t *testing.
 	})
 	ctx := t.Context()
 	frontend, _ := startTestFrontend(t, ctx, "--offline", "--no-tools", "--no-session", "--model", "source/launch")
-	for _, ext := range []string{".jsonl", ".sqlite"} {
-		// Start each verification in the source project.
-		if ext == ".sqlite" {
-			sourcePath := filepath.Join(a, "return.jsonl")
-			entry := savedModelTestEntry()
-
-			entry.Model = "source/launch"
-			writeSavedModelTestTranscript(t, sourcePath, a, []transcript.Entry{entry})
-			if err := frontend.commands.OpenSession(ctx, sourcePath); err != nil {
-				t.Fatal(err)
-			}
-		}
+	for _, ext := range []string{".sqlite"} {
 		missingPath := filepath.Join(b, "missing"+ext)
 		previousPath := frontend.commands.session.Path()
 		entry := savedModelTestEntry()

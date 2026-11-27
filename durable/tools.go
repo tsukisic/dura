@@ -27,7 +27,7 @@ type ToolReplayPolicy interface {
 
 // ToolRecovery supplies opaque baseline snapshot and rollback hooks for ReplayContained tools.
 type ToolRecovery struct {
-	Prepare func(ctx context.Context, key string) (snapshotRef string, err error)
+	Prepare func(ctx context.Context, key string, args json.RawMessage) (snapshotRef string, err error)
 	Recover func(ctx context.Context, intent ToolIntent) error
 	Cleanup func(ctx context.Context, snapshotRef string)
 }
@@ -189,7 +189,7 @@ func (t *TaskContext) runTool(ctx context.Context, call ToolCall, execute ToolFu
 			return ToolOutcome{}, err
 		}
 		if !exists {
-			preparedSnapshot, err = call.Recovery.Prepare(ctx, call.Key)
+			preparedSnapshot, err = call.Recovery.Prepare(ctx, call.Key, bytes.Clone(args))
 			if err != nil {
 				return ToolOutcome{}, fmt.Errorf("durable: prepare snapshot for %q: %w", call.Key, err)
 			}

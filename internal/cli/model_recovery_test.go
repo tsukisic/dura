@@ -78,7 +78,7 @@ func TestDurableReopenChecksModelRoute(t *testing.T) {
 				}
 			}()
 			base := []string{"--offline", "--no-tools", "-p"}
-			args := append(append([]string(nil), base...), "--engine", "durable", "--session-id", "paused", "--model", "gateway/saved", "hello")
+			args := append(append([]string(nil), base...), "--session-id", "paused", "--model", "gateway/saved", "hello")
 			if _, _, err := runConnectTestCLI(t, firstRun, args...); !errors.Is(err, context.Canceled) {
 				t.Fatalf("initial run returned %v", err)
 			}
@@ -149,7 +149,7 @@ func TestEndpointSelectorsSurviveReopenAndFork(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	path := filepath.Join(dir, "second.jsonl")
+	path := filepath.Join(dir, "second.sqlite")
 	if err := run("second", "--session", path, "reopen"); err != nil {
 		t.Fatal(err)
 	}
@@ -378,7 +378,7 @@ func TestOpenSavedSessionWithoutGatewayDefault(t *testing.T) {
 			"openai": map[string]string{"baseUrl": server.URL + "/fallback", "apiKey": "fallback-fixture"},
 		},
 	})
-	for _, name := range []string{"header-only.jsonl", "history.jsonl", "history.sqlite", "recorded.jsonl", "recorded.sqlite"} {
+	for _, name := range []string{"header-only.sqlite", "history.sqlite", "recorded.sqlite"} {
 		t.Run(name, func(t *testing.T) {
 			for _, offline := range []bool{true, false} {
 				mode := "discovery-fails"
@@ -389,7 +389,7 @@ func TestOpenSavedSessionWithoutGatewayDefault(t *testing.T) {
 					path := filepath.Join(t.TempDir(), name)
 					var entries []transcript.Entry
 					recorded := strings.HasPrefix(name, "recorded")
-					if name != "header-only.jsonl" {
+					if name != "header-only.sqlite" {
 						entry := savedModelTestEntry()
 						if recorded {
 							entry.Model = "gateway/saved"

@@ -18,8 +18,11 @@ const doubleClickInterval = 500 * time.Millisecond
 
 type mouseSelection struct {
 	frame                []string
+	vpLines              []string
+	inViewport           bool
 	width                ansi.Method
 	anchor, end          image.Point
+	lastScreen           image.Point
 	pressed, moved, word bool
 	lastClick            image.Point
 	lastLine             string
@@ -31,7 +34,7 @@ func (s *mouseSelection) reset() {
 }
 
 func (s *mouseSelection) active() bool {
-	return s.frame != nil && (s.moved || s.word)
+	return (s.frame != nil || s.vpLines != nil) && (s.moved || s.word)
 }
 
 func (m *model) setSelectionWidth(msg tea.ModeReportMsg) {
@@ -42,6 +45,15 @@ func (m *model) setSelectionWidth(msg tea.ModeReportMsg) {
 	}
 }
 
+func (m *model) canSelectViewport(y int) bool {
+	return !m.regularScreen &&
+		m.currentDialog() == nil &&
+		m.panel == nil &&
+		!m.completion.available() &&
+		y >= 0 && y < m.viewport.Height() &&
+		m.viewport.TotalLineCount() > 0
+}
+
 func (m *model) handleMouse(msg tea.MouseMsg) tea.Cmd {
 	if m.regularScreen {
 		return nil
@@ -50,7 +62,9 @@ func (m *model) handleMouse(msg tea.MouseMsg) tea.Cmd {
 	selection := &m.selection
 	switch msg.(type) {
 	case tea.MouseWheelMsg:
-		selection.reset()
+		if !selection.pressed {
+			selection.reset()
+		}
 		if m.currentDialog() != nil {
 			return nil
 		}
@@ -69,14 +83,40 @@ func (m *model) handleMouse(msg tea.MouseMsg) tea.Cmd {
 			m.panel.move(lines)
 		} else {
 			m.scroll(lines)
+			if selection.pressed && selection.inViewport && len(selection.vpLines) > 0 {
+				screen := image.Pt(max(0, event.X), max(0, min(event.Y, max(0, m.viewport.Height()-1))))
+				if event.X == 0 && event.Y == 0 && (selection.lastScreen.X != 0 || selection.lastScreen.Y != 0) {
+					screen = selection.lastScreen
+				} else {
+					selection.lastScreen = screen
+				}
+				contentY := max(0, min(m.viewport.YOffset()+screen.Y, len(selection.vpLines)-1))
+				selection.move(image.Pt(screen.X, contentY))
+			}
 		}
 	case tea.MouseClickMsg:
 		if event.Button == tea.MouseLeft {
-			selection.press(m.view().Content, image.Pt(event.X, event.Y), time.Now())
+			screen := image.Pt(event.X, event.Y)
+			if m.canSelectViewport(event.Y) {
+				vpLines := strings.Split(m.viewport.GetContent(), "\n")
+				contentY := m.viewport.YOffset() + event.Y
+				if contentY >= 0 && contentY < len(vpLines) {
+					selection.pressViewport(vpLines, image.Pt(event.X, contentY), screen, time.Now())
+					return nil
+				}
+			}
+			selection.press(m.view().Content, screen, time.Now())
 		}
 	case tea.MouseMotionMsg:
 		if selection.pressed && event.Button == tea.MouseLeft {
-			selection.move(image.Pt(event.X, event.Y))
+			if selection.inViewport && len(selection.vpLines) > 0 {
+				screenY := max(0, min(event.Y, max(0, m.viewport.Height()-1)))
+				selection.lastScreen = image.Pt(max(0, event.X), screenY)
+				contentY := max(0, min(m.viewport.YOffset()+screenY, len(selection.vpLines)-1))
+				selection.move(image.Pt(max(0, event.X), contentY))
+			} else {
+				selection.move(image.Pt(event.X, event.Y))
+			}
 		}
 	case tea.MouseReleaseMsg:
 		if selection.pressed && (event.Button == tea.MouseLeft || event.Button == tea.MouseNone) {
@@ -84,6 +124,27 @@ func (m *model) handleMouse(msg tea.MouseMsg) tea.Cmd {
 		}
 	}
 	return nil
+}
+
+func (s *mouseSelection) pressViewport(vpLines []string, contentPoint, screenPoint image.Point, now time.Time) {
+	lastClick, lastLine, lastClickAt := s.lastClick, s.lastLine, s.lastClickAt
+	s.reset()
+	if contentPoint.Y < 0 || contentPoint.Y >= len(vpLines) {
+		return
+	}
+	s.inViewport = true
+	s.vpLines = vpLines
+	s.anchor, s.end, s.lastScreen, s.pressed = contentPoint, contentPoint, screenPoint, true
+	if contentPoint.Y != lastClick.Y || now.Sub(lastClickAt) > doubleClickInterval || vpLines[contentPoint.Y] != lastLine {
+		return
+	}
+	line := s.line(contentPoint.Y)
+	start, end, ok := wordAt(line, contentPoint.X)
+	if ok && lastClick.X >= start && lastClick.X <= end {
+		s.word = true
+		s.anchor.X, s.end.X = start, end
+		s.lastClick = contentPoint
+	}
 }
 
 func (s *mouseSelection) press(content string, point image.Point, now time.Time) {
@@ -94,7 +155,7 @@ func (s *mouseSelection) press(content string, point image.Point, now time.Time)
 		s.reset()
 		return
 	}
-	s.anchor, s.end, s.pressed = point, point, true
+	s.anchor, s.end, s.lastScreen, s.pressed = point, point, point, true
 	if point.Y != lastClick.Y || now.Sub(lastClickAt) > doubleClickInterval || s.frame[point.Y] != lastLine {
 		return
 	}
@@ -107,9 +168,20 @@ func (s *mouseSelection) press(content string, point image.Point, now time.Time)
 	}
 }
 
+func (s *mouseSelection) lines() []string {
+	if s.inViewport {
+		return s.vpLines
+	}
+	return s.frame
+}
+
 func (s *mouseSelection) move(point image.Point) {
+	src := s.lines()
+	if len(src) == 0 {
+		return
+	}
 	point.X = max(0, point.X)
-	point.Y = max(0, min(point.Y, len(s.frame)-1))
+	point.Y = max(0, min(point.Y, len(src)-1))
 	if s.word {
 		if point == s.lastClick {
 			return
@@ -123,7 +195,13 @@ func (s *mouseSelection) move(point image.Point) {
 
 func (m *model) releaseMouse(point image.Point) tea.Cmd {
 	selection := &m.selection
-	selection.move(point)
+	target := point
+	if selection.inViewport && len(selection.vpLines) > 0 {
+		screenY := max(0, min(point.Y, max(0, m.viewport.Height()-1)))
+		contentY := max(0, min(m.viewport.YOffset()+screenY, len(selection.vpLines)-1))
+		target = image.Pt(max(0, point.X), contentY)
+	}
+	selection.move(target)
 	selection.pressed = false
 	if selection.active() {
 		if text := m.selectedText(); strings.TrimSpace(text) != "" {
@@ -132,25 +210,44 @@ func (m *model) releaseMouse(point image.Point) tea.Cmd {
 		return nil
 	}
 
+	if selection.inViewport {
+		if !selection.matchesViewport(m.viewport.GetContent(), target.Y, target.Y) {
+			selection.reset()
+			return nil
+		}
+		link := linkAt(selection.line(target.Y), target.X)
+		selection.lastClick, selection.lastLine, selection.lastClickAt = target, selection.vpLines[target.Y], time.Now()
+		selection.vpLines = nil
+		selection.inViewport = false
+		if link != "" {
+			return m.openMouseLink(link)
+		}
+		return nil
+	}
+
 	current := m.view().Content
-	if !selection.matches(current, point.Y, point.Y) {
+	if !selection.matches(current, target.Y, target.Y) {
 		selection.reset()
 		return nil
 	}
-	link := linkAt(selection.line(point.Y), point.X)
-	selection.lastClick, selection.lastLine, selection.lastClickAt = point, selection.frame[point.Y], time.Now()
+	link := linkAt(selection.line(target.Y), target.X)
+	selection.lastClick, selection.lastLine, selection.lastClickAt = target, selection.frame[target.Y], time.Now()
 	selection.frame = nil
 	if link != "" {
 		return m.openMouseLink(link)
 	}
 	if m.panel != nil && m.currentDialog() == nil {
-		return m.selectPanelItem(point.Y)
+		return m.selectPanelItem(target.Y)
 	}
 	return nil
 }
 
 func (s *mouseSelection) line(row int) uv.Line {
-	lines := uv.NewStyledString(s.frame[row]).Lines(s.width)
+	src := s.lines()
+	if row < 0 || row >= len(src) {
+		return nil
+	}
+	lines := uv.NewStyledString(src[row]).Lines(s.width)
 	if len(lines) == 0 {
 		return nil
 	}
@@ -178,6 +275,19 @@ func (s *mouseSelection) matches(content string, firstRow, lastRow int) bool {
 	return true
 }
 
+func (s *mouseSelection) matchesViewport(vpContent string, firstRow, lastRow int) bool {
+	rows := strings.Split(vpContent, "\n")
+	if firstRow < 0 || lastRow >= len(rows) || lastRow >= len(s.vpLines) {
+		return false
+	}
+	for row := firstRow; row <= lastRow; row++ {
+		if rows[row] != s.vpLines[row] {
+			return false
+		}
+	}
+	return true
+}
+
 func selectedCells(line uv.Line, row int, first, last image.Point) (start, end int) {
 	column := 0
 	start = len(line)
@@ -198,8 +308,14 @@ func (m *model) selectedText() string {
 		return ""
 	}
 	first, last := selection.bounds()
-	if !selection.matches(m.view().Content, first.Y, last.Y) {
-		return ""
+	if selection.inViewport {
+		if !selection.matchesViewport(m.viewport.GetContent(), first.Y, last.Y) {
+			return ""
+		}
+	} else {
+		if !selection.matches(m.view().Content, first.Y, last.Y) {
+			return ""
+		}
 	}
 	var text strings.Builder
 	for row := first.Y; row <= last.Y; row++ {
@@ -212,6 +328,31 @@ func (m *model) selectedText() string {
 		text.WriteString(strings.TrimRight(ansi.Strip(line[from:to].String()), " "))
 	}
 	return text.String()
+}
+
+func (s *mouseSelection) highlightView(content, vpContent string, yOffset, vpHeight int) string {
+	if !s.inViewport {
+		return s.highlight(content)
+	}
+	first, last := s.bounds()
+	if !s.matchesViewport(vpContent, first.Y, last.Y) {
+		return content
+	}
+	rows := strings.Split(content, "\n")
+	visible := min(vpHeight, len(rows))
+	for screenY := 0; screenY < visible; screenY++ {
+		contentY := yOffset + screenY
+		if contentY < first.Y || contentY > last.Y {
+			continue
+		}
+		line := s.line(contentY)
+		from, to := selectedCells(line, contentY, first, last)
+		for i := from; i < to; i++ {
+			line[i].Style.Attrs ^= uv.AttrReverse
+		}
+		rows[screenY] = line.Render()
+	}
+	return strings.Join(rows, "\n")
 }
 
 func (s *mouseSelection) highlight(content string) string {

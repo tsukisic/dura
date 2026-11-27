@@ -12,7 +12,6 @@ import (
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/durablesession"
 	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/session"
 	"github.com/tsukisic/gopi/transcript"
 )
 
@@ -41,11 +40,7 @@ type backend interface {
 	Close() error
 }
 
-type jsonlBackend struct{ *session.Session }
-
-func (jsonlBackend) Close() error { return nil }
-
-// Workspace owns the current session and the subscribers that follow it.
+// Workspace owns the current durable session and the subscribers that follow it.
 type Workspace struct {
 	// control serializes session replacement, configuration updates and close.
 	// Model callbacks and subscriber delivery use mu independently.
@@ -77,8 +72,14 @@ type listener struct{ handle func(agent.Event) }
 
 var _ sdk.Conversation = (*Workspace)(nil)
 
-// Open selects the engine and opens or creates the session at path.
+// Open opens or creates a durable SQLite session at path (or in-memory when path is empty).
 func Open(ctx context.Context, path, engine string, cfg sdk.Config) (*Workspace, error) {
+	if engine == "" {
+		engine = "durable"
+	}
+	if engine != "durable" {
+		return nil, fmt.Errorf("unsupported workspace engine %q (only durable is supported)", engine)
+	}
 	path, err := canonicalPath(path)
 	if err != nil {
 		return nil, err
@@ -125,27 +126,13 @@ func canonicalPath(path string) (string, error) {
 }
 
 func openBackend(ctx context.Context, path, engine string, cfg sdk.Config) (backend, error) {
-	switch engine {
-	case "session":
-		var s *session.Session
-		var err error
-		if path == "" {
-			s, err = session.New(cfg)
-		} else {
-			s, err = session.Open(ctx, path, cfg)
-		}
-		if err != nil {
-			return nil, err
-		}
-		return jsonlBackend{s}, nil
-	case "durable":
-		if path == "" {
-			return durablesession.OpenMemory(ctx, cfg)
-		}
-		return durablesession.Open(ctx, path, cfg)
-	default:
-		return nil, fmt.Errorf("unknown workspace engine %q", engine)
+	if engine != "" && engine != "durable" {
+		return nil, fmt.Errorf("unsupported workspace engine %q (only durable is supported)", engine)
 	}
+	if path == "" {
+		return durablesession.OpenMemory(ctx, cfg)
+	}
+	return durablesession.Open(ctx, path, cfg)
 }
 
 // Path returns the current absolute path or an empty string for memory sessions.

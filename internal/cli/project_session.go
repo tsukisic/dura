@@ -138,14 +138,13 @@ func (h *toolHost) installExecution(ctx context.Context, res *resources.Resource
 		return err
 	}
 	if switchSession != nil && h.runtime != nil {
-		// Switching project directory invalidates any previous project's private sandbox copy.
-		h.runtime.sandboxWS = nil
-		h.runtime.sandboxState = ""
+		// Switching project directory invalidates any previous project's file journal handle.
+		h.runtime.resetJournal()
 	}
 	if err := h.initRuntimeFromSettings(ctx, res, routes); err != nil {
 		return err
 	}
-	tools, err := h.buildModeTools(res, routes)
+	tools, err := h.buildModeTools(ctx, res, routes)
 	if err != nil {
 		return err
 	}
@@ -163,7 +162,7 @@ func (h *toolHost) installExecution(ctx context.Context, res *resources.Resource
 	defer c.mu.Unlock()
 	registry := routes.registry.Load()
 	execution := routes.execution()
-	system := res.SystemPromptWithReader(defaultCodingPrompt(tools), skillReader(tools))
+	system := h.modeSystemPrompt(res, tools)
 	if switchSession != nil {
 		_, err = switchSession(model, execution, system, tools)
 	} else {

@@ -20,10 +20,10 @@ func TestSessionSelectorLookup(t *testing.T) {
 		}
 		return path
 	}
-	local := write(cwd, "audit.jsonl", "")
-	write(cwd, "audit-draft.jsonl", "")
+	local := write(cwd, "audit.sqlite", "")
+	write(cwd, "audit-draft.sqlite", "")
 	remote := write(other, "remote.sqlite", "")
-	foreign := write(other, "20261119_source.jsonl", `{"type":"gopi-session","id":"foreign-id","cwd":"`+other+`"}`)
+	foreign := write(other, "foreign-id.sqlite", "")
 
 	for _, tc := range []struct {
 		selector, path string
@@ -32,7 +32,7 @@ func TestSessionSelectorLookup(t *testing.T) {
 		{"audit", local, false},
 		{"rem", remote, true},
 		{"foreign", foreign, true},
-		{filepath.Join(cwd, "new.jsonl"), filepath.Join(cwd, "new.jsonl"), false},
+		{filepath.Join(cwd, "new.sqlite"), filepath.Join(cwd, "new.sqlite"), false},
 	} {
 		match, err := (options{}).findSession(home, cwd, tc.selector)
 		if err != nil || match.path != tc.path || match.crossProject != tc.crossProject {

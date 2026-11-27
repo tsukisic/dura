@@ -122,7 +122,9 @@ func requireString(value *string, field string) (string, error) {
 	return *value, nil
 }
 
-func resolvePath(cwd, path string) string {
+// ResolvePath resolves path relative to cwd using GoPi's standard host path rules
+// (stripping leading @, normalizing Unicode spaces, and expanding ~/ home paths).
+func ResolvePath(cwd, path string) string {
 	path = strings.TrimPrefix(path, "@")
 	path = strings.Map(func(r rune) rune {
 		if r == '\u00a0' || r >= '\u2000' && r <= '\u200a' || r == '\u202f' || r == '\u205f' || r == '\u3000' {
@@ -139,6 +141,10 @@ func resolvePath(cwd, path string) string {
 		return filepath.Clean(path)
 	}
 	return filepath.Join(cwd, path)
+}
+
+func resolvePath(cwd, path string) string {
+	return ResolvePath(cwd, path)
 }
 
 // Limits are JSON numbers in Pi. Keep them in the safe integer range so

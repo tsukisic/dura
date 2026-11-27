@@ -108,3 +108,54 @@ func TestTwoStageCapabilityConvergence(t *testing.T) {
 		t.Fatalf("expected 4 read-only tools, got %d err=%v", len(roTools), err)
 	}
 }
+
+func TestFindFallbackWhenFDMissingOrBrokenShim(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "sub/deep"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(root, ".git/config"), []byte("ignored"), 0o644)
+	_ = os.WriteFile(filepath.Join(root, "sub/deep/notes.md"), []byte("ok"), 0o644)
+	_ = os.WriteFile(filepath.Join(root, "README.md"), []byte("ok"), 0o644)
+
+	// 1. Broken fd shim on PATH (simulating unset mise fd shim).
+	fakeBin := t.TempDir()
+	brokenFD := filepath.Join(fakeBin, "fd")
+	if err := os.WriteFile(brokenFD, []byte("#!/bin/sh\necho 'mise ERROR No version is set for shim: fd' >&2\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBin)
+
+	roBackend, err := NewRestrictedHostBackend(root, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tools, err := NewWithBackend(roBackend, []string{"find"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocks, err := tools[0].Execute(context.Background(), json.RawMessage(`{"pattern":"*.md"}`), nil)
+	if err != nil {
+		t.Fatalf("find with broken fd shim failed: %v", err)
+	}
+	out := blocks[0].Text
+	if !strings.Contains(out, "README.md") || !strings.Contains(out, "sub/deep/notes.md") {
+		t.Fatalf("fallback find missed expected files: %q", out)
+	}
+	if strings.Contains(out, ".git") {
+		t.Fatalf("fallback find should skip .git: %q", out)
+	}
+
+	// 2. Empty PATH (no fd at all) + nested ** glob.
+	t.Setenv("PATH", t.TempDir())
+	blocks, err = tools[0].Execute(context.Background(), json.RawMessage(`{"pattern":"sub/**/*.md"}`), nil)
+	if err != nil {
+		t.Fatalf("find with empty PATH failed: %v", err)
+	}
+	if strings.TrimSpace(blocks[0].Text) != "sub/deep/notes.md" {
+		t.Fatalf("unexpected ** glob output: %q", blocks[0].Text)
+	}
+}

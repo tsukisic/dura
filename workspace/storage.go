@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,10 +13,8 @@ import (
 	"time"
 
 	"github.com/tsukisic/gopi/durable"
-
 	"github.com/tsukisic/gopi/durablesession"
 	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/session"
 	"github.com/tsukisic/gopi/transcript"
 )
 
@@ -49,7 +46,7 @@ func DetectEngine(path string) (string, error) {
 	if len(prefix) > 0 && prefix[0] != '{' {
 		return "", fmt.Errorf("%s has an unrecognized session format", path)
 	}
-	return "session", nil
+	return "jsonl", nil
 }
 
 // Clone copies the selected transcript into a new session file.
@@ -91,6 +88,11 @@ func CloneTranscript(ctx context.Context, source, dest, engine string, cfg sdk.C
 	return writeTranscript(ctx, dest, engine, cfg, entries)
 }
 
+// ReadTranscript loads committed entries from a SQLite durable session or an exported JSONL transcript.
+func ReadTranscript(ctx context.Context, path string) (transcript.TranscriptMetadata, []transcript.Entry, error) {
+	return readTranscript(ctx, path)
+}
+
 func readTranscript(ctx context.Context, path string) (transcript.TranscriptMetadata, []transcript.Entry, error) {
 	metadata, engine, err := ReadTranscriptMetadata(ctx, path)
 	if err != nil {
@@ -100,12 +102,28 @@ func readTranscript(ctx context.Context, path string) (transcript.TranscriptMeta
 	if engine == "durable" {
 		entries, err = durablesession.ReadTranscript(ctx, path)
 	} else {
-		entries, err = session.ReadEntries(ctx, path)
+		entries, err = readJSONLEntries(ctx, path)
 	}
 	if metadata.Timestamp.IsZero() && len(entries) > 0 {
 		metadata.Timestamp = entries[0].Time
 	}
 	return metadata, entries, err
+}
+
+func readJSONLEntries(ctx context.Context, path string) ([]transcript.Entry, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	entries, err := transcript.ReadEntries(ctx, file)
+	if err != nil {
+		return nil, err
+	}
+	if err := transcript.ValidateEntries(ctx, entries); err != nil {
+		return nil, err
+	}
+	return entries, nil
 }
 
 // ReadSavedModel reads an existing transcript without starting its backend.
@@ -117,7 +135,7 @@ func ReadSavedModel(ctx context.Context, path string, recoverPending bool) (stri
 	if engine == "durable" {
 		return durablesession.ReadSavedModel(ctx, path, recoverPending)
 	}
-	entries, err := session.ReadEntries(ctx, path)
+	entries, err := readJSONLEntries(ctx, path)
 	if err != nil || len(entries) == 0 {
 		return "", err
 	}
@@ -194,6 +212,12 @@ func writeTranscript(ctx context.Context, path, engine string, cfg sdk.Config, e
 }
 
 func writeTranscriptWithMetadata(ctx context.Context, path, engine string, metadata transcript.TranscriptMetadata, entries []transcript.Entry) error {
+	if engine == "" {
+		engine = "durable"
+	}
+	if engine != "durable" {
+		return fmt.Errorf("unsupported workspace engine %q (only durable is supported)", engine)
+	}
 	if path == "" {
 		return errors.New("a new session file path is required")
 	}
@@ -207,25 +231,11 @@ func writeTranscriptWithMetadata(ctx context.Context, path, engine string, metad
 	}
 	defer os.RemoveAll(dir)
 	staged := filepath.Join(dir, "transcript")
-	file, err := os.OpenFile(staged, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	runtime, err := durable.Open(staged)
 	if err != nil {
 		return err
 	}
-	switch engine {
-	case "durable":
-		if err := file.Close(); err != nil {
-			return err
-		}
-		runtime, openErr := durable.Open(staged)
-		if openErr != nil {
-			return openErr
-		}
-		err = errors.Join(durablesession.SeedTranscriptWithMetadata(ctx, runtime, entries, metadata), runtime.Close())
-	case "session":
-		err = writeJSONL(ctx, file, metadata, entries)
-	default:
-		return errors.Join(fmt.Errorf("unknown workspace engine %q", engine), file.Close())
-	}
+	err = errors.Join(durablesession.SeedTranscriptWithMetadata(ctx, runtime, entries, metadata), runtime.Close())
 	if err != nil {
 		return err
 	}
@@ -234,23 +244,4 @@ func writeTranscriptWithMetadata(ctx context.Context, path, engine string, metad
 	}
 	// Link publishes a completed file atomically and fails if the path exists.
 	return os.Link(staged, path)
-}
-
-func writeJSONL(ctx context.Context, file *os.File, metadata transcript.TranscriptMetadata, entries []transcript.Entry) (err error) {
-	defer func() { err = errors.Join(err, file.Close()) }()
-	encoder := json.NewEncoder(file)
-	if metadata != (transcript.TranscriptMetadata{}) {
-		if err := transcript.EncodeTranscriptHeader(encoder, metadata); err != nil {
-			return err
-		}
-	}
-	for _, entry := range entries {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := encoder.Encode(entry); err != nil {
-			return err
-		}
-	}
-	return file.Sync()
 }

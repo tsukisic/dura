@@ -3,6 +3,7 @@ package durable
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"net/url"
 	"path/filepath"
@@ -111,7 +112,7 @@ func TestReplayContainedRecoveryAndNoSilentDowngrade(t *testing.T) {
 			_, err := task.Tool(ctx, ToolCall{
 				Key: "bash/0", Name: "bash", Arguments: map[string]string{"cmd": "append"}, Replay: ReplayContained,
 				Recovery: &ToolRecovery{
-					Prepare: func(context.Context, string) (string, error) {
+					Prepare: func(context.Context, string, json.RawMessage) (string, error) {
 						snapLines = stateLines
 						preparedRef = "snap-v1"
 						return preparedRef, nil
@@ -178,7 +179,7 @@ func TestReplayContainedRecoveryAndNoSilentDowngrade(t *testing.T) {
 			out, err := task.Tool(ctx, ToolCall{
 				Key: "bash/0", Name: "bash", Arguments: map[string]string{"cmd": "append"}, Replay: ReplayContained,
 				Recovery: &ToolRecovery{
-					Prepare: func(context.Context, string) (string, error) {
+					Prepare: func(context.Context, string, json.RawMessage) (string, error) {
 						t.Fatal("Prepare must not run when recovering an existing intent")
 						return "", nil
 					},

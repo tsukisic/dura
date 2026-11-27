@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -10,16 +9,15 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/codingtools"
+	"github.com/tsukisic/gopi/filejournal"
 	"github.com/tsukisic/gopi/mcpclient"
 	"github.com/tsukisic/gopi/orchestrate"
 	"github.com/tsukisic/gopi/resources"
-	"github.com/tsukisic/gopi/sandbox"
 	"github.com/tsukisic/gopi/trace"
 )
 
@@ -28,7 +26,6 @@ type execMode string
 const (
 	execModeHost     execMode = "host"
 	execModeReadOnly execMode = "readonly"
-	execModeSandbox  execMode = "sandbox"
 )
 
 func parseExecMode(raw string) (execMode, error) {
@@ -37,16 +34,14 @@ func parseExecMode(raw string) (execMode, error) {
 		return execModeHost, nil
 	case "readonly", "ro":
 		return execModeReadOnly, nil
-	case "sandbox":
-		return execModeSandbox, nil
 	default:
-		return "", fmt.Errorf("unknown exec mode %q (use host, readonly, or sandbox)", raw)
+		return "", fmt.Errorf("unknown exec mode %q (use host or readonly)", raw)
 	}
 }
 
 func isExecModeArg(token string) bool {
 	switch strings.ToLower(strings.TrimSpace(token)) {
-	case "host", "readonly", "ro", "sandbox":
+	case "host", "readonly", "ro":
 		return true
 	default:
 		return false
@@ -54,23 +49,39 @@ func isExecModeArg(token string) bool {
 }
 
 type modeRuntime struct {
-	mode         execMode
-	sandboxImage string
-	sandboxWS    *sandbox.WorkspaceHandle
-	sandboxState string
-	mcpTools     []agent.Tool
-	mcpDiscovered bool
-	tracePath    string
-	traceRec     *trace.Recorder
-	pool         *orchestrate.Pool
-	subagents    bool
+	mode           execMode
+	journal        *filejournal.Journal
+	journalTempDir string
+	mcpTools       []agent.Tool
+	mcpDiscovered  bool
+	tracePath      string
+	traceRec       *trace.Recorder
+	pool           *orchestrate.Pool
+	subagents      bool
+}
+
+func (m *modeRuntime) resetJournal() {
+	if m == nil {
+		return
+	}
+	if m.journalTempDir != "" {
+		_ = os.RemoveAll(m.journalTempDir)
+		m.journalTempDir = ""
+	}
+	m.journal = nil
 }
 
 func (m *modeRuntime) close() error {
-	if m == nil || m.traceRec == nil {
+	if m == nil {
 		return nil
 	}
-	return m.traceRec.Close()
+	var errs []error
+	m.resetJournal()
+	if m.traceRec != nil {
+		errs = append(errs, m.traceRec.Close())
+		m.traceRec = nil
+	}
+	return errors.Join(errs...)
 }
 
 func (h *toolHost) initRuntimeFromSettings(ctx context.Context, res *resources.Resources, routes *modelRoutes) error {
@@ -88,12 +99,6 @@ func (h *toolHost) initRuntimeFromSettings(ctx context.Context, res *resources.R
 			return err
 		}
 		h.runtime.mode = m
-	}
-	if h.runtime.sandboxImage == "" {
-		h.runtime.sandboxImage = h.options.sandboxImage
-		if h.runtime.sandboxImage == "" {
-			h.runtime.sandboxImage = stringSetting(res, "sandboxImage")
-		}
 	}
 	if h.runtime.tracePath == "" {
 		h.runtime.tracePath = h.options.traceFile
@@ -173,7 +178,6 @@ func (h *toolHost) discoverMCPTools(ctx context.Context, res *resources.Resource
 		BearerToken: model.Config().APIKey,
 	})
 	if err != nil {
-		// Non-fatal: keep model session usable if optional /mcp probe fails.
 		if h.options.verbose {
 			fmt.Fprintf(h.stderr, "mcp probe (%s): %v\n", model.BaseURL, err)
 		}
@@ -182,7 +186,28 @@ func (h *toolHost) discoverMCPTools(ctx context.Context, res *resources.Resource
 	return tools
 }
 
-func (h *toolHost) buildModeTools(res *resources.Resources, routes *modelRoutes) ([]agent.Tool, error) {
+func (h *toolHost) modeSystemPrompt(res *resources.Resources, tools []agent.Tool) string {
+	return res.SystemPromptWithReader(defaultCodingPrompt(tools), skillReader(tools))
+}
+
+func (h *toolHost) ensureFileJournal(cwd string) (*filejournal.Journal, error) {
+	if h.runtime.journal != nil && h.runtime.journal.CWD() == cwd {
+		return h.runtime.journal, nil
+	}
+	h.runtime.resetJournal()
+	stateDir, ephemeral := h.journalStateDir(cwd)
+	j, err := filejournal.Open(cwd, stateDir)
+	if err != nil {
+		return nil, err
+	}
+	h.runtime.journal = j
+	if ephemeral {
+		h.runtime.journalTempDir = stateDir
+	}
+	return j, nil
+}
+
+func (h *toolHost) buildModeTools(ctx context.Context, res *resources.Resources, routes *modelRoutes) ([]agent.Tool, error) {
 	if h.options.noTools {
 		return nil, nil
 	}
@@ -192,6 +217,13 @@ func (h *toolHost) buildModeTools(res *resources.Resources, routes *modelRoutes)
 		base, err := prepareTools(h.options, res)
 		if err != nil {
 			return nil, err
+		}
+		if len(base) > 0 {
+			j, err := h.ensureFileJournal(res.CWD)
+			if err != nil {
+				return nil, err
+			}
+			base = filejournal.Wrap(base, j)
 		}
 		tools = append(tools, base...)
 		tools = append(tools, h.runtime.mcpTools...)
@@ -214,67 +246,11 @@ func (h *toolHost) buildModeTools(res *resources.Resources, routes *modelRoutes)
 				tools = append(tools, t)
 			}
 		}
-	case execModeSandbox:
-		if strings.TrimSpace(h.runtime.sandboxImage) == "" {
-			return nil, errors.New("sandbox mode requires --sandbox-image (or settings.sandboxImage, or /mode sandbox <image>)")
-		}
-		if h.runtime.sandboxWS == nil {
-			stateDir := h.newSandboxStateDir(res.CWD)
-			ws, err := sandbox.OpenPrivateCopy(res.CWD, stateDir)
-			if err != nil {
-				return nil, err
-			}
-			h.runtime.sandboxWS = ws
-			h.runtime.sandboxState = stateDir
-		}
-		rec := h.runtime.traceRec
-		backend, err := sandbox.NewDockerBackend(sandbox.DockerConfig{
-			Workspace: h.runtime.sandboxWS,
-			Image:     h.runtime.sandboxImage,
-			OnEvent: func(e sandbox.DockerEvent) {
-				if rec == nil {
-					return
-				}
-				code := e.ExitCode
-				_ = rec.Record(trace.Event{
-					Kind:          "container",
-					TraceID:       e.TraceID,
-					AgentID:       e.AgentID,
-					ParentAgentID: e.ParentAgentID,
-					ToolCallID:    e.ToolCallID,
-					IntentID:      e.IntentID,
-					ToolName:      "bash",
-					Container:     e.ContainerName,
-					ExitCode:      &code,
-					KillReason:    e.KillReason,
-					DurationMS:    e.Elapsed.Milliseconds(),
-				})
-			},
-		})
-		if err != nil {
-			return nil, err
-		}
-		base, err := sandbox.NewTools(backend, codingtools.ModeExecute)
-		if err != nil {
-			return nil, err
-		}
-		tools = append(tools, base...)
-		tools = append(tools, h.runtime.mcpTools...)
 	default:
 		return nil, fmt.Errorf("unknown exec mode %q", h.runtime.mode)
 	}
 
 	if h.runtime.subagents && routes != nil && h.target != nil {
-		wsRoot := res.CWD
-		if h.runtime.mode == execModeSandbox && h.runtime.sandboxWS != nil {
-			if dir, err := h.runtime.sandboxWS.WorkDir(); err == nil {
-				wsRoot = dir
-			}
-		}
-		roWS, err := sandbox.OpenReadOnly(wsRoot)
-		if err != nil {
-			return nil, err
-		}
 		var roMCP []agent.Tool
 		for _, t := range h.runtime.mcpTools {
 			if ro, ok := t.(mcpclient.ReadOnlyTool); ok && ro.IsReadOnly() {
@@ -282,20 +258,26 @@ func (h *toolHost) buildModeTools(res *resources.Resources, routes *modelRoutes)
 			}
 		}
 		tools = append(tools, orchestrate.NewForkJoinTool(h.runtime.pool, orchestrate.AgentSpec{
-			Engine:     orchestrate.EngineSession,
+			Engine:     orchestrate.EngineDurable,
 			Provider:   routes.execution(),
 			Model:      h.target.Model(),
 			Mode:       codingtools.ModeReadOnly,
-			Workspace:  roWS,
+			WorkDir:    res.CWD,
 			ExtraTools: roMCP,
 		}))
 	}
 	return tools, nil
 }
 
-func (h *toolHost) newSandboxStateDir(cwd string) string {
+// journalStateDir derives a deterministic state directory per persisted durable
+// session path so SIGKILL restarts locate the same single-file pre-image journal.
+func (h *toolHost) journalStateDir(cwd string) (dir string, ephemeral bool) {
+	if h.target != nil && h.target.Path() != "" {
+		sum := sha256.Sum256([]byte(h.target.Path() + "\x00" + cwd))
+		return filepath.Join(h.home, "journals", hex.EncodeToString(sum[:8])), false
+	}
 	sum := sha256.Sum256([]byte(cwd))
-	return filepath.Join(h.home, "sandboxes", hex.EncodeToString(sum[:6])+"-"+rand.Text()[:8])
+	return filepath.Join(h.home, "journals", "mem-"+hex.EncodeToString(sum[:4])+"-"+rand.Text()[:8]), true
 }
 
 func (h *toolHost) currentMode() execMode {
@@ -320,63 +302,22 @@ func (h *toolHost) modeCommand(ctx context.Context, args string) (string, error)
 		if rt == nil {
 			return "mode=host", nil
 		}
-		info := fmt.Sprintf("mode=%s", rt.mode)
-		if rt.mode == execModeSandbox {
-			info += fmt.Sprintf(" (image=%s)", rt.sandboxImage)
-			if rt.sandboxWS != nil {
-				if diff, err := rt.sandboxWS.ExportDiff(ctx); err == nil && strings.TrimSpace(diff) != "" {
-					info += " [unapplied changes; use /diff]"
-				}
-			}
-		}
-		return info, nil
+		return fmt.Sprintf("mode=%s", rt.mode), nil
 	}
-
 	target, err := parseExecMode(fields[0])
 	if err != nil {
 		return "", err
 	}
-	var imageOverride string
-	var discard bool
-	for _, f := range fields[1:] {
-		if f == "discard" || f == "--discard" {
-			discard = true
-		} else if imageOverride == "" {
-			imageOverride = f
-		}
-	}
-	return h.switchExecMode(ctx, target, imageOverride, discard, false)
+	return h.switchExecMode(ctx, target)
 }
 
-func (h *toolHost) switchExecMode(ctx context.Context, target execMode, imageOverride string, discard, resetSandbox bool) (string, error) {
+func (h *toolHost) switchExecMode(ctx context.Context, target execMode) (string, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.runtime == nil {
 		h.runtime = &modeRuntime{mode: execModeHost}
 	}
 	prev := h.runtime.mode
-	// Guardrail: leaving sandbox with unapplied diff must be explicit to avoid losing edits or confusing context.
-	if prev == execModeSandbox && target != execModeSandbox && h.runtime.sandboxWS != nil && !discard {
-		diff, err := h.runtime.sandboxWS.ExportDiff(ctx)
-		if err != nil {
-			return "", fmt.Errorf("check sandbox diff before switching: %w", err)
-		}
-		if strings.TrimSpace(diff) != "" {
-			return "", fmt.Errorf("sandbox has unapplied changes; run /diff (or /diff apply) first, or /mode %s discard to drop them", target)
-		}
-	}
-	if imageOverride != "" {
-		h.runtime.sandboxImage = imageOverride
-	}
-	if target == execModeSandbox && strings.TrimSpace(h.runtime.sandboxImage) == "" {
-		return "", errors.New("sandbox mode requires an image: /mode sandbox <image> (or --sandbox-image)")
-	}
-	oldWS := h.runtime.sandboxWS
-	oldState := h.runtime.sandboxState
-	if target != execModeSandbox || resetSandbox || prev != execModeSandbox {
-		h.runtime.sandboxWS = nil
-		h.runtime.sandboxState = ""
-	}
 	h.runtime.mode = target
 
 	c := h.commands
@@ -386,70 +327,21 @@ func (h *toolHost) switchExecMode(ctx context.Context, target execMode, imageOve
 	if res == nil {
 		res = &resources.Resources{CWD: h.cwd}
 	}
-	tools, err := h.buildModeTools(res, c.routes)
+	tools, err := h.buildModeTools(ctx, res, c.routes)
 	if err != nil {
-		// Roll back state cleanly on failure.
 		h.runtime.mode = prev
-		h.runtime.sandboxWS = oldWS
-		h.runtime.sandboxState = oldState
 		return "", err
 	}
 	c.modelControlMu.Lock()
 	execution := c.routes.execution()
-	system := res.SystemPromptWithReader(defaultCodingPrompt(tools), skillReader(tools))
+	system := h.modeSystemPrompt(res, tools)
 	_, setErr := h.target.SetExecution(execution, system, tools)
 	c.modelControlMu.Unlock()
 	if setErr != nil {
 		h.runtime.mode = prev
-		h.runtime.sandboxWS = oldWS
-		h.runtime.sandboxState = oldState
 		return "", setErr
 	}
-	switch {
-	case target == execModeSandbox && prev == execModeHost:
-		return fmt.Sprintf("mode=sandbox (image=%s; private copy initialized from current workspace)", h.runtime.sandboxImage), nil
-	case target == execModeSandbox:
-		return fmt.Sprintf("mode=sandbox (image=%s)", h.runtime.sandboxImage), nil
-	default:
-		return fmt.Sprintf("mode=%s", target), nil
-	}
-}
-
-func (h *toolHost) diffCommand(ctx context.Context, args string) (string, error) {
-	h.mu.Lock()
-	rt := h.runtime
-	cwd := h.cwd
-	h.mu.Unlock()
-	if rt == nil || rt.mode != execModeSandbox || rt.sandboxWS == nil {
-		return "", errors.New("/diff is only available in sandbox mode")
-	}
-	diff, err := rt.sandboxWS.ExportDiff(ctx)
-	if err != nil {
-		return "", err
-	}
-	if strings.TrimSpace(diff) == "" {
-		return "(no changes in sandbox)", nil
-	}
-	arg := strings.TrimSpace(args)
-	if arg == "" {
-		return diff, nil
-	}
-	if arg == "apply" {
-		cmd := exec.CommandContext(ctx, "git", "apply", "--whitespace=nowarn", "-")
-		cmd.Dir = cwd
-		cmd.Stdin = strings.NewReader(diff)
-		var stderr bytes.Buffer
-		cmd.Stderr = &stderr
-		if err := cmd.Run(); err != nil {
-			return "", fmt.Errorf("apply diff failed: %w: %s", err, strings.TrimSpace(stderr.String()))
-		}
-		return "Applied sandbox diff to " + cwd, nil
-	}
-	dst := projectPath(cwd, arg)
-	if err := os.WriteFile(dst, []byte(diff), 0o644); err != nil {
-		return "", err
-	}
-	return "Exported diff to " + dst, nil
+	return fmt.Sprintf("mode=%s", target), nil
 }
 
 func (h *toolHost) traceCommand(args string) (string, error) {

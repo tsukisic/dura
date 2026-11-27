@@ -12,7 +12,7 @@ import (
 )
 
 func TestSelectedModelContextWindowDrivesCompaction(t *testing.T) {
-	for _, engine := range []string{"session", "durable"} {
+	for _, engine := range []string{"durable"} {
 		t.Run(engine, func(t *testing.T) {
 			home := t.TempDir()
 			t.Setenv("GOPI_HOME", home)
@@ -33,7 +33,7 @@ func TestSelectedModelContextWindowDrivesCompaction(t *testing.T) {
 				}})
 			}
 			writeModels(18000)
-			front, _ := startTestFrontend(t, t.Context(), "--engine", engine, "--no-session", "--no-tools", "--offline", "--no-approve", "--model", "fixture/large")
+			front, _ := startTestFrontend(t, t.Context(), "--no-session", "--no-tools", "--offline", "--no-approve", "--model", "fixture/large")
 			prompt := func(wantCompaction bool) {
 				t.Helper()
 				compacted := false

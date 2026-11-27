@@ -35,8 +35,6 @@ func TestCLIJSONEventsV4(t *testing.T) {
 		case 3:
 			fmt.Fprint(w, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"truncated","function":{"name":"ls","arguments":"{\"path\":"}}]},"finish_reason":"length"}],"usage":{"completion_tokens":5}}`+"\n\ndata: [DONE]\n\n")
 		case 4:
-			fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"summary"},"finish_reason":"stop"}]}`+"\n\ndata: [DONE]\n\n")
-		case 5:
 			fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"finished"},"finish_reason":"stop"}]}`+"\n\ndata: [DONE]\n\n")
 		default:
 			t.Error("unexpected extra model call")
@@ -51,7 +49,7 @@ func TestCLIJSONEventsV4(t *testing.T) {
 		},
 	}})
 	out, stderr, err := runConnectTestCLI(t, t.Context(), "--offline", "--mode", "json", "--no-session", "--tools", "ls", "--model", "fixture/model", "hello")
-	if err != nil || calls.Load() != 5 {
+	if err != nil || calls.Load() != 4 {
 		t.Fatalf("run = %v, calls=%d, stderr=%q, events=%s", err, calls.Load(), stderr, out)
 	}
 	dec := json.NewDecoder(strings.NewReader(out))
@@ -85,15 +83,14 @@ func TestCLIJSONEventsV4(t *testing.T) {
 			}
 		case agent.EventToolExecutionEnd:
 			toolEnd = toolEnd || event.ToolCallID == "call" && event.Error == ""
+			if event.ToolCallID == "truncated" && strings.Contains(event.Error, "truncated") {
+				truncated = true
+			}
 		case agent.EventMessageEnd:
 			if event.Message == nil {
 				break
 			}
 			for _, block := range event.Message.Content {
-				if block.ID == "truncated" {
-					var args string
-					truncated = json.Unmarshal(block.Arguments, &args) == nil && args == `{"path":`
-				}
 				final = final || block.Type == "text" && block.Text == "finished"
 			}
 		}

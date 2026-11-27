@@ -12,7 +12,6 @@ import (
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/sdk"
 	"github.com/tsukisic/gopi/sdk/durabletool"
-	"github.com/tsukisic/gopi/transcript"
 	"github.com/tsukisic/gopi/workspace"
 )
 
@@ -174,55 +173,6 @@ func TestWorkspaceSamePathReopenInvalidatesTaskSelection(t *testing.T) {
 	status, err = w.SessionStatus(ctx)
 	if err != nil || status.SelectionID != 2 || status.HasPending || status.Parked || status.Progress != nil {
 		t.Fatalf("reopened and settled status: %+v, %v", status, err)
-	}
-}
-
-func TestWorkspaceResumeSelectionOnSessionEngine(t *testing.T) {
-	ctx := t.Context()
-	path := filepath.Join(t.TempDir(), "pending.jsonl")
-	stamp := time.Now()
-	writeNativeJournal(t, path, transcript.TranscriptMetadata{ID: "pending", Timestamp: stamp}, []transcript.Entry{{
-		ID: "prompt", Time: stamp, Type: transcript.EntryMessage,
-		Message: &agent.Message{Role: "user", Content: []agent.Block{{Type: "text", Text: "Resume me"}}},
-	}})
-	w, err := workspace.Open(ctx, path, "session", sdk.Config{Provider: providerFunc(reply), Model: "test"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer w.Close()
-	status, err := w.SessionStatus(ctx)
-	if err != nil || !status.HasPending {
-		t.Fatalf("pending status: %+v, %v", status, err)
-	}
-	if err := w.ResumeSelection(ctx, status.SelectionID); err != nil {
-		t.Fatal(err)
-	}
-	if messages := w.Messages(); len(messages) != 2 || messages[1].Role != "assistant" || w.HasPending() {
-		t.Fatalf("resumed history: %+v", messages)
-	}
-}
-
-func TestWorkspaceStatusOnSessionEngine(t *testing.T) {
-	ctx := t.Context()
-	w, err := workspace.Open(ctx, "", "session", sdk.Config{Provider: providerFunc(reply), Model: "test"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer w.Close()
-	for _, id := range []uint64{1, 2} {
-		status, err := w.SessionStatus(ctx)
-		if err != nil || status != (sdk.SessionStatus{SelectionID: id, Engine: "session"}) {
-			t.Fatalf("session status: %+v, %v", status, err)
-		}
-		list, err := w.Tasks(ctx)
-		if !errors.Is(err, sdk.ErrTasksUnsupported) || list.SelectionID != id || len(list.Tasks) != 0 {
-			t.Fatalf("unsupported tasks: %+v, %v", list, err)
-		}
-		if id == 1 {
-			if err := w.NewSession(ctx, "", ""); err != nil {
-				t.Fatal(err)
-			}
-		}
 	}
 }
 

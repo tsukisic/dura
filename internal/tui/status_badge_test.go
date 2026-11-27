@@ -27,10 +27,10 @@ func (noopConvo) Messages() []agent.Message                          { return ni
 func (noopConvo) Subscribe(func(agent.Event)) func()                 { return func() {} }
 
 func TestStatusBarDisplaysModeBadge(t *testing.T) {
-	m := newModel(context.Background(), noopConvo{}, nil, nil, []sdk.Commands{badgeCommands{badge: "[sandbox]"}})
+	m := newModel(context.Background(), noopConvo{}, nil, nil, []sdk.Commands{badgeCommands{badge: "[readonly]"}})
 	m.resize(80, 24)
 	view := ansi.Strip(m.View().Content)
-	if !strings.Contains(view, "[sandbox]") {
-		t.Fatalf("expected status bar to render [sandbox] badge, got:\n%s", view)
+	if !strings.Contains(view, "[readonly]") {
+		t.Fatalf("expected status bar to render [readonly] badge, got:\n%s", view)
 	}
 }

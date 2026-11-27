@@ -41,7 +41,7 @@ func listSessions(dir string) ([]sessionFile, error) {
 	var files []sessionFile
 	for _, entry := range entries {
 		suffix := filepath.Ext(entry.Name())
-		if !entry.Type().IsRegular() || (suffix != ".jsonl" && suffix != ".sqlite") {
+		if !entry.Type().IsRegular() || suffix != ".sqlite" {
 			continue
 		}
 		info, err := entry.Info()
@@ -64,10 +64,7 @@ func (o options) sessionPath(home, cwd string, in *os.File, menu io.Writer) (str
 	if dir == "" {
 		dir = sessionDirectory(home, cwd)
 	}
-	suffix := ".jsonl"
-	if o.engine == "durable" {
-		suffix = ".sqlite"
-	}
+	const suffix = ".sqlite"
 	if o.sessionID != "" {
 		return filepath.Join(dir, o.sessionID+suffix), nil
 	}
@@ -78,23 +75,7 @@ func (o options) sessionPath(home, cwd string, in *os.File, menu io.Writer) (str
 	if err != nil {
 		return "", err
 	}
-	if o.engineExplicit {
-		filtered := files[:0]
-		for _, f := range files {
-			engine, err := workspace.DetectEngine(f.path)
-			if err != nil {
-				return "", err
-			}
-			if engine == o.engine {
-				filtered = append(filtered, f)
-			}
-		}
-		files = filtered
-	}
 	if len(files) == 0 {
-		if o.engineExplicit {
-			return "", fmt.Errorf("no matching sessions for the %s engine in %s", o.engine, dir)
-		}
 		return "", fmt.Errorf("no matching sessions in %s", dir)
 	}
 	if o.latest {
@@ -182,14 +163,11 @@ func (o options) findSession(home, cwd, selector string) (sessionMatch, error) {
 	if len(local) > 0 {
 		return uniqueSession(local, selector)
 	}
-	if len(remote) == 0 && o.engineExplicit && o.sourceFork == "" {
-		return sessionMatch{}, fmt.Errorf("no session found matching %q for the %s engine", selector, o.engine)
-	}
 	return uniqueSession(remote, selector)
 }
 
-func forkSavedSession(ctx context.Context, source, dest, engine string, cfg sdk.Config) error {
-	return workspace.CloneTranscript(ctx, source, dest, engine, cfg)
+func forkSavedSession(ctx context.Context, source, dest string, cfg sdk.Config) error {
+	return workspace.CloneTranscript(ctx, source, dest, "durable", cfg)
 }
 
 type indexedSession struct {
@@ -215,15 +193,6 @@ func (o options) sessionMatches(dir, cwd, selector string, crossProject bool) (l
 		}
 		if !strings.HasPrefix(id, selector) {
 			continue
-		}
-		if o.engineExplicit && o.sourceFork == "" {
-			engine, err := workspace.DetectEngine(file.path)
-			if err != nil {
-				return nil, nil, err
-			}
-			if engine != o.engine {
-				continue
-			}
 		}
 		if match.crossProject {
 			remote = append(remote, indexedSession{match, id})
@@ -275,16 +244,4 @@ func confirmSessionFork(in *os.File, menu io.Writer, source sessionMatch) (bool,
 	default:
 		return false, nil
 	}
-}
-
-// detectEngine also chooses the default engine for a new explicit CLI path.
-func detectEngine(path string) (string, error) {
-	engine, err := workspace.DetectEngine(path)
-	if errors.Is(err, os.ErrNotExist) {
-		if strings.EqualFold(filepath.Ext(path), ".sqlite") {
-			return "durable", nil
-		}
-		return "session", nil
-	}
-	return engine, err
 }
