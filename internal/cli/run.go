@@ -195,7 +195,14 @@ func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer,
 	if err != nil {
 		return err
 	}
-	defer func() { runErr = errors.Join(runErr, s.Close()) }()
+	var host *toolHost
+	defer func() {
+		// Close the workspace first so active tools cancel and drain before MCP clients shut down.
+		runErr = errors.Join(runErr, s.Close())
+		if host != nil {
+			runErr = errors.Join(runErr, host.close())
+		}
+	}()
 	if !s.HasPending() {
 		if _, err := registry.Resolve(s.Model()); err != nil {
 			return fmt.Errorf("saved session model: %w", err)
@@ -213,8 +220,7 @@ func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer,
 	if commands.dir == "" {
 		commands.dir = sessionDirectory(home, cwd)
 	}
-	host := &toolHost{cwd: cwd, home: home, options: options, stderr: stderr, target: s, commands: commands, ui: dialogUI}
-	defer func() { runErr = errors.Join(runErr, host.close()) }()
+	host = &toolHost{cwd: cwd, home: home, options: options, stderr: stderr, target: s, commands: commands, ui: dialogUI}
 	commands.host = host
 	commands.openProjectSession = host.openProjectSession
 	commands.saveTrust = host.saveTrust

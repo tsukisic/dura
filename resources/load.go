@@ -37,6 +37,7 @@ type Resources struct {
 
 	configResources      []ConfigResource
 	configuredSkillFiles map[string]bool
+	userSettings         map[string]json.RawMessage
 	projectSettings      map[string]json.RawMessage
 	loadOptions          LoadOptions
 }
@@ -79,6 +80,7 @@ func LoadWithOptions(cwd, home string, trusted bool, options LoadOptions) (*Reso
 			result.projectSettings = settings
 		} else {
 			userSettings = settings
+			result.userSettings = settings
 		}
 		for key, value := range settings {
 			result.Settings[key] = value
@@ -104,6 +106,24 @@ func LoadWithOptions(cwd, home string, trusted bool, options LoadOptions) (*Reso
 func (r *Resources) ProjectSetting(key string) bool {
 	_, ok := r.projectSettings[key]
 	return ok
+}
+
+// UserSetting returns the raw setting from the user's global settings.json, if present.
+func (r *Resources) UserSetting(key string) (json.RawMessage, bool) {
+	if r == nil {
+		return nil, false
+	}
+	v, ok := r.userSettings[key]
+	return v, ok
+}
+
+// ProjectSettingValue returns the raw setting from the trusted project's settings.json, if present.
+func (r *Resources) ProjectSettingValue(key string) (json.RawMessage, bool) {
+	if r == nil {
+		return nil, false
+	}
+	v, ok := r.projectSettings[key]
+	return v, ok
 }
 
 // Refresh rebuilds the snapshot using the same per-session trust decision.

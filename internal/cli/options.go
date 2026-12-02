@@ -17,25 +17,25 @@ import (
 type options struct {
 	sessionTrust projectTrust
 	resourceOptions
-	version                                                    bool
-	offline                                                    bool
-	tuiMode                                            string
-	tuiModeExplicit                                    bool
-	sourceFork, sessionName                            string
-	compactTokens, keepMessages                        int
-	compactTokensExplicit                              bool
-	thinking, providerName, apiKey                     string
-	listModels                                         bool
-	toolExecution                                      string
-	toolsExplicit                                      bool
-	excludeTools                                       string
-	mode, api, endpoint, model, session, system, tools string
-	execMode, mcpURL, mcpTokenEnv, traceFile           string
-	subagents                                                  bool
-	print, ephemeral, deepSeekThinking                         bool
-	latest, resume, noTools                                    bool
-	sessionID, sessionDir, exportPath, trust                   string
-	args                                                       []string
+	version                                             bool
+	offline                                             bool
+	tuiMode                                             string
+	tuiModeExplicit                                     bool
+	sourceFork, sessionName                             string
+	compactTokens, keepMessages                         int
+	compactTokensExplicit                               bool
+	thinking, providerName, apiKey                      string
+	listModels                                          bool
+	toolExecution                                       string
+	toolsExplicit                                       bool
+	excludeTools                                        string
+	mode, api, endpoint, model, session, system, tools  string
+	execMode, mcpURL, mcpTokenEnv, mcpConfig, traceFile string
+	subagents                                           bool
+	print, ephemeral, deepSeekThinking                  bool
+	latest, resume, noTools                             bool
+	sessionID, sessionDir, exportPath, trust            string
+	args                                                []string
 }
 
 var validSessionID = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9_.-]*[a-zA-Z0-9])?$`)
@@ -64,6 +64,7 @@ func newOptionsFlagSet(o *options, stderr io.Writer) *flag.FlagSet {
 	f.StringVar(&o.execMode, "exec-mode", "", "execution mode: host (default) or readonly")
 	f.StringVar(&o.mcpURL, "mcp-url", os.Getenv("GOPI_MCP_URL"), "external Streamable HTTP MCP endpoint URL")
 	f.StringVar(&o.mcpTokenEnv, "mcp-token-env", os.Getenv("GOPI_MCP_TOKEN_ENV"), "environment variable holding bearer token for --mcp-url")
+	f.StringVar(&o.mcpConfig, "mcp-config", os.Getenv("GOPI_MCP_CONFIG"), "path to JSON file defining mcpServers")
 	f.StringVar(&o.traceFile, "trace-file", os.Getenv("GOPI_TRACE_FILE"), "path to whitelist JSONL execution trace file")
 	f.BoolVar(&o.subagents, "subagents", false, "enable read-only concurrent spawn_subagents tool")
 	f.StringVar(&o.tools, "tools", "read,write,edit,bash", "comma-separated tool names")
