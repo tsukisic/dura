@@ -9,14 +9,21 @@ import (
 	"github.com/tsukisic/gopi/durable"
 	"github.com/tsukisic/gopi/sdk"
 	"github.com/tsukisic/gopi/sdk/durabletool"
+	"github.com/tsukisic/gopi/trace"
 )
 
-// Options registers application-owned task definitions for durable tools.
+// Options registers application-owned task definitions and lifecycle hooks.
 type Options struct {
 	Tasks []durable.TaskDefinition
 	// OnOpen runs after task definitions are registered and transcript state is restored,
 	// immediately before the background scheduler starts.
 	OnOpen func(*Session) error
+	// Hooks attaches the 5-facet durable session hook middleware.
+	Hooks HookMiddleware
+	// Trace records whitelist-only execution and hook observability events.
+	Trace *trace.Recorder
+	// TestHook is an optional synchronization/fault-injection callback for tests.
+	TestHook func(event string) error
 }
 
 // OpenWithOptions opens a durable session with application task definitions.

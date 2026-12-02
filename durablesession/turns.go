@@ -70,6 +70,11 @@ func (s *Session) PromptWithKey(ctx context.Context, turnKey string, prompt stri
 		retErr = s.endOperation(op, end, retErr)
 	}()
 
+	if err := s.ensureSessionStartHook(op.ctx); err != nil {
+		retErr = err
+		return TurnOutcome{}, err
+	}
+
 	var (
 		admittedID      durable.TaskID
 		userEntryID     string
@@ -77,6 +82,7 @@ func (s *Session) PromptWithKey(ctx context.Context, turnKey string, prompt stri
 		newEntries      []transcript.Entry
 		placements      []compactionPlacement
 		traceID         string
+		sessionID       string
 		needReleasePin  bool
 	)
 
@@ -177,7 +183,11 @@ func (s *Session) PromptWithKey(ctx context.Context, turnKey string, prompt stri
 		} else if state.TraceID == "" {
 			state.TraceID = rand.Text()
 		}
+		if state.SessionID == "" {
+			state.SessionID = rand.Text()
+		}
 		traceID = state.TraceID
+		sessionID = state.SessionID
 
 		toAppend := make([]transcript.Entry, 0, len(incomplete)+1)
 		toAppend = append(toAppend, incomplete...)
@@ -231,6 +241,9 @@ func (s *Session) PromptWithKey(ctx context.Context, turnKey string, prompt stri
 	s.pending = admittedID
 	if traceID != "" {
 		s.traceID = traceID
+	}
+	if sessionID != "" {
+		s.sessionID = sessionID
 	}
 	s.mu.Unlock()
 

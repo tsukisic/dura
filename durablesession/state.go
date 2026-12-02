@@ -55,17 +55,21 @@ func isTerminalTurnStatus(status string) bool {
 }
 
 type persistedState struct {
-	Active           durable.TaskID        `json:"active,omitempty"`
-	TraceID          string                `json:"traceId,omitempty"`
-	NextModel        string                `json:"nextModel,omitempty"` // selection awaiting a transcript entry
-	Count            int                   `json:"count"`
-	Head             string                `json:"head,omitempty"`
-	Steer            []agent.Message       `json:"steer,omitempty"`
-	FollowUp         []agent.Message       `json:"followUp,omitempty"`
-	LastToolTasks    []durable.TaskID      `json:"lastToolTasks,omitempty"`
-	CompactionWrites []compactionWrite     `json:"compactionWrites,omitempty"`
-	Turns            map[string]TurnRecord `json:"turns,omitempty"`
-	Aborted          bool                  `json:"aborted,omitempty"`
+	Active             durable.TaskID        `json:"active,omitempty"`
+	TraceID            string                `json:"traceId,omitempty"`
+	SessionID          string                `json:"sessionId,omitempty"`
+	SessionHookApplied bool                  `json:"sessionHookApplied,omitempty"`
+	SessionContext     string                `json:"sessionContext,omitempty"`
+	RoutedUserEntries  map[string]bool       `json:"routedUserEntries,omitempty"`
+	NextModel          string                `json:"nextModel,omitempty"` // selection awaiting a transcript entry
+	Count              int                   `json:"count"`
+	Head               string                `json:"head,omitempty"`
+	Steer              []agent.Message       `json:"steer,omitempty"`
+	FollowUp           []agent.Message       `json:"followUp,omitempty"`
+	LastToolTasks      []durable.TaskID      `json:"lastToolTasks,omitempty"`
+	CompactionWrites   []compactionWrite     `json:"compactionWrites,omitempty"`
+	Turns              map[string]TurnRecord `json:"turns,omitempty"`
+	Aborted            bool                  `json:"aborted,omitempty"`
 }
 
 func (state persistedState) head() string {
@@ -77,13 +81,17 @@ func (state persistedState) head() string {
 
 func (state persistedState) idle() persistedState {
 	return persistedState{
-		TraceID:          state.TraceID,
-		Count:            state.Count,
-		Head:             state.Head,
-		NextModel:        state.NextModel,
-		LastToolTasks:    state.LastToolTasks,
-		CompactionWrites: state.CompactionWrites,
-		Turns:            state.Turns,
+		TraceID:            state.TraceID,
+		SessionID:          state.SessionID,
+		SessionHookApplied: state.SessionHookApplied,
+		SessionContext:     state.SessionContext,
+		RoutedUserEntries:  state.RoutedUserEntries,
+		Count:              state.Count,
+		Head:               state.Head,
+		NextModel:          state.NextModel,
+		LastToolTasks:      state.LastToolTasks,
+		CompactionWrites:   state.CompactionWrites,
+		Turns:              state.Turns,
 	}
 }
 

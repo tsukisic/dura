@@ -16,6 +16,7 @@ import (
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/codingtools"
 	"github.com/tsukisic/gopi/filejournal"
+	"github.com/tsukisic/gopi/hooks"
 	"github.com/tsukisic/gopi/mcpclient"
 	"github.com/tsukisic/gopi/orchestrate"
 	"github.com/tsukisic/gopi/resources"
@@ -58,9 +59,11 @@ type modeRuntime struct {
 	mcpDiscovered  bool
 	tracePath      string
 	traceRec       *trace.Recorder
-	pool           *orchestrate.Pool
-	treeMgr        *orchestrate.TreeManager
-	subagents      bool
+	pool            *orchestrate.Pool
+	treeMgr         *orchestrate.TreeManager
+	subagents       bool
+	hookAdapter     *hooks.CommandAdapter
+	hooksConfigured bool
 }
 
 func (m *modeRuntime) resetJournal() {
@@ -177,6 +180,34 @@ func (h *toolHost) initRuntimeFromSettings(ctx context.Context, res *resources.R
 	}
 	h.runtime.treeMgr.SetPool(h.runtime.pool)
 	h.runtime.treeMgr.SetTrace(h.runtime.traceRec)
+	if !h.runtime.hooksConfigured {
+		hookCfg, hookDiags, err := loadHooksConfig(res, h.options)
+		if err != nil {
+			return err
+		}
+		if h.stderr != nil {
+			for _, d := range hookDiags {
+				fmt.Fprintln(h.stderr, d.Error())
+			}
+		}
+		var adapter *hooks.CommandAdapter
+		if !hookCfg.IsEmpty() {
+			adapter, err = hooks.NewCommandAdapter(hookCfg, hooks.WithCWD(res.CWD), hooks.WithTrace(h.runtime.traceRec))
+			if err != nil {
+				return err
+			}
+		}
+		h.runtime.hookAdapter = adapter
+		h.runtime.hooksConfigured = true
+	}
+	if h.target != nil {
+		h.target.SetTrace(h.runtime.traceRec)
+		if h.runtime.hookAdapter != nil {
+			h.target.SetHooks(h.runtime.hookAdapter)
+		} else {
+			h.target.SetHooks(nil)
+		}
+	}
 	if !h.runtime.mcpDiscovered && !h.options.offline && !h.options.noTools {
 		mgr, err := h.discoverMCPManager(ctx, res, routes)
 		if err != nil {

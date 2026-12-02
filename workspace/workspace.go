@@ -12,6 +12,7 @@ import (
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/durablesession"
 	"github.com/tsukisic/gopi/sdk"
+	"github.com/tsukisic/gopi/trace"
 	"github.com/tsukisic/gopi/transcript"
 )
 
@@ -118,8 +119,11 @@ func OpenWithOptions(ctx context.Context, path, engine string, cfg sdk.Config, o
 		}
 	}
 	sessionOpts := durablesession.Options{
-		Tasks:  slices.Clone(opts.SessionOptions.Tasks),
-		OnOpen: opts.SessionOptions.OnOpen,
+		Tasks:    slices.Clone(opts.SessionOptions.Tasks),
+		OnOpen:   opts.SessionOptions.OnOpen,
+		Hooks:    opts.SessionOptions.Hooks,
+		Trace:    opts.SessionOptions.Trace,
+		TestHook: opts.SessionOptions.TestHook,
 	}
 	current, err := openBackend(ctx, path, engine, cfg, sessionOpts)
 	if err != nil {
@@ -155,6 +159,32 @@ func openBackend(ctx context.Context, path, engine string, cfg sdk.Config, opts 
 func (w *Workspace) DurableSession() *durablesession.Session {
 	s, _ := w.selected().(*durablesession.Session)
 	return s
+}
+
+// SetHooks installs or replaces hook middleware on the active session and future switches.
+func (w *Workspace) SetHooks(hooks durablesession.HookMiddleware) {
+	w.control.Lock()
+	defer w.control.Unlock()
+	if w.closed {
+		return
+	}
+	w.sessionOpts.Hooks = hooks
+	if ds, ok := w.selected().(*durablesession.Session); ok {
+		ds.SetHooks(hooks)
+	}
+}
+
+// SetTrace installs or replaces the trace recorder on the active session and future switches.
+func (w *Workspace) SetTrace(rec *trace.Recorder) {
+	w.control.Lock()
+	defer w.control.Unlock()
+	if w.closed {
+		return
+	}
+	w.sessionOpts.Trace = rec
+	if ds, ok := w.selected().(*durablesession.Session); ok {
+		ds.SetTrace(rec)
+	}
 }
 
 // Path returns the current absolute path or an empty string for memory sessions.

@@ -31,6 +31,7 @@ type options struct {
 	excludeTools                                        string
 	mode, api, endpoint, model, session, system, tools  string
 	execMode, mcpURL, mcpTokenEnv, mcpConfig, traceFile string
+	hooksConfig                                         string
 	subagents                                           bool
 	print, ephemeral, deepSeekThinking                  bool
 	latest, resume, noTools                             bool
@@ -65,6 +66,7 @@ func newOptionsFlagSet(o *options, stderr io.Writer) *flag.FlagSet {
 	f.StringVar(&o.mcpURL, "mcp-url", os.Getenv("GOPI_MCP_URL"), "external Streamable HTTP MCP endpoint URL")
 	f.StringVar(&o.mcpTokenEnv, "mcp-token-env", os.Getenv("GOPI_MCP_TOKEN_ENV"), "environment variable holding bearer token for --mcp-url")
 	f.StringVar(&o.mcpConfig, "mcp-config", os.Getenv("GOPI_MCP_CONFIG"), "path to JSON file defining mcpServers")
+	f.StringVar(&o.hooksConfig, "hooks-config", os.Getenv("GOPI_HOOKS_CONFIG"), "path to JSON file defining external lifecycle hooks")
 	f.StringVar(&o.traceFile, "trace-file", os.Getenv("GOPI_TRACE_FILE"), "path to whitelist JSONL execution trace file")
 	f.BoolVar(&o.subagents, "subagents", false, "enable durable tree subagent tools (spawn_subagent, send_subagent, wait_subagents, inspect_subagent, cancel_subagent)")
 	f.StringVar(&o.tools, "tools", "read,write,edit,bash", "comma-separated tool names")

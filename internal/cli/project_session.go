@@ -152,12 +152,14 @@ func (h *toolHost) installExecution(ctx context.Context, res *resources.Resource
 	var prevMCP *mcpclient.Manager
 	if switchSession != nil && h.runtime != nil {
 		// Switching project directory invalidates any previous project's file journal handle
-		// and re-evaluates MCP servers under the target project's trust boundary.
+		// and re-evaluates MCP servers and external hooks under the target project's trust boundary.
 		h.runtime.resetJournal()
 		prevMCP = h.runtime.mcpManager
 		h.runtime.mcpManager = nil
 		h.runtime.mcpTools = nil
 		h.runtime.mcpDiscovered = false
+		h.runtime.hookAdapter = nil
+		h.runtime.hooksConfigured = false
 	}
 	if err := h.initRuntimeFromSettings(ctx, res, routes); err != nil {
 		if prevMCP != nil {
