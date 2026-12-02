@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/tsukisic/gopi/agent"
@@ -54,7 +55,54 @@ func (s *Session) finishToolTasks(ctx context.Context, task *durable.TaskContext
 	if err := json.Unmarshal(task.Task().Checkpoint, &turn); err != nil {
 		return err
 	}
+	var postContexts []string
+	if s.currentHooks() != nil {
+		var postItems []postToolItem
+		var needMore bool
+		if err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
+			state, err := readState(tx)
+			if err != nil {
+				return err
+			}
+			if !state.Aborted && len(turn.ToolTasks) < len(turn.Calls) {
+				needMore = true
+				return nil
+			}
+			postItems = make([]postToolItem, 0, len(turn.Calls))
+			for index, call := range turn.Calls {
+				receipt, meta, err := roundToolReceiptWithMeta(tx, turn, index)
+				if err != nil {
+					return err
+				}
+				effArgs := meta.EffectiveArgs
+				if len(effArgs) == 0 {
+					effArgs = toolArguments(call)
+				}
+				msg := toolResultMessage(call.Block.ID, *receipt.Result)
+				skip := receipt.Status == durable.Canceled || meta.PreToolDenied || meta.Skipped
+				postItems = append(postItems, postToolItem{
+					EventID:       toolEntryID(turn.Request, index),
+					CallID:        call.Block.ID,
+					ToolName:      call.Block.Name,
+					EffectiveArgs: effArgs,
+					Message:       msg,
+					Skip:          skip,
+				})
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		if !needMore && len(postItems) > 0 {
+			var err error
+			postContexts, err = s.runPostToolHooks(ctx, postItems)
+			if err != nil {
+				return err
+			}
+		}
+	}
 	var entries []transcript.Entry
+	var contextEntry *transcript.Entry
 	err := task.Commit(ctx, func(tx *durable.Tx) error {
 		state, err := readState(tx)
 		if err != nil {
@@ -85,6 +133,16 @@ func (s *Session) finishToolTasks(ctx context.Context, task *durable.TaskContext
 			}
 			entries = append(entries, entry)
 		}
+		if len(postContexts) > 0 {
+			ctxEntry := transcript.MessageEntry(textMessage("custom", strings.Join(postContexts, "\n\n")))
+			ctxEntry.ID = fmt.Sprintf("%s-post-tool-context", turn.Request.ID)
+			ctxEntry.ParentID = state.head()
+			ctxEntry.Time = s.rt.Now()
+			if err := appendEntry(tx, &state, &ctxEntry); err != nil {
+				return err
+			}
+			contextEntry = &ctxEntry
+		}
 		if err := clearToolRoundProgress(tx, turn.Request.ID); err != nil {
 			return err
 		}
@@ -94,19 +152,36 @@ func (s *Session) finishToolTasks(ctx context.Context, task *durable.TaskContext
 		for i, entry := range entries {
 			s.publishTypedMessage(entry, false, turn.Calls[i].Block.Name)
 		}
+		if contextEntry != nil {
+			s.publishMessage(*contextEntry, false)
+		}
 	}
 	return err
 }
 
 func roundToolReceipt(tx *durable.Tx, turn turnState, index int) (durabletool.ToolReceipt, error) {
+	receipt, _, err := roundToolReceiptWithMeta(tx, turn, index)
+	return receipt, err
+}
+
+func roundToolReceiptWithMeta(tx *durable.Tx, turn turnState, index int) (durabletool.ToolReceipt, toolExecMeta, error) {
 	if index < len(turn.ToolTasks) {
 		task, err := tx.GetTask(turn.ToolTasks[index])
 		if err != nil {
-			return durabletool.ToolReceipt{}, err
+			return durabletool.ToolReceipt{}, toolExecMeta{}, err
 		}
 		receipt, err := decodeToolReceipt(task)
 		if err != nil {
-			return durabletool.ToolReceipt{}, err
+			return durabletool.ToolReceipt{}, toolExecMeta{}, err
+		}
+		var meta toolExecMeta
+		if len(task.Result) > 0 && string(task.Result) != "null" {
+			var value toolTaskResult
+			if json.Unmarshal(task.Result, &value) == nil {
+				meta.EffectiveArgs = value.EffectiveArgs
+				meta.PreToolDenied = value.PreToolDenied
+				meta.Skipped = value.Skipped
+			}
 		}
 		if receipt.Result == nil {
 			reason := task.Error
@@ -115,7 +190,7 @@ func roundToolReceipt(tx *durable.Tx, turn turnState, index int) (durabletool.To
 			}
 			receipt.Result = &durabletool.ToolResult{Output: toolError(receipt.CallID, reason).Content, IsError: true}
 		}
-		return receipt, nil
+		return receipt, meta, nil
 	}
 	call := turn.Calls[index]
 	reason := agent.SkippedToolCall
@@ -126,7 +201,7 @@ func roundToolReceipt(tx *durable.Tx, turn turnState, index int) (durabletool.To
 	}
 	return durabletool.ToolReceipt{
 		Status: durable.Canceled, Result: &durabletool.ToolResult{Output: toolError(call.Block.ID, reason).Content, IsError: true},
-	}, nil
+	}, toolExecMeta{Skipped: true}, nil
 }
 
 func appendHandoff(tx *durable.Tx, state *persistedState, text string, now time.Time) (transcript.Entry, error) {

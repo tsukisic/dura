@@ -304,12 +304,19 @@ func (s *Session) abortGeneration(ctx context.Context, task *durable.TaskContext
 			s.emit(agent.Event{Type: agent.EventAutoRetryEnd, Attempt: pending.RetryCount, Error: deferredRetryCanceled})
 		}
 	}
-	return task.Commit(ctx, func(tx *durable.Tx) error {
+	status := "canceled"
+	errMsg := snapshot.CancelReason
+	err := task.Commit(ctx, func(tx *durable.Tx) error {
 		if snapshot.CancelReason == deferredRetryCanceled {
+			status = "failed"
 			return tx.Fail(deferredRetryCanceled, nil)
 		}
 		return tx.Abort(nil)
 	})
+	if err == nil {
+		s.notifyTurnEnd(snapshot.ID, status, errMsg)
+	}
+	return err
 }
 
 func (s *Session) cancelDeferred(ctx context.Context, provider agent.DeferredProvider, pending deferredModel) {

@@ -38,10 +38,14 @@ type toolTaskInput struct {
 }
 
 type toolCheckpoint struct {
-	IntentID string               `json:"intentId,omitempty"`
-	Replay   durable.ReplayPolicy `json:"replay,omitempty"`
-	Park     json.RawMessage      `json:"park,omitempty"`
-	Wake     *durable.Wake        `json:"wake,omitempty"`
+	IntentID           string               `json:"intentId,omitempty"`
+	Replay             durable.ReplayPolicy `json:"replay,omitempty"`
+	Park               json.RawMessage      `json:"park,omitempty"`
+	Wake               *durable.Wake        `json:"wake,omitempty"`
+	EffectiveArguments json.RawMessage      `json:"effectiveArguments,omitempty"`
+	PreToolDecision    PreToolDecision      `json:"preToolDecision,omitempty"`
+	PreToolReason      string               `json:"preToolReason,omitempty"`
+	PreToolOrigSummary string               `json:"preToolOrigSummary,omitempty"`
 }
 
 func (s *Session) toolDefinition() durable.TaskDefinition {
@@ -116,7 +120,23 @@ func (s *Session) runToolTask(ctx context.Context, task *durable.TaskContext) er
 		return s.failToolTask(ctx, task, input, fmt.Sprintf("declared implementation of tool %q is unavailable", block.Name))
 	}
 	if snapshot.Phase == toolCallPhase {
-		if err := validateToolJSON(binding.arguments, toolArguments(input.Call)); err != nil {
+		effectiveArgs := toolArguments(input.Call)
+		if s.currentHooks() != nil {
+			rec, err := s.evalPreToolUse(ctx, toolEntryID(input.Request, input.Index), block.ID, block.Name, effectiveArgs, declared.Spec.Parameters, binding.arguments)
+			if err != nil {
+				return err
+			}
+			if rec.Decision == PreToolDeny {
+				return s.failToolTaskMeta(ctx, task, input, rec.Reason, toolExecMeta{EffectiveArgs: effectiveArgs, PreToolDenied: true})
+			}
+			point.PreToolDecision = rec.Decision
+			point.PreToolOrigSummary = rec.OrigArgsSummary
+			if len(rec.EffectiveArguments) > 0 {
+				effectiveArgs = rec.EffectiveArguments
+				point.EffectiveArguments = effectiveArgs
+			}
+		}
+		if err := validateToolJSON(binding.arguments, effectiveArgs); err != nil {
 			return s.failToolTask(ctx, task, input, fmt.Sprintf("invalid tool arguments: %v", err))
 		}
 	}
@@ -163,7 +183,7 @@ func (s *Session) runToolTask(ctx context.Context, task *durable.TaskContext) er
 	if execution.Park != nil && execution.Result == nil && err == nil {
 		// A cancel mark can win before this new checkpoint is committed.
 		// Cleanup receives the checkpoint returned by this invocation.
-		parkErr := s.parkTool(ctx, task, input, point.IntentID, *execution.Park)
+		parkErr := s.parkTool(ctx, task, input, point, *execution.Park)
 		if errors.Is(parkErr, durable.ErrTaskCanceled) || errors.Is(context.Cause(ctx), durable.ErrTaskCanceled) {
 			point.Park = execution.Park.Checkpoint
 			cleanupErr := s.cancelToolInvocation(task.ShutdownContext(), task, input, point, binding)
@@ -185,7 +205,7 @@ func (s *Session) runToolTask(ctx context.Context, task *durable.TaskContext) er
 	}
 	if err == nil && execution.Result != nil && execution.Park == nil {
 		result, diagnostic := validateToolResult(binding, *execution.Result)
-		receipt := toolTaskResult{Result: result, Diagnostic: diagnostic}
+		receipt := toolTaskResult{Result: result, Diagnostic: diagnostic, EffectiveArgs: point.EffectiveArguments}
 		err := task.CompleteTool(receipt, func(tx *durable.Tx) error {
 			return setToolProgressStatus(tx, input.RequestID, input.Index, ToolDone)
 		})
@@ -214,9 +234,13 @@ func callDurableTool(ctx context.Context, run func(context.Context, durabletool.
 
 func (s *Session) toolInvocation(ctx context.Context, task *durable.TaskContext, input toolTaskInput, point toolCheckpoint) durabletool.ToolInvocation {
 	block := input.Call.Block
+	args := point.EffectiveArguments
+	if len(args) == 0 {
+		args = toolArguments(input.Call)
+	}
 	return durabletool.ToolInvocation{
 		TaskID: task.Task().ID, CallID: block.ID, IntentID: point.IntentID,
-		Arguments: bytes.Clone(toolArguments(input.Call)), Checkpoint: bytes.Clone(point.Park), Wake: cloneToolWake(point.Wake),
+		Arguments: bytes.Clone(args), Checkpoint: bytes.Clone(point.Park), Wake: cloneToolWake(point.Wake),
 		Progress: func(update string) {
 			s.reportToolProgress(ctx, input.RequestID, input.Index, block, update)
 		},
@@ -250,7 +274,7 @@ type invalidToolPark struct{ reason string }
 
 func (err invalidToolPark) Error() string { return "invalid_park: " + err.reason }
 
-func (s *Session) parkTool(ctx context.Context, task *durable.TaskContext, input toolTaskInput, intentID string, park durabletool.ToolPark) error {
+func (s *Session) parkTool(ctx context.Context, task *durable.TaskContext, input toolTaskInput, prev toolCheckpoint, park durabletool.ToolPark) error {
 	sleep := !park.Until.IsZero() || len(park.Signals) > 0
 	wait := park.On != nil
 	if sleep == wait || (sleep && park.Policy != "") {
@@ -259,7 +283,14 @@ func (s *Session) parkTool(ctx context.Context, task *durable.TaskContext, input
 	if len(park.Checkpoint) > 0 && !json.Valid(park.Checkpoint) {
 		return invalidToolPark{"checkpoint must be JSON"}
 	}
-	point := toolCheckpoint{IntentID: intentID, Park: park.Checkpoint}
+	point := toolCheckpoint{
+		IntentID:           prev.IntentID,
+		Park:               park.Checkpoint,
+		EffectiveArguments: prev.EffectiveArguments,
+		PreToolDecision:    prev.PreToolDecision,
+		PreToolReason:      prev.PreToolReason,
+		PreToolOrigSummary: prev.PreToolOrigSummary,
+	}
 	if sleep {
 		return task.Commit(ctx, func(tx *durable.Tx) error {
 			if err := setToolProgressStatus(tx, input.RequestID, input.Index, ToolSleeping); err != nil {
@@ -371,10 +402,11 @@ func (s *Session) runOrdinaryToolTask(ctx context.Context, task *durable.TaskCon
 		s.emit(agent.Event{Type: agent.EventToolExecutionStart, ToolCallID: block.ID, ToolName: block.Name, Block: &block})
 	}
 	var message agent.Message
+	var meta toolExecMeta
 	err := task.ToolGroup(func(group *durable.ToolGroup) error {
 		turn := turnState{Request: input.Request, Calls: []agent.ModelToolCall{input.Call}}
 		var err error
-		message, err = s.executeTool(toolCtx, task.Task().ID, group, pin, turn, 0, input.Index)
+		message, meta, err = s.executeTool(toolCtx, task.Task().ID, group, pin, turn, 0, input.Index)
 		return err
 	})
 	if err != nil {
@@ -384,21 +416,37 @@ func (s *Session) runOrdinaryToolTask(ctx context.Context, task *durable.TaskCon
 	if abort {
 		status = durable.Canceled
 	}
-	return s.settleToolTask(ctx, task, input, durabletool.ToolResult{Output: message.Content, IsError: message.IsError}, status)
+	return s.settleToolTaskMeta(ctx, task, input, durabletool.ToolResult{Output: message.Content, IsError: message.IsError}, status, meta)
 }
 
 func (s *Session) failToolTask(ctx context.Context, task *durable.TaskContext, input toolTaskInput, reason string) error {
+	return s.failToolTaskMeta(ctx, task, input, reason, toolExecMeta{})
+}
+
+func (s *Session) failToolTaskMeta(ctx context.Context, task *durable.TaskContext, input toolTaskInput, reason string, meta toolExecMeta) error {
 	result := durabletool.ToolResult{Output: toolError(input.Call.Block.ID, reason).Content, IsError: true}
-	return s.settleToolTask(ctx, task, input, result, durable.Failed)
+	return s.settleToolTaskMeta(ctx, task, input, result, durable.Failed, meta)
 }
 
 type toolTaskResult struct {
-	Result     durabletool.ToolResult `json:"result"`
-	Diagnostic string                 `json:"diagnostic,omitempty"`
+	Result        durabletool.ToolResult `json:"result"`
+	Diagnostic    string                 `json:"diagnostic,omitempty"`
+	EffectiveArgs json.RawMessage        `json:"effectiveArgs,omitempty"`
+	PreToolDenied bool                   `json:"preToolDenied,omitempty"`
+	Skipped       bool                   `json:"skipped,omitempty"`
 }
 
 func (s *Session) settleToolTask(ctx context.Context, task *durable.TaskContext, input toolTaskInput, result durabletool.ToolResult, status durable.TaskStatus) error {
-	receipt := toolTaskResult{Result: result}
+	return s.settleToolTaskMeta(ctx, task, input, result, status, toolExecMeta{})
+}
+
+func (s *Session) settleToolTaskMeta(ctx context.Context, task *durable.TaskContext, input toolTaskInput, result durabletool.ToolResult, status durable.TaskStatus, meta toolExecMeta) error {
+	receipt := toolTaskResult{
+		Result:        result,
+		EffectiveArgs: meta.EffectiveArgs,
+		PreToolDenied: meta.PreToolDenied,
+		Skipped:       meta.Skipped,
+	}
 	err := task.Commit(ctx, func(tx *durable.Tx) error {
 		if err := setToolProgressStatus(tx, input.RequestID, input.Index, ToolDone); err != nil {
 			return err

@@ -51,9 +51,13 @@ func (s *Session) afterModelCompaction(ctx context.Context, task *durable.TaskCo
 		return err
 	}
 	if state.Aborted {
-		return task.Commit(ctx, func(tx *durable.Tx) error {
+		err := task.Commit(ctx, func(tx *durable.Tx) error {
 			return finishTask(tx, &state, context.Canceled.Error())
 		})
+		if err == nil {
+			s.notifyTurnEnd(task.Task().ID, "canceled", context.Canceled.Error())
+		}
+		return err
 	}
 	wait, err := readCompactionWait(task.Task())
 	if err != nil {

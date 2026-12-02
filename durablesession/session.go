@@ -13,17 +13,25 @@ import (
 	"github.com/tsukisic/gopi/durable"
 	"github.com/tsukisic/gopi/sdk"
 	"github.com/tsukisic/gopi/sdk/durabletool"
+	"github.com/tsukisic/gopi/trace"
 	"github.com/tsukisic/gopi/transcript"
 )
 
 type Session struct {
 	rt                *durable.Runtime
 	path              string
+	cwd               string
 	hasSubagentDriver bool
 	autoCompaction    sdk.AutoCompactionConfig
 	controls          *sdk.Controls
+	testHook          func(event string) error
 
 	mu                  sync.Mutex
+	hooks               HookMiddleware
+	traceRec            *trace.Recorder
+	sessionID           string
+	sessionContext      string
+	sessionHookApplied  bool
 	provider            agent.Provider
 	providerDone        chan struct{}
 	inputCalls          admissionCalls
@@ -99,7 +107,11 @@ func openSession(ctx context.Context, path string, config sdk.Config, opts Optio
 	if err != nil {
 		return nil, err
 	}
-	s := &Session{path: path, provider: config.Provider, model: config.Model, baseModel: config.Model, system: config.System, autoCompaction: config.AutoCompaction, controls: controls}
+	s := &Session{
+		path: path, cwd: config.CWD, provider: config.Provider, model: config.Model, baseModel: config.Model,
+		system: config.System, autoCompaction: config.AutoCompaction, controls: controls,
+		hooks: opts.Hooks, traceRec: opts.Trace, testHook: opts.TestHook,
+	}
 	if _, err := s.SetTools(config.Tools); err != nil {
 		return nil, err
 	}
@@ -142,6 +154,9 @@ func openSession(ctx context.Context, path string, config sdk.Config, opts Optio
 		s.entries, state, err = restore(ctx, rt)
 		s.pending = state.Active
 		s.traceID = state.TraceID
+		s.sessionID = state.SessionID
+		s.sessionContext = state.SessionContext
+		s.sessionHookApplied = state.SessionHookApplied
 	}
 	if err != nil {
 		return nil, errors.Join(err, rt.Close())
@@ -459,6 +474,9 @@ func (s *Session) run(ctx context.Context, input *agent.Message) (err error) {
 	if input == nil {
 		return nil
 	}
+	if err := s.ensureSessionStartHook(op.ctx); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	request := s.newRequest()
 	s.mu.Unlock()
@@ -503,6 +521,7 @@ func (s *Session) identityContext(ctx context.Context) context.Context {
 func (s *Session) submit(ctx context.Context, message agent.Message, start generationStart) (durable.TaskID, []transcript.Entry, error) {
 	var id durable.TaskID
 	var traceID string
+	var sessionID string
 	var placements []compactionPlacement
 	entries := incompleteToolResults(s.Messages())
 	s.mu.Lock()
@@ -537,7 +556,11 @@ func (s *Session) submit(ctx context.Context, message agent.Message, start gener
 		} else if state.TraceID == "" {
 			state.TraceID = rand.Text()
 		}
+		if state.SessionID == "" {
+			state.SessionID = rand.Text()
+		}
 		traceID = state.TraceID
+		sessionID = state.SessionID
 		for i := range entries {
 			if err := appendEntry(tx, &state, &entries[i]); err != nil {
 				return err
@@ -548,6 +571,9 @@ func (s *Session) submit(ctx context.Context, message agent.Message, start gener
 	if err == nil {
 		s.mu.Lock()
 		s.traceID = traceID
+		if sessionID != "" {
+			s.sessionID = sessionID
+		}
 		s.mu.Unlock()
 		s.publishCompactionPlacements(placements)
 	}

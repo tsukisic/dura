@@ -116,9 +116,15 @@ func (s *Session) SubagentHost() *SubagentHost {
 	return &SubagentHost{session: s}
 }
 
-func (h *SubagentHost) Path() string    { return h.session.Path() }
-func (h *SubagentHost) Now() time.Time  { return h.session.Now() }
-func (h *SubagentHost) TraceID() string { return h.session.TraceID() }
+func (h *SubagentHost) Path() string      { return h.session.Path() }
+func (h *SubagentHost) Now() time.Time    { return h.session.Now() }
+func (h *SubagentHost) TraceID() string   { return h.session.TraceID() }
+func (h *SubagentHost) SessionID() string { return h.session.SessionID() }
+
+// NotifySubagentStop forwards a SubagentStop notification to the root session's hooks.
+func (h *SubagentHost) NotifySubagentStop(ctx context.Context, ev SubagentStopEvent) {
+	h.session.NotifySubagentStop(ctx, ev)
+}
 
 // Transaction executes fn atomically on the session's SQLite runtime.
 // Submitting a background subagent driver task automatically starts the

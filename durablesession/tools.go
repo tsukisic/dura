@@ -242,26 +242,51 @@ func (request requestState) toolMode(name string) agent.ToolExecutionMode {
 	return declared.Spec.ExecutionMode
 }
 
+type toolExecMeta struct {
+	EffectiveArgs json.RawMessage
+	Skipped       bool
+	PreToolDenied bool
+}
+
 func (s *Session) executeTool(
 	ctx context.Context, taskID durable.TaskID, group *durable.ToolGroup, pin *pinnedTools, turn turnState, index, progressIndex int,
-) (agent.Message, error) {
+) (agent.Message, toolExecMeta, error) {
 	call := turn.Calls[index]
 	block := call.Block
+	rawArgs := toolArguments(call)
+	meta := toolExecMeta{EffectiveArgs: rawArgs}
 	if call.Error != "" {
-		return toolError(block.ID, call.Error), nil
+		meta.Skipped = true
+		return toolError(block.ID, call.Error), meta, nil
 	}
 	declared, offered := turn.Request.toolDeclaration(block.Name)
 	if !offered {
-		return toolError(block.ID, fmt.Sprintf("tool %q was not declared for this request", block.Name)), nil
+		meta.Skipped = true
+		return toolError(block.ID, fmt.Sprintf("tool %q was not declared for this request", block.Name)), meta, nil
 	}
 	binding := pin.bindings[block.Name]
+	effectiveArgs := rawArgs
+	if ctx.Err() == nil && s.currentHooks() != nil {
+		rec, err := s.evalPreToolUse(ctx, toolEntryID(turn.Request, progressIndex), block.ID, block.Name, rawArgs, declared.Spec.Parameters, binding.arguments)
+		if err != nil {
+			return agent.Message{}, meta, err
+		}
+		if rec.Decision == PreToolDeny {
+			meta.PreToolDenied = true
+			return toolError(block.ID, rec.Reason), meta, nil
+		}
+		if len(rec.EffectiveArguments) > 0 {
+			effectiveArgs = rec.EffectiveArguments
+			meta.EffectiveArgs = effectiveArgs
+		}
+	}
 	var recovery *durable.ToolRecovery
 	if ct, ok := binding.tool.(containedTool); ok {
 		recovery = ct.ToolRecovery()
 	}
 	result, err := group.RunWithSettlement(ctx, durable.ToolCall{
 		Key:  fmt.Sprintf("%s/%d", turn.Request.ID, index),
-		Name: block.Name, Arguments: toolArguments(call), Replay: declared.Replay, Recovery: recovery,
+		Name: block.Name, Arguments: effectiveArgs, Replay: declared.Replay, Recovery: recovery,
 	}, func(ctx context.Context, intent durable.ToolIntent) (any, error) {
 		if binding.tool == nil {
 			return nil, fmt.Errorf("declared implementation of tool %q is unavailable", block.Name)
@@ -282,27 +307,28 @@ func (s *Session) executeTool(
 		return setToolProgressStatus(tx, turn.Request.ID, progressIndex, ToolDone)
 	})
 	if err != nil {
-		return agent.Message{}, err
+		return agent.Message{}, meta, err
 	}
 	if result.Status == durable.ToolSkipped {
-		return toolError(block.ID, agent.SkippedToolCall), nil
+		meta.Skipped = true
+		return toolError(block.ID, agent.SkippedToolCall), meta, nil
 	}
 	if result.Status != durable.ToolCompleted {
-		return toolError(block.ID, result.Error), nil
+		return toolError(block.ID, result.Error), meta, nil
 	}
 	message := agent.Message{Role: "tool", ToolCallID: block.ID}
 	// Tool-reported failures store a message so recovery also preserves their
 	// blocks and error flag. Ordinary receipts are still arrays of blocks.
 	if bytes.HasPrefix(result.Result, []byte("{")) {
 		if err := json.Unmarshal(result.Result, &message); err != nil {
-			return agent.Message{}, fmt.Errorf("decode tool error receipt %s: %w", result.Intent.ID, err)
+			return agent.Message{}, meta, fmt.Errorf("decode tool error receipt %s: %w", result.Intent.ID, err)
 		}
-		return message, nil
+		return message, meta, nil
 	}
 	if err := json.Unmarshal(result.Result, &message.Content); err != nil {
-		return agent.Message{}, fmt.Errorf("decode tool receipt %s: %w", result.Intent.ID, err)
+		return agent.Message{}, meta, fmt.Errorf("decode tool receipt %s: %w", result.Intent.ID, err)
 	}
-	return message, nil
+	return message, meta, nil
 }
 
 func toolError(id, reason string) agent.Message {

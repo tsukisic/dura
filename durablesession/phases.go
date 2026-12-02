@@ -6,12 +6,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/durable"
 	"github.com/tsukisic/gopi/internal/providercap"
 	"github.com/tsukisic/gopi/sdk"
+	"github.com/tsukisic/gopi/trace"
 	"github.com/tsukisic/gopi/transcript"
 )
 
@@ -20,6 +23,7 @@ type requestState struct {
 	ID                string                  `json:"id"`
 	Model             string                  `json:"model"`
 	System            string                  `json:"system,omitempty"`
+	PromptContext     string                  `json:"promptContext,omitempty"`
 	Tools             []declaredTool          `json:"tools,omitempty"`
 	ProviderVersion   string                  `json:"providerVersion,omitempty"`
 	ModelRouteVersion string                  `json:"modelRouteVersion,omitempty"`
@@ -40,20 +44,22 @@ func (request requestState) modelRequest(messages []agent.Message) agent.Request
 	for i, tool := range request.Tools {
 		specs[i] = tool.Spec.Clone()
 	}
-	return agent.Request{Model: request.Model, System: request.System, Messages: messages, Tools: specs}
+	system := appendPromptSection(request.System, request.PromptContext)
+	return agent.Request{Model: request.Model, System: system, Messages: messages, Tools: specs}
 }
 
 type turnState struct {
-	Request        requestState            `json:"request"`
-	AssistantIndex int                     `json:"assistantId"`
-	StopReason     string                  `json:"stopReason"`
-	Usage          agent.Usage             `json:"usage"`
-	Calls          []agent.ModelToolCall   `json:"calls,omitempty"`
-	ToolMode       agent.ToolExecutionMode `json:"toolMode,omitempty"`
-	NextTool       int                     `json:"nextTool,omitempty"`
-	ToolTasks      []durable.TaskID        `json:"toolTasks,omitempty"`
-	Terminate      bool                    `json:"terminate,omitempty"`
-	Handoff        *string                 `json:"handoff,omitempty"`
+	Request         requestState            `json:"request"`
+	AssistantIndex  int                     `json:"assistantId"`
+	StopReason      string                  `json:"stopReason"`
+	Usage           agent.Usage             `json:"usage"`
+	Calls           []agent.ModelToolCall   `json:"calls,omitempty"`
+	ToolMode        agent.ToolExecutionMode `json:"toolMode,omitempty"`
+	NextTool        int                     `json:"nextTool,omitempty"`
+	ToolTasks       []durable.TaskID        `json:"toolTasks,omitempty"`
+	PostToolContext []string                `json:"postToolContext,omitempty"`
+	Terminate       bool                    `json:"terminate,omitempty"`
+	Handoff         *string                 `json:"handoff,omitempty"`
 }
 
 func (s *Session) prepare(ctx context.Context, task *durable.TaskContext) error {
@@ -73,22 +79,95 @@ func (s *Session) prepare(ctx context.Context, task *durable.TaskContext) error 
 		s.pinRecoveredTools(request)
 	}
 	if start.SystemPrompt != nil {
-		request.System = *start.SystemPrompt
+		s.mu.Lock()
+		sessionCtx := s.sessionContext
+		s.mu.Unlock()
+		request.System = appendPromptSection(*start.SystemPrompt, sessionCtx)
 	}
+
+	var routedEntryID string
+	if hooks := s.currentHooks(); hooks != nil {
+		sid, userEntryID, promptText, hasUnrouted, err := s.unroutedUserPrompt(ctx)
+		if err != nil {
+			s.releasePin()
+			return err
+		}
+		if hasUnrouted {
+			started := time.Now()
+			res, hookErr := hooks.BeforePrompt(ctx, BeforePromptEvent{
+				SessionID: sid,
+				EventID:   userEntryID,
+				Prompt:    promptText,
+				CWD:       s.cwd,
+				TraceID:   s.TraceID(),
+			})
+			dur := time.Since(started).Milliseconds()
+			if hookErr != nil {
+				if ctx.Err() != nil {
+					s.releasePin()
+					return ctx.Err()
+				}
+				s.recordHookTrace(trace.Event{
+					Kind:        "hook_degraded",
+					Phase:       "BeforePrompt",
+					Disposition: string(FailOpen),
+					Status:      "error",
+					DurationMS:  dur,
+					ErrorKind:   classifyHookError(hookErr),
+				})
+			} else {
+				request.PromptContext = strings.TrimSpace(res.AdditionalContext)
+				disp := "noop"
+				if request.PromptContext != "" {
+					disp = "injected"
+				}
+				s.recordHookTrace(trace.Event{
+					Kind:        "hook_run",
+					Phase:       "BeforePrompt",
+					Disposition: disp,
+					Status:      "ok",
+					DurationMS:  dur,
+				})
+			}
+			routedEntryID = userEntryID
+			if s.testHook != nil {
+				if err := s.testHook("prepare_after_before_prompt"); err != nil {
+					s.releasePin()
+					return err
+				}
+			}
+		}
+	}
+
+	var aborted bool
 	err = task.Commit(ctx, func(tx *durable.Tx) error {
 		state, err := readState(tx)
 		if err != nil {
 			return err
 		}
 		if state.Aborted {
+			aborted = true
 			return finishTask(tx, &state, context.Canceled.Error())
+		}
+		if routedEntryID != "" {
+			if state.RoutedUserEntries == nil {
+				state.RoutedUserEntries = make(map[string]bool)
+			}
+			state.RoutedUserEntries[routedEntryID] = true
+			if err := tx.PutDocument(stateDocument, state); err != nil {
+				return err
+			}
 		}
 		return tx.Checkpoint(phaseModel, request)
 	})
 	if err != nil {
 		s.releasePin()
+		return err
 	}
-	return err
+	if aborted {
+		s.notifyTurnEnd(task.Task().ID, "canceled", context.Canceled.Error())
+	}
+	return nil
 }
 
 func (s *Session) generate(ctx context.Context, task *durable.TaskContext) error {
@@ -101,9 +180,13 @@ func (s *Session) generate(ctx context.Context, task *durable.TaskContext) error
 		return err
 	}
 	if state.Aborted {
-		return task.Commit(ctx, func(tx *durable.Tx) error {
+		err := task.Commit(ctx, func(tx *durable.Tx) error {
 			return finishTask(tx, &state, context.Canceled.Error())
 		})
+		if err == nil {
+			s.notifyTurnEnd(task.Task().ID, "canceled", context.Canceled.Error())
+		}
+		return err
 	}
 	provider := s.pinRecoveredTools(request).provider
 	if !request.providerAvailable(provider) {
@@ -266,13 +349,21 @@ func (s *Session) failModel(ctx context.Context, task *durable.TaskContext, reas
 	if !ended {
 		s.emit(agent.Event{Type: agent.EventTurnEnd, Error: reason.Error()})
 	}
-	return task.Commit(ctx, func(tx *durable.Tx) error {
+	status := "failed"
+	err := task.Commit(ctx, func(tx *durable.Tx) error {
 		state, err := readState(tx)
 		if err != nil {
 			return err
 		}
+		if state.Aborted && reason.Error() == context.Canceled.Error() {
+			status = "canceled"
+		}
 		return finishTask(tx, &state, reason.Error())
 	})
+	if err == nil {
+		s.notifyTurnEnd(task.Task().ID, status, reason.Error())
+	}
+	return err
 }
 
 func (s *Session) setModelAttemptEnded(ended bool) (wasEnded bool) {
@@ -313,33 +404,68 @@ func (s *Session) runTool(ctx context.Context, task *durable.TaskContext) error 
 		count = len(turn.Calls) - first
 	}
 	entries := make([]transcript.Entry, count)
+	metas := make([]toolExecMeta, count)
+	type toolBatchItem struct {
+		entry transcript.Entry
+		meta  toolExecMeta
+	}
 	err = task.ToolGroup(func(group *durable.ToolGroup) error {
 		return agent.RunToolBatch(turn.ToolMode, count, func(i int) {
 			block := turn.Calls[first+i].Block
 			s.emit(agent.Event{Type: agent.EventToolExecutionStart, ToolCallID: block.ID, ToolName: block.Name, Block: &block})
-		}, func(i int) (transcript.Entry, error) {
+		}, func(i int) (toolBatchItem, error) {
 			index := first + i
-			message, err := s.executeTool(toolCtx, task.Task().ID, group, pin, turn, index, index)
+			message, meta, err := s.executeTool(toolCtx, task.Task().ID, group, pin, turn, index, index)
 			if err != nil {
-				return transcript.Entry{}, err
+				return toolBatchItem{}, err
 			}
 			entry := transcript.MessageEntry(message)
 			entry.ID = fmt.Sprintf("%s-tool-%d", turn.Request.ID, index)
 			s.emit(entry.ToolEndEvent(turn.Calls[index].Block.Name))
-			return entry, nil
-		}, func(i int, entry transcript.Entry) error {
-			entries[i] = entry
+			return toolBatchItem{entry: entry, meta: meta}, nil
+		}, func(i int, item toolBatchItem) error {
+			entries[i] = item.entry
+			metas[i] = item.meta
 			return nil
 		})
 	})
 	if err != nil {
 		return err
 	}
+	var batchContexts []string
+	if s.currentHooks() != nil {
+		postItems := make([]postToolItem, 0, count)
+		for i := 0; i < count; i++ {
+			index := first + i
+			call := turn.Calls[index]
+			effArgs := metas[i].EffectiveArgs
+			if len(effArgs) == 0 {
+				effArgs = toolArguments(call)
+			}
+			postItems = append(postItems, postToolItem{
+				EventID:       entries[i].ID,
+				CallID:        call.Block.ID,
+				ToolName:      call.Block.Name,
+				EffectiveArgs: effArgs,
+				Message:       *entries[i].Message,
+				Skip:          metas[i].Skipped || metas[i].PreToolDenied,
+			})
+		}
+		batchContexts, err = s.runPostToolHooks(ctx, postItems)
+		if err != nil {
+			return err
+		}
+	}
+	allContexts := append(slices.Clone(turn.PostToolContext), batchContexts...)
 	turn.NextTool += count
 	next := phaseAdvance
 	if turn.NextTool < len(turn.Calls) {
 		next = phaseTools
+		turn.PostToolContext = allContexts
+	} else {
+		turn.PostToolContext = nil
 	}
+	var contextEntry *transcript.Entry
 	if err := task.Commit(ctx, func(tx *durable.Tx) error {
 		state, err := readState(tx)
 		if err != nil {
@@ -359,6 +485,16 @@ func (s *Session) runTool(ctx context.Context, task *durable.TaskContext) error 
 			}
 		}
 		if next == phaseAdvance {
+			if len(allContexts) > 0 {
+				ctxEntry := transcript.MessageEntry(textMessage("custom", strings.Join(allContexts, "\n\n")))
+				ctxEntry.ID = fmt.Sprintf("%s-post-tool-context", turn.Request.ID)
+				ctxEntry.ParentID = state.head()
+				ctxEntry.Time = time.Now().UTC()
+				if err := appendEntry(tx, &state, &ctxEntry); err != nil {
+					return err
+				}
+				contextEntry = &ctxEntry
+			}
 			if err := clearToolRoundProgress(tx, turn.Request.ID); err != nil {
 				return err
 			}
@@ -369,6 +505,9 @@ func (s *Session) runTool(ctx context.Context, task *durable.TaskContext) error 
 	}
 	for _, entry := range entries {
 		s.publishMessage(entry, false)
+	}
+	if contextEntry != nil {
+		s.publishMessage(*contextEntry, false)
 	}
 	return nil
 }
@@ -390,12 +529,16 @@ func (s *Session) advance(ctx context.Context, task *durable.TaskContext) error 
 	var entries []transcript.Entry
 	var handoff *transcript.Entry
 	var placements []compactionPlacement
+	var finishedStatus string
+	var finishedErr string
 	err := task.Commit(ctx, func(tx *durable.Tx) error {
 		state, err := readState(tx)
 		if err != nil {
 			return err
 		}
 		if state.Aborted {
+			finishedStatus = "canceled"
+			finishedErr = context.Canceled.Error()
 			return finishTask(tx, &state, context.Canceled.Error())
 		}
 		if turn.Handoff != nil {
@@ -421,6 +564,7 @@ func (s *Session) advance(ctx context.Context, task *durable.TaskContext) error 
 		case len(state.FollowUp) > 0:
 			inputs = sdk.TakeQueued(&state.FollowUp, followUp)
 		default:
+			finishedStatus = "completed"
 			return finishTask(tx, &state, "")
 		}
 		for _, input := range inputs {
@@ -439,6 +583,9 @@ func (s *Session) advance(ctx context.Context, task *durable.TaskContext) error 
 		s.publishCompactionPlacements(placements)
 		for _, entry := range entries {
 			s.publishMessage(entry, true)
+		}
+		if finishedStatus != "" {
+			s.notifyTurnEnd(task.Task().ID, finishedStatus, finishedErr)
 		}
 	}
 	return err
@@ -463,8 +610,9 @@ func (s *Session) newRequest() requestState {
 
 func (s *Session) newRequestWithID(id string) requestState {
 	// Called under mu to pin the current provider and tools.
+	system := appendPromptSection(s.system, s.sessionContext)
 	request := requestState{
-		ID: id, Model: s.model, System: s.system, Tools: s.specs,
+		ID: id, Model: s.model, System: system, Tools: s.specs,
 		ToolExecution:   s.controls.ToolExecution(),
 		ProviderVersion: providerVersion(s.provider), ProviderPinned: true,
 		ModelRouteVersion: providercap.ModelRouteVersion(s.provider, s.model),
