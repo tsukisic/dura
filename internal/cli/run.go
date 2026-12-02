@@ -14,7 +14,9 @@ import (
 
 	"github.com/charmbracelet/x/term"
 	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/gopi/codingtools"
 	"github.com/tsukisic/gopi/internal/preferences"
+	"github.com/tsukisic/gopi/orchestrate"
 	"github.com/tsukisic/gopi/resources"
 	"github.com/tsukisic/gopi/sdk"
 	"github.com/tsukisic/gopi/transcript"
@@ -41,6 +43,9 @@ func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer,
 	}
 	if len(args) > 0 && args[0] == "trace" {
 		return traceCommand(args[1:], out, stderr)
+	}
+	if len(args) > 0 && args[0] == "agents" {
+		return agentsCommand(ctx, args[1:], out, stderr)
 	}
 	cwd, err := os.Getwd()
 	if err != nil {
@@ -185,13 +190,34 @@ func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer,
 			return err
 		}
 	}
+	initialModeStr := options.execMode
+	if initialModeStr == "" {
+		initialModeStr = stringSetting(base, "execMode")
+	}
+	initialExecMode, err := parseExecMode(initialModeStr)
+	if err != nil {
+		return err
+	}
+	treeMgr := orchestrate.NewTreeManager(orchestrate.TreeConfig{
+		Pool: orchestrate.NewPool(orchestrate.PoolConfig{
+			MaxConcurrency: 4,
+			AllowedMode:    codingtools.ModeExecute,
+		}),
+		Provider:   routes.execution(),
+		Model:      model,
+		WorkDir:    base.CWD,
+		ParentMode: string(initialExecMode),
+		MaxDepth:   1,
+	})
 	cfg := sdk.Config{CWD: base.CWD, Provider: routes, Controls: controls, Model: model, AutoCompaction: compaction}
 	if fork {
 		if err := forkSavedSession(ctx, source.path, path, cfg); err != nil {
 			return err
 		}
 	}
-	s, err := workspace.Open(ctx, path, "durable", cfg)
+	s, err := workspace.OpenWithOptions(ctx, path, "durable", cfg, workspace.Options{
+		SessionOptions: treeMgr.SessionOptions(),
+	})
 	if err != nil {
 		return err
 	}
@@ -220,7 +246,7 @@ func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer,
 	if commands.dir == "" {
 		commands.dir = sessionDirectory(home, cwd)
 	}
-	host = &toolHost{cwd: cwd, home: home, options: options, stderr: stderr, target: s, commands: commands, ui: dialogUI}
+	host = &toolHost{cwd: cwd, home: home, options: options, stderr: stderr, target: s, commands: commands, ui: dialogUI, treeMgr: treeMgr}
 	commands.host = host
 	commands.openProjectSession = host.openProjectSession
 	commands.saveTrust = host.saveTrust

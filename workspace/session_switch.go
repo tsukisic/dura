@@ -130,7 +130,7 @@ func (w *Workspace) replaceSession(ctx context.Context, path string, change sess
 				cfg.System = w.cfg.System
 			}
 		}
-		selected, err := openBackend(ctx, path, engine, cfg)
+		selected, err := openBackend(ctx, path, engine, cfg, w.sessionOpts)
 		if err == nil && ctx.Err() != nil {
 			err = errors.Join(ctx.Err(), selected.Close())
 		}
@@ -146,7 +146,7 @@ func (w *Workspace) replaceSession(ctx context.Context, path string, change sess
 			// file. Restore the previous configuration if reopening fails.
 			reopenErr = err
 			cfg, path = w.cfg, previousPath
-			selected, err = openBackend(context.WithoutCancel(ctx), path, engine, cfg)
+			selected, err = openBackend(context.WithoutCancel(ctx), path, engine, cfg, w.sessionOpts)
 			if err != nil {
 				w.mu.Lock()
 				w.closed, w.reopening = true, false

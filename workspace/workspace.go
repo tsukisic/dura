@@ -40,6 +40,11 @@ type backend interface {
 	Close() error
 }
 
+// Options configures durable session extensions applied on open and session switches.
+type Options struct {
+	SessionOptions durablesession.Options
+}
+
 // Workspace owns the current durable session and the subscribers that follow it.
 type Workspace struct {
 	// control serializes session replacement, configuration updates and close.
@@ -47,6 +52,7 @@ type Workspace struct {
 	control     sync.Mutex
 	mu          sync.Mutex
 	cfg         sdk.Config
+	sessionOpts durablesession.Options
 	engine      string
 	path        string
 	current     backend
@@ -74,6 +80,12 @@ var _ sdk.Conversation = (*Workspace)(nil)
 
 // Open opens or creates a durable SQLite session at path (or in-memory when path is empty).
 func Open(ctx context.Context, path, engine string, cfg sdk.Config) (*Workspace, error) {
+	return OpenWithOptions(ctx, path, engine, cfg, Options{})
+}
+
+// OpenWithOptions opens or creates a durable SQLite session with durable task
+// definitions and lifecycle hooks preserved across session switches.
+func OpenWithOptions(ctx context.Context, path, engine string, cfg sdk.Config, opts Options) (*Workspace, error) {
 	if engine == "" {
 		engine = "durable"
 	}
@@ -105,7 +117,11 @@ func Open(ctx context.Context, path, engine string, cfg sdk.Config) (*Workspace,
 			return nil, statErr
 		}
 	}
-	current, err := openBackend(ctx, path, engine, cfg)
+	sessionOpts := durablesession.Options{
+		Tasks:  slices.Clone(opts.SessionOptions.Tasks),
+		OnOpen: opts.SessionOptions.OnOpen,
+	}
+	current, err := openBackend(ctx, path, engine, cfg, sessionOpts)
 	if err != nil {
 		if rollback != nil {
 			err = errors.Join(err, rollback())
@@ -113,7 +129,7 @@ func Open(ctx context.Context, path, engine string, cfg sdk.Config) (*Workspace,
 		return nil, err
 	}
 	cfg.Tools = slices.Clone(cfg.Tools)
-	w := &Workspace{engine: engine, cfg: cfg, path: path, current: current, selectionID: 1}
+	w := &Workspace{engine: engine, cfg: cfg, sessionOpts: sessionOpts, path: path, current: current, selectionID: 1}
 	w.detach = current.Subscribe(w.publish)
 	return w, nil
 }
@@ -125,14 +141,20 @@ func canonicalPath(path string) (string, error) {
 	return filepath.Abs(path)
 }
 
-func openBackend(ctx context.Context, path, engine string, cfg sdk.Config) (backend, error) {
+func openBackend(ctx context.Context, path, engine string, cfg sdk.Config, opts durablesession.Options) (backend, error) {
 	if engine != "" && engine != "durable" {
 		return nil, fmt.Errorf("unsupported workspace engine %q (only durable is supported)", engine)
 	}
 	if path == "" {
-		return durablesession.OpenMemory(ctx, cfg)
+		return durablesession.OpenMemoryWithOptions(ctx, cfg, opts)
 	}
-	return durablesession.Open(ctx, path, cfg)
+	return durablesession.OpenWithOptions(ctx, path, cfg, opts)
+}
+
+// DurableSession returns the underlying *durablesession.Session for the currently selected session.
+func (w *Workspace) DurableSession() *durablesession.Session {
+	s, _ := w.selected().(*durablesession.Session)
+	return s
 }
 
 // Path returns the current absolute path or an empty string for memory sessions.

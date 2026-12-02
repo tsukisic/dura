@@ -66,7 +66,7 @@ func newOptionsFlagSet(o *options, stderr io.Writer) *flag.FlagSet {
 	f.StringVar(&o.mcpTokenEnv, "mcp-token-env", os.Getenv("GOPI_MCP_TOKEN_ENV"), "environment variable holding bearer token for --mcp-url")
 	f.StringVar(&o.mcpConfig, "mcp-config", os.Getenv("GOPI_MCP_CONFIG"), "path to JSON file defining mcpServers")
 	f.StringVar(&o.traceFile, "trace-file", os.Getenv("GOPI_TRACE_FILE"), "path to whitelist JSONL execution trace file")
-	f.BoolVar(&o.subagents, "subagents", false, "enable read-only concurrent spawn_subagents tool")
+	f.BoolVar(&o.subagents, "subagents", false, "enable durable tree subagent tools (spawn_subagent, send_subagent, wait_subagents, inspect_subagent, cancel_subagent)")
 	f.StringVar(&o.tools, "tools", "read,write,edit,bash", "comma-separated tool names")
 	f.StringVar(&o.tools, "t", "read,write,edit,bash", "tool selection")
 	f.StringVar(&o.excludeTools, "exclude-tools", "", "tool patterns to disable")
