@@ -11,7 +11,8 @@ import (
 )
 
 func (s *Session) startBackgroundScheduler(ctx context.Context) error {
-	// Restart existing background work even when new admissions are disabled.
+	// Restart existing background work (compaction, subagent drivers, etc.)
+	// even when automatic compaction is disabled.
 	if s.autoCompaction.BackgroundThresholdTokens == 0 {
 		graph, err := s.rt.TaskGraph(ctx)
 		if err != nil {
@@ -19,21 +20,36 @@ func (s *Session) startBackgroundScheduler(ctx context.Context) error {
 		}
 		found := false
 		for _, node := range graph.Tasks {
-			found = found || node.Background && node.Kind == compactionKind
+			if node.Background {
+				found = true
+				break
+			}
 		}
 		if !found {
 			return nil
 		}
 	}
-	// Runtime.Close stops the background scheduler and its provider calls.
-	s.backgroundDone = make(chan error, 1)
-	go func() { s.backgroundDone <- s.rt.RunBackground(context.Background()) }()
+	s.ensureBackgroundScheduler()
 	return nil
+}
+
+// ensureBackgroundScheduler idempotently starts the single background scheduler
+// for this Session. Runtime.Close stops it and drains active background workers.
+func (s *Session) ensureBackgroundScheduler() {
+	s.mu.Lock()
+	if s.closed || s.backgroundDone != nil {
+		s.mu.Unlock()
+		return
+	}
+	done := make(chan error, 1)
+	s.backgroundDone = done
+	s.mu.Unlock()
+	go func() { done <- s.rt.RunBackground(context.Background()) }()
 }
 
 func (s *Session) startBackgroundCompaction(ctx context.Context, task *durable.TaskContext, request requestState) error {
 	ctx = transcript.WithCompactionReason(ctx, "threshold")
-	return task.Commit(ctx, func(tx *durable.Tx) error {
+	err := task.Commit(ctx, func(tx *durable.Tx) error {
 		state, err := readState(tx)
 		if err != nil {
 			return err
@@ -47,6 +63,10 @@ func (s *Session) startBackgroundCompaction(ctx context.Context, task *durable.T
 		request.PreflightDone = true
 		return tx.Checkpoint(phaseModel, request)
 	})
+	if err == nil {
+		s.ensureBackgroundScheduler()
+	}
+	return err
 }
 
 type compactionWrite struct {

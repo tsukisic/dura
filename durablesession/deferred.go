@@ -171,45 +171,121 @@ func (s *Session) runDeferredUntilIdle(ctx context.Context, id durable.TaskID) e
 		if err := s.rt.RunForegroundUntilIdle(ctx, compactionKind); err != nil {
 			return err
 		}
-		task, err := s.rt.GetTask(ctx, id)
+		watch, err := s.rt.WatchTaskGraph(ctx)
 		if err != nil {
 			return err
 		}
-		if task.Phase != phaseDeferred || task.Status != durable.Sleeping {
+		graph, err := watch.Next(ctx)
+		if err != nil {
+			return err
+		}
+		gen, live := graph.Tasks[id]
+		if !live {
 			return nil
 		}
-		pending, err := readDeferredModel(task)
-		if err != nil {
-			return err
-		}
-		if pending.RetryAt != nil {
-			delay := pending.RetryAt.Sub(s.rt.Now())
-			err = s.controls.WaitModelRetry(ctx, delay, func() {
-				s.endModelAttempt(errors.New(pending.RetryError), true)
-				s.emit(agent.Event{Type: agent.EventAutoRetryStart, Attempt: pending.RetryCount,
-					MaxAttempts: sdk.MaxModelRetries, DelayMS: max(0, delay.Milliseconds()), Error: pending.RetryError})
-			})
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
+		if gen.Phase == phaseDeferred && gen.Status == durable.Sleeping {
+			task, err := s.rt.GetTask(ctx, id)
 			if err != nil {
-				if err := s.rt.Cancel(ctx, id, deferredRetryCanceled); err != nil {
-					return err
+				return err
+			}
+			if task.Phase != phaseDeferred || task.Status != durable.Sleeping {
+				continue
+			}
+			pending, err := readDeferredModel(task)
+			if err != nil {
+				return err
+			}
+			if pending.RetryAt != nil {
+				delay := pending.RetryAt.Sub(s.rt.Now())
+				err = s.controls.WaitModelRetry(ctx, delay, func() {
+					s.endModelAttempt(errors.New(pending.RetryError), true)
+					s.emit(agent.Event{Type: agent.EventAutoRetryStart, Attempt: pending.RetryCount,
+						MaxAttempts: sdk.MaxModelRetries, DelayMS: max(0, delay.Milliseconds()), Error: pending.RetryError})
+				})
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if err != nil {
+					if err := s.rt.Cancel(ctx, id, deferredRetryCanceled); err != nil {
+						return err
+					}
+					continue
+				}
+				if s.setModelAttemptEnded(false) {
+					s.emit(agent.Event{Type: agent.EventAgentAttemptStart})
 				}
 				continue
 			}
-			if s.setModelAttemptEnded(false) {
-				s.emit(agent.Event{Type: agent.EventAgentAttemptStart})
+			timer := time.NewTimer(pending.PollAt.Sub(s.rt.Now()))
+			select {
+			case <-ctx.Done():
+			case <-timer.C:
 			}
+			timer.Stop()
 			continue
 		}
-		timer := time.NewTimer(pending.PollAt.Sub(s.rt.Now()))
-		select {
-		case <-ctx.Done():
-		case <-timer.C:
+
+		ready, waitBg := classifyLocalBackgroundWait(graph, id)
+		if ready {
+			continue
 		}
-		timer.Stop()
+		if !waitBg {
+			return nil
+		}
+		s.ensureBackgroundScheduler()
+		if _, err := watch.Next(ctx); err != nil {
+			return err
+		}
 	}
+}
+
+func classifyLocalBackgroundWait(graph durable.TaskGraph, genID durable.TaskID) (ready bool, waitBg bool) {
+	gen, live := graph.Tasks[genID]
+	if !live {
+		return false, false
+	}
+	if gen.Status == durable.Pending || gen.Status == durable.Running || gen.CancelRequested {
+		return true, false
+	}
+	if gen.Status != durable.Waiting || gen.Phase != phaseToolTasks {
+		return false, false
+	}
+	for _, node := range graph.Tasks {
+		if node.Owner != genID || node.Kind != toolTaskKind {
+			continue
+		}
+		if node.CancelRequested || node.Status == durable.Pending || node.Status == durable.Running {
+			return true, false
+		}
+		if node.Status != durable.Waiting {
+			continue
+		}
+		if len(node.On) == 0 {
+			return true, false
+		}
+		terminalCount := 0
+		localBgLive := 0
+		for _, depID := range node.On {
+			dep, depLive := graph.Tasks[depID]
+			if !depLive {
+				terminalCount++
+				continue
+			}
+			if dep.Background && dep.Blocked == "" {
+				localBgLive++
+			}
+		}
+		if node.Policy == durable.WaitAny && terminalCount > 0 {
+			return true, false
+		}
+		if node.Policy != durable.WaitAny && terminalCount == len(node.On) {
+			return true, false
+		}
+		if localBgLive > 0 {
+			waitBg = true
+		}
+	}
+	return false, waitBg
 }
 
 func (s *Session) abortGeneration(ctx context.Context, task *durable.TaskContext) error {
