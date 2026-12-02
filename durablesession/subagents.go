@@ -33,6 +33,24 @@ type SubagentHost struct {
 	session *Session
 }
 
+type subagentHostContextKey struct{}
+
+func withSubagentHost(ctx context.Context, host *SubagentHost) context.Context {
+	if host == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, subagentHostContextKey{}, host)
+}
+
+// SubagentHostFromContext returns the root session SubagentHost bound to ctx, if any.
+func SubagentHostFromContext(ctx context.Context) *SubagentHost {
+	if ctx == nil {
+		return nil
+	}
+	host, _ := ctx.Value(subagentHostContextKey{}).(*SubagentHost)
+	return host
+}
+
 // SubagentTx is a scoped transaction handle for subagent tree coordination.
 // It permits reading and writing subagent documents and managing background
 // gopi.subagent.run driver tasks while blocking writes to core conversation documents.
@@ -42,6 +60,7 @@ type SubagentTx interface {
 	SubmitDriver(req durable.Submission) (durable.TaskID, error)
 	CancelDriver(id durable.TaskID, reason string) error
 	GetTask(id durable.TaskID) (durable.Task, error)
+	ActiveToolSnapshots() ([]string, error)
 }
 
 type subagentTx struct {
@@ -101,6 +120,10 @@ func (t *subagentTx) GetTask(id durable.TaskID) (durable.Task, error) {
 	return t.tx.GetTask(id)
 }
 
+func (t *subagentTx) ActiveToolSnapshots() ([]string, error) {
+	return t.tx.ActiveToolSnapshots()
+}
+
 // Path returns the backing SQLite file path, or empty for in-memory sessions.
 func (s *Session) Path() string {
 	return s.path
@@ -113,17 +136,29 @@ func (s *Session) Now() time.Time {
 
 // SubagentHost returns the controlled coordination interface bound to this session.
 func (s *Session) SubagentHost() *SubagentHost {
-	return &SubagentHost{session: s}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.subagentHost == nil {
+		s.subagentHost = &SubagentHost{session: s}
+	}
+	return s.subagentHost
 }
 
-func (h *SubagentHost) Path() string      { return h.session.Path() }
-func (h *SubagentHost) Now() time.Time    { return h.session.Now() }
-func (h *SubagentHost) TraceID() string   { return h.session.TraceID() }
-func (h *SubagentHost) SessionID() string { return h.session.SessionID() }
+func (h *SubagentHost) Path() string          { return h.session.Path() }
+func (h *SubagentHost) Now() time.Time        { return h.session.Now() }
+func (h *SubagentHost) TraceID() string       { return h.session.TraceID() }
+func (h *SubagentHost) SessionID() string     { return h.session.SessionID() }
+func (h *SubagentHost) Hooks() HookMiddleware { return h.session.currentHooks() }
 
 // NotifySubagentStop forwards a SubagentStop notification to the root session's hooks.
 func (h *SubagentHost) NotifySubagentStop(ctx context.Context, ev SubagentStopEvent) {
 	h.session.NotifySubagentStop(ctx, ev)
+}
+
+// NotifySubagentStopWithHooks enqueues a SubagentStop notification on the root
+// session's bounded async notification queue using an explicit HookMiddleware.
+func (h *SubagentHost) NotifySubagentStopWithHooks(ctx context.Context, hooks HookMiddleware, ev SubagentStopEvent) {
+	h.session.NotifySubagentStopWithHooks(ctx, hooks, ev)
 }
 
 // Transaction executes fn atomically on the session's SQLite runtime.

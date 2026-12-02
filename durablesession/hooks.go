@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -34,7 +35,173 @@ const (
 	PreToolDeny  PreToolDecision = "deny"
 )
 
-const defaultNotifyHookTimeout = 3 * time.Second
+const (
+	defaultNotifyHookTimeout = 3 * time.Second
+	notifyQueueCapacity      = 64
+	notifyCloseDrainTimeout  = 500 * time.Millisecond
+)
+
+type notifyJob struct {
+	phase         string
+	status        string
+	traceID       string
+	agentID       string
+	parentAgentID string
+	traceRec      *trace.Recorder
+	run           func(ctx context.Context) error
+}
+
+type notifyDispatcher struct {
+	mu      sync.Mutex
+	closed  bool
+	started bool
+	ch      chan notifyJob
+	stopCh  chan struct{}
+	done    chan struct{}
+	cancel  context.CancelFunc
+}
+
+func recordNotifyTrace(rec *trace.Recorder, ev trace.Event) {
+	if rec == nil {
+		return
+	}
+	if ev.AgentID == "" {
+		ev.AgentID = "root"
+	}
+	_ = rec.Record(ev)
+}
+
+func (d *notifyDispatcher) enqueue(job notifyJob) bool {
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		recordNotifyTrace(job.traceRec, trace.Event{
+			Kind:          "hook_notify_dropped",
+			Phase:         job.phase,
+			TraceID:       job.traceID,
+			AgentID:       job.agentID,
+			ParentAgentID: job.parentAgentID,
+			Disposition:   "dropped",
+			Status:        job.status,
+			ErrorKind:     "session_closed",
+		})
+		return false
+	}
+	if !d.started {
+		d.ch = make(chan notifyJob, notifyQueueCapacity)
+		d.stopCh = make(chan struct{})
+		d.done = make(chan struct{})
+		baseCtx, cancel := context.WithCancel(context.Background())
+		d.cancel = cancel
+		d.started = true
+		go d.loop(baseCtx)
+	}
+	ch := d.ch
+	select {
+	case ch <- job:
+		d.mu.Unlock()
+		return true
+	default:
+		d.mu.Unlock()
+		recordNotifyTrace(job.traceRec, trace.Event{
+			Kind:          "hook_notify_dropped",
+			Phase:         job.phase,
+			TraceID:       job.traceID,
+			AgentID:       job.agentID,
+			ParentAgentID: job.parentAgentID,
+			Disposition:   "dropped",
+			Status:        job.status,
+			ErrorKind:     "queue_full",
+		})
+		return false
+	}
+}
+
+func (d *notifyDispatcher) loop(baseCtx context.Context) {
+	defer close(d.done)
+	for {
+		select {
+		case job := <-d.ch:
+			d.execJob(baseCtx, job)
+		case <-d.stopCh:
+			for {
+				if baseCtx.Err() != nil {
+					return
+				}
+				select {
+				case job := <-d.ch:
+					d.execJob(baseCtx, job)
+				default:
+					return
+				}
+			}
+		}
+	}
+}
+
+func (d *notifyDispatcher) execJob(baseCtx context.Context, job notifyJob) {
+	ctx, cancel := context.WithTimeout(baseCtx, defaultNotifyHookTimeout)
+	defer cancel()
+	started := time.Now()
+	err := job.run(ctx)
+	dur := time.Since(started).Milliseconds()
+	if err != nil {
+		recordNotifyTrace(job.traceRec, trace.Event{
+			Kind:          "hook_degraded",
+			Phase:         job.phase,
+			TraceID:       job.traceID,
+			AgentID:       job.agentID,
+			ParentAgentID: job.parentAgentID,
+			Disposition:   string(FailOpen),
+			Status:        job.status,
+			DurationMS:    dur,
+			ErrorKind:     classifyHookError(err),
+		})
+		return
+	}
+	recordNotifyTrace(job.traceRec, trace.Event{
+		Kind:          "hook_run",
+		Phase:         job.phase,
+		TraceID:       job.traceID,
+		AgentID:       job.agentID,
+		ParentAgentID: job.parentAgentID,
+		Disposition:   "notified",
+		Status:        job.status,
+		DurationMS:    dur,
+	})
+}
+
+func (d *notifyDispatcher) close(drainTimeout time.Duration) {
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return
+	}
+	d.closed = true
+	if !d.started {
+		d.mu.Unlock()
+		return
+	}
+	close(d.stopCh)
+	cancel := d.cancel
+	done := d.done
+	d.mu.Unlock()
+
+	if drainTimeout <= 0 {
+		cancel()
+		return
+	}
+	timer := time.NewTimer(drainTimeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		cancel()
+	case <-timer.C:
+		// Bounded drain elapsed: cancel remaining/in-flight notifications and
+		// return promptly even if a custom hook ignores ctx.
+		cancel()
+	}
+}
 
 // SessionStartEvent is passed to HookMiddleware.SessionStart before the first user prompt.
 type SessionStartEvent struct {
@@ -402,7 +569,12 @@ func (s *Session) ensureSessionStartHook(ctx context.Context) error {
 	return nil
 }
 
-func (s *Session) unroutedUserPrompt(ctx context.Context) (sessionID, userEntryID, promptText string, ok bool, err error) {
+type unroutedPrompt struct {
+	EntryID string
+	Text    string
+}
+
+func (s *Session) unroutedUserPrompts(ctx context.Context) (sessionID string, prompts []unroutedPrompt, err error) {
 	err = s.rt.Transaction(ctx, func(tx *durable.Tx) error {
 		entries, state, err := readTranscript(tx.Document)
 		if err != nil {
@@ -411,14 +583,33 @@ func (s *Session) unroutedUserPrompt(ctx context.Context) (sessionID, userEntryI
 		if len(entries) == 0 {
 			return nil
 		}
-		last := entries[len(entries)-1]
-		// Only real user entries (never custom/tool/assistant entries) trigger BeforePrompt.
-		if last.Type != "message" || last.Message == nil || last.Message.Role != "user" {
+		// Collect the contiguous trailing batch of unrouted real user entries
+		// (covering QueueAll draining multiple Steer/FollowUp prompts in one commit).
+		var reversed []unroutedPrompt
+		for i := len(entries) - 1; i >= 0; i-- {
+			e := entries[i]
+			if e.Type != "message" || e.Message == nil || e.Message.Role != "user" {
+				break
+			}
+			if state.RoutedUserEntries[e.ID] {
+				break
+			}
+			var texts []string
+			for _, block := range e.Message.Content {
+				if block.Type == "text" && strings.TrimSpace(block.Text) != "" {
+					texts = append(texts, block.Text)
+				}
+			}
+			reversed = append(reversed, unroutedPrompt{
+				EntryID: e.ID,
+				Text:    strings.Join(texts, "\n"),
+			})
+		}
+		if len(reversed) == 0 {
 			return nil
 		}
-		if state.RoutedUserEntries[last.ID] {
-			return nil
-		}
+		slices.Reverse(reversed)
+		prompts = reversed
 		if state.SessionID == "" {
 			state.SessionID = rand.Text()
 			if err := tx.PutDocument(stateDocument, state); err != nil {
@@ -426,15 +617,6 @@ func (s *Session) unroutedUserPrompt(ctx context.Context) (sessionID, userEntryI
 			}
 		}
 		sessionID = state.SessionID
-		userEntryID = last.ID
-		var texts []string
-		for _, block := range last.Message.Content {
-			if block.Type == "text" && strings.TrimSpace(block.Text) != "" {
-				texts = append(texts, block.Text)
-			}
-		}
-		promptText = strings.Join(texts, "\n")
-		ok = true
 		return nil
 	})
 	if err == nil && sessionID != "" {
@@ -442,7 +624,7 @@ func (s *Session) unroutedUserPrompt(ctx context.Context) (sessionID, userEntryI
 		s.sessionID = sessionID
 		s.mu.Unlock()
 	}
-	return sessionID, userEntryID, promptText, ok, err
+	return sessionID, prompts, err
 }
 
 func (s *Session) readPreToolRecord(ctx context.Context, eventID string) (preToolRecord, bool, error) {
@@ -478,14 +660,9 @@ func (s *Session) evalPreToolUse(
 	schemaRaw json.RawMessage,
 	resolvedSchema *jsonschema.Resolved,
 ) (preToolRecord, error) {
-	hooks := s.currentHooks()
-	if hooks == nil {
-		return preToolRecord{
-			EventID:            eventID,
-			Decision:           PreToolAllow,
-			EffectiveArguments: bytes.Clone(rawArgs),
-		}, nil
-	}
+	// Always check any previously persisted PreToolUse decision BEFORE checking
+	// currentHooks() so reopening a session without hooks still enforces stored
+	// deny / overwriteArgs decisions on recovery.
 	if existing, found, err := s.readPreToolRecord(ctx, eventID); err != nil {
 		return preToolRecord{}, err
 	} else if found {
@@ -493,6 +670,14 @@ func (s *Session) evalPreToolUse(
 			existing.EffectiveArguments = bytes.Clone(rawArgs)
 		}
 		return existing, nil
+	}
+	hooks := s.currentHooks()
+	if hooks == nil {
+		return preToolRecord{
+			EventID:            eventID,
+			Decision:           PreToolAllow,
+			EffectiveArguments: bytes.Clone(rawArgs),
+		}, nil
 	}
 	sid, _, err := s.ensureSessionID(ctx)
 	if err != nil {
@@ -751,43 +936,37 @@ func (s *Session) notifyTurnEnd(genTaskID durable.TaskID, status, errMsg string)
 	if sid == "" {
 		sid = fmt.Sprintf("gen-%d", genTaskID)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), defaultNotifyHookTimeout)
-	defer cancel()
-	started := time.Now()
-	err := hooks.TurnEnd(ctx, TurnEndEvent{
+	traceID := s.TraceID()
+	ev := TurnEndEvent{
 		SessionID:    sid,
 		EventID:      fmt.Sprintf("%d:turn-end:%s", genTaskID, status),
 		GenerationID: genTaskID,
 		Status:       status,
 		Error:        errMsg,
 		CWD:          s.cwd,
-		TraceID:      s.TraceID(),
-	})
-	dur := time.Since(started).Milliseconds()
-	if err != nil {
-		s.recordHookTrace(trace.Event{
-			Kind:        "hook_degraded",
-			Phase:       "TurnEnd",
-			Disposition: string(FailOpen),
-			Status:      status,
-			DurationMS:  dur,
-			ErrorKind:   classifyHookError(err),
-		})
-		return
+		TraceID:      traceID,
 	}
-	s.recordHookTrace(trace.Event{
-		Kind:        "hook_run",
-		Phase:       "TurnEnd",
-		Disposition: "notified",
-		Status:      status,
-		DurationMS:  dur,
+	s.notify.enqueue(notifyJob{
+		phase:    "TurnEnd",
+		status:   status,
+		traceID:  traceID,
+		agentID:  "root",
+		traceRec: s.currentTrace(),
+		run: func(ctx context.Context) error {
+			return hooks.TurnEnd(ctx, ev)
+		},
 	})
 }
 
-// NotifySubagentStop delivers a bounded best-effort SubagentStop hook event after
-// the root database commits a subagent turn terminal backfill.
+// NotifySubagentStop enqueues a bounded best-effort SubagentStop hook event on
+// the session's async notification dispatcher without blocking callers.
 func (s *Session) NotifySubagentStop(ctx context.Context, ev SubagentStopEvent) {
-	hooks := s.currentHooks()
+	s.NotifySubagentStopWithHooks(ctx, s.currentHooks(), ev)
+}
+
+// NotifySubagentStopWithHooks enqueues a bounded best-effort SubagentStop hook
+// event targeting hooks on this session's async notification dispatcher.
+func (s *Session) NotifySubagentStopWithHooks(_ context.Context, hooks HookMiddleware, ev SubagentStopEvent) {
 	if hooks == nil {
 		return
 	}
@@ -803,34 +982,16 @@ func (s *Session) NotifySubagentStop(ctx context.Context, ev SubagentStopEvent) 
 	if ev.EventID == "" {
 		ev.EventID = fmt.Sprintf("%s:turn:%d:%s", ev.SubagentID, ev.Turn, ev.Status)
 	}
-	notifyCtx, cancel := context.WithTimeout(context.Background(), defaultNotifyHookTimeout)
-	defer cancel()
-	started := time.Now()
-	err := hooks.SubagentStop(notifyCtx, ev)
-	dur := time.Since(started).Milliseconds()
-	if err != nil {
-		s.recordHookTrace(trace.Event{
-			Kind:          "hook_degraded",
-			Phase:         "SubagentStop",
-			TraceID:       ev.TraceID,
-			AgentID:       ev.SubagentID,
-			ParentAgentID: ev.ParentAgentID,
-			Disposition:   string(FailOpen),
-			Status:        ev.Status,
-			DurationMS:    dur,
-			ErrorKind:     classifyHookError(err),
-		})
-		return
-	}
-	s.recordHookTrace(trace.Event{
-		Kind:          "hook_run",
-		Phase:         "SubagentStop",
-		TraceID:       ev.TraceID,
-		AgentID:       ev.SubagentID,
-		ParentAgentID: ev.ParentAgentID,
-		Disposition:   "notified",
-		Status:        ev.Status,
-		DurationMS:    dur,
+	s.notify.enqueue(notifyJob{
+		phase:         "SubagentStop",
+		status:        ev.Status,
+		traceID:       ev.TraceID,
+		agentID:       ev.SubagentID,
+		parentAgentID: ev.ParentAgentID,
+		traceRec:      s.currentTrace(),
+		run: func(ctx context.Context) error {
+			return hooks.SubagentStop(ctx, ev)
+		},
 	})
 }
 

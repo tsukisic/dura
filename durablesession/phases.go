@@ -85,51 +85,56 @@ func (s *Session) prepare(ctx context.Context, task *durable.TaskContext) error 
 		request.System = appendPromptSection(*start.SystemPrompt, sessionCtx)
 	}
 
-	var routedEntryID string
+	var routedEntryIDs []string
 	if hooks := s.currentHooks(); hooks != nil {
-		sid, userEntryID, promptText, hasUnrouted, err := s.unroutedUserPrompt(ctx)
+		sid, prompts, err := s.unroutedUserPrompts(ctx)
 		if err != nil {
 			s.releasePin()
 			return err
 		}
-		if hasUnrouted {
-			started := time.Now()
-			res, hookErr := hooks.BeforePrompt(ctx, BeforePromptEvent{
-				SessionID: sid,
-				EventID:   userEntryID,
-				Prompt:    promptText,
-				CWD:       s.cwd,
-				TraceID:   s.TraceID(),
-			})
-			dur := time.Since(started).Milliseconds()
-			if hookErr != nil {
-				if ctx.Err() != nil {
-					s.releasePin()
-					return ctx.Err()
-				}
-				s.recordHookTrace(trace.Event{
-					Kind:        "hook_degraded",
-					Phase:       "BeforePrompt",
-					Disposition: string(FailOpen),
-					Status:      "error",
-					DurationMS:  dur,
-					ErrorKind:   classifyHookError(hookErr),
+		if len(prompts) > 0 {
+			var contexts []string
+			for _, item := range prompts {
+				started := time.Now()
+				res, hookErr := hooks.BeforePrompt(ctx, BeforePromptEvent{
+					SessionID: sid,
+					EventID:   item.EntryID,
+					Prompt:    item.Text,
+					CWD:       s.cwd,
+					TraceID:   s.TraceID(),
 				})
-			} else {
-				request.PromptContext = strings.TrimSpace(res.AdditionalContext)
-				disp := "noop"
-				if request.PromptContext != "" {
-					disp = "injected"
+				dur := time.Since(started).Milliseconds()
+				if hookErr != nil {
+					if ctx.Err() != nil {
+						s.releasePin()
+						return ctx.Err()
+					}
+					s.recordHookTrace(trace.Event{
+						Kind:        "hook_degraded",
+						Phase:       "BeforePrompt",
+						Disposition: string(FailOpen),
+						Status:      "error",
+						DurationMS:  dur,
+						ErrorKind:   classifyHookError(hookErr),
+					})
+				} else {
+					trimmed := strings.TrimSpace(res.AdditionalContext)
+					disp := "noop"
+					if trimmed != "" {
+						contexts = append(contexts, trimmed)
+						disp = "injected"
+					}
+					s.recordHookTrace(trace.Event{
+						Kind:        "hook_run",
+						Phase:       "BeforePrompt",
+						Disposition: disp,
+						Status:      "ok",
+						DurationMS:  dur,
+					})
 				}
-				s.recordHookTrace(trace.Event{
-					Kind:        "hook_run",
-					Phase:       "BeforePrompt",
-					Disposition: disp,
-					Status:      "ok",
-					DurationMS:  dur,
-				})
+				routedEntryIDs = append(routedEntryIDs, item.EntryID)
 			}
-			routedEntryID = userEntryID
+			request.PromptContext = strings.Join(contexts, "\n\n")
 			if s.testHook != nil {
 				if err := s.testHook("prepare_after_before_prompt"); err != nil {
 					s.releasePin()
@@ -149,11 +154,13 @@ func (s *Session) prepare(ctx context.Context, task *durable.TaskContext) error 
 			aborted = true
 			return finishTask(tx, &state, context.Canceled.Error())
 		}
-		if routedEntryID != "" {
+		if len(routedEntryIDs) > 0 {
 			if state.RoutedUserEntries == nil {
 				state.RoutedUserEntries = make(map[string]bool)
 			}
-			state.RoutedUserEntries[routedEntryID] = true
+			for _, id := range routedEntryIDs {
+				state.RoutedUserEntries[id] = true
+			}
 			if err := tx.PutDocument(stateDocument, state); err != nil {
 				return err
 			}
@@ -608,16 +615,27 @@ func (s *Session) newRequest() requestState {
 	return s.newRequestWithID(rand.Text())
 }
 
-func (s *Session) newRequestWithID(id string) requestState {
-	// Called under mu to pin the current provider and tools.
+// buildRequestWithID constructs a request snapshot and candidate pin under mu
+// without installing s.pin yet (so callers can check dedup/ErrBusy first).
+func (s *Session) buildRequestWithID(id string) (requestState, *pinnedTools) {
 	system := appendPromptSection(s.system, s.sessionContext)
 	request := requestState{
 		ID: id, Model: s.model, System: system, Tools: s.specs,
-		ToolExecution:   s.controls.ToolExecution(),
-		ProviderVersion: providerVersion(s.provider), ProviderPinned: true,
+		ToolExecution:     s.controls.ToolExecution(),
+		ProviderVersion:   providerVersion(s.provider),
+		ProviderPinned:    true,
 		ModelRouteVersion: providercap.ModelRouteVersion(s.provider, s.model),
 	}
 	pin := &pinnedTools{requestID: request.ID, provider: s.provider, bindings: s.catalog, done: make(chan struct{})}
+	return request, pin
+}
+
+func (s *Session) newRequestWithID(id string) requestState {
+	// Called under mu to pin the current provider and tools.
+	request, pin := s.buildRequestWithID(id)
+	if s.pin != nil {
+		close(s.pin.done)
+	}
 	s.pin = pin
 	return request
 }

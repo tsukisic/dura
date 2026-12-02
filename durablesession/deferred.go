@@ -232,9 +232,49 @@ func (s *Session) runDeferredUntilIdle(ctx context.Context, id durable.TaskID) e
 		if !waitBg {
 			return nil
 		}
-		s.ensureBackgroundScheduler()
-		if _, err := watch.Next(ctx); err != nil {
-			return err
+		bg := s.ensureBackgroundScheduler()
+		if bg == nil {
+			return durable.ErrClosed
+		}
+		select {
+		case <-bg.done:
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if bg.err != nil {
+				return fmt.Errorf("background scheduler exited: %w", bg.err)
+			}
+			return errors.New("background scheduler exited unexpectedly")
+		default:
+		}
+		waitCtx, cancelWait := context.WithCancel(ctx)
+		stopWatch := make(chan struct{})
+		watcherDone := make(chan struct{})
+		go func() {
+			defer close(watcherDone)
+			select {
+			case <-bg.done:
+				cancelWait()
+			case <-stopWatch:
+			}
+		}()
+		_, nextErr := watch.Next(waitCtx)
+		close(stopWatch)
+		cancelWait()
+		<-watcherDone
+		if nextErr != nil {
+			select {
+			case <-bg.done:
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if bg.err != nil {
+					return fmt.Errorf("background scheduler exited: %w", bg.err)
+				}
+				return errors.New("background scheduler exited unexpectedly")
+			default:
+			}
+			return nextErr
 		}
 	}
 }

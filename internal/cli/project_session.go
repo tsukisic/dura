@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/gopi/hooks"
 	"github.com/tsukisic/gopi/mcpclient"
 	"github.com/tsukisic/gopi/orchestrate"
 	"github.com/tsukisic/gopi/resources"
@@ -152,25 +153,15 @@ func (h *toolHost) installExecution(ctx context.Context, res *resources.Resource
 	var prevMCP *mcpclient.Manager
 	if switchSession != nil && h.runtime != nil {
 		// Switching project directory invalidates any previous project's file journal handle
-		// and re-evaluates MCP servers and external hooks under the target project's trust boundary.
+		// and re-evaluates MCP servers under the target project's trust boundary.
+		// Hooks are built as a candidate and ONLY published after the switch commits.
 		h.runtime.resetJournal()
 		prevMCP = h.runtime.mcpManager
 		h.runtime.mcpManager = nil
 		h.runtime.mcpTools = nil
 		h.runtime.mcpDiscovered = false
-		h.runtime.hookAdapter = nil
-		h.runtime.hooksConfigured = false
 	}
-	if err := h.initRuntimeFromSettings(ctx, res, routes); err != nil {
-		if prevMCP != nil {
-			h.runtime.mcpManager = prevMCP
-			h.runtime.mcpTools = prevMCP.Tools()
-			h.runtime.mcpDiscovered = true
-		}
-		return err
-	}
-	tools, err := h.buildModeTools(ctx, res, routes)
-	if err != nil {
+	restorePrevMCP := func() {
 		if prevMCP != nil {
 			if h.runtime.mcpManager != nil {
 				_ = h.runtime.mcpManager.Close(context.Background())
@@ -179,13 +170,35 @@ func (h *toolHost) installExecution(ctx context.Context, res *resources.Resource
 			h.runtime.mcpTools = prevMCP.Tools()
 			h.runtime.mcpDiscovered = true
 		}
+	}
+	if err := h.initRuntimeFromSettings(ctx, res, routes); err != nil {
+		restorePrevMCP()
+		return err
+	}
+	needHooks := switchSession != nil || !h.runtime.hooksConfigured
+	var (
+		candidateHooks *hooks.CommandAdapter
+		hookDiags      []hooks.Diagnostic
+	)
+	if needHooks {
+		candidateHooks, hookDiags, err = h.buildCandidateHookAdapter(res)
+		if err != nil {
+			restorePrevMCP()
+			return err
+		}
+	}
+	tools, err := h.buildModeTools(ctx, res, routes)
+	if err != nil {
+		restorePrevMCP()
 		return err
 	}
 	settings, err := h.options.configuredPreferences(res)
 	if err != nil {
+		restorePrevMCP()
 		return err
 	}
 	if err := ctx.Err(); err != nil {
+		restorePrevMCP()
 		return err
 	}
 	c := h.commands
@@ -203,15 +216,11 @@ func (h *toolHost) installExecution(ctx context.Context, res *resources.Resource
 		drained, err = h.target.SetExecution(execution, system, tools)
 	}
 	if err != nil {
-		if prevMCP != nil {
-			if h.runtime.mcpManager != nil {
-				_ = h.runtime.mcpManager.Close(context.Background())
-			}
-			h.runtime.mcpManager = prevMCP
-			h.runtime.mcpTools = prevMCP.Tools()
-			h.runtime.mcpDiscovered = true
-		}
+		restorePrevMCP()
 		return err
+	}
+	if needHooks {
+		h.publishHooks(candidateHooks, hookDiags)
 	}
 	if prevMCP != nil {
 		go func(m *mcpclient.Manager, done <-chan struct{}) {

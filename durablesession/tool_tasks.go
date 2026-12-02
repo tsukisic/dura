@@ -121,20 +121,18 @@ func (s *Session) runToolTask(ctx context.Context, task *durable.TaskContext) er
 	}
 	if snapshot.Phase == toolCallPhase {
 		effectiveArgs := toolArguments(input.Call)
-		if s.currentHooks() != nil {
-			rec, err := s.evalPreToolUse(ctx, toolEntryID(input.Request, input.Index), block.ID, block.Name, effectiveArgs, declared.Spec.Parameters, binding.arguments)
-			if err != nil {
-				return err
-			}
-			if rec.Decision == PreToolDeny {
-				return s.failToolTaskMeta(ctx, task, input, rec.Reason, toolExecMeta{EffectiveArgs: effectiveArgs, PreToolDenied: true})
-			}
-			point.PreToolDecision = rec.Decision
-			point.PreToolOrigSummary = rec.OrigArgsSummary
-			if len(rec.EffectiveArguments) > 0 {
-				effectiveArgs = rec.EffectiveArguments
-				point.EffectiveArguments = effectiveArgs
-			}
+		rec, err := s.evalPreToolUse(ctx, toolEntryID(input.Request, input.Index), block.ID, block.Name, effectiveArgs, declared.Spec.Parameters, binding.arguments)
+		if err != nil {
+			return err
+		}
+		if rec.Decision == PreToolDeny {
+			return s.failToolTaskMeta(ctx, task, input, rec.Reason, toolExecMeta{EffectiveArgs: effectiveArgs, PreToolDenied: true})
+		}
+		point.PreToolDecision = rec.Decision
+		point.PreToolOrigSummary = rec.OrigArgsSummary
+		if len(rec.EffectiveArguments) > 0 {
+			effectiveArgs = rec.EffectiveArguments
+			point.EffectiveArguments = effectiveArgs
 		}
 		if err := validateToolJSON(binding.arguments, effectiveArgs); err != nil {
 			return s.failToolTask(ctx, task, input, fmt.Sprintf("invalid tool arguments: %v", err))
@@ -176,6 +174,9 @@ func (s *Session) runToolTask(ctx context.Context, task *durable.TaskContext) er
 		return submit(ctx, submission)
 	}
 	execCtx := agent.WithToolIdentity(s.identityContext(ctx), block.ID, point.IntentID)
+	if s.hasSubagentDriver {
+		execCtx = withSubagentHost(execCtx, s.SubagentHost())
+	}
 	execution, err := callDurableTool(execCtx, binding.tool.(durabletool.DurableTool).ExecuteDurable, invocation)
 	admission.Lock()
 	accepting = false

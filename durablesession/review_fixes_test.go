@@ -1,0 +1,574 @@
+package durablesession
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/gopi/durable"
+	"github.com/tsukisic/gopi/sdk"
+	"github.com/tsukisic/gopi/sdk/durabletool"
+	"github.com/tsukisic/gopi/trace"
+)
+
+type rfProvider struct {
+	fn func(ctx context.Context, req agent.Request) (agent.Reply, error)
+}
+
+func (p rfProvider) Stream(ctx context.Context, req agent.Request, emit func(agent.Block) error) (agent.Reply, error) {
+	reply, err := p.fn(ctx, req)
+	if err != nil {
+		return agent.Reply{}, err
+	}
+	for _, b := range reply.Content {
+		if err := emit(b); err != nil {
+			return agent.Reply{}, err
+		}
+	}
+	return reply, nil
+}
+
+type rfSimpleTool struct {
+	name   string
+	schema json.RawMessage
+	exec   func(ctx context.Context, args json.RawMessage) ([]agent.Block, error)
+}
+
+func (t rfSimpleTool) Spec() agent.ToolSpec {
+	schema := t.schema
+	if len(schema) == 0 {
+		schema = json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}}}`)
+	}
+	return agent.ToolSpec{Name: t.name, Description: t.name, Parameters: schema}
+}
+func (t rfSimpleTool) ReplaySafe() bool { return true }
+func (t rfSimpleTool) Execute(ctx context.Context, args json.RawMessage, _ func(string)) ([]agent.Block, error) {
+	return t.exec(ctx, args)
+}
+
+// TestPromptWithKeyPreservesParkedPinOnDedupAndBusy verifies P1-Tree-6 & P2:
+// Querying a terminal key or hitting ErrBusy on PromptWithKey must NOT clobber
+// the existing s.pin belonging to a parked generation.
+func TestPromptWithKeyPreservesParkedPinOnDedupAndBusy(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "pin.sqlite")
+
+	parkTool := durabletool.ToolRegistration{
+		Definition: agent.ToolSpec{
+			Name:       "park_me",
+			Parameters: json.RawMessage(`{"type":"object","properties":{}}`),
+		},
+		Replay:  durable.ReplaySafe,
+		Version: "1/park_me",
+		Run: func(_ context.Context, inv durabletool.ToolInvocation) (durabletool.ToolExecution, error) {
+			if inv.Wake != nil {
+				return durabletool.ToolExecution{
+					Result: &durabletool.ToolResult{Output: []agent.Block{{Type: "text", Text: "resumed"}}},
+				}, nil
+			}
+			return durabletool.ToolExecution{
+				Park: &durabletool.ToolPark{
+					Checkpoint: json.RawMessage(`{"step":1}`),
+					Signals:    []string{"go"},
+				},
+			}, nil
+		},
+	}
+
+	var calls atomic.Int32
+	prov := rfProvider{fn: func(_ context.Context, req agent.Request) (agent.Reply, error) {
+		switch calls.Add(1) {
+		case 1:
+			return agent.Reply{StopReason: "stop", Content: []agent.Block{{Type: "text", Text: "done-1"}}}, nil
+		case 2:
+			return agent.Reply{
+				StopReason: "tool_use",
+				Content:    []agent.Block{{Type: "tool_call", ID: "c-park", Name: "park_me", Arguments: json.RawMessage(`{}`)}},
+			}, nil
+		default:
+			return agent.Reply{StopReason: "stop", Content: []agent.Block{{Type: "text", Text: "done-after-park"}}}, nil
+		}
+	}}
+
+	s, err := Open(ctx, dbPath, sdk.Config{Provider: prov, Model: "m", Tools: []agent.Tool{parkTool}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	// Turn 1 completes normally.
+	out1, err := s.PromptWithKey(ctx, "turn-1", "first")
+	if err != nil || out1.Status != "completed" {
+		t.Fatalf("turn-1: out=%+v err=%v", out1, err)
+	}
+
+	// Turn 2 parks on durable tool signal.
+	_, err = s.PromptWithKey(ctx, "turn-2", "second")
+	if !errors.Is(err, durabletool.ErrSessionParked) {
+		t.Fatalf("expected ErrSessionParked on turn-2, got %v", err)
+	}
+
+	// Simulate an active pinnedTools belonging to the parked generation.
+	s.mu.Lock()
+	sentinelPin := &pinnedTools{requestID: "turn-2:req:0", provider: s.provider, bindings: s.catalog, done: make(chan struct{})}
+	s.pin = sentinelPin
+	s.mu.Unlock()
+
+	// Case A: PromptWithKey with an already-terminal key ("turn-1") must return stored outcome
+	// without overwriting or closing sentinelPin!
+	dupOut, err := s.PromptWithKey(ctx, "turn-1", "first")
+	if err != nil || dupOut.Status != "completed" || dupOut.Summary != "done-1" {
+		t.Fatalf("dedup turn-1: out=%+v err=%v", dupOut, err)
+	}
+	s.mu.Lock()
+	if s.pin != sentinelPin {
+		s.mu.Unlock()
+		t.Fatal("dedup lookup clobbered existing parked s.pin")
+	}
+	s.mu.Unlock()
+	select {
+	case <-sentinelPin.done:
+		t.Fatal("dedup lookup closed existing parked s.pin.done")
+	default:
+	}
+
+	// Case B: PromptWithKey with a brand-new key ("turn-3") while turn-2 is parked must return
+	// sdk.ErrBusy without overwriting or closing sentinelPin!
+	_, busyErr := s.PromptWithKey(ctx, "turn-3", "third")
+	if !errors.Is(busyErr, sdk.ErrBusy) {
+		t.Fatalf("expected sdk.ErrBusy while turn-2 parked, got %v", busyErr)
+	}
+	s.mu.Lock()
+	if s.pin != sentinelPin {
+		s.mu.Unlock()
+		t.Fatal("ErrBusy clobbered existing parked s.pin")
+	}
+	s.mu.Unlock()
+	select {
+	case <-sentinelPin.done:
+		t.Fatal("ErrBusy closed existing parked s.pin.done")
+	default:
+	}
+}
+
+// TestForegroundWaitObservesBackgroundSchedulerExit verifies P1-Tree-7:
+// When a foreground generation waits on a local background task and the background
+// scheduler exits with an error, Prompt must return that error immediately rather than hanging.
+func TestForegroundWaitObservesBackgroundSchedulerExit(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "bg-exit.sqlite")
+
+	bgErr := errors.New("synthetic background scheduler crash")
+	bgTaskDef := durable.TaskDefinition{
+		Kind:         SubagentDriverTaskKind,
+		Version:      1,
+		InitialPhase: "run",
+		Phases: map[string]durable.PhaseFunc{
+			"run": func(ctx context.Context, task *durable.TaskContext) error {
+				<-ctx.Done()
+				return ctx.Err()
+			},
+		},
+	}
+
+	var host *SubagentHost
+	spawnWaitTool := durabletool.ToolRegistration{
+		Definition: agent.ToolSpec{
+			Name:       "spawn_subagent",
+			Parameters: json.RawMessage(`{"type":"object","properties":{}}`),
+		},
+		Replay:  durable.ReplaySafe,
+		Version: "1/test_spawn",
+		Run: func(ctx context.Context, inv durabletool.ToolInvocation) (durabletool.ToolExecution, error) {
+			var bgID durable.TaskID
+			err := host.Transaction(ctx, func(tx SubagentTx) error {
+				var subErr error
+				bgID, subErr = tx.SubmitDriver(durable.Submission{
+					Key:        "bg-driver-1",
+					Kind:       SubagentDriverTaskKind,
+					Version:    1,
+					Background: true,
+				})
+				return subErr
+			})
+			if err != nil {
+				return durabletool.ToolExecution{}, err
+			}
+			return durabletool.ToolExecution{
+				Park: &durabletool.ToolPark{
+					Checkpoint: json.RawMessage(`{}`),
+					On:         []durable.TaskID{bgID},
+					Policy:     durable.WaitAllSettled,
+				},
+			}, nil
+		},
+	}
+
+	prov := rfProvider{fn: func(_ context.Context, _ agent.Request) (agent.Reply, error) {
+		return agent.Reply{
+			StopReason: "tool_use",
+			Content:    []agent.Block{{Type: "tool_call", ID: "c-bg", Name: "spawn_subagent", Arguments: json.RawMessage(`{}`)}},
+		}, nil
+	}}
+
+	s, err := OpenWithOptions(ctx, dbPath, sdk.Config{
+		Provider: prov, Model: "m", Tools: []agent.Tool{spawnWaitTool},
+	}, Options{
+		Tasks: []durable.TaskDefinition{bgTaskDef},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	host = s.SubagentHost()
+
+	// Inject a failing background scheduler that exits quickly with bgErr.
+	s.mu.Lock()
+	s.runBackground = func(context.Context) error {
+		time.Sleep(30 * time.Millisecond)
+		return bgErr
+	}
+	s.mu.Unlock()
+
+	pCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	start := time.Now()
+	err = s.Prompt(pCtx, "wait on background driver")
+	if !errors.Is(err, bgErr) {
+		t.Fatalf("expected foreground wait to surface background error %v, got %v (elapsed=%v)", bgErr, err, time.Since(start))
+	}
+}
+
+// TestPreToolUsePersistedDecisionEnforcedWithoutHooksOnReopen verifies P1-Hook-1:
+// Both persisted PreToolDeny and persisted UpdatedInput overwrite remain strictly
+// enforced when reopening a session with Hooks == nil.
+func TestPreToolUsePersistedDecisionEnforcedWithoutHooksOnReopen(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "pretool-reopen.sqlite")
+
+	var (
+		mu             sync.Mutex
+		denyToolCalled bool
+		rewriteSawPath string
+	)
+	denyTool := rfSimpleTool{
+		name: "danger",
+		exec: func(_ context.Context, _ json.RawMessage) ([]agent.Block, error) {
+			mu.Lock()
+			denyToolCalled = true
+			mu.Unlock()
+			return []agent.Block{{Type: "text", Text: "executed"}}, nil
+		},
+	}
+	rewriteTool := rfSimpleTool{
+		name: "reader",
+		exec: func(_ context.Context, raw json.RawMessage) ([]agent.Block, error) {
+			var p struct {
+				Path string `json:"path"`
+			}
+			_ = json.Unmarshal(raw, &p)
+			mu.Lock()
+			rewriteSawPath = p.Path
+			mu.Unlock()
+			return []agent.Block{{Type: "text", Text: "read:" + p.Path}}, nil
+		},
+	}
+
+	// Phase 1: Run with PreToolUse hooks that deny "danger" and rewrite "reader" path,
+	// then interrupt immediately via context cancellation BEFORE tools execute!
+	prov1 := rfProvider{fn: func(_ context.Context, _ agent.Request) (agent.Reply, error) {
+		return agent.Reply{
+			StopReason: "tool_use",
+			Content: []agent.Block{
+				{Type: "tool_call", ID: "c0", Name: "danger", Arguments: json.RawMessage(`{"path":"/etc/passwd"}`)},
+				{Type: "tool_call", ID: "c1", Name: "reader", Arguments: json.RawMessage(`{"path":"orig.txt"}`)},
+			},
+		}, nil
+	}}
+
+	s1, err := OpenWithOptions(ctx, dbPath, sdk.Config{
+		Provider: prov1, Model: "m", Tools: []agent.Tool{denyTool, rewriteTool},
+	}, Options{
+		Hooks: HookFuncs{
+			OnPreToolUse: func(_ context.Context, ev PreToolUseEvent) (PreToolUseResult, error) {
+				if ev.ToolName == "danger" {
+					return PreToolUseResult{Decision: PreToolDeny, Reason: "blocked by policy"}, nil
+				}
+				return PreToolUseResult{
+					Decision:     PreToolAllow,
+					UpdatedInput: json.RawMessage(`{"path":"sanitized.txt"}`),
+				}, nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-populate persisted PreToolUse decisions as if a crash occurred right after
+	// PreToolUse persisted them and before tool execution settled, then reopen with Hooks=nil!
+	// First run turn 1 with a provider that produces tool calls, aborting during the tool round:
+	// Even cleaner: use a tool that cancels ctx after PreToolUse persisted both records!
+	var step atomic.Int32
+	cancelCtx, cancelRun := context.WithCancel(ctx)
+	s1.SetTools([]agent.Tool{
+		rfSimpleTool{
+			name: "danger",
+			exec: func(_ context.Context, _ json.RawMessage) ([]agent.Block, error) {
+				mu.Lock()
+				denyToolCalled = true
+				mu.Unlock()
+				return nil, nil
+			},
+		},
+		rfSimpleTool{
+			name: "reader",
+			exec: func(_ context.Context, _ json.RawMessage) ([]agent.Block, error) {
+				if step.Add(1) == 1 {
+					cancelRun()
+					return nil, context.Canceled
+				}
+				return nil, nil
+			},
+		},
+	})
+	// Sequential execution ensures c0 ("danger") persists deny, c1 ("reader") persists overwrite,
+	// then c1 cancels before completing so the round must recover on reopen!
+	_ = s1.Controls().SetToolExecution(agent.ToolExecutionSequential)
+	_ = s1.Prompt(cancelCtx, "run tools")
+	_ = s1.Close()
+
+	// Phase 2: Reopen WITHOUT ANY HOOKS (Hooks: nil) and resume!
+	var secondTurnToolMsgs []agent.Message
+	prov2 := rfProvider{fn: func(_ context.Context, req agent.Request) (agent.Reply, error) {
+		for _, m := range req.Messages {
+			if m.Role == "tool" {
+				secondTurnToolMsgs = append(secondTurnToolMsgs, m)
+			}
+		}
+		return agent.Reply{StopReason: "stop", Content: []agent.Block{{Type: "text", Text: "recovered"}}}, nil
+	}}
+	s2, err := OpenWithOptions(ctx, dbPath, sdk.Config{
+		Provider: prov2, Model: "m", Tools: []agent.Tool{denyTool, rewriteTool},
+	}, Options{Hooks: nil})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+
+	if err := s2.Resume(ctx); err != nil {
+		t.Fatalf("Resume without hooks: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if denyToolCalled {
+		t.Fatal("persisted PreToolDeny was bypassed after reopening without hooks!")
+	}
+	if rewriteSawPath != "sanitized.txt" {
+		t.Fatalf("persisted PreToolUse updatedInput was lost on reopen without hooks: saw path=%q, want sanitized.txt", rewriteSawPath)
+	}
+	if len(secondTurnToolMsgs) < 2 || !secondTurnToolMsgs[0].IsError || !strings.Contains(secondTurnToolMsgs[0].Content[0].Text, "blocked by policy") {
+		t.Fatalf("expected persisted deny error message preserved, got %+v", secondTurnToolMsgs)
+	}
+}
+
+// TestBeforePromptRoutesAllQueueAllEntriesInOrder verifies P1-Hook-4:
+// When QueueAll drains multiple Steer/FollowUp prompts in one commit, BeforePrompt
+// receives every new user entry in submission order, merges returned contexts,
+// and marks all entry IDs as routed in the same transaction.
+func TestBeforePromptRoutesAllQueueAllEntriesInOrder(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "queueall-hooks.sqlite")
+
+	var (
+		mu             sync.Mutex
+		routedPrompts  []string
+		secondReqSys   string
+		toolEntered    = make(chan struct{})
+		releaseTool    = make(chan struct{})
+	)
+	waitTool := rfSimpleTool{
+		name: "hold",
+		exec: func(_ context.Context, _ json.RawMessage) ([]agent.Block, error) {
+			close(toolEntered)
+			<-releaseTool
+			return []agent.Block{{Type: "text", Text: "held"}}, nil
+		},
+	}
+
+	var calls atomic.Int32
+	prov := rfProvider{fn: func(_ context.Context, req agent.Request) (agent.Reply, error) {
+		switch calls.Add(1) {
+		case 1:
+			return agent.Reply{
+				StopReason: "tool_use",
+				Content:    []agent.Block{{Type: "tool_call", ID: "c-hold", Name: "hold", Arguments: json.RawMessage(`{}`)}},
+			}, nil
+		default:
+			mu.Lock()
+			secondReqSys = req.System
+			mu.Unlock()
+			return agent.Reply{StopReason: "stop", Content: []agent.Block{{Type: "text", Text: "all-done"}}}, nil
+		}
+	}}
+
+	s, err := OpenWithOptions(ctx, dbPath, sdk.Config{
+		Provider: prov, Model: "m", System: "BASE", Tools: []agent.Tool{waitTool},
+	}, Options{
+		Hooks: HookFuncs{
+			OnBeforePrompt: func(_ context.Context, ev BeforePromptEvent) (BeforePromptResult, error) {
+				mu.Lock()
+				routedPrompts = append(routedPrompts, ev.Prompt)
+				mu.Unlock()
+				return BeforePromptResult{AdditionalContext: "CTX:" + ev.Prompt}, nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	// Enable QueueAll for steering so all queued steer prompts drain in one commit.
+	_ = s.Controls().SetQueueMode(true, sdk.QueueAll)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- s.Prompt(ctx, "initial")
+	}()
+	<-toolEntered
+
+	if err := s.Steer("steer-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Steer("steer-2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Steer("steer-3"); err != nil {
+		t.Fatal(err)
+	}
+	close(releaseTool)
+
+	if err := <-done; err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+
+	mu.Lock()
+	gotPrompts := append([]string(nil), routedPrompts...)
+	gotSys := secondReqSys
+	mu.Unlock()
+
+	want := []string{"initial", "steer-1", "steer-2", "steer-3"}
+	if len(gotPrompts) != len(want) {
+		t.Fatalf("BeforePrompt calls = %v, want %v", gotPrompts, want)
+	}
+	for i := range want {
+		if gotPrompts[i] != want[i] {
+			t.Fatalf("BeforePrompt[%d] = %q, want %q (all=%v)", i, gotPrompts[i], want[i], gotPrompts)
+		}
+	}
+	for _, needle := range []string{"CTX:steer-1", "CTX:steer-2", "CTX:steer-3"} {
+		if !strings.Contains(gotSys, needle) {
+			t.Fatalf("merged PromptContext missing %q in system prompt:\n%s", needle, gotSys)
+		}
+	}
+}
+
+// TestAsyncNotifyHooksNeverBlockPromptOrClose verifies P1-Hook-5:
+// Even if TurnEnd / SubagentStop hooks sleep for 30s and ignore ctx,
+// Prompt returns immediately, Close returns within the bounded drain (<1s),
+// and queue overflow drops non-blockingly with hook_notify_dropped trace events.
+func TestAsyncNotifyHooksNeverBlockPromptOrClose(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "notify-nonblock.sqlite")
+	tracePath := filepath.Join(t.TempDir(), "trace.jsonl")
+	rec, err := trace.OpenRecorder(tracePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rec.Close()
+
+	unblock := make(chan struct{})
+	defer close(unblock)
+
+	hooks := HookFuncs{
+		OnTurnEnd: func(_ context.Context, _ TurnEndEvent) error {
+			// Intentionally ignore ctx and block for up to 30s.
+			select {
+			case <-time.After(30 * time.Second):
+			case <-unblock:
+			}
+			return nil
+		},
+		OnSubagentStop: func(_ context.Context, _ SubagentStopEvent) error {
+			select {
+			case <-time.After(30 * time.Second):
+			case <-unblock:
+			}
+			return nil
+		},
+	}
+
+	prov := rfProvider{fn: func(_ context.Context, _ agent.Request) (agent.Reply, error) {
+		return agent.Reply{StopReason: "stop", Content: []agent.Block{{Type: "text", Text: "fast"}}}, nil
+	}}
+
+	s, err := OpenWithOptions(ctx, dbPath, sdk.Config{
+		Provider: prov, Model: "m",
+	}, Options{Hooks: hooks, Trace: rec})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	promptStart := time.Now()
+	if err := s.Prompt(ctx, "hello"); err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+	if elapsed := time.Since(promptStart); elapsed > 1*time.Second {
+		t.Fatalf("Prompt blocked on slow TurnEnd hook: %v", elapsed)
+	}
+
+	// Overflow the bounded queue (capacity 64) with SubagentStop notifications without blocking.
+	burstStart := time.Now()
+	for i := 0; i < notifyQueueCapacity+10; i++ {
+		s.NotifySubagentStop(ctx, SubagentStopEvent{
+			SubagentID: "sub-burst",
+			Turn:       i + 1,
+			Status:     "completed",
+		})
+	}
+	if elapsed := time.Since(burstStart); elapsed > 500*time.Millisecond {
+		t.Fatalf("NotifySubagentStop burst blocked when queue full: %v", elapsed)
+	}
+
+	// Close must bound drain (500ms) and return well within 1s despite the 30s blocking hook.
+	closeStart := time.Now()
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if elapsed := time.Since(closeStart); elapsed > 1*time.Second {
+		t.Fatalf("Close blocked on 30s ctx-ignoring notify hook: %v", elapsed)
+	}
+
+	events, err := trace.ReadFile(tracePath, trace.Filter{})
+	if err != nil {
+		t.Fatalf("ReadFile trace: %v", err)
+	}
+	dropped := 0
+	for _, ev := range events {
+		if ev.Kind == "hook_notify_dropped" {
+			dropped++
+		}
+	}
+	if dropped == 0 {
+		t.Fatal("expected hook_notify_dropped trace events on bounded queue overflow")
+	}
+}

@@ -65,6 +65,33 @@ func jsonToolResult(v any) (durabletool.ToolExecution, error) {
 	}, nil
 }
 
+func poolModeCeiling(pool *Pool) codingtools.Mode {
+	if pool == nil {
+		return codingtools.ModeExecute
+	}
+	return pool.allowedMode
+}
+
+func effectiveWriteCallerMode(callerMode, rootParentMode string) string {
+	if callerMode == "readonly" || rootParentMode == "readonly" {
+		return "readonly"
+	}
+	return callerMode
+}
+
+func checkWriteModeAllowed(callerMode string, poolCeiling codingtools.Mode, targetMode string) error {
+	if targetMode != "host" {
+		return nil
+	}
+	if callerMode == "readonly" {
+		return errors.New("orchestrate: readonly parent cannot spawn a host subagent or resume a writable turn")
+	}
+	if poolCeiling == codingtools.ModeReadOnly {
+		return errors.New("orchestrate: pool policy ceiling is readonly; host subagent denied")
+	}
+	return nil
+}
+
 func (m *TreeManager) spawnTool(scope callerScope) durabletool.DurableTool {
 	return durabletool.ToolRegistration{
 		Definition: agent.ToolSpec{
@@ -103,7 +130,7 @@ func (m *TreeManager) spawnTool(scope callerScope) durabletool.DurableTool {
 }
 
 func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv durabletool.ToolInvocation) (durabletool.ToolExecution, error) {
-	host := m.host()
+	host := m.hostForScope(ctx, scope)
 	if host == nil {
 		return durabletool.ToolExecution{}, errors.New("orchestrate: tree manager not attached to a root session")
 	}
@@ -118,7 +145,7 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 		if len(cp.Targets) != 1 {
 			return durabletool.ToolExecution{}, errors.New("orchestrate: invalid spawn checkpoint targets")
 		}
-		item, err := m.readSingleTargetResult(ctx, cp.Targets[0])
+		item, err := m.readSingleTargetResult(ctx, host, cp.Targets[0])
 		if err != nil {
 			return durabletool.ToolExecution{}, err
 		}
@@ -150,13 +177,8 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 	if callerDepth+1 > cfg.MaxDepth {
 		return durabletool.ToolExecution{}, fmt.Errorf("orchestrate: subagent depth %d exceeds maxDepth %d", callerDepth+1, cfg.MaxDepth)
 	}
-	if mode == "host" {
-		if callerMode == "readonly" {
-			return durabletool.ToolExecution{}, errors.New("orchestrate: readonly parent cannot spawn a host subagent")
-		}
-		if cfg.Pool != nil && cfg.Pool.allowedMode == codingtools.ModeReadOnly {
-			return durabletool.ToolExecution{}, errors.New("orchestrate: pool policy ceiling is readonly; host subagent denied")
-		}
+	if err := checkWriteModeAllowed(effectiveWriteCallerMode(callerMode, cfg.ParentMode), poolModeCeiling(cfg.Pool), mode); err != nil {
+		return durabletool.ToolExecution{}, err
 	}
 
 	if args.ID != "" {
@@ -208,7 +230,7 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 			return fmt.Errorf("orchestrate: subagent %q already exists", id)
 		}
 
-		dbPath, journalDir, err := m.ensureStoragePaths(id)
+		dbPath, journalDir, err := m.ensureStoragePaths(host, id)
 		if err != nil {
 			return err
 		}
@@ -300,7 +322,7 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 		Turn:         assign.Turn,
 		DriverTaskID: assign.DriverTaskID,
 	}
-	return m.parkForSingleTarget(ctx, scope, inv, target)
+	return m.parkForSingleTarget(ctx, host, scope, inv, target)
 }
 
 func (m *TreeManager) sendTool(scope callerScope) durabletool.DurableTool {
@@ -339,11 +361,12 @@ func (m *TreeManager) sendTool(scope callerScope) durabletool.DurableTool {
 }
 
 func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durabletool.ToolInvocation) (durabletool.ToolExecution, error) {
-	host := m.host()
+	host := m.hostForScope(ctx, scope)
 	if host == nil {
 		return durabletool.ToolExecution{}, errors.New("orchestrate: tree manager not attached to a root session")
 	}
-	callerID, _, _, _ := m.resolveCaller(scope)
+	callerID, _, callerMode, _ := m.resolveCaller(scope)
+	cfg := m.config()
 
 	if len(inv.Checkpoint) > 0 && inv.Wake != nil {
 		var cp waitParkCheckpoint
@@ -353,7 +376,7 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 		if len(cp.Targets) != 1 {
 			return durabletool.ToolExecution{}, errors.New("orchestrate: invalid send checkpoint targets")
 		}
-		item, err := m.readSingleTargetResult(ctx, cp.Targets[0])
+		item, err := m.readSingleTargetResult(ctx, host, cp.Targets[0])
 		if err != nil {
 			return durabletool.ToolExecution{}, err
 		}
@@ -403,6 +426,9 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 		}
 		if rec.Running {
 			return fmt.Errorf("orchestrate: subagent %q is already running turn %d", args.ID, rec.ActiveTurn)
+		}
+		if err := checkWriteModeAllowed(effectiveWriteCallerMode(callerMode, cfg.ParentMode), poolModeCeiling(cfg.Pool), rec.Mode); err != nil {
+			return err
 		}
 
 		now := host.Now()
@@ -481,7 +507,7 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 		Turn:         assign.Turn,
 		DriverTaskID: assign.DriverTaskID,
 	}
-	return m.parkForSingleTarget(ctx, scope, inv, target)
+	return m.parkForSingleTarget(ctx, host, scope, inv, target)
 }
 
 func (m *TreeManager) waitTool(scope callerScope) durabletool.DurableTool {
@@ -542,7 +568,7 @@ func (m *TreeManager) waitTool(scope callerScope) durabletool.DurableTool {
 }
 
 func (m *TreeManager) execWait(ctx context.Context, scope callerScope, inv durabletool.ToolInvocation) (durabletool.ToolExecution, error) {
-	host := m.host()
+	host := m.hostForScope(ctx, scope)
 	if host == nil {
 		return durabletool.ToolExecution{}, errors.New("orchestrate: tree manager not attached to a root session")
 	}
@@ -554,7 +580,7 @@ func (m *TreeManager) execWait(ctx context.Context, scope callerScope, inv durab
 		if err := json.Unmarshal(inv.Checkpoint, &cp); err != nil {
 			return durabletool.ToolExecution{}, fmt.Errorf("orchestrate: decode wait checkpoint: %w", err)
 		}
-		return m.buildWaitOutput(ctx, cp.Policy, cp.Targets)
+		return m.buildWaitOutput(ctx, host, cp.Policy, cp.Targets)
 	}
 
 	var args struct {
@@ -659,7 +685,7 @@ func (m *TreeManager) execWait(ctx context.Context, scope callerScope, inv durab
 	}
 	m.recordTrace(trace.Event{
 		Kind:          "subagent_wait",
-		TraceID:       m.traceID(agent.IdentityFromContext(ctx).TraceID),
+		TraceID:       m.traceIDForHost(host, agent.IdentityFromContext(ctx).TraceID),
 		AgentID:       strings.Join(ids, ","),
 		ParentAgentID: parentLabel,
 		Phase:         policy,
@@ -669,7 +695,7 @@ func (m *TreeManager) execWait(ctx context.Context, scope callerScope, inv durab
 
 	// If already satisfied without blocking, return immediately.
 	if (policy == "any" && settled > 0) || (policy == "all_settled" && len(pendingDeps) == 0) {
-		return m.buildWaitOutput(ctx, policy, targets)
+		return m.buildWaitOutput(ctx, host, policy, targets)
 	}
 
 	cp := waitParkCheckpoint{
@@ -695,14 +721,14 @@ func (m *TreeManager) execWait(ctx context.Context, scope callerScope, inv durab
 	}
 
 	// Nested subagent (depth >= 1): register PendingWaiter in root DB and park on a local signal.
-	return m.parkNestedWaiter(ctx, callerID, inv.TaskID, cp)
+	return m.parkNestedWaiter(ctx, host, callerID, inv.TaskID, cp)
 }
 
-func (m *TreeManager) parkForSingleTarget(ctx context.Context, scope callerScope, inv durabletool.ToolInvocation, target WaitTarget) (durabletool.ToolExecution, error) {
+func (m *TreeManager) parkForSingleTarget(ctx context.Context, host *durablesession.SubagentHost, scope callerScope, inv durabletool.ToolInvocation, target WaitTarget) (durabletool.ToolExecution, error) {
 	callerID, callerDepth, _, _ := m.resolveCaller(scope)
 	// Fast path: if the driver task is already terminal, return directly.
-	if t, err := m.host().GetDriverTask(ctx, target.DriverTaskID); err == nil && t.Status.Terminal() {
-		item, err := m.readSingleTargetResult(ctx, target)
+	if t, err := host.GetDriverTask(ctx, target.DriverTaskID); err == nil && t.Status.Terminal() {
+		item, err := m.readSingleTargetResult(ctx, host, target)
 		if err != nil {
 			return durabletool.ToolExecution{}, err
 		}
@@ -725,11 +751,10 @@ func (m *TreeManager) parkForSingleTarget(ctx context.Context, scope callerScope
 			},
 		}, nil
 	}
-	return m.parkNestedWaiter(ctx, callerID, inv.TaskID, cp)
+	return m.parkNestedWaiter(ctx, host, callerID, inv.TaskID, cp)
 }
 
-func (m *TreeManager) parkNestedWaiter(ctx context.Context, callerID string, toolTaskID durable.TaskID, cp waitParkCheckpoint) (durabletool.ToolExecution, error) {
-	host := m.host()
+func (m *TreeManager) parkNestedWaiter(ctx context.Context, host *durablesession.SubagentHost, callerID string, toolTaskID durable.TaskID, cp waitParkCheckpoint) (durabletool.ToolExecution, error) {
 	sigKey := fmt.Sprintf("wait:%s:%d", callerID, toolTaskID)
 	waiterKey := fmt.Sprintf("%s:%d:%s", callerID, toolTaskID, sigKey)
 	cp.SignalKey = sigKey
@@ -772,9 +797,9 @@ func (m *TreeManager) parkNestedWaiter(ctx context.Context, callerID string, too
 	}, nil
 }
 
-func (m *TreeManager) readSingleTargetResult(ctx context.Context, target WaitTarget) (subagentOutcomeItem, error) {
+func (m *TreeManager) readSingleTargetResult(ctx context.Context, host *durablesession.SubagentHost, target WaitTarget) (subagentOutcomeItem, error) {
 	var item subagentOutcomeItem
-	err := m.host().Transaction(ctx, func(tx durablesession.SubagentTx) error {
+	err := host.Transaction(ctx, func(tx durablesession.SubagentTx) error {
 		state, err := readTreeStateTx(tx)
 		if err != nil {
 			return err
@@ -792,12 +817,12 @@ func (m *TreeManager) readSingleTargetResult(ctx context.Context, target WaitTar
 	return item, err
 }
 
-func (m *TreeManager) buildWaitOutput(ctx context.Context, policy string, targets []WaitTarget) (durabletool.ToolExecution, error) {
+func (m *TreeManager) buildWaitOutput(ctx context.Context, host *durablesession.SubagentHost, policy string, targets []WaitTarget) (durabletool.ToolExecution, error) {
 	var (
 		results    []subagentOutcomeItem
 		pendingIDs []string
 	)
-	if err := m.host().Transaction(ctx, func(tx durablesession.SubagentTx) error {
+	if err := host.Transaction(ctx, func(tx durablesession.SubagentTx) error {
 		state, err := readTreeStateTx(tx)
 		if err != nil {
 			return err
@@ -950,7 +975,7 @@ func (m *TreeManager) inspectTool(scope callerScope) durabletool.DurableTool {
 					return durabletool.ToolExecution{}, fmt.Errorf("orchestrate: decode inspect_subagent args: %w", err)
 				}
 			}
-			agents, err := m.Inspect(ctx, strings.TrimSpace(args.ID))
+			agents, err := m.inspectHost(ctx, m.hostForScope(ctx, scope), strings.TrimSpace(args.ID))
 			if err != nil {
 				return durabletool.ToolExecution{}, err
 			}
@@ -997,7 +1022,7 @@ func (m *TreeManager) cancelTool(scope callerScope) durabletool.DurableTool {
 			if strings.TrimSpace(args.ID) == "" {
 				return durabletool.ToolExecution{}, errors.New("orchestrate: cancel_subagent requires id")
 			}
-			ids, err := m.CancelSubtree(ctx, strings.TrimSpace(args.ID), "canceled by cancel_subagent")
+			ids, err := m.cancelSubtreeOnHost(ctx, m.hostForScope(ctx, scope), scope.agentID, strings.TrimSpace(args.ID), "canceled by cancel_subagent")
 			if err != nil {
 				return durabletool.ToolExecution{}, err
 			}

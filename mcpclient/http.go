@@ -13,6 +13,28 @@ import (
 	"github.com/tsukisic/gopi/agent"
 )
 
+type handshakeSessionKey struct{}
+
+type handshakeSessionOverride struct {
+	protocol  string
+	sessionID string
+}
+
+func withHandshakeSession(ctx context.Context, protocol, sessionID string) context.Context {
+	return context.WithValue(ctx, handshakeSessionKey{}, handshakeSessionOverride{
+		protocol:  protocol,
+		sessionID: sessionID,
+	})
+}
+
+func handshakeSessionFromContext(ctx context.Context) (handshakeSessionOverride, bool) {
+	if ctx == nil {
+		return handshakeSessionOverride{}, false
+	}
+	v, ok := ctx.Value(handshakeSessionKey{}).(handshakeSessionOverride)
+	return v, ok
+}
+
 type httpSessionHooks struct {
 	state           func() (protocol, sessionID string, epoch uint64)
 	takeSession     func() (protocol, sessionID string)
@@ -196,7 +218,9 @@ func (t *httpTransport) post(ctx context.Context, body []byte, withIdempotency b
 	}
 	var proto, sid string
 	var epoch uint64
-	if t.hooks.state != nil {
+	if ov, ok := handshakeSessionFromContext(ctx); ok {
+		proto, sid = ov.protocol, ov.sessionID
+	} else if t.hooks.state != nil {
 		proto, sid, epoch = t.hooks.state()
 	}
 	if proto != "" {

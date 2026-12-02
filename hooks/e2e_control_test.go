@@ -812,6 +812,10 @@ func TestDualBinaryDuraControlE2E(t *testing.T) {
 		if err := rootSess.Prompt(ctx, "请派子代理完成任务"); err != nil {
 			t.Fatalf("root prompt with subagent: %v", err)
 		}
+		// Close drains the bounded async SubagentStop notification queue cleanly.
+		if err := rootSess.Close(); err != nil {
+			t.Fatalf("close root session: %v", err)
+		}
 
 		data, err := os.ReadFile(stopLog)
 		if err != nil {

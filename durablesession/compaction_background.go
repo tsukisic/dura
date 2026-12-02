@@ -33,18 +33,50 @@ func (s *Session) startBackgroundScheduler(ctx context.Context) error {
 	return nil
 }
 
+type backgroundRunner struct {
+	done chan struct{}
+	err  error
+}
+
 // ensureBackgroundScheduler idempotently starts the single background scheduler
 // for this Session. Runtime.Close stops it and drains active background workers.
-func (s *Session) ensureBackgroundScheduler() {
+// Multiple waiters (foreground wait loops and Close) can observe done/err safely.
+func (s *Session) ensureBackgroundScheduler() *backgroundRunner {
 	s.mu.Lock()
-	if s.closed || s.backgroundDone != nil {
+	if s.closed {
+		bg := s.bg
 		s.mu.Unlock()
-		return
+		return bg
 	}
-	done := make(chan error, 1)
-	s.backgroundDone = done
+	if s.bg != nil {
+		select {
+		case <-s.bg.done:
+			// If the previous background loop exited with an error, expose it to
+			// waiters rather than spinning in a tight restart loop; if it exited
+			// cleanly while the session is still open, allow a fresh restart.
+			if s.bg.err != nil {
+				bg := s.bg
+				s.mu.Unlock()
+				return bg
+			}
+		default:
+			bg := s.bg
+			s.mu.Unlock()
+			return bg
+		}
+	}
+	runner := s.runBackground
+	if runner == nil {
+		runner = s.rt.RunBackground
+	}
+	bg := &backgroundRunner{done: make(chan struct{})}
+	s.bg = bg
 	s.mu.Unlock()
-	go func() { done <- s.rt.RunBackground(context.Background()) }()
+	go func() {
+		bg.err = runner(context.Background())
+		close(bg.done)
+	}()
+	return bg
 }
 
 func (s *Session) startBackgroundCompaction(ctx context.Context, task *durable.TaskContext, request requestState) error {

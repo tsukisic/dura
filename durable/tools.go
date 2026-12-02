@@ -369,6 +369,27 @@ func (tx *Tx) storeToolOutcome(outcome ToolOutcome) error {
 	return err
 }
 
+// ActiveToolSnapshots returns snapshot refs for all unsettled ReplayContained tool intents.
+func (tx *Tx) ActiveToolSnapshots() ([]string, error) {
+	if err := tx.check(); err != nil {
+		return nil, err
+	}
+	rows, err := tx.query(`SELECT snapshot_ref FROM tools WHERE status = 'intent' AND snapshot_ref != ''`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var refs []string
+	for rows.Next() {
+		var ref string
+		if err := rows.Scan(&ref); err != nil {
+			return nil, err
+		}
+		refs = append(refs, ref)
+	}
+	return refs, rows.Err()
+}
+
 const unknownEffectOutcome = "external outcome unknown after interrupted execution"
 
 type toolIntentContextKey struct{}

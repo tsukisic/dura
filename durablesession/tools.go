@@ -266,7 +266,7 @@ func (s *Session) executeTool(
 	}
 	binding := pin.bindings[block.Name]
 	effectiveArgs := rawArgs
-	if ctx.Err() == nil && s.currentHooks() != nil {
+	if ctx.Err() == nil {
 		rec, err := s.evalPreToolUse(ctx, toolEntryID(turn.Request, progressIndex), block.ID, block.Name, rawArgs, declared.Spec.Parameters, binding.arguments)
 		if err != nil {
 			return agent.Message{}, meta, err
@@ -284,7 +284,11 @@ func (s *Session) executeTool(
 	if ct, ok := binding.tool.(containedTool); ok {
 		recovery = ct.ToolRecovery()
 	}
-	result, err := group.RunWithSettlement(ctx, durable.ToolCall{
+	toolCtx := ctx
+	if s.hasSubagentDriver {
+		toolCtx = withSubagentHost(toolCtx, s.SubagentHost())
+	}
+	result, err := group.RunWithSettlement(toolCtx, durable.ToolCall{
 		Key:  fmt.Sprintf("%s/%d", turn.Request.ID, index),
 		Name: block.Name, Arguments: effectiveArgs, Replay: declared.Replay, Recovery: recovery,
 	}, func(ctx context.Context, intent durable.ToolIntent) (any, error) {
@@ -295,6 +299,9 @@ func (s *Session) executeTool(
 			return nil, err
 		}
 		execCtx := agent.WithToolIdentity(s.identityContext(ctx), block.ID, intent.ID)
+		if s.hasSubagentDriver {
+			execCtx = withSubagentHost(execCtx, s.SubagentHost())
+		}
 		content, err := binding.tool.Execute(execCtx, bytes.Clone(intent.Arguments), func(update string) {
 			s.reportToolProgress(ctx, turn.Request.ID, progressIndex, block, update)
 		})
