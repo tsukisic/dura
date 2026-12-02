@@ -98,8 +98,15 @@ func (b *RestrictedHostBackend) Version() string {
 }
 
 // ConfineRelativePath validates that rawPath stays strictly within root without ~,
-// absolute paths outside root, .. traversal, or symlink escape.
+// absolute paths outside root, .. traversal, or symlink escape, and returns the
+// canonical resolved relative path inside root.
 func ConfineRelativePath(root, rawPath string) (string, error) {
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", err
+	}
+	resolvedRoot = filepath.Clean(resolvedRoot)
+
 	p := strings.TrimSpace(strings.TrimPrefix(rawPath, "@"))
 	if p == "" || p == "." {
 		return ".", nil
@@ -108,9 +115,24 @@ func ConfineRelativePath(root, rawPath string) (string, error) {
 		return "", fmt.Errorf("path %q escapes workspace root", rawPath)
 	}
 	if filepath.IsAbs(p) {
-		rel, err := filepath.Rel(root, filepath.Clean(p))
-		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return "", fmt.Errorf("path %q escapes workspace root", rawPath)
+		cleanAbs := filepath.Clean(p)
+		rel, relErr := filepath.Rel(root, cleanAbs)
+		if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			rel2, relErr2 := filepath.Rel(resolvedRoot, cleanAbs)
+			if relErr2 != nil || rel2 == ".." || strings.HasPrefix(rel2, ".."+string(filepath.Separator)) {
+				// Handle macOS-style root symlink aliases (e.g. /var -> /private/var)
+				// by resolving the absolute path and verifying containment under resolvedRoot.
+				resolvedAbs, resErr := resolveConfinedPath(resolvedRoot, cleanAbs, 0)
+				if resErr != nil {
+					return "", fmt.Errorf("path %q escapes workspace root: %w", rawPath, resErr)
+				}
+				rel3, relErr3 := filepath.Rel(resolvedRoot, resolvedAbs)
+				if relErr3 != nil || rel3 == ".." || strings.HasPrefix(rel3, ".."+string(filepath.Separator)) {
+					return "", fmt.Errorf("path %q escapes workspace root", rawPath)
+				}
+				return filepath.Clean(rel3), nil
+			}
+			rel = rel2
 		}
 		p = rel
 	}
@@ -118,46 +140,87 @@ func ConfineRelativePath(root, rawPath string) (string, error) {
 	if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || filepath.IsAbs(clean) {
 		return "", fmt.Errorf("path %q escapes workspace root", rawPath)
 	}
-	// Reject symlinks that resolve outside root, checking every existing prefix.
-	resolvedRoot, err := filepath.EvalSymlinks(root)
-	if err != nil {
-		return "", err
-	}
+	// Resolve symlinks (including dangling targets and missing tails) and reject
+	// any resolution escaping resolvedRoot.
 	full := filepath.Join(resolvedRoot, clean)
-	if err := checkNoSymlinkEscape(resolvedRoot, full); err != nil {
+	resolvedFull, err := resolveConfinedPath(resolvedRoot, full, 0)
+	if err != nil {
 		return "", fmt.Errorf("path %q escapes workspace root: %w", rawPath, err)
 	}
-	return clean, nil
+	rel, err := filepath.Rel(resolvedRoot, resolvedFull)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("path %q escapes workspace root", rawPath)
+	}
+	return filepath.Clean(rel), nil
 }
 
-func checkNoSymlinkEscape(resolvedRoot, full string) error {
-	cur := full
+func isWithinResolvedRoot(resolvedRoot, candidate string) bool {
+	rel, err := filepath.Rel(resolvedRoot, filepath.Clean(candidate))
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
+func resolveConfinedPath(resolvedRoot, full string, depth int) (string, error) {
+	const maxSymlinkHops = 40
+	if depth > maxSymlinkHops {
+		return "", errors.New("too many symbolic links")
+	}
+	cur := filepath.Clean(full)
+	var tail []string
 	for {
 		realPath, err := filepath.EvalSymlinks(cur)
 		if err == nil {
-			rel, relErr := filepath.Rel(resolvedRoot, realPath)
-			if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-				return errors.New("symlink target outside workspace root")
+			if !isWithinResolvedRoot(resolvedRoot, realPath) {
+				return "", errors.New("symlink target outside workspace root")
 			}
-			return nil
+			parts := make([]string, 0, len(tail)+1)
+			parts = append(parts, realPath)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			joined := filepath.Clean(filepath.Join(parts...))
+			if !isWithinResolvedRoot(resolvedRoot, joined) {
+				return "", errors.New("symlink target outside workspace root")
+			}
+			return joined, nil
 		}
 		if !errors.Is(err, os.ErrNotExist) {
-			return err
+			return "", err
 		}
-		// Handle dangling symlink explicitly.
+		// Handle dangling symlink explicitly by resolving its parent directory first.
 		if target, linkErr := os.Readlink(cur); linkErr == nil {
 			if !filepath.IsAbs(target) {
-				target = filepath.Join(filepath.Dir(cur), target)
+				parentReal, pErr := filepath.EvalSymlinks(filepath.Dir(cur))
+				if pErr != nil {
+					return "", pErr
+				}
+				if !isWithinResolvedRoot(resolvedRoot, parentReal) {
+					return "", errors.New("dangling symlink parent outside workspace root")
+				}
+				target = filepath.Join(parentReal, target)
 			}
-			rel, relErr := filepath.Rel(resolvedRoot, filepath.Clean(target))
-			if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-				return errors.New("dangling symlink target outside workspace root")
+			resolvedTarget, rErr := resolveConfinedPath(resolvedRoot, filepath.Clean(target), depth+1)
+			if rErr != nil {
+				return "", rErr
 			}
+			parts := make([]string, 0, len(tail)+1)
+			parts = append(parts, resolvedTarget)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			joined := filepath.Clean(filepath.Join(parts...))
+			if !isWithinResolvedRoot(resolvedRoot, joined) {
+				return "", errors.New("dangling symlink target outside workspace root")
+			}
+			return joined, nil
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
-			return nil
+			return "", errors.New("path outside workspace root")
 		}
+		tail = append(tail, filepath.Base(cur))
 		cur = parent
 	}
 }
@@ -520,6 +583,11 @@ func backendFind(ctx context.Context, b Backend, raw json.RawMessage) ([]agent.B
 	if err != nil {
 		return nil, err
 	}
+	if rel != "." {
+		if _, err := b.Stat(ctx, rel); err != nil {
+			return nil, err
+		}
+	}
 	// Re-run findTool strictly anchored to the validated confined directory.
 	args.Path = filepath.Join(b.Root(), rel)
 	confinedRaw, _ := json.Marshal(args)
@@ -543,6 +611,11 @@ func backendGrep(ctx context.Context, b Backend, raw json.RawMessage) ([]agent.B
 	rel, err := ConfineRelativePath(b.Root(), args.Path)
 	if err != nil {
 		return nil, err
+	}
+	if rel != "." {
+		if _, err := b.Stat(ctx, rel); err != nil {
+			return nil, err
+		}
 	}
 	args.Path = filepath.Join(b.Root(), rel)
 	confinedRaw, _ := json.Marshal(args)

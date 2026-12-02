@@ -15,6 +15,7 @@ import (
 
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/codingtools"
+	"github.com/tsukisic/gopi/durablesession"
 	"github.com/tsukisic/gopi/filejournal"
 	"github.com/tsukisic/gopi/hooks"
 	"github.com/tsukisic/gopi/mcpclient"
@@ -143,11 +144,15 @@ func (h *toolHost) initRuntimeFromSettings(ctx context.Context, res *resources.R
 		h.runtime.subagents = h.options.subagents || boolSetting(res, "subagents")
 	}
 	if h.runtime.pool == nil {
-		h.runtime.pool = orchestrate.NewPool(orchestrate.PoolConfig{
-			MaxConcurrency: 4,
-			AllowedMode:    codingtools.ModeExecute,
-			Trace:          h.runtime.traceRec,
-		})
+		if h.treeMgr != nil && h.treeMgr.Pool() != nil {
+			h.runtime.pool = h.treeMgr.Pool()
+		} else {
+			h.runtime.pool = orchestrate.NewPool(orchestrate.PoolConfig{
+				MaxConcurrency: 4,
+				AllowedMode:    codingtools.ModeExecute,
+				Trace:          h.runtime.traceRec,
+			})
+		}
 	}
 	if h.runtime.treeMgr == nil {
 		if h.treeMgr != nil {
@@ -178,35 +183,12 @@ func (h *toolHost) initRuntimeFromSettings(ctx context.Context, res *resources.R
 			}
 		}
 	}
-	h.runtime.treeMgr.SetPool(h.runtime.pool)
-	h.runtime.treeMgr.SetTrace(h.runtime.traceRec)
-	if !h.runtime.hooksConfigured {
-		hookCfg, hookDiags, err := loadHooksConfig(res, h.options)
-		if err != nil {
-			return err
-		}
-		if h.stderr != nil {
-			for _, d := range hookDiags {
-				fmt.Fprintln(h.stderr, d.Error())
-			}
-		}
-		var adapter *hooks.CommandAdapter
-		if !hookCfg.IsEmpty() {
-			adapter, err = hooks.NewCommandAdapter(hookCfg, hooks.WithCWD(res.CWD), hooks.WithTrace(h.runtime.traceRec))
-			if err != nil {
-				return err
-			}
-		}
-		h.runtime.hookAdapter = adapter
-		h.runtime.hooksConfigured = true
+	if h.runtime.treeMgr.Pool() != h.runtime.pool {
+		h.runtime.treeMgr.SetPool(h.runtime.pool)
 	}
+	h.runtime.treeMgr.SetTrace(h.runtime.traceRec)
 	if h.target != nil {
 		h.target.SetTrace(h.runtime.traceRec)
-		if h.runtime.hookAdapter != nil {
-			h.target.SetHooks(h.runtime.hookAdapter)
-		} else {
-			h.target.SetHooks(nil)
-		}
 	}
 	if !h.runtime.mcpDiscovered && !h.options.offline && !h.options.noTools {
 		mgr, err := h.discoverMCPManager(ctx, res, routes)
@@ -219,6 +201,47 @@ func (h *toolHost) initRuntimeFromSettings(ctx context.Context, res *resources.R
 	}
 	h.runtimeInitialized = true
 	return nil
+}
+
+func (h *toolHost) buildCandidateHookAdapter(res *resources.Resources) (*hooks.CommandAdapter, []hooks.Diagnostic, error) {
+	hookCfg, hookDiags, err := loadHooksConfig(res, h.options)
+	if err != nil {
+		return nil, nil, err
+	}
+	var adapter *hooks.CommandAdapter
+	if !hookCfg.IsEmpty() {
+		var traceRec *trace.Recorder
+		if h.runtime != nil {
+			traceRec = h.runtime.traceRec
+		}
+		adapter, err = hooks.NewCommandAdapter(hookCfg, hooks.WithCWD(res.CWD), hooks.WithTrace(traceRec))
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	return adapter, hookDiags, nil
+}
+
+func (h *toolHost) publishHooks(adapter *hooks.CommandAdapter, diags []hooks.Diagnostic) {
+	if h.stderr != nil {
+		for _, d := range diags {
+			fmt.Fprintln(h.stderr, d.Error())
+		}
+	}
+	if h.runtime != nil {
+		h.runtime.hookAdapter = adapter
+		h.runtime.hooksConfigured = true
+	}
+	var mw durablesession.HookMiddleware
+	if adapter != nil {
+		mw = adapter
+	}
+	if h.target != nil {
+		h.target.SetHooks(mw)
+	}
+	if h.runtime != nil && h.runtime.treeMgr != nil {
+		h.runtime.treeMgr.SetHooks(mw)
+	}
 }
 
 func reservedBuiltinToolNames() []string {
@@ -460,6 +483,9 @@ func (h *toolHost) switchExecMode(ctx context.Context, target execMode) (string,
 	tools, err := h.buildModeTools(ctx, res, c.routes)
 	if err != nil {
 		h.runtime.mode = prev
+		if h.runtime.treeMgr != nil {
+			h.runtime.treeMgr.UpdateConfig(nil, "", string(prev), "", nil)
+		}
 		return "", err
 	}
 	c.modelControlMu.Lock()
@@ -469,6 +495,9 @@ func (h *toolHost) switchExecMode(ctx context.Context, target execMode) (string,
 	c.modelControlMu.Unlock()
 	if setErr != nil {
 		h.runtime.mode = prev
+		if h.runtime.treeMgr != nil {
+			h.runtime.treeMgr.UpdateConfig(nil, "", string(prev), "", nil)
+		}
 		return "", setErr
 	}
 	return fmt.Sprintf("mode=%s", target), nil

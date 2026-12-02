@@ -49,7 +49,7 @@ func turnStatusFromTask(task durable.Task) string {
 // Terminal outcomes ("completed", "failed", "canceled") are returned in TurnOutcome
 // with a nil error; parked generations return durabletool.ErrSessionParked; context
 // cancellation or storage/admission failures return a non-nil error.
-func (s *Session) PromptWithKey(ctx context.Context, turnKey string, prompt string) (TurnOutcome, error) {
+func (s *Session) PromptWithKey(ctx context.Context, turnKey string, prompt string) (outcome TurnOutcome, retErr error) {
 	turnKey = strings.TrimSpace(turnKey)
 	if turnKey == "" {
 		return TurnOutcome{}, errors.New("durable session requires a non-empty turn key")
@@ -65,13 +65,11 @@ func (s *Session) PromptWithKey(ctx context.Context, turnKey string, prompt stri
 		return TurnOutcome{}, err
 	}
 	var end agent.Event
-	var retErr error
 	defer func() {
 		retErr = s.endOperation(op, end, retErr)
 	}()
 
 	if err := s.ensureSessionStartHook(op.ctx); err != nil {
-		retErr = err
 		return TurnOutcome{}, err
 	}
 
@@ -83,14 +81,14 @@ func (s *Session) PromptWithKey(ctx context.Context, turnKey string, prompt stri
 		placements      []compactionPlacement
 		traceID         string
 		sessionID       string
-		needReleasePin  bool
 	)
 
+	// Build candidate request and pin WITHOUT installing s.pin yet so dedup
+	// lookups, conflicts, or ErrBusy never clobber an existing parked s.pin.
 	s.mu.Lock()
-	request := s.newRequestWithID(turnKey + ":req:0")
+	request, candidatePin := s.buildRequestWithID(turnKey + ":req:0")
 	lastSelection := transcript.BranchModel(s.entries, s.head())
 	s.mu.Unlock()
-	needReleasePin = true
 
 	incomplete := incompleteToolResults(s.Messages())
 	userEntry := transcript.MessageEntry(message)
@@ -220,15 +218,10 @@ func (s *Session) PromptWithKey(ctx context.Context, turnKey string, prompt stri
 		return nil
 	})
 	if txErr != nil {
-		if needReleasePin {
-			s.releasePin()
-		}
-		retErr = txErr
 		return TurnOutcome{}, txErr
 	}
 
 	if existingOutcome != nil {
-		s.releasePin()
 		s.mu.Lock()
 		if s.pending == existingOutcome.GenerationID {
 			s.pending = 0
@@ -238,6 +231,12 @@ func (s *Session) PromptWithKey(ctx context.Context, turnKey string, prompt stri
 	}
 
 	s.mu.Lock()
+	if len(newEntries) > 0 {
+		if s.pin != nil {
+			close(s.pin.done)
+		}
+		s.pin = candidatePin
+	}
 	s.pending = admittedID
 	if traceID != "" {
 		s.traceID = traceID
@@ -247,11 +246,7 @@ func (s *Session) PromptWithKey(ctx context.Context, turnKey string, prompt stri
 	}
 	s.mu.Unlock()
 
-	if len(newEntries) == 0 {
-		// Resuming an already-admitted generation; release the unused freshly pinned request
-		// so recovery pins the checkpointed request instead.
-		s.releasePin()
-	} else {
+	if len(newEntries) > 0 {
 		s.publishCompactionPlacements(placements)
 	}
 
@@ -263,7 +258,6 @@ func (s *Session) PromptWithKey(ctx context.Context, turnKey string, prompt stri
 
 	driveErr := s.drive(op, admittedID)
 	if errors.Is(driveErr, durabletool.ErrSessionParked) {
-		retErr = driveErr
 		return TurnOutcome{
 			GenerationID: admittedID,
 			UserEntryID:  userEntryID,
@@ -271,15 +265,13 @@ func (s *Session) PromptWithKey(ctx context.Context, turnKey string, prompt stri
 		}, driveErr
 	}
 	if op.life.Err() != nil {
-		retErr = driveErr
 		return TurnOutcome{}, driveErr
 	}
 
 	// Read back the committed terminal TurnRecord from SQLite.
 	state, readErr := s.readTaskState(op.life)
 	if readErr != nil {
-		retErr = errors.Join(driveErr, readErr)
-		return TurnOutcome{}, retErr
+		return TurnOutcome{}, errors.Join(driveErr, readErr)
 	}
 	rec, ok := state.Turns[turnKey]
 	if ok && isTerminalTurnStatus(rec.Status) {
@@ -292,7 +284,6 @@ func (s *Session) PromptWithKey(ctx context.Context, turnKey string, prompt stri
 		}, nil
 	}
 	if driveErr != nil {
-		retErr = driveErr
 		return TurnOutcome{}, driveErr
 	}
 	return TurnOutcome{

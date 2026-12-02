@@ -40,9 +40,16 @@ func isForbiddenSubagentPath(rel string) bool {
 	for _, seg := range parts {
 		lower := strings.ToLower(seg)
 		if lower == "journals" ||
+			lower == ".subagents" ||
 			strings.HasSuffix(lower, ".subagents") ||
+			lower == ".journal" ||
 			strings.HasSuffix(lower, ".journal") ||
 			strings.Contains(lower, ".sqlite") ||
+			strings.HasSuffix(lower, ".db") ||
+			strings.Contains(lower, ".db-") ||
+			strings.HasSuffix(lower, ".db.wal") ||
+			strings.HasSuffix(lower, ".db.shm") ||
+			strings.HasSuffix(lower, ".db.journal") ||
 			strings.HasSuffix(lower, ".gopi-owner.lock") {
 			return true
 		}
@@ -50,15 +57,48 @@ func isForbiddenSubagentPath(rel string) bool {
 	return false
 }
 
-func (b *confinedSubagentBackend) checkPath(rawPath string) error {
+func (b *confinedSubagentBackend) resolveConfinedPath(rawPath string) (string, error) {
 	rel, err := codingtools.ConfineRelativePath(b.inner.Root(), rawPath)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if isForbiddenSubagentPath(rel) {
-		return fmt.Errorf("orchestrate: path %q targets a protected database or journal location", rawPath)
+		return "", fmt.Errorf("orchestrate: path %q targets a protected database or journal location", rawPath)
 	}
-	return nil
+	full := b.inner.Root()
+	if rel != "." {
+		full = filepath.Join(b.inner.Root(), rel)
+	}
+	canonAbs, err := CanonicalLeasePath(full)
+	if err != nil {
+		return "", err
+	}
+	if canonAbs != b.inner.Root() && !isPathAncestor(b.inner.Root(), canonAbs) {
+		return "", fmt.Errorf("orchestrate: path %q escapes confined root", rawPath)
+	}
+	canonRel, err := filepath.Rel(b.inner.Root(), canonAbs)
+	if err != nil {
+		return "", err
+	}
+	canonRel = filepath.Clean(canonRel)
+	if canonRel == ".." || strings.HasPrefix(canonRel, ".."+string(filepath.Separator)) || filepath.IsAbs(canonRel) {
+		return "", fmt.Errorf("orchestrate: path %q escapes confined root", rawPath)
+	}
+	if isForbiddenSubagentPath(canonRel) {
+		return "", fmt.Errorf("orchestrate: path %q targets a protected database or journal location", rawPath)
+	}
+	return canonRel, nil
+}
+
+func (b *confinedSubagentBackend) validateAbsolutePath(rawPath string) (string, error) {
+	rel, err := b.resolveConfinedPath(rawPath)
+	if err != nil {
+		return "", err
+	}
+	if rel == "." {
+		return b.inner.Root(), nil
+	}
+	return filepath.Join(b.inner.Root(), rel), nil
 }
 
 func (b *confinedSubagentBackend) Root() string   { return b.inner.Root() }
@@ -68,31 +108,35 @@ func (b *confinedSubagentBackend) Version() string {
 }
 
 func (b *confinedSubagentBackend) ReadFile(ctx context.Context, relPath string) ([]byte, error) {
-	if err := b.checkPath(relPath); err != nil {
+	rel, err := b.resolveConfinedPath(relPath)
+	if err != nil {
 		return nil, err
 	}
-	return b.inner.ReadFile(ctx, relPath)
+	return b.inner.ReadFile(ctx, rel)
 }
 
 func (b *confinedSubagentBackend) WriteFile(ctx context.Context, relPath string, data []byte) error {
-	if err := b.checkPath(relPath); err != nil {
+	rel, err := b.resolveConfinedPath(relPath)
+	if err != nil {
 		return err
 	}
-	return b.inner.WriteFile(ctx, relPath, data)
+	return b.inner.WriteFile(ctx, rel, data)
 }
 
 func (b *confinedSubagentBackend) Stat(ctx context.Context, relPath string) (os.FileInfo, error) {
-	if err := b.checkPath(relPath); err != nil {
+	rel, err := b.resolveConfinedPath(relPath)
+	if err != nil {
 		return nil, err
 	}
-	return b.inner.Stat(ctx, relPath)
+	return b.inner.Stat(ctx, rel)
 }
 
 func (b *confinedSubagentBackend) ReadDir(ctx context.Context, relPath string) ([]os.DirEntry, error) {
-	if err := b.checkPath(relPath); err != nil {
+	rel, err := b.resolveConfinedPath(relPath)
+	if err != nil {
 		return nil, err
 	}
-	return b.inner.ReadDir(ctx, relPath)
+	return b.inner.ReadDir(ctx, rel)
 }
 
 func (b *confinedSubagentBackend) RunCommand(context.Context, string, time.Duration, func(string)) (codingtools.CommandResult, error) {
@@ -108,6 +152,9 @@ type guardedSubagentFileTool struct {
 }
 
 func wrapSubagentJournalTools(tools []agent.Tool, backend *confinedSubagentBackend, journal *filejournal.Journal) []agent.Tool {
+	if journal != nil && backend != nil {
+		journal.SetTargetValidator(backend.validateAbsolutePath)
+	}
 	wrapped := filejournal.Wrap(tools, journal)
 	out := make([]agent.Tool, len(wrapped))
 	for i, t := range wrapped {
@@ -127,12 +174,37 @@ func wrapSubagentJournalTools(tools []agent.Tool, backend *confinedSubagentBacke
 					if err := json.Unmarshal(args, &p); err != nil {
 						return "", err
 					}
-					if err := backend.checkPath(p.Path); err != nil {
+					if _, err := backend.resolveConfinedPath(p.Path); err != nil {
 						return "", err
 					}
 					return orig.Prepare(ctx, key, args)
 				},
-				Recover: orig.Recover,
+				Recover: func(ctx context.Context, intent durable.ToolIntent) error {
+					var p struct {
+						Path string `json:"path"`
+					}
+					if err := json.Unmarshal(intent.Arguments, &p); err != nil {
+						return err
+					}
+					intentRel, err := backend.resolveConfinedPath(p.Path)
+					if err != nil {
+						return err
+					}
+					if journal != nil {
+						metaTarget, err := journal.SnapshotTarget(intent.SnapshotRef)
+						if err != nil {
+							return err
+						}
+						metaRel, err := backend.resolveConfinedPath(metaTarget)
+						if err != nil {
+							return err
+						}
+						if intentRel != metaRel {
+							return fmt.Errorf("orchestrate: journal recovery target mismatch: intent %q != snapshot %q", intentRel, metaRel)
+						}
+					}
+					return orig.Recover(ctx, intent)
+				},
 				Cleanup: orig.Cleanup,
 			}
 		}

@@ -18,6 +18,7 @@ const (
 	subagentsDocKey       = "gopi.subagents"
 	subagentsDocVersion   = 1
 	defaultMaxSummarySize = 16 * 1024
+	rootNamespace         = "$root"
 )
 
 // SubagentsDocument is the root SQLite durable document storing the subagent tree state.
@@ -140,6 +141,9 @@ func writeTreeStateTx(tx durablesession.SubagentTx, state SubagentTreeState) err
 }
 
 func validateSubagentID(id string) error {
+	if strings.HasPrefix(id, "$") || strings.EqualFold(id, "root") {
+		return fmt.Errorf("orchestrate: subagent id %q is reserved", id)
+	}
 	if !validSubagentID.MatchString(id) {
 		return fmt.Errorf("orchestrate: invalid subagent id %q (must match %s)", id, validSubagentID.String())
 	}
@@ -152,7 +156,7 @@ func subagentTurnKey(agentID string, turn int) string {
 
 func subagentOpKey(parentAgentID string, toolTaskID durable.TaskID) string {
 	if parentAgentID == "" {
-		return fmt.Sprintf("root:%d", toolTaskID)
+		return fmt.Sprintf("%s:%d", rootNamespace, toolTaskID)
 	}
 	return fmt.Sprintf("%s:%d", parentAgentID, toolTaskID)
 }
@@ -196,6 +200,32 @@ func truncateSummary(text string, limit int) string {
 		cut--
 	}
 	return text[:cut] + suffix
+}
+
+func isStrictDescendant(agents map[string]SubagentRecord, ancestorID, targetID string) bool {
+	if ancestorID == "" {
+		return true
+	}
+	if targetID == "" || targetID == ancestorID {
+		return false
+	}
+	visited := make(map[string]bool)
+	cur := targetID
+	for cur != "" {
+		if visited[cur] {
+			return false
+		}
+		visited[cur] = true
+		rec, ok := agents[cur]
+		if !ok {
+			return false
+		}
+		if rec.ParentID == ancestorID {
+			return true
+		}
+		cur = rec.ParentID
+	}
+	return false
 }
 
 func collectSubtreeIDs(agents map[string]SubagentRecord, rootID string) []string {

@@ -38,7 +38,10 @@ type AgentInspection struct {
 // Inspect reads the subagent tree attached to this TreeManager without acquiring
 // any child session's .gopi-owner.lock.
 func (m *TreeManager) Inspect(ctx context.Context, filterID string) ([]AgentInspection, error) {
-	host := m.host()
+	return m.inspectHost(ctx, m.hostForContext(ctx), filterID)
+}
+
+func (m *TreeManager) inspectHost(ctx context.Context, host *durablesession.SubagentHost, filterID string) ([]AgentInspection, error) {
 	if host == nil {
 		return nil, errors.New("orchestrate: tree manager not attached to a root session")
 	}

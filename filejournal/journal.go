@@ -28,9 +28,32 @@ var ErrJournalFrozen = errors.New("filejournal: journal is frozen")
 // durable ReplayContained write/edit intents can roll back partial or unreceipted
 // mutations and replay cleanly after a crash.
 type Journal struct {
-	mu       sync.Mutex
-	cwd      string
-	stateDir string
+	mu             sync.Mutex
+	cwd            string
+	stateDir       string
+	validateTarget func(path string) (string, error)
+}
+
+// SetTargetValidator installs a confinement/policy validator invoked during both
+// PrepareFile and RestoreFile before reading, writing, or removing any target path.
+// The validator must return the validated canonical absolute target path or an error.
+func (j *Journal) SetTargetValidator(fn func(path string) (string, error)) {
+	if j == nil {
+		return
+	}
+	j.mu.Lock()
+	j.validateTarget = fn
+	j.mu.Unlock()
+}
+
+func (j *Journal) targetValidator() func(path string) (string, error) {
+	if j == nil {
+		return nil
+	}
+	j.mu.Lock()
+	fn := j.validateTarget
+	j.mu.Unlock()
+	return fn
 }
 
 // Open opens or initializes a single-file journal rooted at stateDir for tools
@@ -109,8 +132,28 @@ type entryMeta struct {
 	SHA256  string      `json:"sha256,omitempty"`
 }
 
+// SnapshotTarget returns the recorded target path stored in snapID's metadata.
+func (j *Journal) SnapshotTarget(snapID string) (string, error) {
+	if j == nil {
+		return "", errors.New("filejournal: journal is nil")
+	}
+	if snapID == "" || strings.ContainsAny(snapID, `/\`) || snapID == "." || snapID == ".." {
+		return "", fmt.Errorf("filejournal: invalid snapshot ID %q", snapID)
+	}
+	rawMeta, err := os.ReadFile(filepath.Join(j.entriesDir(), snapID, "meta.json"))
+	if err != nil {
+		return "", err
+	}
+	var meta entryMeta
+	if err := json.Unmarshal(rawMeta, &meta); err != nil {
+		return "", err
+	}
+	return meta.Target, nil
+}
+
 // PrepareFile captures the pre-image and SHA-256 of the single target file
-// resolved via codingtools.ResolvePath(j.cwd, rawPath).
+// resolved via codingtools.ResolvePath(j.cwd, rawPath) (and validated via the
+// configured target validator, if any).
 func (j *Journal) PrepareFile(ctx context.Context, rawPath string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
@@ -125,6 +168,13 @@ func (j *Journal) PrepareFile(ctx context.Context, rawPath string) (string, erro
 		return "", errors.New("filejournal: target path is required")
 	}
 	target := codingtools.ResolvePath(j.cwd, rawPath)
+	if validator := j.targetValidator(); validator != nil {
+		validated, err := validator(rawPath)
+		if err != nil {
+			return "", err
+		}
+		target = validated
+	}
 
 	snapID := "file-" + rand.Text()
 	tmpDir := filepath.Join(j.entriesDir(), ".tmp-"+snapID)
@@ -181,6 +231,16 @@ func (j *Journal) PrepareFile(ctx context.Context, rawPath string) (string, erro
 // the target file (or removes a newly created partial file). Corrupt or missing
 // pre-images freeze the journal instead of writing unverified bytes.
 func (j *Journal) RestoreFile(ctx context.Context, snapID string) error {
+	return j.restoreFile(ctx, snapID, "")
+}
+
+// RestoreFileForIntent verifies both the intent path argument and the journal
+// snapshot metadata target before restoring the pre-image.
+func (j *Journal) RestoreFileForIntent(ctx context.Context, snapID, expectedRawPath string) error {
+	return j.restoreFile(ctx, snapID, expectedRawPath)
+}
+
+func (j *Journal) restoreFile(ctx context.Context, snapID, expectedRawPath string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -205,8 +265,37 @@ func (j *Journal) RestoreFile(ctx context.Context, snapID string) error {
 		_ = j.Freeze("file journal metadata corrupt: " + err.Error())
 		return fmt.Errorf("%w: %v", ErrJournalFrozen, err)
 	}
+	if strings.TrimSpace(meta.Target) == "" {
+		_ = j.Freeze("file journal metadata missing target path")
+		return fmt.Errorf("%w: empty snapshot target", ErrJournalFrozen)
+	}
+
+	target := meta.Target
+	if validator := j.targetValidator(); validator != nil {
+		validatedMeta, err := validator(meta.Target)
+		if err != nil {
+			return fmt.Errorf("filejournal: snapshot target rejected: %w", err)
+		}
+		if expectedRawPath != "" {
+			validatedIntent, err := validator(expectedRawPath)
+			if err != nil {
+				return fmt.Errorf("filejournal: intent target rejected: %w", err)
+			}
+			if filepath.Clean(validatedIntent) != filepath.Clean(validatedMeta) {
+				return fmt.Errorf("filejournal: recovery target mismatch: intent %q != snapshot %q", validatedIntent, validatedMeta)
+			}
+		}
+		target = validatedMeta
+	} else if expectedRawPath != "" {
+		expectedTarget := codingtools.ResolvePath(j.cwd, expectedRawPath)
+		if canonicalizeTarget(expectedTarget) != canonicalizeTarget(meta.Target) {
+			_ = j.Freeze(fmt.Sprintf("file journal target mismatch: intent %q != snapshot %q", expectedTarget, meta.Target))
+			return fmt.Errorf("%w: recovery target mismatch", ErrJournalFrozen)
+		}
+	}
+
 	if !meta.Existed {
-		if err := os.Remove(meta.Target); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		return nil
@@ -218,14 +307,36 @@ func (j *Journal) RestoreFile(ctx context.Context, snapID string) error {
 	}
 	sum := sha256.Sum256(data)
 	if hex.EncodeToString(sum[:]) != meta.SHA256 {
-		_ = j.Freeze("file journal preimage SHA-256 mismatch for " + meta.Target)
+		_ = j.Freeze("file journal preimage SHA-256 mismatch for " + target)
 		return fmt.Errorf("%w: preimage checksum mismatch", ErrJournalFrozen)
 	}
 	perm := meta.Mode
 	if perm == 0 {
 		perm = 0o644
 	}
-	return atomicWriteFile(meta.Target, data, perm)
+	return atomicWriteFile(target, data, perm)
+}
+
+func canonicalizeTarget(path string) string {
+	clean := filepath.Clean(path)
+	cur := clean
+	var tail []string
+	for {
+		if realPath, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, len(tail)+1)
+			parts = append(parts, realPath)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Clean(filepath.Join(parts...))
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return clean
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
 }
 
 // CleanupFile removes a single-file journal entry after receipt settlement.
@@ -252,7 +363,11 @@ func Wrap(tools []agent.Tool, j *Journal) []agent.Tool {
 			return j.PrepareFile(ctx, path)
 		},
 		Recover: func(ctx context.Context, intent durable.ToolIntent) error {
-			return j.RestoreFile(ctx, intent.SnapshotRef)
+			path, err := extractPathArg(intent.Arguments)
+			if err != nil {
+				return err
+			}
+			return j.RestoreFileForIntent(ctx, intent.SnapshotRef, path)
 		},
 		Cleanup: func(_ context.Context, snapshotRef string) {
 			j.CleanupFile(snapshotRef)

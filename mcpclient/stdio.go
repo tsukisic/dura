@@ -20,6 +20,7 @@ import (
 const (
 	defaultStderrTailBytes = 8 << 10
 	stdioCloseGrace        = 500 * time.Millisecond
+	stdioWriteQueueCap     = 32
 )
 
 var errLineTooLong = errors.New("mcpclient: stdio response exceeded size limit")
@@ -27,6 +28,11 @@ var errLineTooLong = errors.New("mcpclient: stdio response exceeded size limit")
 type stdioResult struct {
 	env rpcEnvelope
 	err error
+}
+
+type stdioWriteReq struct {
+	data []byte
+	done chan error
 }
 
 type tailBuffer struct {
@@ -77,16 +83,25 @@ type stdioTransport struct {
 	pending    map[int64]chan stdioResult
 	cmd        *exec.Cmd
 	pid        int
-	stdin      io.WriteCloser
+	stdin      *os.File
+	stdout     *os.File
+	stderr     *os.File
+	writeCh    chan stdioWriteReq
+	closedCh   chan struct{}
+	deadCh     chan struct{}
 	stderrTail *tailBuffer
+	writerDone chan struct{}
 	stdoutDone chan struct{}
 	stderrDone chan struct{}
+	procDone   chan struct{}
 	waitDone   chan struct{}
 	waitErr    error
 
-	writeMu   sync.Mutex
-	closeOnce sync.Once
-	closeErr  error
+	stdinCloseOnce  sync.Once
+	stdoutCloseOnce sync.Once
+	stderrCloseOnce sync.Once
+	closeOnce       sync.Once
+	closeErr        error
 }
 
 func newStdioTransport(cfg Config, setResponseMode func(string)) *stdioTransport {
@@ -101,8 +116,53 @@ func newStdioTransport(cfg Config, setResponseMode func(string)) *stdioTransport
 		envSecrets:      envSecrets,
 		setResponseMode: setResponseMode,
 		pending:         make(map[int64]chan stdioResult),
+		closedCh:        make(chan struct{}),
+		deadCh:          make(chan struct{}),
 		stderrTail:      newTailBuffer(defaultStderrTailBytes),
 	}
+}
+
+func (t *stdioTransport) closeStdin() {
+	t.stdinCloseOnce.Do(func() {
+		t.mu.Lock()
+		f := t.stdin
+		t.mu.Unlock()
+		if f != nil {
+			_ = f.Close()
+		}
+	})
+}
+
+func (t *stdioTransport) closeStdout() {
+	t.stdoutCloseOnce.Do(func() {
+		t.mu.Lock()
+		f := t.stdout
+		t.mu.Unlock()
+		if f != nil {
+			_ = f.Close()
+		}
+	})
+}
+
+func (t *stdioTransport) closeStderr() {
+	t.stderrCloseOnce.Do(func() {
+		t.mu.Lock()
+		f := t.stderr
+		t.mu.Unlock()
+		if f != nil {
+			_ = f.Close()
+		}
+	})
+}
+
+func (t *stdioTransport) currentDeadErr() error {
+	t.mu.Lock()
+	err := t.deadErr
+	t.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	return errors.New("mcpclient: stdio server exited")
 }
 
 func (t *stdioTransport) processPID() int {
@@ -127,66 +187,120 @@ func (t *stdioTransport) ensureStarted() error {
 		return nil
 	}
 
+	stdinR, stdinW, err := os.Pipe()
+	if err != nil {
+		return fmt.Errorf("mcpclient: stdio stdin pipe: %w", err)
+	}
+	stdoutR, stdoutW, err := os.Pipe()
+	if err != nil {
+		_ = stdinR.Close()
+		_ = stdinW.Close()
+		return fmt.Errorf("mcpclient: stdio stdout pipe: %w", err)
+	}
+	stderrR, stderrW, err := os.Pipe()
+	if err != nil {
+		_ = stdinR.Close()
+		_ = stdinW.Close()
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		return fmt.Errorf("mcpclient: stdio stderr pipe: %w", err)
+	}
+
 	cmd := exec.Command(t.cfg.Command, t.cfg.Args...)
 	if strings.TrimSpace(t.cfg.CWD) != "" {
 		cmd.Dir = t.cfg.CWD
 	}
 	cmd.Env = safeSubprocessEnv(t.cfg.Env)
 	configureProcessGroup(cmd)
+	cmd.Stdin = stdinR
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
 
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return fmt.Errorf("mcpclient: stdio stdin pipe: %w", err)
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		_ = stdin.Close()
-		return fmt.Errorf("mcpclient: stdio stdout pipe: %w", err)
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		_ = stdin.Close()
-		_ = stdout.Close()
-		return fmt.Errorf("mcpclient: stdio stderr pipe: %w", err)
-	}
 	if err := cmd.Start(); err != nil {
+		_ = stdinR.Close()
+		_ = stdinW.Close()
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		_ = stderrR.Close()
+		_ = stderrW.Close()
 		return fmt.Errorf("mcpclient: start stdio server %q: %w", t.cfg.Command, err)
 	}
+
+	// Close child-side pipe ends in parent so EOF propagates cleanly.
+	_ = stdinR.Close()
+	_ = stdoutW.Close()
+	_ = stderrW.Close()
 
 	t.cmd = cmd
 	if cmd.Process != nil {
 		t.pid = cmd.Process.Pid
 	}
-	t.stdin = stdin
+	t.stdin = stdinW
+	t.stdout = stdoutR
+	t.stderr = stderrR
+	t.writeCh = make(chan stdioWriteReq, stdioWriteQueueCap)
+	t.writerDone = make(chan struct{})
 	t.stdoutDone = make(chan struct{})
 	t.stderrDone = make(chan struct{})
+	t.procDone = make(chan struct{})
 	t.waitDone = make(chan struct{})
 	t.started = true
+
+	// Single writer goroutine serializing stdin frames without holding a mutex across blocking writes.
+	go t.writeLoop(stdinW)
 
 	// Single stderr reader goroutine feeding bounded tail buffer.
 	go func() {
 		defer close(t.stderrDone)
-		_, _ = io.Copy(t.stderrTail, stderr)
+		defer t.closeStderr()
+		_, _ = io.Copy(t.stderrTail, stderrR)
 	}()
 
-	// Single reaper goroutine: guarantees cmd.Wait() is called exactly once after pipes finish.
+	// Single reaper goroutine: guarantees cmd.Wait() is called exactly once and
+	// never hangs even if a descendant inherited pipes (close() shuts local pipe ends).
 	go func() {
-		<-t.stdoutDone
-		<-t.stderrDone
 		err := cmd.Wait()
 		t.mu.Lock()
 		t.waitErr = err
 		t.mu.Unlock()
+		close(t.procDone)
+		<-t.stdoutDone
+		<-t.stderrDone
 		close(t.waitDone)
 	}()
 
 	// Single stdout reader goroutine routing JSON-RPC frames by id.
-	go t.readLoop(stdout)
+	go t.readLoop(stdoutR)
 
 	return nil
 }
 
+func (t *stdioTransport) writeLoop(stdin *os.File) {
+	defer close(t.writerDone)
+	defer t.closeStdin()
+	for {
+		select {
+		case <-t.closedCh:
+			return
+		case <-t.deadCh:
+			return
+		case req := <-t.writeCh:
+			_, err := stdin.Write(req.data)
+			if err != nil {
+				tail := redactString(t.stderrTail.String(), t.envSecrets...)
+				if tail != "" {
+					err = fmt.Errorf("mcpclient: write stdio request: %w: %s", err, tail)
+				} else {
+					err = fmt.Errorf("mcpclient: write stdio request: %w", err)
+				}
+			}
+			req.done <- err
+		}
+	}
+}
+
 func (t *stdioTransport) readLoop(stdout io.Reader) {
+	defer t.closeStdout()
 	reader := bufio.NewReaderSize(stdout, 64*1024)
 	var streamErr error
 	for {
@@ -217,13 +331,17 @@ func (t *stdioTransport) readLoop(stdout io.Reader) {
 		}
 	}
 
-	// Signal stdout EOF so reaper can wait once stderr also closes.
+	// Signal stdout EOF so reaper can finalize once stderr also closes.
 	close(t.stdoutDone)
 
 	// Briefly wait for process reap + stderr capture so pending waiters see exit reason + stderr tail.
 	waitTimer := time.NewTimer(250 * time.Millisecond)
 	select {
-	case <-t.waitDone:
+	case <-t.procDone:
+		select {
+		case <-t.stderrDone:
+		case <-waitTimer.C:
+		}
 		waitTimer.Stop()
 	case <-waitTimer.C:
 	}
@@ -291,6 +409,7 @@ func (t *stdioTransport) markDead(err error) {
 	if !t.dead {
 		t.dead = true
 		t.deadErr = err
+		close(t.deadCh)
 	}
 	waiters := make([]chan stdioResult, 0, len(t.pending))
 	for id, ch := range t.pending {
@@ -298,23 +417,22 @@ func (t *stdioTransport) markDead(err error) {
 		delete(t.pending, id)
 	}
 	t.mu.Unlock()
+	t.closeStdin()
 	for _, ch := range waiters {
 		ch <- stdioResult{err: err}
 	}
 }
 
-func (t *stdioTransport) writeFrame(body []byte) error {
+func (t *stdioTransport) writeFrame(ctx context.Context, body []byte) error {
 	var compacted bytes.Buffer
 	if err := json.Compact(&compacted, body); err != nil {
 		return fmt.Errorf("mcpclient: compact JSON-RPC frame: %w", err)
 	}
 	compacted.WriteByte('\n')
 
-	t.writeMu.Lock()
-	defer t.writeMu.Unlock()
-
 	t.mu.Lock()
-	closed, dead, deadErr, stdin := t.closed, t.dead, t.deadErr, t.stdin
+	closed, dead, deadErr := t.closed, t.dead, t.deadErr
+	writeCh, closedCh, deadCh := t.writeCh, t.closedCh, t.deadCh
 	t.mu.Unlock()
 	if closed {
 		return errors.New("mcpclient: stdio client is closed")
@@ -325,18 +443,34 @@ func (t *stdioTransport) writeFrame(body []byte) error {
 		}
 		return errors.New("mcpclient: stdio server exited")
 	}
-	if stdin == nil {
+	if writeCh == nil {
 		return errors.New("mcpclient: stdio stdin is unavailable")
 	}
-	_, err := stdin.Write(compacted.Bytes())
-	if err != nil {
-		tail := redactString(t.stderrTail.String(), t.envSecrets...)
-		if tail != "" {
-			return fmt.Errorf("mcpclient: write stdio request: %w: %s", err, tail)
-		}
-		return fmt.Errorf("mcpclient: write stdio request: %w", err)
+
+	req := stdioWriteReq{
+		data: compacted.Bytes(),
+		done: make(chan error, 1),
 	}
-	return nil
+	select {
+	case writeCh <- req:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-closedCh:
+		return errors.New("mcpclient: stdio client is closed")
+	case <-deadCh:
+		return t.currentDeadErr()
+	}
+
+	select {
+	case err := <-req.done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-closedCh:
+		return errors.New("mcpclient: stdio client is closed")
+	case <-deadCh:
+		return t.currentDeadErr()
+	}
 }
 
 func (t *stdioTransport) do(ctx context.Context, body []byte, _ bool) (rpcEnvelope, http.Header, error) {
@@ -368,7 +502,7 @@ func (t *stdioTransport) do(ctx context.Context, body []byte, _ bool) (rpcEnvelo
 	t.pending[id] = ch
 	t.mu.Unlock()
 
-	if err := t.writeFrame(body); err != nil {
+	if err := t.writeFrame(ctx, body); err != nil {
 		t.mu.Lock()
 		delete(t.pending, id)
 		t.mu.Unlock()
@@ -399,7 +533,7 @@ func (t *stdioTransport) notify(ctx context.Context, body []byte) error {
 	if err := t.ensureStarted(); err != nil {
 		return redactSecrets(err, t.envSecrets...)
 	}
-	if err := t.writeFrame(body); err != nil {
+	if err := t.writeFrame(ctx, body); err != nil {
 		return redactSecrets(err, t.envSecrets...)
 	}
 	return nil
@@ -409,10 +543,12 @@ func (t *stdioTransport) close(ctx context.Context) error {
 	t.closeOnce.Do(func() {
 		t.mu.Lock()
 		t.closed = true
+		close(t.closedCh)
 		started := t.started
 		cmd := t.cmd
-		stdin := t.stdin
+		procDone := t.procDone
 		waitDone := t.waitDone
+		writerDone := t.writerDone
 		waiters := make([]chan stdioResult, 0, len(t.pending))
 		for id, ch := range t.pending {
 			waiters = append(waiters, ch)
@@ -427,22 +563,27 @@ func (t *stdioTransport) close(ctx context.Context) error {
 			return
 		}
 
-		// Close stdin under writeMu to avoid concurrent write/close race.
-		t.writeMu.Lock()
-		if stdin != nil {
-			_ = stdin.Close()
-		}
-		t.writeMu.Unlock()
+		// Close stdin immediately without waiting on a blocked writer mutex.
+		t.closeStdin()
 
-		if waitForDone(waitDone, ctx, stdioCloseGrace) {
-			return
+		if !waitForDone(procDone, ctx, stdioCloseGrace) {
+			terminateProcessTree(cmd)
+			if !waitForDone(procDone, ctx, stdioCloseGrace) {
+				killProcessTree(cmd)
+				<-procDone
+			}
 		}
-		terminateProcessTree(cmd)
-		if waitForDone(waitDone, ctx, stdioCloseGrace) {
-			return
+
+		// Close local stdout/stderr read ends if pipes did not EOF promptly
+		// (e.g. a descendant process inherited descriptors before hard kill).
+		if !waitForDone(waitDone, nil, 50*time.Millisecond) {
+			t.closeStdout()
+			t.closeStderr()
 		}
-		killProcessTree(cmd)
 		<-waitDone
+		if writerDone != nil {
+			<-writerDone
+		}
 	})
 	return t.closeErr
 }

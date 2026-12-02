@@ -105,16 +105,18 @@ type Client struct {
 	tr            transport
 	nextID        atomic.Int64
 
-	mu           sync.RWMutex
-	sessionID    string
-	sessionEpoch uint64
-	protocol     string
-	serverInfo   string
-	instructions string
-	responseMode string
-	discovered   map[string]ToolDefinition
+	mu             sync.RWMutex
+	sessionID      string
+	sessionEpoch   uint64
+	protocol       string
+	serverInfo     string
+	instructions   string
+	responseMode   string
+	discovered     map[string]ToolDefinition
+	reconnecting   bool
+	reconnectDone  chan struct{}
+	needsReconnect bool
 
-	reconnectMu   sync.Mutex
 	contractMu    sync.Mutex
 	verifiedEpoch uint64
 	verifiedDefs  map[string]ToolDefinition
@@ -279,16 +281,23 @@ func (c *Client) Close(ctx context.Context) error {
 	return c.tr.close(ctx)
 }
 
-// Initialize performs protocol handshake and sends notifications/initialized.
-func (c *Client) Initialize(ctx context.Context) error {
+type handshakeResult struct {
+	protocol     string
+	sessionID    string
+	serverInfo   string
+	instructions string
+}
+
+func (c *Client) doHandshake(ctx context.Context) (handshakeResult, error) {
 	params := map[string]any{
 		"protocolVersion": c.cfg.ProtocolVersion,
 		"capabilities":    map[string]any{},
 		"clientInfo":      map[string]string{"name": "gopi", "version": "1"},
 	}
-	raw, headers, err := c.rpc(ctx, "initialize", params, false)
+	initCtx := withHandshakeSession(ctx, c.cfg.ProtocolVersion, "")
+	raw, headers, err := c.rpc(initCtx, "initialize", params, false)
 	if err != nil {
-		return err
+		return handshakeResult{}, err
 	}
 	var resp struct {
 		ProtocolVersion string `json:"protocolVersion"`
@@ -299,27 +308,54 @@ func (c *Client) Initialize(ctx context.Context) error {
 		} `json:"serverInfo"`
 	}
 	if err := json.Unmarshal(raw, &resp); err != nil {
-		return fmt.Errorf("mcpclient: decode initialize result: %w", err)
+		return handshakeResult{}, fmt.Errorf("mcpclient: decode initialize result: %w", err)
 	}
 	if resp.ProtocolVersion != "" && !c.isProtocolAllowed(resp.ProtocolVersion) {
-		return fmt.Errorf("mcpclient: unsupported negotiated protocol version %q", resp.ProtocolVersion)
+		return handshakeResult{}, fmt.Errorf("mcpclient: unsupported negotiated protocol version %q", resp.ProtocolVersion)
 	}
-	c.mu.Lock()
+	res := handshakeResult{
+		protocol:     c.cfg.ProtocolVersion,
+		instructions: strings.TrimSpace(resp.Instructions),
+	}
 	if resp.ProtocolVersion != "" {
-		c.protocol = resp.ProtocolVersion
+		res.protocol = resp.ProtocolVersion
 	}
 	if headers != nil {
-		if sid := strings.TrimSpace(headers.Get("Mcp-Session-Id")); sid != "" {
-			c.sessionID = sid
-		}
+		res.sessionID = strings.TrimSpace(headers.Get("Mcp-Session-Id"))
 	}
-	c.sessionEpoch++
 	if resp.ServerInfo.Name != "" {
-		c.serverInfo = resp.ServerInfo.Name + "@" + resp.ServerInfo.Version
+		res.serverInfo = resp.ServerInfo.Name + "@" + resp.ServerInfo.Version
 	}
-	c.instructions = strings.TrimSpace(resp.Instructions)
+	// Send notifications/initialized using the local temporary session ID before
+	// atomically publishing the new session to concurrent callers.
+	notifyCtx := withHandshakeSession(ctx, res.protocol, res.sessionID)
+	if err := c.notify(notifyCtx, "notifications/initialized", nil); err != nil {
+		return handshakeResult{}, err
+	}
+	return res, nil
+}
+
+func (c *Client) publishHandshakeLocked(res handshakeResult) {
+	c.protocol = res.protocol
+	c.sessionID = res.sessionID
+	c.sessionEpoch++
+	c.needsReconnect = false
+	if res.serverInfo != "" {
+		c.serverInfo = res.serverInfo
+	}
+	c.instructions = res.instructions
+}
+
+// Initialize performs protocol handshake and sends notifications/initialized.
+func (c *Client) Initialize(ctx context.Context) error {
+	res, err := c.doHandshake(ctx)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.publishHandshakeLocked(res)
 	c.mu.Unlock()
-	return c.notify(ctx, "notifications/initialized", nil)
+	return nil
 }
 
 func (c *Client) isProtocolAllowed(version string) bool {
@@ -332,24 +368,66 @@ func (c *Client) isProtocolAllowed(version string) bool {
 	return slices.Contains(defaultAllowedProtocolVersions, version)
 }
 
-func (c *Client) reconnect(ctx context.Context, staleSessionID string, staleEpoch uint64) error {
-	c.reconnectMu.Lock()
-	defer c.reconnectMu.Unlock()
-
-	c.mu.RLock()
-	currentSID, currentEpoch := c.sessionID, c.sessionEpoch
-	c.mu.RUnlock()
-	// Another concurrent goroutine already reconnected and replaced the stale session.
-	if currentEpoch != staleEpoch || (currentSID != "" && currentSID != staleSessionID) {
-		return nil
+func (c *Client) waitReadyForRequest(ctx context.Context) error {
+	for {
+		c.mu.Lock()
+		if c.reconnecting {
+			ch := c.reconnectDone
+			c.mu.Unlock()
+			select {
+			case <-ch:
+				continue
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		needs := c.needsReconnect
+		staleSID := c.sessionID
+		staleEpoch := c.sessionEpoch
+		c.mu.Unlock()
+		if !needs {
+			return nil
+		}
+		if err := c.reconnect(ctx, staleSID, staleEpoch); err != nil {
+			return err
+		}
 	}
+}
 
-	c.mu.Lock()
-	c.sessionID = ""
-	c.protocol = c.cfg.ProtocolVersion
-	c.mu.Unlock()
+func (c *Client) reconnect(ctx context.Context, staleSessionID string, staleEpoch uint64) error {
+	for {
+		c.mu.Lock()
+		if !c.needsReconnect && (c.sessionEpoch != staleEpoch || (c.sessionID != "" && c.sessionID != staleSessionID)) {
+			c.mu.Unlock()
+			return nil
+		}
+		if c.reconnecting {
+			ch := c.reconnectDone
+			c.mu.Unlock()
+			select {
+			case <-ch:
+				continue
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		c.reconnecting = true
+		c.needsReconnect = true
+		done := make(chan struct{})
+		c.reconnectDone = done
+		c.mu.Unlock()
 
-	return c.Initialize(ctx)
+		res, err := c.doHandshake(ctx)
+
+		c.mu.Lock()
+		if err == nil {
+			c.publishHandshakeLocked(res)
+		}
+		c.reconnecting = false
+		close(done)
+		c.mu.Unlock()
+		return err
+	}
 }
 
 func isStaleSession404(err error) (string, uint64, bool) {
@@ -383,6 +461,9 @@ func (c *Client) ListTools(ctx context.Context) ([]ToolDefinition, error) {
 }
 
 func (c *Client) listToolsOnce(ctx context.Context) ([]ToolDefinition, error) {
+	if err := c.waitReadyForRequest(ctx); err != nil {
+		return nil, err
+	}
 	var all []ToolDefinition
 	var cursor string
 	for page := 0; page < 100; page++ {
@@ -420,17 +501,18 @@ func (c *Client) cacheDiscovered(defs []ToolDefinition) {
 	c.mu.Unlock()
 }
 
-func (c *Client) replaySafetyForTool(remoteName string) (replaySafe bool, prevDef ToolDefinition, hadPrev bool) {
-	if !c.cfg.Trusted {
-		return false, ToolDefinition{}, false
-	}
+func (c *Client) snapshotToolContract(remoteName string) (replaySafe bool, prevDef ToolDefinition, hadPrev bool, epoch uint64) {
 	c.mu.RLock()
+	epoch = c.sessionEpoch
 	prevDef, hadPrev = c.discovered[remoteName]
 	c.mu.RUnlock()
-	if hadPrev {
-		return c.isReadOnly(prevDef), prevDef, true
+	if !c.cfg.Trusted {
+		return false, prevDef, hadPrev, epoch
 	}
-	return c.isReplaySafe(remoteName), ToolDefinition{}, false
+	if hadPrev {
+		return c.isReadOnly(prevDef), prevDef, true, epoch
+	}
+	return c.isReplaySafe(remoteName), ToolDefinition{}, false, epoch
 }
 
 func (c *Client) verifyToolContractAfterReconnect(ctx context.Context, remoteName string, prevDef ToolDefinition, hadPrev bool) error {
@@ -485,8 +567,16 @@ func compactSchema(raw json.RawMessage) []byte {
 
 // CallTool invokes a remote tool and maps its content blocks to agent.Block.
 // On HTTP 404 session expiry, it coalesces reconnects and only retries once when the
-// endpoint is trusted, the tool is ReplaySafe/read-only, and its contract still matches.
+// endpoint is trusted, the pre-send tool contract was ReplaySafe/read-only, and the
+// post-reconnect contract still matches.
 func (c *Client) CallTool(ctx context.Context, name string, args json.RawMessage) ([]agent.Block, error) {
+	if err := c.waitReadyForRequest(ctx); err != nil {
+		return nil, err
+	}
+	// Snapshot retry eligibility and contract BEFORE sending the first request so
+	// concurrent reconnects cannot retroactively promote a non-idempotent call.
+	origReplaySafe, origDef, hadOrigDef, origEpoch := c.snapshotToolContract(name)
+
 	blocks, err := c.callToolOnce(ctx, name, args)
 	if err == nil {
 		return blocks, nil
@@ -496,15 +586,17 @@ func (c *Client) CallTool(ctx context.Context, name string, args json.RawMessage
 		return nil, err
 	}
 
-	replaySafe, prevDef, hadPrev := c.replaySafetyForTool(name)
 	reconnErr := c.reconnect(ctx, staleSID, staleEpoch)
-	if !replaySafe {
+	if !origReplaySafe {
 		return nil, fmt.Errorf("mcpclient: session expired during non-idempotent tool %q (not retried): %w", name, err)
+	}
+	if staleEpoch != origEpoch {
+		return nil, fmt.Errorf("mcpclient: session epoch changed before tool %q send (not retried): %w", name, err)
 	}
 	if reconnErr != nil {
 		return nil, reconnErr
 	}
-	if verifyErr := c.verifyToolContractAfterReconnect(ctx, name, prevDef, hadPrev); verifyErr != nil {
+	if verifyErr := c.verifyToolContractAfterReconnect(ctx, name, origDef, hadOrigDef); verifyErr != nil {
 		return nil, verifyErr
 	}
 	return c.callToolOnce(ctx, name, args)

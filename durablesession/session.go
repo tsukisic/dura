@@ -36,8 +36,10 @@ type Session struct {
 	providerDone        chan struct{}
 	inputCalls          admissionCalls
 	backgroundProviders map[chan struct{}]struct{}
-	backgroundDone      chan error
+	bg                  *backgroundRunner
+	runBackground       func(context.Context) error
 	detachSummaryRetry  func()
+	subagentHost        *SubagentHost
 	subagentHooks       []*subagentHookEntry
 	model               string
 	baseModel           string
@@ -56,6 +58,7 @@ type Session struct {
 	listeners    []*listener
 	emitMu       sync.Mutex
 	transcriptMu sync.Mutex
+	notify       notifyDispatcher
 	closeOnce    sync.Once
 	closeErr     error
 }
@@ -146,6 +149,24 @@ func openSession(ctx context.Context, path string, config sdk.Config, opts Optio
 		}
 		if def.Kind == SubagentDriverTaskKind {
 			s.hasSubagentDriver = true
+			host := s.SubagentHost()
+			wrapped := def
+			if len(def.Phases) > 0 {
+				wrapped.Phases = make(map[string]durable.PhaseFunc, len(def.Phases))
+				for name, fn := range def.Phases {
+					phaseFn := fn
+					wrapped.Phases[name] = func(ctx context.Context, task *durable.TaskContext) error {
+						return phaseFn(withSubagentHost(ctx, host), task)
+					}
+				}
+			}
+			if def.Abort != nil {
+				abortFn := def.Abort
+				wrapped.Abort = func(ctx context.Context, task *durable.TaskContext) error {
+					return abortFn(withSubagentHost(ctx, host), task)
+				}
+			}
+			def = wrapped
 		}
 		err = rt.Register(def)
 	}
@@ -200,7 +221,7 @@ func (s *Session) Close() error {
 		s.inputCalls.Cancel()
 		inputDone := s.inputCalls.Drained()
 		active := s.active
-		bgDone := s.backgroundDone
+		bg := s.bg
 		closeHooks := s.snapshotSubagentCloseHooksLocked()
 		if active != nil {
 			active.cancelLife()
@@ -212,14 +233,16 @@ func (s *Session) Close() error {
 		<-inputDone
 		s.releasePin()
 		s.closeErr = s.rt.Close()
-		if bgDone != nil {
-			if err := <-bgDone; !errors.Is(err, context.Canceled) && !errors.Is(err, durable.ErrClosed) {
-				s.closeErr = errors.Join(s.closeErr, err)
+		if bg != nil {
+			<-bg.done
+			if bg.err != nil && !errors.Is(bg.err, context.Canceled) && !errors.Is(bg.err, durable.ErrClosed) {
+				s.closeErr = errors.Join(s.closeErr, bg.err)
 			}
 		}
 		for _, fn := range closeHooks {
 			fn()
 		}
+		s.notify.close(notifyCloseDrainTimeout)
 	})
 	return s.closeErr
 }

@@ -51,17 +51,22 @@ type activeRunner struct {
 	closing atomic.Bool
 }
 
+type runnerKey struct {
+	host    *durablesession.SubagentHost
+	agentID string
+}
+
 // TreeManager coordinates a persistent tree of isolated durable subagent sessions
 // backed by the root session's SQLite database.
 type TreeManager struct {
-	mu           sync.RWMutex
-	cfg          TreeConfig
-	sessionHost  *durablesession.SubagentHost
-	detachHooks  func()
-	tempStateDir string
+	mu            sync.RWMutex
+	cfg           TreeConfig
+	sessionHost   *durablesession.SubagentHost
+	hostDetachers map[*durablesession.SubagentHost]func()
+	tempStateDirs map[*durablesession.SubagentHost]string
 
 	runnerMu sync.Mutex
-	runners  map[string]*activeRunner
+	runners  map[runnerKey]*activeRunner
 
 	notifiedMu    sync.Mutex
 	notifiedStops map[string]bool
@@ -97,7 +102,9 @@ func NewTreeManager(cfg TreeConfig) *TreeManager {
 	}
 	return &TreeManager{
 		cfg:           cfg,
-		runners:       make(map[string]*activeRunner),
+		hostDetachers: make(map[*durablesession.SubagentHost]func()),
+		tempStateDirs: make(map[*durablesession.SubagentHost]string),
+		runners:       make(map[runnerKey]*activeRunner),
 		notifiedStops: make(map[string]bool),
 	}
 }
@@ -112,29 +119,47 @@ func (m *TreeManager) SessionOptions() durablesession.Options {
 }
 
 // AttachSession binds the manager to an opened root durablesession.Session.
+// Existing sessions keep their own isolated OnAbort/OnClose hooks until they close
+// so session switches never leak runners or route callbacks to the wrong root DB.
 func (m *TreeManager) AttachSession(s *durablesession.Session) error {
 	if s == nil {
 		return errors.New("orchestrate: nil root session")
 	}
 	host := s.SubagentHost()
 	m.mu.Lock()
-	if m.detachHooks != nil {
-		m.detachHooks()
-		m.detachHooks = nil
+	if m.hostDetachers == nil {
+		m.hostDetachers = make(map[*durablesession.SubagentHost]func())
+	}
+	if m.tempStateDirs == nil {
+		m.tempStateDirs = make(map[*durablesession.SubagentHost]string)
+	}
+	if prevDetach, exists := m.hostDetachers[host]; exists && prevDetach != nil {
+		prevDetach()
 	}
 	m.sessionHost = host
-	m.detachHooks = host.RegisterHooks(durablesession.SubagentHooks{
+	detach := host.RegisterHooks(durablesession.SubagentHooks{
 		OnAbort: func(ctx context.Context) {
-			_ = m.CancelAllActive(ctx, "parent session aborted")
+			_ = m.cancelAllActiveForHost(ctx, host, "parent session aborted")
 		},
 		OnClose: func() {
-			m.drainAllRunners()
-			m.cleanupTempStateDir()
+			m.drainRunnersForHost(host)
+			m.cleanupTempStateDir(host)
+			m.mu.Lock()
+			if fn := m.hostDetachers[host]; fn != nil {
+				delete(m.hostDetachers, host)
+				defer fn()
+			}
+			if m.sessionHost == host {
+				m.sessionHost = nil
+			}
+			m.mu.Unlock()
 		},
 	})
+	m.hostDetachers[host] = detach
 	m.mu.Unlock()
-	// Clear any transient parent tool leases left over from a crashed prior process.
-	return m.clearEphemeralRootLeases(context.Background())
+	// Reconcile root leases: drop transient ephemeral leases and orphaned intent
+	// leases while preserving persistent leases for unsettled ReplayContained intents.
+	return m.reconcileRootLeases(context.Background(), host)
 }
 
 // UpdateConfig dynamically updates provider, model, parent mode, workDir, and MCP tools
@@ -166,6 +191,21 @@ func (m *TreeManager) SetTrace(rec *trace.Recorder) {
 	m.mu.Unlock()
 }
 
+// SetHooks updates the hook middleware inherited by host subagents (PreToolUse policy)
+// and used for SubagentStop notifications.
+func (m *TreeManager) SetHooks(hooks durablesession.HookMiddleware) {
+	m.mu.Lock()
+	m.cfg.Hooks = hooks
+	m.mu.Unlock()
+}
+
+// Pool returns the currently configured bounded concurrency pool.
+func (m *TreeManager) Pool() *Pool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.cfg.Pool
+}
+
 // SetPool replaces the bounded concurrency pool used for subagent execution.
 func (m *TreeManager) SetPool(pool *Pool) {
 	if pool == nil {
@@ -191,8 +231,21 @@ func (m *TreeManager) host() *durablesession.SubagentHost {
 	return m.sessionHost
 }
 
-func (m *TreeManager) ensureStoragePaths(agentID string) (string, string, error) {
-	host := m.host()
+func (m *TreeManager) hostForContext(ctx context.Context) *durablesession.SubagentHost {
+	if h := durablesession.SubagentHostFromContext(ctx); h != nil {
+		return h
+	}
+	return m.host()
+}
+
+func (m *TreeManager) hostForScope(ctx context.Context, scope callerScope) *durablesession.SubagentHost {
+	if scope.rootHost != nil {
+		return scope.rootHost
+	}
+	return m.hostForContext(ctx)
+}
+
+func (m *TreeManager) ensureStoragePaths(host *durablesession.SubagentHost, agentID string) (string, string, error) {
 	var rootPath string
 	if host != nil {
 		rootPath = host.Path()
@@ -200,24 +253,29 @@ func (m *TreeManager) ensureStoragePaths(agentID string) (string, string, error)
 	m.mu.Lock()
 	stateDir := m.cfg.StateDir
 	if rootPath == "" && stateDir == "" {
-		if m.tempStateDir == "" {
-			dir, err := os.MkdirTemp("", "gopi-subagents-*")
+		if m.tempStateDirs == nil {
+			m.tempStateDirs = make(map[*durablesession.SubagentHost]string)
+		}
+		dir := m.tempStateDirs[host]
+		if dir == "" {
+			var err error
+			dir, err = os.MkdirTemp("", "gopi-subagents-*")
 			if err != nil {
 				m.mu.Unlock()
 				return "", "", err
 			}
-			m.tempStateDir = dir
+			m.tempStateDirs[host] = dir
 		}
-		stateDir = m.tempStateDir
+		stateDir = dir
 	}
 	m.mu.Unlock()
 	return subagentStoragePaths(rootPath, stateDir, agentID)
 }
 
-func (m *TreeManager) cleanupTempStateDir() {
+func (m *TreeManager) cleanupTempStateDir(host *durablesession.SubagentHost) {
 	m.mu.Lock()
-	dir := m.tempStateDir
-	m.tempStateDir = ""
+	dir := m.tempStateDirs[host]
+	delete(m.tempStateDirs, host)
 	m.mu.Unlock()
 	if dir != "" {
 		_ = os.RemoveAll(dir)
@@ -230,10 +288,11 @@ func (m *TreeManager) Tools() []agent.Tool {
 }
 
 type callerScope struct {
-	agentID string // "" for root
-	depth   int
-	mode    string // empty means read from current TreeConfig.ParentMode
-	workDir string // empty means read from current TreeConfig.WorkDir
+	agentID  string // "" for root
+	depth    int
+	mode     string // empty means read from current TreeConfig.ParentMode
+	workDir  string // empty means read from current TreeConfig.WorkDir
+	rootHost *durablesession.SubagentHost
 }
 
 func (m *TreeManager) resolveCaller(scope callerScope) (agentID string, depth int, mode, workDir string) {
@@ -251,19 +310,19 @@ func (m *TreeManager) resolveCaller(scope callerScope) (agentID string, depth in
 	return agentID, depth, mode, workDir
 }
 
-func (m *TreeManager) acquirePoolSlot(ctx context.Context) error {
+func (m *TreeManager) acquirePoolSlot(ctx context.Context) (func(), error) {
 	pool := m.config().Pool
 	select {
 	case <-ctx.Done():
-		return ctx.Err()
+		return nil, ctx.Err()
 	case pool.sem <- struct{}{}:
-		return nil
+		var once sync.Once
+		return func() {
+			once.Do(func() {
+				<-pool.sem
+			})
+		}, nil
 	}
-}
-
-func (m *TreeManager) releasePoolSlot() {
-	pool := m.config().Pool
-	<-pool.sem
 }
 
 type driverTaskInput struct {
@@ -301,25 +360,26 @@ func (m *TreeManager) DriverTaskDefinition() durable.TaskDefinition {
 	}
 }
 
-func (m *TreeManager) registerRunner(agentID string, r *activeRunner) {
+func (m *TreeManager) registerRunner(host *durablesession.SubagentHost, agentID string, r *activeRunner) {
 	m.runnerMu.Lock()
-	m.runners[agentID] = r
+	m.runners[runnerKey{host: host, agentID: agentID}] = r
 	m.runnerMu.Unlock()
 }
 
-func (m *TreeManager) unregisterRunner(agentID string, r *activeRunner) {
+func (m *TreeManager) unregisterRunner(host *durablesession.SubagentHost, agentID string, r *activeRunner) {
 	m.runnerMu.Lock()
-	if m.runners[agentID] == r {
-		delete(m.runners, agentID)
+	key := runnerKey{host: host, agentID: agentID}
+	if m.runners[key] == r {
+		delete(m.runners, key)
 	}
 	m.runnerMu.Unlock()
 }
 
 // stopRunner interrupts a running subagent session outside any SQLite transaction
 // or Session mutex and waits for it to close and release its .gopi-owner.lock.
-func (m *TreeManager) stopRunner(agentID string) {
+func (m *TreeManager) stopRunner(host *durablesession.SubagentHost, agentID string) {
 	m.runnerMu.Lock()
-	r := m.runners[agentID]
+	r := m.runners[runnerKey{host: host, agentID: agentID}]
 	m.runnerMu.Unlock()
 	if r == nil {
 		return
@@ -334,11 +394,13 @@ func (m *TreeManager) stopRunner(agentID string) {
 	<-r.done
 }
 
-func (m *TreeManager) drainAllRunners() {
+func (m *TreeManager) drainRunnersForHost(host *durablesession.SubagentHost) {
 	m.runnerMu.Lock()
-	list := make([]*activeRunner, 0, len(m.runners))
-	for _, r := range m.runners {
-		list = append(list, r)
+	var list []*activeRunner
+	for key, r := range m.runners {
+		if key.host == host {
+			list = append(list, r)
+		}
 	}
 	m.runnerMu.Unlock()
 	for _, r := range list {
@@ -364,7 +426,7 @@ func (m *TreeManager) runDriver(ctx context.Context, task *durable.TaskContext) 
 	if err := json.Unmarshal(task.Task().Input, &input); err != nil {
 		return fmt.Errorf("orchestrate: decode driver task input: %w", err)
 	}
-	host := m.host()
+	host := m.hostForContext(ctx)
 	if host == nil {
 		return errors.New("orchestrate: tree manager is not attached to a root session")
 	}
@@ -408,7 +470,7 @@ func (m *TreeManager) runDriver(ctx context.Context, task *durable.TaskContext) 
 		})
 	}
 	if rec.Cancelled {
-		return m.settleCanceledDriver(ctx, task, input, "subagent canceled")
+		return m.settleCanceledDriver(ctx, host, task, input, "subagent canceled")
 	}
 
 	m.fireHook("driver_before_child_open", input.AgentID, input.Turn)
@@ -417,15 +479,10 @@ func (m *TreeManager) runDriver(ctx context.Context, task *durable.TaskContext) 
 	}
 
 	// Acquire bounded concurrency pool slot ONLY while this subagent is actively running.
-	if err := m.acquirePoolSlot(ctx); err != nil {
+	// releaseSlot captures the exact *Pool instance it acquired from.
+	releaseSlot, err := m.acquirePoolSlot(ctx)
+	if err != nil {
 		return err
-	}
-	slotHeld := true
-	releaseSlot := func() {
-		if slotHeld {
-			slotHeld = false
-			m.releasePoolSlot()
-		}
 	}
 	defer releaseSlot()
 
@@ -448,48 +505,16 @@ func (m *TreeManager) runDriver(ctx context.Context, task *durable.TaskContext) 
 		},
 		done: make(chan struct{}),
 	}
-	m.registerRunner(input.AgentID, runner)
+	m.registerRunner(host, input.AgentID, runner)
 	runnerClosed := false
 	finishRunner := func() {
 		if !runnerClosed {
 			runnerClosed = true
-			m.unregisterRunner(input.AgentID, runner)
+			m.unregisterRunner(host, input.AgentID, runner)
 			close(runner.done)
 		}
 	}
 	defer finishRunner()
-
-	cfg := m.config()
-	if cfg.Provider == nil || strings.TrimSpace(cfg.Model) == "" {
-		return fmt.Errorf("orchestrate: subagent %q requires provider and model", input.AgentID)
-	}
-	if err := os.MkdirAll(filepath.Dir(rec.DBPath), 0o700); err != nil {
-		return err
-	}
-
-	childTools, err := m.buildChildTools(rec, cfg)
-	if err != nil {
-		return m.commitDriverOutcome(ctx, task, input, rec, "failed", "", err.Error(), started)
-	}
-
-	childCfg := sdk.Config{
-		Provider: cfg.Provider,
-		Model:    cfg.Model,
-		System:   cfg.System,
-		Tools:    childTools,
-		CWD:      rec.WorkDir,
-	}
-
-	cs, err := durablesession.Open(runCtx, rec.DBPath, childCfg)
-	if err != nil {
-		if runCtx.Err() != nil {
-			return runCtx.Err()
-		}
-		return err
-	}
-	childSessionMu.Lock()
-	childSession = cs
-	childSessionMu.Unlock()
 
 	closeChild := func() {
 		childSessionMu.Lock()
@@ -502,12 +527,62 @@ func (m *TreeManager) runDriver(ctx context.Context, task *durable.TaskContext) 
 	}
 	defer closeChild()
 
-	// Deliver any ready nested-wait signals to this child session before driving it.
-	if err := m.deliverReadyWaitersFor(runCtx, input.AgentID, cs); err != nil {
+	settleUnrecoverable := func(errMsg string) error {
+		closeChild()
+		finishRunner()
+		releaseSlot()
+		return m.failDriverOutcome(ctx, host, task, input, rec, errMsg, started)
+	}
+
+	cfg := m.config()
+	if err := checkWriteModeAllowed(cfg.ParentMode, poolModeCeiling(cfg.Pool), rec.Mode); err != nil {
+		return settleUnrecoverable(err.Error())
+	}
+	if cfg.Provider == nil || strings.TrimSpace(cfg.Model) == "" {
+		return settleUnrecoverable(fmt.Sprintf("orchestrate: subagent %q requires provider and model", input.AgentID))
+	}
+	if err := os.MkdirAll(filepath.Dir(rec.DBPath), 0o700); err != nil {
+		return settleUnrecoverable(err.Error())
+	}
+
+	childTools, err := m.buildChildTools(host, rec, cfg)
+	if err != nil {
+		return settleUnrecoverable(err.Error())
+	}
+
+	childCfg := sdk.Config{
+		Provider: cfg.Provider,
+		Model:    cfg.Model,
+		System:   cfg.System,
+		Tools:    childTools,
+		CWD:      rec.WorkDir,
+	}
+	childOpts := durablesession.Options{
+		Trace: cfg.Trace,
+	}
+	if rec.Mode == "host" {
+		if policyHooks := parentPolicyHooks(host, cfg); policyHooks != nil {
+			childOpts.Hooks = policyHooks
+		}
+	}
+
+	cs, err := durablesession.OpenWithOptions(runCtx, rec.DBPath, childCfg, childOpts)
+	if err != nil {
 		if runCtx.Err() != nil {
 			return runCtx.Err()
 		}
-		return err
+		return settleUnrecoverable(err.Error())
+	}
+	childSessionMu.Lock()
+	childSession = cs
+	childSessionMu.Unlock()
+
+	// Deliver any ready nested-wait signals to this child session before driving it.
+	if err := m.deliverReadyWaitersFor(runCtx, host, input.AgentID, cs); err != nil {
+		if runCtx.Err() != nil {
+			return runCtx.Err()
+		}
+		return settleUnrecoverable(err.Error())
 	}
 
 	var turns atomic.Int32
@@ -547,7 +622,7 @@ func (m *TreeManager) runDriver(ctx context.Context, task *durable.TaskContext) 
 	// Case 1: Nested subagent parked on wait_subagents / spawn(wait:true).
 	if errors.Is(runErr, durabletool.ErrSessionParked) {
 		m.fireHook("driver_before_park_wait", input.AgentID, input.Turn)
-		return m.parkDriverForNestedWaiters(ctx, task, input)
+		return m.parkDriverForNestedWaiters(ctx, host, task, input, rec, started)
 	}
 
 	// Case 2: Interrupted by root Close() or Cancel (no terminal outcome yet).
@@ -559,7 +634,7 @@ func (m *TreeManager) runDriver(ctx context.Context, task *durable.TaskContext) 
 		if runner.closing.Load() {
 			return durable.ErrTaskCanceled
 		}
-		return m.commitDriverOutcome(ctx, task, input, rec, "failed", "", runErr.Error(), started)
+		return m.failDriverOutcome(ctx, host, task, input, rec, runErr.Error(), started)
 	}
 
 	status := outcome.Status
@@ -575,15 +650,23 @@ func (m *TreeManager) runDriver(ctx context.Context, task *durable.TaskContext) 
 		return err
 	}
 
-	return m.commitDriverOutcome(ctx, task, input, rec, status, summary, errMsg, started)
+	return m.commitDriverOutcome(ctx, host, task, input, rec, status, summary, errMsg, started)
 }
 
 func isTerminalOutcomeStatus(status string) bool {
 	return status == "completed" || status == "failed" || status == "canceled"
 }
 
-func (m *TreeManager) parkDriverForNestedWaiters(ctx context.Context, task *durable.TaskContext, input driverTaskInput) error {
-	return task.Commit(ctx, func(tx *durable.Tx) error {
+func (m *TreeManager) parkDriverForNestedWaiters(
+	ctx context.Context,
+	host *durablesession.SubagentHost,
+	task *durable.TaskContext,
+	input driverTaskInput,
+	rec SubagentRecord,
+	started time.Time,
+) error {
+	var noWaiters bool
+	err := task.Commit(ctx, func(tx *durable.Tx) error {
 		state, err := readTreeState(tx.Document)
 		if err != nil {
 			return err
@@ -618,9 +701,31 @@ func (m *TreeManager) parkDriverForNestedWaiters(ctx context.Context, task *dura
 			}
 		}
 		if len(waiterKeys) == 0 {
-			return tx.Fail("subagent parked without registered nested waiters", driverTaskResult{
+			noWaiters = true
+			const errMsg = "subagent parked without registered nested waiters"
+			now := host.Now()
+			if cur, ok := state.Agents[input.AgentID]; ok {
+				if input.Turn >= cur.LastTurn {
+					cur.Running = false
+					cur.LastTurn = input.Turn
+					cur.LastStatus = "failed"
+					cur.LastSummary = ""
+					cur.LastError = errMsg
+					if cur.ActiveTaskID == task.Task().ID {
+						cur.ActiveTaskID = 0
+						cur.ActiveKey = ""
+					}
+					cur.UpdatedAt = now
+					state.Agents[input.AgentID] = cur
+				}
+			}
+			delete(state.WriteLeases, input.AgentID)
+			if err := tx.PutDocument(SubagentsDocument, state); err != nil {
+				return err
+			}
+			return tx.Fail(errMsg, driverTaskResult{
 				AgentID: input.AgentID, Turn: input.Turn, Status: "failed",
-				Error: "subagent parked without registered nested waiters",
+				Error: errMsg,
 			})
 		}
 		slices.Sort(waiterKeys)
@@ -635,6 +740,25 @@ func (m *TreeManager) parkDriverForNestedWaiters(ctx context.Context, task *dura
 		}
 		return tx.WaitTasks("run", cp, policy, depIDs...)
 	})
+	if err == nil && noWaiters {
+		parentLabel := rec.ParentID
+		if parentLabel == "" {
+			parentLabel = "root"
+		}
+		traceID := m.traceIDForHost(host, input.TraceID)
+		m.recordTrace(trace.Event{
+			Kind:          "subagent_complete",
+			TraceID:       traceID,
+			AgentID:       input.AgentID,
+			ParentAgentID: parentLabel,
+			Phase:         fmt.Sprintf("turn:%d", input.Turn),
+			Status:        "failed",
+			DurationMS:    time.Since(started).Milliseconds(),
+			Engine:        string(EngineDurable),
+		})
+		m.notifySubagentStopForHost(host, input.AgentID, parentLabel, input.Turn, "failed", "", "subagent parked without registered nested waiters", rec.WorkDir, traceID)
+	}
+	return err
 }
 
 func evalWaiterStatus(tx *durable.Tx, state SubagentTreeState, w PendingWaiter) (settled int, liveDeps []durable.TaskID, err error) {
@@ -656,8 +780,7 @@ func evalWaiterStatus(tx *durable.Tx, state SubagentTreeState, w PendingWaiter) 
 	return settled, liveDeps, nil
 }
 
-func (m *TreeManager) deliverReadyWaitersFor(ctx context.Context, agentID string, cs *durablesession.Session) error {
-	host := m.host()
+func (m *TreeManager) deliverReadyWaitersFor(ctx context.Context, host *durablesession.SubagentHost, agentID string, cs *durablesession.Session) error {
 	if host == nil {
 		return nil
 	}
@@ -735,13 +858,39 @@ func (m *TreeManager) deliverReadyWaitersFor(ctx context.Context, agentID string
 
 func (m *TreeManager) commitDriverOutcome(
 	ctx context.Context,
+	host *durablesession.SubagentHost,
 	task *durable.TaskContext,
 	input driverTaskInput,
 	rec SubagentRecord,
 	status, summary, errMsg string,
 	started time.Time,
 ) error {
-	now := m.host().Now()
+	return m.settleDriverOutcome(ctx, host, task, input, rec, status, summary, errMsg, started, false)
+}
+
+func (m *TreeManager) failDriverOutcome(
+	ctx context.Context,
+	host *durablesession.SubagentHost,
+	task *durable.TaskContext,
+	input driverTaskInput,
+	rec SubagentRecord,
+	errMsg string,
+	started time.Time,
+) error {
+	return m.settleDriverOutcome(ctx, host, task, input, rec, "failed", "", errMsg, started, true)
+}
+
+func (m *TreeManager) settleDriverOutcome(
+	ctx context.Context,
+	host *durablesession.SubagentHost,
+	task *durable.TaskContext,
+	input driverTaskInput,
+	rec SubagentRecord,
+	status, summary, errMsg string,
+	started time.Time,
+	failTask bool,
+) error {
+	now := host.Now()
 	result := driverTaskResult{
 		AgentID: input.AgentID,
 		Turn:    input.Turn,
@@ -774,6 +923,9 @@ func (m *TreeManager) commitDriverOutcome(
 		if err := tx.PutDocument(SubagentsDocument, state); err != nil {
 			return err
 		}
+		if failTask {
+			return tx.Fail(errMsg, result)
+		}
 		return tx.Complete(result)
 	})
 	if err == nil {
@@ -781,7 +933,7 @@ func (m *TreeManager) commitDriverOutcome(
 		if parentLabel == "" {
 			parentLabel = "root"
 		}
-		traceID := m.traceID(input.TraceID)
+		traceID := m.traceIDForHost(host, input.TraceID)
 		m.recordTrace(trace.Event{
 			Kind:          "subagent_complete",
 			TraceID:       traceID,
@@ -792,13 +944,13 @@ func (m *TreeManager) commitDriverOutcome(
 			DurationMS:    time.Since(started).Milliseconds(),
 			Engine:        string(EngineDurable),
 		})
-		m.notifySubagentStop(input.AgentID, parentLabel, input.Turn, status, summary, errMsg, rec.WorkDir, traceID)
+		m.notifySubagentStopForHost(host, input.AgentID, parentLabel, input.Turn, status, summary, errMsg, rec.WorkDir, traceID)
 	}
 	return err
 }
 
-func (m *TreeManager) settleCanceledDriver(ctx context.Context, task *durable.TaskContext, input driverTaskInput, reason string) error {
-	now := m.host().Now()
+func (m *TreeManager) settleCanceledDriver(ctx context.Context, host *durablesession.SubagentHost, task *durable.TaskContext, input driverTaskInput, reason string) error {
+	now := host.Now()
 	result := driverTaskResult{
 		AgentID: input.AgentID,
 		Turn:    input.Turn,
@@ -841,7 +993,7 @@ func (m *TreeManager) settleCanceledDriver(ctx context.Context, task *durable.Ta
 		if parentLabel == "" {
 			parentLabel = "root"
 		}
-		m.notifySubagentStop(input.AgentID, parentLabel, input.Turn, "canceled", "", reason, workDir, m.traceID(input.TraceID))
+		m.notifySubagentStopForHost(host, input.AgentID, parentLabel, input.Turn, "canceled", "", reason, workDir, m.traceIDForHost(host, input.TraceID))
 	}
 	return err
 }
@@ -851,16 +1003,17 @@ func (m *TreeManager) abortDriver(ctx context.Context, task *durable.TaskContext
 	if err := json.Unmarshal(task.Task().Input, &input); err != nil {
 		return task.Commit(ctx, func(tx *durable.Tx) error { return tx.Abort(nil) })
 	}
+	host := m.hostForContext(ctx)
 	// Ensure any active runner has exited and released .gopi-owner.lock outside the transaction.
-	m.stopRunner(input.AgentID)
+	m.stopRunner(host, input.AgentID)
 	reason := task.Task().CancelReason
 	if reason == "" {
 		reason = "subagent canceled"
 	}
-	return m.settleCanceledDriver(ctx, task, input, reason)
+	return m.settleCanceledDriver(ctx, host, task, input, reason)
 }
 
-func (m *TreeManager) buildChildTools(rec SubagentRecord, cfg TreeConfig) ([]agent.Tool, error) {
+func (m *TreeManager) buildChildTools(host *durablesession.SubagentHost, rec SubagentRecord, cfg TreeConfig) ([]agent.Tool, error) {
 	var tools []agent.Tool
 	switch rec.Mode {
 	case "readonly":
@@ -879,6 +1032,9 @@ func (m *TreeManager) buildChildTools(rec SubagentRecord, cfg TreeConfig) ([]age
 		tools = append(tools, built...)
 		tools = append(tools, filterTrustedReadOnlyMCPTools(cfg.MCPTools)...)
 	case "host":
+		if err := checkWriteModeAllowed(cfg.ParentMode, poolModeCeiling(cfg.Pool), rec.Mode); err != nil {
+			return nil, err
+		}
 		backend, err := newConfinedSubagentBackend(rec.WorkDir, false)
 		if err != nil {
 			return nil, err
@@ -906,24 +1062,35 @@ func (m *TreeManager) buildChildTools(rec SubagentRecord, cfg TreeConfig) ([]age
 	// Attach nested subagent tools when this node is allowed to spawn deeper children.
 	if rec.Depth < cfg.MaxDepth {
 		tools = append(tools, m.toolsForCaller(callerScope{
-			agentID: rec.ID,
-			depth:   rec.Depth,
-			mode:    rec.Mode,
-			workDir: rec.WorkDir,
+			agentID:  rec.ID,
+			depth:    rec.Depth,
+			mode:     rec.Mode,
+			workDir:  rec.WorkDir,
+			rootHost: host,
 		})...)
 	}
 	return tools, nil
 }
 
-// CancelSubtree durably cancels targetID and all of its descendants:
-// 1. Single root transaction marks subtree Cancelled=true and calls tx.Cancel on driver tasks.
-// 2. Outside transactions/locks, interrupts running child sessions and waits for them to close
-//    (releasing all .gopi-owner.lock files).
-// 3. Releases write leases and finalizes canceled records in the root DB.
+// CancelSubtree durably cancels targetID and all of its descendants from the root scope.
 func (m *TreeManager) CancelSubtree(ctx context.Context, targetID, reason string) ([]string, error) {
-	host := m.host()
+	return m.CancelSubtreeForCaller(ctx, "", targetID, reason)
+}
+
+// CancelSubtreeForCaller durably cancels targetID and all of its descendants on
+// behalf of callerAgentID ("" for the root session). Non-root callers may only
+// cancel their strict descendants, preventing self-wait deadlocks and cross-branch
+// privilege escalation.
+func (m *TreeManager) CancelSubtreeForCaller(ctx context.Context, callerAgentID, targetID, reason string) ([]string, error) {
+	return m.cancelSubtreeOnHost(ctx, m.hostForContext(ctx), callerAgentID, targetID, reason)
+}
+
+func (m *TreeManager) cancelSubtreeOnHost(ctx context.Context, host *durablesession.SubagentHost, callerAgentID, targetID, reason string) ([]string, error) {
 	if host == nil {
 		return nil, errors.New("orchestrate: tree manager not attached")
+	}
+	if callerAgentID != "" && callerAgentID == targetID {
+		return nil, fmt.Errorf("orchestrate: subagent %q cannot cancel itself", callerAgentID)
 	}
 	if reason == "" {
 		reason = "canceled"
@@ -933,6 +1100,7 @@ func (m *TreeManager) CancelSubtree(ctx context.Context, targetID, reason string
 		parents  = make(map[string]string)
 		taskIDs  []durable.TaskID
 		notFound bool
+		authErr  error
 	)
 	now := host.Now()
 	if err := host.Transaction(ctx, func(tx durablesession.SubagentTx) error {
@@ -942,6 +1110,10 @@ func (m *TreeManager) CancelSubtree(ctx context.Context, targetID, reason string
 		}
 		if _, ok := state.Agents[targetID]; !ok {
 			notFound = true
+			return nil
+		}
+		if callerAgentID != "" && !isStrictDescendant(state.Agents, callerAgentID, targetID) {
+			authErr = fmt.Errorf("orchestrate: subagent %q is not authorized to cancel %q (not a descendant)", callerAgentID, targetID)
 			return nil
 		}
 		ids = collectSubtreeIDs(state.Agents, targetID)
@@ -965,11 +1137,14 @@ func (m *TreeManager) CancelSubtree(ctx context.Context, targetID, reason string
 	if notFound {
 		return nil, fmt.Errorf("orchestrate: subagent %q not found", targetID)
 	}
+	if authErr != nil {
+		return nil, authErr
+	}
 
 	// Stage 2: Outside any transaction or Session mutex, stop active child runners
 	// and wait for their SQLite handles (.gopi-owner.lock) to close cleanly.
 	for _, id := range ids {
-		m.stopRunner(id)
+		m.stopRunner(host, id)
 	}
 
 	// Stage 3: Release write leases and ensure canceled state is finalized even
@@ -1023,7 +1198,7 @@ func (m *TreeManager) CancelSubtree(ctx context.Context, targetID, reason string
 		}
 		m.recordTrace(trace.Event{
 			Kind:          "subagent_cancel",
-			TraceID:       m.traceID(""),
+			TraceID:       m.traceIDForHost(host, ""),
 			AgentID:       id,
 			ParentAgentID: parentLabel,
 			Phase:         "cancel",
@@ -1036,7 +1211,7 @@ func (m *TreeManager) CancelSubtree(ctx context.Context, targetID, reason string
 		if parentLabel == "" {
 			parentLabel = "root"
 		}
-		m.notifySubagentStop(st.agentID, parentLabel, st.turn, "canceled", "", reason, st.workDir, m.traceID(""))
+		m.notifySubagentStopForHost(host, st.agentID, parentLabel, st.turn, "canceled", "", reason, st.workDir, m.traceIDForHost(host, ""))
 	}
 	_ = taskIDs
 	return ids, nil
@@ -1044,7 +1219,10 @@ func (m *TreeManager) CancelSubtree(ctx context.Context, targetID, reason string
 
 // CancelAllActive cancels every currently active subagent subtree (called on parent Abort/AbortPending).
 func (m *TreeManager) CancelAllActive(ctx context.Context, reason string) error {
-	host := m.host()
+	return m.cancelAllActiveForHost(ctx, m.hostForContext(ctx), reason)
+}
+
+func (m *TreeManager) cancelAllActiveForHost(ctx context.Context, host *durablesession.SubagentHost, reason string) error {
 	if host == nil {
 		return nil
 	}
@@ -1078,18 +1256,18 @@ func (m *TreeManager) CancelAllActive(ctx context.Context, reason string) error 
 	activeRoots = slices.Compact(activeRoots)
 	var errs []error
 	for _, id := range activeRoots {
-		if _, err := m.CancelSubtree(ctx, id, reason); err != nil {
+		if _, err := m.cancelSubtreeOnHost(ctx, host, "", id, reason); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
 }
 
-func (m *TreeManager) traceID(explicit string) string {
+func (m *TreeManager) traceIDForHost(host *durablesession.SubagentHost, explicit string) string {
 	if explicit != "" {
 		return explicit
 	}
-	if host := m.host(); host != nil {
+	if host != nil {
 		return host.TraceID()
 	}
 	return ""
@@ -1102,20 +1280,66 @@ func (m *TreeManager) recordTrace(ev trace.Event) {
 	}
 }
 
-func (m *TreeManager) notifySubagentStop(subagentID, parentID string, turn int, status, summary, errMsg, workDir, traceID string) {
+type childPreToolPolicyHooks struct {
+	parent durablesession.HookMiddleware
+}
+
+func (w childPreToolPolicyHooks) PreToolFailPolicy() durablesession.FailPolicy {
+	if p, ok := w.parent.(durablesession.PreToolFailPolicyProvider); ok {
+		return p.PreToolFailPolicy()
+	}
+	return ""
+}
+
+func (w childPreToolPolicyHooks) SessionStart(context.Context, durablesession.SessionStartEvent) (durablesession.SessionStartResult, error) {
+	return durablesession.SessionStartResult{}, nil
+}
+
+func (w childPreToolPolicyHooks) BeforePrompt(context.Context, durablesession.BeforePromptEvent) (durablesession.BeforePromptResult, error) {
+	return durablesession.BeforePromptResult{}, nil
+}
+
+func (w childPreToolPolicyHooks) PreToolUse(ctx context.Context, ev durablesession.PreToolUseEvent) (durablesession.PreToolUseResult, error) {
+	return w.parent.PreToolUse(ctx, ev)
+}
+
+func (w childPreToolPolicyHooks) PostToolUse(context.Context, durablesession.PostToolUseEvent) (durablesession.PostToolUseResult, error) {
+	return durablesession.PostToolUseResult{}, nil
+}
+
+func (w childPreToolPolicyHooks) TurnEnd(context.Context, durablesession.TurnEndEvent) error {
+	return nil
+}
+
+func (w childPreToolPolicyHooks) SubagentStop(context.Context, durablesession.SubagentStopEvent) error {
+	return nil
+}
+
+func parentPolicyHooks(host *durablesession.SubagentHost, cfg TreeConfig) durablesession.HookMiddleware {
+	parent := cfg.Hooks
+	if parent == nil && host != nil {
+		parent = host.Hooks()
+	}
+	if parent == nil {
+		return nil
+	}
+	return childPreToolPolicyHooks{parent: parent}
+}
+
+func (m *TreeManager) notifySubagentStopForHost(host *durablesession.SubagentHost, subagentID, parentID string, turn int, status, summary, errMsg, workDir, traceID string) {
 	eventID := fmt.Sprintf("%s:turn:%d:%s", subagentID, turn, status)
+	dedupKey := fmt.Sprintf("%p:%s", host, eventID)
 	m.notifiedMu.Lock()
 	if m.notifiedStops == nil {
 		m.notifiedStops = make(map[string]bool)
 	}
-	if m.notifiedStops[eventID] {
+	if m.notifiedStops[dedupKey] {
 		m.notifiedMu.Unlock()
 		return
 	}
-	m.notifiedStops[eventID] = true
+	m.notifiedStops[dedupKey] = true
 	m.notifiedMu.Unlock()
 
-	host := m.host()
 	sessionID := ""
 	if host != nil {
 		sessionID = host.SessionID()
@@ -1133,39 +1357,47 @@ func (m *TreeManager) notifySubagentStop(subagentID, parentID string, turn int, 
 		TraceID:       traceID,
 	}
 	cfg := m.config()
+	if host != nil {
+		if cfg.Hooks != nil {
+			host.NotifySubagentStopWithHooks(context.Background(), cfg.Hooks, ev)
+			return
+		}
+		host.NotifySubagentStop(context.Background(), ev)
+		return
+	}
 	if cfg.Hooks != nil {
-		notifyCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		started := time.Now()
-		err := cfg.Hooks.SubagentStop(notifyCtx, ev)
-		dur := time.Since(started).Milliseconds()
-		if err != nil {
+		// Detached fallback: still non-blocking so a slow hook cannot stall callers.
+		hooks := cfg.Hooks
+		go func() {
+			notifyCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			started := time.Now()
+			err := hooks.SubagentStop(notifyCtx, ev)
+			dur := time.Since(started).Milliseconds()
+			if err != nil {
+				m.recordTrace(trace.Event{
+					Kind:          "hook_degraded",
+					Phase:         "SubagentStop",
+					TraceID:       traceID,
+					AgentID:       subagentID,
+					ParentAgentID: parentID,
+					Disposition:   string(durablesession.FailOpen),
+					Status:        status,
+					DurationMS:    dur,
+					ErrorKind:     "hook_error",
+				})
+				return
+			}
 			m.recordTrace(trace.Event{
-				Kind:          "hook_degraded",
+				Kind:          "hook_run",
 				Phase:         "SubagentStop",
 				TraceID:       traceID,
 				AgentID:       subagentID,
 				ParentAgentID: parentID,
-				Disposition:   string(durablesession.FailOpen),
+				Disposition:   "notified",
 				Status:        status,
 				DurationMS:    dur,
-				ErrorKind:     "hook_error",
 			})
-			return
-		}
-		m.recordTrace(trace.Event{
-			Kind:          "hook_run",
-			Phase:         "SubagentStop",
-			TraceID:       traceID,
-			AgentID:       subagentID,
-			ParentAgentID: parentID,
-			Disposition:   "notified",
-			Status:        status,
-			DurationMS:    dur,
-		})
-		return
-	}
-	if host != nil {
-		host.NotifySubagentStop(context.Background(), ev)
+		}()
 	}
 }

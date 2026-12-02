@@ -63,6 +63,7 @@ func WithStrictCollisions(strict bool) ManagerOption {
 // their instructions, tracks structured diagnostics, and shuts all clients down cleanly.
 type Manager struct {
 	mu               sync.Mutex
+	closed           bool
 	order            []string
 	clients          map[string]*Client
 	tools            []agent.Tool
@@ -172,6 +173,9 @@ func (m *Manager) AttachClient(label string, client *Client, tools []agent.Tool)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.closed {
+		return errors.New("mcpclient: manager is closed")
+	}
 	if _, exists := m.clients[label]; exists {
 		diag := Diagnostic{Server: label, Stage: "config", Err: fmt.Errorf("mcpclient: duplicate server %q", label)}
 		m.diagnostics = append(m.diagnostics, diag)
@@ -287,6 +291,7 @@ func (m *Manager) Close(ctx context.Context) error {
 	}
 	m.closeOnce.Do(func() {
 		m.mu.Lock()
+		m.closed = true
 		clients := make([]*Client, 0, len(m.order))
 		for _, label := range m.order {
 			if c := m.clients[label]; c != nil {
