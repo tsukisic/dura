@@ -1,0 +1,22 @@
+# Local planning, docs, and reference sources
+.planning/
+doc/
+docs/
+reference/
+
+# Local SQLite databases and runtime artifacts
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.gopi-owner.lock
+
+# Build and test artifacts
+/gopi
+/dura
+/dist/
+*.test
+coverage.out
+.DS_Store
