@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/tsukisic/gopi/agent"
@@ -25,17 +26,46 @@ const (
 
 var stateDocument = durable.DocumentDefinition{Key: "gopi.conversation", Version: schemaVersion}
 
+// TurnRecord tracks the durable admission and terminal receipt of one keyed turn.
+type TurnRecord struct {
+	GenerationID durable.TaskID `json:"generationId"`
+	UserEntryID  string         `json:"userEntryId"`
+	InputHash    string         `json:"inputHash"`
+	Status       string         `json:"status"` // "running" | "completed" | "failed" | "canceled"
+	Summary      string         `json:"summary,omitempty"`
+	Error        string         `json:"error,omitempty"`
+}
+
+// TurnOutcome is the terminal or parked outcome returned by PromptWithKey.
+type TurnOutcome struct {
+	GenerationID durable.TaskID `json:"generationId"`
+	UserEntryID  string         `json:"userEntryId"`
+	Status       string         `json:"status"` // "completed" | "failed" | "canceled" | "parked"
+	Summary      string         `json:"summary,omitempty"`
+	Error        string         `json:"error,omitempty"`
+}
+
+func isTerminalTurnStatus(status string) bool {
+	switch status {
+	case "completed", "failed", "canceled":
+		return true
+	default:
+		return false
+	}
+}
+
 type persistedState struct {
-	Active           durable.TaskID    `json:"active,omitempty"`
-	TraceID          string            `json:"traceId,omitempty"`
-	NextModel        string            `json:"nextModel,omitempty"` // selection awaiting a transcript entry
-	Count            int               `json:"count"`
-	Head             string            `json:"head,omitempty"`
-	Steer            []agent.Message   `json:"steer,omitempty"`
-	FollowUp         []agent.Message   `json:"followUp,omitempty"`
-	LastToolTasks    []durable.TaskID  `json:"lastToolTasks,omitempty"`
-	CompactionWrites []compactionWrite `json:"compactionWrites,omitempty"`
-	Aborted          bool              `json:"aborted,omitempty"`
+	Active           durable.TaskID        `json:"active,omitempty"`
+	TraceID          string                `json:"traceId,omitempty"`
+	NextModel        string                `json:"nextModel,omitempty"` // selection awaiting a transcript entry
+	Count            int                   `json:"count"`
+	Head             string                `json:"head,omitempty"`
+	Steer            []agent.Message       `json:"steer,omitempty"`
+	FollowUp         []agent.Message       `json:"followUp,omitempty"`
+	LastToolTasks    []durable.TaskID      `json:"lastToolTasks,omitempty"`
+	CompactionWrites []compactionWrite     `json:"compactionWrites,omitempty"`
+	Turns            map[string]TurnRecord `json:"turns,omitempty"`
+	Aborted          bool                  `json:"aborted,omitempty"`
 }
 
 func (state persistedState) head() string {
@@ -46,7 +76,15 @@ func (state persistedState) head() string {
 }
 
 func (state persistedState) idle() persistedState {
-	return persistedState{TraceID: state.TraceID, Count: state.Count, Head: state.Head, NextModel: state.NextModel, LastToolTasks: state.LastToolTasks, CompactionWrites: state.CompactionWrites}
+	return persistedState{
+		TraceID:          state.TraceID,
+		Count:            state.Count,
+		Head:             state.Head,
+		NextModel:        state.NextModel,
+		LastToolTasks:    state.LastToolTasks,
+		CompactionWrites: state.CompactionWrites,
+		Turns:            state.Turns,
+	}
 }
 
 func readState(tx *durable.Tx) (persistedState, error) {
@@ -209,6 +247,18 @@ func finishTask(tx *durable.Tx, state *persistedState, reason string) error {
 	if err := clearProgress(tx); err != nil {
 		return err
 	}
+	status := "completed"
+	errMsg := reason
+	if reason != "" {
+		if state.Aborted && reason == context.Canceled.Error() {
+			status = "canceled"
+		} else {
+			status = "failed"
+		}
+	}
+	if err := recordTurnOutcome(tx, state, state.Active, status, errMsg); err != nil {
+		return err
+	}
 	if err := tx.PutDocument(stateDocument, state.idle()); err != nil {
 		return err
 	}
@@ -216,6 +266,61 @@ func finishTask(tx *durable.Tx, state *persistedState, reason string) error {
 		return tx.Fail(reason, nil)
 	}
 	return tx.Complete(nil)
+}
+
+func recordTurnOutcome(tx *durable.Tx, state *persistedState, genID durable.TaskID, status, errMsg string) error {
+	if genID == 0 || len(state.Turns) == 0 || !isTerminalTurnStatus(status) {
+		return nil
+	}
+	for key, rec := range state.Turns {
+		if rec.GenerationID != genID {
+			continue
+		}
+		if isTerminalTurnStatus(rec.Status) {
+			return nil
+		}
+		summary, err := extractLastAssistantText(tx.Document, state.Count, rec.UserEntryID)
+		if err != nil {
+			return err
+		}
+		rec.Status = status
+		rec.Summary = summary
+		rec.Error = errMsg
+		state.Turns[key] = rec
+		return nil
+	}
+	return nil
+}
+
+func extractLastAssistantText(document func(durable.DocumentDefinition) (durable.Document, error), count int, stopAtEntryID string) (string, error) {
+	for i := count; i >= 1; i-- {
+		doc, err := document(messageDocument(i))
+		if err != nil {
+			return "", fmt.Errorf("read transcript entry %d: %w", i, err)
+		}
+		var entry transcript.Entry
+		if err := json.Unmarshal(doc.Value, &entry); err != nil {
+			return "", fmt.Errorf("decode transcript entry %d: %w", i, err)
+		}
+		if entry.Message != nil && entry.Message.Role == "assistant" {
+			var b strings.Builder
+			for _, block := range entry.Message.Content {
+				if block.Type == "text" && block.Text != "" {
+					if b.Len() > 0 {
+						b.WriteByte('\n')
+					}
+					b.WriteString(block.Text)
+				}
+			}
+			if b.Len() > 0 {
+				return b.String(), nil
+			}
+		}
+		if stopAtEntryID != "" && entry.ID == stopAtEntryID {
+			break
+		}
+	}
+	return "", nil
 }
 
 func (s *Session) readTaskState(ctx context.Context) (persistedState, error) {

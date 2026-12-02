@@ -17,9 +17,11 @@ import (
 )
 
 type Session struct {
-	rt             *durable.Runtime
-	autoCompaction sdk.AutoCompactionConfig
-	controls       *sdk.Controls
+	rt                *durable.Runtime
+	path              string
+	hasSubagentDriver bool
+	autoCompaction    sdk.AutoCompactionConfig
+	controls          *sdk.Controls
 
 	mu                  sync.Mutex
 	provider            agent.Provider
@@ -28,6 +30,7 @@ type Session struct {
 	backgroundProviders map[chan struct{}]struct{}
 	backgroundDone      chan error
 	detachSummaryRetry  func()
+	subagentHooks       []*subagentHookEntry
 	model               string
 	baseModel           string
 	system              string
@@ -68,14 +71,14 @@ var _ sdk.Conversation = (*Session)(nil)
 
 // Open opens a SQLite session and loads its committed transcript.
 func Open(ctx context.Context, path string, config sdk.Config) (*Session, error) {
-	return openSession(ctx, config, Options{}, func() (*durable.Runtime, error) {
+	return openSession(ctx, path, config, Options{}, func() (*durable.Runtime, error) {
 		return durable.Open(path)
 	})
 }
 
 // OpenMemory creates an isolated SQLite session for the lifetime of the session.
 func OpenMemory(ctx context.Context, config sdk.Config) (*Session, error) {
-	return openSession(ctx, config, Options{}, durable.OpenMemory)
+	return openSession(ctx, "", config, Options{}, durable.OpenMemory)
 }
 
 func executionControls(config sdk.Config) (*sdk.Controls, error) {
@@ -88,7 +91,7 @@ func executionControls(config sdk.Config) (*sdk.Controls, error) {
 	return config.ExecutionControls()
 }
 
-func openSession(ctx context.Context, config sdk.Config, opts Options, openRuntime func() (*durable.Runtime, error)) (*Session, error) {
+func openSession(ctx context.Context, path string, config sdk.Config, opts Options, openRuntime func() (*durable.Runtime, error)) (*Session, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -96,7 +99,7 @@ func openSession(ctx context.Context, config sdk.Config, opts Options, openRunti
 	if err != nil {
 		return nil, err
 	}
-	s := &Session{provider: config.Provider, model: config.Model, baseModel: config.Model, system: config.System, autoCompaction: config.AutoCompaction, controls: controls}
+	s := &Session{path: path, provider: config.Provider, model: config.Model, baseModel: config.Model, system: config.System, autoCompaction: config.AutoCompaction, controls: controls}
 	if _, err := s.SetTools(config.Tools); err != nil {
 		return nil, err
 	}
@@ -129,6 +132,9 @@ func openSession(ctx context.Context, config sdk.Config, opts Options, openRunti
 			err = fmt.Errorf("task kind %q is reserved for the session", def.Kind)
 			break
 		}
+		if def.Kind == SubagentDriverTaskKind {
+			s.hasSubagentDriver = true
+		}
 		err = rt.Register(def)
 	}
 	var state persistedState
@@ -158,6 +164,11 @@ func openSession(ctx context.Context, config sdk.Config, opts Options, openRunti
 	if err := s.flushModelSelection(ctx); err != nil {
 		return nil, errors.Join(err, rt.Close())
 	}
+	if opts.OnOpen != nil {
+		if err := opts.OnOpen(s); err != nil {
+			return nil, errors.Join(err, rt.Close())
+		}
+	}
 	if err := s.startBackgroundScheduler(ctx); err != nil {
 		return nil, errors.Join(err, rt.Close())
 	}
@@ -174,6 +185,8 @@ func (s *Session) Close() error {
 		s.inputCalls.Cancel()
 		inputDone := s.inputCalls.Drained()
 		active := s.active
+		bgDone := s.backgroundDone
+		closeHooks := s.snapshotSubagentCloseHooksLocked()
 		if active != nil {
 			active.cancelLife()
 		}
@@ -184,10 +197,13 @@ func (s *Session) Close() error {
 		<-inputDone
 		s.releasePin()
 		s.closeErr = s.rt.Close()
-		if s.backgroundDone != nil {
-			if err := <-s.backgroundDone; !errors.Is(err, context.Canceled) && !errors.Is(err, durable.ErrClosed) {
+		if bgDone != nil {
+			if err := <-bgDone; !errors.Is(err, context.Canceled) && !errors.Is(err, durable.ErrClosed) {
 				s.closeErr = errors.Join(s.closeErr, err)
 			}
+		}
+		for _, fn := range closeHooks {
+			fn()
 		}
 	})
 	return s.closeErr
@@ -318,9 +334,13 @@ func (s *Session) Messages() []agent.Message {
 // Abort requests cancellation. The active Prompt or Resume returns after settlement.
 func (s *Session) Abort() {
 	s.mu.Lock()
+	closed := s.closed
 	op, id := s.active, s.pending
 	if op == nil {
 		s.mu.Unlock()
+		if !closed {
+			s.runSubagentAbortHooks(context.Background())
+		}
 		return
 	}
 	op.aborted = true
@@ -328,6 +348,7 @@ func (s *Session) Abort() {
 	if op.cancelTools != nil {
 		op.cancelTools()
 		s.mu.Unlock()
+		s.runSubagentAbortHooks(context.Background())
 		return
 	}
 	s.mu.Unlock()
@@ -340,9 +361,11 @@ func (s *Session) Abort() {
 		_ = s.markAborted(op.life, id)
 	}
 	if err == nil && task.Phase == phaseToolTasks && s.markAborted(op.life, id) == nil {
+		s.runSubagentAbortHooks(context.Background())
 		return
 	}
 	op.cancel()
+	s.runSubagentAbortHooks(context.Background())
 }
 
 // toolContext lets Abort stop tool bodies while the phase records receipts.
@@ -602,8 +625,17 @@ func (s *Session) retire(ctx context.Context, task durable.Task) error {
 	var entries []transcript.Entry
 	if err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
 		state, err := readState(tx)
-		if err != nil || state.Active == 0 {
+		if err != nil {
 			return err
+		}
+		if state.Active == 0 {
+			if task.Kind == generationKind {
+				if err := recordTurnOutcome(tx, &state, task.ID, turnStatusFromTask(task), task.Error); err != nil {
+					return err
+				}
+				return tx.PutDocument(stateDocument, state)
+			}
+			return nil
 		}
 		if state.Active != task.ID {
 			return transcript.ErrStoreConflict
@@ -618,6 +650,9 @@ func (s *Session) retire(ctx context.Context, task durable.Task) error {
 		}
 		if task.Kind == generationKind {
 			if err := clearProgress(tx); err != nil {
+				return err
+			}
+			if err := recordTurnOutcome(tx, &state, task.ID, turnStatusFromTask(task), task.Error); err != nil {
 				return err
 			}
 		}

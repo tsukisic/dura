@@ -59,6 +59,7 @@ type modeRuntime struct {
 	tracePath      string
 	traceRec       *trace.Recorder
 	pool           *orchestrate.Pool
+	treeMgr        *orchestrate.TreeManager
 	subagents      bool
 }
 
@@ -141,10 +142,41 @@ func (h *toolHost) initRuntimeFromSettings(ctx context.Context, res *resources.R
 	if h.runtime.pool == nil {
 		h.runtime.pool = orchestrate.NewPool(orchestrate.PoolConfig{
 			MaxConcurrency: 4,
-			AllowedMode:    codingtools.ModeReadOnly,
+			AllowedMode:    codingtools.ModeExecute,
 			Trace:          h.runtime.traceRec,
 		})
 	}
+	if h.runtime.treeMgr == nil {
+		if h.treeMgr != nil {
+			h.runtime.treeMgr = h.treeMgr
+		} else {
+			model := ""
+			if h.target != nil {
+				model = h.target.Model()
+			}
+			var prov agent.Provider
+			if routes != nil {
+				prov = routes.execution()
+			}
+			h.runtime.treeMgr = orchestrate.NewTreeManager(orchestrate.TreeConfig{
+				Pool:       h.runtime.pool,
+				Provider:   prov,
+				Model:      model,
+				WorkDir:    res.CWD,
+				ParentMode: string(h.runtime.mode),
+				MaxDepth:   1,
+				Trace:      h.runtime.traceRec,
+			})
+			h.treeMgr = h.runtime.treeMgr
+			if h.target != nil {
+				if ds := h.target.DurableSession(); ds != nil {
+					_ = h.runtime.treeMgr.AttachSession(ds)
+				}
+			}
+		}
+	}
+	h.runtime.treeMgr.SetPool(h.runtime.pool)
+	h.runtime.treeMgr.SetTrace(h.runtime.traceRec)
 	if !h.runtime.mcpDiscovered && !h.options.offline && !h.options.noTools {
 		mgr, err := h.discoverMCPManager(ctx, res, routes)
 		if err != nil {
@@ -160,7 +192,8 @@ func (h *toolHost) initRuntimeFromSettings(ctx context.Context, res *resources.R
 
 func reservedBuiltinToolNames() []string {
 	names, _ := codingtools.ToolNames(codingtools.ModeExecute)
-	return append(names, "spawn_subagents")
+	names = append(names, "spawn_subagents")
+	return append(names, orchestrate.ReservedSubagentToolNames()...)
 }
 
 func (h *toolHost) discoverMCPManager(ctx context.Context, res *resources.Resources, routes *modelRoutes) (*mcpclient.Manager, error) {
@@ -278,6 +311,17 @@ func (h *toolHost) buildModeTools(ctx context.Context, res *resources.Resources,
 	if h.options.noTools {
 		return nil, nil
 	}
+	if h.runtime.treeMgr != nil {
+		var prov agent.Provider
+		if routes != nil {
+			prov = routes.execution()
+		}
+		model := ""
+		if h.target != nil {
+			model = h.target.Model()
+		}
+		h.runtime.treeMgr.UpdateConfig(prov, model, string(h.runtime.mode), res.CWD, h.runtime.mcpTools)
+	}
 	var tools []agent.Tool
 	switch h.runtime.mode {
 	case execModeHost:
@@ -291,6 +335,7 @@ func (h *toolHost) buildModeTools(ctx context.Context, res *resources.Resources,
 				return nil, err
 			}
 			base = filejournal.Wrap(base, j)
+			base = orchestrate.WrapParentTools(base, h.runtime.treeMgr, res.CWD)
 		}
 		tools = append(tools, base...)
 		tools = append(tools, h.runtime.mcpTools...)
@@ -317,21 +362,8 @@ func (h *toolHost) buildModeTools(ctx context.Context, res *resources.Resources,
 		return nil, fmt.Errorf("unknown exec mode %q", h.runtime.mode)
 	}
 
-	if h.runtime.subagents && routes != nil && h.target != nil {
-		var roMCP []agent.Tool
-		for _, t := range h.runtime.mcpTools {
-			if ro, ok := t.(mcpclient.ReadOnlyTool); ok && ro.IsReadOnly() {
-				roMCP = append(roMCP, t)
-			}
-		}
-		tools = append(tools, orchestrate.NewForkJoinTool(h.runtime.pool, orchestrate.AgentSpec{
-			Engine:     orchestrate.EngineDurable,
-			Provider:   routes.execution(),
-			Model:      h.target.Model(),
-			Mode:       codingtools.ModeReadOnly,
-			WorkDir:    res.CWD,
-			ExtraTools: roMCP,
-		}))
+	if h.runtime.subagents && h.runtime.treeMgr != nil {
+		tools = append(tools, h.runtime.treeMgr.Tools()...)
 	}
 	return tools, nil
 }

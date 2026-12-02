@@ -12,6 +12,7 @@ import (
 
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/mcpclient"
+	"github.com/tsukisic/gopi/orchestrate"
 	"github.com/tsukisic/gopi/resources"
 	"github.com/tsukisic/gopi/tui"
 	"github.com/tsukisic/gopi/workspace"
@@ -107,6 +108,7 @@ type toolHost struct {
 	target             *workspace.Workspace
 	commands           *commandSet
 	ui                 *tui.UI
+	treeMgr            *orchestrate.TreeManager
 	runtime            *modeRuntime
 	runtimeInitialized bool
 }

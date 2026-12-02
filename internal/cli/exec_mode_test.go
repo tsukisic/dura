@@ -152,7 +152,7 @@ func TestModeHotSwitchHostContainedJournalReadOnlyAndTrace(t *testing.T) {
 	if roSet["bash"] || roSet["write"] || roSet["edit"] || roSet["save_knowledge"] {
 		t.Fatalf("readonly mode leaked write tools: %+v", roSet)
 	}
-	if !roSet["read"] || !roSet["search_knowledge"] || !roSet["spawn_subagents"] {
+	if !roSet["read"] || !roSet["search_knowledge"] || !roSet["spawn_subagent"] || !roSet["wait_subagents"] || !roSet["inspect_subagent"] || !roSet["cancel_subagent"] || !roSet["send_subagent"] {
 		t.Fatalf("readonly mode missing expected read/subagent tools: %+v", roSet)
 	}
 

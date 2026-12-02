@@ -14,16 +14,19 @@ import (
 // Options registers application-owned task definitions for durable tools.
 type Options struct {
 	Tasks []durable.TaskDefinition
+	// OnOpen runs after task definitions are registered and transcript state is restored,
+	// immediately before the background scheduler starts.
+	OnOpen func(*Session) error
 }
 
 // OpenWithOptions opens a durable session with application task definitions.
 func OpenWithOptions(ctx context.Context, path string, cfg sdk.Config, opts Options) (*Session, error) {
-	return openSession(ctx, cfg, opts, func() (*durable.Runtime, error) { return durable.Open(path) })
+	return openSession(ctx, path, cfg, opts, func() (*durable.Runtime, error) { return durable.Open(path) })
 }
 
 // OpenMemoryWithOptions opens an isolated in-memory durable session.
 func OpenMemoryWithOptions(ctx context.Context, cfg sdk.Config, opts Options) (*Session, error) {
-	return openSession(ctx, cfg, opts, durable.OpenMemory)
+	return openSession(ctx, "", cfg, opts, durable.OpenMemory)
 }
 
 type legacyToolControls struct{ *Session }
@@ -216,11 +219,13 @@ func (s *Session) abortPending(ctx context.Context, expectedGen durable.TaskID) 
 		}
 	}
 	if id == 0 {
+		s.runSubagentAbortHooks(op.life)
 		return nil
 	}
 	if err := s.markAborted(op.life, id); err != nil {
 		return err
 	}
+	s.runSubagentAbortHooks(op.life)
 	end.Type = agent.EventAgentEnd
 	s.emit(agent.Event{Type: agent.EventAgentStart})
 	if err := s.drive(op, id); errors.Is(err, context.Canceled) && op.life.Err() == nil {

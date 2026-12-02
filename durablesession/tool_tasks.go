@@ -279,11 +279,14 @@ func (s *Session) parkTool(ctx context.Context, task *durable.TaskContext, input
 	return task.Commit(ctx, func(tx *durable.Tx) error {
 		for _, id := range park.On {
 			child, err := tx.GetTask(id)
-			if errors.Is(err, durable.ErrNotFound) || (err == nil && child.Owner != task.Task().ID) {
+			if errors.Is(err, durable.ErrNotFound) {
 				return invalidToolPark{fmt.Sprintf("task %d is not an owned child", id)}
 			}
 			if err != nil {
 				return err
+			}
+			if child.Owner != task.Task().ID && !s.isAuthorizedSubagentWait(input.Name, policy, child) {
+				return invalidToolPark{fmt.Sprintf("task %d is not an owned child", id)}
 			}
 		}
 		if err := setToolProgressStatus(tx, input.RequestID, input.Index, ToolWaiting); err != nil {

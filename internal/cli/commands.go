@@ -48,7 +48,7 @@ func (c *commandSet) StatusBadge() string {
 }
 
 func (c *commandSet) builtinCommandNames() []string {
-	return []string{"session", "export", "trust", "new", "clone", "import", "effort", "name", "mode", "trace"}
+	return []string{"session", "export", "trust", "new", "clone", "import", "effort", "name", "mode", "trace", "agents"}
 }
 
 // CanRunWithoutArgs reports which commands offer a default action from the menu.
@@ -101,6 +101,11 @@ func (c *commandSet) Run(ctx context.Context, name, args string) (string, error)
 			return "", errors.New("trace is unavailable")
 		}
 		return c.host.traceCommand(args)
+	case "agents":
+		if c.host == nil {
+			return "", errors.New("agents inspection is unavailable")
+		}
+		return c.host.agentsCommand(ctx, args)
 	case "import":
 		return c.importSession(ctx, args)
 	case "new", "clone":

@@ -96,4 +96,5 @@ var commandHelp = map[string]string{
 	"settings": "Change terminal and session settings", "debug": "Save local terminal diagnostics",
 	"new": "Start a conversation", "session": "Show current session details", "export": "Export the current transcript",
 	"copy": "Copy the last assistant reply", "quit": "Exit GoPi", "hotkeys": "Show keyboard shortcuts",
+	"agents": "Inspect durable subagent tree and live progress",
 }

@@ -208,6 +208,9 @@ func Format(w io.Writer, events []Event) error {
 		if e.Disposition != "" {
 			parts = append(parts, "disp="+e.Disposition)
 		}
+		if e.Phase != "" {
+			parts = append(parts, "phase="+e.Phase)
+		}
 		if e.Status != "" {
 			parts = append(parts, "status="+e.Status)
 		}

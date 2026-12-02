@@ -458,9 +458,13 @@ type generationStart struct {
 }
 
 func (s *Session) newRequest() requestState {
+	return s.newRequestWithID(rand.Text())
+}
+
+func (s *Session) newRequestWithID(id string) requestState {
 	// Called under mu to pin the current provider and tools.
 	request := requestState{
-		ID: rand.Text(), Model: s.model, System: s.system, Tools: s.specs,
+		ID: id, Model: s.model, System: s.system, Tools: s.specs,
 		ToolExecution:   s.controls.ToolExecution(),
 		ProviderVersion: providerVersion(s.provider), ProviderPinned: true,
 		ModelRouteVersion: providercap.ModelRouteVersion(s.provider, s.model),
