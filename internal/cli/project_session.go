@@ -8,8 +8,10 @@ import (
 	"io"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/gopi/mcpclient"
 	"github.com/tsukisic/gopi/resources"
 	"github.com/tsukisic/gopi/tui"
 	"github.com/tsukisic/gopi/workspace"
@@ -111,11 +113,19 @@ type toolHost struct {
 
 func (h *toolHost) close() error {
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.runtime == nil {
+	rt := h.runtime
+	target := h.target
+	h.mu.Unlock()
+	if rt == nil {
 		return nil
 	}
-	return h.runtime.close()
+	var drained <-chan struct{}
+	if target != nil {
+		if ch, err := target.SetTools(nil); err == nil {
+			drained = ch
+		}
+	}
+	return rt.closeWithDrain(drained)
 }
 
 func (h *toolHost) installExecution(ctx context.Context, res *resources.Resources, routes *modelRoutes, trust projectTrust, model string, switchSession workspace.SwitchExecution) error {
@@ -137,15 +147,34 @@ func (h *toolHost) installExecution(ctx context.Context, res *resources.Resource
 	if err != nil {
 		return err
 	}
+	var prevMCP *mcpclient.Manager
 	if switchSession != nil && h.runtime != nil {
-		// Switching project directory invalidates any previous project's file journal handle.
+		// Switching project directory invalidates any previous project's file journal handle
+		// and re-evaluates MCP servers under the target project's trust boundary.
 		h.runtime.resetJournal()
+		prevMCP = h.runtime.mcpManager
+		h.runtime.mcpManager = nil
+		h.runtime.mcpTools = nil
+		h.runtime.mcpDiscovered = false
 	}
 	if err := h.initRuntimeFromSettings(ctx, res, routes); err != nil {
+		if prevMCP != nil {
+			h.runtime.mcpManager = prevMCP
+			h.runtime.mcpTools = prevMCP.Tools()
+			h.runtime.mcpDiscovered = true
+		}
 		return err
 	}
 	tools, err := h.buildModeTools(ctx, res, routes)
 	if err != nil {
+		if prevMCP != nil {
+			if h.runtime.mcpManager != nil {
+				_ = h.runtime.mcpManager.Close(context.Background())
+			}
+			h.runtime.mcpManager = prevMCP
+			h.runtime.mcpTools = prevMCP.Tools()
+			h.runtime.mcpDiscovered = true
+		}
 		return err
 	}
 	settings, err := h.options.configuredPreferences(res)
@@ -163,13 +192,37 @@ func (h *toolHost) installExecution(ctx context.Context, res *resources.Resource
 	registry := routes.registry.Load()
 	execution := routes.execution()
 	system := h.modeSystemPrompt(res, tools)
+	var drained <-chan struct{}
 	if switchSession != nil {
-		_, err = switchSession(model, execution, system, tools)
+		drained, err = switchSession(model, execution, system, tools)
 	} else {
-		_, err = h.target.SetExecution(execution, system, tools)
+		drained, err = h.target.SetExecution(execution, system, tools)
 	}
 	if err != nil {
+		if prevMCP != nil {
+			if h.runtime.mcpManager != nil {
+				_ = h.runtime.mcpManager.Close(context.Background())
+			}
+			h.runtime.mcpManager = prevMCP
+			h.runtime.mcpTools = prevMCP.Tools()
+			h.runtime.mcpDiscovered = true
+		}
 		return err
+	}
+	if prevMCP != nil {
+		go func(m *mcpclient.Manager, done <-chan struct{}) {
+			if done != nil {
+				timer := time.NewTimer(5 * time.Second)
+				select {
+				case <-done:
+					timer.Stop()
+				case <-timer.C:
+				}
+			}
+			closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = m.Close(closeCtx)
+			cancel()
+		}(prevMCP, drained)
 	}
 	_ = h.target.Controls().SetToolExecution(mode)
 	applyGenerationPreferences(h.target.Controls(), &c.preferences, settings)

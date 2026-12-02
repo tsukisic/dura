@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/codingtools"
@@ -52,6 +53,7 @@ type modeRuntime struct {
 	mode           execMode
 	journal        *filejournal.Journal
 	journalTempDir string
+	mcpManager     *mcpclient.Manager
 	mcpTools       []agent.Tool
 	mcpDiscovered  bool
 	tracePath      string
@@ -72,10 +74,30 @@ func (m *modeRuntime) resetJournal() {
 }
 
 func (m *modeRuntime) close() error {
+	return m.closeWithDrain(nil)
+}
+
+func (m *modeRuntime) closeWithDrain(drained <-chan struct{}) error {
 	if m == nil {
 		return nil
 	}
+	if drained != nil {
+		timer := time.NewTimer(5 * time.Second)
+		select {
+		case <-drained:
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
 	var errs []error
+	if m.mcpManager != nil {
+		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		errs = append(errs, m.mcpManager.Close(closeCtx))
+		cancel()
+		m.mcpManager = nil
+	}
+	m.mcpTools = nil
+	m.mcpDiscovered = false
 	m.resetJournal()
 	if m.traceRec != nil {
 		errs = append(errs, m.traceRec.Close())
@@ -124,14 +146,37 @@ func (h *toolHost) initRuntimeFromSettings(ctx context.Context, res *resources.R
 		})
 	}
 	if !h.runtime.mcpDiscovered && !h.options.offline && !h.options.noTools {
+		mgr, err := h.discoverMCPManager(ctx, res, routes)
+		if err != nil {
+			return err
+		}
 		h.runtime.mcpDiscovered = true
-		h.runtime.mcpTools = h.discoverMCPTools(ctx, res, routes)
+		h.runtime.mcpManager = mgr
+		h.runtime.mcpTools = mgr.Tools()
 	}
 	h.runtimeInitialized = true
 	return nil
 }
 
-func (h *toolHost) discoverMCPTools(ctx context.Context, res *resources.Resources, routes *modelRoutes) []agent.Tool {
+func reservedBuiltinToolNames() []string {
+	names, _ := codingtools.ToolNames(codingtools.ModeExecute)
+	return append(names, "spawn_subagents")
+}
+
+func (h *toolHost) discoverMCPManager(ctx context.Context, res *resources.Resources, routes *modelRoutes) (*mcpclient.Manager, error) {
+	serverConfigs, trustDiags, err := loadMCPServerConfigs(res, h.options)
+	if err != nil {
+		return nil, err
+	}
+
+	mgr, err := mcpclient.NewManager(ctx, serverConfigs, mcpclient.WithReservedToolNames(reservedBuiltinToolNames()...))
+	if err != nil {
+		return nil, err
+	}
+	for _, d := range trustDiags {
+		mgr.AddDiagnostic(d)
+	}
+
 	mcpURL := h.options.mcpURL
 	if mcpURL == "" {
 		mcpURL = stringSetting(res, "mcpUrl")
@@ -147,47 +192,69 @@ func (h *toolHost) discoverMCPTools(ctx context.Context, res *resources.Resource
 			BearerToken: os.Getenv(tokenEnv),
 		})
 		if err != nil {
-			fmt.Fprintf(h.stderr, "mcp (%s): %v\n", mcpURL, err)
-			return nil
+			mgr.AddDiagnostic(mcpclient.Diagnostic{Server: mcpURL, Stage: "config", Err: err})
+		} else if err := c.Initialize(ctx); err != nil {
+			_ = c.Close(context.Background())
+			mgr.AddDiagnostic(mcpclient.Diagnostic{Server: mcpURL, Stage: "initialize", Err: err})
+		} else if tools, err := c.Tools(ctx); err != nil {
+			_ = c.Close(context.Background())
+			mgr.AddDiagnostic(mcpclient.Diagnostic{Server: mcpURL, Stage: "list_tools", Err: err})
+		} else if err := mgr.AttachClient("mcp-url", c, tools); err != nil {
+			_ = c.Close(context.Background())
 		}
-		if err := c.Initialize(ctx); err != nil {
-			fmt.Fprintf(h.stderr, "mcp (%s): %v\n", mcpURL, err)
-			return nil
+	} else if routes != nil && h.target != nil {
+		// Automatic same-origin /mcp discovery on user-connected endpoints (404 silently skipped).
+		if reg := routes.registry.Load(); reg != nil {
+			if model, err := reg.Resolve(h.target.Model()); err == nil && model.UsesEndpointProfile() && model.BaseURL != "" {
+				sameOriginEP, epErr := mcpclient.SameOriginEndpoint(model.BaseURL)
+				if epErr == nil && !hasConfiguredEndpoint(serverConfigs, sameOriginEP) {
+					c, tools, probeErr := mcpclient.ProbeSameOrigin(ctx, model.BaseURL, mcpclient.Config{
+						Trusted:     true,
+						BearerToken: model.Config().APIKey,
+					})
+					if probeErr != nil {
+						if h.options.verbose {
+							fmt.Fprintf(h.stderr, "mcp probe (%s): %v\n", model.BaseURL, probeErr)
+						}
+					} else if c != nil {
+						if err := mgr.AttachClient("same-origin", c, tools); err != nil {
+							_ = c.Close(context.Background())
+						}
+					}
+				}
+			}
 		}
-		tools, err := c.Tools(ctx)
-		if err != nil {
-			fmt.Fprintf(h.stderr, "mcp (%s): %v\n", mcpURL, err)
-			return nil
+	}
+
+	if h.stderr != nil {
+		for _, d := range mgr.Diagnostics() {
+			fmt.Fprintln(h.stderr, d.Error())
 		}
-		return tools
 	}
-	// Automatic same-origin /mcp discovery on user-connected endpoints (404 silently skipped).
-	if routes == nil || h.target == nil {
-		return nil
+	return mgr, nil
+}
+
+func hasConfiguredEndpoint(configs map[string]mcpclient.Config, endpoint string) bool {
+	target := strings.TrimRight(strings.TrimSpace(endpoint), "/")
+	if target == "" {
+		return false
 	}
-	reg := routes.registry.Load()
-	if reg == nil {
-		return nil
-	}
-	model, err := reg.Resolve(h.target.Model())
-	if err != nil || !model.UsesEndpointProfile() || model.BaseURL == "" {
-		return nil
-	}
-	_, tools, err := mcpclient.ProbeSameOrigin(ctx, model.BaseURL, mcpclient.Config{
-		Trusted:     true,
-		BearerToken: model.Config().APIKey,
-	})
-	if err != nil {
-		if h.options.verbose {
-			fmt.Fprintf(h.stderr, "mcp probe (%s): %v\n", model.BaseURL, err)
+	for _, cfg := range configs {
+		if strings.TrimRight(strings.TrimSpace(cfg.Endpoint), "/") == target {
+			return true
 		}
-		return nil
 	}
-	return tools
+	return false
 }
 
 func (h *toolHost) modeSystemPrompt(res *resources.Resources, tools []agent.Tool) string {
-	return res.SystemPromptWithReader(defaultCodingPrompt(tools), skillReader(tools))
+	prompt := res.SystemPromptWithReader(defaultCodingPrompt(tools), skillReader(tools))
+	if h.runtime != nil && h.runtime.mcpManager != nil {
+		if instr := strings.TrimSpace(h.runtime.mcpManager.Instructions()); instr != "" {
+			prompt += "\n\n<mcp_instructions>\n" + instr + "\n</mcp_instructions>"
+		}
+	}
+	return prompt
 }
 
 func (h *toolHost) ensureFileJournal(cwd string) (*filejournal.Journal, error) {
