@@ -35,6 +35,31 @@ const (
 	PreToolDeny  PreToolDecision = "deny"
 )
 
+// HookTraceKind identifies hook trace event kinds persisted to trace logs.
+type HookTraceKind string
+
+const (
+	HookTraceRun           HookTraceKind = "hook_run"
+	HookTraceDegraded      HookTraceKind = "hook_degraded"
+	HookTraceDeny          HookTraceKind = "hook_deny"
+	HookTraceNotifyDropped HookTraceKind = "hook_notify_dropped"
+)
+
+// HookDisposition identifies hook execution dispositions persisted to trace logs.
+type HookDisposition string
+
+const (
+	HookDispositionNoop          HookDisposition = "noop"
+	HookDispositionInjected      HookDisposition = "injected"
+	HookDispositionAllow         HookDisposition = "allow"
+	HookDispositionOverwrite     HookDisposition = "overwrite"
+	HookDispositionDeny          HookDisposition = "deny"
+	HookDispositionFailClosed    HookDisposition = "fail_closed"
+	HookDispositionSchemaInvalid HookDisposition = "schema_invalid"
+	HookDispositionNotified      HookDisposition = "notified"
+	HookDispositionDropped       HookDisposition = "dropped"
+)
+
 const (
 	defaultNotifyHookTimeout = 3 * time.Second
 	notifyQueueCapacity      = 64
@@ -71,20 +96,24 @@ func recordNotifyTrace(rec *trace.Recorder, ev trace.Event) {
 	_ = rec.Record(ev)
 }
 
+func recordNotifyDropped(job notifyJob, errKind string) {
+	recordNotifyTrace(job.traceRec, trace.Event{
+		Kind:          string(HookTraceNotifyDropped),
+		Phase:         job.phase,
+		TraceID:       job.traceID,
+		AgentID:       job.agentID,
+		ParentAgentID: job.parentAgentID,
+		Disposition:   string(HookDispositionDropped),
+		Status:        job.status,
+		ErrorKind:     errKind,
+	})
+}
+
 func (d *notifyDispatcher) enqueue(job notifyJob) bool {
 	d.mu.Lock()
 	if d.closed {
 		d.mu.Unlock()
-		recordNotifyTrace(job.traceRec, trace.Event{
-			Kind:          "hook_notify_dropped",
-			Phase:         job.phase,
-			TraceID:       job.traceID,
-			AgentID:       job.agentID,
-			ParentAgentID: job.parentAgentID,
-			Disposition:   "dropped",
-			Status:        job.status,
-			ErrorKind:     "session_closed",
-		})
+		recordNotifyDropped(job, "session_closed")
 		return false
 	}
 	if !d.started {
@@ -103,16 +132,7 @@ func (d *notifyDispatcher) enqueue(job notifyJob) bool {
 		return true
 	default:
 		d.mu.Unlock()
-		recordNotifyTrace(job.traceRec, trace.Event{
-			Kind:          "hook_notify_dropped",
-			Phase:         job.phase,
-			TraceID:       job.traceID,
-			AgentID:       job.agentID,
-			ParentAgentID: job.parentAgentID,
-			Disposition:   "dropped",
-			Status:        job.status,
-			ErrorKind:     "queue_full",
-		})
+		recordNotifyDropped(job, "queue_full")
 		return false
 	}
 }
@@ -147,7 +167,7 @@ func (d *notifyDispatcher) execJob(baseCtx context.Context, job notifyJob) {
 	dur := time.Since(started).Milliseconds()
 	if err != nil {
 		recordNotifyTrace(job.traceRec, trace.Event{
-			Kind:          "hook_degraded",
+			Kind:          string(HookTraceDegraded),
 			Phase:         job.phase,
 			TraceID:       job.traceID,
 			AgentID:       job.agentID,
@@ -160,12 +180,12 @@ func (d *notifyDispatcher) execJob(baseCtx context.Context, job notifyJob) {
 		return
 	}
 	recordNotifyTrace(job.traceRec, trace.Event{
-		Kind:          "hook_run",
+		Kind:          string(HookTraceRun),
 		Phase:         job.phase,
 		TraceID:       job.traceID,
 		AgentID:       job.agentID,
 		ParentAgentID: job.parentAgentID,
-		Disposition:   "notified",
+		Disposition:   string(HookDispositionNotified),
 		Status:        job.status,
 		DurationMS:    dur,
 	})
@@ -431,6 +451,39 @@ func (s *Session) recordHookTrace(ev trace.Event) {
 	_ = rec.Record(ev)
 }
 
+func (s *Session) recordHookOutcome(phase, toolName, toolCallID string, kind HookTraceKind, disp HookDisposition, status string, durMS int64, errKind string) {
+	s.recordHookTrace(trace.Event{
+		Kind:        string(kind),
+		Phase:       phase,
+		ToolName:    toolName,
+		ToolCallID:  toolCallID,
+		Disposition: string(disp),
+		Status:      status,
+		DurationMS:  durMS,
+		ErrorKind:   errKind,
+	})
+}
+
+func (s *Session) runContextHook(ctx context.Context, phase, toolName, toolCallID string, call func(context.Context) (string, error)) (string, error) {
+	started := time.Now()
+	text, hookErr := call(ctx)
+	dur := time.Since(started).Milliseconds()
+	if hookErr != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		s.recordHookOutcome(phase, toolName, toolCallID, HookTraceDegraded, HookDisposition(FailOpen), "error", dur, classifyHookError(hookErr))
+		return "", nil
+	}
+	trimmed := strings.TrimSpace(text)
+	disp := HookDispositionNoop
+	if trimmed != "" {
+		disp = HookDispositionInjected
+	}
+	s.recordHookOutcome(phase, toolName, toolCallID, HookTraceRun, disp, "ok", dur, "")
+	return trimmed, nil
+}
+
 func classifyHookError(err error) string {
 	if err == nil {
 		return ""
@@ -507,42 +560,19 @@ func (s *Session) ensureSessionStartHook(ctx context.Context) error {
 	if err != nil || applied {
 		return err
 	}
-	started := time.Now()
 	ev := SessionStartEvent{
 		SessionID: sid,
 		EventID:   sid + ":session-start",
 		CWD:       s.cwd,
 		TraceID:   s.TraceID(),
 	}
-	res, hookErr := hooks.SessionStart(ctx, ev)
-	dur := time.Since(started).Milliseconds()
-	if hookErr != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		s.recordHookTrace(trace.Event{
-			Kind:        "hook_degraded",
-			Phase:       "SessionStart",
-			Disposition: string(FailOpen),
-			Status:      "error",
-			DurationMS:  dur,
-			ErrorKind:   classifyHookError(hookErr),
-		})
-		res = SessionStartResult{}
-	} else {
-		disp := "noop"
-		if strings.TrimSpace(res.AdditionalContext) != "" {
-			disp = "injected"
-		}
-		s.recordHookTrace(trace.Event{
-			Kind:        "hook_run",
-			Phase:       "SessionStart",
-			Disposition: disp,
-			Status:      "ok",
-			DurationMS:  dur,
-		})
+	injected, err := s.runContextHook(ctx, "SessionStart", "", "", func(ctx context.Context) (string, error) {
+		res, hookErr := hooks.SessionStart(ctx, ev)
+		return res.AdditionalContext, hookErr
+	})
+	if err != nil {
+		return err
 	}
-	injected := strings.TrimSpace(res.AdditionalContext)
 	if err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
 		state, err := readState(tx)
 		if err != nil {
@@ -705,6 +735,13 @@ func (s *Session) evalPreToolUse(
 		EffectiveArguments: bytes.Clone(rawArgs),
 	}
 
+	denyPreTool := func(reason string, disp HookDisposition, errKind string) {
+		rec.Decision = PreToolDeny
+		rec.Reason = reason
+		rec.EffectiveArguments = nil
+		s.recordHookOutcome("PreToolUse", toolName, callID, HookTraceDeny, disp, "denied", dur, errKind)
+	}
+
 	if hookErr != nil {
 		if ctx.Err() != nil {
 			return preToolRecord{}, ctx.Err()
@@ -718,123 +755,46 @@ func (s *Session) evalPreToolUse(
 		if policy == "" {
 			policy = FailOpen
 		}
-		s.recordHookTrace(trace.Event{
-			Kind:        "hook_degraded",
-			Phase:       "PreToolUse",
-			ToolName:    toolName,
-			ToolCallID:  callID,
-			Disposition: string(policy),
-			Status:      "error",
-			DurationMS:  dur,
-			ErrorKind:   classifyHookError(hookErr),
-		})
+		errKind := classifyHookError(hookErr)
+		s.recordHookOutcome("PreToolUse", toolName, callID, HookTraceDegraded, HookDisposition(policy), "error", dur, errKind)
 		if policy == FailClosed {
-			rec.Decision = PreToolDeny
-			rec.Reason = fmt.Sprintf("PreToolUse hook failed (fail-closed): %v", hookErr)
-			rec.EffectiveArguments = nil
-			s.recordHookTrace(trace.Event{
-				Kind:        "hook_deny",
-				Phase:       "PreToolUse",
-				ToolName:    toolName,
-				ToolCallID:  callID,
-				Disposition: "fail_closed",
-				Status:      "denied",
-				DurationMS:  dur,
-				ErrorKind:   classifyHookError(hookErr),
-			})
+			denyPreTool(fmt.Sprintf("PreToolUse hook failed (fail-closed): %v", hookErr), HookDispositionFailClosed, errKind)
 		}
+	} else if res.Decision == PreToolDeny {
+		reason := strings.TrimSpace(res.Reason)
+		if reason == "" {
+			reason = "tool call denied by PreToolUse hook"
+		}
+		denyPreTool(reason, HookDispositionDeny, "")
 	} else {
-		switch res.Decision {
-		case PreToolDeny:
-			rec.Decision = PreToolDeny
-			rec.Reason = strings.TrimSpace(res.Reason)
-			if rec.Reason == "" {
-				rec.Reason = "tool call denied by PreToolUse hook"
-			}
-			rec.EffectiveArguments = nil
-			s.recordHookTrace(trace.Event{
-				Kind:        "hook_deny",
-				Phase:       "PreToolUse",
-				ToolName:    toolName,
-				ToolCallID:  callID,
-				Disposition: "deny",
-				Status:      "denied",
-				DurationMS:  dur,
-			})
-		default:
-			disp := "allow"
-			if trimmed := bytes.TrimSpace(res.UpdatedInput); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
-				var compacted bytes.Buffer
-				if err := json.Compact(&compacted, trimmed); err != nil {
-					rec.Decision = PreToolDeny
-					rec.Reason = fmt.Sprintf("PreToolUse updatedInput is invalid JSON: %v", err)
-					rec.EffectiveArguments = nil
-					s.recordHookTrace(trace.Event{
-						Kind:        "hook_deny",
-						Phase:       "PreToolUse",
-						ToolName:    toolName,
-						ToolCallID:  callID,
-						Disposition: "schema_invalid",
-						Status:      "denied",
-						DurationMS:  dur,
-						ErrorKind:   "invalid_json",
-					})
-				} else {
-					schema := resolvedSchema
-					var schemaErr error
-					if schema == nil && len(schemaRaw) > 0 {
-						schema, schemaErr = resolveToolSchema(schemaRaw)
-					}
-					if schemaErr != nil {
-						rec.Decision = PreToolDeny
-						rec.Reason = fmt.Sprintf("PreToolUse tool schema error: %v", schemaErr)
-						rec.EffectiveArguments = nil
-						s.recordHookTrace(trace.Event{
-							Kind:        "hook_deny",
-							Phase:       "PreToolUse",
-							ToolName:    toolName,
-							ToolCallID:  callID,
-							Disposition: "schema_invalid",
-							Status:      "denied",
-							DurationMS:  dur,
-							ErrorKind:   "schema_invalid",
-						})
-					} else if schema != nil {
-						if valErr := validateToolJSON(schema, compacted.Bytes()); valErr != nil {
-							rec.Decision = PreToolDeny
-							rec.Reason = fmt.Sprintf("PreToolUse updatedInput failed schema validation: %v", valErr)
-							rec.EffectiveArguments = nil
-							s.recordHookTrace(trace.Event{
-								Kind:        "hook_deny",
-								Phase:       "PreToolUse",
-								ToolName:    toolName,
-								ToolCallID:  callID,
-								Disposition: "schema_invalid",
-								Status:      "denied",
-								DurationMS:  dur,
-								ErrorKind:   "schema_invalid",
-							})
-						} else {
-							rec.EffectiveArguments = compacted.Bytes()
-							disp = "overwrite"
-						}
+		disp := HookDispositionAllow
+		if trimmed := bytes.TrimSpace(res.UpdatedInput); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+			var compacted bytes.Buffer
+			if err := json.Compact(&compacted, trimmed); err != nil {
+				denyPreTool(fmt.Sprintf("PreToolUse updatedInput is invalid JSON: %v", err), HookDispositionSchemaInvalid, "invalid_json")
+			} else {
+				schema := resolvedSchema
+				var schemaErr error
+				if schema == nil && len(schemaRaw) > 0 {
+					schema, schemaErr = resolveToolSchema(schemaRaw)
+				}
+				if schemaErr != nil {
+					denyPreTool(fmt.Sprintf("PreToolUse tool schema error: %v", schemaErr), HookDispositionSchemaInvalid, "schema_invalid")
+				} else if schema != nil {
+					if valErr := validateToolJSON(schema, compacted.Bytes()); valErr != nil {
+						denyPreTool(fmt.Sprintf("PreToolUse updatedInput failed schema validation: %v", valErr), HookDispositionSchemaInvalid, "schema_invalid")
 					} else {
 						rec.EffectiveArguments = compacted.Bytes()
-						disp = "overwrite"
+						disp = HookDispositionOverwrite
 					}
+				} else {
+					rec.EffectiveArguments = compacted.Bytes()
+					disp = HookDispositionOverwrite
 				}
 			}
-			if rec.Decision == PreToolAllow {
-				s.recordHookTrace(trace.Event{
-					Kind:        "hook_run",
-					Phase:       "PreToolUse",
-					ToolName:    toolName,
-					ToolCallID:  callID,
-					Disposition: disp,
-					Status:      "ok",
-					DurationMS:  dur,
-				})
-			}
+		}
+		if rec.Decision == PreToolAllow {
+			s.recordHookOutcome("PreToolUse", toolName, callID, HookTraceRun, disp, "ok", dur, "")
 		}
 	}
 
@@ -876,53 +836,30 @@ func (s *Session) runPostToolHooks(ctx context.Context, items []postToolItem) ([
 			errText = extractToolErrorText(item.Message)
 		}
 		respJSON := marshalToolResponse(item.Message, errText)
-		started := time.Now()
-		res, hookErr := hooks.PostToolUse(ctx, PostToolUseEvent{
-			SessionID:    sid,
-			EventID:      item.EventID,
-			ToolUseID:    item.EventID,
-			ToolCallID:   item.CallID,
-			ToolName:     item.ToolName,
-			Arguments:    bytes.Clone(item.EffectiveArgs),
-			ToolResponse: respJSON,
-			IsError:      item.Message.IsError,
-			Error:        errText,
-			Files:        files,
-			ArgsSummary:  summary,
-			CWD:          s.cwd,
-			TraceID:      s.TraceID(),
-		})
-		dur := time.Since(started).Milliseconds()
-		if hookErr != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			s.recordHookTrace(trace.Event{
-				Kind:        "hook_degraded",
-				Phase:       "PostToolUse",
-				ToolName:    item.ToolName,
-				ToolCallID:  item.CallID,
-				Disposition: string(FailOpen),
-				Status:      "error",
-				DurationMS:  dur,
-				ErrorKind:   classifyHookError(hookErr),
+		text, err := s.runContextHook(ctx, "PostToolUse", item.ToolName, item.CallID, func(ctx context.Context) (string, error) {
+			res, hookErr := hooks.PostToolUse(ctx, PostToolUseEvent{
+				SessionID:    sid,
+				EventID:      item.EventID,
+				ToolUseID:    item.EventID,
+				ToolCallID:   item.CallID,
+				ToolName:     item.ToolName,
+				Arguments:    bytes.Clone(item.EffectiveArgs),
+				ToolResponse: respJSON,
+				IsError:      item.Message.IsError,
+				Error:        errText,
+				Files:        files,
+				ArgsSummary:  summary,
+				CWD:          s.cwd,
+				TraceID:      s.TraceID(),
 			})
-			continue
-		}
-		disp := "noop"
-		if text := strings.TrimSpace(res.AdditionalContext); text != "" {
-			contexts = append(contexts, text)
-			disp = "injected"
-		}
-		s.recordHookTrace(trace.Event{
-			Kind:        "hook_run",
-			Phase:       "PostToolUse",
-			ToolName:    item.ToolName,
-			ToolCallID:  item.CallID,
-			Disposition: disp,
-			Status:      "ok",
-			DurationMS:  dur,
+			return res.AdditionalContext, hookErr
 		})
+		if err != nil {
+			return nil, err
+		}
+		if text != "" {
+			contexts = append(contexts, text)
+		}
 	}
 	return contexts, nil
 }

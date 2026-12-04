@@ -14,7 +14,6 @@ import (
 	"github.com/tsukisic/gopi/durable"
 	"github.com/tsukisic/gopi/internal/providercap"
 	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/trace"
 	"github.com/tsukisic/gopi/transcript"
 )
 
@@ -95,42 +94,22 @@ func (s *Session) prepare(ctx context.Context, task *durable.TaskContext) error 
 		if len(prompts) > 0 {
 			var contexts []string
 			for _, item := range prompts {
-				started := time.Now()
-				res, hookErr := hooks.BeforePrompt(ctx, BeforePromptEvent{
-					SessionID: sid,
-					EventID:   item.EntryID,
-					Prompt:    item.Text,
-					CWD:       s.cwd,
-					TraceID:   s.TraceID(),
+				text, err := s.runContextHook(ctx, "BeforePrompt", "", "", func(ctx context.Context) (string, error) {
+					res, hookErr := hooks.BeforePrompt(ctx, BeforePromptEvent{
+						SessionID: sid,
+						EventID:   item.EntryID,
+						Prompt:    item.Text,
+						CWD:       s.cwd,
+						TraceID:   s.TraceID(),
+					})
+					return res.AdditionalContext, hookErr
 				})
-				dur := time.Since(started).Milliseconds()
-				if hookErr != nil {
-					if ctx.Err() != nil {
-						s.releasePin()
-						return ctx.Err()
-					}
-					s.recordHookTrace(trace.Event{
-						Kind:        "hook_degraded",
-						Phase:       "BeforePrompt",
-						Disposition: string(FailOpen),
-						Status:      "error",
-						DurationMS:  dur,
-						ErrorKind:   classifyHookError(hookErr),
-					})
-				} else {
-					trimmed := strings.TrimSpace(res.AdditionalContext)
-					disp := "noop"
-					if trimmed != "" {
-						contexts = append(contexts, trimmed)
-						disp = "injected"
-					}
-					s.recordHookTrace(trace.Event{
-						Kind:        "hook_run",
-						Phase:       "BeforePrompt",
-						Disposition: disp,
-						Status:      "ok",
-						DurationMS:  dur,
-					})
+				if err != nil {
+					s.releasePin()
+					return err
+				}
+				if text != "" {
+					contexts = append(contexts, text)
 				}
 				routedEntryIDs = append(routedEntryIDs, item.EntryID)
 			}

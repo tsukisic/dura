@@ -79,237 +79,231 @@ type commandOutputEnvelope struct {
 	UpdatedInputSnake  json.RawMessage     `json:"updated_input,omitempty"`
 }
 
-func (e commandOutputEnvelope) additionalContext() string {
-	if e.HookSpecificOutput != nil && strings.TrimSpace(e.HookSpecificOutput.AdditionalContext) != "" {
-		return strings.TrimSpace(e.HookSpecificOutput.AdditionalContext)
-	}
-	if strings.TrimSpace(e.AdditionalContext) != "" {
-		return strings.TrimSpace(e.AdditionalContext)
-	}
-	return strings.TrimSpace(e.AdditionalCtxSnake)
+type normalizedOutput struct {
+	additionalContext string
+	decision          string
+	reason            string
+	updatedInput      json.RawMessage
 }
 
-func (e commandOutputEnvelope) decision() string {
-	candidates := []string{e.Decision}
-	if e.HookSpecificOutput != nil {
-		candidates = append([]string{e.HookSpecificOutput.PermissionDecision, e.HookSpecificOutput.Decision}, candidates...)
-	}
-	for _, c := range candidates {
-		if s := strings.ToLower(strings.TrimSpace(c)); s != "" {
-			return s
+// normalizeCommandOutput collapses the three wire-alias layers
+// (hookSpecificOutput > camelCase > snake_case) with strict conflict precedence.
+func normalizeCommandOutput(e commandOutputEnvelope) normalizedOutput {
+	firstNonEmpty := func(candidates ...string) string {
+		for _, c := range candidates {
+			if s := strings.TrimSpace(c); s != "" {
+				return s
+			}
 		}
+		return ""
 	}
-	return ""
-}
-
-func (e commandOutputEnvelope) reason() string {
-	candidates := []string{e.Reason}
-	if e.HookSpecificOutput != nil {
-		candidates = append([]string{e.HookSpecificOutput.PermissionDecisionReason, e.HookSpecificOutput.Reason}, candidates...)
-	}
-	for _, c := range candidates {
-		if s := strings.TrimSpace(c); s != "" {
-			return s
+	firstRaw := func(candidates ...json.RawMessage) json.RawMessage {
+		for _, raw := range candidates {
+			if trimmed := bytes.TrimSpace(raw); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+				return bytes.Clone(trimmed)
+			}
 		}
+		return nil
 	}
-	return ""
+	var spec hookSpecificOutput
+	if e.HookSpecificOutput != nil {
+		spec = *e.HookSpecificOutput
+	}
+	return normalizedOutput{
+		additionalContext: firstNonEmpty(spec.AdditionalContext, e.AdditionalContext, e.AdditionalCtxSnake),
+		decision:          strings.ToLower(firstNonEmpty(spec.PermissionDecision, spec.Decision, e.Decision)),
+		reason:            firstNonEmpty(spec.PermissionDecisionReason, spec.Reason, e.Reason),
+		updatedInput:      firstRaw(spec.UpdatedInput, e.UpdatedInput, e.UpdatedInputSnake),
+	}
 }
 
-func (e commandOutputEnvelope) updatedInput() json.RawMessage {
-	candidates := []json.RawMessage{e.UpdatedInput, e.UpdatedInputSnake}
-	if e.HookSpecificOutput != nil {
-		candidates = append([]json.RawMessage{e.HookSpecificOutput.UpdatedInput}, candidates...)
+type facetSpec struct {
+	phase            string
+	wireEventName    string
+	defaultTimeoutMS int
+	filterByTool     bool
+	selectHooks      func(*Config) []CommandHookConfig
+}
+
+var (
+	facetSessionStart = facetSpec{
+		phase: "SessionStart", wireEventName: "SessionStart", defaultTimeoutMS: defaultHookTimeoutMS,
+		selectHooks: func(c *Config) []CommandHookConfig { return c.SessionStart },
 	}
-	for _, raw := range candidates {
-		trimmed := bytes.TrimSpace(raw)
-		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
-			return bytes.Clone(trimmed)
+	facetBeforePrompt = facetSpec{
+		phase: "BeforePrompt", wireEventName: "UserPromptSubmit", defaultTimeoutMS: defaultHookTimeoutMS,
+		selectHooks: func(c *Config) []CommandHookConfig { return c.BeforePrompt },
+	}
+	facetPreToolUse = facetSpec{
+		phase: "PreToolUse", wireEventName: "PreToolUse", defaultTimeoutMS: defaultHookTimeoutMS, filterByTool: true,
+		selectHooks: func(c *Config) []CommandHookConfig { return c.PreToolUse },
+	}
+	facetPostToolUse = facetSpec{
+		phase: "PostToolUse", wireEventName: "PostToolUse", defaultTimeoutMS: defaultHookTimeoutMS, filterByTool: true,
+		selectHooks: func(c *Config) []CommandHookConfig { return c.PostToolUse },
+	}
+	facetTurnEnd = facetSpec{
+		phase: "TurnEnd", wireEventName: "TurnEnd", defaultTimeoutMS: defaultNotifyTimeoutMS,
+		selectHooks: func(c *Config) []CommandHookConfig { return c.TurnEnd },
+	}
+	facetSubagentStop = facetSpec{
+		phase: "SubagentStop", wireEventName: "SubagentStop", defaultTimeoutMS: defaultNotifyTimeoutMS,
+		selectHooks: func(c *Config) []CommandHookConfig { return c.SubagentStop },
+	}
+)
+
+func (a *CommandAdapter) basePayload(spec facetSpec, sessionID, eventID, eventCWD, traceID string) map[string]any {
+	return map[string]any{
+		"hook_event_name": spec.wireEventName,
+		"session_id":      sessionID,
+		"event_id":        eventID,
+		"cwd":             a.resolveCWD(eventCWD),
+		"trace_id":        traceID,
+	}
+}
+
+func (a *CommandAdapter) runFacetLoop(
+	ctx context.Context,
+	spec facetSpec,
+	eventCWD, traceID, toolName, toolCallID string,
+	payloadFn func() map[string]any,
+	onOutput func(CommandHookConfig, normalizedOutput, error) (stop bool, err error),
+) error {
+	for _, h := range spec.selectHooks(&a.cfg) {
+		if h.Disabled || (spec.filterByTool && !matchesToolFilter(h.Tools, toolName)) {
+			continue
+		}
+		out, err := a.execCommand(ctx, spec.phase, h, eventCWD, traceID, toolName, toolCallID, payloadFn(), spec.defaultTimeoutMS)
+		if onOutput == nil {
+			continue
+		}
+		stop, stopErr := onOutput(h, out, err)
+		if stop || stopErr != nil {
+			return stopErr
 		}
 	}
 	return nil
 }
 
-func (a *CommandAdapter) SessionStart(ctx context.Context, ev durablesession.SessionStartEvent) (durablesession.SessionStartResult, error) {
-	payload := map[string]any{
-		"hook_event_name": "SessionStart",
-		"session_id":      ev.SessionID,
-		"event_id":        ev.EventID,
-		"cwd":             a.resolveCWD(ev.CWD),
-		"trace_id":        ev.TraceID,
-	}
+func (a *CommandAdapter) runContextFacet(
+	ctx context.Context,
+	spec facetSpec,
+	eventCWD, traceID, toolName, toolCallID string,
+	payload map[string]any,
+) (string, error) {
 	var contexts []string
-	for _, h := range a.cfg.SessionStart {
-		if h.Disabled {
-			continue
-		}
-		env, err := a.execCommand(ctx, "SessionStart", h, ev.CWD, ev.TraceID, "", "", payload, defaultHookTimeoutMS)
-		if err != nil {
-			if ctx.Err() != nil {
-				return durablesession.SessionStartResult{}, ctx.Err()
+	err := a.runFacetLoop(ctx, spec, eventCWD, traceID, toolName, toolCallID, func() map[string]any { return payload },
+		func(_ CommandHookConfig, out normalizedOutput, err error) (bool, error) {
+			if err != nil {
+				if ctx.Err() != nil {
+					return true, ctx.Err()
+				}
+				// Fail-open; execCommand already logged hook_degraded.
+				return false, nil
 			}
-			// SessionStart is fail-open; execCommand already logged hook_degraded.
-			continue
-		}
-		if text := env.additionalContext(); text != "" {
-			contexts = append(contexts, text)
-		}
+			if out.additionalContext != "" {
+				contexts = append(contexts, out.additionalContext)
+			}
+			return false, nil
+		})
+	if err != nil {
+		return "", err
 	}
-	return durablesession.SessionStartResult{AdditionalContext: strings.Join(contexts, "\n\n")}, nil
+	return strings.Join(contexts, "\n\n"), nil
+}
+
+func (a *CommandAdapter) SessionStart(ctx context.Context, ev durablesession.SessionStartEvent) (durablesession.SessionStartResult, error) {
+	payload := a.basePayload(facetSessionStart, ev.SessionID, ev.EventID, ev.CWD, ev.TraceID)
+	text, err := a.runContextFacet(ctx, facetSessionStart, ev.CWD, ev.TraceID, "", "", payload)
+	return durablesession.SessionStartResult{AdditionalContext: text}, err
 }
 
 func (a *CommandAdapter) BeforePrompt(ctx context.Context, ev durablesession.BeforePromptEvent) (durablesession.BeforePromptResult, error) {
-	payload := map[string]any{
-		"hook_event_name": "UserPromptSubmit",
-		"session_id":      ev.SessionID,
-		"event_id":        ev.EventID,
-		"entry_id":        ev.EventID,
-		"cwd":             a.resolveCWD(ev.CWD),
-		"prompt":          ev.Prompt,
-		"trace_id":        ev.TraceID,
-	}
-	var contexts []string
-	for _, h := range a.cfg.BeforePrompt {
-		if h.Disabled {
-			continue
-		}
-		env, err := a.execCommand(ctx, "BeforePrompt", h, ev.CWD, ev.TraceID, "", "", payload, defaultHookTimeoutMS)
-		if err != nil {
-			if ctx.Err() != nil {
-				return durablesession.BeforePromptResult{}, ctx.Err()
-			}
-			continue
-		}
-		if text := env.additionalContext(); text != "" {
-			contexts = append(contexts, text)
-		}
-	}
-	return durablesession.BeforePromptResult{AdditionalContext: strings.Join(contexts, "\n\n")}, nil
+	payload := a.basePayload(facetBeforePrompt, ev.SessionID, ev.EventID, ev.CWD, ev.TraceID)
+	payload["entry_id"] = ev.EventID
+	payload["prompt"] = ev.Prompt
+	text, err := a.runContextFacet(ctx, facetBeforePrompt, ev.CWD, ev.TraceID, "", "", payload)
+	return durablesession.BeforePromptResult{AdditionalContext: text}, err
 }
 
 func (a *CommandAdapter) PreToolUse(ctx context.Context, ev durablesession.PreToolUseEvent) (durablesession.PreToolUseResult, error) {
 	currentArgs := bytes.Clone(ev.Arguments)
 	var updated json.RawMessage
-	for _, h := range a.cfg.PreToolUse {
-		if h.Disabled || !matchesToolFilter(h.Tools, ev.ToolName) {
-			continue
-		}
-		payload := map[string]any{
-			"hook_event_name": "PreToolUse",
-			"session_id":      ev.SessionID,
-			"event_id":        ev.EventID,
-			"tool_use_id":     ev.EventID,
-			"tool_call_id":    ev.ToolCallID,
-			"cwd":             a.resolveCWD(ev.CWD),
-			"tool_name":       ev.ToolName,
-			"tool_input":      rawOrNull(currentArgs),
-			"args_summary":    ev.ArgsSummary,
-			"files":           ev.Files,
-			"trace_id":        ev.TraceID,
-		}
-		env, err := a.execCommand(ctx, "PreToolUse", h, ev.CWD, ev.TraceID, ev.ToolName, ev.ToolCallID, payload, defaultHookTimeoutMS)
+	result := durablesession.PreToolUseResult{Decision: durablesession.PreToolAllow}
+	err := a.runFacetLoop(ctx, facetPreToolUse, ev.CWD, ev.TraceID, ev.ToolName, ev.ToolCallID, func() map[string]any {
+		payload := a.basePayload(facetPreToolUse, ev.SessionID, ev.EventID, ev.CWD, ev.TraceID)
+		payload["tool_use_id"] = ev.EventID
+		payload["tool_call_id"] = ev.ToolCallID
+		payload["tool_name"] = ev.ToolName
+		payload["tool_input"] = rawOrNull(currentArgs)
+		payload["args_summary"] = ev.ArgsSummary
+		payload["files"] = ev.Files
+		return payload
+	}, func(h CommandHookConfig, out normalizedOutput, err error) (bool, error) {
 		if err != nil {
 			if ctx.Err() != nil {
-				return durablesession.PreToolUseResult{}, ctx.Err()
+				result = durablesession.PreToolUseResult{}
+				return true, ctx.Err()
 			}
 			if h.EffectiveFailPolicy() == durablesession.FailClosed {
-				return durablesession.PreToolUseResult{FailPolicy: durablesession.FailClosed}, err
+				result = durablesession.PreToolUseResult{FailPolicy: durablesession.FailClosed}
+				return true, err
 			}
-			continue
+			return false, nil
 		}
-		switch env.decision() {
-		case "deny", "block":
-			return durablesession.PreToolUseResult{
+		if out.decision == "deny" || out.decision == "block" {
+			result = durablesession.PreToolUseResult{
 				Decision: durablesession.PreToolDeny,
-				Reason:   env.reason(),
-			}, nil
+				Reason:   out.reason,
+			}
+			return true, nil
 		}
-		if nextArgs := env.updatedInput(); len(nextArgs) > 0 {
-			currentArgs = nextArgs
-			updated = nextArgs
+		if len(out.updatedInput) > 0 {
+			currentArgs = out.updatedInput
+			updated = out.updatedInput
 		}
+		return false, nil
+	})
+	if err != nil || result.Decision == durablesession.PreToolDeny {
+		return result, err
 	}
-	return durablesession.PreToolUseResult{
-		Decision:     durablesession.PreToolAllow,
-		UpdatedInput: updated,
-	}, nil
+	result.UpdatedInput = updated
+	return result, nil
 }
 
 func (a *CommandAdapter) PostToolUse(ctx context.Context, ev durablesession.PostToolUseEvent) (durablesession.PostToolUseResult, error) {
-	payload := map[string]any{
-		"hook_event_name": "PostToolUse",
-		"session_id":      ev.SessionID,
-		"event_id":        ev.EventID,
-		"tool_use_id":     ev.ToolUseID,
-		"tool_call_id":    ev.ToolCallID,
-		"cwd":             a.resolveCWD(ev.CWD),
-		"tool_name":       ev.ToolName,
-		"tool_input":      rawOrNull(ev.Arguments),
-		"tool_response":   rawOrNull(ev.ToolResponse),
-		"is_error":        ev.IsError,
-		"error":           ev.Error,
-		"files":           ev.Files,
-		"args_summary":    ev.ArgsSummary,
-		"trace_id":        ev.TraceID,
-	}
-	var contexts []string
-	for _, h := range a.cfg.PostToolUse {
-		if h.Disabled || !matchesToolFilter(h.Tools, ev.ToolName) {
-			continue
-		}
-		env, err := a.execCommand(ctx, "PostToolUse", h, ev.CWD, ev.TraceID, ev.ToolName, ev.ToolCallID, payload, defaultHookTimeoutMS)
-		if err != nil {
-			if ctx.Err() != nil {
-				return durablesession.PostToolUseResult{}, ctx.Err()
-			}
-			continue
-		}
-		if text := env.additionalContext(); text != "" {
-			contexts = append(contexts, text)
-		}
-	}
-	return durablesession.PostToolUseResult{AdditionalContext: strings.Join(contexts, "\n\n")}, nil
+	payload := a.basePayload(facetPostToolUse, ev.SessionID, ev.EventID, ev.CWD, ev.TraceID)
+	payload["tool_use_id"] = ev.ToolUseID
+	payload["tool_call_id"] = ev.ToolCallID
+	payload["tool_name"] = ev.ToolName
+	payload["tool_input"] = rawOrNull(ev.Arguments)
+	payload["tool_response"] = rawOrNull(ev.ToolResponse)
+	payload["is_error"] = ev.IsError
+	payload["error"] = ev.Error
+	payload["files"] = ev.Files
+	payload["args_summary"] = ev.ArgsSummary
+	text, err := a.runContextFacet(ctx, facetPostToolUse, ev.CWD, ev.TraceID, ev.ToolName, ev.ToolCallID, payload)
+	return durablesession.PostToolUseResult{AdditionalContext: text}, err
 }
 
 func (a *CommandAdapter) TurnEnd(ctx context.Context, ev durablesession.TurnEndEvent) error {
-	payload := map[string]any{
-		"hook_event_name": "TurnEnd",
-		"session_id":      ev.SessionID,
-		"event_id":        ev.EventID,
-		"generation_id":   ev.GenerationID,
-		"status":          ev.Status,
-		"error":           ev.Error,
-		"cwd":             a.resolveCWD(ev.CWD),
-		"trace_id":        ev.TraceID,
-	}
-	for _, h := range a.cfg.TurnEnd {
-		if h.Disabled {
-			continue
-		}
-		_, _ = a.execCommand(ctx, "TurnEnd", h, ev.CWD, ev.TraceID, "", "", payload, defaultNotifyTimeoutMS)
-	}
+	payload := a.basePayload(facetTurnEnd, ev.SessionID, ev.EventID, ev.CWD, ev.TraceID)
+	payload["generation_id"] = ev.GenerationID
+	payload["status"] = ev.Status
+	payload["error"] = ev.Error
+	_ = a.runFacetLoop(ctx, facetTurnEnd, ev.CWD, ev.TraceID, "", "", func() map[string]any { return payload }, nil)
 	return nil
 }
 
 func (a *CommandAdapter) SubagentStop(ctx context.Context, ev durablesession.SubagentStopEvent) error {
-	payload := map[string]any{
-		"hook_event_name": "SubagentStop",
-		"session_id":      ev.SessionID,
-		"event_id":        ev.EventID,
-		"subagent_id":     ev.SubagentID,
-		"parent_agent_id": ev.ParentAgentID,
-		"turn":            ev.Turn,
-		"status":          ev.Status,
-		"summary":         ev.Summary,
-		"error":           ev.Error,
-		"cwd":             a.resolveCWD(ev.CWD),
-		"trace_id":        ev.TraceID,
-	}
-	for _, h := range a.cfg.SubagentStop {
-		if h.Disabled {
-			continue
-		}
-		_, _ = a.execCommand(ctx, "SubagentStop", h, ev.CWD, ev.TraceID, "", "", payload, defaultNotifyTimeoutMS)
-	}
+	payload := a.basePayload(facetSubagentStop, ev.SessionID, ev.EventID, ev.CWD, ev.TraceID)
+	payload["subagent_id"] = ev.SubagentID
+	payload["parent_agent_id"] = ev.ParentAgentID
+	payload["turn"] = ev.Turn
+	payload["status"] = ev.Status
+	payload["summary"] = ev.Summary
+	payload["error"] = ev.Error
+	_ = a.runFacetLoop(ctx, facetSubagentStop, ev.CWD, ev.TraceID, "", "", func() map[string]any { return payload }, nil)
 	return nil
 }
 
@@ -320,6 +314,24 @@ func (a *CommandAdapter) resolveCWD(eventCWD string) string {
 	return a.cwd
 }
 
+func (a *CommandAdapter) recordDegraded(phase, traceID, toolName, toolCallID string, policy durablesession.FailPolicy, durMS int64, exitCode *int, errKind string) {
+	if a.trace == nil {
+		return
+	}
+	_ = a.trace.Record(trace.Event{
+		Kind:        string(durablesession.HookTraceDegraded),
+		Phase:       phase,
+		TraceID:     traceID,
+		ToolName:    toolName,
+		ToolCallID:  toolCallID,
+		Disposition: string(policy),
+		Status:      "error",
+		ExitCode:    exitCode,
+		DurationMS:  durMS,
+		ErrorKind:   errKind,
+	})
+}
+
 func (a *CommandAdapter) execCommand(
 	ctx context.Context,
 	phase string,
@@ -327,10 +339,10 @@ func (a *CommandAdapter) execCommand(
 	eventCWD, traceID, toolName, toolCallID string,
 	payload map[string]any,
 	defaultTimeoutMS int,
-) (commandOutputEnvelope, error) {
+) (normalizedOutput, error) {
 	inputBytes, err := json.Marshal(payload)
 	if err != nil {
-		return commandOutputEnvelope{}, fmt.Errorf("marshal hook stdin: %w", err)
+		return normalizedOutput{}, fmt.Errorf("marshal hook stdin: %w", err)
 	}
 	timeoutMS := hook.TimeoutMS
 	if timeoutMS <= 0 {
@@ -371,50 +383,26 @@ func (a *CommandAdapter) execCommand(
 			code := ee.ExitCode()
 			exitCode = &code
 			errKind = "exit_error"
-			msg := strings.TrimSpace(stderr.String())
-			if msg != "" {
+			if msg := strings.TrimSpace(stderr.String()); msg != "" {
 				runErr = fmt.Errorf("hook %q exited %d: %s", hookLabel(hook), code, msg)
 			}
 		}
-		if a.trace != nil && ctx.Err() == nil {
-			_ = a.trace.Record(trace.Event{
-				Kind:        "hook_degraded",
-				Phase:       phase,
-				TraceID:     traceID,
-				ToolName:    toolName,
-				ToolCallID:  toolCallID,
-				Disposition: string(hook.EffectiveFailPolicy()),
-				Status:      "error",
-				ExitCode:    exitCode,
-				DurationMS:  dur,
-				ErrorKind:   errKind,
-			})
+		if ctx.Err() == nil {
+			a.recordDegraded(phase, traceID, toolName, toolCallID, hook.EffectiveFailPolicy(), dur, exitCode, errKind)
 		}
-		return commandOutputEnvelope{}, runErr
+		return normalizedOutput{}, runErr
 	}
 
 	rawOut := bytes.TrimSpace(stdout.Bytes())
 	if len(rawOut) == 0 {
-		return commandOutputEnvelope{}, nil
+		return normalizedOutput{}, nil
 	}
 	var env commandOutputEnvelope
 	if err := json.Unmarshal(rawOut, &env); err != nil {
-		if a.trace != nil {
-			_ = a.trace.Record(trace.Event{
-				Kind:        "hook_degraded",
-				Phase:       phase,
-				TraceID:     traceID,
-				ToolName:    toolName,
-				ToolCallID:  toolCallID,
-				Disposition: string(hook.EffectiveFailPolicy()),
-				Status:      "error",
-				DurationMS:  dur,
-				ErrorKind:   "invalid_json",
-			})
-		}
-		return commandOutputEnvelope{}, fmt.Errorf("hook %q returned invalid JSON: %w", hookLabel(hook), err)
+		a.recordDegraded(phase, traceID, toolName, toolCallID, hook.EffectiveFailPolicy(), dur, nil, "invalid_json")
+		return normalizedOutput{}, fmt.Errorf("hook %q returned invalid JSON: %w", hookLabel(hook), err)
 	}
-	return env, nil
+	return normalizeCommandOutput(env), nil
 }
 
 func hookLabel(h CommandHookConfig) string {
