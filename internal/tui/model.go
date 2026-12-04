@@ -284,22 +284,22 @@ func (m *model) Update(msg tea.Msg) (_ tea.Model, cmd tea.Cmd) {
 	return m, nil
 }
 
+func (m *model) clearLiveRecovery() {
+	m.sessionStatus.Progress = nil
+	m.transcript.recovery = nil
+	m.statusRequest++
+}
+
 func (m *model) event(ev agent.Event) {
 	switch ev.Type {
-	case agent.EventAgentStart, agent.EventAgentAttemptStart, agent.EventMessageStart,
-		agent.EventMessageDelta, agent.EventMessageEnd, agent.EventToolExecutionStart,
-		agent.EventToolExecutionDelta, agent.EventToolExecutionEnd:
-		m.sessionStatus.Progress = nil
-		m.transcript.recovery = nil
-		m.statusRequest++
-	}
-	switch ev.Type {
 	case agent.EventAgentStart:
+		m.clearLiveRecovery()
 		m.sessionStatus.Parked = false
 		m.lastFailure = ""
 		m.workStarted = time.Now()
 		m.activity = "Working"
 	case agent.EventAgentAttemptStart:
+		m.clearLiveRecovery()
 		if m.durableSession() {
 			m.transcript.assistant = nil
 		}
@@ -313,6 +313,7 @@ func (m *model) event(ev agent.Event) {
 	case agent.EventTurnStart:
 		m.activity = "Waiting for model"
 	case agent.EventMessageStart:
+		m.clearLiveRecovery()
 		if ev.Message != nil && ev.Message.Role == "assistant" {
 			if m.durableSession() {
 				m.transcript.assistant = nil
@@ -320,15 +321,18 @@ func (m *model) event(ev agent.Event) {
 			m.transcript.startAssistant(*ev.Message)
 		}
 	case agent.EventMessageDelta:
+		m.clearLiveRecovery()
 		if ev.Block != nil {
 			m.activity = "Streaming"
 			m.transcript.delta(*ev.Block)
 		}
 	case agent.EventMessageEnd:
+		m.clearLiveRecovery()
 		if ev.Message != nil && m.transcript.complete(ev.EntryID, *ev.Message) && ev.Message.Role == "user" {
 			m.delivered(*ev.Message)
 		}
 	case agent.EventToolExecutionStart, agent.EventToolExecutionDelta, agent.EventToolExecutionEnd:
+		m.clearLiveRecovery()
 		m.transcript.toolEvent(ev)
 		if ev.Type == agent.EventToolExecutionEnd {
 			m.activity = "Working"

@@ -15,19 +15,13 @@ type attachmentLoader interface {
 }
 
 func (m *model) attachmentLoader() attachmentLoader {
-	for _, commands := range m.commands {
-		if loader, ok := commands.(attachmentLoader); ok {
-			return loader
-		}
-	}
-	return nil
+	loader, _ := findCommandHost[attachmentLoader](m.commands)
+	return loader
 }
 
 func (m *model) workingDirectory() string {
-	for _, commands := range m.commands {
-		if host, ok := commands.(interface{ WorkingDirectory() string }); ok {
-			return host.WorkingDirectory()
-		}
+	if host, ok := findCommandHost[interface{ WorkingDirectory() string }](m.commands); ok {
+		return host.WorkingDirectory()
 	}
 	return ""
 }

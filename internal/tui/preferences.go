@@ -16,12 +16,8 @@ type preferenceHost interface {
 }
 
 func (m *model) preferenceHost() preferenceHost {
-	for _, commands := range m.commands {
-		if host, ok := commands.(preferenceHost); ok {
-			return host
-		}
-	}
-	return nil
+	host, _ := findCommandHost[preferenceHost](m.commands)
+	return host
 }
 
 func (m *model) loadPreferences() {

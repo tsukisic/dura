@@ -111,27 +111,48 @@ func (m *modeRuntime) closeWithDrain(drained <-chan struct{}) error {
 	return errors.Join(errs...)
 }
 
+func resolveSetting(flagVal string, res *resources.Resources, key string) string {
+	if flagVal != "" {
+		return flagVal
+	}
+	return stringSetting(res, key)
+}
+
+func resolveExecMode(flagVal string, res *resources.Resources) (execMode, error) {
+	return parseExecMode(resolveSetting(flagVal, res, "execMode"))
+}
+
+func newSubagentTreeManager(prov agent.Provider, model, workDir string, mode execMode, rec *trace.Recorder) *orchestrate.TreeManager {
+	pool := orchestrate.NewPool(orchestrate.PoolConfig{
+		MaxConcurrency: 4,
+		AllowedMode:    codingtools.ModeExecute,
+		Trace:          rec,
+	})
+	return orchestrate.NewTreeManager(orchestrate.TreeConfig{
+		Pool:       pool,
+		Provider:   prov,
+		Model:      model,
+		WorkDir:    workDir,
+		ParentMode: string(mode),
+		MaxDepth:   1,
+		Trace:      rec,
+	})
+}
+
 func (h *toolHost) initRuntimeFromSettings(ctx context.Context, res *resources.Resources, routes *modelRoutes) error {
 	if h.runtime == nil {
 		h.runtime = &modeRuntime{mode: execModeHost}
 	}
 	// Resolve defaults from settings.json, overridden by explicit CLI flags.
 	if h.runtime.mode == "" || !h.runtimeInitialized {
-		modeStr := h.options.execMode
-		if modeStr == "" {
-			modeStr = stringSetting(res, "execMode")
-		}
-		m, err := parseExecMode(modeStr)
+		m, err := resolveExecMode(h.options.execMode, res)
 		if err != nil {
 			return err
 		}
 		h.runtime.mode = m
 	}
 	if h.runtime.tracePath == "" {
-		h.runtime.tracePath = h.options.traceFile
-		if h.runtime.tracePath == "" {
-			h.runtime.tracePath = stringSetting(res, "traceFile")
-		}
+		h.runtime.tracePath = resolveSetting(h.options.traceFile, res, "traceFile")
 		if h.runtime.tracePath != "" && h.runtime.traceRec == nil {
 			rec, err := trace.OpenRecorder(h.runtime.tracePath)
 			if err != nil {
@@ -142,17 +163,6 @@ func (h *toolHost) initRuntimeFromSettings(ctx context.Context, res *resources.R
 	}
 	if !h.runtimeInitialized {
 		h.runtime.subagents = h.options.subagents || boolSetting(res, "subagents")
-	}
-	if h.runtime.pool == nil {
-		if h.treeMgr != nil && h.treeMgr.Pool() != nil {
-			h.runtime.pool = h.treeMgr.Pool()
-		} else {
-			h.runtime.pool = orchestrate.NewPool(orchestrate.PoolConfig{
-				MaxConcurrency: 4,
-				AllowedMode:    codingtools.ModeExecute,
-				Trace:          h.runtime.traceRec,
-			})
-		}
 	}
 	if h.runtime.treeMgr == nil {
 		if h.treeMgr != nil {
@@ -166,15 +176,7 @@ func (h *toolHost) initRuntimeFromSettings(ctx context.Context, res *resources.R
 			if routes != nil {
 				prov = routes.execution()
 			}
-			h.runtime.treeMgr = orchestrate.NewTreeManager(orchestrate.TreeConfig{
-				Pool:       h.runtime.pool,
-				Provider:   prov,
-				Model:      model,
-				WorkDir:    res.CWD,
-				ParentMode: string(h.runtime.mode),
-				MaxDepth:   1,
-				Trace:      h.runtime.traceRec,
-			})
+			h.runtime.treeMgr = newSubagentTreeManager(prov, model, res.CWD, h.runtime.mode, h.runtime.traceRec)
 			h.treeMgr = h.runtime.treeMgr
 			if h.target != nil {
 				if ds := h.target.DurableSession(); ds != nil {
@@ -183,7 +185,9 @@ func (h *toolHost) initRuntimeFromSettings(ctx context.Context, res *resources.R
 			}
 		}
 	}
-	if h.runtime.treeMgr.Pool() != h.runtime.pool {
+	if h.runtime.pool == nil {
+		h.runtime.pool = h.runtime.treeMgr.Pool()
+	} else if h.runtime.treeMgr.Pool() != h.runtime.pool {
 		h.runtime.treeMgr.SetPool(h.runtime.pool)
 	}
 	h.runtime.treeMgr.SetTrace(h.runtime.traceRec)
@@ -264,14 +268,8 @@ func (h *toolHost) discoverMCPManager(ctx context.Context, res *resources.Resour
 		mgr.AddDiagnostic(d)
 	}
 
-	mcpURL := h.options.mcpURL
-	if mcpURL == "" {
-		mcpURL = stringSetting(res, "mcpUrl")
-	}
-	tokenEnv := h.options.mcpTokenEnv
-	if tokenEnv == "" {
-		tokenEnv = stringSetting(res, "mcpTokenEnv")
-	}
+	mcpURL := resolveSetting(h.options.mcpURL, res, "mcpUrl")
+	tokenEnv := resolveSetting(h.options.mcpTokenEnv, res, "mcpTokenEnv")
 	if mcpURL != "" {
 		c, err := mcpclient.New(mcpclient.Config{
 			Endpoint:    mcpURL,
@@ -472,6 +470,13 @@ func (h *toolHost) switchExecMode(ctx context.Context, target execMode) (string,
 	}
 	prev := h.runtime.mode
 	h.runtime.mode = target
+	rollback := func(err error) (string, error) {
+		h.runtime.mode = prev
+		if h.runtime.treeMgr != nil {
+			h.runtime.treeMgr.UpdateConfig(nil, "", string(prev), "", nil)
+		}
+		return "", err
+	}
 
 	c := h.commands
 	c.mu.RLock()
@@ -482,11 +487,7 @@ func (h *toolHost) switchExecMode(ctx context.Context, target execMode) (string,
 	}
 	tools, err := h.buildModeTools(ctx, res, c.routes)
 	if err != nil {
-		h.runtime.mode = prev
-		if h.runtime.treeMgr != nil {
-			h.runtime.treeMgr.UpdateConfig(nil, "", string(prev), "", nil)
-		}
-		return "", err
+		return rollback(err)
 	}
 	c.modelControlMu.Lock()
 	execution := c.routes.execution()
@@ -494,11 +495,7 @@ func (h *toolHost) switchExecMode(ctx context.Context, target execMode) (string,
 	_, setErr := h.target.SetExecution(execution, system, tools)
 	c.modelControlMu.Unlock()
 	if setErr != nil {
-		h.runtime.mode = prev
-		if h.runtime.treeMgr != nil {
-			h.runtime.treeMgr.UpdateConfig(nil, "", string(prev), "", nil)
-		}
-		return "", setErr
+		return rollback(setErr)
 	}
 	return fmt.Sprintf("mode=%s", target), nil
 }

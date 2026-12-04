@@ -11,12 +11,8 @@ import (
 )
 
 func (m *model) savedSessionHost() sdk.SavedSessionHost {
-	for _, commands := range m.commands {
-		if host, ok := commands.(sdk.SavedSessionHost); ok {
-			return host
-		}
-	}
-	return nil
+	host, _ := findCommandHost[sdk.SavedSessionHost](m.commands)
+	return host
 }
 
 func (m *model) showResume() tea.Cmd {
@@ -101,8 +97,7 @@ func (m *model) showResume() tea.Cmd {
 			return nil, false
 		}
 		if load(!all) {
-			p.index, p.offset = 0, 0
-			p.items = p.filter(p.input.Value())
+			p.resetFilter(p.input.Value())
 			m.layout()
 		}
 		return nil, true

@@ -49,12 +49,8 @@ func (m *model) setEffort(host effortHost, level string) tea.Cmd {
 }
 
 func (m *model) modelHost() modelHost {
-	for _, commands := range m.commands {
-		if host, ok := commands.(modelHost); ok {
-			return host
-		}
-	}
-	return nil
+	host, _ := findCommandHost[modelHost](m.commands)
+	return host
 }
 
 func (m *model) canSetModel() bool {

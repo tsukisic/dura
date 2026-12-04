@@ -14,9 +14,7 @@ import (
 
 	"github.com/charmbracelet/x/term"
 	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/codingtools"
 	"github.com/tsukisic/gopi/internal/preferences"
-	"github.com/tsukisic/gopi/orchestrate"
 	"github.com/tsukisic/gopi/resources"
 	"github.com/tsukisic/gopi/sdk"
 	"github.com/tsukisic/gopi/transcript"
@@ -190,25 +188,11 @@ func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer,
 			return err
 		}
 	}
-	initialModeStr := options.execMode
-	if initialModeStr == "" {
-		initialModeStr = stringSetting(base, "execMode")
-	}
-	initialExecMode, err := parseExecMode(initialModeStr)
+	initialExecMode, err := resolveExecMode(options.execMode, base)
 	if err != nil {
 		return err
 	}
-	treeMgr := orchestrate.NewTreeManager(orchestrate.TreeConfig{
-		Pool: orchestrate.NewPool(orchestrate.PoolConfig{
-			MaxConcurrency: 4,
-			AllowedMode:    codingtools.ModeExecute,
-		}),
-		Provider:   routes.execution(),
-		Model:      model,
-		WorkDir:    base.CWD,
-		ParentMode: string(initialExecMode),
-		MaxDepth:   1,
-	})
+	treeMgr := newSubagentTreeManager(routes.execution(), model, base.CWD, initialExecMode, nil)
 	cfg := sdk.Config{CWD: base.CWD, Provider: routes, Controls: controls, Model: model, AutoCompaction: compaction}
 	if fork {
 		if err := forkSavedSession(ctx, source.path, path, cfg); err != nil {

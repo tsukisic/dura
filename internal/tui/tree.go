@@ -84,13 +84,7 @@ func compactMessage(summary string) agent.Message {
 }
 
 func (m *model) showForkPicker() {
-	var host sdk.SessionForker
-	for _, commands := range m.commands {
-		if forker, ok := commands.(sdk.SessionForker); ok {
-			host = forker
-			break
-		}
-	}
+	host, _ := findCommandHost[sdk.SessionForker](m.commands)
 	history := m.convo
 	entries, ok := history.(interface {
 		Entries() []journal.Entry

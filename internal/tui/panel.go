@@ -56,6 +56,22 @@ func (p *panel) headingHeight() int {
 	return height
 }
 
+func findCommandHost[T any](hosts []sdk.Commands) (T, bool) {
+	for _, commands := range hosts {
+		if host, ok := commands.(T); ok {
+			return host, true
+		}
+	}
+	var zero T
+	return zero, false
+}
+
+func (p *panel) resetFilter(query string) {
+	p.index, p.offset = 0, 0
+	p.items = p.filter(query)
+	p.setHeight(p.height + p.headingHeight())
+}
+
 func (p *panel) move(delta int) {
 	p.index = min(max(0, len(p.items)-1), max(0, p.index+delta))
 	p.setHeight(p.height + p.headingHeight())
@@ -127,9 +143,7 @@ func (p *panel) update(msg tea.Msg) tea.Cmd {
 	input, cmd := p.input.Update(msg)
 	p.input = &input
 	if p.filter != nil && before != input.Value() {
-		p.index, p.offset = 0, 0
-		p.items = p.filter(input.Value())
-		p.setHeight(p.height + p.headingHeight())
+		p.resetFilter(input.Value())
 	}
 	return cmd
 }
