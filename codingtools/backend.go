@@ -1,7 +1,6 @@
 package codingtools
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,10 +8,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/tsukisic/gopi/agent"
 )
@@ -162,6 +159,19 @@ func isWithinResolvedRoot(resolvedRoot, candidate string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }
 
+func joinResolvedTail(resolvedRoot, base string, tail []string, errMsg string) (string, error) {
+	parts := make([]string, 0, len(tail)+1)
+	parts = append(parts, base)
+	for i := len(tail) - 1; i >= 0; i-- {
+		parts = append(parts, tail[i])
+	}
+	joined := filepath.Clean(filepath.Join(parts...))
+	if !isWithinResolvedRoot(resolvedRoot, joined) {
+		return "", errors.New(errMsg)
+	}
+	return joined, nil
+}
+
 func resolveConfinedPath(resolvedRoot, full string, depth int) (string, error) {
 	const maxSymlinkHops = 40
 	if depth > maxSymlinkHops {
@@ -175,16 +185,7 @@ func resolveConfinedPath(resolvedRoot, full string, depth int) (string, error) {
 			if !isWithinResolvedRoot(resolvedRoot, realPath) {
 				return "", errors.New("symlink target outside workspace root")
 			}
-			parts := make([]string, 0, len(tail)+1)
-			parts = append(parts, realPath)
-			for i := len(tail) - 1; i >= 0; i-- {
-				parts = append(parts, tail[i])
-			}
-			joined := filepath.Clean(filepath.Join(parts...))
-			if !isWithinResolvedRoot(resolvedRoot, joined) {
-				return "", errors.New("symlink target outside workspace root")
-			}
-			return joined, nil
+			return joinResolvedTail(resolvedRoot, realPath, tail, "symlink target outside workspace root")
 		}
 		if !errors.Is(err, os.ErrNotExist) {
 			return "", err
@@ -205,16 +206,7 @@ func resolveConfinedPath(resolvedRoot, full string, depth int) (string, error) {
 			if rErr != nil {
 				return "", rErr
 			}
-			parts := make([]string, 0, len(tail)+1)
-			parts = append(parts, resolvedTarget)
-			for i := len(tail) - 1; i >= 0; i-- {
-				parts = append(parts, tail[i])
-			}
-			joined := filepath.Clean(filepath.Join(parts...))
-			if !isWithinResolvedRoot(resolvedRoot, joined) {
-				return "", errors.New("dangling symlink target outside workspace root")
-			}
-			return joined, nil
+			return joinResolvedTail(resolvedRoot, resolvedTarget, tail, "dangling symlink target outside workspace root")
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
@@ -225,15 +217,23 @@ func resolveConfinedPath(resolvedRoot, full string, depth int) (string, error) {
 	}
 }
 
-func (b *RestrictedHostBackend) ReadFile(ctx context.Context, relPath string) ([]byte, error) {
+func (b *RestrictedHostBackend) openConfined(ctx context.Context, relPath string) (*os.Root, string, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	rel, err := ConfineRelativePath(b.root, relPath)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	root, err := os.OpenRoot(b.root)
+	if err != nil {
+		return nil, "", err
+	}
+	return root, rel, nil
+}
+
+func (b *RestrictedHostBackend) ReadFile(ctx context.Context, relPath string) ([]byte, error) {
+	root, rel, err := b.openConfined(ctx, relPath)
 	if err != nil {
 		return nil, err
 	}
@@ -260,18 +260,14 @@ func (b *RestrictedHostBackend) WriteFile(ctx context.Context, relPath string, d
 	if b.readOnly {
 		return errors.New("workspace is read-only")
 	}
-	rel, err := ConfineRelativePath(b.root, relPath)
-	if err != nil {
-		return err
-	}
-	if rel == "." {
-		return errors.New("cannot write to workspace root directory")
-	}
-	root, err := os.OpenRoot(b.root)
+	root, rel, err := b.openConfined(ctx, relPath)
 	if err != nil {
 		return err
 	}
 	defer root.Close()
+	if rel == "." {
+		return errors.New("cannot write to workspace root directory")
+	}
 	if dir := filepath.Dir(rel); dir != "." {
 		if err := root.MkdirAll(dir, 0o755); err != nil {
 			return err
@@ -287,14 +283,7 @@ func (b *RestrictedHostBackend) WriteFile(ctx context.Context, relPath string, d
 }
 
 func (b *RestrictedHostBackend) Stat(ctx context.Context, relPath string) (os.FileInfo, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	rel, err := ConfineRelativePath(b.root, relPath)
-	if err != nil {
-		return nil, err
-	}
-	root, err := os.OpenRoot(b.root)
+	root, rel, err := b.openConfined(ctx, relPath)
 	if err != nil {
 		return nil, err
 	}
@@ -303,14 +292,7 @@ func (b *RestrictedHostBackend) Stat(ctx context.Context, relPath string) (os.Fi
 }
 
 func (b *RestrictedHostBackend) ReadDir(ctx context.Context, relPath string) ([]os.DirEntry, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	rel, err := ConfineRelativePath(b.root, relPath)
-	if err != nil {
-		return nil, err
-	}
-	root, err := os.OpenRoot(b.root)
+	root, rel, err := b.openConfined(ctx, relPath)
 	if err != nil {
 		return nil, err
 	}
@@ -399,23 +381,15 @@ type backendTool struct {
 func (t backendTool) Spec() agent.ToolSpec { return t.spec.Clone() }
 
 func (t backendTool) ReplaySafe() bool {
-	switch t.spec.Name {
-	case "read", "grep", "find", "ls":
-		return true
-	default:
-		return false
-	}
+	return isReadOnlyToolName(t.spec.Name)
 }
 
 func (t backendTool) DurableToolVersion() string { return t.backend.Version() }
 
 func (t backendTool) Execute(ctx context.Context, raw json.RawMessage, update func(string)) ([]agent.Block, error) {
-	if err := ctx.Err(); err != nil {
+	raw, err := validateObjectArgs(ctx, raw)
+	if err != nil {
 		return nil, err
-	}
-	raw = bytes.TrimSpace(raw)
-	if len(raw) == 0 || raw[0] != '{' {
-		return nil, errors.New("tool arguments must be a JSON object")
 	}
 	switch t.spec.Name {
 	case "read":
@@ -438,15 +412,7 @@ func (t backendTool) Execute(ctx context.Context, raw json.RawMessage, update fu
 }
 
 func backendRead(ctx context.Context, b Backend, raw json.RawMessage) ([]agent.Block, error) {
-	var args struct {
-		Path   *string
-		Offset *float64
-		Limit  *float64
-	}
-	if err := json.Unmarshal(raw, &args); err != nil {
-		return nil, err
-	}
-	path, err := requireString(args.Path, "path")
+	path, offset, limit, err := decodeReadArgs(raw)
 	if err != nil {
 		return nil, err
 	}
@@ -456,15 +422,15 @@ func backendRead(ctx context.Context, b Backend, raw json.RawMessage) ([]agent.B
 	}
 	lines := strings.Split(string(data), "\n")
 	start := 0
-	if args.Offset != nil {
-		start = max(0, boundedCount(*args.Offset-1))
+	if offset != nil {
+		start = max(0, boundedCount(*offset-1))
 	}
 	if start >= len(lines) {
 		return nil, fmt.Errorf("Offset %d is beyond end of file (%d lines total)", start+1, len(lines))
 	}
 	end := len(lines)
-	if args.Limit != nil && *args.Limit >= 0 {
-		end = min(len(lines), start+boundedCount(*args.Limit))
+	if limit != nil && *limit >= 0 {
+		end = min(len(lines), start+boundedCount(*limit))
 	}
 	var out headOutput
 	out.maxLines = maxLines
@@ -475,18 +441,7 @@ func backendRead(ctx context.Context, b Backend, raw json.RawMessage) ([]agent.B
 }
 
 func backendWrite(ctx context.Context, b Backend, raw json.RawMessage) ([]agent.Block, error) {
-	var args struct {
-		Path    *string
-		Content *string
-	}
-	if err := json.Unmarshal(raw, &args); err != nil {
-		return nil, err
-	}
-	path, err := requireString(args.Path, "path")
-	if err != nil {
-		return nil, err
-	}
-	content, err := requireString(args.Content, "content")
+	path, content, err := decodeWriteArgs(raw)
 	if err != nil {
 		return nil, err
 	}
@@ -497,19 +452,7 @@ func backendWrite(ctx context.Context, b Backend, raw json.RawMessage) ([]agent.
 }
 
 func backendEdit(ctx context.Context, b Backend, raw json.RawMessage) ([]agent.Block, error) {
-	var args struct {
-		Path  *string
-		Edits json.RawMessage
-		editInput
-	}
-	if err := json.Unmarshal(raw, &args); err != nil {
-		return nil, err
-	}
-	path, err := requireString(args.Path, "path")
-	if err != nil {
-		return nil, err
-	}
-	edits, err := parseEdits(args.Edits, args.editInput)
+	path, edits, err := decodeEditArgs(raw)
 	if err != nil {
 		return nil, err
 	}
@@ -517,43 +460,26 @@ func backendEdit(ctx context.Context, b Backend, raw json.RawMessage) ([]agent.B
 	if err != nil {
 		return nil, fmt.Errorf("could not edit file: %s: %w", path, err)
 	}
-	if !utf8.Valid(rawContent) {
-		return nil, fmt.Errorf("could not edit file: %s: invalid UTF-8", path)
-	}
-	original := string(rawContent)
-	const bom = "\ufeff"
-	content := strings.TrimPrefix(original, bom)
-	changes, err := matchEdits(normalizeLineEndings(content), path, edits)
+	final, diff, err := applyFileEdits(rawContent, path, edits)
 	if err != nil {
 		return nil, err
-	}
-	final, spans := applyEdits(content, changes)
-	diff := editDiff(content, final, spans)
-	if content != original {
-		final = bom + final
 	}
 	if err := b.WriteFile(ctx, path, []byte(final)); err != nil {
 		return nil, err
 	}
-	return previewResult(fmt.Sprintf("Successfully replaced %d block(s) in %s.", len(edits), path), ToolPreview{Name: "edit", Path: path, Diff: diff}), nil
+	return editSuccessResult(path, len(edits), diff), nil
 }
 
 func backendLS(ctx context.Context, b Backend, raw json.RawMessage) ([]agent.Block, error) {
-	var args struct {
-		Path  string
-		Limit *float64
-	}
-	if err := json.Unmarshal(raw, &args); err != nil {
-		return nil, err
-	}
-	entries, err := b.ReadDir(ctx, args.Path)
+	path, limit, err := decodeLSArgs(raw)
 	if err != nil {
 		return nil, err
 	}
-	slices.SortStableFunc(entries, func(a, b os.DirEntry) int {
-		return strings.Compare(strings.ToLower(a.Name()), strings.ToLower(b.Name()))
-	})
-	limit := resultLimit(args.Limit, 500)
+	entries, err := b.ReadDir(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	sortDirEntries(entries)
 	var lines []string
 	for _, entry := range entries {
 		if len(lines) >= limit {
@@ -571,6 +497,19 @@ func backendLS(ctx context.Context, b Backend, raw json.RawMessage) ([]agent.Blo
 	return textResult(strings.Join(lines, "\n")), nil
 }
 
+func confineSearchPath(ctx context.Context, b Backend, rawPath string) (string, error) {
+	rel, err := ConfineRelativePath(b.Root(), rawPath)
+	if err != nil {
+		return "", err
+	}
+	if rel != "." {
+		if _, err := b.Stat(ctx, rel); err != nil {
+			return "", err
+		}
+	}
+	return filepath.Join(b.Root(), rel), nil
+}
+
 func backendFind(ctx context.Context, b Backend, raw json.RawMessage) ([]agent.Block, error) {
 	var args searchArgs
 	if err := json.Unmarshal(raw, &args); err != nil {
@@ -579,17 +518,12 @@ func backendFind(ctx context.Context, b Backend, raw json.RawMessage) ([]agent.B
 	if _, err := requireString(args.Pattern, "pattern"); err != nil {
 		return nil, err
 	}
-	rel, err := ConfineRelativePath(b.Root(), args.Path)
+	confined, err := confineSearchPath(ctx, b, args.Path)
 	if err != nil {
 		return nil, err
 	}
-	if rel != "." {
-		if _, err := b.Stat(ctx, rel); err != nil {
-			return nil, err
-		}
-	}
 	// Re-run findTool strictly anchored to the validated confined directory.
-	args.Path = filepath.Join(b.Root(), rel)
+	args.Path = confined
 	confinedRaw, _ := json.Marshal(args)
 	return findTool(ctx, b.Root(), confinedRaw, nil)
 }
@@ -608,16 +542,11 @@ func backendGrep(ctx context.Context, b Backend, raw json.RawMessage) ([]agent.B
 	if _, err := requireString(args.Pattern, "pattern"); err != nil {
 		return nil, err
 	}
-	rel, err := ConfineRelativePath(b.Root(), args.Path)
+	confined, err := confineSearchPath(ctx, b, args.Path)
 	if err != nil {
 		return nil, err
 	}
-	if rel != "." {
-		if _, err := b.Stat(ctx, rel); err != nil {
-			return nil, err
-		}
-	}
-	args.Path = filepath.Join(b.Root(), rel)
+	args.Path = confined
 	confinedRaw, _ := json.Marshal(args)
 	return grepTool(ctx, b.Root(), confinedRaw, nil)
 }

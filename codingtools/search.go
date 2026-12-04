@@ -12,7 +12,6 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf16"
@@ -27,14 +26,11 @@ type searchArgs struct {
 }
 
 func lsTool(ctx context.Context, cwd string, raw json.RawMessage, _ func(string)) ([]agent.Block, error) {
-	var args struct {
-		Path  string
-		Limit *float64
-	}
-	if err := json.Unmarshal(raw, &args); err != nil {
+	rawPath, limit, err := decodeLSArgs(raw)
+	if err != nil {
 		return nil, err
 	}
-	path := resolvePath(cwd, args.Path)
+	path := resolvePath(cwd, rawPath)
 	info, err := os.Stat(path)
 	if err != nil {
 		return nil, searchPathError(path, err)
@@ -46,10 +42,7 @@ func lsTool(ctx context.Context, cwd string, raw json.RawMessage, _ func(string)
 	if err != nil {
 		return nil, err
 	}
-	slices.SortStableFunc(entries, func(a, b os.DirEntry) int {
-		return strings.Compare(strings.ToLower(a.Name()), strings.ToLower(b.Name()))
-	})
-	limit := resultLimit(args.Limit, 500)
+	sortDirEntries(entries)
 	var output headOutput
 	var notices []string
 	count := 0

@@ -30,19 +30,7 @@ type replacement struct {
 }
 
 func editTool(ctx context.Context, cwd string, raw json.RawMessage, _ func(string)) ([]agent.Block, error) {
-	var args struct {
-		Path  *string
-		Edits json.RawMessage
-		editInput
-	}
-	if err := json.Unmarshal(raw, &args); err != nil {
-		return nil, err
-	}
-	path, err := requireString(args.Path, "path")
-	if err != nil {
-		return nil, err
-	}
-	edits, err := parseEdits(args.Edits, args.editInput)
+	path, edits, err := decodeEditArgs(raw)
 	if err != nil {
 		return nil, err
 	}
@@ -68,20 +56,10 @@ func editTool(ctx context.Context, cwd string, raw json.RawMessage, _ func(strin
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if !utf8.Valid(rawContent) {
-			return fmt.Errorf("could not edit file: %s: invalid UTF-8", path)
-		}
-		original := string(rawContent)
-		const bom = "\ufeff"
-		content := strings.TrimPrefix(original, bom)
-		changes, err := matchEdits(normalizeLineEndings(content), path, edits)
+		var final string
+		final, diff, err = applyFileEdits(rawContent, path, edits)
 		if err != nil {
 			return err
-		}
-		final, spans := applyEdits(content, changes)
-		diff = editDiff(content, final, spans)
-		if content != original {
-			final = bom + final
 		}
 		if err := ctx.Err(); err != nil {
 			return err
@@ -97,7 +75,30 @@ func editTool(ctx context.Context, cwd string, raw json.RawMessage, _ func(strin
 	if err != nil {
 		return nil, err
 	}
-	return previewResult(fmt.Sprintf("Successfully replaced %d block(s) in %s.", len(edits), path), ToolPreview{Name: "edit", Path: path, Diff: diff}), nil
+	return editSuccessResult(path, len(edits), diff), nil
+}
+
+func applyFileEdits(rawContent []byte, path string, edits []editInput) (string, string, error) {
+	if !utf8.Valid(rawContent) {
+		return "", "", fmt.Errorf("could not edit file: %s: invalid UTF-8", path)
+	}
+	original := string(rawContent)
+	const bom = "\ufeff"
+	content := strings.TrimPrefix(original, bom)
+	changes, err := matchEdits(normalizeLineEndings(content), path, edits)
+	if err != nil {
+		return "", "", err
+	}
+	final, spans := applyEdits(content, changes)
+	diff := editDiff(content, final, spans)
+	if content != original {
+		final = bom + final
+	}
+	return final, diff, nil
+}
+
+func editSuccessResult(path string, count int, diff string) []agent.Block {
+	return previewResult(fmt.Sprintf("Successfully replaced %d block(s) in %s.", count, path), ToolPreview{Name: "edit", Path: path, Diff: diff})
 }
 
 func parseEdits(raw json.RawMessage, legacy editInput) ([]editInput, error) {

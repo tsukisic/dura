@@ -94,18 +94,7 @@ func mutationKey(path string, links int) (string, error) {
 }
 
 func writeTool(ctx context.Context, cwd string, raw json.RawMessage, _ func(string)) ([]agent.Block, error) {
-	var args struct {
-		Path    *string
-		Content *string
-	}
-	if err := json.Unmarshal(raw, &args); err != nil {
-		return nil, err
-	}
-	path, err := requireString(args.Path, "path")
-	if err != nil {
-		return nil, err
-	}
-	content, err := requireString(args.Content, "content")
+	path, content, err := decodeWriteArgs(raw)
 	if err != nil {
 		return nil, err
 	}

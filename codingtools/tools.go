@@ -29,7 +29,21 @@ func (t tool) Spec() agent.ToolSpec {
 }
 
 func (t tool) ReplaySafe() bool {
-	switch t.spec.Name {
+	return isReadOnlyToolName(t.spec.Name)
+}
+
+func (t tool) DurableToolVersion() string { return "1/" + t.cwd }
+
+func (t tool) Execute(ctx context.Context, args json.RawMessage, update func(string)) ([]agent.Block, error) {
+	args, err := validateObjectArgs(ctx, args)
+	if err != nil {
+		return nil, err
+	}
+	return t.run(ctx, t.cwd, args, update)
+}
+
+func isReadOnlyToolName(name string) bool {
+	switch name {
 	case "read", "grep", "find", "ls":
 		return true
 	default:
@@ -37,17 +51,78 @@ func (t tool) ReplaySafe() bool {
 	}
 }
 
-func (t tool) DurableToolVersion() string { return "1/" + t.cwd }
-
-func (t tool) Execute(ctx context.Context, args json.RawMessage, update func(string)) ([]agent.Block, error) {
+func validateObjectArgs(ctx context.Context, raw json.RawMessage) (json.RawMessage, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	args = bytes.TrimSpace(args)
-	if len(args) == 0 || args[0] != '{' {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || raw[0] != '{' {
 		return nil, errors.New("tool arguments must be a JSON object")
 	}
-	return t.run(ctx, t.cwd, args, update)
+	return raw, nil
+}
+
+func decodeReadArgs(raw json.RawMessage) (string, *float64, *float64, error) {
+	var args struct {
+		Path   *string
+		Offset *float64
+		Limit  *float64
+	}
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return "", nil, nil, err
+	}
+	path, err := requireString(args.Path, "path")
+	return path, args.Offset, args.Limit, err
+}
+
+func decodeWriteArgs(raw json.RawMessage) (string, string, error) {
+	var args struct {
+		Path    *string
+		Content *string
+	}
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return "", "", err
+	}
+	path, err := requireString(args.Path, "path")
+	if err != nil {
+		return "", "", err
+	}
+	content, err := requireString(args.Content, "content")
+	return path, content, err
+}
+
+func decodeEditArgs(raw json.RawMessage) (string, []editInput, error) {
+	var args struct {
+		Path  *string
+		Edits json.RawMessage
+		editInput
+	}
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return "", nil, err
+	}
+	path, err := requireString(args.Path, "path")
+	if err != nil {
+		return "", nil, err
+	}
+	edits, err := parseEdits(args.Edits, args.editInput)
+	return path, edits, err
+}
+
+func decodeLSArgs(raw json.RawMessage) (string, int, error) {
+	var args struct {
+		Path  string
+		Limit *float64
+	}
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return "", 0, err
+	}
+	return args.Path, resultLimit(args.Limit, 500), nil
+}
+
+func sortDirEntries(entries []os.DirEntry) {
+	slices.SortStableFunc(entries, func(a, b os.DirEntry) int {
+		return strings.Compare(strings.ToLower(a.Name()), strings.ToLower(b.Name()))
+	})
 }
 
 // New returns tools bound to cwd in the requested order. A nil names slice

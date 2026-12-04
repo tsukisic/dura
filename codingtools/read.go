@@ -19,15 +19,7 @@ import (
 var screenshotTime = regexp.MustCompile(`(?i) (AM|PM)\.`)
 
 func readTool(ctx context.Context, cwd string, raw json.RawMessage, _ func(string)) ([]agent.Block, error) {
-	var args struct {
-		Path   *string
-		Offset *float64
-		Limit  *float64
-	}
-	if err := json.Unmarshal(raw, &args); err != nil {
-		return nil, err
-	}
-	path, err := requireString(args.Path, "path")
+	path, offset, limit, err := decodeReadArgs(raw)
 	if err != nil {
 		return nil, err
 	}
@@ -75,19 +67,19 @@ func readTool(ctx context.Context, cwd string, raw json.RawMessage, _ func(strin
 	}
 
 	start := 0
-	if args.Offset != nil {
-		start = max(0, boundedCount(*args.Offset-1))
+	if offset != nil {
+		start = max(0, boundedCount(*offset-1))
 	}
 	end := int(^uint(0) >> 1)
-	if args.Limit != nil {
-		end = max(start, start+boundedCount(*args.Limit))
-		if *args.Limit < 0 && info.Mode().IsRegular() && info.Size() > 0 {
+	if limit != nil {
+		end = max(start, start+boundedCount(*limit))
+		if *limit < 0 && info.Mode().IsRegular() && info.Size() > 0 {
 			// Pi's negative slice endpoint is relative to EOF.
 			total, _, _, countErr := readText(ctx, reader, 0, 0)
 			if countErr != nil {
 				return nil, countErr
 			}
-			end = max(start, total+start+boundedCount(*args.Limit))
+			end = max(start, total+start+boundedCount(*limit))
 			reader.Reset(io.NewSectionReader(file, 0, info.Size()))
 		}
 	}

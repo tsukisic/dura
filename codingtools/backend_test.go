@@ -159,3 +159,83 @@ func TestFindFallbackWhenFDMissingOrBrokenShim(t *testing.T) {
 		t.Fatalf("unexpected ** glob output: %q", blocks[0].Text)
 	}
 }
+
+func TestLocalAndBackendDifferentialSemantics(t *testing.T) {
+	dir := t.TempDir()
+	// nil vs empty slice defaults: New(nil) -> 4, NewWithBackend(rw, nil) -> 7, empty non-nil -> 0
+	localNil, err := New(dir, nil)
+	if err != nil || len(localNil) != 4 {
+		t.Fatalf("New(nil) = %d, err=%v; want 4", len(localNil), err)
+	}
+	localEmpty, err := New(dir, []string{})
+	if err != nil || len(localEmpty) != 0 {
+		t.Fatalf("New(empty) = %d, err=%v; want 0", len(localEmpty), err)
+	}
+	rwBackend, err := NewRestrictedHostBackend(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backendNil, err := NewWithBackend(rwBackend, nil)
+	if err != nil || len(backendNil) != 7 {
+		t.Fatalf("NewWithBackend(rw, nil) = %d, err=%v; want 7", len(backendNil), err)
+	}
+	backendEmpty, err := NewWithBackend(rwBackend, []string{})
+	if err != nil || len(backendEmpty) != 0 {
+		t.Fatalf("NewWithBackend(rw, empty) = %d, err=%v; want 0", len(backendEmpty), err)
+	}
+
+	// Host local read supports absolute outside paths and PNG image attachments; backend rejects outside paths.
+	outside := filepath.Join(t.TempDir(), "dot.png")
+	// Minimal valid 1x1 PNG header + body
+	pngBytes := []byte{
+		0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+		0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+		0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41,
+		0x54, 0x08, 0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
+		0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d,
+		0xb0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+		0x44, 0xae, 0x42, 0x60, 0x82,
+	}
+	if err := os.WriteFile(outside, pngBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rawOutside, _ := json.Marshal(map[string]string{"path": outside})
+	blocks, err := localNil[0].Execute(context.Background(), rawOutside, nil)
+	if err != nil {
+		t.Fatalf("local read of outside PNG failed: %v", err)
+	}
+	foundImage := false
+	for _, b := range blocks {
+		if b.Type == "image" && b.MIMEType == "image/png" {
+			foundImage = true
+		}
+	}
+	if !foundImage {
+		t.Fatalf("expected image/png block from local read, got %+v", blocks)
+	}
+	if _, err := backendNil[0].Execute(context.Background(), rawOutside, nil); err == nil {
+		t.Fatalf("restricted backend read must reject outside path %q", outside)
+	}
+
+	// Verify shared BOM-preserving edit semantics produce identical output on local vs backend.
+	bomText := "\ufeffalpha\r\nbeta\r\n"
+	if err := os.WriteFile(filepath.Join(dir, "local.txt"), []byte(bomText), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "backend.txt"), []byte(bomText), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := localNil[2].Execute(context.Background(), json.RawMessage(`{"path":"local.txt","edits":[{"oldText":"beta","newText":"BETA"}]}`), nil); err != nil {
+		t.Fatalf("local edit failed: %v", err)
+	}
+	if _, err := backendNil[2].Execute(context.Background(), json.RawMessage(`{"path":"backend.txt","edits":[{"oldText":"beta","newText":"BETA"}]}`), nil); err != nil {
+		t.Fatalf("backend edit failed: %v", err)
+	}
+	gotLocal, _ := os.ReadFile(filepath.Join(dir, "local.txt"))
+	gotBackend, _ := os.ReadFile(filepath.Join(dir, "backend.txt"))
+	if string(gotLocal) != "\ufeffalpha\r\nBETA\r\n" || string(gotBackend) != string(gotLocal) {
+		t.Fatalf("BOM/CRLF edit mismatch: local=%q backend=%q", string(gotLocal), string(gotBackend))
+	}
+}
