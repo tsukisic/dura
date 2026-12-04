@@ -2,7 +2,6 @@ package durablesession
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -13,7 +12,6 @@ import (
 	"github.com/tsukisic/gopi/sdk"
 )
 
-const phaseDeferred = "deferred_model"
 const deferredRetryCanceled = "Retry cancelled"
 
 type deferredModel struct {
@@ -26,14 +24,7 @@ type deferredModel struct {
 }
 
 func readDeferredModel(task durable.Task) (deferredModel, error) {
-	var pending deferredModel
-	if err := json.Unmarshal(task.Checkpoint, &pending); err != nil {
-		return pending, fmt.Errorf("decode deferred model checkpoint: %w", err)
-	}
-	if pending.Token == "" || pending.PollAt.IsZero() {
-		return pending, errors.New("deferred model checkpoint requires a token and poll deadline")
-	}
-	return pending, nil
+	return decodeDeferredCheckpoint(task)
 }
 
 func (s *Session) acceptDeferred(ctx context.Context, task *durable.TaskContext, request requestState, provider agent.Provider, handle *agent.DeferredResponse) error {

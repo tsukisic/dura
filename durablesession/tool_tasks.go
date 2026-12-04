@@ -17,13 +17,6 @@ import (
 	"github.com/tsukisic/gopi/transcript"
 )
 
-const (
-	toolTaskKind     = "gopi.conversation.tool"
-	toolCallPhase    = "call"
-	toolExecutePhase = "execute"
-	toolParkedPhase  = "parked"
-)
-
 type toolTaskIdentity struct {
 	RequestID string `json:"requestId"`
 	CallID    string `json:"callId"`
@@ -52,40 +45,12 @@ func (s *Session) toolDefinition() durable.TaskDefinition {
 	return durable.TaskDefinition{
 		Kind: toolTaskKind, Version: 1, InitialPhase: toolCallPhase, Concurrent: true,
 		Phases: map[string]durable.PhaseFunc{
-			toolCallPhase: s.runToolTask, toolExecutePhase: s.runToolTask, toolParkedPhase: s.runToolTask,
+			toolCallPhase:    s.runToolCallPhase,
+			toolExecutePhase: s.runToolExecutePhase,
+			toolParkedPhase:  s.runToolParkedPhase,
 		},
 		Abort: s.abortToolTask,
 	}
-}
-
-func loadToolTask(ctx context.Context, task *durable.TaskContext) (toolTaskInput, toolCheckpoint, error) {
-	var identity toolTaskIdentity
-	var point toolCheckpoint
-	snapshot := task.Task()
-	if err := json.Unmarshal(snapshot.Input, &identity); err != nil {
-		return toolTaskInput{}, point, err
-	}
-	if len(snapshot.Checkpoint) > 0 {
-		if err := json.Unmarshal(snapshot.Checkpoint, &point); err != nil {
-			return toolTaskInput{}, point, err
-		}
-	}
-	parent, err := task.GetTask(ctx, snapshot.Owner)
-	if err != nil {
-		return toolTaskInput{}, point, err
-	}
-	var turn turnState
-	if err := json.Unmarshal(parent.Checkpoint, &turn); err != nil {
-		return toolTaskInput{}, point, err
-	}
-	if turn.Request.ID != identity.RequestID || identity.Index < 0 || identity.Index >= len(turn.Calls) {
-		return toolTaskInput{}, point, errors.New("tool task does not match its round")
-	}
-	call := turn.Calls[identity.Index]
-	if call.Block.ID != identity.CallID || call.Block.Name != identity.Name {
-		return toolTaskInput{}, point, errors.New("tool task does not match its call")
-	}
-	return toolTaskInput{toolTaskIdentity: identity, Request: turn.Request, Call: call}, point, nil
 }
 
 func (request requestState) toolDeclaration(name string) (declaredTool, bool) {
@@ -97,63 +62,112 @@ func (request requestState) toolDeclaration(name string) (declaredTool, bool) {
 	return declaredTool{}, false
 }
 
-func (s *Session) runToolTask(ctx context.Context, task *durable.TaskContext) error {
+type preparedToolTask struct {
+	snapshot durable.Task
+	input    toolTaskInput
+	point    toolCheckpoint
+	declared declaredTool
+	binding  toolBinding
+	ordinary bool
+	pin      *pinnedTools
+}
+
+func (s *Session) prepareToolTask(ctx context.Context, task *durable.TaskContext) (preparedToolTask, bool, error) {
 	snapshot := task.Task()
 	input, point, err := loadToolTask(ctx, task)
 	if err != nil {
-		return err
+		return preparedToolTask{}, false, err
 	}
 	pin := s.pinRecoveredTools(input.Request)
 	declared, offered := input.Request.toolDeclaration(input.Name)
 	block := input.Call.Block
 	if input.Call.Error != "" {
-		return s.failToolTask(ctx, task, input, input.Call.Error)
+		return preparedToolTask{}, true, s.failToolTask(ctx, task, input, input.Call.Error)
 	}
 	if !offered {
-		return s.failToolTask(ctx, task, input, fmt.Sprintf("tool %q was not declared for this request", block.Name))
+		return preparedToolTask{}, true, s.failToolTask(ctx, task, input, fmt.Sprintf("tool %q was not declared for this request", block.Name))
 	}
 	if !declared.Resumable {
-		return s.runOrdinaryToolTask(ctx, task, pin, input, false)
+		return preparedToolTask{snapshot: snapshot, input: input, point: point, declared: declared, ordinary: true, pin: pin}, false, nil
 	}
 	binding := pin.bindings[block.Name]
 	if binding.tool == nil {
-		return s.failToolTask(ctx, task, input, fmt.Sprintf("declared implementation of tool %q is unavailable", block.Name))
+		return preparedToolTask{}, true, s.failToolTask(ctx, task, input, fmt.Sprintf("declared implementation of tool %q is unavailable", block.Name))
 	}
-	if snapshot.Phase == toolCallPhase {
-		effectiveArgs := toolArguments(input.Call)
-		rec, err := s.evalPreToolUse(ctx, toolEntryID(input.Request, input.Index), block.ID, block.Name, effectiveArgs, declared.Spec.Parameters, binding.arguments)
-		if err != nil {
-			return err
-		}
-		if rec.Decision == PreToolDeny {
-			return s.failToolTaskMeta(ctx, task, input, rec.Reason, toolExecMeta{EffectiveArgs: effectiveArgs, PreToolDenied: true})
-		}
-		point.PreToolDecision = rec.Decision
-		point.PreToolOrigSummary = rec.OrigArgsSummary
-		if len(rec.EffectiveArguments) > 0 {
-			effectiveArgs = rec.EffectiveArguments
-			point.EffectiveArguments = effectiveArgs
-		}
-		if err := validateToolJSON(binding.arguments, effectiveArgs); err != nil {
-			return s.failToolTask(ctx, task, input, fmt.Sprintf("invalid tool arguments: %v", err))
-		}
+	return preparedToolTask{snapshot: snapshot, input: input, point: point, declared: declared, binding: binding, pin: pin}, false, nil
+}
+
+func (s *Session) runToolCallPhase(ctx context.Context, task *durable.TaskContext) error {
+	prep, settled, err := s.prepareToolTask(ctx, task)
+	if err != nil || settled {
+		return err
 	}
-	if snapshot.Phase == toolExecutePhase {
-		if point.Replay != durable.ReplaySafe || binding.declaration.Replay != durable.ReplaySafe {
-			reason := "external outcome unknown after interrupted execution"
-			if point.Wake != nil {
-				reason = withCleanupError(reason, s.cancelToolInvocation(ctx, task, input, point, binding))
-			}
-			return s.failToolTask(ctx, task, input, reason)
-		}
-	} else {
-		point.IntentID = rand.Text()
-		point.Replay = binding.declaration.Replay
-		point.Wake = snapshot.Wake
-		if err := task.RecordIntent(ctx, toolExecutePhase, point); err != nil {
-			return err
-		}
+	if prep.ordinary {
+		return s.runOrdinaryToolTask(ctx, task, prep.pin, prep.input, false)
 	}
+	block := prep.input.Call.Block
+	effectiveArgs := toolArguments(prep.input.Call)
+	rec, err := s.evalPreToolUse(ctx, toolEntryID(prep.input.Request, prep.input.Index), block.ID, block.Name, effectiveArgs, prep.declared.Spec.Parameters, prep.binding.arguments)
+	if err != nil {
+		return err
+	}
+	if rec.Decision == PreToolDeny {
+		return s.failToolTaskMeta(ctx, task, prep.input, rec.Reason, toolExecMeta{EffectiveArgs: effectiveArgs, PreToolDenied: true})
+	}
+	prep.point.PreToolDecision = rec.Decision
+	prep.point.PreToolOrigSummary = rec.OrigArgsSummary
+	if len(rec.EffectiveArguments) > 0 {
+		effectiveArgs = rec.EffectiveArguments
+		prep.point.EffectiveArguments = effectiveArgs
+	}
+	if err := validateToolJSON(prep.binding.arguments, effectiveArgs); err != nil {
+		return s.failToolTask(ctx, task, prep.input, fmt.Sprintf("invalid tool arguments: %v", err))
+	}
+	return s.recordAndExecuteResumableTool(ctx, task, prep)
+}
+
+func (s *Session) runToolExecutePhase(ctx context.Context, task *durable.TaskContext) error {
+	prep, settled, err := s.prepareToolTask(ctx, task)
+	if err != nil || settled {
+		return err
+	}
+	if prep.ordinary {
+		return s.runOrdinaryToolTask(ctx, task, prep.pin, prep.input, false)
+	}
+	if prep.point.Replay != durable.ReplaySafe || prep.binding.declaration.Replay != durable.ReplaySafe {
+		reason := "external outcome unknown after interrupted execution"
+		if prep.point.Wake != nil {
+			reason = withCleanupError(reason, s.cancelToolInvocation(ctx, task, prep.input, prep.point, prep.binding))
+		}
+		return s.failToolTask(ctx, task, prep.input, reason)
+	}
+	return s.executeResumableTool(ctx, task, prep)
+}
+
+func (s *Session) runToolParkedPhase(ctx context.Context, task *durable.TaskContext) error {
+	prep, settled, err := s.prepareToolTask(ctx, task)
+	if err != nil || settled {
+		return err
+	}
+	if prep.ordinary {
+		return s.runOrdinaryToolTask(ctx, task, prep.pin, prep.input, false)
+	}
+	return s.recordAndExecuteResumableTool(ctx, task, prep)
+}
+
+func (s *Session) recordAndExecuteResumableTool(ctx context.Context, task *durable.TaskContext, prep preparedToolTask) error {
+	prep.point.IntentID = rand.Text()
+	prep.point.Replay = prep.binding.declaration.Replay
+	prep.point.Wake = prep.snapshot.Wake
+	if err := task.RecordIntent(ctx, toolExecutePhase, prep.point); err != nil {
+		return err
+	}
+	return s.executeResumableTool(ctx, task, prep)
+}
+
+func (s *Session) executeResumableTool(ctx context.Context, task *durable.TaskContext, prep preparedToolTask) error {
+	snapshot, input, point, binding := prep.snapshot, prep.input, prep.point, prep.binding
+	block := input.Call.Block
 	if err := s.startToolProgress(ctx, snapshot.ID, input.RequestID, input.Index); err != nil {
 		return err
 	}

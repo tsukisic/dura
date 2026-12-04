@@ -71,7 +71,7 @@ func (s *Session) prepare(ctx context.Context, task *durable.TaskContext) error 
 	request := start.Request
 	// Continued turns use a new generation. Earlier task formats have no
 	// start snapshot and still prepare from the current configuration.
-	if request.ID == "" || (len(snapshot.Checkpoint) > 0 && string(snapshot.Checkpoint) != "null") {
+	if request.ID == "" || isContinuedPrepareCheckpoint(snapshot.Checkpoint) {
 		s.mu.Lock()
 		request = s.newRequest()
 		s.mu.Unlock()
@@ -178,21 +178,15 @@ func (s *Session) prepare(ctx context.Context, task *durable.TaskContext) error 
 }
 
 func (s *Session) generate(ctx context.Context, task *durable.TaskContext) error {
-	var request requestState
-	if err := json.Unmarshal(task.Task().Checkpoint, &request); err != nil {
-		return fmt.Errorf("decode model request checkpoint: %w", err)
+	request, err := decodeRequestCheckpoint(task.Task())
+	if err != nil {
+		return err
 	}
 	state, err := s.readTaskState(ctx)
 	if err != nil {
 		return err
 	}
-	if state.Aborted {
-		err := task.Commit(ctx, func(tx *durable.Tx) error {
-			return finishTask(tx, &state, context.Canceled.Error())
-		})
-		if err == nil {
-			s.notifyTurnEnd(task.Task().ID, "canceled", context.Canceled.Error())
-		}
+	if aborted, err := s.abortIfCanceled(ctx, task, state); aborted {
 		return err
 	}
 	provider := s.pinRecoveredTools(request).provider
@@ -389,9 +383,9 @@ func (s *Session) endModelAttempt(reason error, willRetry bool) {
 }
 
 func (s *Session) runTool(ctx context.Context, task *durable.TaskContext) error {
-	var turn turnState
-	if err := json.Unmarshal(task.Task().Checkpoint, &turn); err != nil {
-		return fmt.Errorf("decode tool checkpoint: %w", err)
+	turn, err := decodeTurnCheckpoint(task.Task(), "tool checkpoint")
+	if err != nil {
+		return err
 	}
 	if turn.NextTool < 0 || turn.NextTool >= len(turn.Calls) {
 		return errors.New("tool checkpoint has no pending tool call")
@@ -520,9 +514,9 @@ func (s *Session) runTool(ctx context.Context, task *durable.TaskContext) error 
 }
 
 func (s *Session) advance(ctx context.Context, task *durable.TaskContext) error {
-	var turn turnState
-	if err := json.Unmarshal(task.Task().Checkpoint, &turn); err != nil {
-		return fmt.Errorf("decode turn checkpoint: %w", err)
+	turn, err := decodeTurnCheckpoint(task.Task(), "turn checkpoint")
+	if err != nil {
+		return err
 	}
 	s.releasePin()
 	s.mu.Lock()
@@ -538,7 +532,7 @@ func (s *Session) advance(ctx context.Context, task *durable.TaskContext) error 
 	var placements []compactionPlacement
 	var finishedStatus string
 	var finishedErr string
-	err := task.Commit(ctx, func(tx *durable.Tx) error {
+	err = task.Commit(ctx, func(tx *durable.Tx) error {
 		state, err := readState(tx)
 		if err != nil {
 			return err

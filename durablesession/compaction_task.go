@@ -14,14 +14,6 @@ import (
 	"github.com/tsukisic/gopi/transcript"
 )
 
-const (
-	compactionKind    = "gopi.conversation.compaction"
-	phaseSelect       = "select"
-	phaseSummarize    = "summarize"
-	phaseSummaryRetry = "retry"
-	compactionV1      = 1
-)
-
 type compactionInput struct {
 	Reason            string `json:"reason"`
 	Instructions      string `json:"instructions,omitempty"`
@@ -90,7 +82,7 @@ func (s *Session) compactTask(ctx context.Context, task *durable.TaskContext) er
 		if parent.Kind != generationKind || parent.Phase != phaseCompaction {
 			return errors.New("compaction requires a waiting generation")
 		}
-		wait, err := readCompactionWait(parent)
+		wait, err := decodeCompactionWaitCheckpoint(parent)
 		if err != nil {
 			return err
 		}
@@ -126,11 +118,12 @@ func (s *Session) compactTask(ctx context.Context, task *durable.TaskContext) er
 
 	attempt := &compactionAttempt{Provider: provider, task: task}
 	if snapshot.Phase == phaseSummarize {
-		attempt.request = new(summaryRequest)
-		if err := json.Unmarshal(snapshot.Checkpoint, attempt.request); err != nil {
-			return fmt.Errorf("decode compaction range: %w", err)
+		req, err := decodeSummaryCheckpoint(snapshot, "compaction range")
+		if err != nil {
+			return err
 		}
-		attempt.request.Attempt = max(attempt.request.Attempt, 1)
+		req.Attempt = max(req.Attempt, 1)
+		attempt.request = &req
 		if !snapshot.Background {
 			s.compactionStarted(snapshot.ID, agent.Event{Type: agent.EventCompactionStart, Reason: input.Reason})
 		}

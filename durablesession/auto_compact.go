@@ -2,7 +2,6 @@ package durablesession
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -10,8 +9,6 @@ import (
 	"github.com/tsukisic/gopi/durable"
 	"github.com/tsukisic/gopi/transcript"
 )
-
-const phaseCompaction = "compaction"
 
 type compactionWait struct {
 	Request       requestState   `json:"request"`
@@ -50,16 +47,10 @@ func (s *Session) afterModelCompaction(ctx context.Context, task *durable.TaskCo
 	if err != nil {
 		return err
 	}
-	if state.Aborted {
-		err := task.Commit(ctx, func(tx *durable.Tx) error {
-			return finishTask(tx, &state, context.Canceled.Error())
-		})
-		if err == nil {
-			s.notifyTurnEnd(task.Task().ID, "canceled", context.Canceled.Error())
-		}
+	if aborted, err := s.abortIfCanceled(ctx, task, state); aborted {
 		return err
 	}
-	wait, err := readCompactionWait(task.Task())
+	wait, err := decodeCompactionWaitCheckpoint(task.Task())
 	if err != nil {
 		return err
 	}
@@ -91,17 +82,9 @@ func cancelModelCompaction(tx *durable.Tx, task durable.Task) error {
 	if task.Phase != phaseCompaction {
 		return nil
 	}
-	wait, err := readCompactionWait(task)
+	wait, err := decodeCompactionWaitCheckpoint(task)
 	if err != nil {
 		return err
 	}
 	return tx.Cancel(wait.TaskID, context.Canceled.Error())
-}
-
-func readCompactionWait(task durable.Task) (compactionWait, error) {
-	var wait compactionWait
-	if err := json.Unmarshal(task.Checkpoint, &wait); err != nil {
-		return wait, fmt.Errorf("decode compaction wait: %w", err)
-	}
-	return wait, nil
 }

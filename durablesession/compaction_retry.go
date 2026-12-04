@@ -47,9 +47,9 @@ func (s *Session) scheduleSummaryRetry(
 }
 
 func (s *Session) resumeSummaryRetry(ctx context.Context, task *durable.TaskContext) error {
-	var point summaryRequest
-	if err := json.Unmarshal(task.Task().Checkpoint, &point); err != nil {
-		return fmt.Errorf("decode summary retry: %w", err)
+	point, err := decodeSummaryCheckpoint(task.Task(), "summary retry")
+	if err != nil {
+		return err
 	}
 	if !s.controls.AutoRetry() {
 		var input compactionInput

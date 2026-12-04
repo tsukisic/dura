@@ -127,8 +127,8 @@ func (s *Session) toolTaskSnapshot(ctx context.Context) ([]durabletool.ToolRecei
 				generationID = int64(state.Active)
 			}
 			if task.Phase == phaseToolTasks {
-				var turn turnState
-				if err := json.Unmarshal(task.Checkpoint, &turn); err != nil {
+				turn, err := decodeTurnCheckpoint(task, "")
+				if err != nil {
 					return err
 				}
 				ids = turn.ToolTasks
@@ -246,8 +246,8 @@ func cancelRound(tx *durable.Tx, task durable.Task) error {
 	if task.Phase != phaseToolTasks {
 		return nil
 	}
-	var turn turnState
-	if err := json.Unmarshal(task.Checkpoint, &turn); err != nil {
+	turn, err := decodeTurnCheckpoint(task, "")
+	if err != nil {
 		return err
 	}
 	for _, id := range turn.ToolTasks {

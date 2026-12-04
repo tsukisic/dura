@@ -14,8 +14,6 @@ import (
 	"github.com/tsukisic/gopi/transcript"
 )
 
-const phaseToolTasks = "tool-tasks"
-
 func (turn turnState) hasResumableTools() bool {
 	for _, call := range turn.Calls {
 		declared, _ := turn.Request.toolDeclaration(call.Block.Name)
@@ -51,8 +49,8 @@ func waitToolTasks(tx *durable.Tx, turn *turnState) error {
 }
 
 func (s *Session) finishToolTasks(ctx context.Context, task *durable.TaskContext) error {
-	var turn turnState
-	if err := json.Unmarshal(task.Task().Checkpoint, &turn); err != nil {
+	turn, err := decodeTurnCheckpoint(task.Task(), "")
+	if err != nil {
 		return err
 	}
 	var postContexts []string
@@ -103,7 +101,7 @@ func (s *Session) finishToolTasks(ctx context.Context, task *durable.TaskContext
 	}
 	var entries []transcript.Entry
 	var contextEntry *transcript.Entry
-	err := task.Commit(ctx, func(tx *durable.Tx) error {
+	err = task.Commit(ctx, func(tx *durable.Tx) error {
 		state, err := readState(tx)
 		if err != nil {
 			return err

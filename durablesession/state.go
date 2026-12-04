@@ -15,15 +15,6 @@ import (
 	"github.com/tsukisic/gopi/transcript"
 )
 
-const (
-	generationKind = "gopi.conversation.generate"
-	schemaVersion  = 1
-	phasePrepare   = "prepare"
-	phaseModel     = "model"
-	phaseTools     = "tools"
-	phaseAdvance   = "advance"
-)
-
 var stateDocument = durable.DocumentDefinition{Key: "gopi.conversation", Version: schemaVersion}
 
 // TurnRecord tracks the durable admission and terminal receipt of one keyed turn.
@@ -189,35 +180,16 @@ func ReadSavedModel(ctx context.Context, path string, recoverPending bool) (mode
 	return model, err
 }
 
-func pendingTaskModel(task durable.Task) (string, error) {
-	switch task.Kind {
-	case generationKind:
-		// Prepare checkpoints store a boolean between turns. Other phases
-		// store either the request itself or a record containing the request.
-		if task.Phase != phasePrepare && len(task.Checkpoint) > 0 {
-			var checkpoint struct {
-				Model   string       `json:"model"`
-				Request requestState `json:"request"`
-			}
-			if err := json.Unmarshal(task.Checkpoint, &checkpoint); err != nil {
-				return "", fmt.Errorf("decode generation model checkpoint: %w", err)
-			}
-			if checkpoint.Request.Model != "" {
-				return checkpoint.Request.Model, nil
-			}
-			if checkpoint.Model != "" {
-				return checkpoint.Model, nil
-			}
-		}
-		start, err := readGenerationStart(task)
-		return start.Request.Model, err
-	case compactionKind:
-		var input compactionInput
-		err := json.Unmarshal(task.Input, &input)
-		return input.Model, err
-	default:
-		return "", nil
+func readMessageEntry(document func(durable.DocumentDefinition) (durable.Document, error), index int) (transcript.Entry, error) {
+	doc, err := document(messageDocument(index))
+	if err != nil {
+		return transcript.Entry{}, fmt.Errorf("read transcript entry %d: %w", index, err)
 	}
+	var entry transcript.Entry
+	if err := json.Unmarshal(doc.Value, &entry); err != nil {
+		return transcript.Entry{}, fmt.Errorf("decode transcript entry %d: %w", index, err)
+	}
+	return entry, nil
 }
 
 func readTranscript(document func(durable.DocumentDefinition) (durable.Document, error)) ([]transcript.Entry, persistedState, error) {
@@ -228,13 +200,9 @@ func readTranscript(document func(durable.DocumentDefinition) (durable.Document,
 	entries := make([]transcript.Entry, 0, state.Count)
 	var previous string
 	for i := 1; i <= state.Count; i++ {
-		doc, err := document(messageDocument(i))
+		entry, err := readMessageEntry(document, i)
 		if err != nil {
-			return nil, state, fmt.Errorf("read transcript entry %d: %w", i, err)
-		}
-		var entry transcript.Entry
-		if err := json.Unmarshal(doc.Value, &entry); err != nil {
-			return nil, state, fmt.Errorf("decode transcript entry %d: %w", i, err)
+			return nil, state, err
 		}
 		// Linear records stored the message without a tree node.
 		if entry.Type == "" && entry.ID == "" && entry.Message != nil {
@@ -302,13 +270,9 @@ func recordTurnOutcome(tx *durable.Tx, state *persistedState, genID durable.Task
 
 func extractLastAssistantText(document func(durable.DocumentDefinition) (durable.Document, error), count int, stopAtEntryID string) (string, error) {
 	for i := count; i >= 1; i-- {
-		doc, err := document(messageDocument(i))
+		entry, err := readMessageEntry(document, i)
 		if err != nil {
-			return "", fmt.Errorf("read transcript entry %d: %w", i, err)
-		}
-		var entry transcript.Entry
-		if err := json.Unmarshal(doc.Value, &entry); err != nil {
-			return "", fmt.Errorf("decode transcript entry %d: %w", i, err)
+			return "", err
 		}
 		if entry.Message != nil && entry.Message.Role == "assistant" {
 			var b strings.Builder
@@ -329,6 +293,19 @@ func extractLastAssistantText(document func(durable.DocumentDefinition) (durable
 		}
 	}
 	return "", nil
+}
+
+func (s *Session) abortIfCanceled(ctx context.Context, task *durable.TaskContext, state persistedState) (bool, error) {
+	if !state.Aborted {
+		return false, nil
+	}
+	err := task.Commit(ctx, func(tx *durable.Tx) error {
+		return finishTask(tx, &state, context.Canceled.Error())
+	})
+	if err == nil {
+		s.notifyTurnEnd(task.Task().ID, "canceled", context.Canceled.Error())
+	}
+	return true, err
 }
 
 func (s *Session) readTaskState(ctx context.Context) (persistedState, error) {

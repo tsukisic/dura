@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -347,12 +346,8 @@ func InspectSnapshot(ctx context.Context, path string) (SessionSnapshot, error) 
 			return err
 		}
 		for i := 1; i <= state.Count; i++ {
-			doc, err := document(messageDocument(i))
+			entry, err := readMessageEntry(document, i)
 			if err != nil {
-				return err
-			}
-			var entry transcript.Entry
-			if err := json.Unmarshal(doc.Value, &entry); err != nil {
 				return err
 			}
 			if entry.Message != nil && entry.Message.Role == "assistant" {
