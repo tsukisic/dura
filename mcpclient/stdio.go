@@ -122,10 +122,10 @@ func newStdioTransport(cfg Config, setResponseMode func(string)) *stdioTransport
 	}
 }
 
-func (t *stdioTransport) closeStdin() {
-	t.stdinCloseOnce.Do(func() {
+func (t *stdioTransport) closePipeOnce(once *sync.Once, fp **os.File) {
+	once.Do(func() {
 		t.mu.Lock()
-		f := t.stdin
+		f := *fp
 		t.mu.Unlock()
 		if f != nil {
 			_ = f.Close()
@@ -133,27 +133,9 @@ func (t *stdioTransport) closeStdin() {
 	})
 }
 
-func (t *stdioTransport) closeStdout() {
-	t.stdoutCloseOnce.Do(func() {
-		t.mu.Lock()
-		f := t.stdout
-		t.mu.Unlock()
-		if f != nil {
-			_ = f.Close()
-		}
-	})
-}
-
-func (t *stdioTransport) closeStderr() {
-	t.stderrCloseOnce.Do(func() {
-		t.mu.Lock()
-		f := t.stderr
-		t.mu.Unlock()
-		if f != nil {
-			_ = f.Close()
-		}
-	})
-}
+func (t *stdioTransport) closeStdin()  { t.closePipeOnce(&t.stdinCloseOnce, &t.stdin) }
+func (t *stdioTransport) closeStdout() { t.closePipeOnce(&t.stdoutCloseOnce, &t.stdout) }
+func (t *stdioTransport) closeStderr() { t.closePipeOnce(&t.stderrCloseOnce, &t.stderr) }
 
 func (t *stdioTransport) currentDeadErr() error {
 	t.mu.Lock()
@@ -391,17 +373,26 @@ func (t *stdioTransport) deliver(id int64, res stdioResult) {
 	}
 }
 
-func (t *stdioTransport) failAllPending(err error) {
-	t.mu.Lock()
+func (t *stdioTransport) drainPendingLocked() []chan stdioResult {
 	waiters := make([]chan stdioResult, 0, len(t.pending))
 	for id, ch := range t.pending {
 		waiters = append(waiters, ch)
 		delete(t.pending, id)
 	}
-	t.mu.Unlock()
+	return waiters
+}
+
+func notifyStdioWaiters(waiters []chan stdioResult, err error) {
 	for _, ch := range waiters {
 		ch <- stdioResult{err: err}
 	}
+}
+
+func (t *stdioTransport) failAllPending(err error) {
+	t.mu.Lock()
+	waiters := t.drainPendingLocked()
+	t.mu.Unlock()
+	notifyStdioWaiters(waiters, err)
 }
 
 func (t *stdioTransport) markDead(err error) {
@@ -411,16 +402,10 @@ func (t *stdioTransport) markDead(err error) {
 		t.deadErr = err
 		close(t.deadCh)
 	}
-	waiters := make([]chan stdioResult, 0, len(t.pending))
-	for id, ch := range t.pending {
-		waiters = append(waiters, ch)
-		delete(t.pending, id)
-	}
+	waiters := t.drainPendingLocked()
 	t.mu.Unlock()
 	t.closeStdin()
-	for _, ch := range waiters {
-		ch <- stdioResult{err: err}
-	}
+	notifyStdioWaiters(waiters, err)
 }
 
 func (t *stdioTransport) writeFrame(ctx context.Context, body []byte) error {
@@ -539,6 +524,30 @@ func (t *stdioTransport) notify(ctx context.Context, body []byte) error {
 	return nil
 }
 
+func (t *stdioTransport) teardown(ctx context.Context, cmd *exec.Cmd, procDone, waitDone, writerDone <-chan struct{}) {
+	// Close stdin immediately without waiting on a blocked writer mutex.
+	t.closeStdin()
+
+	if !waitForDone(procDone, ctx, stdioCloseGrace) {
+		terminateProcessTree(cmd)
+		if !waitForDone(procDone, ctx, stdioCloseGrace) {
+			killProcessTree(cmd)
+			<-procDone
+		}
+	}
+
+	// Close local stdout/stderr read ends if pipes did not EOF promptly
+	// (e.g. a descendant process inherited descriptors before hard kill).
+	if !waitForDone(waitDone, nil, 50*time.Millisecond) {
+		t.closeStdout()
+		t.closeStderr()
+	}
+	<-waitDone
+	if writerDone != nil {
+		<-writerDone
+	}
+}
+
 func (t *stdioTransport) close(ctx context.Context) error {
 	t.closeOnce.Do(func() {
 		t.mu.Lock()
@@ -549,41 +558,14 @@ func (t *stdioTransport) close(ctx context.Context) error {
 		procDone := t.procDone
 		waitDone := t.waitDone
 		writerDone := t.writerDone
-		waiters := make([]chan stdioResult, 0, len(t.pending))
-		for id, ch := range t.pending {
-			waiters = append(waiters, ch)
-			delete(t.pending, id)
-		}
+		waiters := t.drainPendingLocked()
 		t.mu.Unlock()
 
-		for _, ch := range waiters {
-			ch <- stdioResult{err: errors.New("mcpclient: stdio client closed")}
-		}
+		notifyStdioWaiters(waiters, errors.New("mcpclient: stdio client closed"))
 		if !started {
 			return
 		}
-
-		// Close stdin immediately without waiting on a blocked writer mutex.
-		t.closeStdin()
-
-		if !waitForDone(procDone, ctx, stdioCloseGrace) {
-			terminateProcessTree(cmd)
-			if !waitForDone(procDone, ctx, stdioCloseGrace) {
-				killProcessTree(cmd)
-				<-procDone
-			}
-		}
-
-		// Close local stdout/stderr read ends if pipes did not EOF promptly
-		// (e.g. a descendant process inherited descriptors before hard kill).
-		if !waitForDone(waitDone, nil, 50*time.Millisecond) {
-			t.closeStdout()
-			t.closeStderr()
-		}
-		<-waitDone
-		if writerDone != nil {
-			<-writerDone
-		}
+		t.teardown(ctx, cmd, procDone, waitDone, writerDone)
 	})
 	return t.closeErr
 }

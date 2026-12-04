@@ -213,16 +213,9 @@ func (p *Pool) RunAgent(ctx context.Context, spec AgentSpec, prompt string) (Res
 	runCtx, cancelRun := context.WithCancel(childCtx)
 	defer cancelRun()
 
-	var turns atomic.Int32
-	var turnLimitHit atomic.Bool
-	unsub := conv.Subscribe(func(ev agent.Event) {
-		if ev.Type == agent.EventTurnStart {
-			if int(turns.Add(1)) > spec.MaxTurns {
-				turnLimitHit.Store(true)
-				cancelRun()
-				conv.Abort()
-			}
-		}
+	turns, turnLimitHit, unsub := watchTurnLimit(conv.Subscribe, spec.MaxTurns, func() {
+		cancelRun()
+		conv.Abort()
 	})
 	defer unsub()
 
@@ -251,6 +244,20 @@ func (p *Pool) RunAgent(ctx context.Context, spec AgentSpec, prompt string) (Res
 	}
 	p.recordEnd(id, spec.Engine, "completed", res.ElapsedMS, "")
 	return res, nil
+}
+
+func watchTurnLimit(subscribe func(func(agent.Event)) func(), maxTurns int, onExceeded func()) (*atomic.Int32, *atomic.Bool, func()) {
+	var turns atomic.Int32
+	var limitHit atomic.Bool
+	unsub := subscribe(func(ev agent.Event) {
+		if ev.Type == agent.EventTurnStart && int(turns.Add(1)) > maxTurns {
+			limitHit.Store(true)
+			if onExceeded != nil {
+				onExceeded()
+			}
+		}
+	})
+	return &turns, &limitHit, unsub
 }
 
 func (p *Pool) recordEnd(id agent.RequestIdentity, engine Engine, status string, ms int64, errKind string) {

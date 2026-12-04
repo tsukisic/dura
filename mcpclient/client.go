@@ -368,22 +368,27 @@ func (c *Client) isProtocolAllowed(version string) bool {
 	return slices.Contains(defaultAllowedProtocolVersions, version)
 }
 
+func (c *Client) awaitReconnect(ctx context.Context, ch <-chan struct{}) error {
+	select {
+	case <-ch:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func (c *Client) waitReadyForRequest(ctx context.Context) error {
 	for {
 		c.mu.Lock()
 		if c.reconnecting {
 			ch := c.reconnectDone
 			c.mu.Unlock()
-			select {
-			case <-ch:
-				continue
-			case <-ctx.Done():
-				return ctx.Err()
+			if err := c.awaitReconnect(ctx, ch); err != nil {
+				return err
 			}
+			continue
 		}
-		needs := c.needsReconnect
-		staleSID := c.sessionID
-		staleEpoch := c.sessionEpoch
+		needs, staleSID, staleEpoch := c.needsReconnect, c.sessionID, c.sessionEpoch
 		c.mu.Unlock()
 		if !needs {
 			return nil
@@ -404,12 +409,10 @@ func (c *Client) reconnect(ctx context.Context, staleSessionID string, staleEpoc
 		if c.reconnecting {
 			ch := c.reconnectDone
 			c.mu.Unlock()
-			select {
-			case <-ch:
-				continue
-			case <-ctx.Done():
-				return ctx.Err()
+			if err := c.awaitReconnect(ctx, ch); err != nil {
+				return err
 			}
+			continue
 		}
 		c.reconnecting = true
 		c.needsReconnect = true

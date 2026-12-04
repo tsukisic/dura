@@ -138,18 +138,7 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 
 	// Waking from a prior ToolPark: read only the pinned TurnAssignment from Checkpoint.
 	if len(inv.Checkpoint) > 0 && inv.Wake != nil {
-		var cp waitParkCheckpoint
-		if err := json.Unmarshal(inv.Checkpoint, &cp); err != nil {
-			return durabletool.ToolExecution{}, fmt.Errorf("orchestrate: decode spawn checkpoint: %w", err)
-		}
-		if len(cp.Targets) != 1 {
-			return durabletool.ToolExecution{}, errors.New("orchestrate: invalid spawn checkpoint targets")
-		}
-		item, err := m.readSingleTargetResult(ctx, host, cp.Targets[0])
-		if err != nil {
-			return durabletool.ToolExecution{}, err
-		}
-		return jsonToolResult(item)
+		return m.resumeSingleTargetWake(ctx, host, inv, "spawn")
 	}
 
 	var args struct {
@@ -293,15 +282,11 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 	}
 
 	if admitted {
-		parentLabel := callerID
-		if parentLabel == "" {
-			parentLabel = "root"
-		}
 		m.recordTrace(trace.Event{
 			Kind:          "subagent_spawn",
 			TraceID:       traceID,
 			AgentID:       assign.AgentID,
-			ParentAgentID: parentLabel,
+			ParentAgentID: parentLabelFor(callerID),
 			Phase:         "turn:1",
 			Status:        "running",
 			Engine:        string(EngineDurable),
@@ -369,18 +354,7 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 	cfg := m.config()
 
 	if len(inv.Checkpoint) > 0 && inv.Wake != nil {
-		var cp waitParkCheckpoint
-		if err := json.Unmarshal(inv.Checkpoint, &cp); err != nil {
-			return durabletool.ToolExecution{}, fmt.Errorf("orchestrate: decode send checkpoint: %w", err)
-		}
-		if len(cp.Targets) != 1 {
-			return durabletool.ToolExecution{}, errors.New("orchestrate: invalid send checkpoint targets")
-		}
-		item, err := m.readSingleTargetResult(ctx, host, cp.Targets[0])
-		if err != nil {
-			return durabletool.ToolExecution{}, err
-		}
-		return jsonToolResult(item)
+		return m.resumeSingleTargetWake(ctx, host, inv, "send")
 	}
 
 	var args struct {
@@ -478,15 +452,11 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 	}
 
 	if admitted {
-		parentLabel := callerID
-		if parentLabel == "" {
-			parentLabel = "root"
-		}
 		m.recordTrace(trace.Event{
 			Kind:          "subagent_send",
 			TraceID:       traceID,
 			AgentID:       assign.AgentID,
-			ParentAgentID: parentLabel,
+			ParentAgentID: parentLabelFor(callerID),
 			Phase:         fmt.Sprintf("turn:%d", assign.Turn),
 			Status:        "running",
 			Engine:        string(EngineDurable),
@@ -679,22 +649,18 @@ func (m *TreeManager) execWait(ctx context.Context, scope callerScope, inv durab
 		return durabletool.ToolExecution{}, err
 	}
 
-	parentLabel := callerID
-	if parentLabel == "" {
-		parentLabel = "root"
-	}
 	m.recordTrace(trace.Event{
 		Kind:          "subagent_wait",
 		TraceID:       m.traceIDForHost(host, agent.IdentityFromContext(ctx).TraceID),
 		AgentID:       strings.Join(ids, ","),
-		ParentAgentID: parentLabel,
+		ParentAgentID: parentLabelFor(callerID),
 		Phase:         policy,
 		Status:        "waiting",
 		Engine:        string(EngineDurable),
 	})
 
 	// If already satisfied without blocking, return immediately.
-	if (policy == "any" && settled > 0) || (policy == "all_settled" && len(pendingDeps) == 0) {
+	if isWaitSatisfied(policy, settled, len(targets)) {
 		return m.buildWaitOutput(ctx, host, policy, targets)
 	}
 
@@ -702,26 +668,54 @@ func (m *TreeManager) execWait(ctx context.Context, scope callerScope, inv durab
 		Policy:  policy,
 		Targets: targets,
 	}
+	return m.parkForTargets(ctx, host, callerID, callerDepth, inv.TaskID, cp, pendingDeps)
+}
+
+func isWaitSatisfied(policy string, settled, total int) bool {
+	if policy == "any" {
+		return settled > 0
+	}
+	return settled == total
+}
+
+func durableWaitPolicy(policy string) durable.WaitPolicy {
+	if policy == "any" {
+		return durable.WaitAny
+	}
+	return durable.WaitAllSettled
+}
+
+func (m *TreeManager) resumeSingleTargetWake(ctx context.Context, host *durablesession.SubagentHost, inv durabletool.ToolInvocation, label string) (durabletool.ToolExecution, error) {
+	var cp waitParkCheckpoint
+	if err := json.Unmarshal(inv.Checkpoint, &cp); err != nil {
+		return durabletool.ToolExecution{}, fmt.Errorf("orchestrate: decode %s checkpoint: %w", label, err)
+	}
+	if len(cp.Targets) != 1 {
+		return durabletool.ToolExecution{}, fmt.Errorf("orchestrate: invalid %s checkpoint targets", label)
+	}
+	item, err := m.readSingleTargetResult(ctx, host, cp.Targets[0])
+	if err != nil {
+		return durabletool.ToolExecution{}, err
+	}
+	return jsonToolResult(item)
+}
+
+func (m *TreeManager) parkForTargets(ctx context.Context, host *durablesession.SubagentHost, callerID string, callerDepth int, toolTaskID durable.TaskID, cp waitParkCheckpoint, pendingDeps []durable.TaskID) (durabletool.ToolExecution, error) {
 	if callerDepth == 0 {
 		rawCP, err := json.Marshal(cp)
 		if err != nil {
 			return durabletool.ToolExecution{}, err
 		}
-		durablePolicy := durable.WaitAllSettled
-		if policy == "any" {
-			durablePolicy = durable.WaitAny
-		}
 		return durabletool.ToolExecution{
 			Park: &durabletool.ToolPark{
 				Checkpoint: rawCP,
 				On:         pendingDeps,
-				Policy:     durablePolicy,
+				Policy:     durableWaitPolicy(cp.Policy),
 			},
 		}, nil
 	}
-
 	// Nested subagent (depth >= 1): register PendingWaiter in root DB and park on a local signal.
-	return m.parkNestedWaiter(ctx, host, callerID, inv.TaskID, cp)
+	return m.parkNestedWaiter(ctx, host, callerID, toolTaskID, cp)
 }
 
 func (m *TreeManager) parkForSingleTarget(ctx context.Context, host *durablesession.SubagentHost, scope callerScope, inv durabletool.ToolInvocation, target WaitTarget) (durabletool.ToolExecution, error) {
@@ -738,20 +732,7 @@ func (m *TreeManager) parkForSingleTarget(ctx context.Context, host *durablesess
 		Policy:  "all_settled",
 		Targets: []WaitTarget{target},
 	}
-	if callerDepth == 0 {
-		rawCP, err := json.Marshal(cp)
-		if err != nil {
-			return durabletool.ToolExecution{}, err
-		}
-		return durabletool.ToolExecution{
-			Park: &durabletool.ToolPark{
-				Checkpoint: rawCP,
-				On:         []durable.TaskID{target.DriverTaskID},
-				Policy:     durable.WaitAllSettled,
-			},
-		}, nil
-	}
-	return m.parkNestedWaiter(ctx, host, callerID, inv.TaskID, cp)
+	return m.parkForTargets(ctx, host, callerID, callerDepth, inv.TaskID, cp, []durable.TaskID{target.DriverTaskID})
 }
 
 func (m *TreeManager) parkNestedWaiter(ctx context.Context, host *durablesession.SubagentHost, callerID string, toolTaskID durable.TaskID, cp waitParkCheckpoint) (durabletool.ToolExecution, error) {

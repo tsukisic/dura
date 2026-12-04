@@ -420,6 +420,37 @@ func (m *TreeManager) fireHook(event, agentID string, turn int) {
 	}
 }
 
+func parentLabelFor(parentID string) string {
+	if parentID == "" {
+		return "root"
+	}
+	return parentID
+}
+
+func (m *TreeManager) admitDriverTurn(ctx context.Context, host *durablesession.SubagentHost, input driverTaskInput) (rec SubagentRecord, found bool, settled *driverTaskResult, err error) {
+	err = host.Transaction(ctx, func(tx durablesession.SubagentTx) error {
+		state, err := readTreeStateTx(tx)
+		if err != nil {
+			return err
+		}
+		rec, found = state.Agents[input.AgentID]
+		if !found {
+			return nil
+		}
+		if rec.LastTurn >= input.Turn && !rec.Running {
+			settled = &driverTaskResult{
+				AgentID: input.AgentID,
+				Turn:    input.Turn,
+				Status:  rec.LastStatus,
+				Summary: rec.LastSummary,
+				Error:   rec.LastError,
+			}
+		}
+		return nil
+	})
+	return rec, found, settled, err
+}
+
 func (m *TreeManager) runDriver(ctx context.Context, task *durable.TaskContext) error {
 	started := time.Now()
 	var input driverTaskInput
@@ -431,30 +462,8 @@ func (m *TreeManager) runDriver(ctx context.Context, task *durable.TaskContext) 
 		return errors.New("orchestrate: tree manager is not attached to a root session")
 	}
 
-	// Read current node record from root DB.
-	var rec SubagentRecord
-	var found bool
-	var alreadySettled *driverTaskResult
-	if err := host.Transaction(ctx, func(tx durablesession.SubagentTx) error {
-		state, err := readTreeStateTx(tx)
-		if err != nil {
-			return err
-		}
-		rec, found = state.Agents[input.AgentID]
-		if !found {
-			return nil
-		}
-		if rec.LastTurn >= input.Turn && !rec.Running {
-			alreadySettled = &driverTaskResult{
-				AgentID: input.AgentID,
-				Turn:    input.Turn,
-				Status:  rec.LastStatus,
-				Summary: rec.LastSummary,
-				Error:   rec.LastError,
-			}
-		}
-		return nil
-	}); err != nil {
+	rec, found, alreadySettled, err := m.admitDriverTurn(ctx, host, input)
+	if err != nil {
 		return err
 	}
 	if !found {
@@ -484,7 +493,6 @@ func (m *TreeManager) runDriver(ctx context.Context, task *durable.TaskContext) 
 	if err != nil {
 		return err
 	}
-	defer releaseSlot()
 
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
@@ -506,31 +514,29 @@ func (m *TreeManager) runDriver(ctx context.Context, task *durable.TaskContext) 
 		done: make(chan struct{}),
 	}
 	m.registerRunner(host, input.AgentID, runner)
-	runnerClosed := false
-	finishRunner := func() {
-		if !runnerClosed {
-			runnerClosed = true
+
+	// Idempotent release of child DB lock, runner registration, and pool slot.
+	// MUST be called explicitly before parking or committing root updates so
+	// single-slot nested waits never deadlock; defer acts only as an early-exit safety net.
+	var releaseOnce sync.Once
+	releaseResources := func() {
+		releaseOnce.Do(func() {
+			childSessionMu.Lock()
+			csRef := childSession
+			childSession = nil
+			childSessionMu.Unlock()
+			if csRef != nil {
+				_ = csRef.Close()
+			}
 			m.unregisterRunner(host, input.AgentID, runner)
 			close(runner.done)
-		}
+			releaseSlot()
+		})
 	}
-	defer finishRunner()
-
-	closeChild := func() {
-		childSessionMu.Lock()
-		csRef := childSession
-		childSession = nil
-		childSessionMu.Unlock()
-		if csRef != nil {
-			_ = csRef.Close()
-		}
-	}
-	defer closeChild()
+	defer releaseResources()
 
 	settleUnrecoverable := func(errMsg string) error {
-		closeChild()
-		finishRunner()
-		releaseSlot()
+		releaseResources()
 		return m.failDriverOutcome(ctx, host, task, input, rec, errMsg, started)
 	}
 
@@ -585,39 +591,18 @@ func (m *TreeManager) runDriver(ctx context.Context, task *durable.TaskContext) 
 		return settleUnrecoverable(err.Error())
 	}
 
-	var turns atomic.Int32
-	var turnLimitHit atomic.Bool
-	unsub := cs.Subscribe(func(ev agent.Event) {
-		if ev.Type == agent.EventTurnStart {
-			if int(turns.Add(1)) > cfg.MaxTurns {
-				turnLimitHit.Store(true)
-				cs.Abort()
-			}
-		}
-	})
-
-	parentLabel := rec.ParentID
-	if parentLabel == "" {
-		parentLabel = "root"
-	}
-	traceID := input.TraceID
-	if traceID == "" {
-		traceID = host.TraceID()
-	}
+	_, turnLimitHit, unsub := watchTurnLimit(cs.Subscribe, cfg.MaxTurns, cs.Abort)
 	childCtx := agent.WithIdentity(runCtx, agent.RequestIdentity{
-		TraceID:       traceID,
+		TraceID:       m.traceIDForHost(host, input.TraceID),
 		AgentID:       rec.ID,
-		ParentAgentID: parentLabel,
+		ParentAgentID: parentLabelFor(rec.ParentID),
 	})
 
 	outcome, runErr := cs.PromptWithKey(childCtx, input.TurnKey, input.Prompt)
 	unsub()
 
-	// Always close child SQLite (releasing .gopi-owner.lock), unregister runner,
-	// and release the Pool concurrency slot BEFORE parking or committing root updates.
-	closeChild()
-	finishRunner()
-	releaseSlot()
+	// Explicitly release child DB, runner, and pool slot BEFORE parking or committing root updates.
+	releaseResources()
 
 	// Case 1: Nested subagent parked on wait_subagents / spawn(wait:true).
 	if errors.Is(runErr, durabletool.ErrSessionParked) {
@@ -690,7 +675,7 @@ func (m *TreeManager) parkDriverForNestedWaiters(
 			if err != nil {
 				return err
 			}
-			if (w.Policy == "any" && settled > 0) || (w.Policy != "any" && settled == len(w.Targets)) {
+			if isWaitSatisfied(w.Policy, settled, len(w.Targets)) {
 				anyReady = true
 			}
 			for _, depID := range liveDeps {
@@ -734,17 +719,14 @@ func (m *TreeManager) parkDriverForNestedWaiters(
 			// A grandchild settled while the child was parking; resume immediately to deliver signal.
 			return tx.Checkpoint("run", cp)
 		}
-		policy := durable.WaitAllSettled
+		policy := durableWaitPolicy("all_settled")
 		if useAny {
-			policy = durable.WaitAny
+			policy = durableWaitPolicy("any")
 		}
 		return tx.WaitTasks("run", cp, policy, depIDs...)
 	})
 	if err == nil && noWaiters {
-		parentLabel := rec.ParentID
-		if parentLabel == "" {
-			parentLabel = "root"
-		}
+		parentLabel := parentLabelFor(rec.ParentID)
 		traceID := m.traceIDForHost(host, input.TraceID)
 		m.recordTrace(trace.Event{
 			Kind:          "subagent_complete",
@@ -805,7 +787,7 @@ func (m *TreeManager) deliverReadyWaitersFor(ctx context.Context, host *durables
 			if err != nil {
 				return err
 			}
-			if (w.Policy == "any" && settled > 0) || (w.Policy != "any" && settled == len(w.Targets)) {
+			if isWaitSatisfied(w.Policy, settled, len(w.Targets)) {
 				payload, err := json.Marshal(results)
 				if err != nil {
 					return err
