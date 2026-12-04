@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 
+	"github.com/tsukisic/gopi/durablesession"
 	"github.com/tsukisic/gopi/sdk"
 )
 
@@ -17,7 +18,7 @@ const backendSelectionID uint64 = 1
 type selection struct {
 	id      uint64
 	engine  string
-	current backend
+	current *durablesession.Session
 }
 
 func (w *Workspace) captureSelection() (selection, error) {
@@ -64,7 +65,7 @@ func (w *Workspace) SessionStatus(ctx context.Context) (sdk.SessionStatus, error
 }
 
 func (w *Workspace) ResumeSelection(ctx context.Context, selectionID uint64) error {
-	return w.performSelected(ctx, &selectionID, func(ctx context.Context, current backend) error {
+	return w.performSelected(ctx, &selectionID, func(ctx context.Context, current *durablesession.Session) error {
 		return current.Resume(ctx)
 	})
 }
@@ -74,14 +75,7 @@ func (w *Workspace) Tasks(ctx context.Context) (sdk.TaskList, error) {
 	if err != nil {
 		return sdk.TaskList{}, err
 	}
-	tasks, ok := selected.current.(sdk.TaskController)
-	if !ok {
-		if err := w.checkSelection(selected.id); err != nil {
-			return sdk.TaskList{}, err
-		}
-		return sdk.TaskList{SelectionID: selected.id}, sdk.ErrTasksUnsupported
-	}
-	list, err := tasks.Tasks(ctx)
+	list, err := selected.current.Tasks(ctx)
 	if selectionErr := w.checkSelection(selected.id); selectionErr != nil {
 		return sdk.TaskList{}, selectionErr
 	}
@@ -94,7 +88,7 @@ func (w *Workspace) Tasks(ctx context.Context) (sdk.TaskList, error) {
 
 // Task writes share the transition lock with replacement and Close. They may
 // run while a prompt is active, including while the target tool is running.
-func (w *Workspace) withSelectedTasks(id uint64, run func(sdk.TaskController) error) error {
+func (w *Workspace) withSelectedTasks(id uint64, run func(*durablesession.Session) error) error {
 	w.control.Lock()
 	defer w.control.Unlock()
 	w.mu.Lock()
@@ -111,16 +105,12 @@ func (w *Workspace) withSelectedTasks(id uint64, run func(sdk.TaskController) er
 	}
 	current := w.current
 	w.mu.Unlock()
-	tasks, ok := current.(sdk.TaskController)
-	if !ok {
-		return sdk.ErrTasksUnsupported
-	}
-	return run(tasks)
+	return run(current)
 }
 
 func (w *Workspace) SignalTask(ctx context.Context, selectionID uint64, taskID int64, key string, value json.RawMessage) (sdk.TaskSignalResult, error) {
 	var result sdk.TaskSignalResult
-	err := w.withSelectedTasks(selectionID, func(tasks sdk.TaskController) error {
+	err := w.withSelectedTasks(selectionID, func(tasks *durablesession.Session) error {
 		var err error
 		result, err = tasks.SignalTask(ctx, backendSelectionID, taskID, key, value)
 		return err
@@ -129,17 +119,13 @@ func (w *Workspace) SignalTask(ctx context.Context, selectionID uint64, taskID i
 }
 
 func (w *Workspace) CancelTask(ctx context.Context, selectionID uint64, taskID int64) error {
-	return w.withSelectedTasks(selectionID, func(tasks sdk.TaskController) error {
+	return w.withSelectedTasks(selectionID, func(tasks *durablesession.Session) error {
 		return tasks.CancelTask(ctx, backendSelectionID, taskID)
 	})
 }
 
 func (w *Workspace) AbortPending(ctx context.Context, selectionID uint64, generationID int64) error {
-	return w.performSelected(ctx, &selectionID, func(ctx context.Context, current backend) error {
-		tasks, ok := current.(sdk.TaskController)
-		if !ok {
-			return sdk.ErrTasksUnsupported
-		}
-		return tasks.AbortPending(ctx, backendSelectionID, generationID)
+	return w.performSelected(ctx, &selectionID, func(ctx context.Context, current *durablesession.Session) error {
+		return current.AbortPending(ctx, backendSelectionID, generationID)
 	})
 }

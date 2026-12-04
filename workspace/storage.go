@@ -51,14 +51,14 @@ func DetectEngine(path string) (string, error) {
 
 // Clone copies the selected transcript into a new session file.
 func (w *Workspace) Clone(ctx context.Context, newPath string) error {
-	return w.perform(ctx, func(ctx context.Context, current backend) error {
+	return w.perform(ctx, func(ctx context.Context, current *durablesession.Session) error {
 		return w.writeTranscript(ctx, newPath, current.Entries())
 	})
 }
 
 // Import copies a transcript into a new file using the selected engine.
 func (w *Workspace) Import(ctx context.Context, source, dest string) error {
-	return w.perform(ctx, func(ctx context.Context, _ backend) error {
+	return w.perform(ctx, func(ctx context.Context, _ *durablesession.Session) error {
 		w.control.Lock()
 		cfg, engine := w.cfg, w.engine
 		w.control.Unlock()

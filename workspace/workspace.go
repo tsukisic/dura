@@ -19,28 +19,6 @@ import (
 // ErrClosed indicates that the workspace has closed.
 var ErrClosed = errors.New("workspace is closed")
 
-type backend interface {
-	sdk.Conversation
-	sdk.SessionStatusProvider
-	SteerMessage(agent.Message) error
-	FollowUpMessage(agent.Message) error
-	Model() string
-	SetModel(string) error
-	SetSystemPrompt(string)
-	SetTools([]agent.Tool) (<-chan struct{}, error)
-	SetExecution(agent.Provider, string, []agent.Tool) (<-chan struct{}, error)
-	Entries() []transcript.Entry
-	Head() string
-	Compact(context.Context, int) error
-	Fork(context.Context, string) error
-	NavigateTree(context.Context, string, transcript.TreeOptions) (string, error)
-	Resume(context.Context) error
-	HasPending() bool
-	Queue(context.Context, bool) (sdk.Queue, error)
-	RecordBash(context.Context, transcript.BashRecord) error
-	Close() error
-}
-
 // Options configures durable session extensions applied on open and session switches.
 type Options struct {
 	SessionOptions durablesession.Options
@@ -56,7 +34,7 @@ type Workspace struct {
 	sessionOpts durablesession.Options
 	engine      string
 	path        string
-	current     backend
+	current     *durablesession.Session
 	selectionID uint64
 	detach      func()
 	active      *operation
@@ -145,7 +123,7 @@ func canonicalPath(path string) (string, error) {
 	return filepath.Abs(path)
 }
 
-func openBackend(ctx context.Context, path, engine string, cfg sdk.Config, opts durablesession.Options) (backend, error) {
+func openBackend(ctx context.Context, path, engine string, cfg sdk.Config, opts durablesession.Options) (*durablesession.Session, error) {
 	if engine != "" && engine != "durable" {
 		return nil, fmt.Errorf("unsupported workspace engine %q (only durable is supported)", engine)
 	}
@@ -157,8 +135,7 @@ func openBackend(ctx context.Context, path, engine string, cfg sdk.Config, opts 
 
 // DurableSession returns the underlying *durablesession.Session for the currently selected session.
 func (w *Workspace) DurableSession() *durablesession.Session {
-	s, _ := w.selected().(*durablesession.Session)
-	return s
+	return w.selected()
 }
 
 // SetHooks installs or replaces hook middleware on the active session and future switches.
@@ -169,9 +146,7 @@ func (w *Workspace) SetHooks(hooks durablesession.HookMiddleware) {
 		return
 	}
 	w.sessionOpts.Hooks = hooks
-	if ds, ok := w.selected().(*durablesession.Session); ok {
-		ds.SetHooks(hooks)
-	}
+	w.selected().SetHooks(hooks)
 }
 
 // SetTrace installs or replaces the trace recorder on the active session and future switches.
@@ -182,9 +157,7 @@ func (w *Workspace) SetTrace(rec *trace.Recorder) {
 		return
 	}
 	w.sessionOpts.Trace = rec
-	if ds, ok := w.selected().(*durablesession.Session); ok {
-		ds.SetTrace(rec)
-	}
+	w.selected().SetTrace(rec)
 }
 
 // Path returns the current absolute path or an empty string for memory sessions.
@@ -229,17 +202,17 @@ func (w *Workspace) Close() error {
 	return w.closeErr
 }
 
-func (w *Workspace) selected() backend {
+func (w *Workspace) selected() *durablesession.Session {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.current
 }
 
-func (w *Workspace) perform(ctx context.Context, run func(context.Context, backend) error) error {
+func (w *Workspace) perform(ctx context.Context, run func(context.Context, *durablesession.Session) error) error {
 	return w.performSelected(ctx, nil, run)
 }
 
-func (w *Workspace) performSelected(ctx context.Context, selectionID *uint64, run func(context.Context, backend) error) error {
+func (w *Workspace) performSelected(ctx context.Context, selectionID *uint64, run func(context.Context, *durablesession.Session) error) error {
 	w.mu.Lock()
 	switch {
 	case w.closed:
@@ -278,25 +251,25 @@ func (w *Workspace) Prompt(ctx context.Context, text string) error {
 }
 
 func (w *Workspace) PromptMessage(ctx context.Context, message agent.Message) error {
-	return w.perform(ctx, func(ctx context.Context, current backend) error {
+	return w.perform(ctx, func(ctx context.Context, current *durablesession.Session) error {
 		return current.PromptMessage(ctx, message)
 	})
 }
 
 func (w *Workspace) Compact(ctx context.Context, keepLast int) error {
-	return w.perform(ctx, func(ctx context.Context, current backend) error {
+	return w.perform(ctx, func(ctx context.Context, current *durablesession.Session) error {
 		return current.Compact(ctx, keepLast)
 	})
 }
 
 func (w *Workspace) Fork(ctx context.Context, id string) error {
-	return w.perform(ctx, func(ctx context.Context, current backend) error {
+	return w.perform(ctx, func(ctx context.Context, current *durablesession.Session) error {
 		return current.Fork(ctx, id)
 	})
 }
 
 func (w *Workspace) Resume(ctx context.Context) error {
-	return w.perform(ctx, func(ctx context.Context, current backend) error {
+	return w.perform(ctx, func(ctx context.Context, current *durablesession.Session) error {
 		return current.Resume(ctx)
 	})
 }
@@ -332,12 +305,9 @@ func (w *Workspace) Entries() []transcript.Entry { return w.selected().Entries()
 func (w *Workspace) Head() string                { return w.selected().Head() }
 func (w *Workspace) HasPending() bool            { return w.selected().HasPending() }
 
-// TraceID returns the persisted trace identifier if the active engine supports one.
+// TraceID returns the persisted trace identifier of the active session.
 func (w *Workspace) TraceID() string {
-	if t, ok := w.selected().(interface{ TraceID() string }); ok {
-		return t.TraceID()
-	}
-	return ""
+	return w.selected().TraceID()
 }
 
 func (w *Workspace) SetModel(model string) error {

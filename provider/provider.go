@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/gopi/internal/redact"
 )
 
 // API selects the wire protocol.
@@ -264,47 +265,25 @@ func (c *Client) resolveBearerToken(ctx context.Context, id agent.RequestIdentit
 	return c.config.APIKey, nil
 }
 
-type redactedError struct {
-	message string
-	cause   error
-}
-
-func (e redactedError) Error() string { return e.message }
-func (e redactedError) Unwrap() error { return e.cause }
-
 func redactSecrets(err error, secrets ...string) error {
 	if err == nil {
 		return nil
 	}
 	var apiErr *APIError
-	isAPI := errors.As(err, &apiErr)
-	var safeAPI APIError
-	if isAPI {
-		safeAPI = *apiErr
-	}
-	msg := err.Error()
-	changed := false
-	for _, secret := range secrets {
-		if secret == "" {
-			continue
+	if errors.As(err, &apiErr) {
+		safeAPI := *apiErr
+		code, codeChanged := redact.String(safeAPI.Code, secrets...)
+		msg, msgChanged := redact.String(safeAPI.Message, secrets...)
+		if codeChanged || msgChanged {
+			safeAPI.Code, safeAPI.Message = code, msg
+			return &safeAPI
 		}
-		if isAPI && (strings.Contains(safeAPI.Code, secret) || strings.Contains(safeAPI.Message, secret)) {
-			safeAPI.Code = strings.ReplaceAll(safeAPI.Code, secret, "[redacted]")
-			safeAPI.Message = strings.ReplaceAll(safeAPI.Message, secret, "[redacted]")
-			changed = true
+		if _, errChanged := redact.String(err.Error(), secrets...); errChanged {
+			return &safeAPI
 		}
-		if strings.Contains(msg, secret) {
-			msg = strings.ReplaceAll(msg, secret, "[redacted]")
-			changed = true
-		}
-	}
-	if !changed {
 		return err
 	}
-	if isAPI {
-		return &safeAPI
-	}
-	return redactedError{message: msg, cause: err}
+	return redact.Error(err, secrets...)
 }
 
 func toolSchema(tool agent.ToolSpec) json.RawMessage {

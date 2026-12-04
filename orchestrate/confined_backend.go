@@ -168,25 +168,21 @@ func wrapSubagentJournalTools(tools []agent.Tool, backend *confinedSubagentBacke
 			orig := ct.ToolRecovery()
 			rec = &durable.ToolRecovery{
 				Prepare: func(ctx context.Context, key string, args json.RawMessage) (string, error) {
-					var p struct {
-						Path string `json:"path"`
-					}
-					if err := json.Unmarshal(args, &p); err != nil {
+					rawPath, err := decodeToolPathArg(args)
+					if err != nil {
 						return "", err
 					}
-					if _, err := backend.resolveConfinedPath(p.Path); err != nil {
+					if _, err := backend.resolveConfinedPath(rawPath); err != nil {
 						return "", err
 					}
 					return orig.Prepare(ctx, key, args)
 				},
 				Recover: func(ctx context.Context, intent durable.ToolIntent) error {
-					var p struct {
-						Path string `json:"path"`
-					}
-					if err := json.Unmarshal(intent.Arguments, &p); err != nil {
+					rawPath, err := decodeToolPathArg(intent.Arguments)
+					if err != nil {
 						return err
 					}
-					intentRel, err := backend.resolveConfinedPath(p.Path)
+					intentRel, err := backend.resolveConfinedPath(rawPath)
 					if err != nil {
 						return err
 					}
@@ -225,10 +221,7 @@ func (t guardedSubagentFileTool) ReplayPolicy() durable.ReplayPolicy {
 func (t guardedSubagentFileTool) ToolRecovery() *durable.ToolRecovery { return t.recovery }
 
 func (t guardedSubagentFileTool) DurableToolVersion() string {
-	if v, ok := t.inner.(interface{ DurableToolVersion() string }); ok {
-		return v.DurableToolVersion() + "/confined"
-	}
-	return "1/confined"
+	return appendToolVersion(t.inner, "/confined")
 }
 
 func (t guardedSubagentFileTool) Execute(ctx context.Context, args json.RawMessage, update func(string)) ([]agent.Block, error) {

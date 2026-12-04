@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+
+	"github.com/tsukisic/gopi/internal/redact"
 )
 
 // transport abstracts JSON-RPC 2.0 request/notification delivery over Streamable HTTP or Stdio.
@@ -167,33 +169,13 @@ func readSSEResponse(r io.Reader, targetID int64, limit int64) (rpcEnvelope, err
 	return rpcEnvelope{}, errors.New("mcpclient: SSE stream ended without matching response")
 }
 
-type redactedError struct {
-	msg   string
-	cause error
-}
-
-func (e redactedError) Error() string { return e.msg }
-func (e redactedError) Unwrap() error { return e.cause }
-
 func redactString(s string, secrets ...string) string {
-	for _, secret := range secrets {
-		if secret != "" && strings.Contains(s, secret) {
-			s = strings.ReplaceAll(s, secret, "[redacted]")
-		}
-	}
-	return s
+	out, _ := redact.String(s, secrets...)
+	return out
 }
 
 func redactSecrets(err error, secrets ...string) error {
-	if err == nil {
-		return nil
-	}
-	msg := err.Error()
-	redacted := redactString(msg, secrets...)
-	if redacted == msg {
-		return err
-	}
-	return redactedError{msg: redacted, cause: err}
+	return redact.Error(err, secrets...)
 }
 
 func isSensitiveKey(name string) bool {

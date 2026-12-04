@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/gopi/durablesession"
 	"github.com/tsukisic/gopi/sdk"
 	"github.com/tsukisic/gopi/transcript"
 )
@@ -37,7 +38,7 @@ func (w *Workspace) RecordBashFor(ctx context.Context, path string, record trans
 		if active != nil {
 			return sdk.ErrBusy
 		}
-		err := w.perform(ctx, func(ctx context.Context, current backend) error {
+		err := w.perform(ctx, func(ctx context.Context, current *durablesession.Session) error {
 			if w.Path() != path {
 				return fmt.Errorf("the active session changed while bash was running")
 			}

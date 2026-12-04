@@ -400,11 +400,25 @@ func (t *leasedParentTool) ReplayPolicy() durable.ReplayPolicy {
 
 func (t *leasedParentTool) ToolRecovery() *durable.ToolRecovery { return t.recovery }
 
-func (t *leasedParentTool) DurableToolVersion() string {
-	if v, ok := t.inner.(interface{ DurableToolVersion() string }); ok {
-		return v.DurableToolVersion() + "/writelease"
+func appendToolVersion(inner agent.Tool, suffix string) string {
+	if v, ok := inner.(interface{ DurableToolVersion() string }); ok {
+		return v.DurableToolVersion() + suffix
 	}
-	return "1/writelease"
+	return "1" + suffix
+}
+
+func decodeToolPathArg(raw json.RawMessage) (string, error) {
+	var args struct {
+		Path string `json:"path"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return "", err
+	}
+	return args.Path, nil
+}
+
+func (t *leasedParentTool) DurableToolVersion() string {
+	return appendToolVersion(t.inner, "/writelease")
 }
 
 func (t *leasedParentTool) Execute(ctx context.Context, args json.RawMessage, update func(string)) ([]agent.Block, error) {
@@ -436,14 +450,12 @@ func resolveToolLeaseTarget(toolName, workDir string, raw json.RawMessage) (stri
 		}
 		return workDir, nil
 	}
-	var args struct {
-		Path string `json:"path"`
-	}
-	if err := json.Unmarshal(raw, &args); err != nil {
+	rawPath, err := decodeToolPathArg(raw)
+	if err != nil {
 		return "", fmt.Errorf("orchestrate: decode %s path: %w", toolName, err)
 	}
-	if strings.TrimSpace(args.Path) == "" {
+	if strings.TrimSpace(rawPath) == "" {
 		return "", fmt.Errorf("orchestrate: %s requires path argument", toolName)
 	}
-	return codingtools.ResolvePath(workDir, args.Path), nil
+	return codingtools.ResolvePath(workDir, rawPath), nil
 }

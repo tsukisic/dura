@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 
+	"github.com/tsukisic/gopi/durablesession"
 	"github.com/tsukisic/gopi/sdk"
 )
 
@@ -18,7 +19,7 @@ func (w *Workspace) NewSession(ctx context.Context, path, parent string) error {
 // NewSessionWithModel selects model for the new session. An empty model uses
 // the current workspace model.
 func (w *Workspace) NewSessionWithModel(ctx context.Context, path, parent, model string) error {
-	setup := func(ctx context.Context, cfg sdk.Config, _ backend, path string) (func() error, error) {
+	setup := func(ctx context.Context, cfg sdk.Config, _ *durablesession.Session, path string) (func() error, error) {
 		if parent == "" {
 			if path == "" {
 				return nil, nil

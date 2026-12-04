@@ -9,11 +9,12 @@ import (
 	"slices"
 
 	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/gopi/durablesession"
 	"github.com/tsukisic/gopi/sdk"
 	"github.com/tsukisic/gopi/transcript"
 )
 
-type sessionSetup func(context.Context, sdk.Config, backend, string) (rollback func() error, err error)
+type sessionSetup func(context.Context, sdk.Config, *durablesession.Session, string) (rollback func() error, err error)
 
 // SwitchExecution opens the target using the destination project's execution
 // configuration. Its channel closes after the old session settles.
@@ -68,7 +69,7 @@ func (w *Workspace) replaceSession(ctx context.Context, path string, change sess
 		return err
 	}
 
-	var next backend
+	var next *durablesession.Session
 	var retired bool
 	var retireErr error
 	replace := func(model string, provider agent.Provider, system string, tools []agent.Tool) (<-chan struct{}, error) {
@@ -204,7 +205,7 @@ func sameSessionFile(previous, target string) bool {
 // the selected entry, and "at" copies the selected history through the entry.
 func (w *Workspace) ForkSession(ctx context.Context, path, entryID, position string) error {
 	return w.replaceSession(ctx, path, sessionChange{
-		setup: func(ctx context.Context, cfg sdk.Config, current backend, target string) (func() error, error) {
+		setup: func(ctx context.Context, cfg sdk.Config, current *durablesession.Session, target string) (func() error, error) {
 			entries := current.Entries()
 			var selected transcript.Entry
 			if position == "before" {
