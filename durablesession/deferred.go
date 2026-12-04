@@ -23,10 +23,6 @@ type deferredModel struct {
 	RetryError string       `json:"retryError,omitempty"`
 }
 
-func readDeferredModel(task durable.Task) (deferredModel, error) {
-	return decodeDeferredCheckpoint(task)
-}
-
 func (s *Session) acceptDeferred(ctx context.Context, task *durable.TaskContext, request requestState, provider agent.Provider, handle *agent.DeferredResponse) error {
 	p := providercap.Deferred[agent.DeferredProvider](provider, request.Model)
 	if p == nil || handle == nil || handle.Token == "" {
@@ -71,7 +67,7 @@ func (s *Session) deferredProvider(request requestState) (agent.DeferredProvider
 }
 
 func (s *Session) pollDeferred(ctx context.Context, task *durable.TaskContext) error {
-	pending, err := readDeferredModel(task.Task())
+	pending, err := decodeDeferredCheckpoint(task.Task())
 	if err != nil {
 		return err
 	}
@@ -182,7 +178,7 @@ func (s *Session) runDeferredUntilIdle(ctx context.Context, id durable.TaskID) e
 			if task.Phase != phaseDeferred || task.Status != durable.Sleeping {
 				continue
 			}
-			pending, err := readDeferredModel(task)
+			pending, err := decodeDeferredCheckpoint(task)
 			if err != nil {
 				return err
 			}
@@ -322,7 +318,7 @@ func classifyLocalBackgroundWait(graph durable.TaskGraph, genID durable.TaskID) 
 func (s *Session) abortGeneration(ctx context.Context, task *durable.TaskContext) error {
 	snapshot := task.Task()
 	if snapshot.Phase == phaseDeferred {
-		pending, err := readDeferredModel(snapshot)
+		pending, err := decodeDeferredCheckpoint(snapshot)
 		if err != nil {
 			return err
 		}
