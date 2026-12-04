@@ -158,41 +158,22 @@ func (tx *Tx) GetTask(id TaskID) (Task, error) {
 // Wait blocks until a task has a terminal receipt or the context ends.
 // A task's failure is reported in the returned Task.
 func (r *Runtime) Wait(ctx context.Context, id TaskID) (Task, error) {
-	for {
-		changed, err := r.updates()
-		if err != nil {
-			return Task{}, err
-		}
+	return awaitChange(ctx, r, func(ctx context.Context) (Task, bool, error) {
 		task, err := r.GetTask(ctx, id)
-		if err != nil || task.Status.Terminal() {
-			return task, err
-		}
-		select {
-		case <-ctx.Done():
-			return Task{}, ctx.Err()
-		case <-changed:
-		}
-	}
+		return task, err == nil && task.Status.Terminal(), err
+	})
 }
 
 // WaitForIdle waits for all foreground work to have terminal receipts.
 // Parked and unavailable foreground tasks count as live. Run must drive the
 // scheduler separately. Canceling ctx ends only this wait.
 func (r *Runtime) WaitForIdle(ctx context.Context) error {
-	for {
-		changed, err := r.updates()
-		if err != nil {
-			return err
-		}
+	_, err := awaitChange(ctx, r, func(ctx context.Context) (struct{}, bool, error) {
 		var live bool
-		err = r.queryPublished(ctx, foregroundTasks+" SELECT EXISTS(SELECT 1 FROM foreground)").Scan(&live)
-		if err != nil || !live {
-			return err
-		}
-		if err := awaitWork(ctx, changed, time.Time{}); err != nil {
-			return err
-		}
-	}
+		err := r.queryPublished(ctx, foregroundTasks+" SELECT EXISTS(SELECT 1 FROM foreground)").Scan(&live)
+		return struct{}{}, err == nil && !live, err
+	})
+	return err
 }
 
 // TaskContext supplies the persisted input and commit surface for one phase.

@@ -107,29 +107,42 @@ func (r *Runtime) WatchCommits(after CommitSeq) (*CommitSubscription, error) {
 	return &CommitSubscription{runtime: r, after: after}, nil
 }
 
-// Next returns a committed publication, or waits for one.
-func (s *CommitSubscription) Next(ctx context.Context) (CommitPublication, error) {
+// awaitChange polls read on each runtime publication until ready is true,
+// an error occurs, or ctx ends.
+func awaitChange[T any](ctx context.Context, r *Runtime, read func(context.Context) (T, bool, error)) (T, error) {
+	var zero T
 	for {
-		changed, err := s.runtime.updates()
+		changed, err := r.updates()
 		if err != nil {
-			return CommitPublication{}, err
+			return zero, err
 		}
-		var publication CommitPublication
-		var data []byte
-		err = s.runtime.queryPublished(ctx, `SELECT seq, changes FROM commits
-			WHERE seq > ? ORDER BY seq LIMIT 1`, s.after).Scan(&publication.Seq, &data)
-		switch {
-		case err == nil:
-			if err := json.Unmarshal(data, &publication); err != nil {
-				return CommitPublication{}, err
-			}
-			s.after = publication.Seq
-			return publication, nil
-		case !errors.Is(err, sql.ErrNoRows):
-			return CommitPublication{}, err
+		value, ready, err := read(ctx)
+		if err != nil || ready {
+			return value, err
 		}
 		if err := awaitWork(ctx, changed, time.Time{}); err != nil {
-			return CommitPublication{}, err
+			return zero, err
 		}
 	}
+}
+
+// Next returns a committed publication, or waits for one.
+func (s *CommitSubscription) Next(ctx context.Context) (CommitPublication, error) {
+	return awaitChange(ctx, s.runtime, func(ctx context.Context) (CommitPublication, bool, error) {
+		var publication CommitPublication
+		var data []byte
+		err := s.runtime.queryPublished(ctx, `SELECT seq, changes FROM commits
+			WHERE seq > ? ORDER BY seq LIMIT 1`, s.after).Scan(&publication.Seq, &data)
+		if errors.Is(err, sql.ErrNoRows) {
+			return CommitPublication{}, false, nil
+		}
+		if err != nil {
+			return CommitPublication{}, false, err
+		}
+		if err := json.Unmarshal(data, &publication); err != nil {
+			return CommitPublication{}, false, err
+		}
+		s.after = publication.Seq
+		return publication, true, nil
+	})
 }

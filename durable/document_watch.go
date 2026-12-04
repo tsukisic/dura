@@ -5,7 +5,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"time"
 )
 
 // DocumentSubscription follows one incarnation from a revision cursor. It
@@ -65,19 +64,13 @@ func (r *Runtime) watchDocument(ctx context.Context, owner TaskID, def DocumentD
 // ErrDocumentRetired. A content update in the retirement commit is available
 // through historical reads and the subscription delivers only the retirement.
 func (s *DocumentSubscription) Next(ctx context.Context) (Document, error) {
-	for {
-		changed, err := s.runtime.updates()
-		if err != nil {
-			return Document{}, err
-		}
+	return awaitChange(ctx, s.runtime, func(ctx context.Context) (Document, bool, error) {
 		doc, err := s.next(ctx)
-		if !errors.Is(err, ErrNotFound) {
-			return doc, err
+		if errors.Is(err, ErrNotFound) {
+			return Document{}, false, nil
 		}
-		if err := awaitWork(ctx, changed, time.Time{}); err != nil {
-			return Document{}, err
-		}
-	}
+		return doc, true, err
+	})
 }
 
 func (s *DocumentSubscription) next(ctx context.Context) (Document, error) {

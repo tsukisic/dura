@@ -163,27 +163,21 @@ func (s *TaskGraphSubscription) Next(ctx context.Context) (TaskGraph, error) {
 	if err := ctx.Err(); err != nil {
 		return TaskGraph{}, err
 	}
-	for {
-		changed, err := s.runtime.updates()
-		if err != nil {
-			return TaskGraph{}, err
-		}
+	return awaitChange(ctx, s.runtime, func(ctx context.Context) (TaskGraph, bool, error) {
 		if s.last == nil {
 			initial := s.initial
 			s.initial = TaskGraph{}
-			return s.advance(initial), nil
+			return s.advance(initial), true, nil
 		}
 		graph, err := s.runtime.TaskGraph(ctx)
 		if err != nil {
-			return TaskGraph{}, err
+			return TaskGraph{}, false, err
 		}
 		if !reflect.DeepEqual(s.last.Tasks, graph.Tasks) {
-			return s.advance(graph), nil
+			return s.advance(graph), true, nil
 		}
-		if err := awaitWork(ctx, changed, time.Time{}); err != nil {
-			return TaskGraph{}, err
-		}
-	}
+		return TaskGraph{}, false, nil
+	})
 }
 
 func (s *TaskGraphSubscription) advance(graph TaskGraph) TaskGraph {
