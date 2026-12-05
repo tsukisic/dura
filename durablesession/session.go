@@ -55,12 +55,13 @@ type Session struct {
 	active              *operation
 	closed              bool
 
-	listeners    []*listener
-	emitMu       sync.Mutex
-	transcriptMu sync.Mutex
-	notify       notifyDispatcher
-	closeOnce    sync.Once
-	closeErr     error
+	listeners       []*listener
+	emitMu          sync.Mutex
+	transcriptMu    sync.Mutex
+	turnAdmissionMu sync.Mutex
+	notify          notifyDispatcher
+	closeOnce       sync.Once
+	closeErr        error
 }
 
 type operation struct {
@@ -359,6 +360,24 @@ func (s *Session) Busy() bool {
 	return s.active != nil
 }
 
+// HasActiveOrParkedGeneration reports whether a turn is currently running or
+// parked waiting on a durable checkpoint/tool signal.
+func (s *Session) HasActiveOrParkedGeneration() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.active != nil || s.pending != 0 || s.pin != nil
+}
+
+// WithTurnAdmissionLock serializes execution-mode switches against turn
+// admission (Prompt, PromptMessage, PromptWithKey, Resume). While fn runs, no
+// new turn can pass admission; activeOrParked reports whether a turn is already
+// active or parked.
+func (s *Session) WithTurnAdmissionLock(fn func(activeOrParked bool) error) error {
+	s.turnAdmissionMu.Lock()
+	defer s.turnAdmissionMu.Unlock()
+	return fn(s.HasActiveOrParkedGeneration())
+}
+
 func (s *Session) Messages() []agent.Message {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -444,6 +463,8 @@ func (s *Session) PromptMessage(ctx context.Context, message agent.Message) erro
 func (s *Session) Resume(ctx context.Context) error { return s.run(ctx, nil) }
 
 func (s *Session) begin(ctx context.Context, requiresIdle bool) (*operation, durable.TaskID, error) {
+	s.turnAdmissionMu.Lock()
+	defer s.turnAdmissionMu.Unlock()
 	s.transcriptMu.Lock()
 	defer s.transcriptMu.Unlock()
 	s.mu.Lock()

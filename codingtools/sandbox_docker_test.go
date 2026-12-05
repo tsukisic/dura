@@ -1,0 +1,465 @@
+package codingtools
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// TestDockerHelperProcess acts as a deterministic fake `docker` CLI binary
+// invoked via DockerRunnerOptions.ExecCmd.
+func TestDockerHelperProcess(t *testing.T) {
+	if os.Getenv("GOPI_FAKE_DOCKER_HELPER") != "1" {
+		return
+	}
+	stateDir := os.Getenv("GOPI_FAKE_DOCKER_STATE")
+	args := os.Args
+	sep := slices.Index(args, "--")
+	if sep < 0 || sep+1 >= len(args) {
+		os.Exit(2)
+	}
+	dockerArgs := args[sep+1:]
+	if len(dockerArgs) == 0 {
+		os.Exit(2)
+	}
+
+	// Append invocation log for assertions.
+	logLine, _ := json.Marshal(dockerArgs)
+	f, err := os.OpenFile(filepath.Join(stateDir, "calls.jsonl"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err == nil {
+		_, _ = f.Write(append(logLine, '\n'))
+		_ = f.Close()
+	}
+
+	switch dockerArgs[0] {
+	case "image":
+		// docker image inspect --format {{.Id}} <image>
+		if len(dockerArgs) >= 5 && dockerArgs[1] == "inspect" {
+			digest := os.Getenv("GOPI_FAKE_DOCKER_DIGEST")
+			if digest == "" {
+				digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+			}
+			fmt.Println(digest)
+			os.Exit(0)
+		}
+		os.Exit(1)
+
+	case "run":
+		// Emit deterministic unique container ID per launch.
+		counterFile := filepath.Join(stateDir, "run_count")
+		raw, _ := os.ReadFile(counterFile)
+		n, _ := strconv.Atoi(strings.TrimSpace(string(raw)))
+		n++
+		_ = os.WriteFile(counterFile, []byte(strconv.Itoa(n)), 0o600)
+		fmt.Printf("fake-cid-%d\n", n)
+		os.Exit(0)
+
+	case "exec":
+		// Case 1: post-return descendant reap call: docker exec <cid> /bin/sh -c <reapScript>
+		if len(dockerArgs) >= 5 && dockerArgs[2] == "/bin/sh" && dockerArgs[3] == "-c" {
+			if os.Getenv("GOPI_FAKE_DOCKER_REAP_FAIL") == "1" {
+				fmt.Fprintln(os.Stderr, "simulated reap failure")
+				os.Exit(1)
+			}
+			killTrackedFakeChildren(stateDir)
+			os.Exit(0)
+		}
+		// Case 2: normal command: docker exec -w <containerCWD> <cid> /bin/bash -c <command>
+		if len(dockerArgs) >= 7 && dockerArgs[1] == "-w" && dockerArgs[4] == "/bin/bash" {
+			hostRoot := os.Getenv("GOPI_FAKE_DOCKER_HOST_ROOT")
+			containerCWD := dockerArgs[2]
+			command := dockerArgs[6]
+			workDir := hostRoot
+			if containerCWD != "/workspace" && strings.HasPrefix(containerCWD, "/workspace/") {
+				workDir = filepath.Join(hostRoot, filepath.FromSlash(strings.TrimPrefix(containerCWD, "/workspace/")))
+			}
+			// Run inside a dedicated process group and record its PGID so reap/kill terminates
+			// all background descendants just like container PID-namespace reaping!
+			cmd := exec.Command("/bin/bash", "-c", command)
+			cmd.Dir = workDir
+			cmd.Stdout = os.Stdout
+			cmd.Stderr = os.Stderr
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			if err := cmd.Start(); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			pgidFile := filepath.Join(stateDir, "pgids.txt")
+			pf, err := os.OpenFile(pgidFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+			if err == nil {
+				_, _ = fmt.Fprintf(pf, "%d\n", cmd.Process.Pid)
+				_ = pf.Close()
+			}
+			if err := cmd.Wait(); err != nil {
+				var ee *exec.ExitError
+				if errors.As(err, &ee) {
+					os.Exit(ee.ExitCode())
+				}
+				os.Exit(1)
+			}
+			os.Exit(0)
+		}
+		os.Exit(1)
+
+	case "kill", "wait", "rm":
+		killTrackedFakeChildren(stateDir)
+		os.Exit(0)
+
+	case "ps":
+		psOut, _ := os.ReadFile(filepath.Join(stateDir, "ps.txt"))
+		fmt.Print(string(psOut))
+		os.Exit(0)
+
+	default:
+		os.Exit(1)
+	}
+}
+
+func killTrackedFakeChildren(stateDir string) {
+	pgidFile := filepath.Join(stateDir, "pgids.txt")
+	raw, err := os.ReadFile(pgidFile)
+	if err != nil {
+		return
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		pid, err := strconv.Atoi(strings.TrimSpace(line))
+		if err == nil && pid > 0 {
+			_ = syscall.Kill(-pid, syscall.SIGKILL)
+		}
+	}
+	_ = os.Remove(pgidFile)
+}
+
+func fakeDockerExecFn(t *testing.T, stateDir, hostRoot, digest string, extraEnv ...string) func(string, ...string) *exec.Cmd {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return func(_ string, args ...string) *exec.Cmd {
+		cmdArgs := append([]string{"-test.run=^TestDockerHelperProcess$", "--"}, args...)
+		cmd := exec.Command(exe, cmdArgs...)
+		env := append(os.Environ(),
+			"GOPI_FAKE_DOCKER_HELPER=1",
+			"GOPI_FAKE_DOCKER_STATE="+stateDir,
+			"GOPI_FAKE_DOCKER_HOST_ROOT="+hostRoot,
+			"GOPI_FAKE_DOCKER_DIGEST="+digest,
+		)
+		env = append(env, extraEnv...)
+		cmd.Env = env
+		return cmd
+	}
+}
+
+func readFakeDockerCalls(t *testing.T, stateDir string) [][]string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(stateDir, "calls.jsonl"))
+	if err != nil {
+		return nil
+	}
+	var calls [][]string
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if line == "" {
+			continue
+		}
+		var args []string
+		if err := json.Unmarshal([]byte(line), &args); err != nil {
+			t.Fatal(err)
+		}
+		calls = append(calls, args)
+	}
+	return calls
+}
+
+func TestDockerSandboxScenarioAAndFullLifecycle(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	canonRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateDir := t.TempDir()
+	const immutableDigest = "sha256:abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890"
+	execFn := fakeDockerExecFn(t, stateDir, canonRoot, immutableDigest)
+
+	// Scenario A: Missing .env inside writable root + StrictMissingDenyWrite: true
+	// MUST fail closed with ErrSandboxPolicyUnenforceable with 0 host mutations and 0 docker run calls!
+	policyA := DefaultSandboxPolicy(canonRoot)
+	policyA.DockerImageRef = "golang:1.27-alpine"
+	normA, err := NormalizeSandboxPolicy(policyA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewDockerSandboxRunner(ctx, normA, DockerRunnerOptions{
+		Image:      "golang:1.27-alpine",
+		InstanceID: "inst-a",
+		SessionID:  "sess-a",
+		ExecCmd:    execFn,
+	}); !errors.Is(err, ErrSandboxPolicyUnenforceable) {
+		t.Fatalf("Scenario A: expected ErrSandboxPolicyUnenforceable, got %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(canonRoot, ".env")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("Scenario A mutated host workspace: %v", statErr)
+	}
+	for _, call := range readFakeDockerCalls(t, stateDir) {
+		if len(call) > 0 && call[0] == "run" {
+			t.Fatalf("Scenario A must not invoke docker run: %v", call)
+		}
+	}
+
+	// Scenario B + Full Lifecycle: create expressible workspace targets + subdir.
+	stateDirB := t.TempDir()
+	execFnB := fakeDockerExecFn(t, stateDirB, canonRoot, immutableDigest)
+	if err := os.MkdirAll(filepath.Join(canonRoot, ".git", "hooks"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(canonRoot, ".gopi"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(canonRoot, ".env"), []byte("K=V\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(canonRoot, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	protDir := filepath.Join(canonRoot, "prot_dir")
+	protFile := filepath.Join(canonRoot, "prot_file")
+	if err := os.MkdirAll(protDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(protFile, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	policyB := SandboxPolicy{
+		Root:                   canonRoot,
+		WritableRoots:          []string{canonRoot, os.TempDir()},
+		DenyWrite:              []string{filepath.Join(canonRoot, ".env"), filepath.Join(canonRoot, ".gopi"), filepath.Join(canonRoot, ".git", "hooks")},
+		ProtectedPaths:         []string{protDir, protFile},
+		AllowNetwork:           false,
+		StrictMissingDenyWrite: true,
+		DockerImageRef:         "golang:1.27-alpine",
+	}
+	normB, err := NormalizeSandboxPolicy(policyB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner, err := NewDockerSandboxRunner(ctx, normB, DockerRunnerOptions{
+		Image:      "golang:1.27-alpine",
+		InstanceID: "inst-b",
+		SessionID:  "sess-b",
+		PID:        os.Getpid(),
+		ExecCmd:    execFnB,
+	})
+	if err != nil {
+		t.Fatalf("NewDockerSandboxRunner: %v", err)
+	}
+
+	// Immutable digest pinned into Policy() and backend Version().
+	if runner.Policy().DockerImageRef != immutableDigest {
+		t.Fatalf("DockerImageRef = %q, want %q", runner.Policy().DockerImageRef, immutableDigest)
+	}
+	backend, err := NewRestrictedHostBackendWithSandbox(canonRoot, false, runner, policyB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(backend.Version(), runner.Policy().PolicyHash()) {
+		t.Fatalf("backend Version %q missing immutable-digest PolicyHash %q", backend.Version(), runner.Policy().PolicyHash())
+	}
+
+	// 1. Subdir CWD mapping + normal return with background descendant writer reaped!
+	//    `sleep 2 && echo leaked > leak &` closes stdout/stderr so bash returns immediately,
+	//    then post-return reap must kill the background writer so `leak` NEVER appears
+	//    (2s margin ensures determinism even when the fake docker binary starts under -race).
+	res, err := runner.Run(ctx, filepath.Join(canonRoot, "sub"), `(sleep 2 && echo leaked > leak) >/dev/null 2>&1 & echo done`, 5*time.Second, nil)
+	if err != nil || res.ExitCode != 0 || !strings.Contains(res.Output, "done") {
+		t.Fatalf("Run with background child: res=%+v err=%v", res, err)
+	}
+	time.Sleep(2200 * time.Millisecond)
+	if _, statErr := os.Stat(filepath.Join(canonRoot, "sub", "leak")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("background descendant writer was NOT reaped before return (leak file exists!)")
+	}
+	firstCID := runner.ContainerID()
+	if firstCID != "fake-cid-1" {
+		t.Fatalf("first ContainerID = %q, want fake-cid-1", firstCID)
+	}
+
+	// Verify exact docker run flags & mounts & /workspace/sub mapping.
+	calls := readFakeDockerCalls(t, stateDirB)
+	var runCall, execCall []string
+	for _, c := range calls {
+		if len(c) > 0 && c[0] == "run" && runCall == nil {
+			runCall = c
+		}
+		if len(c) > 3 && c[0] == "exec" && c[1] == "-w" && execCall == nil {
+			execCall = c
+		}
+	}
+	if runCall == nil {
+		t.Fatal("missing docker run call")
+	}
+	runJoined := strings.Join(runCall, " ")
+	for _, want := range []string{
+		"--init",
+		"--read-only",
+		"--tmpfs /tmp:rw,nosuid,size=512m",
+		"--cap-drop=ALL",
+		"--security-opt=no-new-privileges:true",
+		"--pids-limit=256",
+		"--memory=2g",
+		"--cpus=2",
+		"--network=none",
+		"-v " + canonRoot + ":/workspace:rw",
+		"-v " + filepath.Join(canonRoot, ".env") + ":/workspace/.env:ro",
+		"--mount type=tmpfs,destination=/workspace/prot_dir,readonly,tmpfs-size=0",
+		"-v /dev/null:/workspace/prot_file:ro",
+		"--label dura.managed=true",
+		"--label dura.instance=inst-b",
+		"--label dura.session=sess-b",
+		immutableDigest,
+		"sleep infinity",
+	} {
+		if !strings.Contains(runJoined, want) {
+			t.Errorf("docker run missing %q\nfull: %s", want, runJoined)
+		}
+	}
+	if execCall == nil || execCall[2] != "/workspace/sub" {
+		t.Fatalf("expected docker exec -w /workspace/sub, got %v", execCall)
+	}
+
+	// 2. Cancellation destroys container (kill + wait + rm -f), stops writers, and next Run rebuilds lazily!
+	cancelCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	defer cancel()
+	cRes, err := runner.Run(cancelCtx, canonRoot, `(sleep 2 && echo x > canceled_leak) >/dev/null 2>&1; sleep 5`, 0, nil)
+	if err != nil || cRes.Interrupted == nil {
+		t.Fatalf("expected interrupted result on cancel, res=%+v err=%v", cRes, err)
+	}
+	if runner.ContainerID() != "" {
+		t.Fatalf("container should be destroyed after cancel, cid=%q", runner.ContainerID())
+	}
+	time.Sleep(2200 * time.Millisecond)
+	if _, statErr := os.Stat(filepath.Join(canonRoot, "canceled_leak")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatal("canceled container still wrote canceled_leak!")
+	}
+
+	// Next Run lazily creates fake-cid-2.
+	res2, err := runner.Run(ctx, canonRoot, "echo rebuilt", 5*time.Second, nil)
+	if err != nil || res2.ExitCode != 0 || !strings.Contains(res2.Output, "rebuilt") {
+		t.Fatalf("lazy rebuild Run failed: res=%+v err=%v", res2, err)
+	}
+	if runner.ContainerID() != "fake-cid-2" {
+		t.Fatalf("expected lazily rebuilt ContainerID fake-cid-2, got %q", runner.ContainerID())
+	}
+
+	// 3. Close executes kill + wait + rm -f confirming stopped.
+	if err := runner.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	allCalls := readFakeDockerCalls(t, stateDirB)
+	var sawKill, sawWait, sawRM bool
+	for _, c := range allCalls {
+		if len(c) >= 2 && c[len(c)-1] == "fake-cid-2" {
+			switch c[0] {
+			case "kill":
+				sawKill = true
+			case "wait":
+				sawWait = true
+			case "rm":
+				sawRM = true
+			}
+		}
+	}
+	if !sawKill || !sawWait || !sawRM {
+		t.Fatalf("Close did not execute kill+wait+rm on fake-cid-2: kill=%v wait=%v rm=%v", sawKill, sawWait, sawRM)
+	}
+}
+
+func TestDockerInFlightOrphanCleanupProtection(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	canonRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateDir := t.TempDir()
+	const digest = "sha256:9999999999999999999999999999999999999999999999999999999999999999"
+	execFn := fakeDockerExecFn(t, stateDir, canonRoot, digest)
+
+	policy := SandboxPolicy{
+		Root:                   canonRoot,
+		WritableRoots:          []string{canonRoot},
+		StrictMissingDenyWrite: false,
+		DockerImageRef:         "alpine:3",
+	}
+	norm, err := NormalizeSandboxPolicy(policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var reaped []string
+	var cleanupErr error
+	var inFlightName string
+
+	runner, err := NewDockerSandboxRunner(ctx, norm, DockerRunnerOptions{
+		Image:      "alpine:3",
+		InstanceID: "inst-live",
+		SessionID:  "sess-1",
+		PID:        os.Getpid(),
+		ExecCmd:    execFn,
+		TestHookBeforeDockerRun: func(detName string) {
+			inFlightName = detName
+			// Populate fake `docker ps -a` output containing:
+			// 1. detName (in-flight creating!) -> MUST NOT be reaped
+			// 2. stale-same-inst (same instance, not tracked) -> MUST be reaped
+			// 3. dead-other-pid (other instance, dead PID 999999) -> MUST be reaped
+			// 4. alive-other-pid (other instance, live PID 12345) -> MUST NOT be reaped
+			psLines := strings.Join([]string{
+				"cid-inflight\t" + detName + "\tinst-live\t" + strconv.Itoa(os.Getpid()),
+				"cid-stale\tstale-same-inst\tinst-live\t" + strconv.Itoa(os.Getpid()),
+				"cid-dead\tdead-other-pid\tinst-old\t999999",
+				"cid-alive\talive-other-pid\tinst-other\t12345",
+			}, "\n") + "\n"
+			_ = os.WriteFile(filepath.Join(stateDir, "ps.txt"), []byte(psLines), 0o600)
+
+			reaped, cleanupErr = CleanupOrphanContainers(ctx, "inst-live", DockerCleanupOptions{
+				ExecCmd: execFn,
+				IsPIDDead: func(pid int) bool {
+					return pid == 999999
+				},
+			})
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewDockerSandboxRunner: %v", err)
+	}
+	defer runner.Close()
+
+	if _, err := runner.Run(ctx, canonRoot, "echo hi", 5*time.Second, nil); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if cleanupErr != nil {
+		t.Fatalf("CleanupOrphanContainers error: %v", cleanupErr)
+	}
+	if inFlightName == "" {
+		t.Fatal("TestHookBeforeDockerRun did not fire")
+	}
+	if slices.Contains(reaped, inFlightName) {
+		t.Fatalf("CleanupOrphanContainers reaped in-flight container %q! reaped=%v", inFlightName, reaped)
+	}
+	if slices.Contains(reaped, "alive-other-pid") {
+		t.Fatalf("CleanupOrphanContainers reaped live-PID container from other instance! reaped=%v", reaped)
+	}
+	if !slices.Contains(reaped, "stale-same-inst") || !slices.Contains(reaped, "dead-other-pid") {
+		t.Fatalf("expected stale-same-inst and dead-other-pid to be reaped, got %v", reaped)
+	}
+}

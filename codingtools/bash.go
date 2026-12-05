@@ -135,6 +135,10 @@ func runBashOutput(ctx context.Context, cwd, command string, output bashOutput) 
 	}
 	cmd := exec.Command("bash", "-c", command)
 	cmd.Dir = cwd
+	return runExecOutput(ctx, cmd, output)
+}
+
+func runExecOutput(ctx context.Context, cmd *exec.Cmd, output bashOutput) (bashOutput, processResult, error) {
 	result, err := runProcess(ctx, cmd, func(reader io.Reader) error {
 		_, err := io.Copy(&output, reader)
 		return err
@@ -143,6 +147,37 @@ func runBashOutput(ctx context.Context, cwd, command string, output bashOutput) 
 		return bashOutput{}, processResult{}, err
 	}
 	return output, result, output.finish()
+}
+
+// runExecCmd executes an *exec.Cmd using the shared process-group timeout/kill,
+// 50KB/2000-line tail truncation, and temp-file output spooling pipeline.
+func runExecCmd(ctx context.Context, cmd *exec.Cmd, timeout time.Duration, update func(string)) (CommandResult, error) {
+	started := time.Now()
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeoutCause(ctx, timeout, errBashTimeout)
+		defer cancel()
+	}
+	output, proc, err := runExecOutput(ctx, cmd, bashOutput{update: update})
+	if err != nil {
+		return CommandResult{}, err
+	}
+	tail, notice := output.tailResult()
+	res := CommandResult{
+		Output:      tail + notice,
+		Elapsed:     time.Since(started),
+		Interrupted: proc.interrupted,
+	}
+	if proc.interrupted != nil {
+		res.TimedOut = errors.Is(context.Cause(ctx), errBashTimeout)
+		res.Canceled = !res.TimedOut
+		return res, nil
+	}
+	if proc.outputErr != nil {
+		return res, proc.outputErr
+	}
+	res.ExitCode = exitCode(proc.waitErr)
+	return res, nil
 }
 
 var errBashTimeout = errors.New("bash tool timeout")

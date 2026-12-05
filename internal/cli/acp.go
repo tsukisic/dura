@@ -663,6 +663,8 @@ func (s *cliACPSession) Snapshot() acp.SessionSnapshot {
 		CurrentModeID: curMode,
 		AvailableModes: []acp.SessionMode{
 			{ID: string(execModeHost), Name: "Host", Description: "Full tool access within workspace"},
+			{ID: string(execModeSandbox), Name: "Sandbox", Description: "OS-sandboxed execution within workspace"},
+			{ID: string(execModeContainer), Name: "Container", Description: "Docker container-isolated execution"},
 			{ID: string(execModeReadOnly), Name: "Read-only", Description: "Restricted read-only workspace tools"},
 		},
 	}
@@ -719,6 +721,8 @@ func (s *cliACPSession) Snapshot() acp.SessionSnapshot {
 		CurrentValue: curMode,
 		Options: []acp.SessionConfigSelectOption{
 			{Value: string(execModeHost), Name: "Host", Description: "Full tool access within workspace"},
+			{Value: string(execModeSandbox), Name: "Sandbox", Description: "OS-sandboxed execution within workspace"},
+			{Value: string(execModeContainer), Name: "Container", Description: "Docker container-isolated execution"},
 			{Value: string(execModeReadOnly), Name: "Read-only", Description: "Restricted read-only workspace tools"},
 		},
 	})

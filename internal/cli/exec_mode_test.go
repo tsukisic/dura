@@ -156,9 +156,15 @@ func TestModeHotSwitchHostContainedJournalReadOnlyAndTrace(t *testing.T) {
 		t.Fatalf("readonly mode missing expected read/subagent tools: %+v", roSet)
 	}
 
-	// Removed sandbox mode must be rejected cleanly.
-	if _, err := commands.Run(ctx, "mode", "sandbox"); err == nil {
-		t.Fatal("expected /mode sandbox to fail after removing Docker sandbox layer")
+	// Switching to sandbox mode succeeds and updates status badge.
+	out, err = commands.Run(ctx, "mode", "sandbox")
+	if err != nil || !strings.Contains(out, "mode=sandbox") || commands.StatusBadge() != "[sandbox]" {
+		t.Fatalf("/mode sandbox: out=%q badge=%q err=%v", out, commands.StatusBadge(), err)
+	}
+
+	// Unknown mode must be rejected cleanly.
+	if _, err := commands.Run(ctx, "mode", "nonexistent"); err == nil {
+		t.Fatal("expected /mode nonexistent to fail")
 	}
 
 	// Switching back to host succeeds cleanly.

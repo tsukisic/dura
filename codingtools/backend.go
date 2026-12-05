@@ -61,8 +61,11 @@ type Backend interface {
 
 // RestrictedHostBackend confines all filesystem and shell operations inside a single root directory.
 type RestrictedHostBackend struct {
-	root     string
-	readOnly bool
+	root      string
+	readOnly  bool
+	runner    CommandRunner
+	policy    *NormalizedSandboxPolicy
+	openProbe func(path string)
 }
 
 // NewRestrictedHostBackend creates a host backend strictly confined to root.
@@ -85,13 +88,117 @@ func NewRestrictedHostBackend(root string, readOnly bool) (*RestrictedHostBacken
 	return &RestrictedHostBackend{root: resolved, readOnly: readOnly}, nil
 }
 
+// NewRestrictedHostBackendWithSandbox creates a workspace backend that enforces
+// policy across all file tools, pure-Go pre-open search, filejournal recovery,
+// and shell execution via runner.
+func NewRestrictedHostBackendWithSandbox(root string, readOnly bool, runner CommandRunner, policy SandboxPolicy) (*RestrictedHostBackend, error) {
+	if strings.TrimSpace(policy.Root) == "" {
+		policy.Root = root
+	}
+	norm, err := NormalizeSandboxPolicy(policy)
+	if err != nil {
+		return nil, err
+	}
+	if runner != nil {
+		if rp, ok := runner.(interface{ Policy() NormalizedSandboxPolicy }); ok {
+			norm = rp.Policy()
+		}
+	}
+	if strings.TrimSpace(root) != "" {
+		abs, err := filepath.Abs(root)
+		if err != nil {
+			return nil, err
+		}
+		resolved, err := filepath.EvalSymlinks(abs)
+		if err != nil {
+			return nil, err
+		}
+		if filepath.Clean(resolved) != norm.Root {
+			return nil, fmt.Errorf("codingtools: sandbox root %q does not match backend root %q", norm.Root, resolved)
+		}
+	}
+	if !readOnly && runner == nil {
+		return nil, fmt.Errorf("%w: sandbox runner is required for writable sandbox backend", ErrSandboxUnavailable)
+	}
+	return &RestrictedHostBackend{
+		root:     norm.Root,
+		readOnly: readOnly,
+		runner:   runner,
+		policy:   &norm,
+	}, nil
+}
+
 func (b *RestrictedHostBackend) Root() string   { return b.root }
 func (b *RestrictedHostBackend) ReadOnly() bool { return b.readOnly }
 func (b *RestrictedHostBackend) Version() string {
+	if b.policy != nil {
+		kind := "ro"
+		if b.runner != nil {
+			kind = b.runner.Kind()
+		}
+		return "2/sandbox-" + kind + "/" + b.policy.PolicyHash() + "/" + b.root
+	}
 	if b.readOnly {
 		return "2/restricted-ro/" + b.root
 	}
 	return "2/restricted-rw/" + b.root
+}
+
+// SandboxPolicy returns a copy of the active normalized sandbox policy, or nil.
+func (b *RestrictedHostBackend) SandboxPolicy() *NormalizedSandboxPolicy {
+	if b == nil || b.policy == nil {
+		return nil
+	}
+	cp := *b.policy
+	return &cp
+}
+
+// SetOpenProbe installs an observability hook called immediately before any
+// os.Open or os.ReadDir in the pure-Go sandbox search walker.
+func (b *RestrictedHostBackend) SetOpenProbe(fn func(path string)) {
+	if b != nil {
+		b.openProbe = fn
+	}
+}
+
+// SearchOpenProbe returns the installed pure-Go search open probe, if any.
+func (b *RestrictedHostBackend) SearchOpenProbe() func(path string) {
+	if b == nil {
+		return nil
+	}
+	return b.openProbe
+}
+
+// ResolveAuthorizedTarget validates rawPath against confinement and the active
+// SandboxPolicy, returning the canonical absolute path inside b.root.
+func (b *RestrictedHostBackend) ResolveAuthorizedTarget(rawPath string, write bool) (string, error) {
+	if b.policy != nil {
+		return b.policy.ResolveAuthorizedTarget(rawPath, write)
+	}
+	rel, err := ConfineRelativePath(b.root, rawPath)
+	if err != nil {
+		return "", err
+	}
+	if rel == "." {
+		return b.root, nil
+	}
+	return filepath.Join(b.root, rel), nil
+}
+
+// ResolveAuthorizedWriteTarget matches filejournal.Journal.SetTargetValidator.
+func (b *RestrictedHostBackend) ResolveAuthorizedWriteTarget(rawPath string) (string, error) {
+	if b.readOnly {
+		return "", errors.New("workspace is read-only")
+	}
+	return b.ResolveAuthorizedTarget(rawPath, true)
+}
+
+// Close releases any underlying CommandRunner resources (e.g. Docker container).
+func (b *RestrictedHostBackend) Close() error {
+	if b == nil || b.runner == nil {
+		return nil
+	}
+	return b.runner.Close()
 }
 
 // ConfineRelativePath validates that rawPath stays strictly within root without ~,
@@ -218,12 +325,30 @@ func resolveConfinedPath(resolvedRoot, full string, depth int) (string, error) {
 }
 
 func (b *RestrictedHostBackend) openConfined(ctx context.Context, relPath string) (*os.Root, string, error) {
+	return b.openConfinedAuth(ctx, relPath, false)
+}
+
+func (b *RestrictedHostBackend) openConfinedAuth(ctx context.Context, relPath string, write bool) (*os.Root, string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, "", err
 	}
-	rel, err := ConfineRelativePath(b.root, relPath)
-	if err != nil {
-		return nil, "", err
+	var rel string
+	if b.policy != nil {
+		canonAbs, err := b.policy.ResolveAuthorizedTarget(relPath, write)
+		if err != nil {
+			return nil, "", err
+		}
+		r, err := filepath.Rel(b.root, canonAbs)
+		if err != nil || r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) || filepath.IsAbs(r) {
+			return nil, "", fmt.Errorf("path %q escapes workspace root", relPath)
+		}
+		rel = filepath.Clean(r)
+	} else {
+		var err error
+		rel, err = ConfineRelativePath(b.root, relPath)
+		if err != nil {
+			return nil, "", err
+		}
 	}
 	root, err := os.OpenRoot(b.root)
 	if err != nil {
@@ -233,7 +358,7 @@ func (b *RestrictedHostBackend) openConfined(ctx context.Context, relPath string
 }
 
 func (b *RestrictedHostBackend) ReadFile(ctx context.Context, relPath string) ([]byte, error) {
-	root, rel, err := b.openConfined(ctx, relPath)
+	root, rel, err := b.openConfinedAuth(ctx, relPath, false)
 	if err != nil {
 		return nil, err
 	}
@@ -260,7 +385,7 @@ func (b *RestrictedHostBackend) WriteFile(ctx context.Context, relPath string, d
 	if b.readOnly {
 		return errors.New("workspace is read-only")
 	}
-	root, rel, err := b.openConfined(ctx, relPath)
+	root, rel, err := b.openConfinedAuth(ctx, relPath, true)
 	if err != nil {
 		return err
 	}
@@ -283,7 +408,7 @@ func (b *RestrictedHostBackend) WriteFile(ctx context.Context, relPath string, d
 }
 
 func (b *RestrictedHostBackend) Stat(ctx context.Context, relPath string) (os.FileInfo, error) {
-	root, rel, err := b.openConfined(ctx, relPath)
+	root, rel, err := b.openConfinedAuth(ctx, relPath, false)
 	if err != nil {
 		return nil, err
 	}
@@ -292,7 +417,7 @@ func (b *RestrictedHostBackend) Stat(ctx context.Context, relPath string) (os.Fi
 }
 
 func (b *RestrictedHostBackend) ReadDir(ctx context.Context, relPath string) ([]os.DirEntry, error) {
-	root, rel, err := b.openConfined(ctx, relPath)
+	root, rel, err := b.openConfinedAuth(ctx, relPath, false)
 	if err != nil {
 		return nil, err
 	}
@@ -302,12 +427,39 @@ func (b *RestrictedHostBackend) ReadDir(ctx context.Context, relPath string) ([]
 		return nil, err
 	}
 	defer f.Close()
-	return f.ReadDir(-1)
+	entries, err := f.ReadDir(-1)
+	if err != nil {
+		return nil, err
+	}
+	if b.policy == nil {
+		return entries, nil
+	}
+	dirAbs := b.root
+	if rel != "." {
+		dirAbs = filepath.Join(b.root, rel)
+	}
+	filtered := make([]os.DirEntry, 0, len(entries))
+	for _, entry := range entries {
+		childAbs := filepath.Join(dirAbs, entry.Name())
+		if err := b.policy.CheckRead(childAbs); err != nil {
+			continue
+		}
+		if entry.Type()&os.ModeSymlink != 0 {
+			if _, err := b.policy.ResolveAuthorizedTarget(childAbs, false); err != nil {
+				continue
+			}
+		}
+		filtered = append(filtered, entry)
+	}
+	return filtered, nil
 }
 
 func (b *RestrictedHostBackend) RunCommand(ctx context.Context, command string, timeout time.Duration, update func(string)) (CommandResult, error) {
 	if b.readOnly {
 		return CommandResult{}, errors.New("workspace is read-only")
+	}
+	if b.runner != nil {
+		return b.runner.Run(ctx, b.root, command, timeout, update)
 	}
 	started := time.Now()
 	if timeout > 0 {
@@ -510,13 +662,37 @@ func confineSearchPath(ctx context.Context, b Backend, rawPath string) (string, 
 	return filepath.Join(b.Root(), rel), nil
 }
 
+type sandboxPolicyProvider interface {
+	SandboxPolicy() *NormalizedSandboxPolicy
+}
+
+type openProbeProvider interface {
+	SearchOpenProbe() func(path string)
+}
+
+func backendSandboxPolicy(b Backend) (*NormalizedSandboxPolicy, func(string)) {
+	var policy *NormalizedSandboxPolicy
+	if sp, ok := b.(sandboxPolicyProvider); ok {
+		policy = sp.SandboxPolicy()
+	}
+	var probe func(string)
+	if op, ok := b.(openProbeProvider); ok {
+		probe = op.SearchOpenProbe()
+	}
+	return policy, probe
+}
+
 func backendFind(ctx context.Context, b Backend, raw json.RawMessage) ([]agent.Block, error) {
 	var args searchArgs
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return nil, err
 	}
-	if _, err := requireString(args.Pattern, "pattern"); err != nil {
+	pattern, err := requireString(args.Pattern, "pattern")
+	if err != nil {
 		return nil, err
+	}
+	if policy, probe := backendSandboxPolicy(b); policy != nil {
+		return sandboxFind(ctx, *policy, probe, args.Path, trimDotSlash(pattern), resultLimit(args.Limit, 1000))
 	}
 	confined, err := confineSearchPath(ctx, b, args.Path)
 	if err != nil {
@@ -539,8 +715,12 @@ func backendGrep(ctx context.Context, b Backend, raw json.RawMessage) ([]agent.B
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return nil, err
 	}
-	if _, err := requireString(args.Pattern, "pattern"); err != nil {
+	pattern, err := requireString(args.Pattern, "pattern")
+	if err != nil {
 		return nil, err
+	}
+	if policy, probe := backendSandboxPolicy(b); policy != nil {
+		return sandboxGrep(ctx, *policy, probe, args.Path, pattern, args.Glob, args.IgnoreCase, args.Literal, max(0, boundedCount(args.Context)), resultLimit(args.Limit, 100))
 	}
 	confined, err := confineSearchPath(ctx, b, args.Path)
 	if err != nil {

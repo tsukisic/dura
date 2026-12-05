@@ -2,6 +2,7 @@ package codingtools
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode/utf16"
@@ -511,4 +513,302 @@ func (e *errorOutput) commandError(name string, err error) error {
 		return errors.New(message)
 	}
 	return fmt.Errorf("%s: %w", name, err)
+}
+
+var errStopSandboxWalk = errors.New("stop sandbox walk")
+
+// walkSandboxReadable traverses dir purely in Go, invoking policy.CheckRead
+// BEFORE every os.ReadDir or child visit so DenyRead and ProtectedPaths entries
+// and descendants are never opened.
+func walkSandboxReadable(
+	ctx context.Context,
+	dir string,
+	policy NormalizedSandboxPolicy,
+	openProbe func(path string),
+	visit func(absPath string, entry fs.DirEntry, isDir bool) error,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := policy.CheckRead(dir); err != nil {
+		return nil
+	}
+	if openProbe != nil {
+		openProbe(dir)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	sortDirEntries(entries)
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		child := filepath.Join(dir, entry.Name())
+		isSymlink := entry.Type()&os.ModeSymlink != 0
+		isDir := entry.IsDir()
+		if isSymlink {
+			canonTarget, err := policy.ResolveAuthorizedTarget(child, false)
+			if err != nil {
+				continue
+			}
+			// Do not follow directory symlinks into recursive cycles, only check file targets.
+			if st, statErr := os.Stat(canonTarget); statErr == nil && st.IsDir() {
+				continue
+			}
+			isDir = false
+		}
+		if err := policy.CheckRead(child); err != nil {
+			continue
+		}
+		if err := visit(child, entry, isDir); err != nil {
+			if errors.Is(err, filepath.SkipDir) {
+				continue
+			}
+			return err
+		}
+		if isDir {
+			if err := walkSandboxReadable(ctx, child, policy, openProbe, visit); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// sandboxFind performs a pure-Go glob search enforcing policy.CheckRead prior
+// to opening any directory (never invoking external fd/fdfind).
+func sandboxFind(
+	ctx context.Context,
+	policy NormalizedSandboxPolicy,
+	openProbe func(path string),
+	rawPath, pattern string,
+	limit int,
+) ([]agent.Block, error) {
+	searchRoot, err := policy.ResolveAuthorizedTarget(rawPath, false)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(searchRoot)
+	if err != nil {
+		return nil, searchPathError(searchRoot, err)
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("Not a directory: %s", searchRoot)
+	}
+
+	fullPath := strings.ContainsRune(pattern, '/')
+	ignoreCase := pattern == strings.ToLower(pattern)
+	matchPattern := pattern
+	if ignoreCase {
+		matchPattern = strings.ToLower(matchPattern)
+	}
+
+	var output headOutput
+	count := 0
+	err = walkSandboxReadable(ctx, searchRoot, policy, openProbe, func(absPath string, entry fs.DirEntry, isDir bool) error {
+		rel, relErr := filepath.Rel(searchRoot, absPath)
+		if relErr != nil || rel == "." {
+			return nil
+		}
+		if isDir && entry.Name() == "objects" && filepath.Base(filepath.Dir(absPath)) == ".git" {
+			return filepath.SkipDir
+		}
+		slashRel := filepath.ToSlash(rel)
+		candidate := entry.Name()
+		if fullPath {
+			candidate = slashRel
+		}
+		if ignoreCase {
+			candidate = strings.ToLower(candidate)
+		}
+		if !globMatch(matchPattern, candidate) {
+			return nil
+		}
+		count++
+		if count > limit {
+			return errStopSandboxWalk
+		}
+		outEntry := slashRel
+		if isDir && !strings.HasSuffix(outEntry, "/") {
+			outEntry += "/"
+		}
+		output.add(outEntry, len(outEntry))
+		return nil
+	})
+	if err != nil && !errors.Is(err, errStopSandboxWalk) {
+		return nil, err
+	}
+	if count == 0 {
+		return textResult("No files found matching pattern"), nil
+	}
+	var notices []string
+	if count > limit {
+		notices = append(notices, fmt.Sprintf("%d results limit reached. Use limit=%d for more, or refine pattern", limit, limit*2))
+	}
+	return textResult(output.withNotices(notices...)), nil
+}
+
+// sandboxGrep performs a pure-Go content search enforcing policy.CheckRead
+// BEFORE opening any directory or file (never invoking external rg).
+func sandboxGrep(
+	ctx context.Context,
+	policy NormalizedSandboxPolicy,
+	openProbe func(path string),
+	rawPath, pattern, glob string,
+	ignoreCase, literal bool,
+	contextLines, limit int,
+) ([]agent.Block, error) {
+	searchRoot, err := policy.ResolveAuthorizedTarget(rawPath, false)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(searchRoot)
+	if err != nil {
+		return nil, searchPathError(searchRoot, err)
+	}
+
+	expr := pattern
+	if literal {
+		expr = regexp.QuoteMeta(expr)
+	}
+	if ignoreCase {
+		expr = "(?i)" + expr
+	}
+	re, err := regexp.Compile(expr)
+	if err != nil {
+		return nil, fmt.Errorf("invalid grep pattern %q: %w", pattern, err)
+	}
+
+	matches := grepMatches{
+		limit:     limit,
+		context:   contextLines,
+		root:      searchRoot,
+		directory: info.IsDir(),
+	}
+
+	grepFile := func(filePath string) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := policy.CheckRead(filePath); err != nil {
+			return nil
+		}
+		if openProbe != nil {
+			openProbe(filePath)
+		}
+		f, err := os.Open(filePath)
+		if err != nil {
+			return nil
+		}
+		defer f.Close()
+		data, err := io.ReadAll(f)
+		if err != nil {
+			return nil
+		}
+		probeLen := min(len(data), 8192)
+		if bytes.IndexByte(data[:probeLen], 0) >= 0 {
+			return nil
+		}
+		text := strings.ToValidUTF8(string(data), "")
+		lines := strings.Split(text, "\n")
+		if len(lines) > 0 && lines[len(lines)-1] == "" {
+			lines = lines[:len(lines)-1]
+		}
+		matchedIdx := make([]bool, len(lines))
+		anyMatch := false
+		for i, line := range lines {
+			cleanLine := strings.TrimSuffix(line, "\r")
+			if re.MatchString(cleanLine) {
+				matchedIdx[i] = true
+				anyMatch = true
+			}
+		}
+		if !anyMatch {
+			return nil
+		}
+		include := make([]bool, len(lines))
+		for i, m := range matchedIdx {
+			if !m {
+				continue
+			}
+			lo := max(0, i-contextLines)
+			hi := min(len(lines)-1, i+contextLines)
+			for j := lo; j <= hi; j++ {
+				include[j] = true
+			}
+		}
+		for i, line := range lines {
+			if !include[i] {
+				continue
+			}
+			lineNum := i + 1
+			isMatch := matchedIdx[i]
+			if matches.count < matches.limit {
+				matches.addLine(filePath, lineNum, line, isMatch)
+				if isMatch {
+					matches.count++
+					matches.lastFile = filePath
+					matches.trailingEnd = lineNum + matches.context
+				}
+				continue
+			}
+			inContext := filePath == matches.lastFile && lineNum <= matches.trailingEnd
+			if inContext {
+				matches.addLine(filePath, lineNum, line, false)
+			}
+			matches.extraMatch = matches.extraMatch || isMatch
+			if matches.extraMatch && (!inContext || lineNum == matches.trailingEnd) {
+				return errStopSandboxWalk
+			}
+		}
+		return nil
+	}
+
+	if !info.IsDir() {
+		if err := grepFile(searchRoot); err != nil && !errors.Is(err, errStopSandboxWalk) {
+			return nil, err
+		}
+		return textResult(matches.result()), nil
+	}
+
+	negateGlob := false
+	cleanGlob := ""
+	if strings.TrimSpace(glob) != "" {
+		cleanGlob = glob
+		if strings.HasPrefix(cleanGlob, "!") {
+			negateGlob = true
+			cleanGlob = cleanGlob[1:]
+		}
+		cleanGlob = trimDotSlash(cleanGlob)
+	}
+
+	err = walkSandboxReadable(ctx, searchRoot, policy, openProbe, func(absPath string, entry fs.DirEntry, isDir bool) error {
+		if isDir {
+			if entry.Name() == "objects" && filepath.Base(filepath.Dir(absPath)) == ".git" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if cleanGlob != "" {
+			rel, relErr := filepath.Rel(searchRoot, absPath)
+			if relErr != nil {
+				return nil
+			}
+			slashRel := filepath.ToSlash(rel)
+			matched := globMatch(cleanGlob, entry.Name()) || globMatch(cleanGlob, slashRel)
+			if negateGlob && matched {
+				return nil
+			}
+			if !negateGlob && !matched {
+				return nil
+			}
+		}
+		return grepFile(absPath)
+	})
+	if err != nil && !errors.Is(err, errStopSandboxWalk) {
+		return nil, err
+	}
+	return textResult(matches.result()), nil
 }

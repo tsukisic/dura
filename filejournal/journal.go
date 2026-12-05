@@ -28,10 +28,11 @@ var ErrJournalFrozen = errors.New("filejournal: journal is frozen")
 // durable ReplayContained write/edit intents can roll back partial or unreceipted
 // mutations and replay cleanly after a crash.
 type Journal struct {
-	mu             sync.Mutex
-	cwd            string
-	stateDir       string
-	validateTarget func(path string) (string, error)
+	mu                      sync.Mutex
+	cwd                     string
+	stateDir                string
+	validateTarget          func(path string) (string, error)
+	beforeRestoreParentOpen func()
 }
 
 // SetTargetValidator installs a confinement/policy validator invoked during both
@@ -271,7 +272,8 @@ func (j *Journal) restoreFile(ctx context.Context, snapID, expectedRawPath strin
 	}
 
 	target := meta.Target
-	if validator := j.targetValidator(); validator != nil {
+	validator := j.targetValidator()
+	if validator != nil {
 		validatedMeta, err := validator(meta.Target)
 		if err != nil {
 			return fmt.Errorf("filejournal: snapshot target rejected: %w", err)
@@ -294,27 +296,199 @@ func (j *Journal) restoreFile(ctx context.Context, snapID, expectedRawPath strin
 		}
 	}
 
+	if validator != nil {
+		if j.beforeRestoreParentOpen != nil {
+			j.beforeRestoreParentOpen()
+		}
+		return j.restoreUnderValidatedRoot(dir, meta, target, validator)
+	}
+
 	if !meta.Existed {
 		if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		return nil
 	}
+	data, perm, err := j.loadVerifiedPreimage(dir, meta, target)
+	if err != nil {
+		return err
+	}
+	return atomicWriteFile(target, data, perm)
+}
+
+func (j *Journal) loadVerifiedPreimage(dir string, meta entryMeta, target string) ([]byte, fs.FileMode, error) {
 	data, err := os.ReadFile(filepath.Join(dir, "preimage"))
 	if err != nil {
 		_ = j.Freeze("file journal preimage missing: " + err.Error())
-		return fmt.Errorf("%w: %v", ErrJournalFrozen, err)
+		return nil, 0, fmt.Errorf("%w: %v", ErrJournalFrozen, err)
 	}
 	sum := sha256.Sum256(data)
 	if hex.EncodeToString(sum[:]) != meta.SHA256 {
 		_ = j.Freeze("file journal preimage SHA-256 mismatch for " + target)
-		return fmt.Errorf("%w: preimage checksum mismatch", ErrJournalFrozen)
+		return nil, 0, fmt.Errorf("%w: preimage checksum mismatch", ErrJournalFrozen)
 	}
 	perm := meta.Mode
 	if perm == 0 {
 		perm = 0o644
 	}
-	return atomicWriteFile(target, data, perm)
+	return data, perm, nil
+}
+
+// restoreUnderValidatedRoot traverses progressively from os.OpenRoot(canonRoot)
+// via step-by-step O_NOFOLLOW child handles (verifying every parent component is
+// not a symlink and passes validator) and performs atomic write or unlink
+// directly on the authorized parent directory handle.
+func (j *Journal) restoreUnderValidatedRoot(
+	dir string,
+	meta entryMeta,
+	target string,
+	validator func(string) (string, error),
+) error {
+	canonRoot := canonicalizeTarget(j.cwd)
+	rel, err := filepath.Rel(canonRoot, filepath.Clean(target))
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return fmt.Errorf("filejournal: validated target %q escapes workspace root %q", target, canonRoot)
+	}
+
+	var (
+		data []byte
+		perm fs.FileMode
+	)
+	if meta.Existed {
+		data, perm, err = j.loadVerifiedPreimage(dir, meta, target)
+		if err != nil {
+			return err
+		}
+	}
+
+	parentRoot, baseName, exists, err := openAuthorizedParentRoot(canonRoot, rel, meta.Existed, validator)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return nil
+	}
+	defer parentRoot.Close()
+
+	// Verify final component is not a symlink before unlinking or overwriting.
+	if info, lstatErr := parentRoot.Lstat(baseName); lstatErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("filejournal: refusing to mutate symlink target %q", target)
+		}
+	} else if !errors.Is(lstatErr, os.ErrNotExist) {
+		return lstatErr
+	}
+
+	if !meta.Existed {
+		if err := parentRoot.Remove(baseName); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	return atomicWriteInRoot(parentRoot, baseName, data, perm)
+}
+
+func openAuthorizedParentRoot(
+	canonRoot, rel string,
+	createParents bool,
+	validator func(string) (string, error),
+) (*os.Root, string, bool, error) {
+	rel = filepath.Clean(rel)
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return nil, "", false, fmt.Errorf("filejournal: invalid relative target %q", rel)
+	}
+	baseName := filepath.Base(rel)
+	dirPart := filepath.Dir(rel)
+
+	curRoot, err := os.OpenRoot(canonRoot)
+	if err != nil {
+		return nil, "", false, err
+	}
+	curAbs := canonRoot
+
+	if dirPart != "." {
+		for _, seg := range strings.Split(filepath.ToSlash(dirPart), "/") {
+			if seg == "" || seg == "." {
+				continue
+			}
+			curAbs = filepath.Join(curAbs, seg)
+			if _, err := validator(curAbs); err != nil {
+				_ = curRoot.Close()
+				return nil, "", false, fmt.Errorf("filejournal: parent directory %q rejected by policy: %w", curAbs, err)
+			}
+			info, err := curRoot.Lstat(seg)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					if !createParents {
+						_ = curRoot.Close()
+						return nil, "", false, nil
+					}
+					if mkErr := curRoot.Mkdir(seg, 0o755); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+						_ = curRoot.Close()
+						return nil, "", false, mkErr
+					}
+					info, err = curRoot.Lstat(seg)
+					if err != nil {
+						_ = curRoot.Close()
+						return nil, "", false, err
+					}
+				} else {
+					_ = curRoot.Close()
+					return nil, "", false, err
+				}
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				_ = curRoot.Close()
+				return nil, "", false, fmt.Errorf("filejournal: refusing symlink parent directory component %q", curAbs)
+			}
+			if !info.IsDir() {
+				_ = curRoot.Close()
+				return nil, "", false, fmt.Errorf("filejournal: parent component %q is not a directory", curAbs)
+			}
+			childRoot, err := openChildRootNoFollow(curRoot, seg)
+			if err != nil {
+				_ = curRoot.Close()
+				return nil, "", false, err
+			}
+			_ = curRoot.Close()
+			curRoot = childRoot
+		}
+	}
+	return curRoot, baseName, true, nil
+}
+
+func atomicWriteInRoot(parent *os.Root, baseName string, data []byte, perm fs.FileMode) error {
+	tmpName := ".gopi-fj-" + rand.Text()
+	f, err := parent.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
+	if err != nil {
+		return err
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = parent.Remove(tmpName)
+		}
+	}()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Chmod(perm); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := parent.Rename(tmpName, baseName); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func canonicalizeTarget(path string) string {

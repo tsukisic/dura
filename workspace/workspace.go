@@ -280,6 +280,34 @@ func (w *Workspace) Busy() bool {
 	return w.active != nil
 }
 
+// HasActiveOrParkedGeneration reports whether the workspace or its selected
+// durable session has an active or parked turn generation.
+func (w *Workspace) HasActiveOrParkedGeneration() bool {
+	w.mu.Lock()
+	active := w.active != nil || w.reopening
+	cur := w.current
+	w.mu.Unlock()
+	if active {
+		return true
+	}
+	return cur != nil && cur.HasActiveOrParkedGeneration()
+}
+
+// WithTurnAdmissionLock serializes execution-mode switches against turn
+// admission on the selected durable session.
+func (w *Workspace) WithTurnAdmissionLock(fn func(activeOrParked bool) error) error {
+	cur := w.selected()
+	if cur == nil {
+		return ErrClosed
+	}
+	return cur.WithTurnAdmissionLock(func(sessionActiveOrParked bool) error {
+		w.mu.Lock()
+		wsBusy := w.active != nil || w.reopening || w.current != cur
+		w.mu.Unlock()
+		return fn(sessionActiveOrParked || wsBusy)
+	})
+}
+
 func (w *Workspace) Steer(text string) error    { return w.selected().Steer(text) }
 func (w *Workspace) FollowUp(text string) error { return w.selected().FollowUp(text) }
 

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/gopi/codingtools"
 	"github.com/tsukisic/gopi/hooks"
 	"github.com/tsukisic/gopi/mcpclient"
 	"github.com/tsukisic/gopi/orchestrate"
@@ -102,17 +103,18 @@ func askSessionTrust(ctx context.Context, ui *tui.UI, cwd, home string) (project
 
 // toolHost prepares the execution configuration at startup and project switches.
 type toolHost struct {
-	mu                 sync.Mutex
-	cwd, home          string
-	options            options
-	stderr             io.Writer
-	target             *workspace.Workspace
-	commands           *commandSet
-	ui                 *tui.UI
-	treeMgr            *orchestrate.TreeManager
-	runtime            *modeRuntime
-	runtimeInitialized bool
-	extraMCPServers    map[string]mcpclient.Config
+	mu                   sync.Mutex
+	cwd, home            string
+	options              options
+	stderr               io.Writer
+	target               *workspace.Workspace
+	commands             *commandSet
+	ui                   *tui.UI
+	treeMgr              *orchestrate.TreeManager
+	runtime              *modeRuntime
+	runtimeInitialized   bool
+	extraMCPServers      map[string]mcpclient.Config
+	sandboxRunnerFactory func(mode execMode, policy codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error)
 }
 
 func (h *toolHost) close() error {
@@ -188,11 +190,12 @@ func (h *toolHost) installExecution(ctx context.Context, res *resources.Resource
 			return err
 		}
 	}
-	tools, err := h.buildModeTools(ctx, res, routes)
+	cand, err := h.buildCandidateModeTools(ctx, res, h.runtime.mode)
 	if err != nil {
 		restorePrevMCP()
 		return err
 	}
+	defer cand.cleanup()
 	settings, err := h.options.configuredPreferences(res)
 	if err != nil {
 		restorePrevMCP()
@@ -209,22 +212,23 @@ func (h *toolHost) installExecution(ctx context.Context, res *resources.Resource
 	defer c.mu.Unlock()
 	registry := routes.registry.Load()
 	execution := routes.execution()
-	system := h.modeSystemPrompt(res, tools)
+	system := h.modeSystemPrompt(res, cand.tools)
 	var drained <-chan struct{}
 	if switchSession != nil {
-		drained, err = switchSession(model, execution, system, tools)
+		drained, err = switchSession(model, execution, system, cand.tools)
 	} else {
-		drained, err = h.target.SetExecution(execution, system, tools)
+		drained, err = h.target.SetExecution(execution, system, cand.tools)
 	}
 	if err != nil {
 		restorePrevMCP()
 		return err
 	}
+	oldSandboxBackend := h.commitCandidateLocked(cand, res, routes)
 	if needHooks {
 		h.publishHooks(candidateHooks, hookDiags)
 	}
-	if prevMCP != nil {
-		go func(m *mcpclient.Manager, done <-chan struct{}) {
+	if prevMCP != nil || oldSandboxBackend != nil {
+		go func(m *mcpclient.Manager, sb *codingtools.RestrictedHostBackend, done <-chan struct{}) {
 			if done != nil {
 				timer := time.NewTimer(5 * time.Second)
 				select {
@@ -233,10 +237,15 @@ func (h *toolHost) installExecution(ctx context.Context, res *resources.Resource
 				case <-timer.C:
 				}
 			}
-			closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_ = m.Close(closeCtx)
-			cancel()
-		}(prevMCP, drained)
+			if sb != nil {
+				_ = sb.Close()
+			}
+			if m != nil {
+				closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_ = m.Close(closeCtx)
+				cancel()
+			}
+		}(prevMCP, oldSandboxBackend, drained)
 	}
 	_ = h.target.Controls().SetToolExecution(mode)
 	applyGenerationPreferences(h.target.Controls(), &c.preferences, settings)

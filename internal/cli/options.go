@@ -30,7 +30,8 @@ type options struct {
 	toolsExplicit                                       bool
 	excludeTools                                        string
 	mode, api, endpoint, model, session, system, tools  string
-	execMode, mcpURL, mcpTokenEnv, mcpConfig, traceFile string
+	execMode, sandboxImage                              string
+	mcpURL, mcpTokenEnv, mcpConfig, traceFile           string
 	hooksConfig                                         string
 	subagents                                           bool
 	print, ephemeral, deepSeekThinking                  bool
@@ -62,7 +63,8 @@ func newOptionsFlagSet(o *options, stderr io.Writer) *flag.FlagSet {
 	f.StringVar(&o.session, "session", "", "open a session by path or ID prefix")
 	f.StringVar(&o.system, "system-prompt", "", "use system text or a file in place of the default prompt")
 	f.StringVar(&o.toolExecution, "tool-execution", "", "tool batch policy: parallel (default) or sequential")
-	f.StringVar(&o.execMode, "exec-mode", "", "execution mode: host (default) or readonly")
+	f.StringVar(&o.execMode, "exec-mode", "", "execution mode: host (default), readonly, sandbox, or container")
+	f.StringVar(&o.sandboxImage, "sandbox-image", os.Getenv("GOPI_SANDBOX_IMAGE"), "Docker image reference for --exec-mode container")
 	f.StringVar(&o.mcpURL, "mcp-url", os.Getenv("GOPI_MCP_URL"), "external Streamable HTTP MCP endpoint URL")
 	f.StringVar(&o.mcpTokenEnv, "mcp-token-env", os.Getenv("GOPI_MCP_TOKEN_ENV"), "environment variable holding bearer token for --mcp-url")
 	f.StringVar(&o.mcpConfig, "mcp-config", os.Getenv("GOPI_MCP_CONFIG"), "path to JSON file defining mcpServers")

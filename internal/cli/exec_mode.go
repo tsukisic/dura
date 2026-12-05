@@ -21,14 +21,17 @@ import (
 	"github.com/tsukisic/gopi/mcpclient"
 	"github.com/tsukisic/gopi/orchestrate"
 	"github.com/tsukisic/gopi/resources"
+	"github.com/tsukisic/gopi/sdk"
 	"github.com/tsukisic/gopi/trace"
 )
 
 type execMode string
 
 const (
-	execModeHost     execMode = "host"
-	execModeReadOnly execMode = "readonly"
+	execModeHost      execMode = "host"
+	execModeReadOnly  execMode = "readonly"
+	execModeSandbox   execMode = "sandbox"
+	execModeContainer execMode = "container"
 )
 
 func parseExecMode(raw string) (execMode, error) {
@@ -37,14 +40,18 @@ func parseExecMode(raw string) (execMode, error) {
 		return execModeHost, nil
 	case "readonly", "ro":
 		return execModeReadOnly, nil
+	case "sandbox":
+		return execModeSandbox, nil
+	case "container":
+		return execModeContainer, nil
 	default:
-		return "", fmt.Errorf("unknown exec mode %q (use host or readonly)", raw)
+		return "", fmt.Errorf("unknown exec mode %q (use host, readonly, sandbox, or container)", raw)
 	}
 }
 
 func isExecModeArg(token string) bool {
 	switch strings.ToLower(strings.TrimSpace(token)) {
-	case "host", "readonly", "ro":
+	case "host", "readonly", "ro", "sandbox", "container":
 		return true
 	default:
 		return false
@@ -52,14 +59,16 @@ func isExecModeArg(token string) bool {
 }
 
 type modeRuntime struct {
-	mode           execMode
-	journal        *filejournal.Journal
-	journalTempDir string
-	mcpManager     *mcpclient.Manager
-	mcpTools       []agent.Tool
-	mcpDiscovered  bool
-	tracePath      string
-	traceRec       *trace.Recorder
+	mode            execMode
+	sandboxImage    string
+	sandboxBackend  *codingtools.RestrictedHostBackend
+	journal         *filejournal.Journal
+	journalTempDir  string
+	mcpManager      *mcpclient.Manager
+	mcpTools        []agent.Tool
+	mcpDiscovered   bool
+	tracePath       string
+	traceRec        *trace.Recorder
 	pool            *orchestrate.Pool
 	treeMgr         *orchestrate.TreeManager
 	subagents       bool
@@ -95,6 +104,10 @@ func (m *modeRuntime) closeWithDrain(drained <-chan struct{}) error {
 		}
 	}
 	var errs []error
+	if m.sandboxBackend != nil {
+		errs = append(errs, m.sandboxBackend.Close())
+		m.sandboxBackend = nil
+	}
 	if m.mcpManager != nil {
 		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		errs = append(errs, m.mcpManager.Close(closeCtx))
@@ -150,6 +163,9 @@ func (h *toolHost) initRuntimeFromSettings(ctx context.Context, res *resources.R
 			return err
 		}
 		h.runtime.mode = m
+	}
+	if h.runtime.sandboxImage == "" || !h.runtimeInitialized {
+		h.runtime.sandboxImage = resolveSetting(h.options.sandboxImage, res, "sandboxImage")
 	}
 	if h.runtime.tracePath == "" {
 		h.runtime.tracePath = resolveSetting(h.options.traceFile, res, "traceFile")
@@ -369,38 +385,124 @@ func (h *toolHost) ensureFileJournal(cwd string) (*filejournal.Journal, error) {
 	return j, nil
 }
 
-func (h *toolHost) buildModeTools(ctx context.Context, res *resources.Resources, routes *modelRoutes) ([]agent.Tool, error) {
+type modeToolsCandidate struct {
+	mode           execMode
+	tools          []agent.Tool
+	sandboxBackend *codingtools.RestrictedHostBackend
+	journal        *filejournal.Journal
+	journalTempDir string
+	journalOwned   bool
+}
+
+func (c *modeToolsCandidate) cleanup() {
+	if c == nil {
+		return
+	}
+	if c.sandboxBackend != nil {
+		_ = c.sandboxBackend.Close()
+		c.sandboxBackend = nil
+	}
+	if c.journalOwned && c.journalTempDir != "" {
+		_ = os.RemoveAll(c.journalTempDir)
+		c.journalTempDir = ""
+	}
+}
+
+func (h *toolHost) sessionProtectedPaths(cwd, journalDir string) []string {
+	var paths []string
+	if h.target != nil && h.target.Path() != "" {
+		db := h.target.Path()
+		paths = append(paths,
+			db,
+			db+"-wal",
+			db+"-shm",
+			db+".gopi-owner.lock",
+			db+".name",
+			db+".subagents",
+		)
+	}
+	if strings.TrimSpace(journalDir) != "" {
+		paths = append(paths, journalDir)
+	} else {
+		jDir, _ := h.journalStateDir(cwd)
+		if jDir != "" {
+			paths = append(paths, jDir)
+		}
+	}
+	return paths
+}
+
+func (h *toolHost) buildSandboxPolicy(res *resources.Resources, mode execMode, journalDir string) codingtools.SandboxPolicy {
+	policy := codingtools.DefaultSandboxPolicy(res.CWD)
+	policy.ProtectedPaths = append(policy.ProtectedPaths, h.sessionProtectedPaths(res.CWD, journalDir)...)
+	if mode == execModeContainer {
+		img := resolveSetting(h.options.sandboxImage, res, "sandboxImage")
+		if img == "" && h.runtime != nil {
+			img = h.runtime.sandboxImage
+		}
+		policy.DockerImageRef = img
+	}
+	return policy
+}
+
+func (h *toolHost) openCandidateJournal(cwd string) (*filejournal.Journal, string, bool, error) {
+	if h.runtime != nil && h.runtime.journal != nil && h.runtime.journal.CWD() == cwd {
+		// Open a fresh handle over the same stateDir so installing a candidate
+		// target validator never mutates the live journal before commit.
+		j, err := filejournal.Open(cwd, h.runtime.journal.StateDir())
+		if err != nil {
+			return nil, "", false, err
+		}
+		return j, "", false, nil
+	}
+	stateDir, ephemeral := h.journalStateDir(cwd)
+	j, err := filejournal.Open(cwd, stateDir)
+	if err != nil {
+		return nil, "", false, err
+	}
+	tempDir := ""
+	if ephemeral {
+		tempDir = stateDir
+	}
+	return j, tempDir, ephemeral, nil
+}
+
+func (h *toolHost) buildCandidateModeTools(ctx context.Context, res *resources.Resources, target execMode) (*modeToolsCandidate, error) {
+	cand := &modeToolsCandidate{mode: target}
 	if h.options.noTools {
-		return nil, nil
+		return cand, nil
 	}
-	if h.runtime.treeMgr != nil {
-		var prov agent.Provider
-		if routes != nil {
-			prov = routes.execution()
-		}
-		model := ""
-		if h.target != nil {
-			model = h.target.Model()
-		}
-		h.runtime.treeMgr.UpdateConfig(prov, model, string(h.runtime.mode), res.CWD, h.runtime.mcpTools)
+	var (
+		mcpTools  []agent.Tool
+		treeMgr   *orchestrate.TreeManager
+		subagents bool
+	)
+	if h.runtime != nil {
+		mcpTools = h.runtime.mcpTools
+		treeMgr = h.runtime.treeMgr
+		subagents = h.runtime.subagents
 	}
+
 	var tools []agent.Tool
-	switch h.runtime.mode {
+	switch target {
 	case execModeHost:
 		base, err := prepareTools(h.options, res)
 		if err != nil {
 			return nil, err
 		}
 		if len(base) > 0 {
-			j, err := h.ensureFileJournal(res.CWD)
+			j, tempDir, owned, err := h.openCandidateJournal(res.CWD)
 			if err != nil {
 				return nil, err
 			}
+			cand.journal = j
+			cand.journalTempDir = tempDir
+			cand.journalOwned = owned
 			base = filejournal.Wrap(base, j)
-			base = orchestrate.WrapParentTools(base, h.runtime.treeMgr, res.CWD)
+			base = orchestrate.WrapParentTools(base, treeMgr, res.CWD)
 		}
 		tools = append(tools, base...)
-		tools = append(tools, h.runtime.mcpTools...)
+		tools = append(tools, mcpTools...)
 	case execModeReadOnly:
 		roBackend, err := codingtools.NewRestrictedHostBackend(res.CWD, true)
 		if err != nil {
@@ -415,19 +517,131 @@ func (h *toolHost) buildModeTools(ctx context.Context, res *resources.Resources,
 			return nil, err
 		}
 		tools = append(tools, base...)
-		for _, t := range h.runtime.mcpTools {
+		for _, t := range mcpTools {
 			if ro, ok := t.(mcpclient.ReadOnlyTool); ok && ro.IsReadOnly() {
 				tools = append(tools, t)
 			}
 		}
+	case execModeSandbox, execModeContainer:
+		j, tempDir, owned, err := h.openCandidateJournal(res.CWD)
+		if err != nil {
+			return nil, err
+		}
+		cand.journal = j
+		cand.journalTempDir = tempDir
+		cand.journalOwned = owned
+
+		policy := h.buildSandboxPolicy(res, target, j.StateDir())
+		norm, err := codingtools.NormalizeSandboxPolicy(policy)
+		if err != nil {
+			cand.cleanup()
+			return nil, err
+		}
+		var runner codingtools.CommandRunner
+		if h.sandboxRunnerFactory != nil {
+			runner, err = h.sandboxRunnerFactory(target, norm)
+		} else if target == execModeSandbox {
+			runner, err = codingtools.NewOSSandboxRunner(norm)
+		} else {
+			sessionID := ""
+			if h.target != nil && h.target.Path() != "" {
+				sessionID = strings.TrimSuffix(filepath.Base(h.target.Path()), ".sqlite")
+			}
+			runner, err = codingtools.NewDockerSandboxRunner(ctx, norm, codingtools.DockerRunnerOptions{
+				Image:     norm.DockerImageRef,
+				SessionID: sessionID,
+			})
+		}
+		if err != nil {
+			cand.cleanup()
+			return nil, err
+		}
+		sandboxBackend, err := codingtools.NewRestrictedHostBackendWithSandbox(res.CWD, false, runner, policy)
+		if err != nil {
+			_ = runner.Close()
+			cand.cleanup()
+			return nil, err
+		}
+		cand.sandboxBackend = sandboxBackend
+
+		names, err := codingtools.ToolNames(codingtools.ModeExecute)
+		if err != nil {
+			cand.cleanup()
+			return nil, err
+		}
+		base, err := codingtools.NewWithBackend(sandboxBackend, names)
+		if err != nil {
+			cand.cleanup()
+			return nil, err
+		}
+		j.SetTargetValidator(sandboxBackend.ResolveAuthorizedWriteTarget)
+		base = filejournal.Wrap(base, j)
+		base = orchestrate.WrapParentTools(base, treeMgr, res.CWD)
+		tools = append(tools, base...)
+		tools = append(tools, mcpTools...)
 	default:
-		return nil, fmt.Errorf("unknown exec mode %q", h.runtime.mode)
+		return nil, fmt.Errorf("unknown exec mode %q", target)
 	}
 
-	if h.runtime.subagents && h.runtime.treeMgr != nil {
-		tools = append(tools, h.runtime.treeMgr.Tools()...)
+	if subagents && treeMgr != nil {
+		tools = append(tools, treeMgr.Tools()...)
 	}
-	return tools, nil
+	cand.tools = tools
+	return cand, nil
+}
+
+func (h *toolHost) commitCandidateLocked(cand *modeToolsCandidate, res *resources.Resources, routes *modelRoutes) *codingtools.RestrictedHostBackend {
+	if h.runtime == nil {
+		h.runtime = &modeRuntime{mode: execModeHost}
+	}
+	oldBackend := h.runtime.sandboxBackend
+	h.runtime.mode = cand.mode
+	h.runtime.sandboxBackend = cand.sandboxBackend
+	cand.sandboxBackend = nil
+	if cand.journal != nil {
+		if cand.journalOwned {
+			h.runtime.resetJournal()
+			h.runtime.journalTempDir = cand.journalTempDir
+			cand.journalTempDir = ""
+			cand.journalOwned = false
+		}
+		h.runtime.journal = cand.journal
+	}
+	if h.runtime.treeMgr != nil {
+		var prov agent.Provider
+		if routes != nil {
+			prov = routes.execution()
+		}
+		model := ""
+		if h.target != nil {
+			model = h.target.Model()
+		}
+		cwd := ""
+		if res != nil {
+			cwd = res.CWD
+		}
+		h.runtime.treeMgr.UpdateConfig(prov, model, string(cand.mode), cwd, h.runtime.mcpTools)
+	}
+	return oldBackend
+}
+
+func (h *toolHost) buildModeTools(ctx context.Context, res *resources.Resources, routes *modelRoutes) ([]agent.Tool, error) {
+	if h.options.noTools {
+		return nil, nil
+	}
+	mode := execModeHost
+	if h.runtime != nil && h.runtime.mode != "" {
+		mode = h.runtime.mode
+	}
+	cand, err := h.buildCandidateModeTools(ctx, res, mode)
+	if err != nil {
+		return nil, err
+	}
+	oldBackend := h.commitCandidateLocked(cand, res, routes)
+	if oldBackend != nil {
+		_ = oldBackend.Close()
+	}
+	return cand.tools, nil
 }
 
 // journalStateDir derives a deterministic state directory per persisted durable
@@ -473,39 +687,82 @@ func (h *toolHost) modeCommand(ctx context.Context, args string) (string, error)
 }
 
 func (h *toolHost) switchExecMode(ctx context.Context, target execMode) (string, error) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.runtime == nil {
-		h.runtime = &modeRuntime{mode: execModeHost}
-	}
-	prev := h.runtime.mode
-	h.runtime.mode = target
-	rollback := func(err error) (string, error) {
-		h.runtime.mode = prev
-		if h.runtime.treeMgr != nil {
-			h.runtime.treeMgr.UpdateConfig(nil, "", string(prev), "", nil)
-		}
-		return "", err
-	}
-
 	c := h.commands
-	c.mu.RLock()
-	res := c.res
-	c.mu.RUnlock()
+	var res *resources.Resources
+	if c != nil {
+		c.mu.RLock()
+		res = c.res
+		c.mu.RUnlock()
+	}
 	if res == nil {
 		res = &resources.Resources{CWD: h.cwd}
 	}
-	tools, err := h.buildModeTools(ctx, res, c.routes)
+
+	// Phase 1: Build and verify candidate backend/runner/tools OUTSIDE turnAdmissionMu.
+	// On failure, clean candidate only — never touch live runtime or old runner.
+	cand, err := h.buildCandidateModeTools(ctx, res, target)
 	if err != nil {
-		return rollback(err)
+		return "", err
 	}
-	c.modelControlMu.Lock()
-	execution := c.routes.execution()
-	system := h.modeSystemPrompt(res, tools)
-	_, setErr := h.target.SetExecution(execution, system, tools)
-	c.modelControlMu.Unlock()
-	if setErr != nil {
-		return rollback(setErr)
+	defer cand.cleanup()
+
+	commitUnderLock := func(activeOrParked bool) error {
+		if activeOrParked {
+			return fmt.Errorf("%w: cannot switch execution mode while a turn is active or parked", sdk.ErrBusy)
+		}
+		h.mu.Lock()
+		if h.runtime == nil {
+			h.runtime = &modeRuntime{mode: execModeHost}
+		}
+		var (
+			drained <-chan struct{}
+			setErr  error
+		)
+		if c != nil {
+			c.modelControlMu.Lock()
+			execution := c.routes.execution()
+			system := h.modeSystemPrompt(res, cand.tools)
+			if h.target != nil {
+				drained, setErr = h.target.SetExecution(execution, system, cand.tools)
+			}
+			c.modelControlMu.Unlock()
+		}
+		if setErr != nil {
+			h.mu.Unlock()
+			return setErr
+		}
+		var routes *modelRoutes
+		if c != nil {
+			routes = c.routes
+		}
+		oldBackend := h.commitCandidateLocked(cand, res, routes)
+		h.mu.Unlock()
+
+		if drained != nil {
+			timer := time.NewTimer(5 * time.Second)
+			select {
+			case <-drained:
+				timer.Stop()
+			case <-timer.C:
+			}
+		}
+		if oldBackend != nil {
+			_ = oldBackend.Close()
+		}
+		return nil
+	}
+
+	// Phase 2: Acquire shared per-session turnAdmissionMu so no new turn can enter
+	// while verifying !hasActiveOrParkedGeneration(), committing SetExecution, and
+	// closing the previous runner.
+	if h.target != nil {
+		if err := h.target.WithTurnAdmissionLock(commitUnderLock); err != nil {
+			return "", err
+		}
+	} else {
+		if err := commitUnderLock(false); err != nil {
+			return "", err
+		}
 	}
 	return fmt.Sprintf("mode=%s", target), nil
 }

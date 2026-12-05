@@ -1,0 +1,456 @@
+package codingtools
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"time"
+)
+
+var (
+	// ErrSandboxUnavailable is returned fail-closed when the requested sandbox
+	// backend (sandbox-exec, bwrap, docker) is unavailable and AllowFallback is false.
+	ErrSandboxUnavailable = errors.New("codingtools: sandbox unavailable")
+	// ErrSandboxPolicyUnenforceable is returned fail-closed when a sandbox runtime
+	// cannot enforce a declared policy rule (e.g. missing DenyWrite target inside
+	// a writable root on bwrap/Docker when StrictMissingDenyWrite is true).
+	ErrSandboxPolicyUnenforceable = errors.New("codingtools: sandbox policy unenforceable")
+	// ErrSandboxPolicyDenied is returned when a file or search operation violates
+	// DenyRead, DenyWrite, ProtectedPaths, or WritableRoots.
+	ErrSandboxPolicyDenied = errors.New("codingtools: path denied by sandbox policy")
+)
+
+// SandboxPolicy declares the unified target-authorization policy enforced by
+// file tools, pure-Go search, filejournal recovery, OS sandboxes, and Docker
+// containers. Zero values are strict (AllowNetwork: false, AllowFallback: false).
+type SandboxPolicy struct {
+	Root                   string   `json:"root"`
+	WritableRoots          []string `json:"writable_roots,omitempty"`
+	DenyRead               []string `json:"deny_read,omitempty"`
+	DenyWrite              []string `json:"deny_write,omitempty"`
+	ProtectedPaths         []string `json:"protected_paths,omitempty"`
+	AllowNetwork           bool     `json:"allow_network"`
+	AllowFallback          bool     `json:"allow_fallback"`
+	StrictMissingDenyWrite bool     `json:"strict_missing_deny_write"`
+	DockerImageRef         string   `json:"docker_image_ref,omitempty"`
+}
+
+// DefaultSandboxPolicy builds a strict default SandboxPolicy anchored at root.
+func DefaultSandboxPolicy(root string) SandboxPolicy {
+	p := SandboxPolicy{
+		Root:                   root,
+		WritableRoots:          []string{root, os.TempDir()},
+		DenyWrite:              []string{filepath.Join(root, ".git", "hooks"), filepath.Join(root, ".gopi"), filepath.Join(root, ".env")},
+		AllowNetwork:           false,
+		AllowFallback:          false,
+		StrictMissingDenyWrite: true,
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		p.DenyRead = []string{
+			filepath.Join(home, ".ssh"),
+			filepath.Join(home, ".aws"),
+			filepath.Join(home, ".gnupg"),
+			filepath.Join(home, ".config", "gh"),
+			filepath.Join(home, ".netrc"),
+		}
+	}
+	return p
+}
+
+// NormalizedSandboxPolicy is the canonical, deduplicated, sorted form of a
+// SandboxPolicy ready for deterministic hashing and enforcement.
+type NormalizedSandboxPolicy struct {
+	Root                   string   `json:"root"`
+	WritableRoots          []string `json:"writable_roots"`
+	DenyRead               []string `json:"deny_read"`
+	DenyWrite              []string `json:"deny_write"`
+	ProtectedPaths         []string `json:"protected_paths"`
+	AllowNetwork           bool     `json:"allow_network"`
+	AllowFallback          bool     `json:"allow_fallback"`
+	StrictMissingDenyWrite bool     `json:"strict_missing_deny_write"`
+	DockerImageRef         string   `json:"docker_image_ref"`
+}
+
+// CommandRunner executes shell commands inside an isolation boundary (Seatbelt,
+// bwrap, Docker, or host fallback).
+type CommandRunner interface {
+	Kind() string
+	Run(ctx context.Context, cwd, command string, timeout time.Duration, update func(string)) (CommandResult, error)
+	Close() error
+}
+
+// NormalizeSandboxPolicy validates and canonicalizes a SandboxPolicy.
+// Non-existent paths are resolved via their longest existing ancestor with
+// EvalSymlinks; symlink loops and in-root symlinks escaping Root are rejected.
+func NormalizeSandboxPolicy(p SandboxPolicy) (NormalizedSandboxPolicy, error) {
+	if strings.TrimSpace(p.Root) == "" {
+		return NormalizedSandboxPolicy{}, errors.New("codingtools: sandbox policy requires non-empty Root")
+	}
+	absRoot, err := filepath.Abs(p.Root)
+	if err != nil {
+		return NormalizedSandboxPolicy{}, fmt.Errorf("codingtools: resolve sandbox root %q: %w", p.Root, err)
+	}
+	canonRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		return NormalizedSandboxPolicy{}, fmt.Errorf("codingtools: canonicalize sandbox root %q: %w", p.Root, err)
+	}
+	canonRoot = filepath.Clean(canonRoot)
+	info, err := os.Stat(canonRoot)
+	if err != nil {
+		return NormalizedSandboxPolicy{}, fmt.Errorf("codingtools: stat sandbox root %q: %w", canonRoot, err)
+	}
+	if !info.IsDir() {
+		return NormalizedSandboxPolicy{}, fmt.Errorf("codingtools: sandbox root %q is not a directory", p.Root)
+	}
+
+	rawWritable := p.WritableRoots
+	if len(rawWritable) == 0 {
+		rawWritable = []string{canonRoot, os.TempDir()}
+	}
+	writableRoots, err := normalizePolicyList(absRoot, canonRoot, rawWritable)
+	if err != nil {
+		return NormalizedSandboxPolicy{}, fmt.Errorf("codingtools: normalize WritableRoots: %w", err)
+	}
+	if !slices.Contains(writableRoots, canonRoot) {
+		writableRoots = append(writableRoots, canonRoot)
+		slices.Sort(writableRoots)
+	}
+	denyRead, err := normalizePolicyList(absRoot, canonRoot, p.DenyRead)
+	if err != nil {
+		return NormalizedSandboxPolicy{}, fmt.Errorf("codingtools: normalize DenyRead: %w", err)
+	}
+	denyWrite, err := normalizePolicyList(absRoot, canonRoot, p.DenyWrite)
+	if err != nil {
+		return NormalizedSandboxPolicy{}, fmt.Errorf("codingtools: normalize DenyWrite: %w", err)
+	}
+	protectedPaths, err := normalizePolicyList(absRoot, canonRoot, p.ProtectedPaths)
+	if err != nil {
+		return NormalizedSandboxPolicy{}, fmt.Errorf("codingtools: normalize ProtectedPaths: %w", err)
+	}
+
+	return NormalizedSandboxPolicy{
+		Root:                   canonRoot,
+		WritableRoots:          writableRoots,
+		DenyRead:               denyRead,
+		DenyWrite:              denyWrite,
+		ProtectedPaths:         protectedPaths,
+		AllowNetwork:           p.AllowNetwork,
+		AllowFallback:          p.AllowFallback,
+		StrictMissingDenyWrite: p.StrictMissingDenyWrite,
+		DockerImageRef:         strings.TrimSpace(p.DockerImageRef),
+	}, nil
+}
+
+func normalizePolicyList(absRoot, canonRoot string, raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, entry := range raw {
+		trimmed := strings.TrimSpace(entry)
+		if trimmed == "" {
+			continue
+		}
+		norm, err := normalizePolicyPath(absRoot, canonRoot, trimmed)
+		if err != nil {
+			return nil, err
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+func normalizePolicyPath(absRoot, canonRoot, raw string) (string, error) {
+	p := raw
+	anchoredToRoot := false
+	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, "~\\") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("expand home for %q: %w", raw, err)
+		}
+		p = filepath.Join(home, p[1:])
+	} else if !filepath.IsAbs(p) {
+		anchoredToRoot = true
+		p = filepath.Join(canonRoot, p)
+	}
+	cleanP := filepath.Clean(p)
+	if !anchoredToRoot {
+		if isWithinResolvedRoot(absRoot, cleanP) || isWithinResolvedRoot(canonRoot, cleanP) {
+			anchoredToRoot = true
+		}
+	}
+	resolved, err := canonicalizeWithAncestor(cleanP, 0)
+	if err != nil {
+		return "", fmt.Errorf("canonicalize %q: %w", raw, err)
+	}
+	if anchoredToRoot && !isWithinResolvedRoot(canonRoot, resolved) {
+		return "", fmt.Errorf("policy path %q resolves to %q outside sandbox root %q", raw, resolved, canonRoot)
+	}
+	return resolved, nil
+}
+
+// canonicalizeWithAncestor resolves symlinks along the longest existing ancestor
+// of full (including dangling symlinks) and appends remaining path segments.
+// Rejects symlink loops (ELOOP or depth > 40).
+func canonicalizeWithAncestor(full string, depth int) (string, error) {
+	const maxSymlinkHops = 40
+	if depth > maxSymlinkHops {
+		return "", errors.New("too many symbolic links")
+	}
+	cur := filepath.Clean(full)
+	var tail []string
+	for {
+		realPath, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			parts := make([]string, 0, len(tail)+1)
+			parts = append(parts, realPath)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Clean(filepath.Join(parts...)), nil
+		}
+		if errors.Is(err, syscall.ELOOP) {
+			return "", fmt.Errorf("symlink loop at %q: %w", cur, err)
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		if target, linkErr := os.Readlink(cur); linkErr == nil {
+			if !filepath.IsAbs(target) {
+				parentReal, pErr := canonicalizeWithAncestor(filepath.Dir(cur), depth+1)
+				if pErr != nil {
+					return "", pErr
+				}
+				target = filepath.Join(parentReal, target)
+			}
+			resolvedTarget, rErr := canonicalizeWithAncestor(filepath.Clean(target), depth+1)
+			if rErr != nil {
+				return "", rErr
+			}
+			parts := make([]string, 0, len(tail)+1)
+			parts = append(parts, resolvedTarget)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Clean(filepath.Join(parts...)), nil
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			parts := make([]string, 0, len(tail)+1)
+			parts = append(parts, cur)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Clean(filepath.Join(parts...)), nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+// PolicyHash computes a deterministic 16-hex SHA-256 digest covering all 9
+// effective fields of NormalizedSandboxPolicy.
+func (p NormalizedSandboxPolicy) PolicyHash() string {
+	payload, _ := json.Marshal(struct {
+		Root                   string   `json:"root"`
+		WritableRoots          []string `json:"writable_roots"`
+		DenyRead               []string `json:"deny_read"`
+		DenyWrite              []string `json:"deny_write"`
+		ProtectedPaths         []string `json:"protected_paths"`
+		AllowNetwork           bool     `json:"allow_network"`
+		AllowFallback          bool     `json:"allow_fallback"`
+		StrictMissingDenyWrite bool     `json:"strict_missing_deny_write"`
+		DockerImageRef         string   `json:"docker_image_ref"`
+	}{
+		Root:                   p.Root,
+		WritableRoots:          nonNilSlice(p.WritableRoots),
+		DenyRead:               nonNilSlice(p.DenyRead),
+		DenyWrite:              nonNilSlice(p.DenyWrite),
+		ProtectedPaths:         nonNilSlice(p.ProtectedPaths),
+		AllowNetwork:           p.AllowNetwork,
+		AllowFallback:          p.AllowFallback,
+		StrictMissingDenyWrite: p.StrictMissingDenyWrite,
+		DockerImageRef:         p.DockerImageRef,
+	})
+	sum := sha256.Sum256(payload)
+	return hex.EncodeToString(sum[:8])
+}
+
+func nonNilSlice(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
+}
+
+func pathMatchesOrWithin(rule, candidate string) bool {
+	rule = filepath.Clean(rule)
+	candidate = filepath.Clean(candidate)
+	if rule == candidate {
+		return true
+	}
+	return isWithinResolvedRoot(rule, candidate)
+}
+
+func matchesAnyRule(rules []string, candidate string) (string, bool) {
+	for _, r := range rules {
+		if pathMatchesOrWithin(r, candidate) {
+			return r, true
+		}
+	}
+	return "", false
+}
+
+// CheckRead verifies that absPath is permitted for reading under the policy.
+func (p NormalizedSandboxPolicy) CheckRead(absPath string) error {
+	if strings.TrimSpace(absPath) == "" {
+		return fmt.Errorf("%w: empty read path", ErrSandboxPolicyDenied)
+	}
+	canon, err := canonicalizeWithAncestor(absPath, 0)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrSandboxPolicyDenied, err)
+	}
+	if rule, hit := matchesAnyRule(p.ProtectedPaths, canon); hit {
+		return fmt.Errorf("%w: read blocked by protected path %q", ErrSandboxPolicyDenied, rule)
+	}
+	if rule, hit := matchesAnyRule(p.DenyRead, canon); hit {
+		return fmt.Errorf("%w: read blocked by deny-read rule %q", ErrSandboxPolicyDenied, rule)
+	}
+	// Also check unfollowed lexical path in case a protected/deny-read path is itself a symlink.
+	cleanAbs := filepath.Clean(absPath)
+	if cleanAbs != canon {
+		if rule, hit := matchesAnyRule(p.ProtectedPaths, cleanAbs); hit {
+			return fmt.Errorf("%w: read blocked by protected path %q", ErrSandboxPolicyDenied, rule)
+		}
+		if rule, hit := matchesAnyRule(p.DenyRead, cleanAbs); hit {
+			return fmt.Errorf("%w: read blocked by deny-read rule %q", ErrSandboxPolicyDenied, rule)
+		}
+	}
+	return nil
+}
+
+// CheckWrite verifies that absPath is permitted for creation/writing under the policy.
+func (p NormalizedSandboxPolicy) CheckWrite(absPath string) error {
+	if strings.TrimSpace(absPath) == "" {
+		return fmt.Errorf("%w: empty write path", ErrSandboxPolicyDenied)
+	}
+	canon, err := canonicalizeWithAncestor(absPath, 0)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrSandboxPolicyDenied, err)
+	}
+	if rule, hit := matchesAnyRule(p.ProtectedPaths, canon); hit {
+		return fmt.Errorf("%w: write blocked by protected path %q", ErrSandboxPolicyDenied, rule)
+	}
+	if rule, hit := matchesAnyRule(p.DenyWrite, canon); hit {
+		return fmt.Errorf("%w: write blocked by deny-write rule %q", ErrSandboxPolicyDenied, rule)
+	}
+	cleanAbs := filepath.Clean(absPath)
+	if cleanAbs != canon {
+		if rule, hit := matchesAnyRule(p.ProtectedPaths, cleanAbs); hit {
+			return fmt.Errorf("%w: write blocked by protected path %q", ErrSandboxPolicyDenied, rule)
+		}
+		if rule, hit := matchesAnyRule(p.DenyWrite, cleanAbs); hit {
+			return fmt.Errorf("%w: write blocked by deny-write rule %q", ErrSandboxPolicyDenied, rule)
+		}
+	}
+	if _, allowed := matchesAnyRule(p.WritableRoots, canon); !allowed {
+		return fmt.Errorf("%w: %q is outside writable roots", ErrSandboxPolicyDenied, canon)
+	}
+	return nil
+}
+
+// ResolveAuthorizedTarget validates that rawPath stays confined inside p.Root
+// (rejecting ~, .., out-of-root paths, and out-of-root/loop symlinks), then
+// enforces CheckWrite (when write is true) or CheckRead (when write is false).
+// It returns the canonical absolute target path on success.
+func (p NormalizedSandboxPolicy) ResolveAuthorizedTarget(rawPath string, write bool) (string, error) {
+	rel, err := ConfineRelativePath(p.Root, rawPath)
+	if err != nil {
+		return "", err
+	}
+	canonAbs := p.Root
+	if rel != "." {
+		canonAbs = filepath.Join(p.Root, rel)
+	}
+	// Check both the canonical target and any lexical in-root path (before symlink deref)
+	// so neither `safe_link -> .env` nor `.env -> safe.txt` can bypass policy.
+	lexicalAbs := lexicalInRootPath(p.Root, rawPath)
+	if write {
+		if err := p.CheckWrite(canonAbs); err != nil {
+			return "", err
+		}
+		if lexicalAbs != "" && lexicalAbs != canonAbs {
+			if rule, hit := matchesAnyRule(p.ProtectedPaths, lexicalAbs); hit {
+				return "", fmt.Errorf("%w: write blocked by protected path %q", ErrSandboxPolicyDenied, rule)
+			}
+			if rule, hit := matchesAnyRule(p.DenyWrite, lexicalAbs); hit {
+				return "", fmt.Errorf("%w: write blocked by deny-write rule %q", ErrSandboxPolicyDenied, rule)
+			}
+		}
+	} else {
+		if err := p.CheckRead(canonAbs); err != nil {
+			return "", err
+		}
+		if lexicalAbs != "" && lexicalAbs != canonAbs {
+			if rule, hit := matchesAnyRule(p.ProtectedPaths, lexicalAbs); hit {
+				return "", fmt.Errorf("%w: read blocked by protected path %q", ErrSandboxPolicyDenied, rule)
+			}
+			if rule, hit := matchesAnyRule(p.DenyRead, lexicalAbs); hit {
+				return "", fmt.Errorf("%w: read blocked by deny-read rule %q", ErrSandboxPolicyDenied, rule)
+			}
+		}
+	}
+	return canonAbs, nil
+}
+
+func lexicalInRootPath(canonRoot, rawPath string) string {
+	trimmed := strings.TrimSpace(strings.TrimPrefix(rawPath, "@"))
+	if trimmed == "" || trimmed == "." {
+		return canonRoot
+	}
+	var cand string
+	if filepath.IsAbs(trimmed) {
+		cand = filepath.Clean(trimmed)
+	} else {
+		cand = filepath.Clean(filepath.Join(canonRoot, trimmed))
+	}
+	if isWithinResolvedRoot(canonRoot, cand) {
+		return cand
+	}
+	return ""
+}
+
+// escapeSBPLString escapes a string for safe embedding in a macOS Seatbelt
+// SBPL double-quoted string literal, rejecting NUL, LF, and CR characters.
+func escapeSBPLString(s string) (string, error) {
+	if strings.ContainsAny(s, "\x00\n\r") {
+		return "", fmt.Errorf("codingtools: SBPL path %q contains forbidden control character", s)
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 8)
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		default:
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String(), nil
+}

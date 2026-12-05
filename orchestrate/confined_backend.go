@@ -20,7 +20,8 @@ import (
 // confinedSubagentBackend wraps RestrictedHostBackend to block access to SQLite
 // session databases, owner lock files, subagent state directories, and journals.
 type confinedSubagentBackend struct {
-	inner *codingtools.RestrictedHostBackend
+	inner            *codingtools.RestrictedHostBackend
+	allowSandboxBash bool
 }
 
 func newConfinedSubagentBackend(root string, readOnly bool) (*confinedSubagentBackend, error) {
@@ -29,6 +30,14 @@ func newConfinedSubagentBackend(root string, readOnly bool) (*confinedSubagentBa
 		return nil, err
 	}
 	return &confinedSubagentBackend{inner: inner}, nil
+}
+
+func newSandboxedSubagentBackend(root string, runner codingtools.CommandRunner, policy codingtools.SandboxPolicy) (*confinedSubagentBackend, error) {
+	inner, err := codingtools.NewRestrictedHostBackendWithSandbox(root, false, runner, policy)
+	if err != nil {
+		return nil, err
+	}
+	return &confinedSubagentBackend{inner: inner, allowSandboxBash: true}, nil
 }
 
 func isForbiddenSubagentPath(rel string) bool {
@@ -58,6 +67,28 @@ func isForbiddenSubagentPath(rel string) bool {
 }
 
 func (b *confinedSubagentBackend) resolveConfinedPath(rawPath string) (string, error) {
+	return b.resolveAuthorizedPath(rawPath, false)
+}
+
+func (b *confinedSubagentBackend) resolveAuthorizedPath(rawPath string, write bool) (string, error) {
+	if b.inner.SandboxPolicy() != nil {
+		canonAbs, err := b.inner.ResolveAuthorizedTarget(rawPath, write)
+		if err != nil {
+			return "", err
+		}
+		canonRel, err := filepath.Rel(b.inner.Root(), canonAbs)
+		if err != nil {
+			return "", err
+		}
+		canonRel = filepath.Clean(canonRel)
+		if canonRel == ".." || strings.HasPrefix(canonRel, ".."+string(filepath.Separator)) || filepath.IsAbs(canonRel) {
+			return "", fmt.Errorf("orchestrate: path %q escapes confined root", rawPath)
+		}
+		if isForbiddenSubagentPath(canonRel) {
+			return "", fmt.Errorf("orchestrate: path %q targets a protected database or journal location", rawPath)
+		}
+		return canonRel, nil
+	}
 	rel, err := codingtools.ConfineRelativePath(b.inner.Root(), rawPath)
 	if err != nil {
 		return "", err
@@ -91,7 +122,7 @@ func (b *confinedSubagentBackend) resolveConfinedPath(rawPath string) (string, e
 }
 
 func (b *confinedSubagentBackend) validateAbsolutePath(rawPath string) (string, error) {
-	rel, err := b.resolveConfinedPath(rawPath)
+	rel, err := b.resolveAuthorizedPath(rawPath, true)
 	if err != nil {
 		return "", err
 	}
@@ -107,8 +138,23 @@ func (b *confinedSubagentBackend) Version() string {
 	return "subagent/" + b.inner.Version()
 }
 
+func (b *confinedSubagentBackend) SandboxPolicy() *codingtools.NormalizedSandboxPolicy {
+	return b.inner.SandboxPolicy()
+}
+
+func (b *confinedSubagentBackend) SearchOpenProbe() func(string) {
+	return b.inner.SearchOpenProbe()
+}
+
+func (b *confinedSubagentBackend) Close() error {
+	if b == nil || b.inner == nil {
+		return nil
+	}
+	return b.inner.Close()
+}
+
 func (b *confinedSubagentBackend) ReadFile(ctx context.Context, relPath string) ([]byte, error) {
-	rel, err := b.resolveConfinedPath(relPath)
+	rel, err := b.resolveAuthorizedPath(relPath, false)
 	if err != nil {
 		return nil, err
 	}
@@ -116,7 +162,7 @@ func (b *confinedSubagentBackend) ReadFile(ctx context.Context, relPath string) 
 }
 
 func (b *confinedSubagentBackend) WriteFile(ctx context.Context, relPath string, data []byte) error {
-	rel, err := b.resolveConfinedPath(relPath)
+	rel, err := b.resolveAuthorizedPath(relPath, true)
 	if err != nil {
 		return err
 	}
@@ -124,7 +170,7 @@ func (b *confinedSubagentBackend) WriteFile(ctx context.Context, relPath string,
 }
 
 func (b *confinedSubagentBackend) Stat(ctx context.Context, relPath string) (os.FileInfo, error) {
-	rel, err := b.resolveConfinedPath(relPath)
+	rel, err := b.resolveAuthorizedPath(relPath, false)
 	if err != nil {
 		return nil, err
 	}
@@ -132,14 +178,35 @@ func (b *confinedSubagentBackend) Stat(ctx context.Context, relPath string) (os.
 }
 
 func (b *confinedSubagentBackend) ReadDir(ctx context.Context, relPath string) ([]os.DirEntry, error) {
-	rel, err := b.resolveConfinedPath(relPath)
+	rel, err := b.resolveAuthorizedPath(relPath, false)
 	if err != nil {
 		return nil, err
 	}
-	return b.inner.ReadDir(ctx, rel)
+	entries, err := b.inner.ReadDir(ctx, rel)
+	if err != nil {
+		return nil, err
+	}
+	if b.inner.SandboxPolicy() == nil {
+		return entries, nil
+	}
+	filtered := make([]os.DirEntry, 0, len(entries))
+	for _, entry := range entries {
+		childRel := entry.Name()
+		if rel != "." {
+			childRel = filepath.Join(rel, entry.Name())
+		}
+		if isForbiddenSubagentPath(childRel) {
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	return filtered, nil
 }
 
-func (b *confinedSubagentBackend) RunCommand(context.Context, string, time.Duration, func(string)) (codingtools.CommandResult, error) {
+func (b *confinedSubagentBackend) RunCommand(ctx context.Context, command string, timeout time.Duration, update func(string)) (codingtools.CommandResult, error) {
+	if b.allowSandboxBash {
+		return b.inner.RunCommand(ctx, command, timeout, update)
+	}
 	return codingtools.CommandResult{}, errors.New("orchestrate: shell execution is disabled for subagents")
 }
 
@@ -172,7 +239,7 @@ func wrapSubagentJournalTools(tools []agent.Tool, backend *confinedSubagentBacke
 					if err != nil {
 						return "", err
 					}
-					if _, err := backend.resolveConfinedPath(rawPath); err != nil {
+					if _, err := backend.resolveAuthorizedPath(rawPath, true); err != nil {
 						return "", err
 					}
 					return orig.Prepare(ctx, key, args)
@@ -182,7 +249,7 @@ func wrapSubagentJournalTools(tools []agent.Tool, backend *confinedSubagentBacke
 					if err != nil {
 						return err
 					}
-					intentRel, err := backend.resolveConfinedPath(rawPath)
+					intentRel, err := backend.resolveAuthorizedPath(rawPath, true)
 					if err != nil {
 						return err
 					}
@@ -191,7 +258,7 @@ func wrapSubagentJournalTools(tools []agent.Tool, backend *confinedSubagentBacke
 						if err != nil {
 							return err
 						}
-						metaRel, err := backend.resolveConfinedPath(metaTarget)
+						metaRel, err := backend.resolveAuthorizedPath(metaTarget, true)
 						if err != nil {
 							return err
 						}

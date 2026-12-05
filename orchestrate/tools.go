@@ -72,32 +72,73 @@ func poolModeCeiling(pool *Pool) codingtools.Mode {
 	return pool.allowedMode
 }
 
+func isWritableSubagentMode(mode string) bool {
+	return mode == "host" || mode == "sandbox"
+}
+
+func subagentModeRank(mode string) int {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "host":
+		return 2
+	case "sandbox":
+		return 1
+	case "readonly", "container":
+		return 0
+	default:
+		return 0
+	}
+}
+
 func effectiveWriteCallerMode(callerMode, rootParentMode string) string {
+	callerMode = strings.ToLower(strings.TrimSpace(callerMode))
+	rootParentMode = strings.ToLower(strings.TrimSpace(rootParentMode))
 	if callerMode == "readonly" || rootParentMode == "readonly" {
 		return "readonly"
 	}
-	return callerMode
+	if callerMode == "container" || rootParentMode == "container" {
+		return "container"
+	}
+	if subagentModeRank(callerMode) <= subagentModeRank(rootParentMode) {
+		return callerMode
+	}
+	return rootParentMode
 }
 
 func checkWriteModeAllowed(callerMode string, poolCeiling codingtools.Mode, targetMode string) error {
-	if targetMode != "host" {
+	return checkSubagentModeAllowed(callerMode, poolCeiling, targetMode, true)
+}
+
+func checkSubagentModeAllowed(callerMode string, poolCeiling codingtools.Mode, targetMode string, allowSandbox bool) error {
+	switch targetMode {
+	case "readonly":
 		return nil
+	case "sandbox":
+		if !allowSandbox {
+			return errors.New("orchestrate: sandbox subagent mode is not enabled")
+		}
+		if callerMode == "readonly" || callerMode == "container" {
+			return fmt.Errorf("orchestrate: %s parent cannot spawn a sandbox subagent or resume a writable turn", callerMode)
+		}
+		if poolCeiling == codingtools.ModeReadOnly {
+			return errors.New("orchestrate: pool policy ceiling is readonly; sandbox subagent denied")
+		}
+		return nil
+	case "host":
+		if callerMode != "host" {
+			return fmt.Errorf("orchestrate: %s parent cannot spawn a host subagent or resume a writable turn", callerMode)
+		}
+		if poolCeiling == codingtools.ModeReadOnly {
+			return errors.New("orchestrate: pool policy ceiling is readonly; host subagent denied")
+		}
+		return nil
+	default:
+		return fmt.Errorf("orchestrate: unsupported subagent mode %q", targetMode)
 	}
-	if callerMode == "readonly" {
-		return errors.New("orchestrate: readonly parent cannot spawn a host subagent or resume a writable turn")
-	}
-	if poolCeiling == codingtools.ModeReadOnly {
-		return errors.New("orchestrate: pool policy ceiling is readonly; host subagent denied")
-	}
-	return nil
 }
 
 func (m *TreeManager) spawnTool(scope callerScope) durabletool.DurableTool {
-	return durabletool.ToolRegistration{
-		Definition: agent.ToolSpec{
-			Name:        "spawn_subagent",
-			Description: "Create and launch a persistent isolated subagent session with optional blocking wait.",
-			Parameters: json.RawMessage(`{
+	cfg := m.config()
+	params := json.RawMessage(`{
 				"type": "object",
 				"properties": {
 					"id": {"type": "string", "description": "Optional unique subagent identifier"},
@@ -107,7 +148,27 @@ func (m *TreeManager) spawnTool(scope callerScope) durabletool.DurableTool {
 					"wait": {"type": "boolean", "description": "Wait for the first turn to finish before returning (default false)"}
 				},
 				"required": ["prompt"]
-			}`),
+			}`)
+	version := "1/tree/spawn_subagent"
+	if cfg.effectiveSchemaVersion() >= 2 {
+		params = json.RawMessage(`{
+				"type": "object",
+				"properties": {
+					"id": {"type": "string", "description": "Optional unique subagent identifier"},
+					"prompt": {"type": "string", "description": "Initial task instruction for the subagent"},
+					"mode": {"type": "string", "enum": ["readonly", "sandbox", "host"], "description": "Permission mode (default readonly)"},
+					"work_dir": {"type": "string", "description": "Working directory inside parent work_dir (default parent work_dir)"},
+					"wait": {"type": "boolean", "description": "Wait for the first turn to finish before returning (default false)"}
+				},
+				"required": ["prompt"]
+			}`)
+		version = "2/tree/spawn_subagent"
+	}
+	return durabletool.ToolRegistration{
+		Definition: agent.ToolSpec{
+			Name:        "spawn_subagent",
+			Description: "Create and launch a persistent isolated subagent session with optional blocking wait.",
+			Parameters:  params,
 		},
 		OutputSchema: json.RawMessage(`{
 			"type": "object",
@@ -122,7 +183,7 @@ func (m *TreeManager) spawnTool(scope callerScope) durabletool.DurableTool {
 			"required": ["subagent_id", "turn", "status"]
 		}`),
 		Replay:  durable.ReplaySafe,
-		Version: "1/tree/spawn_subagent",
+		Version: version,
 		Run: func(ctx context.Context, inv durabletool.ToolInvocation) (durabletool.ToolExecution, error) {
 			return m.execSpawn(ctx, scope, inv)
 		},
@@ -158,15 +219,19 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 	if mode == "" {
 		mode = "readonly"
 	}
-	if mode != "readonly" && mode != "host" {
+	cfg := m.config()
+	sandboxEnabled := cfg.effectiveSchemaVersion() >= 2
+	if mode != "readonly" && mode != "host" && mode != "sandbox" {
+		if sandboxEnabled {
+			return durabletool.ToolExecution{}, fmt.Errorf("orchestrate: invalid subagent mode %q (use readonly, sandbox, or host)", args.Mode)
+		}
 		return durabletool.ToolExecution{}, fmt.Errorf("orchestrate: invalid subagent mode %q (use readonly or host)", args.Mode)
 	}
 
-	cfg := m.config()
 	if callerDepth+1 > cfg.MaxDepth {
 		return durabletool.ToolExecution{}, fmt.Errorf("orchestrate: subagent depth %d exceeds maxDepth %d", callerDepth+1, cfg.MaxDepth)
 	}
-	if err := checkWriteModeAllowed(effectiveWriteCallerMode(callerMode, cfg.ParentMode), poolModeCeiling(cfg.Pool), mode); err != nil {
+	if err := checkSubagentModeAllowed(effectiveWriteCallerMode(callerMode, cfg.ParentMode), poolModeCeiling(cfg.Pool), mode, sandboxEnabled); err != nil {
 		return durabletool.ToolExecution{}, err
 	}
 
@@ -223,12 +288,12 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 		if err != nil {
 			return err
 		}
-		if mode != "host" {
+		if !isWritableSubagentMode(mode) {
 			journalDir = ""
 		}
 
 		now := host.Now()
-		if mode == "host" {
+		if isWritableSubagentMode(mode) {
 			if err := acquireWriteLeaseLocked(&state, id, id, workDir, false, now); err != nil {
 				return err
 			}
@@ -401,12 +466,12 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 		if rec.Running {
 			return fmt.Errorf("orchestrate: subagent %q is already running turn %d", args.ID, rec.ActiveTurn)
 		}
-		if err := checkWriteModeAllowed(effectiveWriteCallerMode(callerMode, cfg.ParentMode), poolModeCeiling(cfg.Pool), rec.Mode); err != nil {
+		if err := checkSubagentModeAllowed(effectiveWriteCallerMode(callerMode, cfg.ParentMode), poolModeCeiling(cfg.Pool), rec.Mode, true); err != nil {
 			return err
 		}
 
 		now := host.Now()
-		if rec.Mode == "host" {
+		if isWritableSubagentMode(rec.Mode) {
 			if err := acquireWriteLeaseLocked(&state, rec.ID, rec.ID, rec.WorkDir, false, now); err != nil {
 				return err
 			}

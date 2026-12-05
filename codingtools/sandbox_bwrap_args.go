@@ -1,0 +1,150 @@
+package codingtools
+
+import (
+	"cmp"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+)
+
+// BuildBwrapArgs constructs Linux bubblewrap (bwrap) CLI arguments for policy.
+// Platform-independent so macOS unit tests verify Scenario A (fail-closed on
+// missing writable-root deny targets) and Scenario B (all mount/network flags).
+func BuildBwrapArgs(policy NormalizedSandboxPolicy, cwd, command string) ([]string, error) {
+	return buildBwrapArgsWithStat(policy, cwd, command, os.Lstat)
+}
+
+func buildBwrapArgsWithStat(
+	policy NormalizedSandboxPolicy,
+	cwd, command string,
+	lstat func(string) (os.FileInfo, error),
+) ([]string, error) {
+	if lstat == nil {
+		lstat = os.Lstat
+	}
+	if strings.TrimSpace(policy.Root) == "" {
+		return nil, errors.New("codingtools: bwrap requires normalized policy root")
+	}
+
+	chdir := policy.Root
+	if strings.TrimSpace(cwd) != "" {
+		rel, err := ConfineRelativePath(policy.Root, cwd)
+		if err != nil {
+			return nil, err
+		}
+		if rel != "." {
+			chdir = filepath.Join(policy.Root, rel)
+		}
+	}
+
+	args := []string{
+		"--die-with-parent",
+		"--unshare-pid",
+		"--unshare-uts",
+		"--unshare-ipc",
+	}
+	if !policy.AllowNetwork {
+		args = append(args, "--unshare-net")
+	}
+	args = append(args,
+		"--ro-bind", "/", "/",
+		"--dev", "/dev",
+		"--proc", "/proc",
+		"--tmpfs", "/tmp",
+		"--bind", policy.Root, policy.Root,
+	)
+
+	// Track which host roots are mounted read-write inside the bwrap namespace.
+	// /tmp (and host os.TempDir()) is replaced by the private --tmpfs /tmp.
+	canonTemp, _ := canonicalizeWithAncestor(os.TempDir(), 0)
+	boundWritable := []string{policy.Root}
+	for _, w := range policy.WritableRoots {
+		if w == policy.Root || w == "/tmp" || (canonTemp != "" && w == canonTemp) {
+			continue
+		}
+		info, err := lstat(w)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		args = append(args, "--bind", w, w)
+		boundWritable = append(boundWritable, w)
+	}
+
+	isUnderWritable := func(p string) bool {
+		_, hit := matchesAnyRule(boundWritable, p)
+		return hit
+	}
+
+	// Build sets so DenyRead/ProtectedPaths take precedence over DenyWrite.
+	hideSet := make(map[string]struct{}, len(policy.DenyRead)+len(policy.ProtectedPaths))
+	var hidePaths []string
+	for _, list := range [][]string{policy.DenyRead, policy.ProtectedPaths} {
+		for _, p := range list {
+			if _, ok := hideSet[p]; !ok {
+				hideSet[p] = struct{}{}
+				hidePaths = append(hidePaths, p)
+			}
+		}
+	}
+	sortByPathDepth(hidePaths)
+
+	var roPaths []string
+	for _, p := range policy.DenyWrite {
+		if _, hidden := hideSet[p]; hidden {
+			continue
+		}
+		roPaths = append(roPaths, p)
+	}
+	sortByPathDepth(roPaths)
+
+	// 1. Enforce DenyWrite (write-blocked, readable when existing): --ro-bind <p> <p>.
+	for _, p := range roPaths {
+		_, err := lstat(p)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				if isUnderWritable(p) && policy.StrictMissingDenyWrite {
+					return nil, fmt.Errorf("%w: missing DenyWrite target %q inside writable root cannot be safely enforced by bwrap", ErrSandboxPolicyUnenforceable, p)
+				}
+				continue
+			}
+			return nil, fmt.Errorf("codingtools: lstat DenyWrite %q: %w", p, err)
+		}
+		args = append(args, "--ro-bind", p, p)
+	}
+
+	// 2. Enforce DenyRead + ProtectedPaths (both read & write blocked):
+	//    existing dir -> --tmpfs <p> --remount-ro <p>
+	//    existing file -> --ro-bind /dev/null <p>
+	for _, p := range hidePaths {
+		info, err := lstat(p)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				if isUnderWritable(p) && policy.StrictMissingDenyWrite {
+					return nil, fmt.Errorf("%w: missing protected/deny-read target %q inside writable root cannot be safely enforced by bwrap", ErrSandboxPolicyUnenforceable, p)
+				}
+				continue
+			}
+			return nil, fmt.Errorf("codingtools: lstat protected/deny-read %q: %w", p, err)
+		}
+		if info.IsDir() {
+			args = append(args, "--tmpfs", p, "--remount-ro", p)
+		} else {
+			args = append(args, "--ro-bind", "/dev/null", p)
+		}
+	}
+
+	args = append(args, "--chdir", chdir, "--", "/bin/bash", "-c", command)
+	return args, nil
+}
+
+func sortByPathDepth(paths []string) {
+	slices.SortFunc(paths, func(a, b string) int {
+		if c := cmp.Compare(len(a), len(b)); c != 0 {
+			return c
+		}
+		return cmp.Compare(a, b)
+	})
+}

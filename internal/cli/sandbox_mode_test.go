@@ -1,0 +1,366 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/gopi/codingtools"
+	"github.com/tsukisic/gopi/durable"
+	"github.com/tsukisic/gopi/provider"
+	"github.com/tsukisic/gopi/resources"
+	"github.com/tsukisic/gopi/sdk"
+	"github.com/tsukisic/gopi/sdk/durabletool"
+	"github.com/tsukisic/gopi/workspace"
+)
+
+type cliTestRunner struct {
+	kind   string
+	closed atomic.Int32
+}
+
+func (r *cliTestRunner) Kind() string { return r.kind }
+func (r *cliTestRunner) Run(_ context.Context, _, _ string, _ time.Duration, _ func(string)) (codingtools.CommandResult, error) {
+	return codingtools.CommandResult{Output: "ok-" + r.kind, ExitCode: 0}, nil
+}
+func (r *cliTestRunner) Close() error {
+	r.closed.Add(1)
+	return nil
+}
+
+type blockingTestProvider struct {
+	fn func(ctx context.Context, req agent.Request) (agent.Reply, error)
+}
+
+func (p blockingTestProvider) Stream(ctx context.Context, req agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
+	return p.fn(ctx, req)
+}
+
+func TestExecModeFlagsSettingsAndACPFourModes(t *testing.T) {
+	// parseExecMode("") stays host; all 4 modes accepted.
+	m, err := parseExecMode("")
+	if err != nil || m != execModeHost {
+		t.Fatalf("parseExecMode(\"\") = %q, %v; want host", m, err)
+	}
+	for _, tc := range []struct {
+		raw  string
+		want execMode
+	}{
+		{"host", execModeHost},
+		{"readonly", execModeReadOnly},
+		{"sandbox", execModeSandbox},
+		{"container", execModeContainer},
+	} {
+		got, err := parseExecMode(tc.raw)
+		if err != nil || got != tc.want {
+			t.Fatalf("parseExecMode(%q) = %q, %v; want %q", tc.raw, got, err, tc.want)
+		}
+		if !isExecModeArg(tc.raw) {
+			t.Fatalf("isExecModeArg(%q) = false, want true", tc.raw)
+		}
+	}
+
+	// CLI flags --exec-mode and --sandbox-image parse cleanly without touching --mode.
+	opts, err := parseOptions([]string{"--mode", "text", "--exec-mode", "container", "--sandbox-image", "golang:1.27"}, io.Discard)
+	if err != nil {
+		t.Fatalf("parseOptions: %v", err)
+	}
+	if opts.mode != "text" || opts.execMode != "container" || opts.sandboxImage != "golang:1.27" {
+		t.Fatalf("unexpected opts: mode=%q execMode=%q sandboxImage=%q", opts.mode, opts.execMode, opts.sandboxImage)
+	}
+
+	// settings.json execMode and sandboxImage resolution.
+	res := &resources.Resources{
+		CWD: t.TempDir(),
+		Settings: map[string]json.RawMessage{
+			"execMode":     json.RawMessage(`"sandbox"`),
+			"sandboxImage": json.RawMessage(`"alpine:3.21"`),
+		},
+	}
+	if got, err := resolveExecMode("", res); err != nil || got != execModeSandbox {
+		t.Fatalf("resolveExecMode from settings = %q, %v", got, err)
+	}
+	if got := resolveSetting("", res, "sandboxImage"); got != "alpine:3.21" {
+		t.Fatalf("sandboxImage from settings = %q, want alpine:3.21", got)
+	}
+
+	// ACP Snapshot exposes all 4 modes in BOTH AvailableModes and ConfigOptions["mode"].
+	ctx := context.Background()
+	cwd := t.TempDir()
+	reg, err := provider.LoadRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	routes := newModelRoutes(reg)
+	ws, err := workspace.Open(ctx, "", "durable", sdk.Config{
+		CWD:      cwd,
+		Provider: routes,
+		Model:    "mock/model",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.Close()
+	host := &toolHost{
+		cwd:     cwd,
+		home:    t.TempDir(),
+		target:  ws,
+		runtime: &modeRuntime{mode: execModeSandbox},
+	}
+	acpSess := &cliACPSession{
+		id:     "s1",
+		cwd:    cwd,
+		ws:     ws,
+		host:   host,
+		routes: routes,
+	}
+	snap := acpSess.Snapshot()
+	if snap.Modes == nil || snap.Modes.CurrentModeID != "sandbox" {
+		t.Fatalf("unexpected ACP modes state: %+v", snap.Modes)
+	}
+	var availIDs []string
+	for _, am := range snap.Modes.AvailableModes {
+		availIDs = append(availIDs, am.ID)
+	}
+	for _, want := range []string{"host", "sandbox", "container", "readonly"} {
+		if !slices.Contains(availIDs, want) {
+			t.Fatalf("ACP AvailableModes missing %q: %v", want, availIDs)
+		}
+	}
+	var cfgModeVals []string
+	for _, opt := range snap.ConfigOptions {
+		if opt.ID == "mode" {
+			for _, o := range opt.Options {
+				cfgModeVals = append(cfgModeVals, o.Value)
+			}
+		}
+	}
+	for _, want := range []string{"host", "sandbox", "container", "readonly"} {
+		if !slices.Contains(cfgModeVals, want) {
+			t.Fatalf("ACP ConfigOptions[mode] missing %q: %v", want, cfgModeVals)
+		}
+	}
+}
+
+func TestSwitchExecModeTurnAdmissionMutexActiveParkedCandidateFailAndIdle(t *testing.T) {
+	ctx := context.Background()
+	cwd := t.TempDir()
+	canonCWD, err := filepath.EvalSymlinks(cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := t.TempDir()
+	dbPath := filepath.Join(home, "sessions", "test-sess.sqlite")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	inFlightCh := make(chan struct{})
+	releaseTurnCh := make(chan struct{})
+	var closeInFlight sync.Once
+	var modeCall atomic.Int32
+
+	prov := blockingTestProvider{
+		fn: func(_ context.Context, _ agent.Request) (agent.Reply, error) {
+			n := modeCall.Add(1)
+			if n == 1 {
+				// Active turn: block until test asserts switchExecMode rejects immediately.
+				closeInFlight.Do(func() { close(inFlightCh) })
+				<-releaseTurnCh
+				return agent.Reply{
+					StopReason: "stop",
+					Content:    []agent.Block{{Type: "text", Text: "turn1-done"}},
+				}, nil
+			}
+			// Turn 2: call park_me tool so session parks!
+			return agent.Reply{
+				StopReason: "tool_use",
+				Content: []agent.Block{{
+					Type:      "tool_call",
+					ID:        "park-call-1",
+					Name:      "park_me",
+					Arguments: json.RawMessage(`{}`),
+				}},
+			}, nil
+		},
+	}
+
+	parkTool := durabletool.ToolRegistration{
+		Definition: agent.ToolSpec{
+			Name:        "park_me",
+			Description: "parks generation",
+			Parameters:  json.RawMessage(`{"type":"object","properties":{}}`),
+		},
+		Replay:  durable.ReplaySafe,
+		Version: "1/park_me",
+		Run: func(_ context.Context, _ durabletool.ToolInvocation) (durabletool.ToolExecution, error) {
+			return durabletool.ToolExecution{
+				Park: &durabletool.ToolPark{
+					Checkpoint: json.RawMessage(`{"waiting":true}`),
+					Signals:    []string{"never-arrives"},
+				},
+			}, nil
+		},
+	}
+
+	reg, err := provider.LoadRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	routes := newModelRoutes(reg)
+
+	ws, err := workspace.Open(ctx, dbPath, "durable", sdk.Config{
+		CWD:      canonCWD,
+		Provider: prov,
+		Model:    "mock/model",
+		Tools:    []agent.Tool{parkTool},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.Close()
+
+	sandboxRunner := &cliTestRunner{kind: "sbx-1"}
+	containerRunner := &cliTestRunner{kind: "ctr-1"}
+	var failCandidate atomic.Bool
+
+	commands := &commandSet{session: ws, routes: routes, dir: filepath.Dir(dbPath), launchCWD: canonCWD}
+	host := &toolHost{
+		cwd:      canonCWD,
+		home:     home,
+		options:  options{offline: true, execMode: "sandbox", sandboxImage: "alpine:3"},
+		stderr:   io.Discard,
+		target:   ws,
+		commands: commands,
+		sandboxRunnerFactory: func(mode execMode, policy codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
+			// Verify session storage DB is in ProtectedPaths!
+			canonDB, _ := filepath.EvalSymlinks(filepath.Dir(dbPath))
+			wantDB := filepath.Join(canonDB, filepath.Base(dbPath))
+			if !slices.Contains(policy.ProtectedPaths, wantDB) {
+				t.Errorf("ProtectedPaths missing session DB %q: %v", wantDB, policy.ProtectedPaths)
+			}
+			if failCandidate.Load() {
+				return nil, errors.New("candidate image unavailable")
+			}
+			if mode == execModeContainer {
+				return containerRunner, nil
+			}
+			return sandboxRunner, nil
+		},
+	}
+	defer host.close()
+	commands.host = host
+	res := &resources.Resources{CWD: canonCWD, Settings: map[string]json.RawMessage{}}
+	if err := host.installExecution(ctx, res, routes, trustAllowed, "", nil); err != nil {
+		t.Fatalf("installExecution: %v", err)
+	}
+	if host.currentMode() != execModeSandbox {
+		t.Fatalf("initial mode = %q, want sandbox", host.currentMode())
+	}
+
+	// Re-install our custom provider + parkTool on ws for deterministic turn control,
+	// while keeping host's sandboxBackend intact.
+	if _, err := ws.SetExecution(prov, "", []agent.Tool{parkTool}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Candidate build failure has ZERO side effects (old runner NOT closed, mode stays sandbox).
+	failCandidate.Store(true)
+	if _, err := host.switchExecMode(ctx, execModeContainer); err == nil {
+		t.Fatal("expected candidate build failure to return error")
+	}
+	if host.currentMode() != execModeSandbox {
+		t.Fatalf("mode changed after candidate failure: %q", host.currentMode())
+	}
+	if sandboxRunner.closed.Load() != 0 {
+		t.Fatalf("old sandbox runner was closed on candidate failure!")
+	}
+	failCandidate.Store(false)
+
+	// 2. Active turn running: switchExecMode MUST reject immediately without blocking on drained!
+	turnDone := make(chan error, 1)
+	go func() {
+		turnDone <- ws.Prompt(ctx, "blocking turn")
+	}()
+	<-inFlightCh
+
+	start := time.Now()
+	_, activeErr := host.switchExecMode(ctx, execModeContainer)
+	elapsed := time.Since(start)
+	if !errors.Is(activeErr, sdk.ErrBusy) {
+		t.Fatalf("active turn switchExecMode = %v, want sdk.ErrBusy", activeErr)
+	}
+	if elapsed > 1*time.Second {
+		t.Fatalf("switchExecMode blocked during active turn (%v), must reject immediately!", elapsed)
+	}
+	if host.currentMode() != execModeSandbox || sandboxRunner.closed.Load() != 0 {
+		t.Fatalf("active turn rejection mutated runtime: mode=%q closed=%d", host.currentMode(), sandboxRunner.closed.Load())
+	}
+	if containerRunner.closed.Load() != 1 {
+		t.Fatalf("rejected candidate containerRunner was not cleaned up: closed=%d", containerRunner.closed.Load())
+	}
+
+	close(releaseTurnCh)
+	if err := <-turnDone; err != nil {
+		t.Fatalf("active turn finished with err: %v", err)
+	}
+
+	// 3. Parked turn: start turn 2 which parks on park_me -> switchExecMode MUST reject immediately!
+	parkErr := ws.Prompt(ctx, "park turn")
+	if !errors.Is(parkErr, durabletool.ErrSessionParked) {
+		t.Fatalf("expected ErrSessionParked, got %v", parkErr)
+	}
+	candidate2 := &cliTestRunner{kind: "ctr-2"}
+	host.sandboxRunnerFactory = func(mode execMode, _ codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
+		return candidate2, nil
+	}
+	start = time.Now()
+	_, parkedSwitchErr := host.switchExecMode(ctx, execModeContainer)
+	elapsed = time.Since(start)
+	if !errors.Is(parkedSwitchErr, sdk.ErrBusy) {
+		t.Fatalf("parked turn switchExecMode = %v, want sdk.ErrBusy", parkedSwitchErr)
+	}
+	if elapsed > 1*time.Second {
+		t.Fatalf("switchExecMode blocked on parked generation (%v), must reject immediately!", elapsed)
+	}
+	if candidate2.closed.Load() != 1 {
+		t.Fatalf("rejected parked-turn candidate was not cleaned up: closed=%d", candidate2.closed.Load())
+	}
+
+	// Abort parked generation so session returns to idle.
+	st, err := ws.SessionStatus(ctx)
+	if err != nil {
+		t.Fatalf("SessionStatus: %v", err)
+	}
+	if err := ws.AbortPending(ctx, st.SelectionID, st.GenerationID); err != nil {
+		t.Fatalf("AbortPending: %v", err)
+	}
+
+	// 4. Idle switch sandbox -> container succeeds and closes old sandboxRunner cleanly!
+	candidate3 := &cliTestRunner{kind: "ctr-3"}
+	host.sandboxRunnerFactory = func(mode execMode, _ codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
+		return candidate3, nil
+	}
+	out, err := host.switchExecMode(ctx, execModeContainer)
+	if err != nil || out != "mode=container" {
+		t.Fatalf("idle switchExecMode(container) = %q, %v", out, err)
+	}
+	if host.currentMode() != execModeContainer {
+		t.Fatalf("mode = %q, want container", host.currentMode())
+	}
+	if sandboxRunner.closed.Load() != 1 {
+		t.Fatalf("old sandboxRunner was not closed on idle mode switch: closed=%d", sandboxRunner.closed.Load())
+	}
+	if candidate3.closed.Load() != 0 {
+		t.Fatalf("active candidate3 should stay open: closed=%d", candidate3.closed.Load())
+	}
+}
