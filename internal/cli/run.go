@@ -31,13 +31,19 @@ func Run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer)
 }
 
 // RunExecutable runs GoPi using the unified durable SQLite engine.
-func RunExecutable(ctx context.Context, _ string, args []string, in, out *os.File, stderr io.Writer) error {
+func RunExecutable(ctx context.Context, execName string, args []string, in, out *os.File, stderr io.Writer) error {
+	if isACPExecutableName(execName) {
+		return acpCommand(ctx, args, in, out, stderr)
+	}
 	return run(ctx, args, in, out, stderr, tui.RunWithOptions)
 }
 
 type tuiRunner func(context.Context, sdk.Conversation, io.Reader, io.Writer, []agent.Message, tui.Options, ...sdk.Commands) error
 
 func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer, runTUI tuiRunner) (runErr error) {
+	if len(args) > 0 && args[0] == "acp" {
+		return acpCommand(ctx, args[1:], in, out, stderr)
+	}
 	if len(args) > 0 && args[0] == "connect" {
 		return connectCommand(ctx, args[1:], out, stderr)
 	}

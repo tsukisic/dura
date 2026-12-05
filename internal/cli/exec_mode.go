@@ -255,6 +255,16 @@ func (h *toolHost) discoverMCPManager(ctx context.Context, res *resources.Resour
 	if err != nil {
 		return nil, err
 	}
+	if len(h.extraMCPServers) > 0 {
+		if serverConfigs == nil {
+			serverConfigs = make(map[string]mcpclient.Config, len(h.extraMCPServers))
+		}
+		for name, cfg := range h.extraMCPServers {
+			if _, exists := serverConfigs[name]; !exists {
+				serverConfigs[name] = cfg
+			}
+		}
+	}
 
 	mgr, err := mcpclient.NewManager(ctx, serverConfigs, mcpclient.WithReservedToolNames(reservedBuiltinToolNames()...))
 	if err != nil {

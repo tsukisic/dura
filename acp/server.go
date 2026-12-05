@@ -1,0 +1,1095 @@
+package acp
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"sync"
+
+	"github.com/tsukisic/gopi/agent"
+)
+
+// ErrSessionNotFound indicates an unknown session ID.
+var ErrSessionNotFound = errors.New("acp: session not found")
+
+// CreateSessionRequest carries inputs from ACP session/new.
+type CreateSessionRequest struct {
+	CWD                   string
+	AdditionalDirectories []string
+	MCPServers            []MCPServerConfig
+}
+
+// OpenSessionRequest carries inputs from ACP session/load or session/resume.
+type OpenSessionRequest struct {
+	SessionID             string
+	CWD                   string
+	AdditionalDirectories []string
+	MCPServers            []MCPServerConfig
+}
+
+// SessionSnapshot captures the session's current model, mode, and config metadata.
+type SessionSnapshot struct {
+	Modes         *SessionModeState
+	Models        *SessionModelState
+	ConfigOptions []SessionConfigOption
+	ContextWindow int64
+}
+
+// SessionHandle represents one open agent session managed by the ACP server.
+type SessionHandle interface {
+	ID() string
+	CWD() string
+	Snapshot() SessionSnapshot
+	Messages() []agent.Message
+	SetModel(ctx context.Context, modelID string) (SessionSnapshot, error)
+	SetThinking(ctx context.Context, level string) (SessionSnapshot, error)
+	SetMode(ctx context.Context, modeID string) (SessionSnapshot, error)
+	Prompt(ctx context.Context, msg agent.Message) error
+	Abort()
+	Subscribe(func(agent.Event)) func()
+	Close() error
+}
+
+// Backend bridges ACP lifecycle RPCs to the concrete agent runtime.
+type Backend interface {
+	AgentInfo() Implementation
+	CreateSession(ctx context.Context, req CreateSessionRequest) (SessionHandle, error)
+	OpenSession(ctx context.Context, req OpenSessionRequest) (SessionHandle, error)
+	ListSessions(ctx context.Context, cwd string) ([]SessionInfo, error)
+	DeleteSession(ctx context.Context, sessionID string) error
+}
+
+type managedSession struct {
+	handle SessionHandle
+
+	turnMu     sync.Mutex
+	turnActive bool
+	turnCancel context.CancelFunc
+	turnDone   chan struct{}
+}
+
+func (m *managedSession) cancelActiveTurn() <-chan struct{} {
+	m.turnMu.Lock()
+	defer m.turnMu.Unlock()
+	if !m.turnActive {
+		return nil
+	}
+	if m.turnCancel != nil {
+		m.turnCancel()
+	}
+	m.handle.Abort()
+	return m.turnDone
+}
+
+// Server serves ACP v1 requests over an NDJSON-RPC Transport.
+type Server struct {
+	backend   Backend
+	transport *Transport
+	stderr    io.Writer
+
+	mu       sync.Mutex
+	sessions map[string]*managedSession
+	wg       sync.WaitGroup
+}
+
+// NewServer constructs an ACP v1 server writing frames to out and diagnostics to stderr.
+func NewServer(backend Backend, in io.Reader, out io.Writer, stderr io.Writer) *Server {
+	if stderr == nil {
+		stderr = io.Discard
+	}
+	return &Server{
+		backend:   backend,
+		transport: NewTransport(in, out),
+		stderr:    stderr,
+		sessions:  make(map[string]*managedSession),
+	}
+}
+
+// Serve processes incoming JSON-RPC frames until EOF or ctx cancellation.
+func (s *Server) Serve(ctx context.Context) error {
+	serveCtx, cancelServe := context.WithCancel(ctx)
+	defer func() {
+		cancelServe()
+		s.shutdownAll()
+		s.wg.Wait()
+	}()
+
+	type readResult struct {
+		line []byte
+		err  error
+	}
+	lines := make(chan readResult)
+	go func() {
+		defer close(lines)
+		for {
+			line, err := s.transport.ReadLine()
+			select {
+			case lines <- readResult{line: line, err: err}:
+			case <-serveCtx.Done():
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	for {
+		select {
+		case <-serveCtx.Done():
+			return nil
+		case res, ok := <-lines:
+			if !ok {
+				return nil
+			}
+			if res.err != nil {
+				if errors.Is(res.err, io.EOF) {
+					return nil
+				}
+				fmt.Fprintf(s.stderr, "acp read error: %v\n", res.err)
+				return res.err
+			}
+			s.handleFrame(serveCtx, res.line)
+		}
+	}
+}
+
+func (s *Server) shutdownAll() {
+	s.mu.Lock()
+	list := make([]*managedSession, 0, len(s.sessions))
+	for id, ms := range s.sessions {
+		list = append(list, ms)
+		delete(s.sessions, id)
+	}
+	s.mu.Unlock()
+
+	for _, ms := range list {
+		if done := ms.cancelActiveTurn(); done != nil {
+			<-done
+		}
+		if err := ms.handle.Close(); err != nil {
+			fmt.Fprintf(s.stderr, "acp close session %s: %v\n", ms.handle.ID(), err)
+		}
+	}
+}
+
+func (s *Server) handleFrame(ctx context.Context, line []byte) {
+	var req rpcRequest
+	if err := json.Unmarshal(line, &req); err != nil {
+		_ = s.transport.SendError(nil, ErrCodeParseError, "parse error: "+err.Error(), nil)
+		return
+	}
+	if req.Method == "" {
+		if len(req.ID) > 0 {
+			_ = s.transport.SendError(req.ID, ErrCodeInvalidRequest, "missing method", nil)
+		}
+		return
+	}
+
+	// Notifications have no id and expect no response.
+	isNotification := len(req.ID) == 0 || string(req.ID) == "null"
+	if isNotification {
+		s.handleNotification(req.Method, req.Params)
+		return
+	}
+
+	// Run session/prompt asynchronously so session/cancel and other RPCs stay responsive.
+	if req.Method == "session/prompt" {
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			result, rpcErr := s.handlePrompt(ctx, req.Params)
+			if rpcErr != nil {
+				_ = s.transport.SendError(req.ID, rpcErr.Code, rpcErr.Message, rpcErr.Data)
+				return
+			}
+			_ = s.transport.SendResponse(req.ID, result)
+		}()
+		return
+	}
+
+	result, rpcErr := s.dispatchRequest(ctx, req.Method, req.Params)
+	if rpcErr != nil {
+		_ = s.transport.SendError(req.ID, rpcErr.Code, rpcErr.Message, rpcErr.Data)
+		return
+	}
+	_ = s.transport.SendResponse(req.ID, result)
+}
+
+func (s *Server) handleNotification(method string, params json.RawMessage) {
+	switch method {
+	case "session/cancel":
+		var p SessionIDParams
+		if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.SessionID) == "" {
+			return
+		}
+		if ms := s.getSession(p.SessionID); ms != nil {
+			ms.cancelActiveTurn()
+		}
+	case "notifications/initialized", "initialized":
+		// No-op lifecycle notification.
+	}
+}
+
+func (s *Server) dispatchRequest(ctx context.Context, method string, params json.RawMessage) (any, *RPCError) {
+	switch method {
+	case "initialize":
+		return s.handleInitialize(params)
+	case "authenticate":
+		return map[string]any{}, nil
+	case "session/new":
+		return s.handleNewSession(ctx, params)
+	case "session/load":
+		return s.handleLoadSession(ctx, params)
+	case "session/resume":
+		return s.handleResumeSession(ctx, params)
+	case "session/list":
+		return s.handleListSessions(ctx, params)
+	case "session/close":
+		return s.handleCloseSession(params)
+	case "session/delete":
+		return s.handleDeleteSession(ctx, params)
+	case "session/set_model":
+		return s.handleSetModel(ctx, params)
+	case "session/set_mode":
+		return s.handleSetMode(ctx, params)
+	case "session/set_config_option":
+		return s.handleSetConfigOption(ctx, params)
+	default:
+		return nil, &RPCError{Code: ErrCodeMethodNotFound, Message: fmt.Sprintf("method not found: %s", method)}
+	}
+}
+
+func (s *Server) handleInitialize(params json.RawMessage) (InitializeResult, *RPCError) {
+	var p InitializeParams
+	if len(params) > 0 {
+		if err := json.Unmarshal(params, &p); err != nil {
+			return InitializeResult{}, &RPCError{Code: ErrCodeInvalidParams, Message: "invalid initialize params: " + err.Error()}
+		}
+	}
+	info := s.backend.AgentInfo()
+	if info.Name == "" {
+		info.Name = "dura"
+	}
+	if info.Title == "" {
+		info.Title = "Dura"
+	}
+	if info.Version == "" {
+		info.Version = "devel"
+	}
+	return InitializeResult{
+		ProtocolVersion: ProtocolVersion,
+		AgentInfo:       &info,
+		AgentCapabilities: AgentCapabilities{
+			LoadSession: true,
+			PromptCapabilities: PromptCapabilities{
+				Image:           true,
+				Audio:           false,
+				EmbeddedContext: true,
+			},
+			MCPCapabilities: MCPCapabilities{
+				HTTP: true,
+				SSE:  false,
+				ACP:  false,
+			},
+			SessionCapabilities: SessionCapabilities{
+				List:   &struct{}{},
+				Resume: &struct{}{},
+				Close:  &struct{}{},
+				Delete: &struct{}{},
+			},
+		},
+		AuthMethods: []AuthMethod{},
+	}, nil
+}
+
+func (s *Server) handleNewSession(ctx context.Context, params json.RawMessage) (NewSessionResult, *RPCError) {
+	var p NewSessionParams
+	if err := json.Unmarshal(params, &p); err != nil {
+		return NewSessionResult{}, &RPCError{Code: ErrCodeInvalidParams, Message: "invalid session/new params: " + err.Error()}
+	}
+	if strings.TrimSpace(p.CWD) == "" {
+		return NewSessionResult{}, &RPCError{Code: ErrCodeInvalidParams, Message: "cwd is required"}
+	}
+	handle, err := s.backend.CreateSession(ctx, CreateSessionRequest{
+		CWD:                   p.CWD,
+		AdditionalDirectories: p.AdditionalDirectories,
+		MCPServers:            p.MCPServers,
+	})
+	if err != nil {
+		return NewSessionResult{}, &RPCError{Code: ErrCodeInternalError, Message: err.Error()}
+	}
+	s.putSession(handle)
+	snap := handle.Snapshot()
+	return NewSessionResult{
+		SessionID:     handle.ID(),
+		Modes:         snap.Modes,
+		Models:        snap.Models,
+		ConfigOptions: snap.ConfigOptions,
+	}, nil
+}
+
+func (s *Server) handleLoadSession(ctx context.Context, params json.RawMessage) (LoadSessionResult, *RPCError) {
+	var p LoadSessionParams
+	if err := json.Unmarshal(params, &p); err != nil {
+		return LoadSessionResult{}, &RPCError{Code: ErrCodeInvalidParams, Message: "invalid session/load params: " + err.Error()}
+	}
+	handle, rpcErr := s.openOrReuseSession(ctx, OpenSessionRequest{
+		SessionID:             p.SessionID,
+		CWD:                   p.CWD,
+		AdditionalDirectories: p.AdditionalDirectories,
+		MCPServers:            p.MCPServers,
+	})
+	if rpcErr != nil {
+		return LoadSessionResult{}, rpcErr
+	}
+	s.replayHistory(handle.ID(), handle.Messages())
+	snap := handle.Snapshot()
+	return LoadSessionResult{
+		Modes:         snap.Modes,
+		Models:        snap.Models,
+		ConfigOptions: snap.ConfigOptions,
+	}, nil
+}
+
+func (s *Server) handleResumeSession(ctx context.Context, params json.RawMessage) (ResumeSessionResult, *RPCError) {
+	var p ResumeSessionParams
+	if err := json.Unmarshal(params, &p); err != nil {
+		return ResumeSessionResult{}, &RPCError{Code: ErrCodeInvalidParams, Message: "invalid session/resume params: " + err.Error()}
+	}
+	handle, rpcErr := s.openOrReuseSession(ctx, OpenSessionRequest{
+		SessionID:             p.SessionID,
+		CWD:                   p.CWD,
+		AdditionalDirectories: p.AdditionalDirectories,
+		MCPServers:            p.MCPServers,
+	})
+	if rpcErr != nil {
+		return ResumeSessionResult{}, rpcErr
+	}
+	snap := handle.Snapshot()
+	return ResumeSessionResult{
+		Modes:         snap.Modes,
+		Models:        snap.Models,
+		ConfigOptions: snap.ConfigOptions,
+	}, nil
+}
+
+func (s *Server) openOrReuseSession(ctx context.Context, req OpenSessionRequest) (SessionHandle, *RPCError) {
+	if strings.TrimSpace(req.SessionID) == "" {
+		return nil, &RPCError{Code: ErrCodeInvalidParams, Message: "sessionId is required"}
+	}
+	if existing := s.getSession(req.SessionID); existing != nil {
+		return existing.handle, nil
+	}
+	handle, err := s.backend.OpenSession(ctx, req)
+	if err != nil {
+		if errors.Is(err, ErrSessionNotFound) {
+			return nil, &RPCError{Code: ErrCodeResourceNotFound, Message: err.Error()}
+		}
+		return nil, &RPCError{Code: ErrCodeInternalError, Message: err.Error()}
+	}
+	s.putSession(handle)
+	return handle, nil
+}
+
+func (s *Server) replayHistory(sessionID string, messages []agent.Message) {
+	meta := map[string]any{"isReplay": true}
+	for _, msg := range messages {
+		switch msg.Role {
+		case "user":
+			for _, block := range msg.Content {
+				if cb, ok := agentBlockToContentBlock(block); ok {
+					_ = s.sendUpdate(sessionID, MessageChunkUpdate{
+						SessionUpdate: "user_message_chunk",
+						Content:       cb,
+					}, meta)
+				}
+			}
+		case "assistant":
+			for _, block := range msg.Content {
+				switch block.Type {
+				case "text":
+					if block.Text != "" {
+						_ = s.sendUpdate(sessionID, MessageChunkUpdate{
+							SessionUpdate: "agent_message_chunk",
+							Content:       ContentBlock{Type: "text", Text: block.Text},
+						}, meta)
+					}
+				case "thinking":
+					if block.Text != "" {
+						_ = s.sendUpdate(sessionID, MessageChunkUpdate{
+							SessionUpdate: "agent_thought_chunk",
+							Content:       ContentBlock{Type: "text", Text: block.Text},
+						}, meta)
+					}
+				}
+			}
+		}
+	}
+}
+
+func (s *Server) handleListSessions(ctx context.Context, params json.RawMessage) (ListSessionsResult, *RPCError) {
+	var p ListSessionsParams
+	if len(params) > 0 {
+		if err := json.Unmarshal(params, &p); err != nil {
+			return ListSessionsResult{}, &RPCError{Code: ErrCodeInvalidParams, Message: "invalid session/list params: " + err.Error()}
+		}
+	}
+	items, err := s.backend.ListSessions(ctx, p.CWD)
+	if err != nil {
+		return ListSessionsResult{}, &RPCError{Code: ErrCodeInternalError, Message: err.Error()}
+	}
+	if items == nil {
+		items = []SessionInfo{}
+	}
+	return ListSessionsResult{Sessions: items}, nil
+}
+
+func (s *Server) handleCloseSession(params json.RawMessage) (map[string]any, *RPCError) {
+	var p SessionIDParams
+	if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.SessionID) == "" {
+		return nil, &RPCError{Code: ErrCodeInvalidParams, Message: "sessionId is required"}
+	}
+	ms := s.takeSession(p.SessionID)
+	if ms == nil {
+		return map[string]any{}, nil
+	}
+	if done := ms.cancelActiveTurn(); done != nil {
+		<-done
+	}
+	if err := ms.handle.Close(); err != nil {
+		return nil, &RPCError{Code: ErrCodeInternalError, Message: err.Error()}
+	}
+	return map[string]any{}, nil
+}
+
+func (s *Server) handleDeleteSession(ctx context.Context, params json.RawMessage) (map[string]any, *RPCError) {
+	var p SessionIDParams
+	if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.SessionID) == "" {
+		return nil, &RPCError{Code: ErrCodeInvalidParams, Message: "sessionId is required"}
+	}
+	if ms := s.takeSession(p.SessionID); ms != nil {
+		if done := ms.cancelActiveTurn(); done != nil {
+			<-done
+		}
+		_ = ms.handle.Close()
+	}
+	if err := s.backend.DeleteSession(ctx, p.SessionID); err != nil && !errors.Is(err, ErrSessionNotFound) {
+		return nil, &RPCError{Code: ErrCodeInternalError, Message: err.Error()}
+	}
+	return map[string]any{}, nil
+}
+
+func (s *Server) handleSetModel(ctx context.Context, params json.RawMessage) (map[string]any, *RPCError) {
+	var p SetModelParams
+	if err := json.Unmarshal(params, &p); err != nil || p.SessionID == "" || p.ModelID == "" {
+		return nil, &RPCError{Code: ErrCodeInvalidParams, Message: "sessionId and modelId are required"}
+	}
+	ms := s.getSession(p.SessionID)
+	if ms == nil {
+		return nil, &RPCError{Code: ErrCodeResourceNotFound, Message: "session not found"}
+	}
+	snap, err := ms.handle.SetModel(ctx, p.ModelID)
+	if err != nil {
+		return nil, &RPCError{Code: ErrCodeInvalidParams, Message: err.Error()}
+	}
+	if len(snap.ConfigOptions) > 0 {
+		_ = s.sendUpdate(p.SessionID, ConfigOptionUpdateNotification{
+			SessionUpdate: "config_option_update",
+			ConfigOptions: snap.ConfigOptions,
+		}, nil)
+	}
+	return map[string]any{}, nil
+}
+
+func (s *Server) handleSetMode(ctx context.Context, params json.RawMessage) (map[string]any, *RPCError) {
+	var p SetModeParams
+	if err := json.Unmarshal(params, &p); err != nil || p.SessionID == "" || p.ModeID == "" {
+		return nil, &RPCError{Code: ErrCodeInvalidParams, Message: "sessionId and modeId are required"}
+	}
+	ms := s.getSession(p.SessionID)
+	if ms == nil {
+		return nil, &RPCError{Code: ErrCodeResourceNotFound, Message: "session not found"}
+	}
+	snap, err := ms.handle.SetMode(ctx, p.ModeID)
+	if err != nil {
+		return nil, &RPCError{Code: ErrCodeInvalidParams, Message: err.Error()}
+	}
+	_ = s.sendUpdate(p.SessionID, CurrentModeUpdateNotification{
+		SessionUpdate: "current_mode_update",
+		CurrentModeID: p.ModeID,
+	}, nil)
+	if len(snap.ConfigOptions) > 0 {
+		_ = s.sendUpdate(p.SessionID, ConfigOptionUpdateNotification{
+			SessionUpdate: "config_option_update",
+			ConfigOptions: snap.ConfigOptions,
+		}, nil)
+	}
+	return map[string]any{}, nil
+}
+
+func (s *Server) handleSetConfigOption(ctx context.Context, params json.RawMessage) (SetConfigOptionResult, *RPCError) {
+	var p SetConfigOptionParams
+	if err := json.Unmarshal(params, &p); err != nil || p.SessionID == "" || p.ConfigID == "" {
+		return SetConfigOptionResult{}, &RPCError{Code: ErrCodeInvalidParams, Message: "sessionId and configId are required"}
+	}
+	ms := s.getSession(p.SessionID)
+	if ms == nil {
+		return SetConfigOptionResult{}, &RPCError{Code: ErrCodeResourceNotFound, Message: "session not found"}
+	}
+	var strVal string
+	if err := json.Unmarshal(p.Value, &strVal); err != nil {
+		return SetConfigOptionResult{}, &RPCError{Code: ErrCodeInvalidParams, Message: "string config option value required"}
+	}
+	var (
+		snap SessionSnapshot
+		err  error
+	)
+	switch p.ConfigID {
+	case "model":
+		snap, err = ms.handle.SetModel(ctx, strVal)
+	case "thought_level":
+		snap, err = ms.handle.SetThinking(ctx, strVal)
+	case "mode":
+		snap, err = ms.handle.SetMode(ctx, strVal)
+		if err == nil {
+			_ = s.sendUpdate(p.SessionID, CurrentModeUpdateNotification{
+				SessionUpdate: "current_mode_update",
+				CurrentModeID: strVal,
+			}, nil)
+		}
+	default:
+		return SetConfigOptionResult{}, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("unknown config option %q", p.ConfigID)}
+	}
+	if err != nil {
+		return SetConfigOptionResult{}, &RPCError{Code: ErrCodeInvalidParams, Message: err.Error()}
+	}
+	return SetConfigOptionResult{ConfigOptions: snap.ConfigOptions}, nil
+}
+
+func (s *Server) handlePrompt(ctx context.Context, params json.RawMessage) (PromptResult, *RPCError) {
+	var p PromptParams
+	if err := json.Unmarshal(params, &p); err != nil {
+		return PromptResult{}, &RPCError{Code: ErrCodeInvalidParams, Message: "invalid session/prompt params: " + err.Error()}
+	}
+	ms := s.getSession(p.SessionID)
+	if ms == nil {
+		return PromptResult{}, &RPCError{Code: ErrCodeResourceNotFound, Message: "session not found"}
+	}
+	msg, err := contentBlocksToAgentMessage(p.Prompt)
+	if err != nil {
+		return PromptResult{}, &RPCError{Code: ErrCodeInvalidParams, Message: err.Error()}
+	}
+
+	turnCtx, cancelTurn := context.WithCancel(ctx)
+	turnDone := make(chan struct{})
+	ms.turnMu.Lock()
+	if ms.turnActive {
+		ms.turnMu.Unlock()
+		cancelTurn()
+		return PromptResult{}, &RPCError{Code: ErrCodeInternalError, Message: "session already has an active prompt"}
+	}
+	ms.turnActive = true
+	ms.turnCancel = cancelTurn
+	ms.turnDone = turnDone
+	ms.turnMu.Unlock()
+
+	defer func() {
+		cancelTurn()
+		ms.turnMu.Lock()
+		ms.turnActive = false
+		ms.turnCancel = nil
+		ms.turnDone = nil
+		ms.turnMu.Unlock()
+		close(turnDone)
+	}()
+
+	streamer := newTurnStreamer(s, p.SessionID, ms.handle.Snapshot().ContextWindow)
+	unsubscribe := ms.handle.Subscribe(streamer.onEvent)
+	promptErr := ms.handle.Prompt(turnCtx, msg)
+	unsubscribe()
+
+	cancelled := turnCtx.Err() != nil || errors.Is(promptErr, context.Canceled) || streamer.wasAborted()
+	if cancelled {
+		return PromptResult{
+			StopReason: "cancelled",
+			Usage:      streamer.usage(),
+		}, nil
+	}
+	if promptErr != nil {
+		return PromptResult{}, &RPCError{Code: ErrCodeInternalError, Message: promptErr.Error()}
+	}
+	return PromptResult{
+		StopReason: streamer.stopReason(),
+		Usage:      streamer.usage(),
+	}, nil
+}
+
+func (s *Server) sendUpdate(sessionID string, update any, meta map[string]any) error {
+	return s.transport.SendNotification("session/update", SessionNotification{
+		SessionID: sessionID,
+		Update:    update,
+		Meta:      meta,
+	})
+}
+
+func (s *Server) putSession(handle SessionHandle) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sessions[handle.ID()] = &managedSession{handle: handle}
+}
+
+func (s *Server) getSession(id string) *managedSession {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sessions[id]
+}
+
+func (s *Server) takeSession(id string) *managedSession {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ms := s.sessions[id]
+	delete(s.sessions, id)
+	return ms
+}
+
+// turnStreamer translates agent.Event streams into ACP v1 session/update notifications.
+type turnStreamer struct {
+	server        *Server
+	sessionID     string
+	contextWindow int64
+
+	mu              sync.Mutex
+	currentMsgID    string
+	streamedText    bool
+	streamedThought bool
+	aborted         bool
+	lastStopReason  string
+	hasUsage        bool
+	totalUsage      agent.Usage
+
+	toolInfo   map[string]toolCallMeta
+	toolOutput map[string]string
+	toolOpened map[string]bool
+}
+
+type toolCallMeta struct {
+	name     string
+	title    string
+	kind     string
+	rawInput any
+}
+
+func newTurnStreamer(server *Server, sessionID string, contextWindow int64) *turnStreamer {
+	return &turnStreamer{
+		server:        server,
+		sessionID:     sessionID,
+		contextWindow: contextWindow,
+		toolInfo:      make(map[string]toolCallMeta),
+		toolOutput:    make(map[string]string),
+		toolOpened:    make(map[string]bool),
+	}
+}
+
+func (ts *turnStreamer) onEvent(ev agent.Event) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+
+	if ev.Aborted {
+		ts.aborted = true
+	}
+
+	switch ev.Type {
+	case agent.EventMessageStart:
+		ts.currentMsgID = newShortID()
+		ts.streamedText = false
+		ts.streamedThought = false
+
+	case agent.EventMessageDelta:
+		if ev.Block == nil {
+			return
+		}
+		if ts.currentMsgID == "" {
+			ts.currentMsgID = newShortID()
+		}
+		switch ev.Block.Type {
+		case "text":
+			if ev.Block.Text != "" {
+				ts.streamedText = true
+				_ = ts.server.sendUpdate(ts.sessionID, MessageChunkUpdate{
+					SessionUpdate: "agent_message_chunk",
+					MessageID:     ts.currentMsgID,
+					Content:       ContentBlock{Type: "text", Text: ev.Block.Text},
+				}, nil)
+			}
+		case "thinking":
+			if ev.Block.Text != "" {
+				ts.streamedThought = true
+				_ = ts.server.sendUpdate(ts.sessionID, MessageChunkUpdate{
+					SessionUpdate: "agent_thought_chunk",
+					MessageID:     ts.currentMsgID,
+					Content:       ContentBlock{Type: "text", Text: ev.Block.Text},
+				}, nil)
+			}
+		}
+
+	case agent.EventMessageEnd:
+		if ev.Message == nil || ev.Message.Role != "assistant" {
+			return
+		}
+		if ts.currentMsgID == "" {
+			ts.currentMsgID = newShortID()
+		}
+		for _, block := range ev.Message.Content {
+			switch block.Type {
+			case "text":
+				if !ts.streamedText && block.Text != "" {
+					_ = ts.server.sendUpdate(ts.sessionID, MessageChunkUpdate{
+						SessionUpdate: "agent_message_chunk",
+						MessageID:     ts.currentMsgID,
+						Content:       ContentBlock{Type: "text", Text: block.Text},
+					}, nil)
+				}
+			case "thinking":
+				if !ts.streamedThought && block.Text != "" {
+					_ = ts.server.sendUpdate(ts.sessionID, MessageChunkUpdate{
+						SessionUpdate: "agent_thought_chunk",
+						MessageID:     ts.currentMsgID,
+						Content:       ContentBlock{Type: "text", Text: block.Text},
+					}, nil)
+				}
+			case "tool_call":
+				meta := buildToolCallMeta(block.Name, block.Arguments)
+				ts.toolInfo[block.ID] = meta
+			}
+		}
+
+	case agent.EventToolExecutionStart:
+		id := ev.ToolCallID
+		if id == "" {
+			return
+		}
+		meta, ok := ts.toolInfo[id]
+		if !ok {
+			meta = buildToolCallMeta(ev.ToolName, nil)
+			ts.toolInfo[id] = meta
+		}
+		if meta.name == "" {
+			meta.name = ev.ToolName
+		}
+		if meta.title == "" {
+			meta.title = ev.ToolName
+		}
+		ts.toolOpened[id] = true
+		_ = ts.server.sendUpdate(ts.sessionID, ToolCallUpdateNotification{
+			SessionUpdate: "tool_call",
+			ToolCallID:    id,
+			Title:         meta.title,
+			Name:          meta.name,
+			Kind:          meta.kind,
+			Status:        "in_progress",
+			RawInput:      meta.rawInput,
+		}, nil)
+
+	case agent.EventToolExecutionDelta:
+		id := ev.ToolCallID
+		if id == "" || ev.Output == "" {
+			return
+		}
+		const maxStreamedToolChars = 64 * 1024
+		acc := ts.toolOutput[id] + ev.Output
+		if len(acc) > maxStreamedToolChars {
+			acc = acc[len(acc)-maxStreamedToolChars:]
+		}
+		ts.toolOutput[id] = acc
+		if !ts.toolOpened[id] {
+			meta := ts.toolInfo[id]
+			if meta.name == "" {
+				meta = buildToolCallMeta(ev.ToolName, nil)
+			}
+			ts.toolOpened[id] = true
+			_ = ts.server.sendUpdate(ts.sessionID, ToolCallUpdateNotification{
+				SessionUpdate: "tool_call",
+				ToolCallID:    id,
+				Title:         meta.title,
+				Name:          meta.name,
+				Kind:          meta.kind,
+				Status:        "in_progress",
+				RawInput:      meta.rawInput,
+			}, nil)
+		}
+		_ = ts.server.sendUpdate(ts.sessionID, ToolCallUpdateNotification{
+			SessionUpdate: "tool_call_update",
+			ToolCallID:    id,
+			Status:        "in_progress",
+			Content: []ToolCallContent{{
+				Type:    "content",
+				Content: &ContentBlock{Type: "text", Text: acc},
+			}},
+		}, nil)
+
+	case agent.EventToolExecutionEnd:
+		id := ev.ToolCallID
+		if id == "" {
+			return
+		}
+		if !ts.toolOpened[id] {
+			meta := ts.toolInfo[id]
+			if meta.name == "" {
+				meta = buildToolCallMeta(ev.ToolName, nil)
+			}
+			ts.toolOpened[id] = true
+			_ = ts.server.sendUpdate(ts.sessionID, ToolCallUpdateNotification{
+				SessionUpdate: "tool_call",
+				ToolCallID:    id,
+				Title:         meta.title,
+				Name:          meta.name,
+				Kind:          meta.kind,
+				Status:        "in_progress",
+				RawInput:      meta.rawInput,
+			}, nil)
+		}
+		status := "completed"
+		if ev.Error != "" || (ev.Message != nil && ev.Message.IsError) {
+			status = "failed"
+		}
+		outputText := extractToolResultText(ev)
+		var content []ToolCallContent
+		if outputText != "" {
+			content = []ToolCallContent{{
+				Type:    "content",
+				Content: &ContentBlock{Type: "text", Text: outputText},
+			}}
+		}
+		var rawOutput any
+		if outputText != "" {
+			rawOutput = map[string]any{"output": outputText, "isError": status == "failed"}
+		}
+		_ = ts.server.sendUpdate(ts.sessionID, ToolCallUpdateNotification{
+			SessionUpdate: "tool_call_update",
+			ToolCallID:    id,
+			Status:        status,
+			Content:       content,
+			RawOutput:     rawOutput,
+		}, nil)
+
+	case agent.EventTurnEnd:
+		if ev.StopReason != "" {
+			ts.lastStopReason = ev.StopReason
+		}
+		if ev.Usage != nil {
+			ts.hasUsage = true
+			ts.totalUsage.Input += maxInt64(0, ev.Usage.Input)
+			ts.totalUsage.Output += maxInt64(0, ev.Usage.Output)
+			ts.totalUsage.CacheRead += maxInt64(0, ev.Usage.CacheRead)
+			ts.totalUsage.CacheWrite += maxInt64(0, ev.Usage.CacheWrite)
+			if ts.contextWindow > 0 {
+				used := maxInt64(0, ev.Usage.Input+ev.Usage.CacheRead+ev.Usage.CacheWrite)
+				_ = ts.server.sendUpdate(ts.sessionID, UsageUpdateNotification{
+					SessionUpdate: "usage_update",
+					Used:          used,
+					Size:          ts.contextWindow,
+				}, nil)
+			}
+		}
+	}
+}
+
+func (ts *turnStreamer) wasAborted() bool {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	return ts.aborted
+}
+
+func (ts *turnStreamer) stopReason() string {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	switch strings.ToLower(strings.TrimSpace(ts.lastStopReason)) {
+	case "max_tokens", "length":
+		return "max_tokens"
+	case "refusal", "content_filter":
+		return "refusal"
+	default:
+		return "end_turn"
+	}
+}
+
+func (ts *turnStreamer) usage() *Usage {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if !ts.hasUsage {
+		return nil
+	}
+	u := &Usage{
+		InputTokens:  ts.totalUsage.Input,
+		OutputTokens: ts.totalUsage.Output,
+		TotalTokens:  ts.totalUsage.Input + ts.totalUsage.Output + ts.totalUsage.CacheRead + ts.totalUsage.CacheWrite,
+	}
+	if ts.totalUsage.CacheRead > 0 {
+		v := ts.totalUsage.CacheRead
+		u.CachedReadTokens = &v
+	}
+	if ts.totalUsage.CacheWrite > 0 {
+		v := ts.totalUsage.CacheWrite
+		u.CachedWriteTokens = &v
+	}
+	return u
+}
+
+func buildToolCallMeta(name string, rawArgs json.RawMessage) toolCallMeta {
+	meta := toolCallMeta{
+		name:  name,
+		title: name,
+		kind:  classifyToolKind(name),
+	}
+	if len(rawArgs) == 0 {
+		return meta
+	}
+	var parsed any
+	if err := json.Unmarshal(rawArgs, &parsed); err == nil {
+		meta.rawInput = parsed
+		if obj, ok := parsed.(map[string]any); ok {
+			if title := summarizeToolTitle(name, obj); title != "" {
+				meta.title = title
+			}
+		}
+	} else {
+		meta.rawInput = string(rawArgs)
+	}
+	return meta
+}
+
+func classifyToolKind(name string) string {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	switch lower {
+	case "read", "read_file":
+		return "read"
+	case "write", "edit", "write_file", "edit_file":
+		return "edit"
+	case "bash", "shell", "exec", "run_command":
+		return "execute"
+	case "grep", "glob", "find", "ls", "search":
+		return "search"
+	default:
+		if strings.Contains(lower, "read") {
+			return "read"
+		}
+		if strings.Contains(lower, "search") || strings.Contains(lower, "grep") || strings.Contains(lower, "find") {
+			return "search"
+		}
+		return "other"
+	}
+}
+
+func summarizeToolTitle(name string, args map[string]any) string {
+	for _, key := range []string{"command", "path", "file_path", "pattern", "query", "url"} {
+		if v, ok := args[key].(string); ok && strings.TrimSpace(v) != "" {
+			s := strings.TrimSpace(v)
+			if len(s) > 120 {
+				s = s[:120] + "..."
+			}
+			return name + ": " + s
+		}
+	}
+	return name
+}
+
+func extractToolResultText(ev agent.Event) string {
+	if ev.Message != nil {
+		var parts []string
+		for _, block := range ev.Message.Content {
+			if block.Type == "text" && block.Text != "" {
+				parts = append(parts, block.Text)
+			}
+		}
+		if len(parts) > 0 {
+			return strings.Join(parts, "\n")
+		}
+	}
+	if ev.Output != "" {
+		return ev.Output
+	}
+	return ev.Error
+}
+
+func contentBlocksToAgentMessage(blocks []ContentBlock) (agent.Message, error) {
+	if len(blocks) == 0 {
+		return agent.Message{}, errors.New("prompt must contain at least one content block")
+	}
+	var out []agent.Block
+	for _, b := range blocks {
+		switch b.Type {
+		case "text":
+			out = append(out, agent.Block{Type: "text", Text: b.Text})
+		case "image":
+			if b.Data != "" && b.MIMEType != "" {
+				out = append(out, agent.Block{Type: "image", Data: b.Data, MIMEType: b.MIMEType})
+			}
+		case "resource":
+			if b.Resource != nil {
+				if b.Resource.Text != "" {
+					header := b.Resource.URI
+					if header != "" {
+						out = append(out, agent.Block{Type: "text", Text: fmt.Sprintf("<resource uri=%q>\n%s\n</resource>", header, b.Resource.Text)})
+					} else {
+						out = append(out, agent.Block{Type: "text", Text: b.Resource.Text})
+					}
+				} else if b.Resource.Blob != "" && strings.HasPrefix(b.Resource.MIMEType, "image/") {
+					out = append(out, agent.Block{Type: "image", Data: b.Resource.Blob, MIMEType: b.Resource.MIMEType})
+				}
+			}
+		case "resource_link":
+			label := b.Title
+			if label == "" {
+				label = b.Name
+			}
+			if label == "" {
+				label = b.URI
+			}
+			if b.URI != "" {
+				out = append(out, agent.Block{Type: "text", Text: fmt.Sprintf("[resource: %s (%s)]", label, b.URI)})
+			}
+		}
+	}
+	if len(out) == 0 {
+		return agent.Message{}, errors.New("prompt contained no supported content blocks")
+	}
+	return agent.Message{Role: "user", Content: out}, nil
+}
+
+func agentBlockToContentBlock(block agent.Block) (ContentBlock, bool) {
+	switch block.Type {
+	case "text":
+		if block.Text == "" {
+			return ContentBlock{}, false
+		}
+		return ContentBlock{Type: "text", Text: block.Text}, true
+	case "image":
+		if block.Data == "" || block.MIMEType == "" {
+			return ContentBlock{}, false
+		}
+		return ContentBlock{Type: "image", Data: block.Data, MIMEType: block.MIMEType}, true
+	default:
+		return ContentBlock{}, false
+	}
+}
+
+func newShortID() string {
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "msg"
+	}
+	return "msg_" + hex.EncodeToString(raw[:])
+}
+
+func maxInt64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
+}
