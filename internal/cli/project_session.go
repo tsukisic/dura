@@ -112,6 +112,7 @@ type toolHost struct {
 	treeMgr            *orchestrate.TreeManager
 	runtime            *modeRuntime
 	runtimeInitialized bool
+	extraMCPServers    map[string]mcpclient.Config
 }
 
 func (h *toolHost) close() error {
