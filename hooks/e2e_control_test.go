@@ -69,11 +69,12 @@ type controlE2EEnv struct {
 	envMap     map[string]string
 }
 
-func findControlRepoDir() string {
+func findControlRepoDir() (string, error) {
 	if explicit := strings.TrimSpace(os.Getenv("CONTROL_REPO_DIR")); explicit != "" {
-		if _, err := os.Stat(filepath.Join(explicit, "go.mod")); err == nil {
-			return explicit
+		if _, err := os.Stat(filepath.Join(explicit, "go.mod")); err != nil {
+			return "", fmt.Errorf("explicit CONTROL_REPO_DIR %q is invalid (missing go.mod): %w", explicit, err)
 		}
+		return explicit, nil
 	}
 	candidates := []string{
 		"/Users/boobyyang/project/control",
@@ -81,18 +82,22 @@ func findControlRepoDir() string {
 	}
 	for _, dir := range candidates {
 		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
-			return dir
+			return dir, nil
 		}
 	}
-	return ""
+	return "", nil
 }
 
 func buildRealControlBinary(t *testing.T) string {
 	t.Helper()
-	repoDir := findControlRepoDir()
+	repoDir, err := findControlRepoDir()
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
 	if repoDir == "" {
 		t.Skip("control repository not found; skipping dual-binary Control E2E test")
 	}
+	t.Logf("building real control binary from %s", repoDir)
 	binPath := filepath.Join(t.TempDir(), "control")
 	cmd := exec.Command("go", "build", "-o", binPath, ".")
 	cmd.Dir = repoDir

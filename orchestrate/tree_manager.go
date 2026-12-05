@@ -188,7 +188,11 @@ func (m *TreeManager) UpdateConfig(provider agent.Provider, model, parentMode, w
 func (m *TreeManager) SetTrace(rec *trace.Recorder) {
 	m.mu.Lock()
 	m.cfg.Trace = rec
+	pool := m.cfg.Pool
 	m.mu.Unlock()
+	if pool != nil {
+		pool.SetTrace(rec)
+	}
 }
 
 // SetHooks updates the hook middleware inherited by host subagents (PreToolUse policy)

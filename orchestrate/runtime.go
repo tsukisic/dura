@@ -59,7 +59,7 @@ type Pool struct {
 	sem            chan struct{}
 	allowedMode    codingtools.Mode
 	maxOutputBytes int
-	trace          *trace.Recorder
+	trace          atomic.Pointer[trace.Recorder]
 }
 
 // PoolConfig configures a shared host orchestration Pool.
@@ -81,12 +81,29 @@ func NewPool(cfg PoolConfig) *Pool {
 	if cfg.MaxOutputBytes <= 0 {
 		cfg.MaxOutputBytes = 16 * 1024
 	}
-	return &Pool{
+	p := &Pool{
 		sem:            make(chan struct{}, cfg.MaxConcurrency),
 		allowedMode:    cfg.AllowedMode,
 		maxOutputBytes: cfg.MaxOutputBytes,
-		trace:          cfg.Trace,
 	}
+	p.trace.Store(cfg.Trace)
+	return p
+}
+
+// SetTrace updates the trace recorder used by pool-level agent lifecycle events.
+func (p *Pool) SetTrace(rec *trace.Recorder) {
+	if p == nil {
+		return
+	}
+	p.trace.Store(rec)
+}
+
+// Trace returns the current trace recorder attached to the pool.
+func (p *Pool) Trace() *trace.Recorder {
+	if p == nil {
+		return nil
+	}
+	return p.trace.Load()
 }
 
 // OpenAgent constructs an autonomous sdk.Conversation from spec after enforcing host policy.
@@ -188,7 +205,7 @@ func (p *Pool) RunAgent(ctx context.Context, spec AgentSpec, prompt string) (Res
 		defer func() { <-p.sem }()
 	}
 
-	_ = p.trace.Record(trace.Event{
+	_ = p.Trace().Record(trace.Event{
 		Kind:          "agent_spawn",
 		TraceID:       id.TraceID,
 		AgentID:       id.AgentID,
@@ -261,7 +278,7 @@ func watchTurnLimit(subscribe func(func(agent.Event)) func(), maxTurns int, onEx
 }
 
 func (p *Pool) recordEnd(id agent.RequestIdentity, engine Engine, status string, ms int64, errKind string) {
-	_ = p.trace.Record(trace.Event{
+	_ = p.Trace().Record(trace.Event{
 		Kind:          "agent_end",
 		TraceID:       id.TraceID,
 		AgentID:       id.AgentID,

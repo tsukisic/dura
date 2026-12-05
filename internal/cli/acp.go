@@ -17,9 +17,7 @@ import (
 
 	"github.com/tsukisic/gopi/acp"
 	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/codingtools"
 	"github.com/tsukisic/gopi/mcpclient"
-	"github.com/tsukisic/gopi/orchestrate"
 	"github.com/tsukisic/gopi/provider"
 	"github.com/tsukisic/gopi/sdk"
 	"github.com/tsukisic/gopi/workspace"
@@ -277,26 +275,12 @@ func (b *cliACPBackend) openSessionAt(
 	controls := sdk.NewControls(true)
 	applyGenerationPreferences(controls, nil, settings)
 
-	initialModeStr := opts.execMode
-	if initialModeStr == "" {
-		initialModeStr = stringSetting(base, "execMode")
-	}
-	initialExecMode, err := parseExecMode(initialModeStr)
+	initialExecMode, err := resolveExecMode(opts.execMode, base)
 	if err != nil {
 		return nil, err
 	}
 
-	treeMgr := orchestrate.NewTreeManager(orchestrate.TreeConfig{
-		Pool: orchestrate.NewPool(orchestrate.PoolConfig{
-			MaxConcurrency: 4,
-			AllowedMode:    codingtools.ModeExecute,
-		}),
-		Provider:   routes.execution(),
-		Model:      model,
-		WorkDir:    base.CWD,
-		ParentMode: string(initialExecMode),
-		MaxDepth:   1,
-	})
+	treeMgr := newSubagentTreeManager(routes.execution(), model, base.CWD, initialExecMode, nil)
 	cfg := sdk.Config{
 		CWD:            base.CWD,
 		Provider:       routes,
