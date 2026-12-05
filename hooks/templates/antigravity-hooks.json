@@ -1,0 +1,18 @@
+{
+  "dura-memory": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "dura hook agy session-start --route-topics",
+        "timeout": 10
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "dura hook agy pre-invocation --window 50",
+        "timeout": 10
+      }
+    ]
+  }
+}

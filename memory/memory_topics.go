@@ -1,0 +1,1022 @@
+package memory
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"syscall"
+	"time"
+)
+
+var errTopicConcurrentConflict = errors.New("主题卡在编译期间已被并发修改，请重试")
+
+const (
+	memoryTopicsDir        = "core/topics"
+	memoryTopicsArchiveDir = "core/topics/archive"
+	memoryMaxTopics        = 10
+	memoryTopicSoftBytes   = 8000
+	memoryTopicHardBytes   = 10000
+	memoryContextMaxTopics = 3
+)
+
+// MemoryTopicCard is one coarse-grained, cross-session domain/project card
+// stored under core/topics/<slug>.md. Unlike per-cwd project heads, topic cards
+// group knowledge by semantic thread (e.g. gateway, gopi, job-dsa,
+// research-triaxis) and declare which scopes and sibling topics they pair with
+// so SessionStart only loads what is relevant to the current workspace.
+type MemoryTopicCard struct {
+	Slug           string   `json:"slug"`
+	Title          string   `json:"title"`
+	Path           string   `json:"path"`
+	ReadKey        string   `json:"readKey"`
+	Scopes         []string `json:"scopes,omitempty"`
+	Related        []string `json:"related,omitempty"`
+	Always         bool     `json:"always,omitempty"`
+	UpdatedAt      string   `json:"updatedAt,omitempty"`
+	ArchivedAt     string   `json:"archivedAt,omitempty"`
+	ArchivedReason string   `json:"archivedReason,omitempty"`
+	MergedInto     string   `json:"mergedInto,omitempty"`
+	Preview        string   `json:"preview,omitempty"`
+	Body           string   `json:"body,omitempty"`
+	Relation       string   `json:"relation,omitempty"`
+}
+
+// normalizeTopicSlug turns a model- or user-supplied topic identifier into a
+// safe lowercase ASCII slug ([a-z0-9-], max 32 chars) suitable for filenames.
+func normalizeTopicSlug(raw string) string {
+	raw = strings.ToLower(strings.TrimSpace(raw))
+	raw = strings.TrimPrefix(raw, "core/topics/")
+	raw = strings.TrimPrefix(raw, "topics/")
+	raw = strings.TrimSuffix(raw, ".md")
+	var b strings.Builder
+	prevDash := false
+	for _, r := range raw {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
+			b.WriteRune(r)
+			prevDash = false
+		case r == '-' || r == '_' || r == ' ' || r == '/' || r == '.':
+			if b.Len() > 0 && !prevDash {
+				b.WriteByte('-')
+				prevDash = true
+			}
+		}
+		if b.Len() >= 32 {
+			break
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}
+
+// ListTopicCards reads all topic cards under core/topics/, sorted
+// deterministically by slug so prompts and SessionStart prefixes stay stable.
+func (e *MemoryEngine) ListTopicCards() ([]MemoryTopicCard, error) {
+	if e == nil || e.root == "" {
+		return nil, nil
+	}
+	dir := filepath.Join(e.root, filepath.FromSlash(memoryTopicsDir))
+	if e.files != nil {
+		resolved, err := e.files.resolve(dir, false)
+		if err != nil {
+			return nil, err
+		}
+		dir = resolved
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return []MemoryTopicCard{}, nil
+		}
+		return nil, err
+	}
+	var out []MemoryTopicCard
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
+			continue
+		}
+		card, err := e.readTopicCardFile(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			continue
+		}
+		out = append(out, card)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Slug < out[j].Slug
+	})
+	return out, nil
+}
+
+func (e *MemoryEngine) readTopicCardFile(path string) (MemoryTopicCard, error) {
+	return e.readTopicCardFileAt(path, memoryTopicsDir, "topics/")
+}
+
+func (e *MemoryEngine) readTopicCardFileAt(path, relDir, readPrefix string) (MemoryTopicCard, error) {
+	if e.files != nil {
+		resolved, err := e.files.resolve(path, false)
+		if err != nil {
+			return MemoryTopicCard{}, err
+		}
+		path = resolved
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return MemoryTopicCard{}, err
+	}
+	name := filepath.Base(path)
+	fallbackSlug := normalizeTopicSlug(strings.TrimSuffix(name, ".md"))
+	card := parseTopicCardMarkdown(string(data), fallbackSlug)
+	if card.Slug == "" {
+		return MemoryTopicCard{}, fmt.Errorf("无效主题卡文件名 %q", name)
+	}
+	card.Path = filepath.ToSlash(filepath.Join(relDir, name))
+	card.ReadKey = readPrefix + name
+	if card.UpdatedAt == "" {
+		if info, err := os.Stat(path); err == nil {
+			card.UpdatedAt = info.ModTime().UTC().Format(time.RFC3339)
+		}
+	}
+	return card, nil
+}
+
+// ListArchivedTopicCards reads retired or merged topic cards under
+// core/topics/archive/, sorted deterministically by ReadKey.
+func (e *MemoryEngine) ListArchivedTopicCards() ([]MemoryTopicCard, error) {
+	if e == nil || e.root == "" {
+		return nil, nil
+	}
+	dir := filepath.Join(e.root, filepath.FromSlash(memoryTopicsArchiveDir))
+	if e.files != nil {
+		resolved, err := e.files.resolve(dir, false)
+		if err != nil {
+			return nil, err
+		}
+		dir = resolved
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return []MemoryTopicCard{}, nil
+		}
+		return nil, err
+	}
+	var out []MemoryTopicCard
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
+			continue
+		}
+		card, err := e.readTopicCardFileAt(filepath.Join(dir, entry.Name()), memoryTopicsArchiveDir, "topics/archive/")
+		if err != nil {
+			continue
+		}
+		out = append(out, card)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ReadKey < out[j].ReadKey
+	})
+	return out, nil
+}
+
+func parseTopicCardMarkdown(raw, fallbackSlug string) MemoryTopicCard {
+	card := MemoryTopicCard{Slug: normalizeTopicSlug(fallbackSlug)}
+	front, body, ok := splitFrontmatter(raw)
+	if !ok {
+		body = raw
+	} else {
+		var listKey string
+		for _, rawLine := range strings.Split(front, "\n") {
+			trimmed := strings.TrimSpace(rawLine)
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+				continue
+			}
+			if strings.HasPrefix(trimmed, "- ") && listKey != "" {
+				appendTopicFrontmatterList(&card, listKey, unquoteFrontmatterScalar(strings.TrimPrefix(trimmed, "- ")))
+				continue
+			}
+			listKey = ""
+			key, value, found := strings.Cut(trimmed, ":")
+			if !found {
+				continue
+			}
+			key = strings.TrimSpace(key)
+			value = strings.TrimSpace(value)
+			switch key {
+			case "topic", "slug":
+				if s := normalizeTopicSlug(unquoteFrontmatterScalar(value)); s != "" {
+					card.Slug = s
+				}
+			case "title":
+				card.Title = unquoteFrontmatterScalar(value)
+			case "updated_at":
+				card.UpdatedAt = unquoteFrontmatterScalar(value)
+			case "archived_at":
+				card.ArchivedAt = unquoteFrontmatterScalar(value)
+			case "archived_reason":
+				card.ArchivedReason = unquoteFrontmatterScalar(value)
+			case "merged_into":
+				card.MergedInto = normalizeTopicSlug(unquoteFrontmatterScalar(value))
+			case "always":
+				v := strings.ToLower(unquoteFrontmatterScalar(value))
+				card.Always = v == "true" || v == "yes" || v == "1"
+			case "scopes", "related":
+				if value == "" || value == "[]" {
+					listKey = key
+					continue
+				}
+				for _, part := range parseInlineYAMLList(value) {
+					appendTopicFrontmatterList(&card, key, part)
+				}
+			}
+		}
+	}
+	card.Body = strings.TrimSpace(body)
+	if card.Title == "" {
+		for _, line := range strings.Split(card.Body, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "# ") {
+				card.Title = strings.TrimSpace(strings.TrimPrefix(trimmed, "# "))
+				break
+			}
+		}
+	}
+	if card.Title == "" {
+		card.Title = card.Slug
+	}
+	for _, line := range strings.Split(card.Body, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "<!--") {
+			continue
+		}
+		card.Preview = truncateBytes(strings.TrimPrefix(trimmed, "- "), 220)
+		break
+	}
+	return card
+}
+
+func parseInlineYAMLList(raw string) []string {
+	cleaned := strings.TrimSpace(raw)
+	cleaned = strings.TrimPrefix(cleaned, "[")
+	cleaned = strings.TrimSuffix(cleaned, "]")
+	if strings.TrimSpace(cleaned) == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(cleaned, ",") {
+		item := strings.TrimSpace(strings.Trim(strings.TrimSpace(part), `"'`))
+		if item != "" {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func appendTopicFrontmatterList(card *MemoryTopicCard, key, item string) {
+	item = strings.TrimSpace(item)
+	if item == "" {
+		return
+	}
+	switch key {
+	case "scopes":
+		if !slices.Contains(card.Scopes, item) {
+			card.Scopes = append(card.Scopes, item)
+		}
+	case "related":
+		slug := normalizeTopicSlug(item)
+		if slug != "" && slug != card.Slug && !slices.Contains(card.Related, slug) {
+			card.Related = append(card.Related, slug)
+		}
+	}
+}
+
+func formatTopicCardMarkdown(card MemoryTopicCard) string {
+	var b strings.Builder
+	b.WriteString("---\n")
+	fmt.Fprintf(&b, "topic: %s\n", card.Slug)
+	fmt.Fprintf(&b, "title: %s\n", yamlScalar(card.Title))
+	if len(card.Scopes) > 0 {
+		b.WriteString("scopes:\n")
+		for _, s := range card.Scopes {
+			fmt.Fprintf(&b, "  - %s\n", yamlScalar(s))
+		}
+	} else {
+		b.WriteString("scopes: []\n")
+	}
+	if len(card.Related) > 0 {
+		b.WriteString("related:\n")
+		for _, r := range card.Related {
+			fmt.Fprintf(&b, "  - %s\n", r)
+		}
+	} else {
+		b.WriteString("related: []\n")
+	}
+	if card.Always {
+		b.WriteString("always: true\n")
+	}
+	if card.UpdatedAt != "" {
+		fmt.Fprintf(&b, "updated_at: %q\n", card.UpdatedAt)
+	}
+	if card.ArchivedAt != "" {
+		fmt.Fprintf(&b, "archived_at: %q\n", card.ArchivedAt)
+	}
+	if card.ArchivedReason != "" {
+		fmt.Fprintf(&b, "archived_reason: %s\n", yamlScalar(card.ArchivedReason))
+	}
+	if card.MergedInto != "" {
+		fmt.Fprintf(&b, "merged_into: %s\n", card.MergedInto)
+	}
+	b.WriteString("---\n\n")
+	body := strings.TrimSpace(card.Body)
+	if body != "" && !strings.HasPrefix(body, "# ") {
+		b.WriteString("# " + card.Title + "\n\n")
+	}
+	b.WriteString(body)
+	b.WriteString("\n")
+	return b.String()
+}
+
+func (e *MemoryEngine) writeTopicCard(card MemoryTopicCard) (string, error) {
+	if n := len(strings.TrimSpace(card.Body)); n > memoryTopicHardBytes {
+		return "", fmt.Errorf("主题卡 %s 正文为 %d UTF-8 字节，超出硬上限 %d 字节（拒绝写入）", normalizeTopicSlug(card.Slug), n, memoryTopicHardBytes)
+	}
+	return e.writeTopicCardAt(card, memoryTopicsDir, "")
+}
+
+func (e *MemoryEngine) writeTopicCardAt(card MemoryTopicCard, relDir, fileName string) (string, error) {
+	slug := normalizeTopicSlug(card.Slug)
+	if slug == "" {
+		return "", errors.New("主题卡缺少合法 slug")
+	}
+	card.Slug = slug
+	if strings.TrimSpace(card.Title) == "" {
+		card.Title = slug
+	}
+	if fileName == "" {
+		fileName = slug + ".md"
+	}
+	rel := filepath.ToSlash(filepath.Join(relDir, fileName))
+	content := formatTopicCardMarkdown(card)
+	if err := e.files.WriteScopedMarkdown(e.root, relDir, fileName, content, "control"); err != nil {
+		return "", err
+	}
+	return rel, nil
+}
+
+// acquireTopicLifecycleLock serializes topic card lifecycle commits both
+// in-process (topicMu) and across processes (flock on core/topics/.lifecycle.lock).
+func (e *MemoryEngine) acquireTopicLifecycleLock() (func(), error) {
+	e.topicMu.Lock()
+	dir, err := resolveNoSymlinkDir(e.root, memoryTopicsDir)
+	if err != nil {
+		e.topicMu.Unlock()
+		return nil, err
+	}
+	if e.files != nil {
+		if _, err := e.files.resolve(dir, false); err != nil {
+			e.topicMu.Unlock()
+			return nil, err
+		}
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		e.topicMu.Unlock()
+		return nil, err
+	}
+	lockPath := filepath.Join(dir, ".lifecycle.lock")
+	if info, statErr := os.Lstat(lockPath); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
+		e.topicMu.Unlock()
+		return nil, errSymlinkPath
+	}
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		e.topicMu.Unlock()
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		_ = f.Close()
+		e.topicMu.Unlock()
+		return nil, err
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+		e.topicMu.Unlock()
+	}, nil
+}
+
+// snapshotActiveTopicHashes captures the SHA-256 of each named active topic
+// file (or "" when absent) so a later commit under lock can detect concurrent
+// edits before writing.
+func (e *MemoryEngine) snapshotActiveTopicHashes(slugs []string) (map[string]string, error) {
+	snaps := make(map[string]string, len(slugs))
+	for _, raw := range slugs {
+		slug := normalizeTopicSlug(raw)
+		if slug == "" {
+			continue
+		}
+		if _, seen := snaps[slug]; seen {
+			continue
+		}
+		path, err := e.files.VerifyScopedRegularFile(e.root, memoryTopicsDir, slug+".md")
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				snaps[slug] = ""
+				continue
+			}
+			return nil, err
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				snaps[slug] = ""
+				continue
+			}
+			return nil, err
+		}
+		snaps[slug] = hashOf(data)
+	}
+	return snaps, nil
+}
+
+func (e *MemoryEngine) verifyActiveTopicSnapshots(snaps map[string]string) error {
+	for slug, want := range snaps {
+		path, err := e.files.VerifyScopedRegularFile(e.root, memoryTopicsDir, slug+".md")
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				if want != "" {
+					return fmt.Errorf("%w：主题卡 %s 已被移除", errTopicConcurrentConflict, slug)
+				}
+				continue
+			}
+			return err
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if hashOf(data) != want {
+			return fmt.Errorf("%w：主题卡 %s", errTopicConcurrentConflict, slug)
+		}
+	}
+	return nil
+}
+
+// selectNewestArchivedCard picks the newest archived version of slug by
+// archived_at timestamp first, breaking ties by filename stem (without ".md")
+// so timestamped versions like foo-20261202-180000.md sort after foo.md.
+func selectNewestArchivedCard(archived []MemoryTopicCard, slug string) *MemoryTopicCard {
+	slug = normalizeTopicSlug(slug)
+	var best *MemoryTopicCard
+	for i := range archived {
+		c := archived[i]
+		if c.Slug != slug {
+			continue
+		}
+		if best == nil || isArchivedCardNewer(c, *best) {
+			cp := c
+			best = &cp
+		}
+	}
+	return best
+}
+
+func isArchivedCardNewer(a, b MemoryTopicCard) bool {
+	ta := parseSessionTime(a.ArchivedAt)
+	tb := parseSessionTime(b.ArchivedAt)
+	if !ta.IsZero() && tb.IsZero() {
+		return true
+	}
+	if ta.IsZero() && !tb.IsZero() {
+		return false
+	}
+	if !ta.Equal(tb) {
+		return ta.After(tb)
+	}
+	stemA := strings.TrimSuffix(a.ReadKey, ".md")
+	stemB := strings.TrimSuffix(b.ReadKey, ".md")
+	return stemA > stemB
+}
+
+// ArchiveTopicCard moves an active topic card out of core/topics/ into
+// core/topics/archive/ without deleting its content or touching append-only
+// memories (summaries/, daily/, SQLite). Both source and destination are
+// verified to be direct regular files inside their respective non-symlinked
+// directories. When force is false, cards marked always: true are protected.
+func (e *MemoryEngine) ArchiveTopicCard(slug, reason, mergedInto string, force bool, now time.Time) (MemoryTopicCard, error) {
+	slug = normalizeTopicSlug(slug)
+	if slug == "" {
+		return MemoryTopicCard{}, errors.New("归档主题卡需要合法 slug")
+	}
+	activeName := slug + ".md"
+	activeVerified, err := e.files.VerifyScopedRegularFile(e.root, memoryTopicsDir, activeName)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return MemoryTopicCard{}, fmt.Errorf("%w：主题卡 %s", errMemoryMissing, slug)
+		}
+		return MemoryTopicCard{}, err
+	}
+	card, err := e.readTopicCardFile(activeVerified)
+	if err != nil {
+		return MemoryTopicCard{}, err
+	}
+	if card.Always && !force {
+		return MemoryTopicCard{}, fmt.Errorf("主题卡 %s 标记为 always: true，禁止自动归档（需显式 --force）", slug)
+	}
+	if now.IsZero() {
+		now = e.now()
+	}
+	card.ArchivedAt = now.UTC().Format(time.RFC3339)
+	card.ArchivedReason = oneLineText(reason)
+	if target := normalizeTopicSlug(mergedInto); target != "" && target != slug {
+		card.MergedInto = target
+	}
+
+	archiveDir, err := resolveNoSymlinkDir(e.root, memoryTopicsArchiveDir)
+	if err != nil {
+		return MemoryTopicCard{}, err
+	}
+	if e.files != nil {
+		if _, err := e.files.resolve(archiveDir, false); err != nil {
+			return MemoryTopicCard{}, err
+		}
+	}
+	archiveName, err := chooseUniqueArchiveName(archiveDir, slug, now)
+	if err != nil {
+		return MemoryTopicCard{}, err
+	}
+	archiveRel, err := e.writeTopicCardAt(card, memoryTopicsArchiveDir, archiveName)
+	if err != nil {
+		return MemoryTopicCard{}, err
+	}
+	if err := e.files.RemoveScopedRegularFile(e.root, memoryTopicsDir, activeName); err != nil {
+		return MemoryTopicCard{}, err
+	}
+	card.Path = archiveRel
+	card.ReadKey = "topics/archive/" + archiveName
+	return card, nil
+}
+
+func chooseUniqueArchiveName(archiveDir, slug string, now time.Time) (string, error) {
+	candidates := []string{
+		slug + ".md",
+		fmt.Sprintf("%s-%s.md", slug, now.UTC().Format("20060102-150405")),
+	}
+	for n := 2; n <= 99; n++ {
+		candidates = append(candidates, fmt.Sprintf("%s-%s-%d.md", slug, now.UTC().Format("20060102-150405"), n))
+	}
+	for _, name := range candidates {
+		_, err := os.Lstat(filepath.Join(archiveDir, name))
+		if errors.Is(err, os.ErrNotExist) {
+			return name, nil
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+	return "", fmt.Errorf("归档文件名冲突过多：%s", slug)
+}
+
+// RestoreTopicCard moves the newest archived topic card back into core/topics/
+// as long as an active slot is free and no active card with the same slug exists.
+func (e *MemoryEngine) RestoreTopicCard(slug string, now time.Time) (MemoryTopicCard, error) {
+	slug = normalizeTopicSlug(slug)
+	if slug == "" {
+		return MemoryTopicCard{}, errors.New("恢复主题卡需要合法 slug")
+	}
+	active, err := e.ListTopicCards()
+	if err != nil {
+		return MemoryTopicCard{}, err
+	}
+	for _, c := range active {
+		if c.Slug == slug {
+			return MemoryTopicCard{}, fmt.Errorf("活跃主题卡 %s 已存在，无法重复恢复", slug)
+		}
+	}
+	if len(active) >= memoryMaxTopics {
+		return MemoryTopicCard{}, fmt.Errorf("活跃主题卡已满（%d/%d），请先归档或合并一张卡再恢复", len(active), memoryMaxTopics)
+	}
+	archiveDir, err := resolveNoSymlinkDir(e.root, memoryTopicsArchiveDir)
+	if err != nil {
+		return MemoryTopicCard{}, err
+	}
+	if entries, readErr := os.ReadDir(archiveDir); readErr == nil {
+		for _, entry := range entries {
+			base := entry.Name()
+			if base != slug+".md" && !strings.HasPrefix(base, slug+"-") {
+				continue
+			}
+			if !strings.HasSuffix(base, ".md") {
+				continue
+			}
+			if info, lErr := os.Lstat(filepath.Join(archiveDir, base)); lErr == nil && info.Mode()&os.ModeSymlink != 0 {
+				return MemoryTopicCard{}, errSymlinkPath
+			}
+		}
+	} else if !errors.Is(readErr, os.ErrNotExist) {
+		return MemoryTopicCard{}, readErr
+	}
+	archived, err := e.ListArchivedTopicCards()
+	if err != nil {
+		return MemoryTopicCard{}, err
+	}
+	match := selectNewestArchivedCard(archived, slug)
+	if match == nil {
+		return MemoryTopicCard{}, fmt.Errorf("%w：归档主题卡 %s", errMemoryMissing, slug)
+	}
+	archiveFileName := filepath.Base(filepath.FromSlash(match.Path))
+	if _, err := e.files.VerifyScopedRegularFile(e.root, memoryTopicsArchiveDir, archiveFileName); err != nil {
+		return MemoryTopicCard{}, err
+	}
+	if now.IsZero() {
+		now = e.now()
+	}
+	restored := *match
+	restored.ArchivedAt = ""
+	restored.ArchivedReason = ""
+	restored.MergedInto = ""
+	restored.UpdatedAt = now.UTC().Format(time.RFC3339)
+	rel, err := e.writeTopicCard(restored)
+	if err != nil {
+		return MemoryTopicCard{}, err
+	}
+	if err := e.files.RemoveScopedRegularFile(e.root, memoryTopicsArchiveDir, archiveFileName); err != nil {
+		return MemoryTopicCard{}, err
+	}
+	restored.Path = rel
+	restored.ReadKey = "topics/" + slug + ".md"
+	return restored, nil
+}
+
+// rewriteTopicRelatedLinks updates remaining active topic cards so any related
+// edge pointing to an archived slug is remapped (on merge) or dropped (on retire).
+func (e *MemoryEngine) rewriteTopicRelatedLinks(remap map[string]string) error {
+	if len(remap) == 0 {
+		return nil
+	}
+	active, err := e.ListTopicCards()
+	if err != nil {
+		return err
+	}
+	if len(active) == 0 {
+		return nil
+	}
+	allowed := make(map[string]bool, len(active))
+	for _, c := range active {
+		allowed[c.Slug] = true
+	}
+	for _, card := range active {
+		if len(card.Related) == 0 {
+			continue
+		}
+		changed := false
+		next := make([]string, 0, len(card.Related))
+		for _, rel := range card.Related {
+			if replacement, hit := remap[rel]; hit {
+				changed = true
+				if replacement != "" && replacement != card.Slug && allowed[replacement] && !slices.Contains(next, replacement) {
+					next = append(next, replacement)
+				}
+				continue
+			}
+			if allowed[rel] && !slices.Contains(next, rel) {
+				next = append(next, rel)
+			} else {
+				changed = true
+			}
+		}
+		if changed {
+			card.Related = next
+			if _, err := e.writeTopicCard(card); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// SelectAlwaysTopicCards returns active topic cards explicitly marked
+// always: true, independently of primary/related scope ranking and caps.
+func (e *MemoryEngine) SelectAlwaysTopicCards(limit int) ([]MemoryTopicCard, error) {
+	if limit <= 0 {
+		limit = memoryContextMaxTopics
+	}
+	all, err := e.ListTopicCards()
+	if err != nil || len(all) == 0 {
+		return nil, err
+	}
+	var out []MemoryTopicCard
+	for _, card := range all {
+		if !card.Always {
+			continue
+		}
+		c := card
+		c.Relation = "always"
+		out = append(out, c)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+// topicMatchesScope reports whether a topic card belongs to the current
+// session's scope/cwd. "global" only matches when the session itself is global,
+// preventing global cards from crowding every project workspace unless marked
+// always: true.
+func topicMatchesScope(card MemoryTopicCard, scope, cwd string) bool {
+	normScope := strings.ToLower(strings.TrimSpace(scope))
+	normCwd := strings.ToLower(filepath.ToSlash(strings.TrimSpace(cwd)))
+	scopeSegs := pathSegments(strings.TrimPrefix(strings.TrimPrefix(normScope, "project:dir:"), "project:"))
+	cwdSegs := pathSegments(normCwd)
+	for _, raw := range card.Scopes {
+		pat := strings.ToLower(filepath.ToSlash(strings.TrimSpace(raw)))
+		if pat == "" {
+			continue
+		}
+		if pat == memoryGlobalScope {
+			if normScope == memoryGlobalScope {
+				return true
+			}
+			continue
+		}
+		if normScope != "" && normScope == pat {
+			return true
+		}
+		cleanPat := strings.TrimPrefix(strings.TrimPrefix(pat, "project:dir:"), "project:")
+		cleanPat = strings.Trim(cleanPat, "/")
+		if cleanPat == "" {
+			continue
+		}
+		if strings.Contains(cleanPat, "/") {
+			if segmentSubsequence(scopeSegs, pathSegments(cleanPat)) || segmentSubsequence(cwdSegs, pathSegments(cleanPat)) {
+				return true
+			}
+			continue
+		}
+		if len(cleanPat) >= 3 && (slices.Contains(scopeSegs, cleanPat) || slices.Contains(cwdSegs, cleanPat)) {
+			return true
+		}
+	}
+	return false
+}
+
+func pathSegments(p string) []string {
+	var out []string
+	for _, seg := range strings.Split(strings.ToLower(filepath.ToSlash(p)), "/") {
+		seg = strings.TrimSpace(seg)
+		if seg != "" {
+			out = append(out, seg)
+		}
+	}
+	return out
+}
+
+func segmentSubsequence(haystack, needle []string) bool {
+	if len(needle) == 0 || len(needle) > len(haystack) {
+		return false
+	}
+	for i := 0; i <= len(haystack)-len(needle); i++ {
+		if slices.Equal(haystack[i:i+len(needle)], needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// SelectContextTopics picks the bounded, deterministically ordered set of topic
+// cards relevant to (scope, cwd). Primary matches come first, followed by
+// explicitly declared related cards (e.g. gopi <-> gateway), then any card
+// explicitly marked always: true. Cards are sorted by slug within each tier so
+// SessionStart prompt prefixes stay cache-stable across turns.
+func (e *MemoryEngine) SelectContextTopics(scope, cwd string, limit int) ([]MemoryTopicCard, error) {
+	selected, _, err := e.SelectContextTopicsWithMeta(scope, cwd, limit)
+	return selected, err
+}
+
+// SelectContextTopicsWithMeta also returns primaryCount (the raw number of
+// active cards whose scopes matched (scope, cwd)) so SessionStart can tell an
+// unambiguous single-repo workspace apart from a multi-topic vault like
+// obsidian_lib or a generic global directory.
+func (e *MemoryEngine) SelectContextTopicsWithMeta(scope, cwd string, limit int) ([]MemoryTopicCard, int, error) {
+	if limit <= 0 {
+		limit = memoryContextMaxTopics
+	}
+	all, err := e.ListTopicCards()
+	if err != nil || len(all) == 0 {
+		return nil, 0, err
+	}
+	bySlug := make(map[string]MemoryTopicCard, len(all))
+	for _, card := range all {
+		bySlug[card.Slug] = card
+	}
+
+	var primary []MemoryTopicCard
+	for _, card := range all {
+		if topicMatchesScope(card, scope, cwd) {
+			c := card
+			c.Relation = "primary"
+			primary = append(primary, c)
+		}
+	}
+	primaryCount := len(primary)
+	if len(primary) > 2 {
+		// If more than 2 cards match one directory (e.g. a general vault),
+		// pick the 2 most recently updated, then re-sort by slug for prefix
+		// stability.
+		sort.Slice(primary, func(i, j int) bool {
+			if primary[i].UpdatedAt != primary[j].UpdatedAt {
+				return primary[i].UpdatedAt > primary[j].UpdatedAt
+			}
+			return primary[i].Slug < primary[j].Slug
+		})
+		primary = primary[:2]
+		sort.Slice(primary, func(i, j int) bool { return primary[i].Slug < primary[j].Slug })
+	}
+
+	selected := make([]MemoryTopicCard, 0, limit)
+	seen := make(map[string]bool, limit)
+	for _, card := range primary {
+		if len(selected) >= limit {
+			break
+		}
+		seen[card.Slug] = true
+		selected = append(selected, card)
+	}
+
+	// Related cards only expand from project/workspace primaries, never from
+	// generic global sessions. Collect in declared priority order up to the
+	// remaining slot budget first, then sort the chosen cards by slug for
+	// cache-stable prefix ordering.
+	if scope != memoryGlobalScope && len(selected) < limit {
+		remaining := limit - len(selected)
+		var related []MemoryTopicCard
+		for _, p := range primary {
+			for _, relSlug := range p.Related {
+				if len(related) >= remaining {
+					break
+				}
+				if seen[relSlug] {
+					continue
+				}
+				target, ok := bySlug[relSlug]
+				if !ok {
+					continue
+				}
+				seen[relSlug] = true
+				target.Relation = "related"
+				related = append(related, target)
+			}
+			if len(related) >= remaining {
+				break
+			}
+		}
+		sort.Slice(related, func(i, j int) bool { return related[i].Slug < related[j].Slug })
+		selected = append(selected, related...)
+	}
+
+	if len(selected) < limit {
+		for _, card := range all {
+			if len(selected) >= limit {
+				break
+			}
+			if !card.Always || seen[card.Slug] {
+				continue
+			}
+			seen[card.Slug] = true
+			c := card
+			c.Relation = "always"
+			selected = append(selected, c)
+		}
+	}
+	return selected, primaryCount, nil
+}
+
+// formatTopicsCatalog renders a compact directory of existing topic cards for
+// Stage 1 / Stage 2 prompts so the model reuses existing buckets instead of
+// spawning fragmented tags.
+func formatTopicsCatalog(cards []MemoryTopicCard) string {
+	if len(cards) == 0 {
+		return "（当前暂无主题卡）"
+	}
+	var b strings.Builder
+	for _, c := range cards {
+		fmt.Fprintf(&b, "- slug=%s title=%s", c.Slug, oneLineText(c.Title))
+		if len(c.Scopes) > 0 {
+			fmt.Fprintf(&b, " scopes=[%s]", strings.Join(c.Scopes, ", "))
+		}
+		if len(c.Related) > 0 {
+			fmt.Fprintf(&b, " related=[%s]", strings.Join(c.Related, ", "))
+		}
+		if c.Always {
+			b.WriteString(" always=true")
+		}
+		if c.Preview != "" {
+			fmt.Fprintf(&b, " — %s", truncateBytes(oneLineText(c.Preview), 120))
+		}
+		b.WriteByte('\n')
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func formatTopicsIndexWithArchive(cards, archived []MemoryTopicCard) string {
+	if len(cards) == 0 && len(archived) == 0 {
+		return "# 主题卡索引\n\n（当前暂无主题卡）\n"
+	}
+	var b strings.Builder
+	b.WriteString("# 主题卡索引\n\n")
+	if len(cards) == 0 {
+		b.WriteString("（当前无活跃主题卡）\n")
+	}
+	for _, c := range cards {
+		fmt.Fprintf(&b, "- **%s** (`%s`)", c.Title, c.ReadKey)
+		if len(c.Scopes) > 0 {
+			fmt.Fprintf(&b, " · scopes: %s", strings.Join(c.Scopes, ", "))
+		}
+		if len(c.Related) > 0 {
+			fmt.Fprintf(&b, " · related: %s", strings.Join(c.Related, ", "))
+		}
+		if c.Preview != "" {
+			fmt.Fprintf(&b, " — %s", c.Preview)
+		}
+		b.WriteByte('\n')
+	}
+	if len(archived) > 0 {
+		b.WriteString("\n## 已归档主题卡（可随时用 memory_trace 读取或恢复）\n\n")
+		for _, c := range archived {
+			fmt.Fprintf(&b, "- **%s** (`%s`)", c.Title, c.ReadKey)
+			if c.MergedInto != "" {
+				fmt.Fprintf(&b, " · merged_into: %s", c.MergedInto)
+			}
+			if c.ArchivedReason != "" {
+				fmt.Fprintf(&b, " · %s", c.ArchivedReason)
+			}
+			b.WriteByte('\n')
+		}
+	}
+	return b.String()
+}
+
+// primaryScopeOfTopic picks a concrete non-global scope from a topic card, if
+// any, so Stage 1 can route a misplaced-cwd lesson to its true home instead of
+// polluting whichever folder the user happened to chat in.
+func primaryScopeOfTopic(cards []MemoryTopicCard, slug string) string {
+	slug = normalizeTopicSlug(slug)
+	if slug == "" {
+		return ""
+	}
+	for _, c := range cards {
+		if c.Slug != slug {
+			continue
+		}
+		for _, s := range c.Scopes {
+			s = strings.TrimSpace(s)
+			if s != "" && s != memoryGlobalScope && strings.HasPrefix(s, "project:") {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+// resolveTopicCardsMap builds a lookup map keyed by normalized slug.
+func topicCardsBySlug(cards []MemoryTopicCard) map[string]MemoryTopicCard {
+	m := make(map[string]MemoryTopicCard, len(cards))
+	for _, c := range cards {
+		m[c.Slug] = c
+	}
+	return m
+}
+
+func cleanTopicScopes(in []string) []string {
+	var out []string
+	for _, raw := range in {
+		s := strings.TrimSpace(raw)
+		if s == "" || slices.Contains(out, s) {
+			continue
+		}
+		out = append(out, s)
+		if len(out) >= 6 {
+			break
+		}
+	}
+	return out
+}
+
+func cleanTopicRelated(selfSlug string, in []string, allowed map[string]bool) []string {
+	var out []string
+	for _, raw := range in {
+		slug := normalizeTopicSlug(raw)
+		if slug == "" || slug == selfSlug || slices.Contains(out, slug) {
+			continue
+		}
+		if allowed != nil && !allowed[slug] {
+			continue
+		}
+		out = append(out, slug)
+		if len(out) >= 4 {
+			break
+		}
+	}
+	return out
+}

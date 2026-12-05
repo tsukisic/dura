@@ -1,0 +1,711 @@
+package memory
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestTwoStagePipelineEndToEndSummaryRecallAndSessionStart(t *testing.T) {
+	engine, store, memRoot := sessionEngine(t)
+
+	// Seed one non-code infra/life session in events (as ScanSessions would write).
+	if _, err := store.db.Exec(`INSERT INTO events (id, source, kind, scope, cwd, session_id, ts, body, created_at)
+		VALUES ('ev_s1', 'session:antigravity', 'session_trace', 'global', '/Users/akane/OpenBot/Agents/agent-1', 'sess-vps-01',
+		'2026-11-27T10:00:00Z',
+		'用户排查 VPS Sing-box 代理转发失败，发现防火墙 UFW 挡住了 8443 端口；同时提到正在准备 2026 年底找实习，希望拿 gateway 和 control-2 当简历项目。',
+		'2026-11-27T10:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	// Seed one trivial session that Stage 1 should skip.
+	if _, err := store.db.Exec(`INSERT INTO events (id, source, kind, scope, cwd, session_id, ts, body, created_at)
+		VALUES ('ev_s2', 'session:codex', 'session_trace', 'global', '/Users/akane', 'sess-chat-02',
+		'2026-11-27T10:05:00Z', '你好，帮我把这句话润色成 900 字。', '2026-11-27T10:05:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []ChatMessage `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		calls.Add(1)
+		sys := ""
+		user := ""
+		if len(req.Messages) >= 2 {
+			sys, user = req.Messages[0].Content, req.Messages[1].Content
+		}
+		reply := ""
+		switch {
+		case strings.Contains(sys, "Stage 1") && strings.Contains(user, "sess-chat-02"):
+			reply = `{"skip":true}`
+		case strings.Contains(sys, "Stage 1"):
+			reply = `{
+  "skip": false,
+  "topic": "VPS 代理转发与求职简历布局",
+  "domain": "infra",
+  "summary": "排查 VPS Sing-box 转发超时，确认是 UFW 拦住了 8443 端口；用户明确计划以 gateway 与 control-2 作为 2026 年底找实习的核心简历项目。",
+  "reusable_knowledge": ["VPS Sing-box 监听 8443 端口需放行 UFW", "2026 年底求职主力简历项目：gateway、control-2"],
+  "failures_and_lessons": [{"title":"UFW 拦截 8443","symptom":"sing-box 代理连接 timeout 8443","lesson":"检查并 ufw allow 8443/tcp","files":[]}],
+  "user_signals": ["正在准备 2026 年底找实习"]
+}`
+		default:
+			reply = "# Memory Summary\n\n## User Profile\n\n- 正在准备 2026 年底找实习，核心简历项目为 gateway 与 control-2。\n\n## User Preferences\n\n- 追求简单优雅的工程实现。\n\n## General Tips\n\n- 排查代理连接超时先核对防火墙端口。\n\n## What's in Memory\n\n### VPS 与代理运维\n- Sing-box 8443 端口需放行 UFW（见 summaries/ 对应档案）。\n"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": reply}}},
+		})
+	}))
+	defer server.Close()
+	client := newChatClient(server.URL, "", "group/ds-flash")
+
+	report, err := engine.Consolidate(context.Background(), ConsolidateOptions{
+		Now:      mustTime(t, "2026-11-27T12:00:00Z"),
+		Chat:     client,
+		TwoStage: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(report.SummaryFiles) != 1 || !report.SummaryUpdated || report.Added != 1 {
+		t.Fatalf("unexpected two-stage report: %+v", report)
+	}
+
+	// 1. Stage 1 summary file exists and is readable via whitelisted Read().
+	readSummary, err := engine.Read(report.SummaryFiles[0])
+	if err != nil || !strings.Contains(readSummary.Content, "UFW") {
+		t.Fatalf("read Stage 1 summary failed: %+v err=%v", readSummary, err)
+	}
+	// 2. Stage 2 memory_summary.md exists and is injected in SessionStart from ANY directory!
+	otherRepo := t.TempDir()
+	ctxRes, err := engine.Context(otherRepo, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(ctxRes.MemorySummary, "找实习") || !strings.Contains(ctxRes.MemorySummary, "UFW") {
+		t.Fatalf("SessionStart Context missing memory_summary.md: %+v", ctxRes)
+	}
+	rendered := hookSessionContext(ctxRes)
+	if !strings.Contains(rendered, "User Profile") || !strings.Contains(rendered, "VPS 与代理运维") {
+		t.Fatalf("hookSessionContext missing overview:\n%s", rendered)
+	}
+
+	// 3. Cross-directory recall in mode="all" finds both the failure anchor and summary from another repo.
+	recallRes, err := engine.Recall(context.Background(), MemoryRecallInput{
+		Cwd:   otherRepo,
+		Query: "sing-box 8443",
+		Mode:  "all",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recallRes.Hits) == 0 || !strings.Contains(recallRes.Hits[0].HeadContent, "ufw allow 8443") {
+		t.Fatalf("cross-domain recall missed lesson: %+v", recallRes)
+	}
+
+	// 4. Running a second time with no new sessions spends zero model calls.
+	beforeCalls := calls.Load()
+	second, err := engine.Consolidate(context.Background(), ConsolidateOptions{
+		Now:      mustTime(t, "2026-11-27T12:10:00Z"),
+		Chat:     client,
+		TwoStage: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != beforeCalls || second.ModelCalls != 0 {
+		t.Fatalf("idle second pass must spend 0 model calls, got %d", second.ModelCalls)
+	}
+	if _, err := os.Stat(filepath.Join(memRoot, memorySummaryFile)); err != nil {
+		t.Fatalf("memory_summary.md missing: %v", err)
+	}
+}
+
+func TestHookCheckDeduplicatesRepeatedTailError(t *testing.T) {
+	engine, _, _ := sessionEngine(t)
+	repo := t.TempDir()
+	in := HookCheckInput{
+		SessionID:  "agy-tail-dedupe",
+		Cwd:        repo,
+		ToolName:   "Bash",
+		ErrorText:  "exit status 1: undefined: foo",
+		WindowSize: 50,
+	}
+	first, err := engine.HookCheck(context.Background(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !first.Triggered || first.Reason != "error" || first.ErrorCount != 1 {
+		t.Fatalf("first error should trigger: %+v", first)
+	}
+	// Repeating the exact same error text (as PreInvocation tail scans do) must not bump ErrorCount or re-trigger.
+	second, err := engine.HookCheck(context.Background(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.Triggered || second.ErrorCount != 1 {
+		t.Fatalf("repeated tail error should not bump count or re-trigger: %+v", second)
+	}
+}
+
+func TestSessionScanUnchangedIgnoresSubsecondMtime(t *testing.T) {
+	engine, _, _ := sessionEngine(t)
+	root := t.TempDir()
+	piDir := filepath.Join(root, "pi")
+	if err := os.MkdirAll(piDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(piDir, "subsec.jsonl")
+	if err := os.WriteFile(file, []byte(
+		`{"type":"session","id":"sub1","timestamp":"2026-11-27T10:00:00Z","cwd":"/work/repo"}`+"\n"+
+			`{"type":"message","timestamp":"2026-11-27T10:01:00Z","message":{"role":"user","content":"测试纳秒时间"}}`+"\n",
+	), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	subsec := mustTime(t, "2026-11-27T10:01:00Z").Add(789 * time.Millisecond)
+	if err := os.Chtimes(file, subsec, subsec); err != nil {
+		t.Fatal(err)
+	}
+	roots := &SessionSourceRoots{Pi: []string{piDir}}
+	now := mustTime(t, "2026-11-27T12:00:00Z")
+	first, err := engine.ScanSessions(context.Background(), SessionScanOptions{
+		Roots:              roots,
+		Now:                now,
+		QuietPeriod:        0,
+		BaselineOnFirstRun: true,
+	})
+	if err != nil || first.SkippedBaseline != 1 {
+		t.Fatalf("first baseline scan: %+v err=%v", first, err)
+	}
+	second, err := engine.ScanSessions(context.Background(), SessionScanOptions{
+		Roots:              roots,
+		Now:                now.Add(time.Minute),
+		QuietPeriod:        0,
+		BaselineOnFirstRun: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.SkippedUnchanged != 1 || second.Scanned != 0 {
+		t.Fatalf("unchanged file with subsecond mtime should be skipped: %+v", second)
+	}
+}
+
+func TestPrioritizeStage1BodiesKeepsUserAndErrorsFirst(t *testing.T) {
+	toolNoise := strings.Repeat("turn 2 assistant [tools: read_file]: reading file...\n", 80)
+	body := "[session agy/s1] cwd=/repo\nturn 1 user: 决定用两阶段记忆架构\n" + toolNoise +
+		"turn 90 assistant: ERROR exit status 1: nil pointer\nturn 91 assistant: 最终结论是保留双索引\n"
+	got := prioritizeStage1Bodies([]string{body}, 600)
+	if !strings.Contains(got, "决定用两阶段记忆架构") || !strings.Contains(got, "ERROR exit status 1") || !strings.Contains(got, "最终结论是保留双索引") {
+		t.Fatalf("high-signal turns dropped:\n%s", got)
+	}
+}
+
+func TestSessionScanFallsBackToHookWindowScope(t *testing.T) {
+	engine, store, _ := sessionEngine(t)
+	if _, err := store.db.Exec(`INSERT INTO hook_windows (session_id, scope, tool_count, error_count, updated_at)
+		VALUES ('sess-ag-1', 'project:github.com/tsukisic/gopi', 5, 0, '2026-11-27T10:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	brain := filepath.Join(t.TempDir(), "brain")
+	logDir := filepath.Join(brain, "sess-ag-1", ".system_generated", "logs")
+	if err := os.MkdirAll(logDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// No conversation_metadata.json and no <workspace_folders> tag: must recover scope from hook_windows.
+	transcript := `{"type":"USER_INPUT","created_at":"2026-11-27T10:00:00Z","content":"讨论 durable engine 重放设计"}` + "\n"
+	if err := os.WriteFile(filepath.Join(logDir, "transcript_full.jsonl"), []byte(transcript), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	report, err := engine.ScanSessions(context.Background(), SessionScanOptions{
+		Roots:       &SessionSourceRoots{Antigravity: []string{brain}},
+		Now:         mustTime(t, "2026-11-27T12:00:00Z"),
+		QuietPeriod: 0,
+	})
+	if err != nil || report.Scanned != 1 || report.Events == 0 {
+		t.Fatalf("scan failed: %+v err=%v", report, err)
+	}
+	var scope string
+	if err := store.db.QueryRow(`SELECT scope FROM events WHERE session_id = 'sess-ag-1' LIMIT 1`).Scan(&scope); err != nil {
+		t.Fatal(err)
+	}
+	if scope != "project:github.com/tsukisic/gopi" {
+		t.Fatalf("scope=%q want project:github.com/tsukisic/gopi", scope)
+	}
+}
+
+func TestStage2CompactsWhenOverBudget(t *testing.T) {
+	engine, store, memRoot := sessionEngine(t)
+	if _, err := store.db.Exec(`INSERT INTO events (id, source, kind, scope, ts, body, created_at)
+		VALUES ('ev_big', 'cli', 'fact', 'global', '2026-11-27T10:00:00Z', '新增一条需要进入总览的事实', '2026-11-27T10:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		reply := "# Memory Summary\n\n## User Profile\n- ok\n\n## User Preferences\n- ok\n\n## General Tips\n- ok\n\n## What's in Memory\n- compacted\n"
+		if n == 1 {
+			// First reply exceeds soft budget to trigger compaction pass.
+			reply = "# Memory Summary\n\n## User Profile\n- ok\n\n## User Preferences\n- ok\n\n## General Tips\n- ok\n\n## Topic Map\n" + strings.Repeat("- 冗余历史条目内容需要被压缩合并。\n", 320)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": reply}}},
+		})
+	}))
+	defer server.Close()
+	client := newChatClient(server.URL, "", "group/ds-flash")
+	updated, usedCalls, err := engine.runStage2MemorySummary(context.Background(), client, mustTime(t, "2026-11-27T12:00:00Z"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !updated || usedCalls != 2 || calls.Load() != 2 {
+		t.Fatalf("expected compaction second call: updated=%v usedCalls=%d calls=%d", updated, usedCalls, calls.Load())
+	}
+	data, err := os.ReadFile(filepath.Join(memRoot, memorySummaryFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "compacted") || len(data) > memorySummarySoftBytes {
+		t.Fatalf("expected compacted summary under 10KB, len=%d", len(data))
+	}
+}
+
+func TestStage2TruncatedReplyDoesNotOverwriteSummaryOrWatermark(t *testing.T) {
+	engine, store, memRoot := sessionEngine(t)
+	existingPath := filepath.Join(memRoot, memorySummaryFile)
+	existingContent := "# Memory Summary\n\n## User Profile\n- 原有完整内容不可被截断覆盖。\n"
+	if err := os.MkdirAll(filepath.Dir(existingPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(existingPath, []byte(existingContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`INSERT INTO events (id, source, kind, scope, ts, body, created_at)
+		VALUES ('ev_trunc', 'cli', 'fact', 'global', '2026-11-27T10:00:00Z', '新增一条需要合并的记忆', '2026-11-27T10:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{
+				"message":       map[string]any{"role": "assistant", "content": "# Memory Summary\n\n对 gateway 可视化约"},
+				"finish_reason": "length",
+			}},
+		})
+	}))
+	defer server.Close()
+	client := newChatClient(server.URL, "", "group/ds-flash")
+
+	updated, _, err := engine.runStage2MemorySummary(context.Background(), client, mustTime(t, "2026-11-27T12:00:00Z"), nil)
+	if err == nil || updated {
+		t.Fatalf("expected truncation error without update, got updated=%v err=%v", updated, err)
+	}
+	data, err := os.ReadFile(existingPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != existingContent {
+		t.Fatalf("truncated reply overwrote memory_summary.md: %q", string(data))
+	}
+	if wm, ok, err := loadWatermark(store, stage2SummaryJob, stage2SummaryKey); err != nil || (ok && wm.CursorTS != "") {
+		t.Fatalf("truncated reply advanced stage2 watermark: ok=%v wm=%+v err=%v", ok, wm, err)
+	}
+}
+
+func TestStage1LessonSupersedesExistingIntoRevisionChain(t *testing.T) {
+	engine, store, _ := sessionEngine(t)
+	scope := "project:github.com/tsukisic/gopi"
+	// Existing v1 pitfall already in SQLite.
+	seedMemory(t, store, "m_edit_chain", []seedRevision{
+		{id: "r_v1", scope: scope, title: "edit 无法重放", status: "active",
+			content: "崩溃后暂时只能人工重试", from: "2026-11-26T10:00:00Z"},
+	}, []MemoryAnchor{{ID: "a_v1", RevisionID: "r_v1", Scope: scope, Type: "pitfall",
+		Signature: "ToolInterrupted external outcome unknown", Files: []string{"edit.go"}, Weight: 1.3}})
+
+	// New session discovers a better v2 solution and links supersedes=m_edit_chain.
+	if _, err := store.db.Exec(`INSERT INTO events (id, source, kind, scope, session_id, ts, body, created_at)
+		VALUES ('ev_v2', 'session:antigravity', 'session_trace', ?, 'sess-gopi-v2', '2026-11-27T11:00:00Z',
+		'改为 file-journal 记录前像和 SHA-256，支持 ReplayContained 自动恢复', '2026-11-27T11:00:00Z')`, scope); err != nil {
+		t.Fatal(err)
+	}
+
+	var sawExistingInPrompt atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []ChatMessage `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if len(req.Messages) >= 2 && strings.Contains(req.Messages[1].Content, "m_edit_chain") {
+			sawExistingInPrompt.Store(true)
+		}
+		reply := `{
+  "skip": false,
+  "topic": "gopi file-journal 恢复方案升级",
+  "domain": "project",
+  "summary": "用 file-journal 替代人工重试，支持崩溃后自动回滚或续做。",
+  "reusable_knowledge": ["单文件写操作走 file-journal + SHA-256"],
+  "failures_and_lessons": [{
+    "title": "edit 重放改用 file-journal",
+    "symptom": "崩溃后按 oldText 匹配重放失败",
+    "lesson": "写前记录前像与 SHA-256，恢复时按 ReplayContained 自动回滚或续做",
+    "files": ["edit.go"],
+    "supersedes": "m_edit_chain"
+  }],
+  "user_signals": []
+}`
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": reply}}},
+		})
+	}))
+	defer server.Close()
+	client := newChatClient(server.URL, "", "group/ds-flash")
+
+	summaries, scopes, added, calls, err := engine.runStage1SessionSummaries(context.Background(), client, mustTime(t, "2026-11-27T12:00:00Z"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sawExistingInPrompt.Load() || len(summaries) != 1 || len(scopes) != 1 || scopes[0] != scope || added != 1 || calls != 1 {
+		t.Fatalf("stage1 chain run: sawPrompt=%v summaries=%v scopes=%v added=%d calls=%d", sawExistingInPrompt.Load(), summaries, scopes, added, calls)
+	}
+
+	// Verify revision chain: v1 is superseded, v2 is active with parent_id=r_v1.
+	trace, err := engine.Trace(context.Background(), "m_edit_chain")
+	if err != nil || len(trace.Revisions) != 2 {
+		t.Fatalf("expected 2-step chain, got %+v err=%v", trace, err)
+	}
+	if trace.Revisions[0].ID != "r_v1" || trace.Revisions[0].Status != "superseded" ||
+		trace.Revisions[1].Status != "active" || trace.Revisions[1].ParentID != "r_v1" {
+		t.Fatalf("unexpected revision chain: %+v", trace.Revisions)
+	}
+
+	// Querying with v1's old failure symptom must surface v2's bright active tip!
+	recall, err := engine.Recall(context.Background(), MemoryRecallInput{
+		Scope: scope,
+		Query: "ToolInterrupted external outcome unknown",
+		Files: []string{"edit.go"},
+		Mode:  "anchor",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recall.Hits) != 1 || recall.Hits[0].MemoryID != "m_edit_chain" ||
+		!strings.Contains(recall.Hits[0].HeadContent, "ReplayContained") {
+		t.Fatalf("old symptom should resolve to v2 active head: %+v", recall.Hits)
+	}
+}
+
+func TestProjectMemoryCleansStaleEmptyProjectFiles(t *testing.T) {
+	engine, _, memRoot := sessionEngine(t)
+	scope := "project:github.com/tsukisic/obsidian_lib"
+	added, err := engine.AddMemory(context.Background(), MemoryAddInput{
+		Scope: scope,
+		Kind:  "note",
+		Title: "临时验证",
+		Text:  "只用于验证空壳清理",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	projFile := filepath.Join(memRoot, memoryProjectDir, memorySlug(scope)+".md")
+	if _, err := os.Stat(projFile); err != nil {
+		t.Fatalf("expected project projection file to exist: %v", err)
+	}
+	if err := engine.InvalidateMemory(context.Background(), added.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(projFile); !os.IsNotExist(err) {
+		t.Fatalf("stale empty project file should be removed after invalidation, stat err=%v", err)
+	}
+	ctxRes, err := engine.Context(t.TempDir(), scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ctxRes.ProjectHead != "" || ctxRes.ProjectHeadSource != "empty" {
+		t.Fatalf("expected empty project head, got source=%q head=%q", ctxRes.ProjectHeadSource, ctxRes.ProjectHead)
+	}
+	if strings.Contains(hookSessionContext(ctxRes), "当前目录补充记录") {
+		t.Fatalf("hookSessionContext should not inject empty directory section:\n%s", hookSessionContext(ctxRes))
+	}
+}
+
+func TestStage1FollowUpMergesInPlaceWithoutDuplicatingPitfalls(t *testing.T) {
+	engine, store, memRoot := sessionEngine(t)
+	if _, err := store.db.Exec(`INSERT INTO events (id, source, kind, scope, cwd, session_id, ts, body, created_at)
+		VALUES ('ev_m1', 'session:antigravity', 'session_trace', 'global', '/Users/akane/crawler', 'sess-merge-01',
+		'2026-11-27T08:00:00Z', 'turn 1 user: 升级 MediaCrawler 并确认走 API 客户端而非 DOM 抓取。', '2026-11-27T08:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+
+	var pass atomic.Int32
+	var sawPriorInPrompt atomic.Bool
+	var sawPriorIDsInPrompt atomic.Bool
+	var firstPitfall1ID, firstPitfall2ID string
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []ChatMessage `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		sys, user := "", ""
+		if len(req.Messages) >= 2 {
+			sys, user = req.Messages[0].Content, req.Messages[1].Content
+		}
+		reply := ""
+		if strings.Contains(sys, "Stage 1") {
+			p := pass.Add(1)
+			if p == 1 {
+				reply = `{
+  "skip": false,
+  "topic": "MediaCrawler 升级与抓取方向",
+  "domain": "project",
+  "summary": "升级 MediaCrawler 到上游版本，确认小红书抓取走 API 客户端而非 DOM。",
+  "reusable_knowledge": ["小红书抓取走 xhs/client.py API 客户端"],
+  "failures_and_lessons": [
+    {"title":"pytest 旧 venv 路径","symptom":"搬家后 pytest shebang 失效","lesson":"仓库迁移后需重建 .venv","files":["pytest"]},
+    {"title":"去重主键待定","symptom":"先用完整 URL 去重会重复","lesson":"暂用作者+标题尝试去重","files":["client.py"]}
+  ],
+  "user_signals": ["准备求职整理面经"]
+}`
+			} else {
+				if strings.Contains(user, "该会话已有前半段档案") && strings.Contains(user, "升级 MediaCrawler 到上游版本") {
+					sawPriorInPrompt.Store(true)
+				}
+				if firstPitfall1ID != "" && firstPitfall2ID != "" &&
+					strings.Contains(user, firstPitfall1ID) && strings.Contains(user, firstPitfall2ID) {
+					sawPriorIDsInPrompt.Store(true)
+				}
+				// Repeat pitfall 1 unchanged without supersedes (must be deduplicated),
+				// revise pitfall 2 with supersedes (must chain v1 -> v2), and add pitfall 3.
+				reply = `{
+  "skip": false,
+  "topic": "MediaCrawler 升级与小红书面经去重管线",
+  "domain": "project",
+  "summary": "在升级 MediaCrawler 并确认走 API 客户端后，进一步落地了基于 platform:item_id 去重与图片 sha256 OCR 缓存的语料管线。",
+  "reusable_knowledge": ["小红书抓取走 xhs/client.py API 客户端", "语料主键统一用 platform:item_id，图片按 sha256 缓存 OCR"],
+  "failures_and_lessons": [
+    {"title":"pytest 旧 venv 路径","symptom":"搬家后 pytest shebang 失效","lesson":"仓库迁移后需重建 .venv","files":["pytest"]},
+    {"title":"去重主键改为 platform:item_id","symptom":"作者会改名且帖子可能无标题","lesson":"一律用 platform:item_id 作 canonical key","files":["registry.py"],"supersedes":"` + firstPitfall2ID + `"},
+    {"title":"收藏数与可抓数不一致","symptom":"85 篇收藏仅 75 篇可访问","lesson":"统计口径以实际可访问数为准并记录不可访问状态","files":["registry.py"]}
+  ],
+  "user_signals": ["准备求职，把小红书面经沉淀到 Obsidian"]
+}`
+			}
+		} else {
+			reply = "# Memory Summary\n\n## User Profile\n- akane\n\n## User Preferences\n- 极简\n\n## General Tips\n- 核对主键\n\n## What's in Memory\n- MediaCrawler\n"
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": reply}}},
+		})
+	}))
+	defer server.Close()
+	client := newChatClient(server.URL, "", "group/ds-flash")
+
+	first, err := engine.Consolidate(context.Background(), ConsolidateOptions{
+		Now:      mustTime(t, "2026-11-27T08:15:00Z"),
+		Chat:     client,
+		TwoStage: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first.SummaryFiles) != 1 || first.Added != 2 {
+		t.Fatalf("first pass unexpected report: %+v", first)
+	}
+	firstPath := first.SummaryFiles[0]
+	prior, ok := engine.findExistingSessionSummary("antigravity", "sess-merge-01")
+	if !ok || len(prior.MemoryIDs) != 2 {
+		t.Fatalf("expected 2 memory_ids from first pass: ok=%v prior=%+v", ok, prior)
+	}
+	firstPitfall1ID, firstPitfall2ID = prior.MemoryIDs[0], prior.MemoryIDs[1]
+
+	// Append follow-up turns for the SAME session, now with resolved project scope.
+	projectScope := "project:github.com/acme/MediaCrawler"
+	if _, err := store.db.Exec(`INSERT INTO events (id, source, kind, scope, cwd, session_id, ts, body, created_at)
+		VALUES ('ev_m2', 'session:antigravity', 'session_trace', ?, '/Users/akane/crawler', 'sess-merge-01',
+		'2026-11-27T09:30:00Z', 'turn 10 user: 改用 platform:item_id 做主键并落地 OCR 缓存。', '2026-11-27T09:30:00Z')`, projectScope); err != nil {
+		t.Fatal(err)
+	}
+
+	second, err := engine.Consolidate(context.Background(), ConsolidateOptions{
+		Now:      mustTime(t, "2026-11-27T10:00:00Z"),
+		Chat:     client,
+		TwoStage: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sawPriorInPrompt.Load() || !sawPriorIDsInPrompt.Load() {
+		t.Fatalf("second pass should pass prior summary and memory_ids: prior=%v ids=%v",
+			sawPriorInPrompt.Load(), sawPriorIDsInPrompt.Load())
+	}
+	if len(second.SummaryFiles) != 1 || second.SummaryFiles[0] != firstPath || !second.SummaryUpdated {
+		t.Fatalf("second pass must update same path in place and trigger Stage 2: first=%q second=%+v", firstPath, second)
+	}
+	// Only the revised pitfall 2 and brand-new pitfall 3 should be recorded (pitfall 1 deduplicated).
+	if second.Added != 2 {
+		t.Fatalf("expected 2 lessons recorded on second pass (1 revise + 1 new, 1 dup skipped), got %d", second.Added)
+	}
+
+	// Only 1 summary file should exist on disk.
+	entries, err := os.ReadDir(filepath.Join(memRoot, memorySummariesDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 merged summary file, found %d", len(entries))
+	}
+	mergedRaw, err := os.ReadFile(filepath.Join(memRoot, filepath.FromSlash(firstPath)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	merged := string(mergedRaw)
+	if !strings.Contains(merged, "scope: "+projectScope) {
+		t.Fatalf("merged summary should upgrade scope to project scope:\n%s", merged)
+	}
+	if !strings.Contains(merged, firstPitfall1ID) || !strings.Contains(merged, firstPitfall2ID) {
+		t.Fatalf("merged summary should retain prior memory_ids:\n%s", merged)
+	}
+	if strings.Contains(merged, "暂用作者+标题尝试去重") {
+		t.Fatalf("superseded pitfall v1 bullet should be replaced by v2:\n%s", merged)
+	}
+	if !strings.Contains(merged, "pytest 旧 venv 路径") || !strings.Contains(merged, "canonical key") || !strings.Contains(merged, "收藏数与可抓数不一致") {
+		t.Fatalf("merged summary missing expected lesson bullets:\n%s", merged)
+	}
+
+	// Verify SQLite trajectory: exactly 3 active memories total, and pitfall 2 has a 2-step v1->v2 chain.
+	var activeCount int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM revisions WHERE status = 'active'`).Scan(&activeCount); err != nil {
+		t.Fatal(err)
+	}
+	if activeCount != 3 {
+		t.Fatalf("expected 3 active revisions (no duplicate pitfall 1), got %d", activeCount)
+	}
+	trace, err := engine.Trace(context.Background(), firstPitfall2ID)
+	if err != nil || len(trace.Revisions) != 2 || trace.Revisions[0].Status != "superseded" || trace.Revisions[1].Status != "active" {
+		t.Fatalf("expected 2-step v1->v2 chain for %s, got %+v err=%v", firstPitfall2ID, trace, err)
+	}
+}
+
+func TestStage1FollowUpSkipPreservesPriorSummary(t *testing.T) {
+	engine, store, memRoot := sessionEngine(t)
+	if _, err := store.db.Exec(`INSERT INTO events (id, source, kind, scope, session_id, ts, body, created_at)
+		VALUES ('ev_k1', 'session:codex', 'session_trace', 'global', 'sess-skip-01',
+		'2026-11-27T08:00:00Z', '决定采用 SQLite WAL 模式。', '2026-11-27T08:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	var pass atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := pass.Add(1)
+		reply := `{"skip":true}`
+		if p == 1 {
+			reply = `{"skip":false,"topic":"SQLite WAL 决策","domain":"project","summary":"确认使用 SQLite WAL 模式。","reusable_knowledge":[],"failures_and_lessons":[],"user_signals":[]}`
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": reply}}},
+		})
+	}))
+	defer server.Close()
+	client := newChatClient(server.URL, "", "group/ds-flash")
+
+	first, _, _, _, err := engine.runStage1SessionSummaries(context.Background(), client, mustTime(t, "2026-11-27T08:30:00Z"), nil)
+	if err != nil || len(first) != 1 {
+		t.Fatalf("first pass failed: %v err=%v", first, err)
+	}
+	before, err := os.ReadFile(filepath.Join(memRoot, filepath.FromSlash(first[0])))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Follow-up trivial turn is skipped; prior summary file must remain intact.
+	if _, err := store.db.Exec(`INSERT INTO events (id, source, kind, scope, session_id, ts, body, created_at)
+		VALUES ('ev_k2', 'session:codex', 'session_trace', 'global', 'sess-skip-01',
+		'2026-11-27T09:00:00Z', '好的谢谢', '2026-11-27T09:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	second, _, _, calls, err := engine.runStage1SessionSummaries(context.Background(), client, mustTime(t, "2026-11-27T09:30:00Z"), nil)
+	if err != nil || len(second) != 0 || calls != 1 {
+		t.Fatalf("second skip pass unexpected: written=%v calls=%d err=%v", second, calls, err)
+	}
+	after, err := os.ReadFile(filepath.Join(memRoot, filepath.FromSlash(first[0])))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(before) {
+		t.Fatalf("skip follow-up modified prior summary:\nbefore=%s\nafter=%s", before, after)
+	}
+}
+
+func TestConsolidatorSchedulePersistsAcrossRestartAndBacksOff(t *testing.T) {
+	engine, _, _ := sessionEngine(t)
+	emptyRoots := &SessionSourceRoots{}
+
+	// A consolidation without ScanSessions must NOT advance consolidate/last_scan_run.
+	t0 := mustTime(t, "2026-11-27T10:00:00Z")
+	if _, err := engine.Consolidate(context.Background(), ConsolidateOptions{
+		Now:          t0,
+		ScanSessions: false,
+		TwoStage:     true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := engine.lastConsolidateRun(true); !got.IsZero() {
+		t.Fatalf("non-scan run should not advance last_scan_run, got %v", got)
+	}
+	if got := engine.lastConsolidateRun(false); !got.Equal(t0) {
+		t.Fatalf("non-scan run should advance explicit watermark: got %v want %v", got, t0)
+	}
+
+	// A full scan run persists last_scan_run so a fresh scheduler after restart recovers it.
+	t1 := mustTime(t, "2026-11-27T11:00:00Z")
+	if _, err := engine.Consolidate(context.Background(), ConsolidateOptions{
+		Now:          t1,
+		ScanSessions: true,
+		SessionRoots: emptyRoots,
+		TwoStage:     true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	persisted := engine.lastConsolidateRun(true)
+	if !persisted.Equal(t1) {
+		t.Fatalf("lastConsolidateRun(true)=%v want %v", persisted, t1)
+	}
+
+	sched := newConsolidateScheduler(persisted)
+	// 20 minutes after last scan: not due periodically (1h), no desktop idle trigger.
+	if sched.due(t1.Add(20*time.Minute), persisted, time.Hour) {
+		t.Fatal("should not be due 20m after persisted scan")
+	}
+	// 65 minutes after last scan (e.g. after daemon restart): immediately due.
+	if !sched.due(t1.Add(65*time.Minute), persisted, time.Hour) {
+		t.Fatal("should be immediately due after restart once interval elapsed")
+	}
+
+	// Failure backs off for consolidateRetryBackoff (10m) instead of swallowing a full hour.
+	failAt := t1.Add(65 * time.Minute)
+	sched.recordFailure(failAt)
+	if sched.due(failAt.Add(5*time.Minute), persisted, time.Hour) {
+		t.Fatal("should respect failure backoff window")
+	}
+	if !sched.due(failAt.Add(consolidateRetryBackoff), persisted, time.Hour) {
+		t.Fatal("should retry once failure backoff elapsed")
+	}
+
+	// A manual run updating SQLite resets both lastSuccess and backoff.
+	manualAt := failAt.Add(3 * time.Minute)
+	if sched.due(failAt.Add(15*time.Minute), manualAt, time.Hour) {
+		t.Fatal("manual persisted run should advance schedule and prevent duplicate background run")
+	}
+}

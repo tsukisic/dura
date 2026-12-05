@@ -1,0 +1,36 @@
+package memory
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+type sliceSummaryReader []Summary
+
+func (s sliceSummaryReader) ReadSummaries(context.Context) ([]Summary, error) {
+	return s, nil
+}
+
+// TestMain isolates all memory package tests away from any real user data
+// directories (~/.agents/memory, ~/Library/Application Support/dura, Control).
+func TestMain(m *testing.M) {
+	tmp, err := os.MkdirTemp("", "gopi-memory-test-*")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "create temp root: %v\n", err)
+		os.Exit(1)
+	}
+	dataDir := filepath.Join(tmp, "data")
+	memDir := filepath.Join(tmp, "memory")
+	_ = os.MkdirAll(dataDir, 0o700)
+	_ = os.MkdirAll(memDir, 0o700)
+	_ = os.Setenv("DURA_DATA_DIR", dataDir)
+	_ = os.Setenv("DURA_MEMORY_DIR", memDir)
+	_ = os.Setenv("CONTROL_DATA_DIR", filepath.Join(tmp, "control-data"))
+	_ = os.Setenv("CONTROL_MEMORY_DIR", filepath.Join(tmp, "control-memory"))
+	code := m.Run()
+	_ = os.RemoveAll(tmp)
+	os.Exit(code)
+}

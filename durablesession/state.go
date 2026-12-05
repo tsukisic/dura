@@ -134,6 +134,79 @@ func restore(ctx context.Context, rt *durable.Runtime) ([]transcript.Entry, pers
 	return entries, state, err
 }
 
+// TranscriptSnapshot is an atomic read-only view of a saved Dura session
+// captured within a single SQLite transaction without acquiring gopi-owner.lock.
+type TranscriptSnapshot struct {
+	SchemaVersion  int
+	WatermarkSeq   int64
+	Entries        []transcript.Entry
+	HeadEntryID    string
+	ActiveBranchID string
+	SessionID      string
+	Metadata       transcript.TranscriptMetadata
+	Uninitialized  bool
+}
+
+// ReadTranscriptSnapshot reads the version-projected watermark, metadata, and
+// validated transcript entries in one read-only SQLite transaction without
+// touching gopi-owner.lock.
+func ReadTranscriptSnapshot(ctx context.Context, path string) (TranscriptSnapshot, error) {
+	var snap TranscriptSnapshot
+	err := durable.ReadSnapshotWithMeta(ctx, path, func(meta durable.SnapshotMeta, document func(durable.DocumentDefinition) (durable.Document, error)) error {
+		snap.SchemaVersion = meta.SchemaVersion
+		snap.WatermarkSeq = meta.WatermarkSeq
+		snap.Uninitialized = meta.Uninitialized
+		if meta.Uninitialized {
+			return nil
+		}
+		entries, state, err := readTranscript(document)
+		if err != nil {
+			return err
+		}
+		if doc, err := document(transcriptMetadataDocument); err == nil {
+			if err := json.Unmarshal(doc.Value, &snap.Metadata); err != nil {
+				return err
+			}
+		} else if !errors.Is(err, durable.ErrNotFound) {
+			return err
+		}
+		snap.Entries = entries
+		snap.HeadEntryID = state.head()
+		snap.SessionID = state.SessionID
+		if snap.SessionID == "" {
+			snap.SessionID = snap.Metadata.ID
+		}
+		return nil
+	})
+	if err != nil {
+		return TranscriptSnapshot{}, err
+	}
+	if snap.Uninitialized {
+		return snap, nil
+	}
+	if err := transcript.ValidateEntries(ctx, snap.Entries); err != nil {
+		return TranscriptSnapshot{}, err
+	}
+	snap.ActiveBranchID = activeBranchID(snap.Entries, snap.HeadEntryID)
+	return snap, nil
+}
+
+func activeBranchID(entries []transcript.Entry, head string) string {
+	if head == "" || len(entries) == 0 {
+		return ""
+	}
+	branch, err := transcript.Branch(entries, head)
+	if err != nil || len(branch) == 0 {
+		return ""
+	}
+	for i := len(branch) - 1; i >= 0; i-- {
+		if branch[i].Type == transcript.EntryBranch || branch[i].Type == transcript.EntryBranchSummary {
+			return branch[i].ID
+		}
+	}
+	return branch[0].ID
+}
+
 // ReadTranscript reads the last committed history from a saved session,
 // including when the runtime is open. It leaves pending operations intact.
 func ReadTranscript(ctx context.Context, path string) ([]transcript.Entry, error) {

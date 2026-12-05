@@ -1,6 +1,7 @@
 package hooks_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -60,59 +61,61 @@ func (f *e2eFuncTool) Execute(ctx context.Context, args json.RawMessage, _ func(
 	return f.run(ctx, args)
 }
 
-type controlE2EEnv struct {
-	controlBin string
+type memoryE2EEnv struct {
+	binPath    string
 	dataDir    string
 	memDir     string
 	workDir    string
 	scope      string
+	dbFilename string
 	envMap     map[string]string
 }
 
-func findControlRepoDir() (string, error) {
-	if explicit := strings.TrimSpace(os.Getenv("CONTROL_REPO_DIR")); explicit != "" {
-		if _, err := os.Stat(filepath.Join(explicit, "go.mod")); err != nil {
-			return "", fmt.Errorf("explicit CONTROL_REPO_DIR %q is invalid (missing go.mod): %w", explicit, err)
-		}
-		return explicit, nil
+func buildDuraBinary(t *testing.T) string {
+	t.Helper()
+	repoRoot, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatalf("resolve repo root: %v", err)
 	}
-	candidates := []string{
-		"/Users/boobyyang/project/control",
-		filepath.Clean(filepath.Join("..", "..", "control")),
+	binPath := filepath.Join(t.TempDir(), "dura")
+	cmd := exec.Command("go", "build", "-o", binPath, "./cmd/gopi")
+	cmd.Dir = repoRoot
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go build dura binary failed: %v\n%s", err, string(out))
 	}
-	for _, dir := range candidates {
-		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
-			return dir, nil
-		}
-	}
-	return "", nil
+	return binPath
 }
 
-func buildRealControlBinary(t *testing.T) string {
+func findExplicitControlRepoDir() (string, error) {
+	explicit := strings.TrimSpace(os.Getenv("CONTROL_REPO_DIR"))
+	if explicit == "" {
+		return "", nil
+	}
+	if _, err := os.Stat(filepath.Join(explicit, "go.mod")); err != nil {
+		return "", fmt.Errorf("explicit CONTROL_REPO_DIR %q is invalid (missing go.mod): %w", explicit, err)
+	}
+	return explicit, nil
+}
+
+func buildLegacyControlBinary(t *testing.T, repoDir string) string {
 	t.Helper()
-	repoDir, err := findControlRepoDir()
-	if err != nil {
-		t.Fatalf("%v", err)
-	}
-	if repoDir == "" {
-		t.Skip("control repository not found; skipping dual-binary Control E2E test")
-	}
-	t.Logf("building real control binary from %s", repoDir)
+	t.Logf("building legacy control binary from %s", repoDir)
 	binPath := filepath.Join(t.TempDir(), "control")
 	cmd := exec.Command("go", "build", "-o", binPath, ".")
 	cmd.Dir = repoDir
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("go build real control binary failed: %v\n%s", err, string(out))
+		t.Fatalf("go build legacy control binary failed: %v\n%s", err, string(out))
 	}
 	return binPath
 }
 
-func newControlE2EEnv(t *testing.T, controlBin string) controlE2EEnv {
+func newMemoryE2EEnv(t *testing.T, binPath, dataEnvKey, memEnvKey, dbFilename string) memoryE2EEnv {
 	t.Helper()
 	root := t.TempDir()
-	dataDir := filepath.Join(root, "control-data")
-	memDir := filepath.Join(root, "control-memory")
+	dataDir := filepath.Join(root, "data")
+	memDir := filepath.Join(root, "memory")
 	workDir := filepath.Join(root, "workspace-repo")
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -120,7 +123,7 @@ func newControlE2EEnv(t *testing.T, controlBin string) controlE2EEnv {
 	if err := os.MkdirAll(memDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	// Create a real minimal .git layout so Control resolves a deterministic project scope.
+	// Create a real minimal .git layout so memory resolves a deterministic project scope.
 	gitDir := filepath.Join(workDir, ".git")
 	if err := os.MkdirAll(filepath.Join(gitDir, "refs", "heads"), 0o700); err != nil {
 		t.Fatal(err)
@@ -136,18 +139,18 @@ func newControlE2EEnv(t *testing.T, controlBin string) controlE2EEnv {
 	}
 
 	envMap := map[string]string{
-		"CONTROL_DATA_DIR":   dataDir,
-		"CONTROL_MEMORY_DIR": memDir,
+		dataEnvKey: dataDir,
+		memEnvKey:  memDir,
 	}
 
-	// Bootstrap Control's isolated SQLite schema and memory directory layout via the real binary.
-	initCmd := exec.Command(controlBin, "memory", "context", "--cwd", workDir)
+	// Bootstrap isolated SQLite schema and memory directory layout via the real binary.
+	initCmd := exec.Command(binPath, "memory", "context", "--cwd", workDir)
 	initCmd.Env = append(os.Environ(),
-		"CONTROL_DATA_DIR="+dataDir,
-		"CONTROL_MEMORY_DIR="+memDir,
+		dataEnvKey+"="+dataDir,
+		memEnvKey+"="+memDir,
 	)
 	if out, err := initCmd.CombinedOutput(); err != nil {
-		t.Fatalf("bootstrap control storage failed: %v\n%s", err, string(out))
+		t.Fatalf("bootstrap memory storage failed: %v\n%s", err, string(out))
 	}
 
 	const scope = "project:github.com/tsukisic/dura-e2e"
@@ -159,7 +162,7 @@ func newControlE2EEnv(t *testing.T, controlBin string) controlE2EEnv {
 		t.Fatal(err)
 	}
 	// Seed 2 topic cards scoped to this repo so SessionStart --route-topics defers ambiguous topics
-	// and BeforePrompt (Control hook dura user-prompt) performs routing & caches by event_id.
+	// and BeforePrompt (`hook dura user-prompt`) performs routing & caches by event_id.
 	topicsDir := filepath.Join(memDir, "core", "topics")
 	if err := os.MkdirAll(topicsDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -173,16 +176,15 @@ func newControlE2EEnv(t *testing.T, controlBin string) controlE2EEnv {
 		t.Fatal(err)
 	}
 
-	// Seed dual-sided memory in Control's isolated control.db:
+	// Seed dual-sided memory in isolated DB:
 	// v1 superseded (attached to old error anchor) -> v2 active revision ("现行新做法").
-	dbPath := filepath.Join(dataDir, "control.db")
+	dbPath := filepath.Join(dataDir, dbFilename)
 	db, err := sql.Open("sqlite", dbPath)
 	if err != nil {
-		t.Fatalf("open isolated control.db: %v", err)
+		t.Fatalf("open isolated %s: %v", dbFilename, err)
 	}
 	defer db.Close()
 
-	// 1) Error-anchor dual-sided memory: old error signature on superseded v1 -> active v2.
 	if _, err := db.Exec(`INSERT INTO revisions
 		(id, memory_id, parent_id, scope, kind, title, content, evidence_refs, status, valid_from, created_at)
 		VALUES
@@ -206,21 +208,22 @@ func newControlE2EEnv(t *testing.T, controlBin string) controlE2EEnv {
 		t.Fatalf("rebuild anchors_fts: %v", err)
 	}
 
-	return controlE2EEnv{
-		controlBin: controlBin,
+	return memoryE2EEnv{
+		binPath:    binPath,
 		dataDir:    dataDir,
 		memDir:     memDir,
 		workDir:    workDir,
 		scope:      scope,
+		dbFilename: dbFilename,
 		envMap:     envMap,
 	}
 }
 
-func (e controlE2EEnv) queryHookWindow(t *testing.T, sessionID string) (toolCount, errorCount int) {
+func (e memoryE2EEnv) queryHookWindow(t *testing.T, sessionID string) (toolCount, errorCount int) {
 	t.Helper()
-	db, err := sql.Open("sqlite", filepath.Join(e.dataDir, "control.db"))
+	db, err := sql.Open("sqlite", filepath.Join(e.dataDir, e.dbFilename))
 	if err != nil {
-		t.Fatalf("open control.db: %v", err)
+		t.Fatalf("open %s: %v", e.dbFilename, err)
 	}
 	defer db.Close()
 	if err := db.QueryRow(`SELECT COALESCE(tool_count,0), COALESCE(error_count,0) FROM hook_windows WHERE session_id = ?`, sessionID).Scan(&toolCount, &errorCount); err != nil {
@@ -229,11 +232,11 @@ func (e controlE2EEnv) queryHookWindow(t *testing.T, sessionID string) (toolCoun
 	return toolCount, errorCount
 }
 
-func (e controlE2EEnv) queryHookEventReason(t *testing.T, sessionID, eventID string) string {
+func (e memoryE2EEnv) queryHookEventReason(t *testing.T, sessionID, eventID string) string {
 	t.Helper()
-	db, err := sql.Open("sqlite", filepath.Join(e.dataDir, "control.db"))
+	db, err := sql.Open("sqlite", filepath.Join(e.dataDir, e.dbFilename))
 	if err != nil {
-		t.Fatalf("open control.db: %v", err)
+		t.Fatalf("open %s: %v", e.dbFilename, err)
 	}
 	defer db.Close()
 	var raw string
@@ -254,14 +257,13 @@ func (e controlE2EEnv) queryHookEventReason(t *testing.T, sessionID, eventID str
 	return entry.Result.Reason
 }
 
-func TestDualBinaryDuraControlE2E(t *testing.T) {
-	controlBin := buildRealControlBinary(t)
+func runSixMemoryHookScenarios(t *testing.T, binPath, dataEnvKey, memEnvKey, dbFilename string) {
 	ctx := context.Background()
 
 	// Scenario 1: SessionStart injects thin core, and Turn 2 model request STILL includes thin core.
 	t.Run("1_SessionStart_persists_thin_core_to_turn_2", func(t *testing.T) {
-		env := newControlE2EEnv(t, controlBin)
-		adapter, err := hooks.NewCommandAdapter(hooks.ControlConfig(env.controlBin, env.envMap), hooks.WithCWD(env.workDir))
+		env := newMemoryE2EEnv(t, binPath, dataEnvKey, memEnvKey, dbFilename)
+		adapter, err := hooks.NewCommandAdapter(hooks.ControlConfig(env.binPath, env.envMap), hooks.WithCWD(env.workDir))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -299,19 +301,19 @@ func TestDualBinaryDuraControlE2E(t *testing.T) {
 				t.Fatalf("turn %d missing base prompt: %q", i+1, sys)
 			}
 			if !strings.Contains(sys, "E2E_THIN_CORE_MARKER") {
-				t.Fatalf("turn %d missing Control thin core: %q", i+1, sys)
+				t.Fatalf("turn %d missing thin core: %q", i+1, sys)
 			}
 		}
 		t.Logf("Scenario 1 PASS: SessionStart thin core present in Turn 1 (%d chars) and Turn 2 (%d chars)", len(systems[0]), len(systems[1]))
 	})
 
-	// Scenario 2: BeforePrompt calls real `control hook dura user-prompt`; interrupt AFTER Control
-	// returns routing result and BEFORE Dura commits phaseModel checkpoint -> Resume replays same
+	// Scenario 2: BeforePrompt calls `hook dura user-prompt`; interrupt AFTER
+	// routing result and BEFORE Dura commits phaseModel checkpoint -> Resume replays same
 	// event_id, gets cached topic card, injects into actual model request, and does NOT re-trigger
 	// BeforePrompt when tool loop returns to phasePrepare.
 	t.Run("2_BeforePrompt_crash_replay_and_no_tool_loop_retrigger", func(t *testing.T) {
-		env := newControlE2EEnv(t, controlBin)
-		baseAdapter, err := hooks.NewCommandAdapter(hooks.ControlConfig(env.controlBin, env.envMap), hooks.WithCWD(env.workDir))
+		env := newMemoryE2EEnv(t, binPath, dataEnvKey, memEnvKey, dbFilename)
+		baseAdapter, err := hooks.NewCommandAdapter(hooks.ControlConfig(env.binPath, env.envMap), hooks.WithCWD(env.workDir))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -319,7 +321,6 @@ func TestDualBinaryDuraControlE2E(t *testing.T) {
 		var mu sync.Mutex
 		var beforePromptEvents []durablesession.BeforePromptEvent
 		var beforePromptResults []durablesession.BeforePromptResult
-		// Spy wrapper around the real CommandAdapter to verify exact event_id and call count.
 		spy := durablesession.HookFuncs{
 			OnSessionStart: baseAdapter.SessionStart,
 			OnBeforePrompt: func(ctx context.Context, ev durablesession.BeforePromptEvent) (durablesession.BeforePromptResult, error) {
@@ -330,9 +331,9 @@ func TestDualBinaryDuraControlE2E(t *testing.T) {
 				mu.Unlock()
 				return res, err
 			},
-			OnPreToolUse:  baseAdapter.PreToolUse,
-			OnPostToolUse: baseAdapter.PostToolUse,
-			OnTurnEnd:     baseAdapter.TurnEnd,
+			OnPreToolUse:   baseAdapter.PreToolUse,
+			OnPostToolUse:  baseAdapter.PostToolUse,
+			OnTurnEnd:      baseAdapter.TurnEnd,
 			OnSubagentStop: baseAdapter.SubagentStop,
 		}
 
@@ -367,7 +368,6 @@ func TestDualBinaryDuraControlE2E(t *testing.T) {
 			Provider: prov, Model: "mock-llm", System: "DURA_SYS", CWD: env.workDir, Tools: []agent.Tool{noopTool},
 		}
 
-		// Interrupt right after Control returned routed topic card, before Dura commits phaseModel checkpoint.
 		runCtx, cancelRun := context.WithCancel(ctx)
 		s1, err := durablesession.OpenWithOptions(ctx, dbPath, cfg, durablesession.Options{
 			Hooks: spy,
@@ -387,7 +387,6 @@ func TestDualBinaryDuraControlE2E(t *testing.T) {
 		}
 		_ = s1.Close()
 
-		// Reopen and Resume without fault injection.
 		s2, err := durablesession.OpenWithOptions(ctx, dbPath, cfg, durablesession.Options{Hooks: spy})
 		if err != nil {
 			t.Fatal(err)
@@ -407,22 +406,22 @@ func TestDualBinaryDuraControlE2E(t *testing.T) {
 			t.Fatalf("BeforePrompt replay event identity mismatch: %+v vs %+v", beforePromptEvents[0], beforePromptEvents[1])
 		}
 		if beforePromptResults[0].AdditionalContext == "" || beforePromptResults[0].AdditionalContext != beforePromptResults[1].AdditionalContext {
-			t.Fatalf("Control hook_event_cache did not return identical topic card on replay:\nfirst=%q\nsecond=%q",
+			t.Fatalf("hook_event_cache did not return identical topic card on replay:\nfirst=%q\nsecond=%q",
 				beforePromptResults[0].AdditionalContext, beforePromptResults[1].AdditionalContext)
 		}
 		if len(modelReqs) != 2 {
 			t.Fatalf("expected 2 model calls (initial + post-tool), got %d", len(modelReqs))
 		}
 		if !strings.Contains(modelReqs[0].System, "E2E_TOPIC_CARD_ALPHA") {
-			t.Fatalf("first actual model request missing cached Control topic card: %q", modelReqs[0].System)
+			t.Fatalf("first actual model request missing cached topic card: %q", modelReqs[0].System)
 		}
-		t.Logf("Scenario 2 PASS: BeforePrompt replayed same event_id=%s, Control returned cached topic card, model received it, tool loop did not re-trigger BeforePrompt", beforePromptEvents[0].EventID)
+		t.Logf("Scenario 2 PASS: BeforePrompt replayed same event_id=%s, returned cached topic card, tool loop did not re-trigger BeforePrompt", beforePromptEvents[0].EventID)
 	})
 
 	// Scenario 3: PreToolUse (failPolicy="closed") denies dangerous tool args + timeout fail-closed,
 	// generates single error receipt, underlying tool never executes, tool fingerprint unchanged.
 	t.Run("3_PreToolUse_fail_closed_policy_and_fingerprint", func(t *testing.T) {
-		env := newControlE2EEnv(t, controlBin)
+		env := newMemoryE2EEnv(t, binPath, dataEnvKey, memEnvKey, dbFilename)
 		tracePath := filepath.Join(t.TempDir(), "s3-trace.jsonl")
 		rec, err := trace.OpenRecorder(tracePath)
 		if err != nil {
@@ -438,7 +437,6 @@ func TestDualBinaryDuraControlE2E(t *testing.T) {
 			},
 		}
 
-		// Verify exact tool fingerprint formula is untouched (no agent.Tool wrapping).
 		rawDesc, _ := json.Marshal(struct {
 			Spec    agent.ToolSpec
 			Type    string
@@ -450,7 +448,7 @@ func TestDualBinaryDuraControlE2E(t *testing.T) {
 			t.Fatal("unexpected tool type or fingerprint")
 		}
 
-		cfg := hooks.ControlConfig(env.controlBin, env.envMap)
+		cfg := hooks.ControlConfig(env.binPath, env.envMap)
 		cfg.PreToolUse = []hooks.CommandHookConfig{{
 			Name:       "danger-policy",
 			Command:    "sh",
@@ -463,14 +461,8 @@ func TestDualBinaryDuraControlE2E(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		var toolResults []agent.Message
 		var turn atomic.Int32
 		prov := &e2eScriptedProvider{handler: func(req agent.Request) agent.Reply {
-			for _, m := range req.Messages {
-				if m.Role == "tool" {
-					toolResults = append(toolResults, m)
-				}
-			}
 			switch turn.Add(1) {
 			case 1:
 				return agent.Reply{StopReason: "tool_use", Content: []agent.Block{{
@@ -505,7 +497,6 @@ func TestDualBinaryDuraControlE2E(t *testing.T) {
 		if dangerTool.calls.Load() != 0 {
 			t.Fatalf("denied/fail-closed tool must NEVER execute, got %d calls", dangerTool.calls.Load())
 		}
-		// Count unique tool error receipts in transcript.
 		var receiptCount int
 		var sawPolicyDeny, sawTimeoutDeny bool
 		for _, m := range s.Messages() {
@@ -526,12 +517,11 @@ func TestDualBinaryDuraControlE2E(t *testing.T) {
 		t.Logf("Scenario 3 PASS: PreToolUse denied dangerous command & fail-closed timeout, 0 underlying tool executions, %d unique error receipts", receiptCount)
 	})
 
-	// Scenario 4: Parallel tools complete in reverse order (tool 1 fails with legacy error BEFORE tool 0 completes)
-	// -> PostToolUse reports strictly in index order 0, 1 to real Control, and injects Control's active v2
-	// revision AFTER all tool results; verify full message sequence received by the next model call.
+	// Scenario 4: Parallel tools complete in reverse order -> PostToolUse reports strictly in index
+	// order 0, 1 and injects active v2 revision AFTER all tool results.
 	t.Run("4_Parallel_reverse_completion_PostToolUse_order_and_double_sided_recall", func(t *testing.T) {
-		env := newControlE2EEnv(t, controlBin)
-		baseAdapter, err := hooks.NewCommandAdapter(hooks.ControlConfig(env.controlBin, env.envMap), hooks.WithCWD(env.workDir))
+		env := newMemoryE2EEnv(t, binPath, dataEnvKey, memEnvKey, dbFilename)
+		baseAdapter, err := hooks.NewCommandAdapter(hooks.ControlConfig(env.binPath, env.envMap), hooks.WithCWD(env.workDir))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -618,16 +608,16 @@ func TestDualBinaryDuraControlE2E(t *testing.T) {
 		}
 		injected := secondModelMessages[4].Content[0].Text
 		if !strings.Contains(injected, "现行新做法：单写锁序列化 checkpoint 并配置 busy_timeout") {
-			t.Fatalf("injected Control double-sided recall missing active v2 revision: %q", injected)
+			t.Fatalf("injected double-sided recall missing active v2 revision: %q", injected)
 		}
-		t.Logf("Scenario 4 PASS: reverse parallel completion reported PostToolUse in order %v, Control recalled v2 active revision after all tool results", postOrder)
+		t.Logf("Scenario 4 PASS: reverse parallel completion reported PostToolUse in order %v, recalled v2 active revision after all tool results", postOrder)
 	})
 
 	// Scenario 5: Drive 50 tool steps -> verify step 25 lightweight nudge, step 50 full window check,
 	// and replaying an identical entry.ID does NOT double-count tool_count!
 	t.Run("5_Step25_nudge_Step50_window_and_idempotent_replay", func(t *testing.T) {
-		env := newControlE2EEnv(t, controlBin)
-		baseAdapter, err := hooks.NewCommandAdapter(hooks.ControlConfig(env.controlBin, env.envMap), hooks.WithCWD(env.workDir))
+		env := newMemoryE2EEnv(t, binPath, dataEnvKey, memEnvKey, dbFilename)
+		baseAdapter, err := hooks.NewCommandAdapter(hooks.ControlConfig(env.binPath, env.envMap), hooks.WithCWD(env.workDir))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -659,7 +649,6 @@ func TestDualBinaryDuraControlE2E(t *testing.T) {
 					step50Context = res.AdditionalContext
 				}
 				mu.Unlock()
-				// On step 10, immediately replay the EXACT same entry.ID to real Control to verify zero double-count.
 				if n == 10 {
 					replayRes, replayErr := baseAdapter.PostToolUse(ctx, ev)
 					if replayErr != nil || replayRes.AdditionalContext != res.AdditionalContext {
@@ -680,7 +669,6 @@ func TestDualBinaryDuraControlE2E(t *testing.T) {
 			},
 		}
 
-		// Execute 50 tool calls across 5 rounds of 10 sequential calls each (fast, clean, real Dura tool loop!).
 		var round atomic.Int32
 		prov := &e2eScriptedProvider{handler: func(req agent.Request) agent.Reply {
 			r := int(round.Add(1))
@@ -715,14 +703,13 @@ func TestDualBinaryDuraControlE2E(t *testing.T) {
 		}
 
 		sid := s.SessionID()
-		// Replay step 10 once more AFTER all 50 steps completed and verify tool_count stays 50!
 		if _, err := baseAdapter.PostToolUse(ctx, replaySampleEv); err != nil {
 			t.Fatal(err)
 		}
 
 		toolCount, _ := env.queryHookWindow(t, sid)
 		if toolCount != 50 {
-			t.Fatalf("expected Control hook_windows.tool_count == 50 (no double-count on entry.ID replay), got %d", toolCount)
+			t.Fatalf("expected hook_windows.tool_count == 50 (no double-count on entry.ID replay), got %d", toolCount)
 		}
 		reason25 := env.queryHookEventReason(t, sid, step25EventID)
 		if reason25 != "nudge" || !strings.Contains(step25Context, "memory_recall") {
@@ -732,7 +719,6 @@ func TestDualBinaryDuraControlE2E(t *testing.T) {
 		if reason50 != "window" {
 			t.Fatalf("expected step 50 full window trigger, got reason=%q context=%q", reason50, step50Context)
 		}
-		// Verify step 25 nudge actually landed in Dura's transcript messages!
 		foundNudgeInTranscript := false
 		for _, m := range s.Messages() {
 			if m.Role == "user" && len(m.Content) > 0 && strings.Contains(m.Content[0].Text, "已连续执行较多工具步骤") {
@@ -750,10 +736,10 @@ func TestDualBinaryDuraControlE2E(t *testing.T) {
 	// Scenario 6: Real subagent execution via orchestrate.TreeManager -> SubagentStop command hook receives
 	// accurate subagent_id, turn, status, and event_id.
 	t.Run("6_Real_subagent_SubagentStop_notification", func(t *testing.T) {
-		env := newControlE2EEnv(t, controlBin)
+		env := newMemoryE2EEnv(t, binPath, dataEnvKey, memEnvKey, dbFilename)
 		stopLog := filepath.Join(t.TempDir(), "subagent-stops.jsonl")
 
-		cfg := hooks.ControlConfig(env.controlBin, env.envMap)
+		cfg := hooks.ControlConfig(env.binPath, env.envMap)
 		cfg.SubagentStop = []hooks.CommandHookConfig{{
 			Name:    "record-subagent-stop",
 			Command: "sh",
@@ -765,7 +751,6 @@ func TestDualBinaryDuraControlE2E(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Provider handles both root (spawns child with wait:true, then replies) and child (returns summary).
 		var rootCalls atomic.Int32
 		prov := &e2eScriptedProvider{handler: func(req agent.Request) agent.Reply {
 			if len(req.Messages) > 0 && req.Messages[0].Role == "user" && strings.Contains(req.Messages[0].Content[0].Text, "CHILD_TASK_PROMPT") {
@@ -817,7 +802,6 @@ func TestDualBinaryDuraControlE2E(t *testing.T) {
 		if err := rootSess.Prompt(ctx, "请派子代理完成任务"); err != nil {
 			t.Fatalf("root prompt with subagent: %v", err)
 		}
-		// Close drains the bounded async SubagentStop notification queue cleanly.
 		if err := rootSess.Close(); err != nil {
 			t.Fatalf("close root session: %v", err)
 		}
@@ -853,5 +837,110 @@ func TestDualBinaryDuraControlE2E(t *testing.T) {
 		}
 		t.Logf("Scenario 6 PASS: SubagentStop received subagent_id=%s turn=%d status=%s event_id=%s",
 			stopEv.SubagentID, stopEv.Turn, stopEv.Status, stopEv.EventID)
+	})
+}
+
+// TestDualBinaryDuraMemoryE2E builds gopi's own binary (`./cmd/gopi`) and runs
+// ALL 6 hook scenarios plus live `dura mcp` verification. It is 100%
+// self-contained and NEVER skipped.
+func TestDualBinaryDuraMemoryE2E(t *testing.T) {
+	duraBin := buildDuraBinary(t)
+	runSixMemoryHookScenarios(t, duraBin, "DURA_DATA_DIR", "DURA_MEMORY_DIR", "memory.db")
+
+	t.Run("7_Dura_MCP_stdio_6_tools_roundtrip", func(t *testing.T) {
+		env := newMemoryE2EEnv(t, duraBin, "DURA_DATA_DIR", "DURA_MEMORY_DIR", "memory.db")
+		requests := strings.Join([]string{
+			`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
+			`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`,
+			fmt.Sprintf(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"memory_add","arguments":{"text":"Dura MCP E2E 结论","title":"E2E_MCP_FACT","kind":"fact","cwd":%q}}}`, env.workDir),
+			fmt.Sprintf(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"memory_context","arguments":{"cwd":%q}}}`, env.workDir),
+			fmt.Sprintf(`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"memory_recall","arguments":{"query":"e2e_old_wal_lock_symptom","cwd":%q,"mode":"all"}}}`, env.workDir),
+			`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"inbox_manage","arguments":{"action":"push","title":"MCP Inbox E2E","body":"verify","scope":"global"}}}`,
+		}, "\n") + "\n"
+
+		cmd := exec.Command(duraBin, "mcp")
+		cmd.Env = append(os.Environ(),
+			"DURA_DATA_DIR="+env.dataDir,
+			"DURA_MEMORY_DIR="+env.memDir,
+		)
+		cmd.Stdin = strings.NewReader(requests)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("dura mcp failed: %v\nstderr=%s\nstdout=%s", err, stderr.String(), stdout.String())
+		}
+		out := stdout.String()
+		for _, want := range []string{
+			`"memory_add"`, `"memory_context"`, `"memory_recall"`, `"memory_trace"`, `"watch_manage"`, `"inbox_manage"`,
+			`payloadRef`,
+			"E2E_MCP_FACT",
+			"现行新做法：单写锁序列化 checkpoint 并配置 busy_timeout",
+			"MCP Inbox E2E",
+		} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("dura mcp output missing %q:\n%s", want, out)
+			}
+		}
+	})
+}
+
+// TestLegacyControlCompatibility verifies backward compatibility and live DB
+// migration against an explicit legacy Control 2.0 checkout when
+// CONTROL_REPO_DIR is supplied (failing loudly if CONTROL_REPO_DIR is invalid).
+func TestLegacyControlCompatibility(t *testing.T) {
+	repoDir, err := findExplicitControlRepoDir()
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	if repoDir == "" {
+		t.Skip("CONTROL_REPO_DIR not set; skipping explicit legacy Control 2.0 compatibility test")
+	}
+	controlBin := buildLegacyControlBinary(t, repoDir)
+	duraBin := buildDuraBinary(t)
+
+	// 1. All 6 scenarios remain compatible with legacy Control binary.
+	runSixMemoryHookScenarios(t, controlBin, "CONTROL_DATA_DIR", "CONTROL_MEMORY_DIR", "control.db")
+
+	// 2. Verify `dura memory migrate-control-db` cleanly migrates a real Control DB + preferences.json.
+	t.Run("Migrate_legacy_control_db_and_prefs", func(t *testing.T) {
+		legacyEnv := newMemoryE2EEnv(t, controlBin, "CONTROL_DATA_DIR", "CONTROL_MEMORY_DIR", "control.db")
+		prefsPath := filepath.Join(legacyEnv.dataDir, "preferences.json")
+		if err := os.WriteFile(prefsPath, []byte(`{"agentModel":"compat/model","consolidateHours":6,"consolidateScanSessions":true,"watchCheckMinutes":30}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		duraDataDir := filepath.Join(t.TempDir(), "dura-data")
+		duraDB := filepath.Join(duraDataDir, "memory.db")
+		migCmd := exec.Command(duraBin, "memory", "migrate-control-db",
+			"--from", filepath.Join(legacyEnv.dataDir, "control.db"),
+			"--to", duraDB,
+			"--import-prefs", prefsPath,
+		)
+		migCmd.Env = append(os.Environ(),
+			"DURA_DATA_DIR="+duraDataDir,
+			"DURA_MEMORY_DIR="+legacyEnv.memDir,
+		)
+		out, err := migCmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("dura memory migrate-control-db failed: %v\n%s", err, string(out))
+		}
+		if !strings.Contains(string(out), `"integrityOK": true`) || !strings.Contains(string(out), `"prefsImported": true`) {
+			t.Fatalf("unexpected migration output:\n%s", string(out))
+		}
+
+		// Verify Dura binary can immediately recall the migrated dual-sided memory!
+		recallCmd := exec.Command(duraBin, "memory", "recall", "--query", "e2e_old_wal_lock_symptom", "--cwd", legacyEnv.workDir, "--mode", "all")
+		recallCmd.Env = append(os.Environ(),
+			"DURA_DATA_DIR="+duraDataDir,
+			"DURA_MEMORY_DIR="+legacyEnv.memDir,
+		)
+		recallOut, err := recallCmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("dura memory recall after migration failed: %v\n%s", err, string(recallOut))
+		}
+		if !strings.Contains(string(recallOut), "现行新做法：单写锁序列化 checkpoint 并配置 busy_timeout") {
+			t.Fatalf("migrated memory not recalled by dura binary:\n%s", string(recallOut))
+		}
 	})
 }

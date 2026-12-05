@@ -39,17 +39,27 @@ func RunExecutable(ctx context.Context, execName string, args []string, in, out 
 type tuiRunner func(context.Context, sdk.Conversation, io.Reader, io.Writer, []agent.Message, tui.Options, ...sdk.Commands) error
 
 func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer, runTUI tuiRunner) (runErr error) {
-	if len(args) > 0 && args[0] == "acp" {
-		return acpCommand(ctx, args[1:], in, out, stderr)
-	}
-	if len(args) > 0 && args[0] == "connect" {
-		return connectCommand(ctx, args[1:], out, stderr)
-	}
-	if len(args) > 0 && args[0] == "trace" {
-		return traceCommand(args[1:], out, stderr)
-	}
-	if len(args) > 0 && args[0] == "agents" {
-		return agentsCommand(ctx, args[1:], out, stderr)
+	if len(args) > 0 {
+		switch args[0] {
+		case "acp":
+			return acpCommand(ctx, args[1:], in, out, stderr)
+		case "connect":
+			return connectCommand(ctx, args[1:], out, stderr)
+		case "trace":
+			return traceCommand(args[1:], out, stderr)
+		case "agents":
+			return agentsCommand(ctx, args[1:], out, stderr)
+		case "memory":
+			return memoryCommand(ctx, args[1:], out, stderr)
+		case "watch":
+			return watchCommand(ctx, args[1:], out, stderr)
+		case "inbox":
+			return inboxCommand(ctx, args[1:], out, stderr)
+		case "hook":
+			return hookCommand(ctx, args[1:], in, out, stderr)
+		case "mcp":
+			return mcpCommand(ctx, args[1:], in, out)
+		}
 	}
 	cwd, err := os.Getwd()
 	if err != nil {

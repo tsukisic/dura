@@ -1,0 +1,1658 @@
+package memory
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+// The session readers are the read-only half of the memory补漏: every harness
+// writes its own transcript under its own schema, and Control reads those files
+// as they are, never writes them and never asks the harness for a hook. A file
+// is only ingested once it has been quiet for a while, because a session that
+// is still open keeps appending, and a half-read turn is worse than a late one.
+//
+// The double-key watermark is (prefix fingerprint, byte offset): the offset says
+// where reading stopped, the fingerprint of the first 4 KiB says whether the
+// file is still the same file. A rewritten or rotated file changes the
+// fingerprint and is read from zero again. Every failure is stored as
+// retryable_error with an incremented counter; only a complete parse writes ok,
+// so a transient read error can never hide a session forever.
+
+const (
+	sessionScanJob = "session_scan"
+
+	sessionQuietPeriod = 10 * time.Minute
+	sessionMaxRetry    = 5
+	sessionPrefixBytes = 4 << 10
+
+	sessionTurnTextLimit = 600
+	sessionErrorLimit    = 300
+	sessionErrorChars    = sessionErrorLimit * 4
+	sessionSnippetBytes  = 6 << 10
+	sessionTurnsPerEvent = 25
+	sessionFilesLimit    = 12
+
+	sessionStatusOK        = "ok"
+	sessionStatusRetry     = "retryable_error"
+	sessionStatusScanned   = "scanned"
+	sessionStatusActive    = "skipped_active"
+	sessionStatusSame      = "skipped_unchanged"
+	sessionStatusBaseline  = "skipped_baseline"
+	sessionStatusTransient = "skipped_transient"
+	sessionStatusGaveUp    = "gave_up"
+
+	sessionBaselineKey = "_baseline"
+)
+
+// SessionTurn is one core turn of a transcript after noise removal: the words
+// that were said, the tools that ran and, when it failed, the error head.
+type SessionTurn struct {
+	TurnSeq      int       `json:"turnSeq"`
+	Role         string    `json:"role"`
+	Text         string    `json:"text,omitempty"`
+	ToolNames    []string  `json:"toolNames,omitempty"`
+	Files        []string  `json:"files,omitempty"`
+	ErrorSnippet string    `json:"errorSnippet,omitempty"`
+	At           time.Time `json:"at,omitempty"`
+}
+
+// SessionTranscript is one session file reduced to its readable turns. Scope is
+// resolved from Cwd with the same rules the CLI uses, so a session and an
+// explicit memory from the same checkout land in one scope.
+type SessionTranscript struct {
+	Agent             string        `json:"agent"`
+	SessionID         string        `json:"sessionId"`
+	Path              string        `json:"path"`
+	Cwd               string        `json:"cwd,omitempty"`
+	Scope             string        `json:"scope,omitempty"`
+	LastTurnAt        time.Time     `json:"lastTurnAt,omitempty"`
+	FileSize          int64         `json:"fileSize"`
+	PrefixFingerprint string        `json:"prefixFingerprint"`
+	Turns             []SessionTurn `json:"turns,omitempty"`
+}
+
+// SessionSourceRoots is where the four harnesses keep their transcripts. It is
+// a value, not a hard-coded path list, so a test points it at a temporary
+// directory and never touches the real home directory.
+type SessionSourceRoots struct {
+	// Codex is ~/.codex/sessions (T3 Codex writes rollout-*.jsonl there too).
+	Codex []string
+	// Antigravity holds brain directories directly, both
+	// ~/.gemini/antigravity-cli/brain and any T3 brain directory.
+	Antigravity []string
+	// AntigravityProvider holds provider roots whose children contain
+	// */antigravity-acp/brain, as T3 keeps them.
+	AntigravityProvider []string
+	// Pi is ~/.pi/agent/sessions.
+	Pi []string
+	// GoPi is ~/.gopi/sessions (legacy JSONL transcripts).
+	GoPi []string
+	// Dura holds native Dura durable SQLite session roots (*.sqlite).
+	Dura []string
+	// ClaudeCode is ~/.claude/projects.
+	ClaudeCode []string
+}
+
+// DefaultSessionSourceRoots is the real machine layout. A missing directory is
+// simply skipped, so a harness that is not installed costs nothing.
+func DefaultSessionSourceRoots() (SessionSourceRoots, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return SessionSourceRoots{}, err
+	}
+	t3Provider := filepath.Join(home, ".t3", "userdata", "providers", "antigravity")
+	antigravity := []string{
+		filepath.Join(home, ".gemini", "antigravity-cli", "brain"),
+		filepath.Join(home, ".gemini", "antigravity-acp", "brain"),
+	}
+	// T3 keeps one provider identity per install; glob it now so the default
+	// works with nothing else configured, and keep the provider root so a new
+	// identity is picked up later.
+	if entries, err := os.ReadDir(t3Provider); err == nil {
+		for _, entry := range entries {
+			if entry.IsDir() {
+				antigravity = append(antigravity, filepath.Join(t3Provider, entry.Name(), "antigravity-acp", "brain"))
+			}
+		}
+	}
+	return SessionSourceRoots{
+		Codex:               []string{filepath.Join(home, ".codex", "sessions")},
+		Antigravity:         antigravity,
+		AntigravityProvider: []string{t3Provider},
+		Pi:                  []string{filepath.Join(home, ".pi", "agent", "sessions")},
+		GoPi:                []string{filepath.Join(home, ".gopi", "sessions")},
+		Dura: []string{
+			filepath.Join(home, ".gopi", "sessions"),
+			filepath.Join(home, ".dura", "sessions"),
+		},
+		ClaudeCode: []string{filepath.Join(home, ".claude", "projects")},
+	}, nil
+}
+
+// SessionScanOptions tunes one scan. Roots overrides the machine layout; a zero
+// QuietPeriod ingests every session immediately, which is what a test and a
+// manual `--scan-sessions` run want. Force reads a file that already reached
+// the retry limit once more.
+type SessionScanOptions struct {
+	QuietPeriod        time.Duration
+	Roots              *SessionSourceRoots
+	Force              bool
+	BaselineOnFirstRun bool
+	FilterTransient    bool
+	Now                time.Time
+}
+
+// SessionScanItem is one file's outcome, so a caller can explain what happened
+// to a session instead of guessing from a count.
+type SessionScanItem struct {
+	Agent     string `json:"agent"`
+	SessionID string `json:"sessionId"`
+	Path      string `json:"path"`
+	Scope     string `json:"scope,omitempty"`
+	Status    string `json:"status"`
+	Turns     int    `json:"turns,omitempty"`
+	Events    int    `json:"events,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
+// SessionScanReport is the aggregate of one scan.
+type SessionScanReport struct {
+	Scanned          int               `json:"scanned"`
+	SkippedActive    int               `json:"skippedActive"`
+	SkippedUnchanged int               `json:"skippedUnchanged"`
+	SkippedBaseline  int               `json:"skippedBaseline,omitempty"`
+	SkippedTransient int               `json:"skippedTransient,omitempty"`
+	GaveUp           int               `json:"gaveUp"`
+	Retryable        int               `json:"retryable"`
+	Events           int               `json:"events"`
+	Sessions         []SessionScanItem `json:"sessions,omitempty"`
+}
+
+// watermark is one row of the watermarks table. The same shape serves the
+// session cursor and the consolidator's three streams.
+type watermark struct {
+	JobID             string
+	Key               string
+	CursorTS          string
+	CursorOffset      int64
+	PrefixFingerprint string
+	Status            string
+	RetryCount        int
+	LastError         string
+	UpdatedAt         string
+}
+
+func loadWatermark(store *Store, jobID, key string) (watermark, bool, error) {
+	if store == nil {
+		return watermark{}, false, nil
+	}
+	row := watermark{JobID: jobID, Key: key}
+	err := store.db.QueryRow(`SELECT COALESCE(cursor_ts, ''), COALESCE(cursor_offset, 0),
+			COALESCE(prefix_fingerprint, ''), status, COALESCE(retry_count, 0),
+			COALESCE(last_error, ''), COALESCE(updated_at, '')
+		FROM watermarks WHERE job_id = ? AND key = ?`, jobID, key).
+		Scan(&row.CursorTS, &row.CursorOffset, &row.PrefixFingerprint, &row.Status,
+			&row.RetryCount, &row.LastError, &row.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return row, false, nil
+	}
+	if err != nil {
+		return watermark{}, false, err
+	}
+	return row, true, nil
+}
+
+func saveWatermark(store *Store, row watermark) error {
+	if store == nil {
+		return nil
+	}
+	_, err := store.db.Exec(`INSERT INTO watermarks
+			(job_id, key, cursor_ts, cursor_offset, prefix_fingerprint, status, retry_count, last_error, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(job_id, key) DO UPDATE SET cursor_ts = excluded.cursor_ts,
+			cursor_offset = excluded.cursor_offset, prefix_fingerprint = excluded.prefix_fingerprint,
+			status = excluded.status, retry_count = excluded.retry_count,
+			last_error = excluded.last_error, updated_at = excluded.updated_at`,
+		row.JobID, row.Key, row.CursorTS, row.CursorOffset, row.PrefixFingerprint,
+		row.Status, row.RetryCount, row.LastError, row.UpdatedAt)
+	return err
+}
+
+// sessionSource is one file to read, with the agent whose schema it follows.
+type sessionSource struct {
+	Agent string
+	Path  string
+	// Meta is an optional sidecar that carries the session's cwd when the
+	// transcript itself does not, as Antigravity's conversation metadata does.
+	Meta string
+}
+
+// sessionSources enumerates every transcript under the roots. Roots that do not
+// exist are skipped: a machine without Claude Code is not an error.
+func (r SessionSourceRoots) sessionSources() ([]sessionSource, error) {
+	var sources []sessionSource
+	appendWalk := func(roots []string, agent string, match func(path string, entry fs.DirEntry) bool) error {
+		for _, root := range roots {
+			info, err := os.Stat(root)
+			if err != nil || !info.IsDir() {
+				continue
+			}
+			err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+				if err != nil {
+					// A directory that vanished mid-walk is not fatal; a file that
+					// cannot be read is reported by the reader instead.
+					if entry != nil && entry.IsDir() {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+				if entry.IsDir() || !match(path, entry) {
+					return nil
+				}
+				sources = append(sources, sessionSource{Agent: agent, Path: path})
+				return nil
+			})
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	walkSpecs := []struct {
+		roots  []string
+		agent  string
+		prefix string
+	}{
+		{r.Codex, "codex", "rollout-"},
+		{r.Pi, "pi", ""},
+		{r.GoPi, "gopi", ""},
+		{r.ClaudeCode, "claude-code", ""},
+	}
+	for _, spec := range walkSpecs {
+		if err := appendWalk(spec.roots, spec.agent, func(path string, entry fs.DirEntry) bool {
+			base := entry.Name()
+			return strings.HasPrefix(base, spec.prefix) && strings.HasSuffix(base, ".jsonl")
+		}); err != nil {
+			return nil, err
+		}
+	}
+	for _, root := range r.Dura {
+		info, err := os.Stat(root)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+			if err != nil {
+				if entry != nil && entry.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if entry.IsDir() {
+				if entry.Name() == ".subagents" {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if strings.HasSuffix(entry.Name(), ".sqlite") {
+				sources = append(sources, sessionSource{Agent: "dura", Path: path})
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	brainRoots := slices.Clone(r.Antigravity)
+	for _, provider := range r.AntigravityProvider {
+		matches, err := filepath.Glob(filepath.Join(provider, "*", "antigravity-acp", "brain"))
+		if err != nil {
+			continue
+		}
+		brainRoots = append(brainRoots, matches...)
+	}
+	slices.Sort(brainRoots)
+	brainRoots = slices.Compact(brainRoots)
+	for _, brain := range brainRoots {
+		entries, err := os.ReadDir(brain)
+		if err != nil {
+			continue
+		}
+		// The metadata cache sits beside the brain directory and lists each
+		// conversation's workspace. Most transcripts do not repeat the cwd, so
+		// this is the only place a scope can come from for those sessions.
+		cacheMeta := filepath.Join(filepath.Dir(brain), "cache", "conversation_metadata.json")
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				continue
+			}
+			path := filepath.Join(brain, entry.Name(), ".system_generated", "logs", "transcript_full.jsonl")
+			if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
+				sources = append(sources, sessionSource{Agent: "antigravity", Path: path, Meta: cacheMeta})
+			}
+		}
+	}
+	sort.Slice(sources, func(i, j int) bool {
+		if sources[i].Agent != sources[j].Agent {
+			return sources[i].Agent < sources[j].Agent
+		}
+		return sources[i].Path < sources[j].Path
+	})
+	return sources, nil
+}
+
+// ScanSessions reads every quiet session file and journals the new turns as
+// events. It is the entry point the CLI and the consolidator use.
+func (e *MemoryEngine) ScanSessions(ctx context.Context, opts SessionScanOptions) (SessionScanReport, error) {
+	if e == nil || e.store == nil {
+		return SessionScanReport{}, errors.New("记忆存储未打开")
+	}
+	roots := SessionSourceRoots{}
+	if opts.Roots != nil {
+		roots = *opts.Roots
+	} else {
+		defaults, err := DefaultSessionSourceRoots()
+		if err != nil {
+			return SessionScanReport{}, err
+		}
+		roots = defaults
+	}
+	now := opts.Now
+	if now.IsZero() {
+		now = e.now()
+	}
+	scanner := sessionScanner{
+		engine:             e,
+		roots:              roots,
+		now:                now,
+		quiet:              opts.QuietPeriod,
+		force:              opts.Force,
+		baselineOnFirstRun: opts.BaselineOnFirstRun,
+		filterTransient:    opts.FilterTransient,
+	}
+	return scanner.scan(ctx)
+}
+
+type sessionScanner struct {
+	engine             *MemoryEngine
+	roots              SessionSourceRoots
+	now                time.Time
+	quiet              time.Duration
+	force              bool
+	baselineOnFirstRun bool
+	filterTransient    bool
+}
+
+func (s *sessionScanner) scan(ctx context.Context) (SessionScanReport, error) {
+	report := SessionScanReport{}
+	sources, err := s.roots.sessionSources()
+	if err != nil {
+		return report, err
+	}
+	if s.baselineOnFirstRun && !s.force {
+		if _, found, err := loadWatermark(s.engine.store, sessionScanJob, sessionBaselineKey); err == nil && !found {
+			return s.establishBaseline(ctx, sources)
+		}
+	}
+	for _, source := range sources {
+		if err := ctx.Err(); err != nil {
+			return report, err
+		}
+		item := s.scanFile(ctx, source)
+		switch item.Status {
+		case sessionStatusScanned:
+			report.Scanned++
+		case sessionStatusActive:
+			report.SkippedActive++
+		case sessionStatusSame:
+			report.SkippedUnchanged++
+		case sessionStatusBaseline:
+			report.SkippedBaseline++
+		case sessionStatusTransient:
+			report.SkippedTransient++
+		case sessionStatusGaveUp:
+			report.GaveUp++
+		case sessionStatusRetry:
+			report.Retryable++
+		}
+		report.Events += item.Events
+		report.Sessions = append(report.Sessions, item)
+	}
+	return report, nil
+}
+
+// establishBaseline marks every transcript that already existed when session
+// scanning was first enabled as read up to its current byte offset, so turning
+// on scanning never replays months of historical conversations.
+func (s *sessionScanner) establishBaseline(ctx context.Context, sources []sessionSource) (SessionScanReport, error) {
+	report := SessionScanReport{}
+	stamp := s.now.UTC().Format(time.RFC3339)
+	for _, source := range sources {
+		if err := ctx.Err(); err != nil {
+			return report, err
+		}
+		if source.Agent == "dura" {
+			item, ok, err := s.baselineDuraSession(ctx, source, stamp)
+			if err != nil {
+				return report, err
+			}
+			if ok {
+				report.SkippedBaseline++
+				report.Sessions = append(report.Sessions, item)
+			}
+			continue
+		}
+		item := SessionScanItem{Agent: source.Agent, Path: source.Path, SessionID: sessionIDForPath(source.Agent, source.Path)}
+		info, err := os.Stat(source.Path)
+		if err != nil {
+			continue
+		}
+		fingerprint, err := prefixFingerprint(source.Path)
+		if err != nil {
+			continue
+		}
+		key := source.Agent + "/" + item.SessionID
+		cursorTS := info.ModTime().UTC().Format(time.RFC3339)
+		if err := saveWatermark(s.engine.store, watermark{
+			JobID:             sessionScanJob,
+			Key:               key,
+			CursorOffset:      info.Size(),
+			CursorTS:          cursorTS,
+			PrefixFingerprint: fingerprint,
+			Status:            sessionStatusOK,
+			UpdatedAt:         stamp,
+		}); err != nil {
+			return report, err
+		}
+		item.Status = sessionStatusBaseline
+		report.SkippedBaseline++
+		report.Sessions = append(report.Sessions, item)
+	}
+	if err := saveWatermark(s.engine.store, watermark{
+		JobID:     sessionScanJob,
+		Key:       sessionBaselineKey,
+		CursorTS:  stamp,
+		Status:    sessionStatusOK,
+		UpdatedAt: stamp,
+	}); err != nil {
+		return report, err
+	}
+	return report, nil
+}
+
+// isTransientSessionPath reports scratch and temp workspaces that should never
+// become long-term project scopes when scanning real machine transcripts.
+func isTransientSessionPath(cwd, scope string) bool {
+	check := func(p string) bool {
+		if p == "" {
+			return false
+		}
+		clean := filepath.ToSlash(filepath.Clean(p))
+		for _, prefix := range []string{"/tmp", "/private/tmp", "/var/folders", "/private/var/folders"} {
+			if clean == prefix || strings.HasPrefix(clean, prefix+"/") {
+				return true
+			}
+		}
+		if strings.Contains(clean, "/scratchpad/") || strings.HasSuffix(clean, "/scratchpad") {
+			return true
+		}
+		return false
+	}
+	if check(cwd) {
+		return true
+	}
+	if dir, ok := strings.CutPrefix(scope, "project:dir:"); ok {
+		return check(dir)
+	}
+	return false
+}
+
+// scanFile is the whole double-key protocol for one file.
+func (s *sessionScanner) scanFile(ctx context.Context, source sessionSource) SessionScanItem {
+	if source.Agent == "dura" {
+		return s.scanDuraSession(ctx, source)
+	}
+	item := SessionScanItem{Agent: source.Agent, Path: source.Path}
+	failItem := func(err error, record bool) SessionScanItem {
+		item.Status = sessionStatusRetry
+		item.Error = err.Error()
+		if record {
+			s.fail(source, err, item)
+		}
+		return item
+	}
+	info, err := os.Stat(source.Path)
+	if err != nil {
+		return failItem(err, true)
+	}
+	item.SessionID = sessionIDForPath(source.Agent, source.Path)
+	size := info.Size()
+	fingerprint, err := prefixFingerprint(source.Path)
+	if err != nil {
+		return failItem(err, true)
+	}
+	key := source.Agent + "/" + item.SessionID
+	previous, found, err := loadWatermark(s.engine.store, sessionScanJob, key)
+	if err != nil {
+		return failItem(err, false)
+	}
+	if found && previous.Status == sessionStatusRetry && previous.RetryCount >= sessionMaxRetry && !s.force {
+		item.Status = sessionStatusGaveUp
+		item.Error = previous.LastError
+		return item
+	}
+	startAt := previous.CursorOffset
+	if !found || previous.PrefixFingerprint != fingerprint || previous.Status == sessionStatusRetry || s.force {
+		// A new file, a rewritten file or a file that failed before is read from
+		// the beginning: the earlier bytes may say something different now.
+		startAt = 0
+	}
+	if found && previous.Status == sessionStatusOK && previous.PrefixFingerprint == fingerprint &&
+		previous.CursorOffset >= size && !info.ModTime().Truncate(time.Second).After(parseSessionTime(previous.CursorTS)) {
+		item.Status = sessionStatusSame
+		return item
+	}
+	transcript, err := readSessionWithMeta(source.Agent, source.Path, source.Meta, startAt)
+	if err != nil {
+		return failItem(err, true)
+	}
+	if transcript.Scope == "" && s.engine != nil && s.engine.store != nil {
+		// Hooks already resolved the exact repository scope when the session ran;
+		// reuse it when a tail read or stale metadata cache left scope empty.
+		var hookScope string
+		if err := s.engine.store.db.QueryRow(
+			`SELECT COALESCE(scope, '') FROM hook_windows WHERE session_id = ? AND TRIM(COALESCE(scope, '')) != '' ORDER BY updated_at DESC LIMIT 1`,
+			item.SessionID).Scan(&hookScope); err == nil && strings.TrimSpace(hookScope) != "" {
+			transcript.Scope = strings.TrimSpace(hookScope)
+		}
+	}
+	item.Scope = transcript.Scope
+	lastTurnAt := transcript.LastTurnAt
+	if lastTurnAt.IsZero() {
+		// A tail read with no new turn still has to move the cursor's time
+		// forward, or the next scan would read the same empty tail again.
+		lastTurnAt = info.ModTime()
+		if previousTime := parseSessionTime(previous.CursorTS); previousTime.After(lastTurnAt) {
+			lastTurnAt = previousTime
+		}
+	}
+	if s.quiet > 0 && s.now.Sub(lastTurnAt) < s.quiet {
+		item.Status = sessionStatusActive
+		return item
+	}
+	next := watermark{JobID: sessionScanJob, Key: key, CursorOffset: transcript.FileSize,
+		CursorTS: lastTurnAt.UTC().Format(time.RFC3339), PrefixFingerprint: fingerprint,
+		Status: sessionStatusOK, UpdatedAt: s.now.UTC().Format(time.RFC3339)}
+	if s.filterTransient && isTransientSessionPath(transcript.Cwd, transcript.Scope) {
+		_ = saveWatermark(s.engine.store, next)
+		item.Status = sessionStatusTransient
+		return item
+	}
+	item.Turns = len(transcript.Turns)
+	if len(transcript.Turns) > 0 {
+		events, err := s.writeEvents(ctx, transcript, startAt)
+		if err != nil {
+			return failItem(err, true)
+		}
+		item.Events = events
+	}
+	if err := saveWatermark(s.engine.store, next); err != nil {
+		return failItem(err, false)
+	}
+	item.Status = sessionStatusScanned
+	return item
+}
+
+// fail records a retryable failure. It never writes ok: the next scan must try
+// the file again, up to the retry limit.
+func (s *sessionScanner) fail(source sessionSource, cause error, item SessionScanItem) {
+	key := source.Agent + "/" + item.SessionID
+	previous, found, err := loadWatermark(s.engine.store, sessionScanJob, key)
+	if err != nil || !found {
+		previous = watermark{JobID: sessionScanJob, Key: key}
+	}
+	previous.Status = sessionStatusRetry
+	previous.RetryCount++
+	previous.LastError = truncateBytes(oneLineText(cause.Error()), 500)
+	previous.CursorOffset = 0
+	previous.UpdatedAt = s.now.UTC().Format(time.RFC3339)
+	_ = saveWatermark(s.engine.store, previous)
+}
+
+// writeEvents turns new turns into journal events. Each event is one chunk of
+// turns and its id is derived from (session, fingerprint, offset), so the same
+// span is never journaled twice.
+func (s *sessionScanner) writeEvents(ctx context.Context, transcript SessionTranscript, startOffset int64) (int, error) {
+	chunks := slices.Collect(slices.Chunk(transcript.Turns, sessionTurnsPerEvent))
+	written := 0
+	for index, turns := range chunks {
+		if err := ctx.Err(); err != nil {
+			return written, err
+		}
+		body := renderSessionSnippet(transcript, turns)
+		if body == "" {
+			continue
+		}
+		id := sessionEventID(transcript, startOffset, index)
+		scope := transcript.Scope
+		if scope == "" {
+			scope = memoryGlobalScope
+		}
+		ts := turns[len(turns)-1].At
+		if ts.IsZero() {
+			ts = transcript.LastTurnAt
+		}
+		if ts.IsZero() {
+			ts = s.now
+		}
+		stamp := ts.UTC().Format(time.RFC3339)
+		payloadRef := fmt.Sprintf("session:%s/%s#%d", transcript.Agent, transcript.SessionID, startOffset)
+		if len(chunks) > 1 {
+			payloadRef = fmt.Sprintf("%s/%d", payloadRef, index)
+		}
+		repo := strings.TrimPrefix(scope, "project:")
+		repo = strings.TrimPrefix(repo, "dir:")
+		result, err := s.engine.store.db.Exec(`INSERT OR IGNORE INTO events
+				(id, source, kind, scope, repo, cwd, branch, commit_sha, session_id, turn_seq, ts, payload_ref, body, created_at)
+			VALUES (?, ?, 'transcript', ?, ?, ?, '', '', ?, ?, ?, ?, ?, ?)`,
+			id, "session:"+transcript.Agent, scope, repo, transcript.Cwd,
+			transcript.SessionID, turns[len(turns)-1].TurnSeq, stamp, payloadRef, body, stamp)
+		if err != nil {
+			return written, err
+		}
+		// The id already existed when an overlapping read saw this span, so the
+		// report counts only what was actually written.
+		if affected, err := result.RowsAffected(); err == nil && affected > 0 {
+			written++
+		}
+	}
+	return written, nil
+}
+
+func sessionEventID(transcript SessionTranscript, startOffset int64, chunk int) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%d\x00%d",
+		transcript.Agent, transcript.SessionID, transcript.PrefixFingerprint, startOffset, chunk)))
+	return "s_" + hex.EncodeToString(sum[:8])
+}
+
+// renderSessionSnippet is the text a later consolidation reads: who said what,
+// which tools ran and how a turn failed, with the long tool output gone.
+func renderSessionSnippet(transcript SessionTranscript, turns []SessionTurn) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "[session %s/%s] cwd=%s\n", transcript.Agent, transcript.SessionID, transcript.Cwd)
+	for _, turn := range turns {
+		if turn.Text == "" && len(turn.ToolNames) == 0 && turn.ErrorSnippet == "" {
+			continue
+		}
+		stamp := ""
+		if !turn.At.IsZero() {
+			stamp = turn.At.UTC().Format("2006-01-02T15:04Z") + " "
+		}
+		fmt.Fprintf(&b, "%sturn %d %s", stamp, turn.TurnSeq, turn.Role)
+		if len(turn.ToolNames) > 0 {
+			b.WriteString(" [tools: " + strings.Join(turn.ToolNames, ", ") + "]")
+		}
+		b.WriteString(": ")
+		if turn.Text != "" {
+			b.WriteString(oneLineText(turn.Text))
+		}
+		if turn.ErrorSnippet != "" {
+			if turn.Text != "" {
+				b.WriteString(" ")
+			}
+			b.WriteString("ERROR " + oneLineText(turn.ErrorSnippet))
+		}
+		b.WriteString("\n")
+	}
+	if len(turns) > 0 {
+		fmt.Fprintf(&b, "(turns %d-%d, cursor %d)\n", turns[0].TurnSeq, turns[len(turns)-1].TurnSeq,
+			transcript.FileSize)
+	}
+	return truncateBytes(b.String(), sessionSnippetBytes)
+}
+
+// prefixFingerprint hashes the first 4 KiB of a file: a rotation or rewrite
+// changes it, and appending to a file does not.
+func prefixFingerprint(path string) (string, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	buffer := make([]byte, sessionPrefixBytes)
+	n, err := io.ReadFull(file, buffer)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return "", err
+	}
+	sum := sha256.Sum256(buffer[:n])
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// uuidSuffixPattern is the trailing uuid of a rollout file name.
+var uuidSuffixPattern = regexp.MustCompile(`[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+func sessionIDForPath(agent, path string) string {
+	switch agent {
+	case "antigravity":
+		// <brain>/<id>/.system_generated/logs/transcript_full.jsonl
+		dir := filepath.Dir(filepath.Dir(filepath.Dir(path)))
+		if id := filepath.Base(dir); id != "" && id != "." && id != string(filepath.Separator) {
+			return id
+		}
+		return strings.TrimSuffix(filepath.Base(path), ".jsonl")
+	case "codex":
+		// rollout-<date>T<time>-<uuid>.jsonl carries the uuid last, but the uuid
+		// itself has dashes, so the id is matched as a whole.
+		base := strings.TrimSuffix(filepath.Base(path), ".jsonl")
+		if match := uuidSuffixPattern.FindString(base); match != "" {
+			return match
+		}
+		return strings.TrimPrefix(base, "rollout-")
+	case "dura":
+		return strings.TrimSuffix(filepath.Base(path), ".sqlite")
+	}
+	return strings.TrimSuffix(filepath.Base(path), ".jsonl")
+}
+
+// readSession reads one transcript from offset. A reader is chosen by agent and
+// returns the turns found after that offset plus the offset of the last complete
+// line, so a half-written trailing line is read again next time.
+func readSession(agent, path string, offset int64) (SessionTranscript, error) {
+	return readSessionWithMeta(agent, path, "", offset)
+}
+
+// readSessionWithMeta is readSession plus the optional sidecar metadata file.
+func readSessionWithMeta(agent, path, metaPath string, offset int64) (SessionTranscript, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return SessionTranscript{}, err
+	}
+	fingerprint, err := prefixFingerprint(path)
+	if err != nil {
+		return SessionTranscript{}, err
+	}
+	transcript := SessionTranscript{Agent: agent, SessionID: sessionIDForPath(agent, path), Path: path,
+		FileSize: info.Size(), PrefixFingerprint: fingerprint}
+	// The turn numbers of a tail read continue the file's own numbering, so a
+	// session read in two passes still has one sequence.
+	priorLines, err := lineNumberAtOffset(path, offset)
+	if err != nil {
+		return transcript, err
+	}
+	lineHandler, ok := sessionLineHandlers[agent]
+	if !ok {
+		return transcript, fmt.Errorf("未知的会话来源 %q", agent)
+	}
+	builder := newTurnBuilder(priorLines)
+	consumed, err := scanJSONLines(path, offset, func(line []byte) error {
+		return lineHandler(line, builder, &transcript)
+	})
+	if err != nil {
+		return transcript, err
+	}
+	// The stored cursor is where the last complete line ends, so a torn trailing
+	// line stays for the next scan instead of being skipped as consumed bytes.
+	transcript.FileSize = consumed
+	transcript.Turns = builder.finished()
+	transcript.LastTurnAt = lastTurnTime(transcript.Turns)
+	meta, err := readSessionMeta(agent, path)
+	if err != nil {
+		return transcript, err
+	}
+	transcript.SessionID = meta.sessionID
+	if transcript.SessionID == "" {
+		transcript.SessionID = sessionIDForPath(agent, path)
+	}
+	if meta.cwd != "" {
+		transcript.Cwd = meta.cwd
+	}
+	if transcript.Cwd == "" && metaPath != "" && agent == "antigravity" {
+		transcript.Cwd = antigravityMetaCwd(metaPath, transcript.SessionID)
+	}
+	transcript.Scope = scopeForCwd(transcript.Cwd)
+	return transcript, nil
+}
+
+// antigravityMetaCwd reads one conversation's workspace from the metadata
+// cache. A metadata file that is missing or unreadable is not an error: the
+// session still has its turns, it simply has no scope.
+func antigravityMetaCwd(metaPath, sessionID string) string {
+	if sessionID == "" {
+		return ""
+	}
+	data, err := os.ReadFile(metaPath)
+	if err != nil {
+		return ""
+	}
+	var meta struct {
+		Conversations map[string]struct {
+			Summary struct {
+				WorkspaceURIs []string `json:"WorkspaceURIs"`
+			} `json:"summary"`
+		} `json:"conversations"`
+	}
+	if json.Unmarshal(data, &meta) != nil {
+		return ""
+	}
+	entry, ok := meta.Conversations[sessionID]
+	if !ok {
+		return ""
+	}
+	for _, uri := range entry.Summary.WorkspaceURIs {
+		if path, ok := strings.CutPrefix(uri, "file://"); ok && path != "" {
+			return path
+		}
+	}
+	return ""
+}
+
+// scopeForCwd resolves a session's scope with the same rules `memory add` uses,
+// so a session and an explicit entry from the same checkout land in one scope.
+// A session whose cwd is unknown keeps an empty scope and is filed under global.
+func scopeForCwd(cwd string) string {
+	cwd = strings.TrimSpace(cwd)
+	if cwd == "" {
+		return ""
+	}
+	dir, err := resolveCwd(cwd)
+	if err != nil {
+		return ""
+	}
+	if checkout := detectGitCheckout(dir); checkout != nil {
+		if scope := normalizeRemoteURL(checkout.Remote); scope != "" {
+			return scope
+		}
+		return "project:dir:" + checkout.RepoRoot
+	}
+	return "project:dir:" + dir
+}
+
+func lastTurnTime(turns []SessionTurn) time.Time {
+	var last time.Time
+	for _, turn := range turns {
+		if turn.At.After(last) {
+			last = turn.At
+		}
+	}
+	return last
+}
+
+// scanJSONLines calls handle for every complete JSON line after offset and
+// returns the offset just past the last complete line. A trailing partial line
+// is not consumed: a session file is written while it grows, and a torn line is
+// not corruption.
+func scanJSONLines(path string, offset int64, handle func(line []byte) error) (int64, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return offset, err
+	}
+	defer file.Close()
+	if offset > 0 {
+		if _, err := file.Seek(offset, io.SeekStart); err != nil {
+			return offset, err
+		}
+	}
+	reader := bufio.NewReaderSize(file, 64<<10)
+	consumed := offset
+	for {
+		line, readErr := reader.ReadBytes('\n')
+		if len(line) > 0 && line[len(line)-1] == '\n' {
+			content := bytes.TrimSpace(line)
+			if len(content) > 0 {
+				if err := handle(content); err != nil {
+					return consumed, err
+				}
+			}
+			consumed += int64(len(line))
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				return consumed, nil
+			}
+			return consumed, readErr
+		}
+	}
+}
+
+// sessionMeta is the file-level identity every schema spells differently.
+type sessionMeta struct {
+	sessionID string
+	cwd       string
+}
+
+func readSessionMeta(agent, path string) (sessionMeta, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return sessionMeta{}, err
+	}
+	defer file.Close()
+	reader := bufio.NewReaderSize(file, 128<<10)
+	line, err := reader.ReadBytes('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return sessionMeta{}, err
+	}
+	line = bytes.TrimSpace(line)
+	if len(line) == 0 {
+		return sessionMeta{}, nil
+	}
+	switch agent {
+	case "antigravity":
+		// Decode the first few JSON lines to recover <workspace_folders> even
+		// when the main pass is an incremental tail read past offset 0.
+		extractLineCwd := func(raw []byte) string {
+			var rec struct {
+				Content string `json:"content"`
+			}
+			if json.Unmarshal(bytes.TrimSpace(raw), &rec) != nil || rec.Content == "" {
+				return ""
+			}
+			return antigravityCwd(rec.Content)
+		}
+		if cwd := extractLineCwd(line); cwd != "" {
+			return sessionMeta{cwd: cwd}, nil
+		}
+		for i := 0; i < 6; i++ {
+			next, readErr := reader.ReadBytes('\n')
+			if len(next) > 0 {
+				if cwd := extractLineCwd(next); cwd != "" {
+					return sessionMeta{cwd: cwd}, nil
+				}
+			}
+			if readErr != nil {
+				break
+			}
+		}
+		return sessionMeta{}, nil
+	case "codex":
+		var record struct {
+			Type    string `json:"type"`
+			Payload struct {
+				SessionID string `json:"session_id"`
+				ID        string `json:"id"`
+				Cwd       string `json:"cwd"`
+				Timestamp string `json:"timestamp"`
+			} `json:"payload"`
+		}
+		if json.Unmarshal(line, &record) == nil && record.Type == "session_meta" {
+			id := record.Payload.SessionID
+			if id == "" {
+				id = record.Payload.ID
+			}
+			return sessionMeta{sessionID: id, cwd: strings.TrimSpace(record.Payload.Cwd)}, nil
+		}
+	case "pi":
+		var header struct {
+			Type      string `json:"type"`
+			ID        string `json:"id"`
+			Cwd       string `json:"cwd"`
+			Timestamp string `json:"timestamp"`
+		}
+		if json.Unmarshal(line, &header) == nil && header.Type == "session" {
+			return sessionMeta{sessionID: header.ID, cwd: strings.TrimSpace(header.Cwd)}, nil
+		}
+	case "gopi":
+		var header struct {
+			Cwd  string `json:"cwd"`
+			Time string `json:"time"`
+		}
+		if json.Unmarshal(line, &header) == nil {
+			return sessionMeta{cwd: strings.TrimSpace(header.Cwd)}, nil
+		}
+	case "claude-code":
+		var header struct {
+			SessionID string `json:"sessionId"`
+			Cwd       string `json:"cwd"`
+			Timestamp string `json:"timestamp"`
+		}
+		if json.Unmarshal(line, &header) == nil {
+			return sessionMeta{sessionID: header.SessionID, cwd: strings.TrimSpace(header.Cwd)}, nil
+		}
+	}
+	return sessionMeta{}, nil
+}
+
+func parseSessionTime(value string) time.Time {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return time.Time{}
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02T15:04:05.000Z", "2006-01-02T15:04:05"} {
+		if at, err := time.Parse(layout, value); err == nil {
+			return at
+		}
+	}
+	return time.Time{}
+}
+
+// turnBuilder collects turns and folds repeated tool activity into the turn
+// that caused it.
+type turnBuilder struct {
+	turns []SessionTurn
+	seq   int
+	start int
+}
+
+func newTurnBuilder(startSeq int) *turnBuilder {
+	return &turnBuilder{start: max(startSeq, 0)}
+}
+
+func (b *turnBuilder) add(role, text string, at time.Time) int {
+	b.seq++
+	b.turns = append(b.turns, SessionTurn{TurnSeq: b.start + b.seq, Role: role,
+		Text: limitRunes(strings.TrimSpace(text), sessionTurnTextLimit), At: at})
+	return len(b.turns) - 1
+}
+
+// addTools attaches tool names to the last assistant turn, creating an empty
+// assistant turn when a call arrives with no prose before it.
+func (b *turnBuilder) addTools(names []string, at time.Time) {
+	names = dedupeStrings(names)
+	if len(names) == 0 {
+		return
+	}
+	index := -1
+	for i := len(b.turns) - 1; i >= 0; i-- {
+		if b.turns[i].Role == "assistant" {
+			index = i
+			break
+		}
+		if b.turns[i].Role == "user" {
+			break
+		}
+	}
+	if index < 0 {
+		index = b.add("assistant", "", at)
+	}
+	b.turns[index].ToolNames = dedupeStrings(append(b.turns[index].ToolNames, names...))
+}
+
+// addError attaches an error to the last turn of any role, creating a tool turn
+// when the failure arrives without a preceding message.
+func (b *turnBuilder) addError(role string, snippet string, files []string, at time.Time) {
+	snippet = truncateBytes(oneLineText(snippet), sessionErrorLimit*4)
+	if snippet == "" {
+		return
+	}
+	index := -1
+	for i := len(b.turns) - 1; i >= 0; i-- {
+		if b.turns[i].Role == "assistant" || b.turns[i].Role == "tool" {
+			index = i
+			break
+		}
+	}
+	if index < 0 || b.turns[index].ErrorSnippet != "" {
+		index = b.add("tool", "", at)
+	}
+	b.turns[index].ErrorSnippet = snippet
+	b.turns[index].Files = dedupeStrings(append(b.turns[index].Files, files...))
+}
+
+func (b *turnBuilder) finished() []SessionTurn {
+	out := make([]SessionTurn, 0, len(b.turns))
+	for _, turn := range b.turns {
+		if turn.Text == "" && len(turn.ToolNames) == 0 && turn.ErrorSnippet == "" {
+			continue
+		}
+		out = append(out, turn)
+	}
+	return out
+}
+
+func (b *turnBuilder) attachFiles(files []string) {
+	if len(files) == 0 {
+		return
+	}
+	for i := len(b.turns) - 1; i >= 0; i-- {
+		if b.turns[i].Role == "assistant" {
+			b.turns[i].Files = dedupeStrings(append(b.turns[i].Files, files...))
+			return
+		}
+	}
+}
+
+func (b *turnBuilder) addToolsWithFiles(names, files []string, at time.Time) {
+	if len(names) > 0 {
+		b.addTools(names, at)
+		b.attachFiles(files)
+	}
+}
+
+func (b *turnBuilder) addAssistant(text string, names, files []string, at time.Time) {
+	if strings.TrimSpace(text) != "" {
+		b.add("assistant", text, at)
+	}
+	b.addToolsWithFiles(names, files, at)
+}
+
+type sessionLineHandler func(line []byte, b *turnBuilder, transcript *SessionTranscript) error
+
+var sessionLineHandlers = map[string]sessionLineHandler{
+	"codex":       parseCodexLine,
+	"antigravity": parseAntigravityLine,
+	"pi":          func(line []byte, b *turnBuilder, _ *SessionTranscript) error { return parseMessageSessionLine("pi", "Pi", line, b) },
+	"gopi":        func(line []byte, b *turnBuilder, _ *SessionTranscript) error { return parseMessageSessionLine("gopi", "GoPi", line, b) },
+	"claude-code": func(line []byte, b *turnBuilder, _ *SessionTranscript) error { return parseMessageSessionLine("claude-code", "Claude Code", line, b) },
+}
+
+// ---- Codex / T3 Codex -------------------------------------------------------
+
+func parseCodexLine(line []byte, builder *turnBuilder, transcript *SessionTranscript) error {
+	var record struct {
+		Timestamp string          `json:"timestamp"`
+		Type      string          `json:"type"`
+		Payload   json.RawMessage `json:"payload"`
+	}
+	if err := json.Unmarshal(line, &record); err != nil {
+		return fmt.Errorf("无法解析 Codex 会话行：%w", err)
+	}
+	at := parseSessionTime(record.Timestamp)
+	switch record.Type {
+	case "turn_context":
+		var payload struct {
+			Cwd string `json:"cwd"`
+		}
+		if json.Unmarshal(record.Payload, &payload) == nil && payload.Cwd != "" && transcript.Cwd == "" {
+			transcript.Cwd = payload.Cwd
+		}
+	case "response_item":
+		var payload struct {
+			Type      string          `json:"type"`
+			Role      string          `json:"role"`
+			Content   json.RawMessage `json:"content"`
+			Name      string          `json:"name"`
+			Output    json.RawMessage `json:"output"`
+			Input     string          `json:"input"`
+			Arguments string          `json:"arguments"`
+		}
+		if err := json.Unmarshal(record.Payload, &payload); err != nil {
+			return nil
+		}
+		switch payload.Type {
+		case "message":
+			text := contentText(payload.Content)
+			switch payload.Role {
+			case "user":
+				if cleaned := cleanCodexUserText(text); cleaned != "" {
+					builder.add("user", cleaned, at)
+				}
+			case "assistant":
+				if strings.TrimSpace(text) != "" {
+					builder.add("assistant", text, at)
+				}
+			}
+		case "function_call", "custom_tool_call", "local_shell_call":
+			name := payload.Name
+			if name == "" {
+				name = "shell"
+			}
+			builder.addToolsWithFiles([]string{name}, pathsFromText(payload.Arguments+" "+payload.Input), at)
+		case "function_call_output", "custom_tool_call_output":
+			if snippet := errorSnippet(contentText(payload.Output)); snippet != "" {
+				builder.addError("tool", snippet, nil, at)
+			}
+		}
+	}
+	return nil
+}
+
+// cleanCodexUserText drops the injected instruction envelopes Codex records as
+// user messages, keeping only what the person actually typed.
+func cleanCodexUserText(text string) string {
+	value := strings.TrimSpace(text)
+	if value == "" {
+		return ""
+	}
+	const marker = "# My request for Codex:"
+	if index := strings.Index(value, marker); index >= 0 {
+		return strings.TrimSpace(value[index+len(marker):])
+	}
+	value = stripTagBlocks(value, true, "codex_internal_context", "environment_context", "user_instructions")
+	for _, prefix := range []string{"# AGENTS.md instructions", "<environment_context>", "<user_instructions>", "<INSTRUCTIONS>"} {
+		if strings.HasPrefix(strings.TrimSpace(value), prefix) {
+			return ""
+		}
+	}
+	return strings.TrimSpace(value)
+}
+
+// ---- Antigravity (agy and T3 Gemini) ---------------------------------------
+
+// Tags that carry harness instructions rather than the person's words. They are
+// removed whole, then the real <user_request> body is kept.
+var antigravityNoiseTags = []string{
+	"t3_code_instructions",
+	"ADDITIONAL_METADATA",
+	"SYSTEM_MESSAGE",
+	"runtime_info",
+	"user_rules",
+	"user_settings_change",
+	"workspace_folders",
+	"mcp_servers",
+	"skills",
+}
+
+func parseAntigravityLine(line []byte, builder *turnBuilder, transcript *SessionTranscript) error {
+	var record struct {
+		Type      string          `json:"type"`
+		CreatedAt string          `json:"created_at"`
+		Content   string          `json:"content"`
+		ToolCalls json.RawMessage `json:"tool_calls"`
+	}
+	if err := json.Unmarshal(line, &record); err != nil {
+		return fmt.Errorf("无法解析 Antigravity 会话行：%w", err)
+	}
+	at := parseSessionTime(record.CreatedAt)
+	if transcript.Cwd == "" {
+		if found := antigravityCwd(record.Content); found != "" {
+			transcript.Cwd = found
+		}
+	}
+	names, files := extractToolCalls(record.ToolCalls)
+	switch record.Type {
+	case "USER_INPUT":
+		if text := cleanAntigravityUserText(record.Content); text != "" {
+			builder.add("user", text, at)
+		}
+	case "PLANNER_RESPONSE":
+		builder.addAssistant(record.Content, names, files, at)
+		if snippet := errorSnippet(record.Content); snippet != "" {
+			builder.addError("tool", snippet, files, at)
+		}
+	case "GENERIC":
+		// Step results: keep only a failure head, because the body is the
+		// long tool output the design explicitly discards.
+		if snippet := errorSnippet(record.Content); snippet != "" {
+			builder.addError("tool", snippet, files, at)
+		}
+	default:
+		builder.addToolsWithFiles(names, files, at)
+	}
+	return nil
+}
+
+// cleanAntigravityUserText keeps the real request and drops the T3 wrappers. It
+// is deliberately deterministic: the memory must not depend on a model deciding
+// which part of a prompt was the person's.
+func cleanAntigravityUserText(text string) string {
+	value := strings.TrimSpace(text)
+	if value == "" {
+		return ""
+	}
+	// The workspace block is read for cwd by the caller, then removed with the
+	// other wrappers: it is harness metadata, not something the person said.
+	value = stripTagBlocks(value, false, antigravityNoiseTags...)
+	if inner, ok := tagBlock(value, "user_request"); ok {
+		return strings.TrimSpace(inner)
+	}
+	for _, tag := range []string{"USER_REQUEST", "USER_INPUT", "user_request"} {
+		if inner, ok := tagBlock(value, tag); ok {
+			value = inner
+		}
+	}
+	return strings.TrimSpace(value)
+}
+
+// stripTagBlocks removes every <tag>...</tag> pair (or <tag ...>...</tag> when
+// allowAttrs is true), including multi-line bodies.
+func stripTagBlocks(text string, allowAttrs bool, tags ...string) string {
+	for _, tag := range tags {
+		open, close := "<"+tag+">", "</"+tag+">"
+		if allowAttrs {
+			open = "<" + tag
+		}
+		for {
+			start := strings.Index(text, open)
+			if start < 0 {
+				break
+			}
+			end := strings.Index(text[start:], close)
+			if end < 0 {
+				// An unterminated block is a truncated write; drop the tail.
+				text = strings.TrimSpace(text[:start])
+				break
+			}
+			text = text[:start] + text[start+end+len(close):]
+		}
+	}
+	return text
+}
+
+// tagBlock returns the first <tag>...</tag> body.
+func tagBlock(text, tag string) (string, bool) {
+	open, close := "<"+tag+">", "</"+tag+">"
+	start := strings.Index(text, open)
+	if start < 0 {
+		return "", false
+	}
+	rest := text[start+len(open):]
+	end := strings.Index(rest, close)
+	if end < 0 {
+		return "", false
+	}
+	return rest[:end], true
+}
+
+func antigravityCwd(text string) string {
+	block, ok := tagBlock(text, "workspace_folders")
+	if !ok {
+		return ""
+	}
+	for _, line := range strings.Split(block, "\n") {
+		lower := strings.ToLower(line)
+		for _, marker := range []string{"working directory:", "工作目录：", "工作目录:"} {
+			if index := strings.Index(lower, marker); index >= 0 {
+				value := strings.TrimSpace(line[index+len(marker):])
+				value = strings.Trim(value, "`*")
+				if value != "" {
+					return value
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// ---- Pi / GoPi / Claude Code -----------------------------------------------
+
+func parseMessageSessionLine(agent, label string, line []byte, builder *turnBuilder) error {
+	var record struct {
+		Type      string          `json:"type"`
+		Timestamp string          `json:"timestamp"`
+		Time      string          `json:"time"`
+		Message   json.RawMessage `json:"message"`
+	}
+	if err := json.Unmarshal(line, &record); err != nil {
+		return fmt.Errorf("无法解析 %s 会话行：%w", label, err)
+	}
+	if len(record.Message) == 0 {
+		return nil
+	}
+	if agent == "claude-code" {
+		if record.Type != "user" && record.Type != "assistant" {
+			return nil
+		}
+	} else if record.Type != "message" {
+		return nil
+	}
+	var message struct {
+		Role    string          `json:"role"`
+		Content json.RawMessage `json:"content"`
+		IsError bool            `json:"isError"`
+	}
+	if err := json.Unmarshal(record.Message, &message); err != nil {
+		return fmt.Errorf("无法解析 %s 消息：%w", label, err)
+	}
+	ts := record.Timestamp
+	if agent == "gopi" {
+		ts = record.Time
+	}
+	at := parseSessionTime(ts)
+	parsed := extractMessageContent(message.Content)
+	role := message.Role
+	if agent == "claude-code" && role == "" {
+		role = record.Type
+	}
+	switch role {
+	case "user":
+		if strings.TrimSpace(parsed.text) != "" {
+			builder.add("user", parsed.text, at)
+		}
+		if agent == "claude-code" {
+			for _, result := range parsed.toolResults {
+				if result.isError {
+					builder.addError("tool", result.text, filesFor(parsed.files, result.text), at)
+				}
+			}
+		}
+	case "assistant":
+		builder.addAssistant(parsed.text, parsed.names, parsed.files, at)
+	case "toolResult", "tool":
+		if agent == "pi" && role == "toolResult" {
+			if message.IsError || errorSnippet(parsed.text) != "" {
+				snippet := errorSnippet(parsed.text)
+				if snippet == "" {
+					snippet = parsed.text
+				}
+				builder.addError("tool", snippet, parsed.files, at)
+			}
+		} else if agent == "gopi" && role == "tool" {
+			if snippet := errorSnippet(parsed.text); snippet != "" {
+				builder.addError("tool", snippet, parsed.files, at)
+			}
+		}
+	}
+	return nil
+}
+
+func filesFor(files []string, text string) []string {
+	return dedupeStrings(append(slices.Clone(files), pathsFromText(text)...))
+}
+
+// ---- shared content block extractors ---------------------------------------
+
+type contentBlock struct {
+	Type      string          `json:"type"`
+	Text      string          `json:"text"`
+	Name      string          `json:"name"`
+	Args      json.RawMessage `json:"args"`
+	Arguments json.RawMessage `json:"arguments"`
+	Input     json.RawMessage `json:"input"`
+	Content   json.RawMessage `json:"content"`
+	IsError   bool            `json:"is_error"`
+}
+
+type claudeToolResult struct {
+	text    string
+	isError bool
+}
+
+type parsedContent struct {
+	text        string
+	names       []string
+	files       []string
+	toolResults []claudeToolResult
+}
+
+func parseContentBlocks(raw json.RawMessage) (string, []contentBlock) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return "", nil
+	}
+	if trimmed[0] == '"' {
+		var text string
+		if json.Unmarshal(trimmed, &text) == nil {
+			return text, nil
+		}
+		return "", nil
+	}
+	var blocks []contentBlock
+	if json.Unmarshal(trimmed, &blocks) != nil {
+		return "", nil
+	}
+	return "", blocks
+}
+
+// extractMessageContent splits a Pi / GoPi / Claude Code message content union
+// into prose, tool names, touched paths and Claude tool_result blocks.
+func extractMessageContent(raw json.RawMessage) parsedContent {
+	text, blocks := parseContentBlocks(raw)
+	if len(blocks) == 0 {
+		return parsedContent{text: text}
+	}
+	var parts, names, files []string
+	var results []claudeToolResult
+	for _, item := range blocks {
+		switch item.Type {
+		case "text":
+			if item.Text != "" {
+				parts = append(parts, item.Text)
+			}
+		case "toolCall", "tool_call", "tool_use":
+			if item.Name != "" {
+				names = append(names, item.Name)
+			}
+			files = append(files, pathsFromText(string(item.Arguments)+" "+string(item.Input))...)
+		case "tool_result":
+			body := contentText(item.Content)
+			if body == "" {
+				body = item.Text
+			}
+			results = append(results, claudeToolResult{
+				text:    body,
+				isError: item.IsError || errorSnippet(body) != "",
+			})
+		}
+	}
+	return parsedContent{
+		text:        strings.Join(parts, "\n"),
+		names:       dedupeStrings(names),
+		files:       dedupeStrings(files),
+		toolResults: results,
+	}
+}
+
+func extractToolCalls(raw json.RawMessage) ([]string, []string) {
+	_, blocks := parseContentBlocks(raw)
+	if len(blocks) == 0 {
+		return nil, nil
+	}
+	var names, files []string
+	for _, call := range blocks {
+		if name := strings.TrimSpace(call.Name); name != "" {
+			names = append(names, name)
+		}
+		args := call.Args
+		if len(args) == 0 {
+			args = call.Arguments
+		}
+		files = append(files, pathsFromText(string(args))...)
+	}
+	return dedupeStrings(names), dedupeStrings(files)
+}
+
+// contentText reads the OpenAI-style content union: a plain string or an array
+// of {type, text} parts. It is the one shape Codex and Claude Code share.
+func contentText(raw json.RawMessage) string {
+	text, blocks := parseContentBlocks(raw)
+	if len(blocks) == 0 {
+		return text
+	}
+	var parts []string
+	for _, item := range blocks {
+		if item.Text != "" {
+			parts = append(parts, item.Text)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+// errorPatterns are the heads that mean a tool failed. They are matched against
+// a single line, so an ordinary sentence that merely mentions the word is not
+// turned into an anchor candidate by itself.
+var errorPatterns = []string{
+	"panic:", "Traceback (most recent call last)", "exit status", "exit code",
+	"command not found", "no such file or directory", "permission denied",
+	"fatal:", "FAILED", "FAIL\t", "error:", "Error:", "ERROR", "Exception",
+	"失败", "报错", "错误", "异常", "失败：",
+}
+
+// errorSnippet returns the first line that looks like a failure, trimmed to a
+// short head. "" means the text carries no failure signal.
+func errorSnippet(text string) string {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return ""
+	}
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || len(line) > sessionErrorChars*2 {
+			// A minified or base64 body is data, not a symptom head.
+			continue
+		}
+		for _, pattern := range errorPatterns {
+			if strings.Contains(line, pattern) {
+				return truncateBytes(oneLineText(line), sessionErrorLimit*4)
+			}
+		}
+	}
+	return ""
+}
+
+// absolutePathPattern captures absolute POSIX paths inside tool arguments and
+// error text, so a turn carries the files it touched without a parser per tool.
+var absolutePathPattern = regexp.MustCompile(`(?:/[\w.@+~-]+){2,}`)
+
+func pathsFromText(text string) []string {
+	if text == "" {
+		return nil
+	}
+	matches := absolutePathPattern.FindAllString(text, sessionFilesLimit*2)
+	var out []string
+	for _, match := range matches {
+		match = strings.TrimRight(match, ".,;:)]}\"'")
+		if utf8.RuneCountInString(match) < 4 || slices.Contains(out, match) {
+			continue
+		}
+		out = append(out, match)
+		if len(out) >= sessionFilesLimit {
+			break
+		}
+	}
+	return out
+}
+
+func dedupeStrings(values []string) []string {
+	var out []string
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if value == "" || slices.Contains(out, value) {
+			continue
+		}
+		out = append(out, value)
+	}
+	return out
+}
+
+// lineNumberAtOffset counts the complete lines before offset, so a tail read
+// keeps the turn numbers of the whole file.
+func lineNumberAtOffset(path string, offset int64) (int, error) {
+	if offset <= 0 {
+		return 0, nil
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return 0, err
+	}
+	defer file.Close()
+	reader := bufio.NewReaderSize(io.LimitReader(file, offset), 64<<10)
+	lines := 0
+	for {
+		line, err := reader.ReadBytes('\n')
+		if len(line) > 0 && line[len(line)-1] == '\n' {
+			lines++
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return lines, nil
+			}
+			return lines, err
+		}
+	}
+}
