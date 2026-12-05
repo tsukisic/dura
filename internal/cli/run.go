@@ -33,6 +33,9 @@ func RunExecutable(ctx context.Context, execName string, args []string, in, out 
 	if isACPExecutableName(execName) {
 		return acpCommand(ctx, args, in, out, stderr)
 	}
+	if isDaemonExecutableName(execName) {
+		return daemonCommand(ctx, args, out, stderr)
+	}
 	return run(ctx, args, in, out, stderr, tui.RunWithOptions)
 }
 
@@ -43,6 +46,8 @@ func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer,
 		switch args[0] {
 		case "acp":
 			return acpCommand(ctx, args[1:], in, out, stderr)
+		case "daemon", "durad":
+			return daemonCommand(ctx, args[1:], out, stderr)
 		case "connect":
 			return connectCommand(ctx, args[1:], out, stderr)
 		case "trace":

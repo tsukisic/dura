@@ -17,6 +17,8 @@ import (
 
 	"github.com/tsukisic/gopi/acp"
 	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/gopi/daemon"
+	"github.com/tsukisic/gopi/durable"
 	"github.com/tsukisic/gopi/mcpclient"
 	"github.com/tsukisic/gopi/provider"
 	"github.com/tsukisic/gopi/sdk"
@@ -41,6 +43,18 @@ func acpCommand(ctx context.Context, args []string, in, out *os.File, stderr io.
 	if opts.version {
 		_, err := fmt.Fprintln(out, "dura-acp", gopiBuildVersion())
 		return err
+	}
+	// By default, proxy stdio <-> <dataDir>/acp.sock unless --standalone is set.
+	// Fall back to in-process standalone ACP ONLY on pre-first-byte ENOENT/ECONNREFUSED.
+	if !opts.standalone {
+		dataDir, dirErr := resolveDaemonDataDir(opts.dataDir)
+		if dirErr == nil {
+			sockPath := daemon.DefaultACPSocketPath(dataDir)
+			fallback, proxyErr := proxyACPToDaemon(ctx, sockPath, acpProxyDialTimeout, in, out)
+			if !fallback {
+				return proxyErr
+			}
+		}
 	}
 	home, err := agentHome()
 	if err != nil {
@@ -214,12 +228,23 @@ func (b *cliACPBackend) DeleteSession(_ context.Context, sessionID string) error
 	if !b.isWithinManagedSessions(path) {
 		return fmt.Errorf("acp: refusing to delete unmanaged session path %q", path)
 	}
+	owner, err := durable.AcquireOwnership(path)
+	if err != nil {
+		return err
+	}
 	var errs []error
 	for _, suffix := range []string{"", "-wal", "-shm", ".name"} {
 		if err := os.Remove(path + suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
 			errs = append(errs, err)
 		}
 	}
+	stem := strings.TrimSuffix(path, filepath.Ext(path))
+	if stem != "" {
+		if err := os.RemoveAll(stem + ".subagents"); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, err)
+		}
+	}
+	errs = append(errs, owner.Close())
 	return errors.Join(errs...)
 }
 
@@ -288,10 +313,30 @@ func (b *cliACPBackend) openSessionAt(
 		Model:          model,
 		AutoCompaction: compaction,
 	}
+	sessionOpts := treeMgr.SessionOptions()
+	var existingOwner *durable.OwnerHandle
+	if existing {
+		owner, lockErr := durable.AcquireOwnership(path)
+		if lockErr != nil {
+			return nil, lockErr
+		}
+		if _, statErr := os.Stat(path); statErr != nil {
+			_ = owner.Close()
+			if errors.Is(statErr, os.ErrNotExist) {
+				return nil, acp.ErrSessionNotFound
+			}
+			return nil, statErr
+		}
+		existingOwner = owner
+		sessionOpts.Owner = owner
+	}
 	ws, err := workspace.OpenWithOptions(ctx, path, "durable", cfg, workspace.Options{
-		SessionOptions: treeMgr.SessionOptions(),
+		SessionOptions: sessionOpts,
 	})
 	if err != nil {
+		if existingOwner != nil {
+			_ = existingOwner.Close()
+		}
 		return nil, err
 	}
 

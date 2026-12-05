@@ -42,6 +42,10 @@ type TreeConfig struct {
 	SandboxRunnerFactory     func(policy codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error)
 	EnableSandboxedSubagents bool
 	SchemaVersion            int // 0/1 preserves v1 golden schema; 2 exposes "sandbox" mode enum
+	// ChildPreOpenGuard, when set, runs under the child's acquired durable.OwnerHandle
+	// BEFORE buildChildToolsWithCloser (so journal dirs are never created for unsafe/missing
+	// child DBs). It shares the same CheckRecoverySafety contract as the root supervisor.
+	ChildPreOpenGuard func(ctx context.Context, rec SubagentRecord, raw durable.RawInspection) error
 	// TestHook is an optional observability/synchronization hook for tests.
 	// Events: "driver_before_child_open", "driver_after_child_turn", "driver_before_park_wait".
 	TestHook func(event string, agentID string, turn int)
@@ -214,6 +218,38 @@ func (m *TreeManager) SetHooks(hooks durablesession.HookMiddleware) {
 	m.mu.Lock()
 	m.cfg.Hooks = hooks
 	m.mu.Unlock()
+}
+
+// SetChildPreOpenGuard installs or replaces the pre-open safety guard invoked
+// under each child's acquired durable.OwnerHandle before building child tools.
+func (m *TreeManager) SetChildPreOpenGuard(guard func(ctx context.Context, rec SubagentRecord, raw durable.RawInspection) error) {
+	m.mu.Lock()
+	m.cfg.ChildPreOpenGuard = guard
+	m.mu.Unlock()
+}
+
+// HasStaleJournalOrFrozenArtifacts reports whether journalDir contains a frozen
+// marker, non-empty file-journal snapshot entries, or unexpected files indicating
+// prior side-effect state.
+func HasStaleJournalOrFrozenArtifacts(journalDir string) bool {
+	journalDir = strings.TrimSpace(journalDir)
+	if journalDir == "" {
+		return false
+	}
+	if _, err := os.Stat(filepath.Join(journalDir, "frozen")); err == nil {
+		return true
+	}
+	if entries, err := os.ReadDir(filepath.Join(journalDir, "file-journal")); err == nil && len(entries) > 0 {
+		return true
+	}
+	if entries, err := os.ReadDir(journalDir); err == nil {
+		for _, e := range entries {
+			if e.Name() != "file-journal" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Pool returns the currently configured bounded concurrency pool.
@@ -574,8 +610,52 @@ func (m *TreeManager) runDriver(ctx context.Context, task *durable.TaskContext) 
 		return settleUnrecoverable(err.Error())
 	}
 
+	// Step 1: Acquire child DB ownership FIRST, before touching journal dirs or tools.
+	childOwner, err := durable.AcquireOwnership(rec.DBPath)
+	if err != nil {
+		return settleUnrecoverable(err.Error())
+	}
+	closeUnconsumedOwner := func() {
+		if childOwner != nil {
+			_ = childOwner.Close()
+			childOwner = nil
+		}
+	}
+	defer closeUnconsumedOwner()
+
+	// Step 2: Check Window-1 first dispatch vs InspectRaw + ChildPreOpenGuard
+	// BEFORE buildChildToolsWithCloser (which calls filejournal.Open -> MkdirAll).
+	_, dbStatErr := os.Stat(rec.DBPath)
+	dbMissing := errors.Is(dbStatErr, os.ErrNotExist)
+	if dbStatErr != nil && !dbMissing {
+		closeUnconsumedOwner()
+		return settleUnrecoverable(dbStatErr.Error())
+	}
+	isWindow1FirstDispatch := dbMissing &&
+		rec.LastTurn == 0 &&
+		rec.ActiveTurn <= 1 &&
+		!HasStaleJournalOrFrozenArtifacts(rec.JournalDir)
+	if !isWindow1FirstDispatch {
+		raw, inspErr := childOwner.InspectRaw(runCtx)
+		if inspErr != nil {
+			closeUnconsumedOwner()
+			if runCtx.Err() != nil {
+				return runCtx.Err()
+			}
+			return settleUnrecoverable(inspErr.Error())
+		}
+		if cfg.ChildPreOpenGuard != nil {
+			if guardErr := cfg.ChildPreOpenGuard(runCtx, rec, raw); guardErr != nil {
+				closeUnconsumedOwner()
+				return settleUnrecoverable(guardErr.Error())
+			}
+		}
+	}
+
+	// Step 3: ONLY AFTER passing the guard, build child tools (and journal dir).
 	childTools, closer, err := m.buildChildToolsWithCloser(host, rec, cfg)
 	if err != nil {
+		closeUnconsumedOwner()
 		return settleUnrecoverable(err.Error())
 	}
 	childSessionMu.Lock()
@@ -598,13 +678,16 @@ func (m *TreeManager) runDriver(ctx context.Context, task *durable.TaskContext) 
 		}
 	}
 
-	cs, err := durablesession.OpenWithOptions(runCtx, rec.DBPath, childCfg, childOpts)
+	// Step 4: Hand the exact same OwnerHandle to durablesession.OpenWithOwner.
+	cs, err := durablesession.OpenWithOwner(runCtx, childOwner, childCfg, childOpts)
 	if err != nil {
+		closeUnconsumedOwner()
 		if runCtx.Err() != nil {
 			return runCtx.Err()
 		}
 		return settleUnrecoverable(err.Error())
 	}
+	childOwner = nil // consumed by cs
 	childSessionMu.Lock()
 	childSession = cs
 	childSessionMu.Unlock()

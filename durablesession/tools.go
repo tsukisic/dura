@@ -32,6 +32,101 @@ func ToolIntentFromContext(ctx context.Context) (durable.ToolIntent, bool) {
 	return durable.ToolIntentFromContext(ctx)
 }
 
+// ErrToolFingerprintMismatch indicates that the live tool catalog does not
+// match the persisted tool fingerprints pinned in a recovered durable task.
+var ErrToolFingerprintMismatch = errors.New("durablesession: recovered tool fingerprint mismatch")
+
+// VerifyRecoveredToolFingerprints verifies that liveTools exactly match the
+// persisted tool fingerprints of all live generation tasks in tasks (or, when
+// checkLatestWhenIdle is true and no live generation tasks exist, the most
+// recent generation task).
+func VerifyRecoveredToolFingerprints(tasks []durable.Task, liveTools []agent.Tool, checkLatestWhenIdle bool) error {
+	bindings, _, err := bindCatalog(liveTools)
+	if err != nil {
+		return err
+	}
+	var targets []durable.Task
+	var latestGen *durable.Task
+	for i := range tasks {
+		t := tasks[i]
+		if t.Kind != generationKind {
+			continue
+		}
+		if latestGen == nil || t.ID > latestGen.ID {
+			tc := t
+			latestGen = &tc
+		}
+		if !t.Status.Terminal() {
+			targets = append(targets, t)
+		}
+	}
+	if len(targets) == 0 && checkLatestWhenIdle && latestGen != nil {
+		targets = append(targets, *latestGen)
+	}
+	for _, task := range targets {
+		if err := verifyTaskToolFingerprintsWithBindings(task, bindings); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// VerifyTaskToolFingerprints verifies that liveTools match the persisted tool
+// fingerprints recorded on a single generation task.
+func VerifyTaskToolFingerprints(task durable.Task, liveTools []agent.Tool) error {
+	bindings, _, err := bindCatalog(liveTools)
+	if err != nil {
+		return err
+	}
+	return verifyTaskToolFingerprintsWithBindings(task, bindings)
+}
+
+func verifyTaskToolFingerprintsWithBindings(task durable.Task, bindings map[string]toolBinding) error {
+	declared, err := extractTaskDeclaredTools(task)
+	if err != nil {
+		return err
+	}
+	if len(declared) == 0 {
+		return nil
+	}
+	for _, decl := range declared {
+		binding, ok := bindings[decl.Spec.Name]
+		if !ok {
+			return fmt.Errorf("%w: tool %q missing from live catalog", ErrToolFingerprintMismatch, decl.Spec.Name)
+		}
+		if binding.declaration.Fingerprint != decl.Fingerprint {
+			return fmt.Errorf("%w: tool %q fingerprint changed", ErrToolFingerprintMismatch, decl.Spec.Name)
+		}
+	}
+	return nil
+}
+
+func extractTaskDeclaredTools(task durable.Task) ([]declaredTool, error) {
+	if task.Kind != generationKind {
+		return nil, nil
+	}
+	if task.Phase != phasePrepare && len(task.Checkpoint) > 0 && string(task.Checkpoint) != "null" {
+		var cp struct {
+			Tools   []declaredTool `json:"tools"`
+			Request requestState   `json:"request"`
+		}
+		if err := json.Unmarshal(task.Checkpoint, &cp); err != nil {
+			return nil, fmt.Errorf("decode generation checkpoint tools: %w", err)
+		}
+		if len(cp.Request.Tools) > 0 {
+			return cp.Request.Tools, nil
+		}
+		if len(cp.Tools) > 0 {
+			return cp.Tools, nil
+		}
+	}
+	start, err := readGenerationStart(task)
+	if err != nil {
+		return nil, err
+	}
+	return start.Request.Tools, nil
+}
+
 type declaredTool struct {
 	Spec        agent.ToolSpec       `json:"spec"`
 	Replay      durable.ReplayPolicy `json:"replay"`

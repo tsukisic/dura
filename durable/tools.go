@@ -64,9 +64,12 @@ const (
 	ToolFailed      ToolStatus = "failed"
 	ToolInterrupted ToolStatus = "interrupted"
 	ToolSkipped     ToolStatus = "skipped"
+	// ToolIntentStatus indicates a tool intent committed before execution
+	// without a terminal receipt (for example, after an unclean crash).
+	ToolIntentStatus ToolStatus = "intent"
 )
 
-const toolIntent ToolStatus = "intent"
+const toolIntent ToolStatus = ToolIntentStatus
 
 // ToolOutcome is returned both after execution and on subsequent calls with
 // the same key. Interrupted means the effect's external outcome is unknown.

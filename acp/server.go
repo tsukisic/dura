@@ -64,6 +64,20 @@ type Backend interface {
 	DeleteSession(ctx context.Context, sessionID string) error
 }
 
+// PreMutationSessionController is optionally implemented by multi-connection
+// backends (such as durad's SessionRegistry) to arbitrate session/close and
+// session/delete BEFORE Server mutates its local connection session map.
+type PreMutationSessionController interface {
+	CloseSessionForConn(ctx context.Context, sessionID string) error
+	DeleteSessionForConn(ctx context.Context, sessionID string) error
+}
+
+// CancelSessionController is optionally implemented by multi-connection
+// backends to enforce single-driver session/cancel arbitration.
+type CancelSessionController interface {
+	CancelSessionForConn(ctx context.Context, sessionID string) error
+}
+
 type managedSession struct {
 	handle SessionHandle
 
@@ -168,9 +182,16 @@ func (s *Server) shutdownAll() {
 	}
 	s.mu.Unlock()
 
+	ctrl, hasPreMutation := s.backend.(PreMutationSessionController)
 	for _, ms := range list {
 		if done := ms.cancelActiveTurn(); done != nil {
 			<-done
+		}
+		if hasPreMutation {
+			if err := ctrl.CloseSessionForConn(context.Background(), ms.handle.ID()); err != nil {
+				fmt.Fprintf(s.stderr, "acp close session %s: %v\n", ms.handle.ID(), err)
+			}
+			continue
 		}
 		if err := ms.handle.Close(); err != nil {
 			fmt.Fprintf(s.stderr, "acp close session %s: %v\n", ms.handle.ID(), err)
@@ -228,6 +249,11 @@ func (s *Server) handleNotification(method string, params json.RawMessage) {
 		if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.SessionID) == "" {
 			return
 		}
+		if canceler, ok := s.backend.(CancelSessionController); ok {
+			if err := canceler.CancelSessionForConn(context.Background(), p.SessionID); err != nil {
+				return
+			}
+		}
 		if ms := s.getSession(p.SessionID); ms != nil {
 			ms.cancelActiveTurn()
 		}
@@ -251,9 +277,11 @@ func (s *Server) dispatchRequest(ctx context.Context, method string, params json
 	case "session/list":
 		return s.handleListSessions(ctx, params)
 	case "session/close":
-		return s.handleCloseSession(params)
+		return s.handleCloseSession(ctx, params)
 	case "session/delete":
 		return s.handleDeleteSession(ctx, params)
+	case "session/cancel":
+		return s.handleCancelSession(ctx, params)
 	case "session/set_model":
 		return s.handleSetModel(ctx, params)
 	case "session/set_mode":
@@ -450,10 +478,37 @@ func (s *Server) handleListSessions(ctx context.Context, params json.RawMessage)
 	return ListSessionsResult{Sessions: items}, nil
 }
 
-func (s *Server) handleCloseSession(params json.RawMessage) (map[string]any, *RPCError) {
+func (s *Server) handleCancelSession(ctx context.Context, params json.RawMessage) (map[string]any, *RPCError) {
 	var p SessionIDParams
 	if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.SessionID) == "" {
 		return nil, &RPCError{Code: ErrCodeInvalidParams, Message: "sessionId is required"}
+	}
+	if canceler, ok := s.backend.(CancelSessionController); ok {
+		if err := canceler.CancelSessionForConn(ctx, p.SessionID); err != nil {
+			return nil, &RPCError{Code: ErrCodeInternalError, Message: err.Error()}
+		}
+	}
+	if ms := s.getSession(p.SessionID); ms != nil {
+		ms.cancelActiveTurn()
+	}
+	return map[string]any{}, nil
+}
+
+func (s *Server) handleCloseSession(ctx context.Context, params json.RawMessage) (map[string]any, *RPCError) {
+	var p SessionIDParams
+	if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.SessionID) == "" {
+		return nil, &RPCError{Code: ErrCodeInvalidParams, Message: "sessionId is required"}
+	}
+	if ctrl, ok := s.backend.(PreMutationSessionController); ok {
+		if err := ctrl.CloseSessionForConn(ctx, p.SessionID); err != nil {
+			return nil, &RPCError{Code: ErrCodeInternalError, Message: err.Error()}
+		}
+		if ms := s.takeSession(p.SessionID); ms != nil {
+			if done := ms.cancelActiveTurn(); done != nil {
+				<-done
+			}
+		}
+		return map[string]any{}, nil
 	}
 	ms := s.takeSession(p.SessionID)
 	if ms == nil {
@@ -472,6 +527,23 @@ func (s *Server) handleDeleteSession(ctx context.Context, params json.RawMessage
 	var p SessionIDParams
 	if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.SessionID) == "" {
 		return nil, &RPCError{Code: ErrCodeInvalidParams, Message: "sessionId is required"}
+	}
+	if ctrl, ok := s.backend.(PreMutationSessionController); ok {
+		// Pre-mutation consultation: reject BEFORE touching local connection map
+		// or canceling/closing handles so peer connections remain completely untouched.
+		if err := ctrl.DeleteSessionForConn(ctx, p.SessionID); err != nil {
+			if errors.Is(err, ErrSessionNotFound) {
+				s.takeSession(p.SessionID)
+				return map[string]any{}, nil
+			}
+			return nil, &RPCError{Code: ErrCodeInternalError, Message: err.Error()}
+		}
+		if ms := s.takeSession(p.SessionID); ms != nil {
+			if done := ms.cancelActiveTurn(); done != nil {
+				<-done
+			}
+		}
+		return map[string]any{}, nil
 	}
 	if ms := s.takeSession(p.SessionID); ms != nil {
 		if done := ms.cancelActiveTurn(); done != nil {

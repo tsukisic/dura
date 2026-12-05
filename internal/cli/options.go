@@ -37,6 +37,8 @@ type options struct {
 	print, ephemeral, deepSeekThinking                  bool
 	latest, resume, noTools                             bool
 	sessionID, sessionDir, exportPath, trust            string
+	standalone                                          bool
+	dataDir                                             string
 	args                                                []string
 }
 
@@ -86,6 +88,8 @@ func newOptionsFlagSet(o *options, stderr io.Writer) *flag.FlagSet {
 	f.StringVar(&o.sessionID, "session-id", "", "open or create a named session")
 	f.StringVar(&o.exportPath, "export", "", "export a saved session to HTML or JSONL and exit")
 	f.StringVar(&o.trust, "trust", "", "save the project trust decision (yes or no)")
+	f.BoolVar(&o.standalone, "standalone", false, "run ACP server in-process instead of proxying to durad")
+	f.StringVar(&o.dataDir, "data-dir", "", "override Dura daemon/memory data directory")
 	f.BoolVar(&o.noTools, "no-tools", false, "disable all tool calls")
 	f.BoolVar(&o.version, "version", false, "print build version")
 	f.BoolVar(&o.version, "v", false, "print build version")

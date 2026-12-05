@@ -1,0 +1,1087 @@
+package daemon
+
+import (
+	"cmp"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/tsukisic/gopi/acp"
+	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/gopi/durable"
+	"github.com/tsukisic/gopi/durablesession"
+	"github.com/tsukisic/gopi/workspace"
+)
+
+var (
+	ErrSessionInUseByPeers   = errors.New("daemon: session has other attached connections")
+	ErrSessionOwnedByWorkers = errors.New("daemon: session is owned by an active supervisor or queue run")
+	ErrNotActiveDriver       = errors.New("daemon: another connection is actively driving this session")
+	ErrIncompatibleHostMCP   = errors.New("daemon: incompatible host MCP configuration for shared session")
+)
+
+type connAttachment struct {
+	connID     string
+	mcpHash    string
+	mcpServers []acp.MCPServerConfig
+	onCleanup  func()
+}
+
+type sessionEntry struct {
+	mu                 sync.Mutex
+	sessionID          string
+	sessionDB          string
+	journalDir         string
+	cwd                string
+	session            ManagedSession
+	mcpHash            string
+	ephemeralMCP       bool
+	attachedConns      map[string]*connAttachment
+	activeDriverConnID string
+	turnCancel         context.CancelFunc
+	turnDone           chan struct{}
+	deleting           bool
+	closed             bool
+}
+
+// SessionRegistry coordinates multi-connection ACP sessions inside durad with
+// pre-mutation close/delete arbitration, single-driver enforcement, and
+// cross-process durable.OwnerHandle locking.
+type SessionRegistry struct {
+	daemon  *Daemon
+	factory SessionFactory
+
+	mu       sync.Mutex
+	sessions map[string]*sessionEntry
+	idLocks  map[string]*sync.Mutex
+	turnSeq  atomic.Uint64
+	connSeq  atomic.Uint64
+}
+
+func newSessionRegistry(d *Daemon, factory SessionFactory) *SessionRegistry {
+	return &SessionRegistry{
+		daemon:   d,
+		factory:  factory,
+		sessions: make(map[string]*sessionEntry),
+		idLocks:  make(map[string]*sync.Mutex),
+	}
+}
+
+func (r *SessionRegistry) sessionLock(sessionID string) *sync.Mutex {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	m, ok := r.idLocks[sessionID]
+	if !ok {
+		m = &sync.Mutex{}
+		r.idLocks[sessionID] = m
+	}
+	return m
+}
+
+func (r *SessionRegistry) nextConnID() string {
+	return fmt.Sprintf("conn-%d", r.connSeq.Add(1))
+}
+
+// NewConnBackend returns a per-connection acp.Backend (also implementing
+// PreMutationSessionController and CancelSessionController) bound to a unique connID.
+func (r *SessionRegistry) NewConnBackend() *connACPBackend {
+	return &connACPBackend{
+		registry: r,
+		connID:   r.nextConnID(),
+	}
+}
+
+// HasOpenSession reports whether sessionID is currently open in the ACP registry.
+func (r *SessionRegistry) HasOpenSession(sessionID string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	e, ok := r.sessions[sessionID]
+	if !ok {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return !e.closed && !e.deleting
+}
+
+// OpenSessionCount returns the number of currently open ACP sessions and total attached connections.
+func (r *SessionRegistry) OpenSessionCount() (sessions, connections int) {
+	r.mu.Lock()
+	entries := make([]*sessionEntry, 0, len(r.sessions))
+	for _, e := range r.sessions {
+		entries = append(entries, e)
+	}
+	r.mu.Unlock()
+	for _, e := range entries {
+		e.mu.Lock()
+		if !e.closed && !e.deleting {
+			sessions++
+			connections += len(e.attachedConns)
+		}
+		e.mu.Unlock()
+	}
+	return sessions, connections
+}
+
+// CloseAll closes all open ACP sessions during daemon shutdown.
+func (r *SessionRegistry) CloseAll() {
+	r.mu.Lock()
+	entries := make([]*sessionEntry, 0, len(r.sessions))
+	for id, e := range r.sessions {
+		entries = append(entries, e)
+		delete(r.sessions, id)
+	}
+	r.mu.Unlock()
+
+	for _, e := range entries {
+		e.mu.Lock()
+		e.closed = true
+		cancel := e.turnCancel
+		done := e.turnDone
+		sess := e.session
+		for _, att := range e.attachedConns {
+			if att.onCleanup != nil {
+				att.onCleanup()
+			}
+		}
+		e.attachedConns = nil
+		e.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		if sess != nil {
+			sess.Abort()
+		}
+		if done != nil {
+			<-done
+		}
+		if sess != nil {
+			_ = sess.Close()
+		}
+	}
+}
+
+// TryRunBackoffRetryOnOpenSession runs RetryFailedTurn on an already-open idle
+// session in the registry if present. Returns handled=false if the session is
+// not open in the registry (caller should acquire OwnerHandle and open it).
+func (r *SessionRegistry) TryRunBackoffRetryOnOpenSession(ctx context.Context, sessionID, baseTurnKey, nextAttemptKey string) (handled bool, err error) {
+	r.mu.Lock()
+	e, ok := r.sessions[sessionID]
+	r.mu.Unlock()
+	if !ok {
+		return false, nil
+	}
+	e.mu.Lock()
+	if e.closed || e.deleting {
+		e.mu.Unlock()
+		return false, nil
+	}
+	if e.activeDriverConnID != "" {
+		e.mu.Unlock()
+		return true, nil // actively driven by an ACP client right now; skip
+	}
+	e.activeDriverConnID = "$supervisor"
+	sess := e.session
+	e.mu.Unlock()
+
+	defer func() {
+		e.mu.Lock()
+		if e.activeDriverConnID == "$supervisor" {
+			e.activeDriverConnID = ""
+		}
+		e.mu.Unlock()
+	}()
+
+	return true, sess.RetryFailedTurn(ctx, baseTurnKey, nextAttemptKey)
+}
+
+func (r *SessionRegistry) sessionsRootDir() string {
+	if strings.TrimSpace(r.daemon.cfg.SessionDir) != "" {
+		return r.daemon.cfg.SessionDir
+	}
+	return filepath.Join(r.daemon.cfg.HomeDir, "sessions")
+}
+
+func (r *SessionRegistry) sessionDirForCWD(cwd string) string {
+	if strings.TrimSpace(r.daemon.cfg.SessionDir) != "" {
+		return r.daemon.cfg.SessionDir
+	}
+	cleaned := strings.ReplaceAll(strings.TrimLeft(cwd, `/\`), string(filepath.Separator), "-")
+	cleaned = strings.ReplaceAll(cleaned, "/", "-")
+	cleaned = strings.ReplaceAll(cleaned, ":", "-")
+	if cleaned == "" {
+		cleaned = "root"
+	}
+	return filepath.Join(r.daemon.cfg.HomeDir, "sessions", "--"+cleaned+"--")
+}
+
+func (r *SessionRegistry) journalDirForSession(sessionDB, cwd string) string {
+	sum := sha256.Sum256([]byte(sessionDB + "\x00" + cwd))
+	return filepath.Join(r.daemon.cfg.HomeDir, "journals", hex.EncodeToString(sum[:8]))
+}
+
+func (r *SessionRegistry) resolveCWD(raw string) (string, error) {
+	target := strings.TrimSpace(raw)
+	if target == "" {
+		target = r.daemon.cfg.DefaultCWD
+	}
+	if target == "" {
+		var err error
+		target, err = os.Getwd()
+		if err != nil {
+			return "", err
+		}
+	}
+	abs, err := filepath.Abs(target)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("cwd %q is not a directory", abs)
+	}
+	return abs, nil
+}
+
+func validateSessionID(raw string) (string, error) {
+	id := strings.TrimSpace(raw)
+	if id == "" || strings.ContainsAny(id, `/\`) || strings.Contains(id, "..") {
+		return "", fmt.Errorf("invalid sessionId %q", raw)
+	}
+	return id, nil
+}
+
+func (r *SessionRegistry) findSessionFile(ctx context.Context, sessionID, cwd string) (string, error) {
+	if run, ok, err := r.daemon.store.GetSupervisedRun(ctx, sessionID); err == nil && ok && run.SessionDB != "" {
+		if info, statErr := os.Stat(run.SessionDB); statErr == nil && info.Mode().IsRegular() {
+			return run.SessionDB, nil
+		}
+	}
+	fileName := sessionID + ".sqlite"
+	if strings.TrimSpace(cwd) != "" {
+		if resolved, err := r.resolveCWD(cwd); err == nil {
+			cand := filepath.Join(r.sessionDirForCWD(resolved), fileName)
+			if info, statErr := os.Stat(cand); statErr == nil && info.Mode().IsRegular() {
+				return cand, nil
+			}
+		}
+	}
+	if strings.TrimSpace(r.daemon.cfg.SessionDir) != "" {
+		cand := filepath.Join(r.daemon.cfg.SessionDir, fileName)
+		if info, statErr := os.Stat(cand); statErr == nil && info.Mode().IsRegular() {
+			return cand, nil
+		}
+		return "", acp.ErrSessionNotFound
+	}
+	root := r.sessionsRootDir()
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", acp.ErrSessionNotFound
+		}
+		return "", err
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		cand := filepath.Join(root, entry.Name(), fileName)
+		if info, statErr := os.Stat(cand); statErr == nil && info.Mode().IsRegular() {
+			return cand, nil
+		}
+	}
+	return "", acp.ErrSessionNotFound
+}
+
+// CreateSession opens a brand new supervised session and attaches connID.
+func (r *SessionRegistry) CreateSession(ctx context.Context, connID string, req acp.CreateSessionRequest) (acp.SessionHandle, error) {
+	cwd, err := r.resolveCWD(req.CWD)
+	if err != nil {
+		return nil, err
+	}
+	dir := r.sessionDirForCWD(cwd)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	sessionID := time.Now().Format("20060102-150405") + "-" + rand.Text()
+	sessionDB := filepath.Join(dir, sessionID+".sqlite")
+	journalDir := r.journalDirForSession(sessionDB, cwd)
+
+	owner, err := durable.AcquireOwnership(sessionDB)
+	if err != nil {
+		return nil, err
+	}
+
+	execMode := r.daemon.cfg.DefaultACPExecMode
+	if execMode == "" {
+		execMode = "host"
+	}
+	sess, err := r.factory.OpenSession(ctx, SessionOpenParams{
+		SessionID:    sessionID,
+		SessionDB:    sessionDB,
+		JournalDir:   journalDir,
+		CWD:          cwd,
+		ExecMode:     execMode,
+		SandboxImage: r.daemon.cfg.DefaultSandboxImage,
+		Model:        r.daemon.cfg.Model,
+		MCPServers:   req.MCPServers,
+		Owner:        owner,
+	})
+	if err != nil {
+		_ = owner.Close()
+		return nil, err
+	}
+
+	mcpHash := canonicalMCPHash(req.MCPServers)
+	ephemeralMCP := len(req.MCPServers) > 0
+	entry := &sessionEntry{
+		sessionID:     sessionID,
+		sessionDB:     sessionDB,
+		journalDir:    journalDir,
+		cwd:           cwd,
+		session:       sess,
+		mcpHash:       mcpHash,
+		ephemeralMCP:  ephemeralMCP,
+		attachedConns: map[string]*connAttachment{connID: {connID: connID, mcpHash: mcpHash, mcpServers: slices.Clone(req.MCPServers)}},
+	}
+
+	r.mu.Lock()
+	r.sessions[sessionID] = entry
+	r.mu.Unlock()
+
+	_ = r.daemon.store.UpsertSupervisedRun(ctx, SupervisedRun{
+		SessionID:               sessionID,
+		SessionDB:               sessionDB,
+		JournalDir:              journalDir,
+		CWD:                     cwd,
+		Source:                  "acp",
+		State:                   RunStateIdle,
+		Model:                   sess.Model(),
+		ActiveExecMode:          sess.ExecMode(),
+		ActiveSandboxPolicyJSON: sess.SandboxPolicyJSON(),
+		ActiveSandboxImageRef:   sess.SandboxImageRef(),
+		EphemeralMCPBound:       ephemeralMCP,
+	})
+	r.daemon.store.RecordEvent(ctx, "acp", "session_created", sessionID, "created ACP session", "", map[string]any{"cwd": cwd, "connId": connID})
+
+	return &connSessionHandle{
+		registry: r,
+		entry:    entry,
+		connID:   connID,
+	}, nil
+}
+
+// OpenSession attaches connID to an already-open session (after verifying MCP
+// compatibility) or opens an existing session DB under durable.AcquireOwnership
+// with post-lock os.Stat verification (preventing delete+load empty DB creation).
+func (r *SessionRegistry) OpenSession(ctx context.Context, connID string, req acp.OpenSessionRequest) (acp.SessionHandle, error) {
+	id, err := validateSessionID(req.SessionID)
+	if err != nil {
+		return nil, err
+	}
+
+	idMu := r.sessionLock(id)
+	idMu.Lock()
+	defer idMu.Unlock()
+
+	// Case 1: Already open in SessionRegistry — verify host MCP compatibility and attach connID.
+	r.mu.Lock()
+	existing, isOpen := r.sessions[id]
+	r.mu.Unlock()
+	if isOpen {
+		existing.mu.Lock()
+		if !existing.closed && !existing.deleting {
+			reqMCPHash := canonicalMCPHash(req.MCPServers)
+			if reqMCPHash != existing.mcpHash {
+				existing.mu.Unlock()
+				return nil, fmt.Errorf("%w: session %s", ErrIncompatibleHostMCP, id)
+			}
+			existing.attachedConns[connID] = &connAttachment{
+				connID:     connID,
+				mcpHash:    reqMCPHash,
+				mcpServers: slices.Clone(req.MCPServers),
+			}
+			existing.mu.Unlock()
+			r.daemon.store.RecordEvent(ctx, "acp", "session_attached", id, "attached peer connection to shared session", "", map[string]any{"connId": connID})
+			return &connSessionHandle{
+				registry: r,
+				entry:    existing,
+				connID:   connID,
+			}, nil
+		}
+		existing.mu.Unlock()
+	}
+
+	// Case 2: Not currently open — locate DB on disk, acquire exclusive OwnerHandle,
+	// and IMMEDIATELY re-os.Stat(path) to prevent concurrent delete + load from recreating an empty DB.
+	path, err := r.findSessionFile(ctx, id, req.CWD)
+	if err != nil {
+		return nil, err
+	}
+	owner, err := durable.AcquireOwnership(path)
+	if err != nil {
+		return nil, err
+	}
+	if _, statErr := os.Stat(path); statErr != nil {
+		_ = owner.Close()
+		if errors.Is(statErr, os.ErrNotExist) {
+			return nil, acp.ErrSessionNotFound
+		}
+		return nil, statErr
+	}
+
+	raw, err := owner.InspectRaw(ctx)
+	if err != nil {
+		_ = owner.Close()
+		return nil, err
+	}
+	run, hasRun, _ := r.daemon.store.GetSupervisedRun(ctx, id)
+	cwd := req.CWD
+	if cwd == "" && hasRun && run.CWD != "" {
+		cwd = run.CWD
+	}
+	if cwd == "" {
+		if meta, _, metaErr := workspace.ReadTranscriptMetadata(ctx, path); metaErr == nil && meta.CWD != "" {
+			cwd = meta.CWD
+		}
+	}
+	resolvedCWD, err := r.resolveCWD(cwd)
+	if err != nil {
+		_ = owner.Close()
+		return nil, err
+	}
+	journalDir := r.journalDirForSession(path, resolvedCWD)
+	if hasRun && run.JournalDir != "" {
+		journalDir = run.JournalDir
+	}
+
+	var ackIntents map[string]bool
+	if hasRun {
+		ackIntents = run.AcknowledgedIntentSet()
+	}
+	verdict := CheckRecoverySafety(ctx, SafetyCheckInput{
+		SessionDB:           path,
+		JournalDir:          journalDir,
+		Raw:                 raw,
+		AcknowledgedIntents: ackIntents,
+	})
+	if !verdict.Safe {
+		_ = owner.Close()
+		return nil, verdict.Err()
+	}
+
+	execMode := r.daemon.cfg.DefaultACPExecMode
+	if execMode == "" {
+		execMode = "host"
+	}
+	sandboxImage := r.daemon.cfg.DefaultSandboxImage
+	if hasRun && run.ActiveExecMode != "" {
+		execMode = run.ActiveExecMode
+		if run.ActiveSandboxImageRef != "" {
+			sandboxImage = run.ActiveSandboxImageRef
+		}
+	}
+	model := r.daemon.cfg.Model
+	if savedModel := durablesession.ReadSavedModelFromRaw(raw); savedModel != "" {
+		model = savedModel
+	}
+
+	sess, err := r.factory.OpenSession(ctx, SessionOpenParams{
+		SessionID:           id,
+		SessionDB:           path,
+		JournalDir:          journalDir,
+		CWD:                 resolvedCWD,
+		ExecMode:            execMode,
+		SandboxImage:        sandboxImage,
+		Model:               model,
+		MCPServers:          req.MCPServers,
+		Owner:               owner,
+		AcknowledgedIntents: ackIntents,
+	})
+	if err != nil {
+		_ = owner.Close()
+		return nil, err
+	}
+
+	mcpHash := canonicalMCPHash(req.MCPServers)
+	ephemeralMCP := len(req.MCPServers) > 0
+	entry := &sessionEntry{
+		sessionID:     id,
+		sessionDB:     path,
+		journalDir:    journalDir,
+		cwd:           resolvedCWD,
+		session:       sess,
+		mcpHash:       mcpHash,
+		ephemeralMCP:  ephemeralMCP,
+		attachedConns: map[string]*connAttachment{connID: {connID: connID, mcpHash: mcpHash, mcpServers: slices.Clone(req.MCPServers)}},
+	}
+
+	r.mu.Lock()
+	r.sessions[id] = entry
+	r.mu.Unlock()
+
+	state := RunStateIdle
+	if hasRun && run.State != "" {
+		state = run.State
+	}
+	_ = r.daemon.store.UpsertSupervisedRun(ctx, SupervisedRun{
+		SessionID:               id,
+		SessionDB:               path,
+		JournalDir:              journalDir,
+		CWD:                     resolvedCWD,
+		Source:                  "acp",
+		State:                   state,
+		Model:                   sess.Model(),
+		ActiveExecMode:          sess.ExecMode(),
+		ActiveSandboxPolicyJSON: sess.SandboxPolicyJSON(),
+		ActiveSandboxImageRef:   sess.SandboxImageRef(),
+		EphemeralMCPBound:       ephemeralMCP,
+	})
+	return &connSessionHandle{
+		registry: r,
+		entry:    entry,
+		connID:   connID,
+	}, nil
+}
+
+// Close detaches connID from sessionID, canceling ONLY connID's active turn
+// (if connID is the current active driver) and tearing down ONLY connID's host
+// MCP resources. If other connections remain attached, the shared session stays open!
+func (r *SessionRegistry) Close(ctx context.Context, connID, sessionID string) error {
+	id, err := validateSessionID(sessionID)
+	if err != nil {
+		return err
+	}
+	idMu := r.sessionLock(id)
+	idMu.Lock()
+	defer idMu.Unlock()
+
+	r.mu.Lock()
+	entry, ok := r.sessions[id]
+	r.mu.Unlock()
+	if !ok {
+		return nil
+	}
+
+	entry.mu.Lock()
+	att, attached := entry.attachedConns[connID]
+	if !attached {
+		entry.mu.Unlock()
+		return nil
+	}
+	var cancel context.CancelFunc
+	var done chan struct{}
+	var sess ManagedSession
+	if entry.activeDriverConnID == connID {
+		cancel = entry.turnCancel
+		done = entry.turnDone
+		sess = entry.session
+	}
+	entry.mu.Unlock()
+
+	// Cancel and wait ONLY for this connection's active turn (never a peer's turn!).
+	if cancel != nil {
+		cancel()
+	}
+	if sess != nil {
+		sess.Abort()
+	}
+	if done != nil {
+		<-done
+	}
+	if att.onCleanup != nil {
+		att.onCleanup()
+	}
+
+	entry.mu.Lock()
+	delete(entry.attachedConns, connID)
+	if entry.activeDriverConnID == connID {
+		entry.activeDriverConnID = ""
+	}
+	remaining := len(entry.attachedConns)
+	if remaining > 0 || entry.deleting || entry.closed {
+		entry.mu.Unlock()
+		r.daemon.store.RecordEvent(ctx, "acp", "session_detached", id, "detached connection while peers remain", "", map[string]any{"connId": connID, "remaining": remaining})
+		return nil
+	}
+	entry.closed = true
+	sessToClose := entry.session
+	entry.mu.Unlock()
+
+	r.mu.Lock()
+	if r.sessions[id] == entry {
+		delete(r.sessions, id)
+	}
+	r.mu.Unlock()
+
+	if sessToClose != nil {
+		return sessToClose.Close()
+	}
+	return nil
+}
+
+// Delete arbitrates session deletion under the per-session mutex:
+//   - Rejects with ZERO state mutation if any other connection is attached or
+//     an active supervisor/queue worker owns the session.
+//   - If open in SessionRegistry with only connID (or 0 conns) attached: cancels
+//     connID's active turn (if any), calls CloseRetainingOwnership() (zero unlock gap,
+//     never self-deadlocking with ErrOwnerLocked), unlinks files under that lock,
+//     releases lock, and removes registry & supervised_runs entries.
+//   - If NOT open in SessionRegistry: acquires durable.AcquireOwnership(sessionDB)
+//     (refusing with ErrOwnerLocked if held by an external --standalone process),
+//     unlinks files under lock, releases lock.
+func (r *SessionRegistry) Delete(ctx context.Context, connID, sessionID string) error {
+	id, err := validateSessionID(sessionID)
+	if err != nil {
+		return err
+	}
+	idMu := r.sessionLock(id)
+	idMu.Lock()
+	defer idMu.Unlock()
+
+	// Reject if an active supervisor or queue worker owns this session.
+	if r.daemon.isOwnedByBackgroundWorker(id) {
+		return fmt.Errorf("%w: session %s", ErrSessionOwnedByWorkers, id)
+	}
+	if run, ok, _ := r.daemon.store.GetSupervisedRun(ctx, id); ok && run.Source == "queue" && (run.State == RunStateActive || run.State == RunStateBackoff) {
+		return fmt.Errorf("%w: session %s", ErrSessionOwnedByWorkers, id)
+	}
+
+	r.mu.Lock()
+	entry, isOpen := r.sessions[id]
+	r.mu.Unlock()
+
+	if isOpen {
+		entry.mu.Lock()
+		if entry.deleting {
+			entry.mu.Unlock()
+			return fmt.Errorf("daemon: session %s is already being deleted", id)
+		}
+		// Verify NO other connection is attached (only empty or solely connID).
+		for otherID := range entry.attachedConns {
+			if otherID != connID {
+				entry.mu.Unlock()
+				return fmt.Errorf("%w: session %s has peer connection %s", ErrSessionInUseByPeers, id, otherID)
+			}
+		}
+		if entry.activeDriverConnID != "" && entry.activeDriverConnID != connID {
+			entry.mu.Unlock()
+			return fmt.Errorf("%w: session %s driven by %s", ErrSessionInUseByPeers, id, entry.activeDriverConnID)
+		}
+
+		// Approved! Mark deleting BEFORE unlocking to drain sole connID's turn.
+		entry.deleting = true
+		var cancel context.CancelFunc
+		var done chan struct{}
+		sess := entry.session
+		if entry.activeDriverConnID == connID {
+			cancel = entry.turnCancel
+			done = entry.turnDone
+		}
+		sessionDB := entry.sessionDB
+		journalDir := entry.journalDir
+		entry.mu.Unlock()
+
+		if cancel != nil {
+			cancel()
+		}
+		if done != nil {
+			if sess != nil {
+				sess.Abort()
+			}
+			<-done
+		}
+
+		// Close SQLite while RETAINING the exact cross-process OwnerHandle FD!
+		owner, closeErr := sess.CloseRetainingOwnership()
+		if closeErr != nil && owner == nil {
+			entry.mu.Lock()
+			entry.deleting = false
+			entry.mu.Unlock()
+			return closeErr
+		}
+		unlinkErr := unlinkSessionArtifacts(sessionDB, journalDir)
+		releaseErr := owner.Close()
+
+		entry.mu.Lock()
+		entry.closed = true
+		entry.attachedConns = nil
+		entry.mu.Unlock()
+		r.mu.Lock()
+		if r.sessions[id] == entry {
+			delete(r.sessions, id)
+		}
+		r.mu.Unlock()
+
+		_ = r.daemon.store.DeleteSupervisedRun(ctx, id)
+		r.daemon.store.RecordEvent(ctx, "acp", "session_deleted", id, "deleted active session via CloseRetainingOwnership", "", map[string]any{"connId": connID})
+		return errors.Join(closeErr, unlinkErr, releaseErr)
+	}
+
+	// Not open in registry: find file, acquire exclusive OwnerHandle (rejects if
+	// held by external --standalone CLI!), unlink under lock, release.
+	path, err := r.findSessionFile(ctx, id, "")
+	if err != nil {
+		return err
+	}
+	var journalDir string
+	if run, ok, _ := r.daemon.store.GetSupervisedRun(ctx, id); ok {
+		journalDir = run.JournalDir
+	}
+	owner, err := durable.AcquireOwnership(path)
+	if err != nil {
+		return err
+	}
+	unlinkErr := unlinkSessionArtifacts(path, journalDir)
+	releaseErr := owner.Close()
+	_ = r.daemon.store.DeleteSupervisedRun(ctx, id)
+	r.daemon.store.RecordEvent(ctx, "acp", "session_deleted", id, "deleted closed session under OwnerHandle", "", map[string]any{"connId": connID})
+	return errors.Join(unlinkErr, releaseErr)
+}
+
+func unlinkSessionArtifacts(sessionDB, journalDir string) error {
+	var errs []error
+	for _, suffix := range []string{"", "-wal", "-shm", ".name"} {
+		if err := os.Remove(sessionDB + suffix); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, err)
+		}
+	}
+	stem := strings.TrimSuffix(sessionDB, filepath.Ext(sessionDB))
+	if stem != "" {
+		if err := os.RemoveAll(stem + ".subagents"); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, err)
+		}
+	}
+	if strings.TrimSpace(journalDir) != "" {
+		if err := os.RemoveAll(journalDir); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// Cancel allows ONLY the current activeDriverConnID to cancel an active turn.
+func (r *SessionRegistry) Cancel(_ context.Context, connID, sessionID string) error {
+	id, err := validateSessionID(sessionID)
+	if err != nil {
+		return err
+	}
+	r.mu.Lock()
+	entry, ok := r.sessions[id]
+	r.mu.Unlock()
+	if !ok {
+		return acp.ErrSessionNotFound
+	}
+	entry.mu.Lock()
+	if entry.activeDriverConnID == "" {
+		entry.mu.Unlock()
+		return nil
+	}
+	if entry.activeDriverConnID != connID {
+		entry.mu.Unlock()
+		return fmt.Errorf("%w: cancel rejected for %s (active driver is %s)", ErrNotActiveDriver, connID, entry.activeDriverConnID)
+	}
+	cancel := entry.turnCancel
+	sess := entry.session
+	entry.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if sess != nil {
+		sess.Abort()
+	}
+	return nil
+}
+
+// ListSessions enumerates known sessions from the sessions root (or cwd).
+func (r *SessionRegistry) ListSessions(ctx context.Context, cwd string) ([]acp.SessionInfo, error) {
+	var dirs []string
+	var filterCWD string
+	if strings.TrimSpace(cwd) != "" {
+		resolved, err := r.resolveCWD(cwd)
+		if err != nil {
+			return nil, err
+		}
+		filterCWD = canonicalPath(resolved)
+		dirs = []string{r.sessionDirForCWD(resolved)}
+	} else if strings.TrimSpace(r.daemon.cfg.SessionDir) != "" {
+		dirs = []string{r.daemon.cfg.SessionDir}
+	} else {
+		root := r.sessionsRootDir()
+		entries, err := os.ReadDir(root)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		for _, e := range entries {
+			if e.IsDir() {
+				dirs = append(dirs, filepath.Join(root, e.Name()))
+			}
+		}
+	}
+
+	type scored struct {
+		info acp.SessionInfo
+		mod  time.Time
+	}
+	var items []scored
+	for _, dir := range dirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".sqlite") {
+				continue
+			}
+			full := filepath.Join(dir, e.Name())
+			info, err := e.Info()
+			if err != nil {
+				continue
+			}
+			itemCWD := filterCWD
+			if meta, _, err := workspace.ReadTranscriptMetadata(ctx, full); err == nil && meta.CWD != "" {
+				itemCWD = meta.CWD
+			}
+			if filterCWD != "" && itemCWD != "" && canonicalPath(itemCWD) != filterCWD {
+				continue
+			}
+			id := strings.TrimSuffix(e.Name(), ".sqlite")
+			items = append(items, scored{
+				info: acp.SessionInfo{
+					SessionID: id,
+					CWD:       itemCWD,
+					UpdatedAt: info.ModTime().UTC().Format(time.RFC3339),
+				},
+				mod: info.ModTime(),
+			})
+		}
+	}
+	slices.SortFunc(items, func(a, b scored) int {
+		if d := b.mod.Compare(a.mod); d != 0 {
+			return d
+		}
+		return cmp.Compare(b.info.SessionID, a.info.SessionID)
+	})
+	out := make([]acp.SessionInfo, len(items))
+	for i, it := range items {
+		out[i] = it.info
+	}
+	return out, nil
+}
+
+func canonicalPath(p string) string {
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return resolved
+	}
+	return p
+}
+
+// connACPBackend adapts SessionRegistry to acp.Backend + PreMutationSessionController + CancelSessionController for one connection.
+type connACPBackend struct {
+	registry *SessionRegistry
+	connID   string
+}
+
+var (
+	_ acp.Backend                      = (*connACPBackend)(nil)
+	_ acp.PreMutationSessionController = (*connACPBackend)(nil)
+	_ acp.CancelSessionController      = (*connACPBackend)(nil)
+)
+
+func (b *connACPBackend) AgentInfo() acp.Implementation {
+	return acp.Implementation{
+		Name:    "durad",
+		Title:   "Dura Daemon",
+		Version: "1.0.0",
+	}
+}
+
+func (b *connACPBackend) CreateSession(ctx context.Context, req acp.CreateSessionRequest) (acp.SessionHandle, error) {
+	return b.registry.CreateSession(ctx, b.connID, req)
+}
+
+func (b *connACPBackend) OpenSession(ctx context.Context, req acp.OpenSessionRequest) (acp.SessionHandle, error) {
+	return b.registry.OpenSession(ctx, b.connID, req)
+}
+
+func (b *connACPBackend) ListSessions(ctx context.Context, cwd string) ([]acp.SessionInfo, error) {
+	return b.registry.ListSessions(ctx, cwd)
+}
+
+func (b *connACPBackend) DeleteSession(ctx context.Context, sessionID string) error {
+	return b.registry.Delete(ctx, b.connID, sessionID)
+}
+
+func (b *connACPBackend) CloseSessionForConn(ctx context.Context, sessionID string) error {
+	return b.registry.Close(ctx, b.connID, sessionID)
+}
+
+func (b *connACPBackend) DeleteSessionForConn(ctx context.Context, sessionID string) error {
+	return b.registry.Delete(ctx, b.connID, sessionID)
+}
+
+func (b *connACPBackend) CancelSessionForConn(ctx context.Context, sessionID string) error {
+	return b.registry.Cancel(ctx, b.connID, sessionID)
+}
+
+// connSessionHandle is a connection-scoped proxy around a shared sessionEntry.
+type connSessionHandle struct {
+	registry *SessionRegistry
+	entry    *sessionEntry
+	connID   string
+}
+
+func (h *connSessionHandle) ID() string              { return h.entry.sessionID }
+func (h *connSessionHandle) CWD() string             { return h.entry.cwd }
+func (h *connSessionHandle) Snapshot() acp.SessionSnapshot { return h.entry.session.Snapshot() }
+func (h *connSessionHandle) Messages() []agent.Message     { return h.entry.session.Messages() }
+func (h *connSessionHandle) Subscribe(fn func(agent.Event)) func() {
+	return h.entry.session.Subscribe(fn)
+}
+
+func (h *connSessionHandle) Abort() {
+	_ = h.registry.Cancel(context.Background(), h.connID, h.entry.sessionID)
+}
+
+func (h *connSessionHandle) Close() error {
+	return h.registry.Close(context.Background(), h.connID, h.entry.sessionID)
+}
+
+func (h *connSessionHandle) requireDriverForControl() error {
+	h.entry.mu.Lock()
+	defer h.entry.mu.Unlock()
+	if h.entry.closed || h.entry.deleting {
+		return durable.ErrClosed
+	}
+	if _, ok := h.entry.attachedConns[h.connID]; !ok {
+		return errors.New("daemon: connection is not attached to session")
+	}
+	if h.entry.activeDriverConnID != "" && h.entry.activeDriverConnID != h.connID {
+		return fmt.Errorf("%w: session %s is driven by %s", ErrNotActiveDriver, h.entry.sessionID, h.entry.activeDriverConnID)
+	}
+	return nil
+}
+
+func (h *connSessionHandle) SetModel(ctx context.Context, modelID string) (acp.SessionSnapshot, error) {
+	if err := h.requireDriverForControl(); err != nil {
+		return acp.SessionSnapshot{}, err
+	}
+	snap, err := h.entry.session.SetModel(ctx, modelID)
+	if err != nil {
+		return acp.SessionSnapshot{}, err
+	}
+	_ = h.registry.daemon.store.UpdateModelMirror(ctx, h.entry.sessionID, h.entry.session.Model(), "")
+	return snap, nil
+}
+
+func (h *connSessionHandle) SetThinking(ctx context.Context, level string) (acp.SessionSnapshot, error) {
+	if err := h.requireDriverForControl(); err != nil {
+		return acp.SessionSnapshot{}, err
+	}
+	snap, err := h.entry.session.SetThinking(ctx, level)
+	if err != nil {
+		return acp.SessionSnapshot{}, err
+	}
+	_ = h.registry.daemon.store.UpdateModelMirror(ctx, h.entry.sessionID, h.entry.session.Model(), level)
+	return snap, nil
+}
+
+func (h *connSessionHandle) SetMode(ctx context.Context, modeID string) (acp.SessionSnapshot, error) {
+	if err := h.requireDriverForControl(); err != nil {
+		return acp.SessionSnapshot{}, err
+	}
+	// Phase 1: Build candidate runner/tools OUTSIDE turnAdmissionMu & WITHOUT touching daemon.db.
+	prep, err := h.entry.session.PrepareModeSwitch(ctx, modeID)
+	if err != nil {
+		return acp.SessionSnapshot{}, err
+	}
+	defer prep.Cleanup()
+
+	// Phase 2: Under turnAdmissionMu, write pending_* -> SetExecution -> promote/rollback.
+	store := h.registry.daemon.store
+	sid := h.entry.sessionID
+	return h.entry.session.CommitModeSwitch(
+		ctx,
+		prep,
+		func() error {
+			return store.BeginModeSwitchPending(ctx, sid, prep.Mode, prep.SandboxPolicyJSON, prep.SandboxImageRef)
+		},
+		func(setErr error) {
+			if setErr != nil {
+				_ = store.RollbackModeSwitchPending(context.Background(), sid)
+				return
+			}
+			_ = store.CommitModeSwitchPending(context.Background(), sid)
+		},
+	)
+}
+
+func (h *connSessionHandle) Prompt(ctx context.Context, msg agent.Message) error {
+	h.entry.mu.Lock()
+	if h.entry.closed || h.entry.deleting {
+		h.entry.mu.Unlock()
+		return durable.ErrClosed
+	}
+	if _, ok := h.entry.attachedConns[h.connID]; !ok {
+		h.entry.mu.Unlock()
+		return errors.New("daemon: connection is not attached to session")
+	}
+	if h.entry.activeDriverConnID != "" {
+		driver := h.entry.activeDriverConnID
+		h.entry.mu.Unlock()
+		return fmt.Errorf("%w: session %s is currently driven by %s", ErrNotActiveDriver, h.entry.sessionID, driver)
+	}
+	turnCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	h.entry.activeDriverConnID = h.connID
+	h.entry.turnCancel = cancel
+	h.entry.turnDone = done
+	sess := h.entry.session
+	ephMCP := h.entry.ephemeralMCP
+	h.entry.mu.Unlock()
+
+	defer func() {
+		cancel()
+		h.entry.mu.Lock()
+		if h.entry.activeDriverConnID == h.connID {
+			h.entry.activeDriverConnID = ""
+			h.entry.turnCancel = nil
+			h.entry.turnDone = nil
+		}
+		h.entry.mu.Unlock()
+		close(done)
+	}()
+
+	// Use daemon's loopCtx as the durable operation lifetime context so that when
+	// this connection cancels or disconnects (EOF), sess.Abort() can cleanly commit
+	// durable cancellation and retire state.Active=0 instead of leaving a suspended
+	// generation blocking peer connections!
+	driveCtx := h.registry.daemon.loopCtx
+	if driveCtx == nil {
+		driveCtx = context.Background()
+	}
+	stopAbort := context.AfterFunc(turnCtx, func() {
+		sess.Abort()
+	})
+	defer stopAbort()
+
+	turnKey := fmt.Sprintf("acp:%s:%d", h.entry.sessionID, h.registry.turnSeq.Add(1))
+	_ = h.registry.daemon.store.MarkTurnActive(context.Background(), h.entry.sessionID, turnKey, turnKey, ephMCP)
+
+	promptErr := sess.PromptMessageWithKey(driveCtx, turnKey, msg)
+	h.registry.daemon.handleTurnResult(context.Background(), h.entry.sessionID, turnKey, promptErr)
+	return promptErr
+}

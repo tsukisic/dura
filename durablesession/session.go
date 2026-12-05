@@ -215,7 +215,24 @@ func openSession(ctx context.Context, path string, config sdk.Config, opts Optio
 
 // Close suspends an active generation, waits for it, and closes SQLite.
 func (s *Session) Close() error {
+	_, err := s.closeSession(false)
+	return err
+}
+
+// CloseRetainingOwnership suspends an active generation, waits for it, and
+// closes SQLite while retaining the exact .gopi-owner.lock FD as a fresh
+// unconsumed *durable.OwnerHandle (zero cross-process unlock gap).
+func (s *Session) CloseRetainingOwnership() (*durable.OwnerHandle, error) {
+	return s.closeSession(true)
+}
+
+func (s *Session) closeSession(retainOwner bool) (*durable.OwnerHandle, error) {
+	var (
+		retained *durable.OwnerHandle
+		didRun   bool
+	)
 	s.closeOnce.Do(func() {
+		didRun = true
 		s.detachSummaryRetry()
 		s.mu.Lock()
 		s.closed = true
@@ -233,7 +250,11 @@ func (s *Session) Close() error {
 		}
 		<-inputDone
 		s.releasePin()
-		s.closeErr = s.rt.Close()
+		if retainOwner {
+			retained, s.closeErr = s.rt.CloseRetainingOwnership()
+		} else {
+			s.closeErr = s.rt.Close()
+		}
 		if bg != nil {
 			<-bg.done
 			if bg.err != nil && !errors.Is(bg.err, context.Canceled) && !errors.Is(bg.err, durable.ErrClosed) {
@@ -245,7 +266,13 @@ func (s *Session) Close() error {
 		}
 		s.notify.close(notifyCloseDrainTimeout)
 	})
-	return s.closeErr
+	if !didRun {
+		if retainOwner {
+			return nil, durable.ErrClosed
+		}
+		return nil, s.closeErr
+	}
+	return retained, s.closeErr
 }
 
 // Model returns the model selected for subsequent requests.

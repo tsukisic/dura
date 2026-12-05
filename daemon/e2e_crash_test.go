@@ -1,0 +1,607 @@
+package daemon_test
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/tsukisic/gopi/acp"
+	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/gopi/daemon"
+	"github.com/tsukisic/gopi/durable"
+	"github.com/tsukisic/gopi/durablesession"
+	"github.com/tsukisic/gopi/filejournal"
+	"github.com/tsukisic/gopi/memory"
+	"github.com/tsukisic/gopi/orchestrate"
+	"github.com/tsukisic/gopi/sdk"
+)
+
+// shortTempDir creates a short temp directory under /tmp so macOS Unix domain
+// socket paths (<dataDir>/durad.sock, <dataDir>/acp.sock) stay well under 104 bytes.
+func shortTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("/tmp", "dura-e2e-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
+func waitForCondition(t *testing.T, timeout time.Duration, desc string, fn func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if fn() {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", desc)
+}
+
+// scriptedProvider replays predetermined replies based on message history.
+type scriptedProvider struct {
+	mu      sync.Mutex
+	calls   int
+	handler func(call int, req agent.Request) (agent.Reply, error)
+}
+
+func (p *scriptedProvider) Stream(_ context.Context, req agent.Request, emit func(agent.Block) error) (agent.Reply, error) {
+	p.mu.Lock()
+	p.calls++
+	n := p.calls
+	h := p.handler
+	p.mu.Unlock()
+	reply, err := h(n, req)
+	if err != nil {
+		return agent.Reply{}, err
+	}
+	if emit != nil {
+		for _, blk := range reply.Content {
+			_ = emit(blk)
+		}
+	}
+	return reply, nil
+}
+
+// containedCrashTool is a ReplayContained tool backed by a real filejournal.Journal.
+// When GOPI_E2E_CRASH_ON_EXEC=1, it mutates the target file with partial corrupt
+// bytes, prints READY_FOR_SIGKILL, and blocks forever awaiting SIGKILL.
+type containedCrashTool struct {
+	journal *filejournal.Journal
+	cwd     string
+}
+
+func (c *containedCrashTool) Spec() agent.ToolSpec {
+	return agent.ToolSpec{
+		Name:        "contained_write",
+		Description: "Write content to a file with filejournal pre-image rollback",
+		Parameters:  json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}`),
+	}
+}
+
+func (c *containedCrashTool) ReplayPolicy() durable.ReplayPolicy { return durable.ReplayContained }
+
+func (c *containedCrashTool) ToolRecovery() *durable.ToolRecovery {
+	return &durable.ToolRecovery{
+		Prepare: func(ctx context.Context, _ string, args json.RawMessage) (string, error) {
+			var in struct {
+				Path string `json:"path"`
+			}
+			if err := json.Unmarshal(args, &in); err != nil {
+				return "", err
+			}
+			return c.journal.PrepareFile(ctx, in.Path)
+		},
+		Recover: func(ctx context.Context, intent durable.ToolIntent) error {
+			var in struct {
+				Path string `json:"path"`
+			}
+			if err := json.Unmarshal(intent.Arguments, &in); err != nil {
+				return err
+			}
+			return c.journal.RestoreFileForIntent(ctx, intent.SnapshotRef, in.Path)
+		},
+		Cleanup: func(_ context.Context, snapRef string) {
+			c.journal.CleanupFile(snapRef)
+		},
+	}
+}
+
+func (c *containedCrashTool) Execute(_ context.Context, raw json.RawMessage, _ func(string)) ([]agent.Block, error) {
+	var in struct {
+		Path    string `json:"path"`
+		Content string `json:"content"`
+	}
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return nil, err
+	}
+	target := filepath.Join(c.cwd, in.Path)
+	if os.Getenv("GOPI_E2E_CRASH_ON_EXEC") == "1" {
+		if err := os.WriteFile(target, []byte("PARTIAL_CORRUPT"), 0o600); err != nil {
+			return nil, err
+		}
+		fmt.Println("READY_FOR_SIGKILL")
+		select {} // wait for real SIGKILL from parent test
+	}
+	// Verify filejournal rolled back PARTIAL_CORRUPT -> original before replay!
+	prev, err := os.ReadFile(target)
+	if err != nil {
+		return nil, err
+	}
+	if string(prev) != "original" {
+		return nil, fmt.Errorf("expected rollback to 'original' before replay, got %q", string(prev))
+	}
+	if err := os.WriteFile(target, []byte(in.Content), 0o600); err != nil {
+		return nil, err
+	}
+	return []agent.Block{{Type: "text", Text: "wrote " + in.Content}}, nil
+}
+
+// TestE2E1SubprocessHelper is invoked as a real child process for SIGKILL tests.
+func TestE2E1SubprocessHelper(t *testing.T) {
+	mode := os.Getenv("GOPI_E2E1_MODE")
+	if mode == "" {
+		return // no-op when running normal `go test`
+	}
+	ctx := context.Background()
+	workDir := os.Getenv("GOPI_E2E1_WORKDIR")
+	dbPath := os.Getenv("GOPI_E2E1_DB")
+	journalDir := os.Getenv("GOPI_E2E1_JOURNAL")
+
+	switch mode {
+	case "contained":
+		j, err := filejournal.Open(workDir, journalDir)
+		if err != nil {
+			t.Fatalf("filejournal.Open: %v", err)
+		}
+		tool := &containedCrashTool{journal: j, cwd: workDir}
+		prov := &scriptedProvider{handler: func(call int, req agent.Request) (agent.Reply, error) {
+			return agent.Reply{
+				Content: []agent.Block{{
+					Type:      "tool_call",
+					ID:        "call-1",
+					Name:      "contained_write",
+					Arguments: json.RawMessage(`{"path":"note.txt","content":"FINAL_CLEAN"}`),
+				}},
+				StopReason: "tool_use",
+			}, nil
+		}}
+		s, err := durablesession.Open(ctx, dbPath, sdk.Config{
+			CWD:      workDir,
+			Provider: prov,
+			Model:    "test-model",
+			Tools:    []agent.Tool{tool},
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer s.Close()
+		_ = s.PromptMessageWithKey(ctx, "turn-contained-1", agent.Message{
+			Role:    "user",
+			Content: []agent.Block{{Type: "text", Text: "write note.txt"}},
+		})
+
+	case "window1_subagent":
+		prov := &scriptedProvider{handler: func(call int, req agent.Request) (agent.Reply, error) {
+			return agent.Reply{
+				Content: []agent.Block{{
+					Type:      "tool_call",
+					ID:        "spawn-1",
+					Name:      "spawn_subagent",
+					Arguments: json.RawMessage(`{"id":"worker-1","mode":"host","prompt":"say hello","wait":true}`),
+				}},
+				StopReason: "tool_use",
+			}, nil
+		}}
+		treeMgr := orchestrate.NewTreeManager(orchestrate.TreeConfig{
+			Provider:   prov,
+			Model:      "test-model",
+			WorkDir:    workDir,
+			ParentMode: "host",
+			MaxDepth:   1,
+			TestHook: func(event, agentID string, turn int) {
+				if event == "driver_before_child_open" {
+					fmt.Println("READY_FOR_SIGKILL")
+					select {} // block before child DB is created!
+				}
+			},
+		})
+		s, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
+			CWD:      workDir,
+			Provider: prov,
+			Model:    "test-model",
+			Tools:    treeMgr.Tools(),
+		}, treeMgr.SessionOptions())
+		if err != nil {
+			t.Fatalf("OpenWithOptions: %v", err)
+		}
+		defer s.Close()
+		_ = s.PromptMessageWithKey(ctx, "turn-window1", agent.Message{
+			Role:    "user",
+			Content: []agent.Block{{Type: "text", Text: "spawn worker"}},
+		})
+	}
+}
+
+// E2E-1A: Real subprocess SIGKILL during ReplayContained tool -> single-lock takeover & auto-resume success.
+func TestE2E1_SIGKILLReplayContainedAutoResume(t *testing.T) {
+	ctx := context.Background()
+	root := shortTempDir(t)
+	dataDir := filepath.Join(root, "data")
+	memDir := filepath.Join(root, "mem")
+	workDir := filepath.Join(root, "work")
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	notePath := filepath.Join(workDir, "note.txt")
+	if err := os.WriteFile(notePath, []byte("original"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(root, "s-contained.sqlite")
+	journalDir := filepath.Join(root, "j-contained")
+
+	// 1. Launch real subprocess and SIGKILL it mid-ReplayContained tool execution.
+	cmd := exec.Command(os.Args[0], "-test.run=^TestE2E1SubprocessHelper$")
+	cmd.Env = append(os.Environ(),
+		"GOPI_E2E1_MODE=contained",
+		"GOPI_E2E_CRASH_ON_EXEC=1",
+		"GOPI_E2E1_WORKDIR="+workDir,
+		"GOPI_E2E1_DB="+dbPath,
+		"GOPI_E2E1_JOURNAL="+journalDir,
+	)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil || strings.TrimSpace(line) != "READY_FOR_SIGKILL" {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		t.Fatalf("expected READY_FOR_SIGKILL, got %q (err=%v)", line, err)
+	}
+	if err := cmd.Process.Signal(syscall.SIGKILL); err != nil {
+		t.Fatalf("SIGKILL: %v", err)
+	}
+	_ = cmd.Wait()
+
+	// Verify crashed partial state on disk.
+	corrupt, err := os.ReadFile(notePath)
+	if err != nil || string(corrupt) != "PARTIAL_CORRUPT" {
+		t.Fatalf("expected PARTIAL_CORRUPT after SIGKILL, got %q (%v)", corrupt, err)
+	}
+
+	// 2. Start durad with a factory providing the matching ReplayContained tool & completion provider.
+	prov := &scriptedProvider{handler: func(call int, req agent.Request) (agent.Reply, error) {
+		return agent.Reply{
+			Content:    []agent.Block{{Type: "text", Text: "all done"}},
+			StopReason: "stop",
+		}, nil
+	}}
+	j, err := filejournal.Open(workDir, journalDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tool := &containedCrashTool{journal: j, cwd: workDir}
+	factory := &customToolSessionFactory{
+		prov:  prov,
+		tools: []agent.Tool{tool},
+	}
+
+	// Pre-register the crashed session in daemon.db so durad takes it over on startup.
+	preStore, err := daemon.OpenStore(filepath.Join(dataDir, daemon.DaemonDBFilename))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := preStore.UpsertSupervisedRun(ctx, daemon.SupervisedRun{
+		SessionID:        "s-contained",
+		SessionDB:        dbPath,
+		JournalDir:       journalDir,
+		CWD:              workDir,
+		Source:           "acp",
+		State:            daemon.RunStateActive,
+		Model:            "test-model",
+		ActiveExecMode:   "host",
+		BaseTurnKey:      "turn-contained-1",
+		ActiveAttemptKey: "turn-contained-1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = preStore.Close()
+
+	d, err := daemon.Start(ctx, daemon.Config{
+		DataDir:            dataDir,
+		MemoryDir:          memDir,
+		HomeDir:            filepath.Join(root, "home"),
+		DefaultCWD:         workDir,
+		SessionFactory:     factory,
+		DisableMemoryLoops: true,
+		TickInterval:       25 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("daemon.Start: %v", err)
+	}
+	defer d.Close()
+
+	// 3. Wait for Supervisor auto-resume to complete.
+	waitForCondition(t, 3*time.Second, "s-contained completed", func() bool {
+		r, ok, _ := d.Store().GetSupervisedRun(ctx, "s-contained")
+		if ok && r.State != daemon.RunStateActive {
+			if r.State != daemon.RunStateCompleted {
+				evs, _ := d.Store().ListDaemonEvents(ctx, 20, "")
+				t.Fatalf("unexpected run state=%s reason=%s err=%s events=%+v", r.State, r.Reason, r.LastError, evs)
+			}
+			return true
+		}
+		return false
+	})
+
+	finalBytes, err := os.ReadFile(notePath)
+	if err != nil || string(finalBytes) != "FINAL_CLEAN" {
+		t.Fatalf("note.txt after auto-resume = %q (%v), want FINAL_CLEAN", finalBytes, err)
+	}
+	inbox, err := d.MemoryEngine().ListInbox("", 20)
+	if err != nil || len(inbox) != 0 {
+		t.Fatalf("expected 0 inbox alerts for clean ReplayContained recovery, got %d (%v)", len(inbox), err)
+	}
+}
+
+// E2E-1B: Real subprocess SIGKILL during Window-1 first subagent dispatch
+// (ActiveTurn=1, LastTurn=0, child DB not yet created) -> NOT misclassified as corrupted,
+// recovers cleanly to completion.
+func TestE2E1_SIGKILLWindow1FirstSubagentDispatch(t *testing.T) {
+	ctx := context.Background()
+	root := shortTempDir(t)
+	dataDir := filepath.Join(root, "data")
+	memDir := filepath.Join(root, "mem")
+	workDir := filepath.Join(root, "work")
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(root, "s-window1.sqlite")
+
+	// 1. Run real subprocess and SIGKILL right before child DB is created.
+	cmd := exec.Command(os.Args[0], "-test.run=^TestE2E1SubprocessHelper$")
+	cmd.Env = append(os.Environ(),
+		"GOPI_E2E1_MODE=window1_subagent",
+		"GOPI_E2E1_WORKDIR="+workDir,
+		"GOPI_E2E1_DB="+dbPath,
+	)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil || strings.TrimSpace(line) != "READY_FOR_SIGKILL" {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		t.Fatalf("expected READY_FOR_SIGKILL, got %q (err=%v)", line, err)
+	}
+	if err := cmd.Process.Signal(syscall.SIGKILL); err != nil {
+		t.Fatalf("SIGKILL: %v", err)
+	}
+	_ = cmd.Wait()
+
+	// Verify child DB does NOT exist yet on disk, while root gopi.subagents has ActiveTurn=1, LastTurn=0.
+	childDB := filepath.Join(root, "s-window1.subagents", "worker-1.sqlite")
+	if _, statErr := os.Stat(childDB); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected child DB to not exist yet at Window-1 crash, statErr=%v", statErr)
+	}
+
+	// 2. Pre-register root run in daemon.db and start durad.
+	preStore, err := daemon.OpenStore(filepath.Join(dataDir, daemon.DaemonDBFilename))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := preStore.UpsertSupervisedRun(ctx, daemon.SupervisedRun{
+		SessionID:        "s-window1",
+		SessionDB:        dbPath,
+		CWD:              workDir,
+		Source:           "acp",
+		State:            daemon.RunStateActive,
+		Model:            "test-model",
+		ActiveExecMode:   "host",
+		BaseTurnKey:      "turn-window1",
+		ActiveAttemptKey: "turn-window1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = preStore.Close()
+
+	prov := &scriptedProvider{handler: func(call int, req agent.Request) (agent.Reply, error) {
+		// Child or root follow-up turn returns clean text completion.
+		return agent.Reply{
+			Content:    []agent.Block{{Type: "text", Text: "window1 recovered"}},
+			StopReason: "stop",
+		}, nil
+	}}
+	factory := &subagentOnlySessionFactory{prov: prov}
+
+	d, err := daemon.Start(ctx, daemon.Config{
+		DataDir:            dataDir,
+		MemoryDir:          memDir,
+		HomeDir:            filepath.Join(root, "home"),
+		DefaultCWD:         workDir,
+		SessionFactory:     factory,
+		DisableMemoryLoops: true,
+		TickInterval:       25 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("daemon.Start: %v", err)
+	}
+	defer d.Close()
+
+	waitForCondition(t, 8*time.Second, "s-window1 completed", func() bool {
+		r, ok, _ := d.Store().GetSupervisedRun(ctx, "s-window1")
+		return ok && r.State == daemon.RunStateCompleted
+	})
+
+	// Child DB must now exist and root must have zero needs_attention alerts.
+	if _, statErr := os.Stat(childDB); statErr != nil {
+		t.Fatalf("expected child DB created on recovery, got %v", statErr)
+	}
+	inbox, _ := d.MemoryEngine().ListInbox("", 20)
+	if len(inbox) != 0 {
+		t.Fatalf("expected 0 inbox alerts for Window-1 recovery, got %d", len(inbox))
+	}
+}
+
+// customToolSessionFactory opens sessions with an exact custom tool list so
+// recovered tool fingerprints match E2E test tools.
+type customToolSessionFactory struct {
+	prov  agent.Provider
+	tools []agent.Tool
+}
+
+func (f *customToolSessionFactory) BuildToolCatalog(_ context.Context, _ daemon.SessionOpenParams) ([]agent.Tool, func() error, error) {
+	return f.tools, nil, nil
+}
+
+func (f *customToolSessionFactory) OpenSession(ctx context.Context, params daemon.SessionOpenParams) (daemon.ManagedSession, error) {
+	cfg := sdk.Config{
+		CWD:      params.CWD,
+		Provider: f.prov,
+		Model:    params.Model,
+		Tools:    f.tools,
+		Controls: sdk.NewControls(false),
+	}
+	var ds *durablesession.Session
+	var err error
+	if params.Owner != nil {
+		ds, err = durablesession.OpenWithOwner(ctx, params.Owner, cfg, durablesession.Options{})
+	} else {
+		ds, err = durablesession.OpenWithOptions(ctx, params.SessionDB, cfg, durablesession.Options{})
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &thinManagedSession{id: params.SessionID, cwd: params.CWD, path: params.SessionDB, journalDir: params.JournalDir, mode: params.ExecMode, ds: ds}, nil
+}
+
+// subagentOnlySessionFactory opens sessions with only orchestrate.TreeManager tools
+// (matching TestE2E1SubprocessHelper window1_subagent).
+type subagentOnlySessionFactory struct {
+	prov agent.Provider
+}
+
+func (f *subagentOnlySessionFactory) BuildToolCatalog(_ context.Context, params daemon.SessionOpenParams) ([]agent.Tool, func() error, error) {
+	tm := orchestrate.NewTreeManager(orchestrate.TreeConfig{
+		Provider:          f.prov,
+		Model:             params.Model,
+		WorkDir:           params.CWD,
+		ParentMode:        "host",
+		MaxDepth:          1,
+		ChildPreOpenGuard: daemon.NewChildPreOpenGuard(params.AcknowledgedIntents),
+	})
+	return tm.Tools(), nil, nil
+}
+
+func (f *subagentOnlySessionFactory) OpenSession(ctx context.Context, params daemon.SessionOpenParams) (daemon.ManagedSession, error) {
+	tm := orchestrate.NewTreeManager(orchestrate.TreeConfig{
+		Provider:          f.prov,
+		Model:             params.Model,
+		WorkDir:           params.CWD,
+		ParentMode:        "host",
+		MaxDepth:          1,
+		ChildPreOpenGuard: daemon.NewChildPreOpenGuard(params.AcknowledgedIntents),
+	})
+	cfg := sdk.Config{
+		CWD:      params.CWD,
+		Provider: f.prov,
+		Model:    params.Model,
+		Tools:    tm.Tools(),
+		Controls: sdk.NewControls(false),
+	}
+	var ds *durablesession.Session
+	var err error
+	if params.Owner != nil {
+		ds, err = durablesession.OpenWithOwner(ctx, params.Owner, cfg, tm.SessionOptions())
+	} else {
+		ds, err = durablesession.OpenWithOptions(ctx, params.SessionDB, cfg, tm.SessionOptions())
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &thinManagedSession{id: params.SessionID, cwd: params.CWD, path: params.SessionDB, journalDir: params.JournalDir, mode: params.ExecMode, ds: ds}, nil
+}
+
+type thinManagedSession struct {
+	id, cwd, path, journalDir, mode string
+	ds                              *durablesession.Session
+}
+
+func (s *thinManagedSession) ID() string                                                                             { return s.id }
+func (s *thinManagedSession) CWD() string                                                                            { return s.cwd }
+func (s *thinManagedSession) Path() string                                                                           { return s.path }
+func (s *thinManagedSession) JournalDir() string                                                                     { return s.journalDir }
+func (s *thinManagedSession) Model() string                                                                          { return s.ds.Model() }
+func (s *thinManagedSession) ExecMode() string                                                                       { return s.mode }
+func (s *thinManagedSession) SandboxPolicyJSON() string                                                              { return "" }
+func (s *thinManagedSession) SandboxImageRef() string                                                                { return "" }
+func (s *thinManagedSession) Messages() []agent.Message { return s.ds.Messages() }
+func (s *thinManagedSession) Snapshot() acp.SessionSnapshot {
+	return acp.SessionSnapshot{
+		Modes:  &acp.SessionModeState{CurrentModeID: s.mode},
+		Models: &acp.SessionModelState{CurrentModelID: s.ds.Model()},
+	}
+}
+func (s *thinManagedSession) SetModel(_ context.Context, m string) (acp.SessionSnapshot, error) {
+	return s.Snapshot(), s.ds.SetModel(m)
+}
+func (s *thinManagedSession) SetThinking(_ context.Context, _ string) (acp.SessionSnapshot, error) {
+	return s.Snapshot(), nil
+}
+func (s *thinManagedSession) PrepareModeSwitch(_ context.Context, mode string) (*daemon.PreparedModeSwitch, error) {
+	return &daemon.PreparedModeSwitch{Mode: mode}, nil
+}
+func (s *thinManagedSession) CommitModeSwitch(_ context.Context, p *daemon.PreparedModeSwitch, before func() error, after func(error)) (acp.SessionSnapshot, error) {
+	if before != nil {
+		if err := before(); err != nil {
+			return acp.SessionSnapshot{}, err
+		}
+	}
+	s.mode = p.Mode
+	if after != nil {
+		after(nil)
+	}
+	return s.Snapshot(), nil
+}
+func (s *thinManagedSession) PromptMessageWithKey(ctx context.Context, k string, m agent.Message) error {
+	return s.ds.PromptMessageWithKey(ctx, k, m)
+}
+func (s *thinManagedSession) RetryFailedTurn(ctx context.Context, base, next string) error {
+	return s.ds.RetryFailedTurn(ctx, base, next)
+}
+func (s *thinManagedSession) Resume(ctx context.Context) error { return s.ds.Resume(ctx) }
+func (s *thinManagedSession) Abort()                           { s.ds.Abort() }
+func (s *thinManagedSession) Subscribe(fn func(agent.Event)) func() {
+	return s.ds.Subscribe(fn)
+}
+func (s *thinManagedSession) Close() error { return s.ds.Close() }
+func (s *thinManagedSession) CloseRetainingOwnership() (*durable.OwnerHandle, error) {
+	return s.ds.CloseRetainingOwnership()
+}
+
+// Ensure imports stay clean for acp/memory/net in shared helpers.
+var (
+	_ = memory.ErrWriterLocked
+	_ = net.ErrClosed
+)

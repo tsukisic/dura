@@ -15,6 +15,9 @@ import (
 // Options registers application-owned task definitions and lifecycle hooks.
 type Options struct {
 	Tasks []durable.TaskDefinition
+	// Owner supplies a pre-acquired exclusive OwnerHandle to be consumed by
+	// OpenWithOptions / OpenWithOwner without re-acquiring .gopi-owner.lock.
+	Owner *durable.OwnerHandle
 	// OnOpen runs after task definitions are registered and transcript state is restored,
 	// immediately before the background scheduler starts.
 	OnOpen func(*Session) error
@@ -28,7 +31,23 @@ type Options struct {
 
 // OpenWithOptions opens a durable session with application task definitions.
 func OpenWithOptions(ctx context.Context, path string, cfg sdk.Config, opts Options) (*Session, error) {
+	if opts.Owner != nil {
+		return OpenWithOwner(ctx, opts.Owner, cfg, opts)
+	}
 	return openSession(ctx, path, cfg, opts, func() (*durable.Runtime, error) { return durable.Open(path) })
+}
+
+// OpenWithOwner opens a durable session consuming a pre-acquired OwnerHandle.
+// If opening fails before durable.OpenWithOwner consumes the handle, owner
+// remains unconsumed so the caller can safely call owner.Close().
+func OpenWithOwner(ctx context.Context, owner *durable.OwnerHandle, cfg sdk.Config, opts Options) (*Session, error) {
+	if owner == nil {
+		return nil, errors.New("durable session requires a non-nil owner handle")
+	}
+	opts.Owner = nil
+	return openSession(ctx, owner.Path(), cfg, opts, func() (*durable.Runtime, error) {
+		return durable.OpenWithOwner(owner, durable.Options{})
+	})
 }
 
 // OpenMemoryWithOptions opens an isolated in-memory durable session.

@@ -6,10 +6,8 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -167,6 +165,8 @@ type Runtime struct {
 
 	writes    sync.RWMutex
 	ownerLock *os.File
+	ownerPath string
+	ownerAbs  string
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -178,50 +178,14 @@ func Open(path string) (*Runtime, error) {
 
 // OpenWithOptions opens a database with the supplied scheduler settings.
 func OpenWithOptions(path string, opts Options) (*Runtime, error) {
-	if path == "" || path == ":memory:" {
-		return nil, errors.New("durable: a database file path is required")
-	}
-	absolute, err := databasePath(path)
+	owner, err := AcquireOwnership(path)
 	if err != nil {
 		return nil, err
 	}
-	// Keep scheduler ownership exclusive without blocking read-only WAL
-	// snapshots. Use a separate lock file because macOS SQLite byte-range
-	// locks conflict with a whole-file lock on the database itself.
-	owner, err := os.OpenFile(absolute+".gopi-owner.lock", os.O_RDWR|os.O_CREATE, 0600)
+	runtime, err := OpenWithOwner(owner, opts)
 	if err != nil {
-		return nil, err
-	}
-	if err := syscall.Flock(int(owner.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return nil, errors.Join(fmt.Errorf("lock durable database %s: %w", path, err), owner.Close())
-	}
-	opened, statErr := owner.Stat()
-	current, pathErr := os.Stat(owner.Name())
-	if err := errors.Join(statErr, pathErr); err != nil {
 		return nil, errors.Join(err, owner.Close())
 	}
-	if !os.SameFile(opened, current) {
-		return nil, errors.Join(fmt.Errorf("durable database owner changed while opening %s", path), owner.Close())
-	}
-	sqlitePath := filepath.ToSlash(absolute)
-	if !strings.HasPrefix(sqlitePath, "/") {
-		sqlitePath = "/" + sqlitePath
-	}
-	dsn := url.URL{Scheme: "file", Path: sqlitePath}
-	query := dsn.Query()
-	query.Add("_pragma", "busy_timeout(200)")
-	query.Add("_pragma", "foreign_keys(ON)")
-	query.Add("_pragma", "synchronous(FULL)")
-	dsn.RawQuery = query.Encode()
-	db, err := sql.Open("sqlite", dsn.String())
-	if err != nil {
-		return nil, errors.Join(err, releaseOwner(owner))
-	}
-	runtime, err := openRuntime(db, path, "wal", opts)
-	if err != nil {
-		return nil, errors.Join(err, releaseOwner(owner))
-	}
-	runtime.ownerLock = owner
 	return runtime, nil
 }
 
@@ -253,14 +217,21 @@ func databasePath(path string) (string, error) {
 	return resolved, nil
 }
 
-// Unlink while holding the lock. An opener that raced with the unlink checks
-// the inode after it obtains the lock, before operating on the database.
+// Unlink while holding the lock, verifying os.SameFile between the open FD and
+// lock path first so we never unlink a replacement inode created by another opener.
 func releaseOwner(owner *os.File) error {
-	err := os.Remove(owner.Name())
-	if errors.Is(err, os.ErrNotExist) {
-		err = nil
+	if owner == nil {
+		return nil
 	}
-	return errors.Join(err, owner.Close())
+	var removeErr error
+	opened, statErr := owner.Stat()
+	current, pathErr := os.Stat(owner.Name())
+	if statErr == nil && pathErr == nil && os.SameFile(opened, current) {
+		if err := os.Remove(owner.Name()); err != nil && !errors.Is(err, os.ErrNotExist) {
+			removeErr = err
+		}
+	}
+	return errors.Join(removeErr, owner.Close())
 }
 
 // OpenMemory opens an independent SQLite database that lives until Close.
@@ -448,9 +419,26 @@ func tableHasColumn(ctx context.Context, tx *sql.Tx, table, column string) (bool
 }
 
 // Close seals the runtime, cancels active phases, and waits for the scheduler
-// and admitted transactions before releasing SQLite.
+// and admitted transactions before releasing SQLite and the owner lock.
 func (r *Runtime) Close() error {
+	_, err := r.closeRuntime(false)
+	return err
+}
+
+// CloseRetainingOwnership seals the runtime, stops the scheduler and writer,
+// and closes SQLite cleanly while retaining the exact .gopi-owner.lock FD and
+// returning it wrapped in a fresh unconsumed OwnerHandle (zero unlock gap).
+func (r *Runtime) CloseRetainingOwnership() (*OwnerHandle, error) {
+	return r.closeRuntime(true)
+}
+
+func (r *Runtime) closeRuntime(retainOwner bool) (*OwnerHandle, error) {
+	var (
+		retained *OwnerHandle
+		didRun   bool
+	)
 	r.closeOnce.Do(func() {
+		didRun = true
 		r.mu.Lock()
 		r.closed = true
 		close(r.changed)
@@ -478,10 +466,29 @@ func (r *Runtime) Close() error {
 		}
 		r.closeErr = errors.Join(r.foregroundRun.err, r.backgroundRun.err, flushErr, r.db.Close())
 		if r.ownerLock != nil {
-			r.closeErr = errors.Join(r.closeErr, releaseOwner(r.ownerLock))
+			if retainOwner {
+				retained = &OwnerHandle{
+					path:     r.ownerPath,
+					absolute: r.ownerAbs,
+					lockFile: r.ownerLock,
+				}
+				r.ownerLock = nil
+			} else {
+				r.closeErr = errors.Join(r.closeErr, releaseOwner(r.ownerLock))
+				r.ownerLock = nil
+			}
 		}
 	})
-	return r.closeErr
+	if !didRun {
+		if retainOwner {
+			return nil, ErrClosed
+		}
+		return nil, r.closeErr
+	}
+	if retainOwner && retained == nil {
+		return nil, errors.Join(r.closeErr, errors.New("durable: runtime has no owner lock"))
+	}
+	return retained, r.closeErr
 }
 
 // Register installs a task version. A stored task only runs with its exact

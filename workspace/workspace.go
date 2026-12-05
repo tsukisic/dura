@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/gopi/durable"
 	"github.com/tsukisic/gopi/durablesession"
 	"github.com/tsukisic/gopi/sdk"
 	"github.com/tsukisic/gopi/trace"
@@ -98,6 +99,7 @@ func OpenWithOptions(ctx context.Context, path, engine string, cfg sdk.Config, o
 	}
 	sessionOpts := durablesession.Options{
 		Tasks:    slices.Clone(opts.SessionOptions.Tasks),
+		Owner:    opts.SessionOptions.Owner,
 		OnOpen:   opts.SessionOptions.OnOpen,
 		Hooks:    opts.SessionOptions.Hooks,
 		Trace:    opts.SessionOptions.Trace,
@@ -110,6 +112,8 @@ func OpenWithOptions(ctx context.Context, path, engine string, cfg sdk.Config, o
 		}
 		return nil, err
 	}
+	// Never retain a one-shot OwnerHandle across subsequent Switch() calls.
+	sessionOpts.Owner = nil
 	cfg.Tools = slices.Clone(cfg.Tools)
 	w := &Workspace{engine: engine, cfg: cfg, sessionOpts: sessionOpts, path: path, current: current, selectionID: 1}
 	w.detach = current.Subscribe(w.publish)
@@ -181,7 +185,23 @@ func (w *Workspace) Switch(ctx context.Context, path string) error {
 
 // Close cancels and waits for the active operation, then closes the session.
 func (w *Workspace) Close() error {
+	_, err := w.closeWorkspace(false)
+	return err
+}
+
+// CloseRetainingOwnership cancels and waits for the active operation, then
+// closes SQLite while retaining the session's .gopi-owner.lock FD.
+func (w *Workspace) CloseRetainingOwnership() (*durable.OwnerHandle, error) {
+	return w.closeWorkspace(true)
+}
+
+func (w *Workspace) closeWorkspace(retainOwner bool) (*durable.OwnerHandle, error) {
+	var (
+		retained *durable.OwnerHandle
+		didRun   bool
+	)
 	w.closeOnce.Do(func() {
+		didRun = true
 		w.control.Lock()
 		w.mu.Lock()
 		w.closed = true
@@ -197,9 +217,21 @@ func (w *Workspace) Close() error {
 			<-active.done
 		}
 		detach()
-		w.closeErr = errors.Join(w.retireErr, current.Close())
+		if retainOwner {
+			var closeErr error
+			retained, closeErr = current.CloseRetainingOwnership()
+			w.closeErr = errors.Join(w.retireErr, closeErr)
+		} else {
+			w.closeErr = errors.Join(w.retireErr, current.Close())
+		}
 	})
-	return w.closeErr
+	if !didRun {
+		if retainOwner {
+			return nil, ErrClosed
+		}
+		return nil, w.closeErr
+	}
+	return retained, w.closeErr
 }
 
 func (w *Workspace) selected() *durablesession.Session {
@@ -248,6 +280,21 @@ func (w *Workspace) release(op *operation) {
 // Prompt runs one text prompt on the selected session.
 func (w *Workspace) Prompt(ctx context.Context, text string) error {
 	return w.PromptMessage(ctx, agent.Message{Role: "user", Content: []agent.Block{{Type: "text", Text: text}}})
+}
+
+// PromptMessageWithKey runs a keyed user message turn on the selected session,
+// preserving all message content blocks and recording a durable TurnOutcome.
+func (w *Workspace) PromptMessageWithKey(ctx context.Context, turnKey string, message agent.Message) error {
+	return w.perform(ctx, func(ctx context.Context, current *durablesession.Session) error {
+		return current.PromptMessageWithKey(ctx, turnKey, message)
+	})
+}
+
+// RetryFailedTurn submits a durable retry attempt for a previously failed keyed turn.
+func (w *Workspace) RetryFailedTurn(ctx context.Context, baseTurnKey, nextAttemptKey string) error {
+	return w.perform(ctx, func(ctx context.Context, current *durablesession.Session) error {
+		return current.RetryFailedTurn(ctx, baseTurnKey, nextAttemptKey)
+	})
 }
 
 func (w *Workspace) PromptMessage(ctx context.Context, message agent.Message) error {

@@ -21,6 +21,7 @@ var (
 	ErrTaskCanceled     = errors.New("durable: task canceled")
 	ErrInvalidSleep     = errors.New("durable: invalid sleep")
 	ErrWaitCycle        = errors.New("durable: task wait cycle")
+	ErrOwnerLocked      = errors.New("durable: database owner lock is held")
 )
 
 // TaskID identifies a task in one database.

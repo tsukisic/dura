@@ -1,0 +1,374 @@
+package durable
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+)
+
+// OwnerHandle represents a process-exclusive advisory lock on a durable SQLite
+// database (.gopi-owner.lock). It can be inspected read-only via InspectRaw
+// before opening, and consumed at most once by OpenWithOwner.
+type OwnerHandle struct {
+	mu       sync.Mutex
+	path     string
+	absolute string
+	lockFile *os.File
+	consumed bool
+	closed   bool
+}
+
+// RawToolRecord is a read-only projection of a row in the durable tools table.
+type RawToolRecord struct {
+	TaskID       TaskID
+	Key          string
+	IntentID     string
+	Name         string
+	Arguments    json.RawMessage
+	ReplayPolicy ReplayPolicy
+	Status       ToolStatus
+	Result       json.RawMessage
+	Error        string
+	SnapshotRef  string
+}
+
+// RawInspection captures a read-only view of a locked durable database without
+// mutating SQLite or running resetRunningScope.
+type RawInspection struct {
+	Exists        bool
+	Uninitialized bool
+	SchemaVersion int
+	Tasks         []Task
+	LiveTasks     []Task
+	Tools         []RawToolRecord
+	Documents     map[string]Document
+}
+
+// Document returns the latest committed global document for key, if present.
+func (r RawInspection) Document(key string) (Document, bool) {
+	if len(r.Documents) == 0 {
+		return Document{}, false
+	}
+	doc, ok := r.Documents[key]
+	return doc, ok
+}
+
+// InFlightTools returns all tool records still in "intent" or "interrupted" state.
+func (r RawInspection) InFlightTools() []RawToolRecord {
+	var out []RawToolRecord
+	for _, t := range r.Tools {
+		if t.Status == ToolIntentStatus || t.Status == ToolInterrupted {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// AcquireOwnership acquires the exclusive non-blocking .gopi-owner.lock for the
+// canonical database path. If another process or handle holds the lock, it
+// returns an error wrapping ErrOwnerLocked (and syscall.EWOULDBLOCK/EAGAIN).
+func AcquireOwnership(path string) (*OwnerHandle, error) {
+	if path == "" || path == ":memory:" {
+		return nil, errors.New("durable: a database file path is required")
+	}
+	absolute, err := databasePath(path)
+	if err != nil {
+		return nil, err
+	}
+	// Keep scheduler ownership exclusive without blocking read-only WAL
+	// snapshots. Use a separate lock file because macOS SQLite byte-range
+	// locks conflict with a whole-file lock on the database itself.
+	owner, err := os.OpenFile(absolute+".gopi-owner.lock", os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	for {
+		err = syscall.Flock(int(owner.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			break
+		}
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			return nil, errors.Join(fmt.Errorf("lock durable database %s: %w: %w", path, ErrOwnerLocked, err), owner.Close())
+		}
+		return nil, errors.Join(fmt.Errorf("lock durable database %s: %w", path, err), owner.Close())
+	}
+	opened, statErr := owner.Stat()
+	current, pathErr := os.Stat(owner.Name())
+	if err := errors.Join(statErr, pathErr); err != nil {
+		return nil, errors.Join(err, owner.Close())
+	}
+	if !os.SameFile(opened, current) {
+		return nil, errors.Join(fmt.Errorf("durable database owner changed while opening %s: %w", path, ErrOwnerLocked), owner.Close())
+	}
+	return &OwnerHandle{
+		path:     path,
+		absolute: absolute,
+		lockFile: owner,
+	}, nil
+}
+
+// Path returns the originally requested database path.
+func (h *OwnerHandle) Path() string {
+	if h == nil {
+		return ""
+	}
+	return h.path
+}
+
+// CanonicalPath returns the canonicalized absolute database path.
+func (h *OwnerHandle) CanonicalPath() string {
+	if h == nil {
+		return ""
+	}
+	return h.absolute
+}
+
+// LockPath returns the path to the .gopi-owner.lock file.
+func (h *OwnerHandle) LockPath() string {
+	if h == nil || h.absolute == "" {
+		return ""
+	}
+	return h.absolute + ".gopi-owner.lock"
+}
+
+// Close releases the exclusive ownership lock if this handle has not been
+// consumed by OpenWithOwner or already closed. Safe to call multiple times.
+func (h *OwnerHandle) Close() error {
+	if h == nil {
+		return nil
+	}
+	h.mu.Lock()
+	if h.closed || h.consumed || h.lockFile == nil {
+		h.closed = true
+		h.mu.Unlock()
+		return nil
+	}
+	h.closed = true
+	f := h.lockFile
+	h.lockFile = nil
+	h.mu.Unlock()
+	return releaseOwner(f)
+}
+
+// InspectRaw opens the locked database strictly read-only (?mode=ro) and returns
+// a version-projected snapshot of tasks, tools, and global documents without
+// mutating SQLite or running resetRunningScope.
+func (h *OwnerHandle) InspectRaw(ctx context.Context) (insp RawInspection, err error) {
+	if h == nil {
+		return RawInspection{}, errors.New("durable: owner handle is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return RawInspection{}, ErrClosed
+	}
+	if h.consumed || h.lockFile == nil {
+		return RawInspection{}, errors.New("durable: owner handle already consumed")
+	}
+	if _, statErr := os.Stat(h.absolute); errors.Is(statErr, os.ErrNotExist) {
+		return RawInspection{Exists: false, Uninitialized: true}, nil
+	} else if statErr != nil {
+		return RawInspection{}, statErr
+	}
+
+	sqlitePath := filepath.ToSlash(h.absolute)
+	if !strings.HasPrefix(sqlitePath, "/") {
+		sqlitePath = "/" + sqlitePath
+	}
+	dsn := url.URL{Scheme: "file", Path: sqlitePath, RawQuery: "mode=ro&_pragma=busy_timeout%28200%29"}
+	db, err := sql.Open("sqlite", dsn.String())
+	if err != nil {
+		return RawInspection{}, err
+	}
+	defer func() { err = errors.Join(err, db.Close()) }()
+
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return RawInspection{}, err
+	}
+	defer tx.Rollback()
+
+	var version int
+	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return RawInspection{}, err
+	}
+	if version == 0 {
+		return RawInspection{Exists: true, Uninitialized: true, SchemaVersion: 0}, nil
+	}
+	if version < 1 || version > schemaVersion {
+		return RawInspection{}, fmt.Errorf("durable: unsupported schema version %d", version)
+	}
+
+	insp = RawInspection{
+		Exists:        true,
+		SchemaVersion: version,
+		Documents:     make(map[string]Document),
+	}
+
+	// Tasks (version-projected: v<5 skips background/restarts/abort_running).
+	tCols := taskColumns
+	switch {
+	case version == 1:
+		tCols = baseTaskColumns + ", 0, '', 0, 0"
+	case version < 5:
+		tCols = baseTaskColumns + ", cancel_requested, cancel_reason, 0, 0"
+	}
+	taskRows, err := tx.QueryContext(ctx, "SELECT "+tCols+" FROM tasks ORDER BY id")
+	if err != nil {
+		return RawInspection{}, err
+	}
+	for taskRows.Next() {
+		st, scanErr := scanTask(taskRows)
+		if scanErr != nil {
+			_ = taskRows.Close()
+			return RawInspection{}, scanErr
+		}
+		insp.Tasks = append(insp.Tasks, st.Task)
+		if !st.Task.Status.Terminal() {
+			insp.LiveTasks = append(insp.LiveTasks, st.Task)
+		}
+	}
+	if err := errors.Join(taskRows.Err(), taskRows.Close()); err != nil {
+		return RawInspection{}, err
+	}
+
+	// Tools (version-projected: v<7 skips tools.snapshot_ref).
+	toolQuery := `SELECT task_id, key, intent_id, name, arguments, replay, status, result, error, snapshot_ref
+		FROM tools ORDER BY task_id, key`
+	if version < 7 {
+		toolQuery = `SELECT task_id, key, intent_id, name, arguments, replay, status, result, error, ''
+			FROM tools ORDER BY task_id, key`
+	}
+	toolRows, err := tx.QueryContext(ctx, toolQuery)
+	if err != nil {
+		return RawInspection{}, err
+	}
+	for toolRows.Next() {
+		var rec RawToolRecord
+		var args, result []byte
+		if scanErr := toolRows.Scan(
+			&rec.TaskID, &rec.Key, &rec.IntentID, &rec.Name,
+			&args, &rec.ReplayPolicy, &rec.Status, &result, &rec.Error, &rec.SnapshotRef,
+		); scanErr != nil {
+			_ = toolRows.Close()
+			return RawInspection{}, scanErr
+		}
+		rec.Arguments = args
+		rec.Result = result
+		insp.Tools = append(insp.Tools, rec)
+	}
+	if err := errors.Join(toolRows.Err(), toolRows.Close()); err != nil {
+		return RawInspection{}, err
+	}
+
+	// Latest global documents (version-projected: v<=2 legacy flat documents table).
+	if version <= 2 {
+		docRows, err := tx.QueryContext(ctx, `
+			SELECT d.key, d.revision, d.version, d.value
+			FROM documents d
+			INNER JOIN (
+				SELECT key, MAX(revision) AS max_rev FROM documents GROUP BY key
+			) m ON d.key = m.key AND d.revision = m.max_rev`)
+		if err != nil {
+			return RawInspection{}, err
+		}
+		for docRows.Next() {
+			var doc Document
+			var val []byte
+			if scanErr := docRows.Scan(&doc.Key, &doc.Revision, &doc.Version, &val); scanErr != nil {
+				_ = docRows.Close()
+				return RawInspection{}, scanErr
+			}
+			doc.Value = val
+			doc.StoredVersion = doc.Version
+			insp.Documents[doc.Key] = doc
+		}
+		if err := errors.Join(docRows.Err(), docRows.Close()); err != nil {
+			return RawInspection{}, err
+		}
+	} else {
+		docRows, err := tx.QueryContext(ctx, `
+			SELECT r.id, r.key, r.created_at, d.revision, d.version, d.value, d.commit_seq
+			FROM document_records r
+			INNER JOIN documents d ON d.document_id = r.id
+			WHERE r.owner IS NULL AND r.retired_at IS NULL
+			  AND d.revision = (SELECT MAX(d2.revision) FROM documents d2 WHERE d2.document_id = r.id)`)
+		if err != nil {
+			return RawInspection{}, err
+		}
+		for docRows.Next() {
+			var doc Document
+			var val []byte
+			if scanErr := docRows.Scan(&doc.Record.ID, &doc.Key, &doc.Record.CreatedAt, &doc.Revision, &doc.Version, &val, &doc.Commit); scanErr != nil {
+				_ = docRows.Close()
+				return RawInspection{}, scanErr
+			}
+			doc.Value = val
+			doc.Record.Key = doc.Key
+			doc.StoredVersion = doc.Version
+			insp.Documents[doc.Key] = doc
+		}
+		if err := errors.Join(docRows.Err(), docRows.Close()); err != nil {
+			return RawInspection{}, err
+		}
+	}
+
+	return insp, nil
+}
+
+// OpenWithOwner opens the SQLite durable Runtime using a pre-acquired
+// OwnerHandle. The handle's mutex is held across the entire critical section
+// (validating !consumed && !closed, opening SQLite, initializing Runtime, and
+// transferring the lock FD). On open failure, owner is NOT consumed so the
+// caller can safely call owner.Close().
+func OpenWithOwner(owner *OwnerHandle, opts Options) (*Runtime, error) {
+	if owner == nil {
+		return nil, errors.New("durable: owner handle is required")
+	}
+	owner.mu.Lock()
+	defer owner.mu.Unlock()
+	if owner.closed {
+		return nil, ErrClosed
+	}
+	if owner.consumed || owner.lockFile == nil {
+		return nil, errors.New("durable: owner handle already consumed")
+	}
+	sqlitePath := filepath.ToSlash(owner.absolute)
+	if !strings.HasPrefix(sqlitePath, "/") {
+		sqlitePath = "/" + sqlitePath
+	}
+	dsn := url.URL{Scheme: "file", Path: sqlitePath}
+	query := dsn.Query()
+	query.Add("_pragma", "busy_timeout(200)")
+	query.Add("_pragma", "foreign_keys(ON)")
+	query.Add("_pragma", "synchronous(FULL)")
+	dsn.RawQuery = query.Encode()
+	db, err := sql.Open("sqlite", dsn.String())
+	if err != nil {
+		return nil, err
+	}
+	runtime, err := openRuntime(db, owner.path, "wal", opts)
+	if err != nil {
+		return nil, err
+	}
+	runtime.ownerLock = owner.lockFile
+	runtime.ownerPath = owner.path
+	runtime.ownerAbs = owner.absolute
+	owner.lockFile = nil
+	owner.consumed = true
+	return runtime, nil
+}

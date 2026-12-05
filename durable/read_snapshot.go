@@ -89,8 +89,10 @@ func snapshotDocumentReader(ctx context.Context, tx *sql.Tx, version int) func(D
 		var err error
 		if version <= 2 {
 			doc.Key = def.Key
+			var rawVal []byte
 			err = tx.QueryRowContext(ctx, `SELECT revision, version, value FROM documents
-				WHERE key = ? ORDER BY revision DESC LIMIT 1`, def.Key).Scan(&doc.Revision, &doc.Version, &doc.Value)
+				WHERE key = ? ORDER BY revision DESC LIMIT 1`, def.Key).Scan(&doc.Revision, &doc.Version, &rawVal)
+			doc.Value = rawVal
 			doc.StoredVersion = doc.Version
 			if errors.Is(err, sql.ErrNoRows) {
 				err = ErrNotFound

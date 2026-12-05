@@ -5,8 +5,10 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/tsukisic/gopi/agent"
@@ -19,6 +21,15 @@ import (
 func hashTurnPrompt(prompt string) string {
 	sum := sha256.Sum256([]byte(prompt))
 	return hex.EncodeToString(sum[:])
+}
+
+func hashTurnMessage(msg agent.Message) (string, error) {
+	raw, err := json.Marshal(msg)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 func turnStatusFromTask(task durable.Task) string {
@@ -49,19 +60,62 @@ func turnStatusFromTask(task durable.Task) string {
 // with a nil error; parked generations return durabletool.ErrSessionParked; context
 // cancellation or storage/admission failures return a non-nil error.
 func (s *Session) PromptWithKey(ctx context.Context, turnKey string, prompt string) (outcome TurnOutcome, retErr error) {
+	outcome, _, err := s.promptKeyedMessage(ctx, turnKey, textMessage("user", prompt), hashTurnPrompt(prompt))
+	return outcome, err
+}
+
+// PromptMessageWithKey atomically admits or resumes a keyed user turn while
+// preserving all agent.Message content blocks (text, images, etc.) and
+// recording an auditable TurnOutcome in persistedState.Turns.
+// Unlike PromptWithKey, failed or canceled outcomes return a non-nil error so
+// supervised ACP and queue callers observe provider/cancellation failures.
+func (s *Session) PromptMessageWithKey(ctx context.Context, turnKey string, msg agent.Message) error {
+	if err := validatePrompt(msg); err != nil {
+		return err
+	}
+	cloned := transcript.CloneMessage(msg)
+	inputHash, err := hashTurnMessage(cloned)
+	if err != nil {
+		return err
+	}
+	outcome, driveErr, err := s.promptKeyedMessage(ctx, turnKey, cloned, inputHash)
+	if err != nil {
+		return err
+	}
+	switch outcome.Status {
+	case "completed":
+		return nil
+	case "canceled":
+		if driveErr != nil {
+			return driveErr
+		}
+		return context.Canceled
+	case "failed":
+		if driveErr != nil {
+			return driveErr
+		}
+		if outcome.Error != "" {
+			return errors.New(outcome.Error)
+		}
+		return fmt.Errorf("durable turn %q failed", turnKey)
+	default:
+		return driveErr
+	}
+}
+
+func (s *Session) promptKeyedMessage(ctx context.Context, turnKey string, message agent.Message, inputHash string) (outcome TurnOutcome, driveErr error, retErr error) {
 	turnKey = strings.TrimSpace(turnKey)
 	if turnKey == "" {
-		return TurnOutcome{}, errors.New("durable session requires a non-empty turn key")
+		return TurnOutcome{}, nil, errors.New("durable session requires a non-empty turn key")
 	}
-	message := textMessage("user", prompt)
 	if err := validatePrompt(message); err != nil {
-		return TurnOutcome{}, err
+		return TurnOutcome{}, nil, err
 	}
-	inputHash := hashTurnPrompt(prompt)
+	message = transcript.CloneMessage(message)
 
 	op, _, err := s.begin(ctx, false)
 	if err != nil {
-		return TurnOutcome{}, err
+		return TurnOutcome{}, nil, err
 	}
 	var end agent.Event
 	defer func() {
@@ -69,7 +123,7 @@ func (s *Session) PromptWithKey(ctx context.Context, turnKey string, prompt stri
 	}()
 
 	if err := s.ensureSessionStartHook(op.ctx); err != nil {
-		return TurnOutcome{}, err
+		return TurnOutcome{}, nil, err
 	}
 
 	var (
@@ -217,7 +271,7 @@ func (s *Session) PromptWithKey(ctx context.Context, turnKey string, prompt stri
 		return nil
 	})
 	if txErr != nil {
-		return TurnOutcome{}, txErr
+		return TurnOutcome{}, nil, txErr
 	}
 
 	if existingOutcome != nil {
@@ -226,7 +280,7 @@ func (s *Session) PromptWithKey(ctx context.Context, turnKey string, prompt stri
 			s.pending = 0
 		}
 		s.mu.Unlock()
-		return *existingOutcome, nil
+		return *existingOutcome, nil, nil
 	}
 
 	s.mu.Lock()
@@ -255,22 +309,22 @@ func (s *Session) PromptWithKey(ctx context.Context, turnKey string, prompt stri
 		s.publishMessage(entry, entry.Message != nil && entry.Message.Role == "user")
 	}
 
-	driveErr := s.drive(op, admittedID)
+	driveErr = s.drive(op, admittedID)
 	if errors.Is(driveErr, durabletool.ErrSessionParked) {
 		return TurnOutcome{
 			GenerationID: admittedID,
 			UserEntryID:  userEntryID,
 			Status:       "parked",
-		}, driveErr
+		}, driveErr, driveErr
 	}
 	if op.life.Err() != nil {
-		return TurnOutcome{}, driveErr
+		return TurnOutcome{}, driveErr, driveErr
 	}
 
 	// Read back the committed terminal TurnRecord from SQLite.
 	state, readErr := s.readTaskState(op.life)
 	if readErr != nil {
-		return TurnOutcome{}, errors.Join(driveErr, readErr)
+		return TurnOutcome{}, driveErr, errors.Join(driveErr, readErr)
 	}
 	rec, ok := state.Turns[turnKey]
 	if ok && isTerminalTurnStatus(rec.Status) {
@@ -280,16 +334,354 @@ func (s *Session) PromptWithKey(ctx context.Context, turnKey string, prompt stri
 			Status:       rec.Status,
 			Summary:      rec.Summary,
 			Error:        rec.Error,
-		}, nil
+		}, driveErr, nil
 	}
 	if driveErr != nil {
-		return TurnOutcome{}, driveErr
+		return TurnOutcome{}, driveErr, driveErr
 	}
 	return TurnOutcome{
 		GenerationID: admittedID,
 		UserEntryID:  userEntryID,
 		Status:       "completed",
-	}, nil
+	}, nil, nil
+}
+
+// RetryFailedTurn preserves the original failed turn record and any committed
+// tool receipts while submitting a real next generation attempt under
+// nextAttemptKey against the preserved original user message in the transcript.
+func (s *Session) RetryFailedTurn(ctx context.Context, baseTurnKey, nextAttemptKey string) (retErr error) {
+	baseTurnKey = strings.TrimSpace(baseTurnKey)
+	nextAttemptKey = strings.TrimSpace(nextAttemptKey)
+	if baseTurnKey == "" || nextAttemptKey == "" {
+		return errors.New("durable session retry requires non-empty baseTurnKey and nextAttemptKey")
+	}
+	if baseTurnKey == nextAttemptKey {
+		return fmt.Errorf("%w: nextAttemptKey must differ from baseTurnKey %q", durable.ErrConflict, baseTurnKey)
+	}
+
+	op, _, err := s.begin(ctx, false)
+	if err != nil {
+		return err
+	}
+	var end agent.Event
+	defer func() {
+		retErr = s.endOperation(op, end, retErr)
+	}()
+
+	if err := s.ensureSessionStartHook(op.ctx); err != nil {
+		return err
+	}
+
+	var (
+		admittedID      durable.TaskID
+		existingOutcome *TurnOutcome
+		newEntries      []transcript.Entry
+		placements      []compactionPlacement
+		traceID         string
+		sessionID       string
+	)
+
+	s.mu.Lock()
+	request, candidatePin := s.buildRequestWithID(nextAttemptKey + ":req:0")
+	s.mu.Unlock()
+
+	incomplete := incompleteToolResults(s.Messages())
+
+	txErr := s.rt.Transaction(op.ctx, func(tx *durable.Tx) error {
+		state, err := readState(tx)
+		if err != nil {
+			return err
+		}
+		baseRec, ok := state.Turns[baseTurnKey]
+		if !ok {
+			return fmt.Errorf("%w: base turn %q", durable.ErrNotFound, baseTurnKey)
+		}
+
+		// Idempotent replay of an already-admitted retry attempt.
+		if nextRec, exists := state.Turns[nextAttemptKey]; exists {
+			if nextRec.InputHash != baseRec.InputHash {
+				return fmt.Errorf("%w: retry key %q input mismatch", durable.ErrConflict, nextAttemptKey)
+			}
+			if isTerminalTurnStatus(nextRec.Status) {
+				out := TurnOutcome{
+					GenerationID: nextRec.GenerationID,
+					UserEntryID:  nextRec.UserEntryID,
+					Status:       nextRec.Status,
+					Summary:      nextRec.Summary,
+					Error:        nextRec.Error,
+				}
+				existingOutcome = &out
+				return nil
+			}
+			task, err := tx.GetTask(nextRec.GenerationID)
+			if err != nil {
+				return err
+			}
+			if task.Status.Terminal() {
+				status := turnStatusFromTask(task)
+				if err := recordTurnOutcome(tx, &state, nextRec.GenerationID, status, task.Error); err != nil {
+					return err
+				}
+				updated := state.Turns[nextAttemptKey]
+				if state.Active == nextRec.GenerationID {
+					state = state.idle()
+				}
+				if err := tx.PutDocument(stateDocument, state); err != nil {
+					return err
+				}
+				out := TurnOutcome{
+					GenerationID: updated.GenerationID,
+					UserEntryID:  updated.UserEntryID,
+					Status:       updated.Status,
+					Summary:      updated.Summary,
+					Error:        updated.Error,
+				}
+				existingOutcome = &out
+				return nil
+			}
+			if state.Active != 0 && state.Active != nextRec.GenerationID {
+				return sdk.ErrBusy
+			}
+			if state.Active == 0 {
+				state.Active = nextRec.GenerationID
+				if err := tx.PutDocument(stateDocument, state); err != nil {
+					return err
+				}
+			}
+			admittedID = nextRec.GenerationID
+			traceID = state.TraceID
+			return nil
+		}
+
+		if state.Active != 0 {
+			return sdk.ErrBusy
+		}
+		if baseRec.Status != "failed" {
+			return fmt.Errorf("durable session: base turn %q is in status %q, not failed", baseTurnKey, baseRec.Status)
+		}
+
+		// Verify the original user message entry exists in the transcript.
+		foundUser := false
+		for i := state.Count; i >= 1; i-- {
+			entry, err := readMessageEntry(tx.Document, i)
+			if err != nil {
+				return err
+			}
+			if entry.ID == baseRec.UserEntryID && entry.Message != nil && entry.Message.Role == "user" {
+				foundUser = true
+				break
+			}
+		}
+		if !foundUser {
+			return fmt.Errorf("durable session: original user entry %q for turn %q not found", baseRec.UserEntryID, baseTurnKey)
+		}
+
+		placements, err = s.placeCompactionWrites(op.ctx, tx, &state, nil)
+		if err != nil {
+			return err
+		}
+		id, err := tx.Submit(durable.Submission{
+			Key:     nextAttemptKey,
+			Kind:    generationKind,
+			Version: schemaVersion,
+			Input:   generationStart{Request: request},
+		})
+		if err != nil {
+			return err
+		}
+		state.Active = id
+		if reqTrace := agent.IdentityFromContext(ctx).TraceID; reqTrace != "" {
+			state.TraceID = reqTrace
+		} else if state.TraceID == "" {
+			state.TraceID = rand.Text()
+		}
+		if state.SessionID == "" {
+			state.SessionID = rand.Text()
+		}
+		traceID = state.TraceID
+		sessionID = state.SessionID
+
+		// Only close incomplete tool calls if any; NEVER append a duplicate user entry.
+		for i := range incomplete {
+			if err := appendEntry(tx, &state, &incomplete[i]); err != nil {
+				return err
+			}
+		}
+		state.Turns[nextAttemptKey] = TurnRecord{
+			GenerationID: id,
+			UserEntryID:  baseRec.UserEntryID,
+			InputHash:    baseRec.InputHash,
+			Status:       "running",
+		}
+		if err := tx.PutDocument(stateDocument, state); err != nil {
+			return err
+		}
+		admittedID = id
+		newEntries = incomplete
+		return nil
+	})
+	if txErr != nil {
+		return txErr
+	}
+
+	if existingOutcome != nil {
+		s.mu.Lock()
+		if s.pending == existingOutcome.GenerationID {
+			s.pending = 0
+		}
+		s.mu.Unlock()
+		switch existingOutcome.Status {
+		case "completed":
+			return nil
+		case "canceled":
+			return context.Canceled
+		default:
+			if existingOutcome.Error != "" {
+				return errors.New(existingOutcome.Error)
+			}
+			return fmt.Errorf("durable retry %q failed", nextAttemptKey)
+		}
+	}
+
+	s.mu.Lock()
+	if s.pin != nil {
+		close(s.pin.done)
+	}
+	s.pin = candidatePin
+	s.pending = admittedID
+	if traceID != "" {
+		s.traceID = traceID
+	}
+	if sessionID != "" {
+		s.sessionID = sessionID
+	}
+	s.mu.Unlock()
+
+	s.publishCompactionPlacements(placements)
+	end.Type = agent.EventAgentEnd
+	s.emit(agent.Event{Type: agent.EventAgentStart})
+	for _, entry := range newEntries {
+		s.publishMessage(entry, false)
+	}
+
+	driveErr := s.drive(op, admittedID)
+	if driveErr != nil {
+		return driveErr
+	}
+	if op.life.Err() != nil {
+		return op.life.Err()
+	}
+	state, readErr := s.readTaskState(op.life)
+	if readErr != nil {
+		return readErr
+	}
+	if rec, ok := state.Turns[nextAttemptKey]; ok {
+		switch rec.Status {
+		case "completed":
+			return nil
+		case "canceled":
+			return context.Canceled
+		case "failed":
+			if rec.Error != "" {
+				return errors.New(rec.Error)
+			}
+			return fmt.Errorf("durable retry %q failed", nextAttemptKey)
+		}
+	}
+	return nil
+}
+
+// ConversationSummary is a read-only decoded view of the persisted
+// gopi.conversation document extracted from a durable.RawInspection.
+type ConversationSummary struct {
+	Active    durable.TaskID
+	SessionID string
+	TraceID   string
+	NextModel string
+	Count     int
+	Head      string
+	Aborted   bool
+	Turns     map[string]TurnRecord
+}
+
+// ParseRawConversation decodes gopi.conversation from a durable.RawInspection
+// without opening SQLite again.
+func ParseRawConversation(raw durable.RawInspection) (ConversationSummary, error) {
+	doc, ok := raw.Document(stateDocument.Key)
+	if !ok {
+		return ConversationSummary{}, nil
+	}
+	var state persistedState
+	if err := json.Unmarshal(doc.Value, &state); err != nil {
+		return ConversationSummary{}, err
+	}
+	summary := ConversationSummary{
+		Active:    state.Active,
+		SessionID: state.SessionID,
+		TraceID:   state.TraceID,
+		NextModel: state.NextModel,
+		Count:     state.Count,
+		Head:      state.head(),
+		Aborted:   state.Aborted,
+	}
+	if len(state.Turns) > 0 {
+		summary.Turns = make(map[string]TurnRecord, len(state.Turns))
+		for k, v := range state.Turns {
+			summary.Turns[k] = v
+		}
+	}
+	return summary, nil
+}
+
+// ReadSavedModelFromRaw extracts the authoritative model selector from a
+// durable.RawInspection (NextModel -> active branch model -> pending task model).
+func ReadSavedModelFromRaw(raw durable.RawInspection) string {
+	conv, err := ParseRawConversation(raw)
+	if err != nil {
+		return ""
+	}
+	if strings.TrimSpace(conv.NextModel) != "" {
+		return strings.TrimSpace(conv.NextModel)
+	}
+	if conv.Count > 0 {
+		entries := make([]transcript.Entry, 0, conv.Count)
+		var prev string
+		valid := true
+		for i := 1; i <= conv.Count; i++ {
+			doc, ok := raw.Document("gopi.conversation.message/" + strconv.Itoa(i))
+			if !ok {
+				valid = false
+				break
+			}
+			var entry transcript.Entry
+			if err := json.Unmarshal(doc.Value, &entry); err != nil {
+				valid = false
+				break
+			}
+			if entry.Type == "" && entry.ID == "" && entry.Message != nil {
+				entry.ID = strconv.Itoa(i)
+				entry.Type = transcript.EntryMessage
+				entry.ParentID = prev
+			}
+			entries = append(entries, entry)
+			prev = entry.ID
+		}
+		if valid {
+			if m := strings.TrimSpace(transcript.BranchModel(entries, conv.Head)); m != "" {
+				return m
+			}
+		}
+	}
+	if conv.Active != 0 {
+		for _, t := range raw.Tasks {
+			if t.ID == conv.Active {
+				if m, err := pendingTaskModel(t); err == nil && strings.TrimSpace(m) != "" {
+					return strings.TrimSpace(m)
+				}
+			}
+		}
+	}
+	return ""
 }
 
 // SessionSnapshot is a lock-free read-only WAL snapshot of a persisted durable session.

@@ -1,0 +1,379 @@
+package daemon
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/gopi/durable"
+	"github.com/tsukisic/gopi/durablesession"
+)
+
+// ParseSchedule validates and computes the next run time strictly after from
+// for "@every <duration>" or "@daily HH:MM" schedules.
+func ParseSchedule(schedule string, from time.Time) (time.Time, error) {
+	s := strings.TrimSpace(schedule)
+	switch {
+	case strings.HasPrefix(s, "@every "):
+		rawDur := strings.TrimSpace(strings.TrimPrefix(s, "@every "))
+		dur, err := time.ParseDuration(rawDur)
+		if err != nil || dur <= 0 {
+			return time.Time{}, fmt.Errorf("invalid @every duration %q", rawDur)
+		}
+		return from.UTC().Add(dur), nil
+
+	case strings.HasPrefix(s, "@daily "):
+		rawHM := strings.TrimSpace(strings.TrimPrefix(s, "@daily "))
+		useUTC := strings.HasSuffix(rawHM, "Z")
+		rawHM = strings.TrimSuffix(rawHM, "Z")
+		parts := strings.Split(rawHM, ":")
+		if len(parts) != 2 {
+			return time.Time{}, fmt.Errorf("invalid @daily time %q (expected HH:MM)", rawHM)
+		}
+		hour, err1 := strconv.Atoi(parts[0])
+		minute, err2 := strconv.Atoi(parts[1])
+		if err1 != nil || err2 != nil || hour < 0 || hour > 23 || minute < 0 || minute > 59 {
+			return time.Time{}, fmt.Errorf("invalid @daily time %q (expected 00:00..23:59)", rawHM)
+		}
+		loc := time.Local
+		if useUTC {
+			loc = time.UTC
+		}
+		base := from.In(loc)
+		cand := time.Date(base.Year(), base.Month(), base.Day(), hour, minute, 0, 0, loc)
+		if !cand.After(base) {
+			cand = cand.AddDate(0, 0, 1)
+		}
+		return cand.UTC(), nil
+
+	default:
+		return time.Time{}, fmt.Errorf("unsupported schedule %q (use '@every <dur>' or '@daily HH:MM')", schedule)
+	}
+}
+
+func (d *Daemon) deriveQueuePaths(eventID, cwd string) (sessionID, sessionDB, journalDir string) {
+	sum := sha256.Sum256([]byte(eventID))
+	sessionID = "q-" + hex.EncodeToString(sum[:8])
+	sessRoot := filepath.Join(d.cfg.DataDir, "queue-sessions")
+	journalRoot := filepath.Join(d.cfg.DataDir, "queue-journals")
+	sessionDB = filepath.Join(sessRoot, sessionID+".sqlite")
+	journalDir = filepath.Join(journalRoot, sessionID)
+	return sessionID, sessionDB, journalDir
+}
+
+func (d *Daemon) runSchedulerLoop(ctx context.Context) {
+	// Immediate startup tick for 4-state reconciliation of running events.
+	d.TickScheduler(ctx)
+
+	tick := d.cfg.TickInterval
+	if tick <= 0 {
+		tick = time.Second
+	}
+	timer := time.NewTicker(tick)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			d.TickScheduler(ctx)
+		}
+	}
+}
+
+// TickScheduler runs one deterministic pass of:
+//  1. Single-tx scheduled_jobs timer advancement -> event_queue
+//  2. 4-state reconciliation for running events without a live worker
+//  3. Per-cwd serialized claim of queued events
+func (d *Daemon) TickScheduler(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	if n, err := d.store.AdvanceDueJobs(ctx, time.Now().UTC(), ParseSchedule); err != nil {
+		d.store.RecordEvent(ctx, "scheduler", "advance_error", "", "AdvanceDueJobs failed", err.Error(), nil)
+	} else if n > 0 {
+		d.store.RecordEvent(ctx, "scheduler", "jobs_enqueued", "", fmt.Sprintf("enqueued %d due job event(s)", n), "", map[string]any{"count": n})
+	}
+
+	// Reconcile all running events without a live in-process worker.
+	running, err := d.store.ListQueueEvents(ctx, QueueStatusRunning)
+	if err != nil {
+		d.store.RecordEvent(ctx, "scheduler", "list_running_error", "", "ListQueueEvents(running) failed", err.Error(), nil)
+		return
+	}
+	for _, ev := range running {
+		if ctx.Err() != nil {
+			return
+		}
+		d.reconcileRunningEvent(ctx, ev)
+	}
+
+	// Claim queued events (per-cwd serialized).
+	for ctx.Err() == nil {
+		ev, claimed, err := d.store.ClaimNextQueuedEvent(ctx, d.deriveQueuePaths)
+		if err != nil {
+			d.store.RecordEvent(ctx, "scheduler", "claim_error", "", "ClaimNextQueuedEvent failed", err.Error(), nil)
+			break
+		}
+		if !claimed {
+			break
+		}
+		d.store.RecordEvent(ctx, "scheduler", "event_claimed", ev.SessionID, "claimed queued event", "", map[string]any{
+			"eventId":  ev.ID,
+			"cwd":      ev.CWD,
+			"execMode": ev.ExecMode,
+		})
+		if d.cfg.TestHooks.AfterQueueClaimBeforeDBCreate != nil {
+			if hookErr := d.cfg.TestHooks.AfterQueueClaimBeforeDBCreate(ev); hookErr != nil {
+				d.store.RecordEvent(ctx, "scheduler", "test_hook_abort", ev.SessionID, "aborted after queue claim before DB create", hookErr.Error(), nil)
+				return
+			}
+		}
+		d.launchQueueEventWorker(ctx, ev)
+	}
+}
+
+func (d *Daemon) launchQueueEventWorker(ctx context.Context, ev QueueEvent) {
+	if !d.claimQueueEventWorker(ev.ID) {
+		return
+	}
+	d.wg.Add(1)
+	go func() {
+		defer d.wg.Done()
+		defer d.releaseQueueEventWorker(ev.ID)
+		d.executeQueueEvent(ctx, ev)
+	}()
+}
+
+// reconcileRunningEvent performs the 4-state reconciliation on
+// (supervised_runs.state, active_attempt_key) for running queue events without
+// a live in-process worker:
+//
+//	① DB absent -> create DB, register supervised_runs, submit PromptMessageWithKey
+//	② DB exists, unsubmitted -> ensure registered, submit PromptMessageWithKey
+//	③ supervised_runs.state is active or backoff -> do NOT prematurely settle; let Supervisor finish/retry
+//	④ supervised_runs.state is terminal -> settle event_queue ONCE
+func (d *Daemon) reconcileRunningEvent(ctx context.Context, ev QueueEvent) {
+	if d.isQueueEventWorkerActive(ev.ID) {
+		return
+	}
+
+	run, hasRun, err := d.store.GetSupervisedRun(ctx, ev.SessionID)
+	if err != nil {
+		return
+	}
+
+	// State ④: supervised_runs reached a terminal state -> settle event_queue ONCE.
+	if hasRun && IsTerminalRunState(run.State) {
+		summary := d.readEventTurnSummary(ctx, ev.SessionDB, run.ActiveAttemptKey, ev.ID)
+		if settled, sErr := d.store.SettleQueueEvent(ctx, ev.ID, run.State, summary, run.LastError); sErr == nil && settled {
+			d.store.RecordEvent(ctx, "scheduler", "event_settled", ev.SessionID, "settled queue event from terminal supervised_run", run.LastError, map[string]any{
+				"eventId": ev.ID,
+				"status":  run.State,
+			})
+		}
+		return
+	}
+
+	// State ①: session_db absent on disk -> launch worker to create DB, register, and submit.
+	if _, statErr := os.Stat(ev.SessionDB); errors.Is(statErr, os.ErrNotExist) {
+		d.launchQueueEventWorker(ctx, ev)
+		return
+	}
+
+	// DB exists on disk. Check whether turn ev.ID has been submitted yet.
+	if hasRun && (run.State == RunStateActive || run.State == RunStateBackoff) {
+		// Check whether ev.ID is already recorded in session_db's Turns map.
+		submitted := d.isTurnSubmitted(ctx, ev.SessionDB, ev.ID)
+		if submitted {
+			// State ③: already submitted and currently active or in backoff -> NEVER
+			// prematurely settle event_queue; Supervisor owns Resume/RetryFailedTurn!
+			return
+		}
+		// State ②: DB exists on disk, turn not yet submitted -> launch worker to submit.
+		d.launchQueueEventWorker(ctx, ev)
+		return
+	}
+
+	// State ② fallback: DB exists on disk but supervised_runs was not registered yet.
+	d.launchQueueEventWorker(ctx, ev)
+}
+
+func (d *Daemon) isTurnSubmitted(ctx context.Context, sessionDB, turnKey string) bool {
+	snap, err := durablesession.InspectSnapshot(ctx, sessionDB)
+	if err != nil {
+		return false
+	}
+	if _, ok := snap.Turns[turnKey]; ok {
+		return true
+	}
+	return snap.ActiveTaskID != 0
+}
+
+func (d *Daemon) readEventTurnSummary(ctx context.Context, sessionDB, attemptKey, baseKey string) string {
+	snap, err := durablesession.InspectSnapshot(ctx, sessionDB)
+	if err != nil {
+		return ""
+	}
+	if attemptKey != "" {
+		if rec, ok := snap.Turns[attemptKey]; ok && rec.Summary != "" {
+			return rec.Summary
+		}
+	}
+	if baseKey != "" {
+		if rec, ok := snap.Turns[baseKey]; ok && rec.Summary != "" {
+			return rec.Summary
+		}
+	}
+	return ""
+}
+
+func (d *Daemon) executeQueueEvent(ctx context.Context, ev QueueEvent) {
+	if !d.claimBackgroundWorker(ev.SessionID) {
+		return
+	}
+	defer d.releaseBackgroundWorker(ev.SessionID)
+
+	if err := os.MkdirAll(filepath.Dir(ev.SessionDB), 0o700); err != nil {
+		d.store.RecordEvent(ctx, "scheduler", "mkdir_error", ev.SessionID, "failed to create queue session dir", err.Error(), nil)
+		return
+	}
+
+	owner, err := durable.AcquireOwnership(ev.SessionDB)
+	if err != nil {
+		d.store.RecordEvent(ctx, "scheduler", "lock_error", ev.SessionID, "failed to acquire queue session owner lock", err.Error(), nil)
+		return
+	}
+	closeOwner := func() {
+		if owner != nil {
+			_ = owner.Close()
+			owner = nil
+		}
+	}
+	defer closeOwner()
+
+	raw, err := owner.InspectRaw(ctx)
+	if err != nil {
+		d.store.RecordEvent(ctx, "scheduler", "inspect_error", ev.SessionID, "InspectRaw failed for queue event", err.Error(), nil)
+		return
+	}
+
+	run, hasRun, _ := d.store.GetSupervisedRun(ctx, ev.SessionID)
+	var ackIntents map[string]bool
+	if hasRun {
+		ackIntents = run.AcknowledgedIntentSet()
+	}
+	if raw.Exists && !raw.Uninitialized {
+		verdict := CheckRecoverySafety(ctx, SafetyCheckInput{
+			SessionDB:           ev.SessionDB,
+			JournalDir:          ev.JournalDir,
+			Raw:                 raw,
+			AcknowledgedIntents: ackIntents,
+		})
+		if !verdict.Safe {
+			closeOwner()
+			if !hasRun {
+				_ = d.store.UpsertSupervisedRun(ctx, SupervisedRun{
+					SessionID:        ev.SessionID,
+					SessionDB:        ev.SessionDB,
+					JournalDir:       ev.JournalDir,
+					CWD:              ev.CWD,
+					Source:           "queue",
+					State:            RunStateActive,
+					ActiveExecMode:   ev.ExecMode,
+					BaseTurnKey:      ev.ID,
+					ActiveAttemptKey: ev.ID,
+				})
+			}
+			_, _, _ = d.store.TransitionNeedsAttentionWithOutbox(
+				ctx, ev.SessionID, "scheduler", verdict.Reason,
+				fmt.Sprintf("Queued task %s needs attention (%s)", ev.ID, verdict.Reason),
+				verdict.Details, "",
+				map[string]any{"eventId": ev.ID, "sessionId": ev.SessionID, "reason": verdict.Reason, "blockingIntents": verdict.BlockingIntents},
+				verdict.Details,
+			)
+			_ = d.FlushOutbox(ctx)
+			_, _ = d.store.SettleQueueEvent(ctx, ev.ID, QueueStatusNeedsAttention, "", verdict.Details)
+			return
+		}
+	}
+
+	execMode := strings.TrimSpace(ev.ExecMode)
+	if execMode == "" {
+		execMode = "sandbox"
+	}
+	model := strings.TrimSpace(ev.Model)
+	if model == "" {
+		model = d.cfg.Model
+	}
+
+	sess, err := d.factory.OpenSession(ctx, SessionOpenParams{
+		SessionID:           ev.SessionID,
+		SessionDB:           ev.SessionDB,
+		JournalDir:          ev.JournalDir,
+		CWD:                 ev.CWD,
+		ExecMode:            execMode,
+		SandboxImage:        ev.SandboxImage,
+		Model:               model,
+		Owner:               owner,
+		AcknowledgedIntents: ackIntents,
+	})
+	if err != nil {
+		d.store.RecordEvent(ctx, "scheduler", "open_error", ev.SessionID, "failed to open queue session", err.Error(), nil)
+		// If sandbox/policy failed permanently at open, fail & settle queue event cleanly.
+		_, _ = d.store.SettleQueueEvent(ctx, ev.ID, QueueStatusFailed, "", err.Error())
+		return
+	}
+	owner = nil // consumed by sess
+
+	// Register supervised_runs ONLY AFTER session_db actually exists on disk!
+	if err := d.store.UpsertSupervisedRun(ctx, SupervisedRun{
+		SessionID:               ev.SessionID,
+		SessionDB:               ev.SessionDB,
+		JournalDir:              ev.JournalDir,
+		CWD:                     ev.CWD,
+		Source:                  "queue",
+		State:                   RunStateActive,
+		Model:                   sess.Model(),
+		ActiveExecMode:          sess.ExecMode(),
+		ActiveSandboxPolicyJSON: sess.SandboxPolicyJSON(),
+		ActiveSandboxImageRef:   sess.SandboxImageRef(),
+		BaseTurnKey:             ev.ID,
+		ActiveAttemptKey:        ev.ID,
+	}); err != nil {
+		_ = sess.Close()
+		return
+	}
+
+	msg := agent.Message{
+		Role:    "user",
+		Content: []agent.Block{{Type: "text", Text: ev.Prompt}},
+	}
+	promptErr := sess.PromptMessageWithKey(ctx, ev.ID, msg)
+	_ = sess.Close()
+
+	if d.cfg.TestHooks.AfterPromptSubmitBeforeQueueUpdate != nil {
+		if hookErr := d.cfg.TestHooks.AfterPromptSubmitBeforeQueueUpdate(ev); hookErr != nil {
+			d.store.RecordEvent(ctx, "scheduler", "test_hook_abort", ev.SessionID, "aborted after PromptMessageWithKey before queue update", hookErr.Error(), nil)
+			return
+		}
+	}
+
+	d.handleTurnResult(ctx, ev.SessionID, ev.ID, promptErr)
+
+	// Only settle event_queue if supervised_runs entered a terminal state!
+	// If it entered 'backoff' (State ③), leave event_queue in 'running' so Supervisor retries!
+	updatedRun, ok, err := d.store.GetSupervisedRun(ctx, ev.SessionID)
+	if err == nil && ok && IsTerminalRunState(updatedRun.State) {
+		summary := d.readEventTurnSummary(ctx, ev.SessionDB, updatedRun.ActiveAttemptKey, ev.ID)
+		_, _ = d.store.SettleQueueEvent(ctx, ev.ID, updatedRun.State, summary, updatedRun.LastError)
+	}
+}
