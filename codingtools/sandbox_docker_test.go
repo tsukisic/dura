@@ -463,3 +463,77 @@ func TestDockerInFlightOrphanCleanupProtection(t *testing.T) {
 		t.Fatalf("expected stale-same-inst and dead-other-pid to be reaped, got %v", reaped)
 	}
 }
+
+func TestDockerWorkspaceWriteEmptyRepoAndReadableRoots(t *testing.T) {
+	emptyRepo := t.TempDir()
+	canonRepo, err := filepath.EvalSymlinks(emptyRepo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extraDir := t.TempDir()
+	canonExtra, err := filepath.EvalSymlinks(extraDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Fresh empty repo (missing .env, .gopi, .git/hooks) succeeds under WorkspaceWriteSandboxPolicy
+	//    without creating host files, and mounts ReadableRoots read-only.
+	policy := WorkspaceWriteSandboxPolicy(canonRepo, true, []string{canonExtra})
+	policy.DockerImageRef = "sha256:deadbeef"
+	norm, err := NormalizeSandboxPolicy(policy)
+	if err != nil {
+		t.Fatalf("NormalizeSandboxPolicy: %v", err)
+	}
+	args, err := buildDockerRunArgs(norm, "dura-sbx-empty-0", "inst1", "sess1", 100, os.Lstat)
+	if err != nil {
+		t.Fatalf("empty-repo WorkspaceWriteSandboxPolicy buildDockerRunArgs failed: %v", err)
+	}
+	joined := strings.Join(args, " ")
+	if strings.Contains(joined, "--network=none") {
+		t.Fatalf("AllowNetwork:true must not emit --network=none: %s", joined)
+	}
+	if !strings.Contains(joined, "-v "+canonExtra+":"+canonExtra+":ro") {
+		t.Fatalf("expected -v %s:%s:ro for ReadableRoots, got: %s", canonExtra, canonExtra, joined)
+	}
+	for _, rel := range []string{".env", ".gopi", filepath.Join(".git", "hooks")} {
+		if _, statErr := os.Lstat(filepath.Join(canonRepo, rel)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("Docker build args must never create host placeholder %q, statErr=%v", rel, statErr)
+		}
+	}
+
+	// 2. Existing OptionalDenyWrite (.env) is mounted :ro.
+	envFile := filepath.Join(canonRepo, ".env")
+	if err := os.WriteFile(envFile, []byte("K=V\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args2, err := buildDockerRunArgs(norm, "dura-sbx-empty-1", "inst1", "sess1", 100, os.Lstat)
+	if err != nil {
+		t.Fatalf("buildDockerRunArgs with .env: %v", err)
+	}
+	if !strings.Contains(strings.Join(args2, " "), "-v "+envFile+":/workspace/.env:ro") {
+		t.Fatalf("expected existing OptionalDenyWrite .env to mount :ro: %v", args2)
+	}
+
+	// 3. Explicit missing DenyWrite and missing ProtectedPaths STILL fail closed!
+	strictExplicit := WorkspaceWriteSandboxPolicy(canonRepo, false, nil)
+	strictExplicit.DockerImageRef = "sha256:deadbeef"
+	strictExplicit.DenyWrite = []string{filepath.Join(canonRepo, "explicit.lock")}
+	normExp, err := NormalizeSandboxPolicy(strictExplicit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := buildDockerRunArgs(normExp, "dura-sbx-exp-0", "inst1", "sess1", 100, os.Lstat); !errors.Is(err, ErrSandboxPolicyUnenforceable) {
+		t.Fatalf("missing explicit DenyWrite in Docker must fail closed, got %v", err)
+	}
+
+	strictProt := WorkspaceWriteSandboxPolicy(canonRepo, false, nil)
+	strictProt.DockerImageRef = "sha256:deadbeef"
+	strictProt.ProtectedPaths = []string{filepath.Join(canonRepo, "missing.sqlite")}
+	normProt, err := NormalizeSandboxPolicy(strictProt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := buildDockerRunArgs(normProt, "dura-sbx-prot-0", "inst1", "sess1", 100, os.Lstat); !errors.Is(err, ErrSandboxPolicyUnenforceable) {
+		t.Fatalf("missing ProtectedPaths in Docker must fail closed, got %v", err)
+	}
+}

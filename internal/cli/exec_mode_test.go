@@ -85,6 +85,7 @@ func TestModeHotSwitchHostContainedJournalReadOnlyAndTrace(t *testing.T) {
 
 	commands := &commandSet{session: s, routes: routes, dir: filepath.Join(home, "sessions"), launchCWD: cwd}
 	opts := options{
+		execMode:  "host",
 		traceFile: tracePath,
 		subagents: true,
 		tools:     "read,write,edit,bash",

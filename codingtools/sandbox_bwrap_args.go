@@ -78,6 +78,18 @@ func buildBwrapArgsWithStat(
 		return hit
 	}
 
+	// Extra declared ReadableRoots outside writable roots: explicit --ro-bind if existing dir.
+	for _, r := range policy.ReadableRoots {
+		if r == "/" || r == policy.Root || isUnderWritable(r) {
+			continue
+		}
+		info, err := lstat(r)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		args = append(args, "--ro-bind", r, r)
+	}
+
 	// Build sets so DenyRead/ProtectedPaths take precedence over DenyWrite.
 	hideSet := make(map[string]struct{}, len(policy.DenyRead)+len(policy.ProtectedPaths))
 	var hidePaths []string
@@ -91,16 +103,30 @@ func buildBwrapArgsWithStat(
 	}
 	sortByPathDepth(hidePaths)
 
+	strictROSet := make(map[string]struct{}, len(policy.DenyWrite))
 	var roPaths []string
 	for _, p := range policy.DenyWrite {
 		if _, hidden := hideSet[p]; hidden {
 			continue
 		}
+		strictROSet[p] = struct{}{}
 		roPaths = append(roPaths, p)
 	}
 	sortByPathDepth(roPaths)
 
-	// 1. Enforce DenyWrite (write-blocked, readable when existing): --ro-bind <p> <p>.
+	var optROPaths []string
+	for _, p := range policy.OptionalDenyWrite {
+		if _, hidden := hideSet[p]; hidden {
+			continue
+		}
+		if _, strict := strictROSet[p]; strict {
+			continue
+		}
+		optROPaths = append(optROPaths, p)
+	}
+	sortByPathDepth(optROPaths)
+
+	// 1. Enforce strict DenyWrite (write-blocked, readable when existing): --ro-bind <p> <p>.
 	for _, p := range roPaths {
 		_, err := lstat(p)
 		if err != nil {
@@ -111,6 +137,19 @@ func buildBwrapArgsWithStat(
 				continue
 			}
 			return nil, fmt.Errorf("codingtools: lstat DenyWrite %q: %w", p, err)
+		}
+		args = append(args, "--ro-bind", p, p)
+	}
+
+	// 1b. Enforce OptionalDenyWrite (default workspace metadata like .env/.gopi/.git/hooks):
+	//     ro-bind when present, skip ONLY on ENOENT without creating host files.
+	for _, p := range optROPaths {
+		_, err := lstat(p)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("codingtools: lstat OptionalDenyWrite %q: %w", p, err)
 		}
 		args = append(args, "--ro-bind", p, p)
 	}

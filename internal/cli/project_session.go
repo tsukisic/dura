@@ -103,18 +103,19 @@ func askSessionTrust(ctx context.Context, ui *tui.UI, cwd, home string) (project
 
 // toolHost prepares the execution configuration at startup and project switches.
 type toolHost struct {
-	mu                   sync.Mutex
-	cwd, home            string
-	options              options
-	stderr               io.Writer
-	target               *workspace.Workspace
-	commands             *commandSet
-	ui                   *tui.UI
-	treeMgr              *orchestrate.TreeManager
-	runtime              *modeRuntime
-	runtimeInitialized   bool
-	extraMCPServers      map[string]mcpclient.Config
-	sandboxRunnerFactory func(mode execMode, policy codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error)
+	mu                    sync.Mutex
+	cwd, home             string
+	options               options
+	stderr                io.Writer
+	target                *workspace.Workspace
+	commands              *commandSet
+	ui                    *tui.UI
+	treeMgr               *orchestrate.TreeManager
+	runtime               *modeRuntime
+	runtimeInitialized    bool
+	extraMCPServers       map[string]mcpclient.Config
+	additionalDirectories []string
+	sandboxRunnerFactory  func(mode execMode, policy codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error)
 }
 
 func (h *toolHost) close() error {

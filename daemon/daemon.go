@@ -47,26 +47,30 @@ type TestHooks struct {
 
 // Config configures a durad Daemon instance.
 type Config struct {
-	DataDir             string
-	MemoryDir           string
-	HomeDir             string
-	SessionDir          string
-	DefaultCWD          string
-	DefaultACPExecMode  string
-	DefaultSandboxImage string
-	Model               string
-	API                 string
-	BaseURL             string
-	APIKey              string
-	MemoryConfig        *memory.Config
-	SessionFactory      SessionFactory
-	DisableMemoryLoops  bool
-	RetryBaseDelay      time.Duration
-	RetryMaxDelay       time.Duration
-	MaxRetryAttempts    int
-	TickInterval        time.Duration
-	Stderr              io.Writer
-	TestHooks           TestHooks
+	DataDir               string
+	MemoryDir             string
+	HomeDir               string
+	SessionDir            string
+	DefaultCWD            string
+	DefaultACPExecMode    string // legacy --exec-mode override (empty = unset)
+	DefaultSandboxMode    string // --sandbox override (empty = use settings.json or workspace-write)
+	DefaultSandboxBackend string // --sandbox-backend override (empty = use settings.json or os)
+	DefaultNetworkAccess  *bool  // --network-access override (nil = use settings.json or false)
+	DefaultSubagents      *bool  // --subagents override (nil = use settings.json or default)
+	DefaultSandboxImage   string
+	Model                 string
+	API                   string
+	BaseURL               string
+	APIKey                string
+	MemoryConfig          *memory.Config
+	SessionFactory        SessionFactory
+	DisableMemoryLoops    bool
+	RetryBaseDelay        time.Duration
+	RetryMaxDelay         time.Duration
+	MaxRetryAttempts      int
+	TickInterval          time.Duration
+	Stderr                io.Writer
+	TestHooks             TestHooks
 }
 
 // StatusResponse is the JSON payload returned by GET /daemon/status.
@@ -217,15 +221,24 @@ func Start(ctx context.Context, cfg Config) (*Daemon, error) {
 
 	factory := cfg.SessionFactory
 	if factory == nil {
-		factory = NewStandardSessionFactory(StandardFactoryConfig{
-			Model:           cfg.Model,
-			API:             cfg.API,
-			BaseURL:         cfg.BaseURL,
-			APIKey:          cfg.APIKey,
-			DefaultExecMode: cfg.DefaultACPExecMode,
-			SandboxImage:    cfg.DefaultSandboxImage,
-			AutoRetry:       false,
-		})
+		fCfg := StandardFactoryConfig{
+			HomeDir:               cfg.HomeDir,
+			Model:                 cfg.Model,
+			API:                   cfg.API,
+			BaseURL:               cfg.BaseURL,
+			APIKey:                cfg.APIKey,
+			DefaultExecMode:       cfg.DefaultACPExecMode,
+			DefaultSandboxMode:    cfg.DefaultSandboxMode,
+			DefaultSandboxBackend: cfg.DefaultSandboxBackend,
+			DefaultNetworkAccess:  cfg.DefaultNetworkAccess,
+			SandboxImage:          cfg.DefaultSandboxImage,
+			AutoRetry:             false,
+		}
+		if cfg.DefaultSubagents != nil {
+			fCfg.EnableSubagents = *cfg.DefaultSubagents
+			fCfg.EnableSubagentsSet = true
+		}
+		factory = NewStandardSessionFactory(fCfg)
 	}
 
 	// Step 5: Bind 0600 Unix domain sockets (durad.sock + acp.sock).

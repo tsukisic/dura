@@ -320,6 +320,7 @@ func (d *Daemon) executeQueueEvent(ctx context.Context, ev QueueEvent) {
 		SessionDB:           ev.SessionDB,
 		JournalDir:          ev.JournalDir,
 		CWD:                 ev.CWD,
+		Source:              "queue",
 		ExecMode:            execMode,
 		SandboxImage:        ev.SandboxImage,
 		Model:               model,
@@ -335,6 +336,7 @@ func (d *Daemon) executeQueueEvent(ctx context.Context, ev QueueEvent) {
 	owner = nil // consumed by sess
 
 	// Register supervised_runs ONLY AFTER session_db actually exists on disk!
+	snapVer, snapJSON := extractPolicySnapshot(sess)
 	if err := d.store.UpsertSupervisedRun(ctx, SupervisedRun{
 		SessionID:               ev.SessionID,
 		SessionDB:               ev.SessionDB,
@@ -346,6 +348,8 @@ func (d *Daemon) executeQueueEvent(ctx context.Context, ev QueueEvent) {
 		ActiveExecMode:          sess.ExecMode(),
 		ActiveSandboxPolicyJSON: sess.SandboxPolicyJSON(),
 		ActiveSandboxImageRef:   sess.SandboxImageRef(),
+		PolicySnapshotVersion:   snapVer,
+		ActivePolicyJSON:        snapJSON,
 		BaseTurnKey:             ev.ID,
 		ActiveAttemptKey:        ev.ID,
 	}); err != nil {

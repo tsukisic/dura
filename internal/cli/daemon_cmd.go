@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/tsukisic/gopi/daemon"
+	"github.com/tsukisic/gopi/internal/policy"
 	"github.com/tsukisic/gopi/memory"
 )
 
@@ -59,25 +60,33 @@ func daemonRunCommand(ctx context.Context, args []string, out, stderr io.Writer)
 	fs := flag.NewFlagSet("durad", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var (
-		dataDir      string
-		memoryDir    string
-		homeDir      string
-		sessionDir   string
-		execMode     string
-		sandboxImage string
-		model        string
-		api          string
-		baseURL      string
-		apiKey       string
-		tick         time.Duration
-		version      bool
+		dataDir        string
+		memoryDir      string
+		homeDir        string
+		sessionDir     string
+		sandboxMode    string
+		sandboxBackend string
+		networkAccess  bool
+		subagents      bool
+		execMode       string
+		sandboxImage   string
+		model          string
+		api            string
+		baseURL        string
+		apiKey         string
+		tick           time.Duration
+		version        bool
 	)
 	fs.StringVar(&dataDir, "data-dir", "", "Dura data directory (default DURA_DATA_DIR or user config dir)")
 	fs.StringVar(&memoryDir, "memory-dir", "", "Markdown memory directory override")
 	fs.StringVar(&homeDir, "home", "", "Dura/GoPi home directory override")
 	fs.StringVar(&sessionDir, "session-dir", "", "sessions directory override")
-	fs.StringVar(&execMode, "exec-mode", "host", "default ACP execution mode (host, readonly, sandbox, container)")
-	fs.StringVar(&sandboxImage, "sandbox-image", os.Getenv("GOPI_SANDBOX_IMAGE"), "Docker image for container mode")
+	fs.StringVar(&sandboxMode, "sandbox", "", "default ACP sandbox mode (workspace-write, read-only, danger-full-access)")
+	fs.StringVar(&sandboxBackend, "sandbox-backend", "", "default sandbox backend (os, docker)")
+	fs.BoolVar(&networkAccess, "network-access", false, "allow network access inside workspace-write sandbox")
+	fs.BoolVar(&subagents, "subagents", false, "override default subagents enabled state")
+	fs.StringVar(&execMode, "exec-mode", "", "legacy ACP execution mode (host, readonly, sandbox, container)")
+	fs.StringVar(&sandboxImage, "sandbox-image", os.Getenv("GOPI_SANDBOX_IMAGE"), "Docker image for docker/container sandbox")
 	fs.StringVar(&model, "model", os.Getenv("GOPI_MODEL"), "default model selector")
 	fs.StringVar(&api, "api", os.Getenv("GOPI_API"), "provider API (openai-completions or openai-responses)")
 	fs.StringVar(&baseURL, "base-url", os.Getenv("GOPI_BASE_URL"), "provider base URL")
@@ -87,9 +96,39 @@ func daemonRunCommand(ctx context.Context, args []string, out, stderr io.Writer)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	var (
+		networkAccessExplicit bool
+		subagentsExplicit     bool
+	)
+	fs.Visit(func(fl *flag.Flag) {
+		if fl.Name == "network-access" {
+			networkAccessExplicit = true
+		}
+		if fl.Name == "subagents" {
+			subagentsExplicit = true
+		}
+	})
 	if version {
 		_, err := fmt.Fprintln(out, "durad", gopiBuildVersion())
 		return err
+	}
+	if strings.TrimSpace(sandboxMode) != "" && strings.TrimSpace(execMode) != "" {
+		return errors.New("cannot combine --sandbox and --exec-mode")
+	}
+	if strings.TrimSpace(sandboxMode) != "" {
+		if _, err := policy.ParseSandboxMode(sandboxMode); err != nil {
+			return err
+		}
+	}
+	if strings.TrimSpace(sandboxBackend) != "" {
+		if _, err := policy.ParseSandboxBackend(sandboxBackend); err != nil {
+			return err
+		}
+	}
+	if strings.TrimSpace(execMode) != "" {
+		if _, err := parseExecMode(execMode); err != nil {
+			return err
+		}
 	}
 	resolvedData, err := resolveDaemonDataDir(dataDir)
 	if err != nil {
@@ -99,21 +138,32 @@ func daemonRunCommand(ctx context.Context, args []string, out, stderr io.Writer)
 		homeDir, _ = agentHome()
 	}
 	cwd, _ := os.Getwd()
-	d, err := daemon.Start(ctx, daemon.Config{
-		DataDir:             resolvedData,
-		MemoryDir:           memoryDir,
-		HomeDir:             homeDir,
-		SessionDir:          sessionDir,
-		DefaultCWD:          cwd,
-		DefaultACPExecMode:  execMode,
-		DefaultSandboxImage: sandboxImage,
-		Model:               model,
-		API:                 api,
-		BaseURL:             baseURL,
-		APIKey:              apiKey,
-		TickInterval:        tick,
-		Stderr:              stderr,
-	})
+	dCfg := daemon.Config{
+		DataDir:               resolvedData,
+		MemoryDir:             memoryDir,
+		HomeDir:               homeDir,
+		SessionDir:            sessionDir,
+		DefaultCWD:            cwd,
+		DefaultACPExecMode:    execMode,
+		DefaultSandboxMode:    sandboxMode,
+		DefaultSandboxBackend: sandboxBackend,
+		DefaultSandboxImage:   sandboxImage,
+		Model:                 model,
+		API:                   api,
+		BaseURL:               baseURL,
+		APIKey:                apiKey,
+		TickInterval:          tick,
+		Stderr:                stderr,
+	}
+	if networkAccessExplicit {
+		v := networkAccess
+		dCfg.DefaultNetworkAccess = &v
+	}
+	if subagentsExplicit {
+		v := subagents
+		dCfg.DefaultSubagents = &v
+	}
+	d, err := daemon.Start(ctx, dCfg)
 	if err != nil {
 		return err
 	}

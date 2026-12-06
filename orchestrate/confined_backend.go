@@ -32,6 +32,14 @@ func newConfinedSubagentBackend(root string, readOnly bool) (*confinedSubagentBa
 	return &confinedSubagentBackend{inner: inner}, nil
 }
 
+func newConfinedSubagentBackendWithReadableRoots(root string, readOnly bool, readableRoots []string) (*confinedSubagentBackend, error) {
+	inner, err := codingtools.NewRestrictedHostBackendWithReadableRoots(root, readOnly, readableRoots)
+	if err != nil {
+		return nil, err
+	}
+	return &confinedSubagentBackend{inner: inner}, nil
+}
+
 func newSandboxedSubagentBackend(root string, runner codingtools.CommandRunner, policy codingtools.SandboxPolicy) (*confinedSubagentBackend, error) {
 	inner, err := codingtools.NewRestrictedHostBackendWithSandbox(root, false, runner, policy)
 	if err != nil {
@@ -76,21 +84,53 @@ func (b *confinedSubagentBackend) resolveAuthorizedPath(rawPath string, write bo
 		if err != nil {
 			return "", err
 		}
-		canonRel, err := filepath.Rel(b.inner.Root(), canonAbs)
-		if err != nil {
-			return "", err
+		if canonRel, err := filepath.Rel(b.inner.Root(), canonAbs); err == nil {
+			canonRel = filepath.Clean(canonRel)
+			if canonRel != ".." && !strings.HasPrefix(canonRel, ".."+string(filepath.Separator)) && !filepath.IsAbs(canonRel) {
+				if isForbiddenSubagentPath(canonRel) {
+					return "", fmt.Errorf("orchestrate: path %q targets a protected database or journal location", rawPath)
+				}
+				return canonRel, nil
+			}
 		}
-		canonRel = filepath.Clean(canonRel)
-		if canonRel == ".." || strings.HasPrefix(canonRel, ".."+string(filepath.Separator)) || filepath.IsAbs(canonRel) {
-			return "", fmt.Errorf("orchestrate: path %q escapes confined root", rawPath)
+		if !write {
+			for _, r := range b.inner.ReadableRoots() {
+				if rel, err := filepath.Rel(r, canonAbs); err == nil {
+					rel = filepath.Clean(rel)
+					if rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
+						if isForbiddenSubagentPath(rel) {
+							return "", fmt.Errorf("orchestrate: path %q targets a protected database or journal location", rawPath)
+						}
+						return canonAbs, nil
+					}
+				}
+			}
 		}
-		if isForbiddenSubagentPath(canonRel) {
-			return "", fmt.Errorf("orchestrate: path %q targets a protected database or journal location", rawPath)
-		}
-		return canonRel, nil
+		return "", fmt.Errorf("orchestrate: path %q escapes confined root", rawPath)
 	}
 	rel, err := codingtools.ConfineRelativePath(b.inner.Root(), rawPath)
 	if err != nil {
+		if !write {
+			for _, r := range b.inner.ReadableRoots() {
+				if rRel, rErr := codingtools.ConfineRelativePath(r, rawPath); rErr == nil {
+					if isForbiddenSubagentPath(rRel) {
+						return "", fmt.Errorf("orchestrate: path %q targets a protected database or journal location", rawPath)
+					}
+					full := r
+					if rRel != "." {
+						full = filepath.Join(r, rRel)
+					}
+					canonAbs, cErr := CanonicalLeasePath(full)
+					if cErr != nil {
+						return "", cErr
+					}
+					if canonAbs != r && !isPathAncestor(r, canonAbs) {
+						return "", fmt.Errorf("orchestrate: path %q escapes readable root", rawPath)
+					}
+					return canonAbs, nil
+				}
+			}
+		}
 		return "", err
 	}
 	if isForbiddenSubagentPath(rel) {
@@ -132,8 +172,9 @@ func (b *confinedSubagentBackend) validateAbsolutePath(rawPath string) (string, 
 	return filepath.Join(b.inner.Root(), rel), nil
 }
 
-func (b *confinedSubagentBackend) Root() string   { return b.inner.Root() }
-func (b *confinedSubagentBackend) ReadOnly() bool { return b.inner.ReadOnly() }
+func (b *confinedSubagentBackend) Root() string            { return b.inner.Root() }
+func (b *confinedSubagentBackend) ReadOnly() bool          { return b.inner.ReadOnly() }
+func (b *confinedSubagentBackend) ReadableRoots() []string { return b.inner.ReadableRoots() }
 func (b *confinedSubagentBackend) Version() string {
 	return "subagent/" + b.inner.Version()
 }

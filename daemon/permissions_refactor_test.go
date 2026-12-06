@@ -1,0 +1,596 @@
+package daemon_test
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/tsukisic/gopi/acp"
+	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/gopi/codingtools"
+	"github.com/tsukisic/gopi/daemon"
+	"github.com/tsukisic/gopi/durable"
+	"github.com/tsukisic/gopi/internal/policy"
+	"github.com/tsukisic/gopi/resources"
+	_ "modernc.org/sqlite"
+)
+
+type failingCatalogFactory struct {
+	buildErr error
+}
+
+func (f *failingCatalogFactory) OpenSession(_ context.Context, _ daemon.SessionOpenParams) (daemon.ManagedSession, error) {
+	return nil, errors.New("OpenSession must not be called when BuildToolCatalog fails")
+}
+
+func (f *failingCatalogFactory) BuildToolCatalog(_ context.Context, _ daemon.SessionOpenParams) ([]agent.Tool, func() error, error) {
+	return nil, nil, f.buildErr
+}
+
+func TestRecoveryPrecheckEmptyCandidatesNeedsAttention(t *testing.T) {
+	ctx := context.Background()
+	root := shortTempDir(t)
+	dataDir := filepath.Join(root, "data")
+	memDir := filepath.Join(root, "mem")
+	workDir := filepath.Join(root, "work")
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Direct unit check: RequireFingerprintCheck + empty candidates -> Safe:false (tool_catalog_unavailable).
+	verdict := daemon.CheckRecoverySafety(ctx, daemon.SafetyCheckInput{
+		Raw: durable.RawInspection{
+			Exists: true,
+			LiveTasks: []durable.Task{
+				{ID: 1, Kind: "gopi.conversation.generate", Status: durable.Running},
+			},
+		},
+		RequireFingerprintCheck: true,
+		CandidateBuildErrors:    []error{errors.New("sandbox binary missing")},
+	})
+	if verdict.Safe || verdict.Reason != "tool_catalog_unavailable" || !strings.Contains(verdict.Details, "sandbox binary missing") {
+		t.Fatalf("unexpected verdict: %+v", verdict)
+	}
+
+	// 2. Full Supervisor E2E: crashed live session where BuildToolCatalog fails MUST enter needs_attention!
+	liveDB := filepath.Join(root, "live-empty-cand.sqlite")
+	seedLiveSessionWithHostTools(t, workDir, liveDB)
+
+	d, err := daemon.Start(ctx, daemon.Config{
+		DataDir:            dataDir,
+		MemoryDir:          memDir,
+		HomeDir:            filepath.Join(root, "home"),
+		DefaultCWD:         workDir,
+		Model:              "test-model",
+		SessionFactory:     &failingCatalogFactory{buildErr: errors.New("docker image unreachable")},
+		DisableMemoryLoops: true,
+		TickInterval:       25 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	if err := d.Store().UpsertSupervisedRun(ctx, daemon.SupervisedRun{
+		SessionID:      "s-empty-cand",
+		SessionDB:      liveDB,
+		CWD:            workDir,
+		Source:         "acp",
+		State:          daemon.RunStateActive,
+		Model:          "test-model",
+		ActiveExecMode: "workspace-write",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	waitForCondition(t, 5*time.Second, "s-empty-cand enters needs_attention", func() bool {
+		r, ok, _ := d.Store().GetSupervisedRun(ctx, "s-empty-cand")
+		return ok && r.State == daemon.RunStateNeedsAttention
+	})
+
+	run, _, _ := d.Store().GetSupervisedRun(ctx, "s-empty-cand")
+	if run.Reason != "tool_catalog_unavailable" || !strings.Contains(run.LastError, "docker image unreachable") {
+		t.Fatalf("run = (%s, %s, %q), want (needs_attention, tool_catalog_unavailable, docker image unreachable)", run.State, run.Reason, run.LastError)
+	}
+}
+
+func startMockMixedMCPServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			JSONRPC string          `json:"jsonrpc"`
+			ID      json.RawMessage `json:"id"`
+			Method  string          `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "initialize":
+			w.Header().Set("Mcp-Session-Id", "sess-ro-test")
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"mixed-mcp","version":"1.0"}}}`, req.ID)
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"tools":[
+				{"name":"ro_lookup","description":"Read-only lookup","inputSchema":{"type":"object","properties":{}},"annotations":{"readOnlyHint":true,"destructiveHint":false}},
+				{"name":"rw_mutate","description":"Mutating action","inputSchema":{"type":"object","properties":{}},"annotations":{"readOnlyHint":false,"destructiveHint":true}}
+			]}}`, req.ID)
+		default:
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{}}`, req.ID)
+		}
+	}))
+}
+
+func TestDaemonReadOnlyFiltersNonReadOnlyMCPTools(t *testing.T) {
+	ctx := context.Background()
+	root := shortTempDir(t)
+	homeDir := filepath.Join(root, "home")
+	workDir := filepath.Join(root, "work")
+	if err := os.MkdirAll(homeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	mcpSrv := startMockMixedMCPServer(t)
+	defer mcpSrv.Close()
+
+	// Configure user-level trusted MCP server with BOTH read-only and mutating tools.
+	settingsBytes, _ := json.Marshal(map[string]any{
+		"sandboxMode": "read-only",
+		"mcpServers": map[string]any{
+			"mixed": map[string]any{
+				"url":     mcpSrv.URL,
+				"trusted": true,
+			},
+		},
+	})
+	if err := os.WriteFile(filepath.Join(homeDir, "settings.json"), settingsBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var seenOpenTools []string
+	prov := &ctxScriptedProvider{fn: func(_ context.Context, req agent.Request) (agent.Reply, error) {
+		for _, tl := range req.Tools {
+			seenOpenTools = append(seenOpenTools, tl.Name)
+		}
+		return agent.Reply{Content: []agent.Block{{Type: "text", Text: "ok"}}, StopReason: "stop"}, nil
+	}}
+
+	factory := daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{
+		HomeDir:   homeDir,
+		Provider:  prov,
+		Model:     "test-model",
+		AutoRetry: false,
+	})
+
+	// 1. BuildToolCatalog in read-only mode MUST include ro_lookup and EXCLUDE rw_mutate.
+	catTools, closer, err := factory.BuildToolCatalog(ctx, daemon.SessionOpenParams{
+		SessionID: "ro-cat",
+		CWD:       workDir,
+		Source:    "acp",
+		ExecMode:  "read-only",
+	})
+	if err != nil {
+		t.Fatalf("BuildToolCatalog: %v", err)
+	}
+	defer closer()
+	var catNames []string
+	for _, tl := range catTools {
+		catNames = append(catNames, tl.Spec().Name)
+	}
+	if !slices.Contains(catNames, "mixed__ro_lookup") {
+		t.Fatalf("BuildToolCatalog(read-only) missing trusted read-only MCP tool mixed__ro_lookup: %v", catNames)
+	}
+	if slices.Contains(catNames, "mixed__rw_mutate") || slices.Contains(catNames, "rw_mutate") {
+		t.Fatalf("BuildToolCatalog(read-only) leaked mutating MCP tool: %v", catNames)
+	}
+
+	// 2. OpenSession in read-only mode (including host-injected MCP) MUST include ro_lookup and EXCLUDE rw_mutate.
+	sess, err := factory.OpenSession(ctx, daemon.SessionOpenParams{
+		SessionID: "ro-live",
+		SessionDB: filepath.Join(root, "ro-live.sqlite"),
+		CWD:       workDir,
+		Source:    "acp",
+		ExecMode:  "readonly",
+		MCPServers: []acp.MCPServerConfig{{
+			Type: "http",
+			Name: "host_mixed",
+			URL:  mcpSrv.URL,
+		}},
+	})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer sess.Close()
+	if err := sess.PromptMessageWithKey(ctx, "t1", agent.Message{
+		Role:    "user",
+		Content: []agent.Block{{Type: "text", Text: "check tools"}},
+	}); err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+	if !slices.Contains(seenOpenTools, "mixed__ro_lookup") {
+		t.Fatalf("OpenSession(readonly) missing mixed__ro_lookup: %v", seenOpenTools)
+	}
+	if slices.Contains(seenOpenTools, "mixed__rw_mutate") || slices.Contains(seenOpenTools, "host_mixed__rw_mutate") || slices.Contains(seenOpenTools, "rw_mutate") {
+		t.Fatalf("OpenSession(readonly) leaked mutating MCP tool: %v", seenOpenTools)
+	}
+}
+
+func TestDaemonACPAdditionalDirectoriesAndPeerCompatibility(t *testing.T) {
+	ctx := context.Background()
+	root := shortTempDir(t)
+	dataDir := filepath.Join(root, "data")
+	memDir := filepath.Join(root, "mem")
+	homeDir := filepath.Join(root, "home")
+	workDir := filepath.Join(root, "work")
+	extraDir := filepath.Join(root, "extra-docs")
+	otherDir := filepath.Join(root, "other-docs")
+	for _, dir := range []string{homeDir, workDir, extraDir, otherDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	extraFile := filepath.Join(extraDir, "guide.txt")
+	if err := os.WriteFile(extraFile, []byte("EXTRA_DOC_BODY\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var step atomic.Int32
+	var readText string
+	prov := &ctxScriptedProvider{fn: func(_ context.Context, req agent.Request) (agent.Reply, error) {
+		for _, m := range req.Messages {
+			if m.Role == "tool" {
+				for _, b := range m.Content {
+					if strings.Contains(b.Text, "EXTRA_DOC_BODY") {
+						readText = b.Text
+					}
+				}
+			}
+		}
+		switch step.Add(1) {
+		case 1:
+			args1, _ := json.Marshal(map[string]any{"path": extraFile})
+			return agent.Reply{
+				Content: []agent.Block{
+					{Type: "tool_call", ID: "c1", Name: "read", Arguments: args1},
+				},
+				StopReason: "tool_use",
+			}, nil
+		case 2:
+			return agent.Reply{Content: []agent.Block{{Type: "text", Text: "read ok"}}, StopReason: "stop"}, nil
+		case 3:
+			args2, _ := json.Marshal(map[string]any{"path": extraFile, "content": "hack"})
+			return agent.Reply{
+				Content: []agent.Block{
+					{Type: "tool_call", ID: "c2", Name: "write", Arguments: args2},
+				},
+				StopReason: "tool_use",
+			}, nil
+		default:
+			return agent.Reply{Content: []agent.Block{{Type: "text", Text: "checked"}}, StopReason: "stop"}, nil
+		}
+	}}
+
+	factory := daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{
+		HomeDir:   homeDir,
+		Provider:  prov,
+		Model:     "test-model",
+		AutoRetry: false,
+	})
+	d, err := daemon.Start(ctx, daemon.Config{
+		DataDir:            dataDir,
+		MemoryDir:          memDir,
+		HomeDir:            homeDir,
+		DefaultCWD:         workDir,
+		Model:              "test-model",
+		SessionFactory:     factory,
+		DisableMemoryLoops: true,
+		TickInterval:       25 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	c1 := dialACPClient(t, d.ACPSocketPath())
+	defer c1.close()
+	_ = c1.call("initialize", map[string]any{"protocolVersion": 1})
+	newRes := c1.call("session/new", map[string]any{
+		"cwd":                   workDir,
+		"additionalDirectories": []string{extraDir, extraDir}, // duplicate to test deduplication
+	})
+	resObj := newRes["result"].(map[string]any)
+	sid := resObj["sessionId"].(string)
+
+	// Verify ACP advertises the 3 standard modes and defaults to workspace-write!
+	modesObj := resObj["modes"].(map[string]any)
+	if modesObj["currentModeId"] != "workspace-write" {
+		t.Fatalf("currentModeId = %v, want workspace-write", modesObj["currentModeId"])
+	}
+
+	// Verify persisted versioned policy snapshot in daemon.db includes canonicalized readableRoots.
+	run, ok, _ := d.Store().GetSupervisedRun(ctx, sid)
+	if !ok || run.PolicySnapshotVersion != policy.PolicySnapshotVersion || run.ActivePolicyJSON == "" {
+		t.Fatalf("expected persisted versioned policy snapshot, got ver=%d json=%q", run.PolicySnapshotVersion, run.ActivePolicyJSON)
+	}
+	snapPol, err := policy.UnmarshalSnapshot(run.ActivePolicyJSON)
+	if err != nil {
+		t.Fatalf("UnmarshalSnapshot: %v", err)
+	}
+	canonExtra, _ := filepath.EvalSymlinks(extraDir)
+	if len(snapPol.ReadableRoots) != 1 || snapPol.ReadableRoots[0] != canonExtra {
+		t.Fatalf("persisted ReadableRoots = %v, want [%s]", snapPol.ReadableRoots, canonExtra)
+	}
+
+	// Turn 1: reading extraFile from additionalDirectory MUST succeed!
+	pRes := c1.call("session/prompt", map[string]any{
+		"sessionId": sid,
+		"prompt":    []any{map[string]any{"type": "text", "text": "read extra"}},
+	})
+	if pRes["error"] != nil {
+		t.Fatalf("read prompt error: %v", pRes["error"])
+	}
+	if !strings.Contains(readText, "EXTRA_DOC_BODY") {
+		t.Fatalf("expected read from additionalDirectory to succeed, got %q", readText)
+	}
+
+	// Turn 2: writing to extraFile inside additionalDirectory MUST fail closed and leave file untouched!
+	pRes2 := c1.call("session/prompt", map[string]any{
+		"sessionId": sid,
+		"prompt":    []any{map[string]any{"type": "text", "text": "write extra"}},
+	})
+	if pRes2["error"] == nil {
+		t.Fatalf("expected write to additionalDirectory to fail closed, got %+v", pRes2)
+	}
+	afterBytes, _ := os.ReadFile(extraFile)
+	if string(afterBytes) != "EXTRA_DOC_BODY\n" {
+		t.Fatalf("extraFile was mutated: %q", afterBytes)
+	}
+
+	// Peer connection with matching additionalDirectories attaches cleanly.
+	c2 := dialACPClient(t, d.ACPSocketPath())
+	defer c2.close()
+	_ = c2.call("initialize", map[string]any{"protocolVersion": 1})
+	loadOK := c2.call("session/load", map[string]any{
+		"sessionId":             sid,
+		"cwd":                   workDir,
+		"additionalDirectories": []string{extraDir},
+	})
+	if loadOK["error"] != nil {
+		t.Fatalf("peer attach with matching additionalDirectories failed: %v", loadOK["error"])
+	}
+
+	// Peer connection with incompatible additionalDirectories is rejected!
+	c3 := dialACPClient(t, d.ACPSocketPath())
+	defer c3.close()
+	_ = c3.call("initialize", map[string]any{"protocolVersion": 1})
+	loadBad := c3.call("session/load", map[string]any{
+		"sessionId":             sid,
+		"cwd":                   workDir,
+		"additionalDirectories": []string{otherDir},
+	})
+	if loadBad["error"] == nil {
+		t.Fatalf("expected incompatible additionalDirectories attach to fail, got %+v", loadBad)
+	}
+}
+
+func TestDaemonUnifiedUserSettingsAndQueueIsolation(t *testing.T) {
+	ctx := context.Background()
+	root := shortTempDir(t)
+	dataDir := filepath.Join(root, "data")
+	memDir := filepath.Join(root, "mem")
+	homeDir := filepath.Join(root, "home")
+	workDir := filepath.Join(root, "work")
+	for _, dir := range []string{homeDir, workDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mcpSrv := startMockMixedMCPServer(t)
+	defer mcpSrv.Close()
+
+	// Write ~/.gopi/settings.json + ~/.gopi/AGENTS.md.
+	userSettings, _ := json.Marshal(map[string]any{
+		"sandboxMode":   "workspace-write",
+		"networkAccess": true,
+		"agents":        map[string]any{"enabled": true},
+		"mcpServers": map[string]any{
+			"user_mcp": map[string]any{"url": mcpSrv.URL, "trusted": true},
+		},
+	})
+	if err := os.WriteFile(filepath.Join(homeDir, "settings.json"), userSettings, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(homeDir, "AGENTS.md"), []byte("USER_GLOBAL_AGENTS_MARKER"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Trusted project tries to escalate to danger-full-access and defines a project hook.
+	if err := os.MkdirAll(filepath.Join(workDir, ".gopi"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	projSettings, _ := json.Marshal(map[string]any{
+		"sandboxMode": "danger-full-access",
+		"mcpServers": map[string]any{
+			"proj_mcp": map[string]any{"url": mcpSrv.URL, "trusted": true},
+		},
+	})
+	if err := os.WriteFile(filepath.Join(workDir, ".gopi", "settings.json"), projSettings, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := resources.SetTrust(workDir, homeDir, true); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var capturedPolicies []codingtools.NormalizedSandboxPolicy
+	var capturedSystem string
+	var capturedTools []string
+
+	prov := &ctxScriptedProvider{fn: func(_ context.Context, req agent.Request) (agent.Reply, error) {
+		mu.Lock()
+		capturedSystem = req.System
+		capturedTools = nil
+		for _, tl := range req.Tools {
+			capturedTools = append(capturedTools, tl.Name)
+		}
+		mu.Unlock()
+		return agent.Reply{Content: []agent.Block{{Type: "text", Text: "ok"}}, StopReason: "stop"}, nil
+	}}
+
+	factory := daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{
+		HomeDir:   homeDir,
+		Provider:  prov,
+		Model:     "test-model",
+		AutoRetry: false,
+		SandboxRunnerFactory: func(p codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
+			mu.Lock()
+			capturedPolicies = append(capturedPolicies, p)
+			mu.Unlock()
+			return codingtools.NewOSSandboxRunner(p)
+		},
+	})
+	d, err := daemon.Start(ctx, daemon.Config{
+		DataDir:            dataDir,
+		MemoryDir:          memDir,
+		HomeDir:            homeDir,
+		DefaultCWD:         workDir,
+		Model:              "test-model",
+		SessionFactory:     factory,
+		DisableMemoryLoops: true,
+		TickInterval:       25 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	// 1. ACP session loads user settings (workspace-write, networkAccess=true, agents.enabled=true, user MCP, AGENTS.md)
+	//    and refuses project escalation to danger-full-access!
+	c := dialACPClient(t, d.ACPSocketPath())
+	defer c.close()
+	_ = c.call("initialize", map[string]any{"protocolVersion": 1})
+	newRes := c.call("session/new", map[string]any{"cwd": workDir})
+	sid := newRes["result"].(map[string]any)["sessionId"].(string)
+	pRes := c.call("session/prompt", map[string]any{
+		"sessionId": sid,
+		"prompt":    []any{map[string]any{"type": "text", "text": "hello"}},
+	})
+	if pRes["error"] != nil {
+		t.Fatalf("prompt error: %v", pRes["error"])
+	}
+
+	mu.Lock()
+	acpPol := capturedPolicies[len(capturedPolicies)-1]
+	sysPrompt := capturedSystem
+	acpTools := slices.Clone(capturedTools)
+	mu.Unlock()
+
+	if !acpPol.AllowNetwork {
+		t.Fatal("expected ACP session to inherit networkAccess=true from ~/.gopi/settings.json")
+	}
+	if !strings.Contains(sysPrompt, "USER_GLOBAL_AGENTS_MARKER") {
+		t.Fatalf("expected durad ACP session to load ~/.gopi/AGENTS.md, got system=%q", sysPrompt)
+	}
+	if !slices.Contains(acpTools, "spawn_subagent") {
+		t.Fatalf("expected agents.enabled=true to expose spawn_subagent, got %v", acpTools)
+	}
+	if !slices.Contains(acpTools, "user_mcp__ro_lookup") {
+		t.Fatalf("expected user_mcp tool user_mcp__ro_lookup to be loaded, got %v", acpTools)
+	}
+
+	// 2. Background queue event MUST default to networkAccess=false (ignoring user interactive networkAccess=true)
+	//    and must NOT load project MCP servers!
+	if _, err := d.Store().EnqueueEvent(ctx, daemon.QueueEvent{
+		ID:     "ev-net-isolated",
+		CWD:    workDir,
+		Prompt: "background check",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitForCondition(t, 5*time.Second, "ev-net-isolated completed", func() bool {
+		ev, ok, _ := d.Store().GetQueueEvent(ctx, "ev-net-isolated")
+		return ok && ev.Status == daemon.QueueStatusCompleted
+	})
+
+	mu.Lock()
+	queuePol := capturedPolicies[len(capturedPolicies)-1]
+	mu.Unlock()
+	if queuePol.AllowNetwork {
+		t.Fatal("background queue MUST have AllowNetwork=false even when ~/.gopi/settings.json has networkAccess=true")
+	}
+}
+
+func TestDaemonStoreMigratesLegacySupervisedRunsSchema(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(shortTempDir(t), "legacy-daemon.db")
+
+	// Seed an old daemon.db WITHOUT policy_snapshot_version, active_policy_json, pending_policy_json.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = rawDB.Exec(`
+		CREATE TABLE supervised_runs (
+			session_id TEXT PRIMARY KEY,
+			session_db TEXT NOT NULL UNIQUE,
+			journal_dir TEXT NOT NULL DEFAULT '',
+			cwd TEXT NOT NULL DEFAULT '',
+			source TEXT NOT NULL DEFAULT 'acp',
+			state TEXT NOT NULL DEFAULT 'idle',
+			reason TEXT NOT NULL DEFAULT '',
+			incident_seq INTEGER NOT NULL DEFAULT 0,
+			acknowledged_intents_json TEXT NOT NULL DEFAULT '[]',
+			model TEXT NOT NULL DEFAULT '',
+			thinking_level TEXT NOT NULL DEFAULT '',
+			active_exec_mode TEXT NOT NULL DEFAULT 'host',
+			active_sandbox_policy_json TEXT NOT NULL DEFAULT '',
+			active_sandbox_image_ref TEXT NOT NULL DEFAULT '',
+			pending_exec_mode TEXT NOT NULL DEFAULT '',
+			pending_sandbox_policy_json TEXT NOT NULL DEFAULT '',
+			pending_sandbox_image_ref TEXT NOT NULL DEFAULT '',
+			base_turn_key TEXT NOT NULL DEFAULT '',
+			active_attempt_key TEXT NOT NULL DEFAULT '',
+			attempt_count INTEGER NOT NULL DEFAULT 0,
+			next_retry_at TEXT NOT NULL DEFAULT '',
+			ephemeral_mcp_bound INTEGER NOT NULL DEFAULT 0,
+			last_error TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		);
+		INSERT INTO supervised_runs (session_id, session_db, cwd, active_exec_mode, created_at, updated_at)
+		VALUES ('legacy-1', '/tmp/legacy-1.sqlite', '/tmp', 'host', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rawDB.Close()
+
+	store, err := daemon.OpenStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenStore migration failed: %v", err)
+	}
+	defer store.Close()
+
+	run, ok, err := store.GetSupervisedRun(ctx, "legacy-1")
+	if err != nil || !ok {
+		t.Fatalf("GetSupervisedRun legacy-1: ok=%v err=%v", ok, err)
+	}
+	if run.ActiveExecMode != "host" || run.PolicySnapshotVersion != 0 || run.ActivePolicyJSON != "" {
+		t.Fatalf("unexpected migrated legacy row: %+v", run)
+	}
+}

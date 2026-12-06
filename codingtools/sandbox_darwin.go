@@ -138,7 +138,7 @@ func buildSeatbeltProfile(policy NormalizedSandboxPolicy) (string, error) {
 		}
 		fmt.Fprintf(&b, "(allow file-write* (subpath \"%s\"))\n", esc)
 	}
-	writeDenies := mergeSortedUnique(policy.DenyWrite, policy.ProtectedPaths)
+	writeDenies := mergeSortedUnique(mergeSortedUnique(policy.DenyWrite, policy.OptionalDenyWrite), policy.ProtectedPaths)
 	for _, p := range writeDenies {
 		esc, err := escapeSBPLString(p)
 		if err != nil {
@@ -148,8 +148,12 @@ func buildSeatbeltProfile(policy NormalizedSandboxPolicy) (string, error) {
 	}
 
 	// Network: blocked by (deny default) unless explicitly enabled.
+	// When AllowNetwork is true, permit only IPv4/IPv6 + mDNSResponder DNS so
+	// AF_UNIX sockets (durad.sock, docker.sock, SSH_AUTH_SOCK, etc.) stay denied.
 	if policy.AllowNetwork {
-		b.WriteString("(allow network*)\n")
+		b.WriteString("(allow network-outbound (remote ip) (literal \"/private/var/run/mDNSResponder\"))\n")
+		b.WriteString("(allow network-inbound (local ip))\n")
+		b.WriteString("(allow network-bind (local ip))\n")
 	} else {
 		b.WriteString("(deny network*)\n")
 	}

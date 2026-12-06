@@ -19,6 +19,7 @@ import (
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/daemon"
 	"github.com/tsukisic/gopi/durable"
+	"github.com/tsukisic/gopi/internal/policy"
 	"github.com/tsukisic/gopi/mcpclient"
 	"github.com/tsukisic/gopi/provider"
 	"github.com/tsukisic/gopi/sdk"
@@ -113,7 +114,7 @@ func (b *cliACPBackend) CreateSession(ctx context.Context, req acp.CreateSession
 	}
 	sessionID := time.Now().Format("20060102-150405") + "-" + rand.Text()
 	path := filepath.Join(dir, sessionID+".sqlite")
-	return b.openSessionAt(ctx, sessionID, path, cwd, req.MCPServers, false)
+	return b.openSessionAt(ctx, sessionID, path, cwd, req.MCPServers, req.AdditionalDirectories, false)
 }
 
 func (b *cliACPBackend) OpenSession(ctx context.Context, req acp.OpenSessionRequest) (acp.SessionHandle, error) {
@@ -135,7 +136,7 @@ func (b *cliACPBackend) OpenSession(ctx context.Context, req acp.OpenSessionRequ
 	if err != nil {
 		return nil, err
 	}
-	return b.openSessionAt(ctx, id, path, resolvedCWD, req.MCPServers, true)
+	return b.openSessionAt(ctx, id, path, resolvedCWD, req.MCPServers, req.AdditionalDirectories, true)
 }
 
 func (b *cliACPBackend) ListSessions(ctx context.Context, cwd string) ([]acp.SessionInfo, error) {
@@ -252,6 +253,7 @@ func (b *cliACPBackend) openSessionAt(
 	ctx context.Context,
 	sessionID, path, cwd string,
 	mcpServers []acp.MCPServerConfig,
+	additionalDirs []string,
 	existing bool,
 ) (acp.SessionHandle, error) {
 	opts := b.baseOpts
@@ -300,12 +302,16 @@ func (b *cliACPBackend) openSessionAt(
 	controls := sdk.NewControls(true)
 	applyGenerationPreferences(controls, nil, settings)
 
-	initialExecMode, err := resolveExecMode(opts.execMode, base)
+	normAdditionalDirs, err := policy.NormalizeReadableRoots(base.CWD, additionalDirs)
+	if err != nil {
+		return nil, fmt.Errorf("acp: invalid additionalDirectories: %w", err)
+	}
+	resolvedPol, err := resolvePolicyFromCLI(opts, base, b.home, normAdditionalDirs)
 	if err != nil {
 		return nil, err
 	}
 
-	treeMgr := newSubagentTreeManager(routes.execution(), model, base.CWD, initialExecMode, nil)
+	treeMgr := newSubagentTreeManagerForPolicy(routes.execution(), model, base.CWD, resolvedPol.Policy, nil)
 	cfg := sdk.Config{
 		CWD:            base.CWD,
 		Provider:       routes,
@@ -351,14 +357,15 @@ func (b *cliACPBackend) openSessionAt(
 		tuiModeExplicit: opts.tuiModeExplicit,
 	}
 	host := &toolHost{
-		cwd:             cwd,
-		home:            b.home,
-		options:         opts,
-		stderr:          b.stderr,
-		target:          ws,
-		commands:        commands,
-		treeMgr:         treeMgr,
-		extraMCPServers: convertACPMCPServers(mcpServers, cwd, b.stderr),
+		cwd:                   cwd,
+		home:                  b.home,
+		options:               opts,
+		stderr:                b.stderr,
+		target:                ws,
+		commands:              commands,
+		treeMgr:               treeMgr,
+		extraMCPServers:       convertACPMCPServers(mcpServers, cwd, b.stderr),
+		additionalDirectories: normAdditionalDirs,
 	}
 	commands.host = host
 	commands.openProjectSession = host.openProjectSession
@@ -627,11 +634,7 @@ func (s *cliACPSession) SetThinking(_ context.Context, level string) (acp.Sessio
 }
 
 func (s *cliACPSession) SetMode(ctx context.Context, modeID string) (acp.SessionSnapshot, error) {
-	target, err := parseExecMode(modeID)
-	if err != nil {
-		return acp.SessionSnapshot{}, err
-	}
-	if _, err := s.host.switchExecMode(ctx, target); err != nil {
+	if _, err := s.host.switchPolicyMode(ctx, modeID); err != nil {
 		return acp.SessionSnapshot{}, err
 	}
 	return s.Snapshot(), nil
@@ -703,14 +706,13 @@ func (s *cliACPSession) Snapshot() acp.SessionSnapshot {
 		}
 	}
 
-	curMode := string(s.host.currentMode())
+	curMode := s.host.currentACPModeID()
 	modes := &acp.SessionModeState{
 		CurrentModeID: curMode,
 		AvailableModes: []acp.SessionMode{
-			{ID: string(execModeHost), Name: "Host", Description: "Full tool access within workspace"},
-			{ID: string(execModeSandbox), Name: "Sandbox", Description: "OS-sandboxed execution within workspace"},
-			{ID: string(execModeContainer), Name: "Container", Description: "Docker container-isolated execution"},
-			{ID: string(execModeReadOnly), Name: "Read-only", Description: "Restricted read-only workspace tools"},
+			{ID: string(policy.SandboxWorkspaceWrite), Name: "Workspace Write", Description: "OS/container-sandboxed execution confined to workspace"},
+			{ID: string(policy.SandboxReadOnly), Name: "Read-only", Description: "Restricted read-only workspace tools"},
+			{ID: string(policy.SandboxDangerFullAccess), Name: "Danger Full Access", Description: "Unrestricted host execution"},
 		},
 	}
 
@@ -765,10 +767,9 @@ func (s *cliACPSession) Snapshot() acp.SessionSnapshot {
 		Type:         "select",
 		CurrentValue: curMode,
 		Options: []acp.SessionConfigSelectOption{
-			{Value: string(execModeHost), Name: "Host", Description: "Full tool access within workspace"},
-			{Value: string(execModeSandbox), Name: "Sandbox", Description: "OS-sandboxed execution within workspace"},
-			{Value: string(execModeContainer), Name: "Container", Description: "Docker container-isolated execution"},
-			{Value: string(execModeReadOnly), Name: "Read-only", Description: "Restricted read-only workspace tools"},
+			{Value: string(policy.SandboxWorkspaceWrite), Name: "Workspace Write", Description: "OS/container-sandboxed execution confined to workspace"},
+			{Value: string(policy.SandboxReadOnly), Name: "Read-only", Description: "Restricted read-only workspace tools"},
+			{Value: string(policy.SandboxDangerFullAccess), Name: "Danger Full Access", Description: "Unrestricted host execution"},
 		},
 	})
 

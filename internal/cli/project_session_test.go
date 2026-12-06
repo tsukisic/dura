@@ -55,7 +55,7 @@ func TestCrossProjectResumeAndImport(t *testing.T) {
 				fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"answer"},"finish_reason":"stop"}]}`+"\n\ndata: [DONE]\n\n")
 			}))
 			t.Cleanup(server.Close)
-			opts, err := parseOptions([]string{"--offline", "--api", "openai-completions", "--base-url", server.URL, "--model", "fixture"}, io.Discard)
+			opts, err := parseOptions([]string{"--offline", "--exec-mode", "host", "--api", "openai-completions", "--base-url", server.URL, "--model", "fixture"}, io.Discard)
 			if err != nil {
 				t.Fatal(err)
 			}

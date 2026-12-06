@@ -1,0 +1,343 @@
+package orchestrate
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/gopi/codingtools"
+	"github.com/tsukisic/gopi/durable"
+	"github.com/tsukisic/gopi/durablesession"
+	"github.com/tsukisic/gopi/sdk"
+)
+
+type v3FakeMCPTool struct {
+	name     string
+	readOnly bool
+}
+
+func (t v3FakeMCPTool) Spec() agent.ToolSpec {
+	return agent.ToolSpec{
+		Name:        t.name,
+		Description: "fake mcp tool",
+		Parameters:  json.RawMessage(`{"type":"object"}`),
+	}
+}
+
+func (t v3FakeMCPTool) IsReadOnly() bool { return t.readOnly }
+
+func (t v3FakeMCPTool) Execute(_ context.Context, _ json.RawMessage, _ func(string)) ([]agent.Block, error) {
+	return []agent.Block{{Type: "text", Text: "mcp:" + t.name}}, nil
+}
+
+func TestV3RolesWorkerInheritsWorkspaceWriteNetworkBackendAndToolCeiling(t *testing.T) {
+	workDir := t.TempDir()
+	canonWork, err := filepath.EvalSymlinks(workDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extraDir := t.TempDir()
+	canonExtra, err := filepath.EvalSymlinks(extraDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	journalDir := t.TempDir()
+
+	var capturedPolicy codingtools.NormalizedSandboxPolicy
+	mgr := NewTreeManager(TreeConfig{
+		WorkDir:              canonWork,
+		ParentMode:           "workspace-write",
+		ParentSandboxMode:    "workspace-write",
+		ParentSandboxBackend: "docker",
+		ParentNetworkAccess:  true,
+		ParentSandboxImage:   "alpine:3.21",
+		ParentReadableRoots:  []string{canonExtra},
+		EnableV3Roles:        true,
+		MCPTools: []agent.Tool{
+			v3FakeMCPTool{name: "ro_mcp", readOnly: true},
+			v3FakeMCPTool{name: "rw_mcp", readOnly: false},
+		},
+		SandboxRunnerFactory: func(policy codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
+			capturedPolicy = policy
+			return &fakeChildSandboxRunner{}, nil
+		},
+	})
+
+	// 1. Spawn tool exposes v3 schema with explorer/worker.
+	spawn := mgr.spawnTool(callerScope{})
+	if ver := spawn.(durablesession.ToolVersion).DurableToolVersion(); ver != "3/tree/spawn_subagent" {
+		t.Fatalf("v3 version = %q, want 3/tree/spawn_subagent", ver)
+	}
+	if !strings.Contains(string(spawn.Spec().Parameters), `"explorer"`) || !strings.Contains(string(spawn.Spec().Parameters), `"worker"`) {
+		t.Fatalf("v3 schema missing explorer/worker: %s", spawn.Spec().Parameters)
+	}
+
+	// 2. explorer gets read-only + search + trusted read-only MCP only.
+	cfg := mgr.config()
+	expTools, expCloser, err := mgr.buildChildToolsWithCloser(nil, SubagentRecord{
+		ID:      "exp-1",
+		Depth:   1,
+		Mode:    "explorer",
+		WorkDir: canonWork,
+	}, cfg)
+	if err != nil {
+		t.Fatalf("buildChildTools explorer: %v", err)
+	}
+	if expCloser != nil {
+		defer expCloser()
+	}
+	var expNames []string
+	for _, tl := range expTools {
+		expNames = append(expNames, tl.Spec().Name)
+	}
+	for _, want := range []string{"read", "grep", "find", "ls", "ro_mcp"} {
+		if !slices.Contains(expNames, want) {
+			t.Fatalf("explorer missing %q: %v", want, expNames)
+		}
+	}
+	for _, forbid := range []string{"write", "edit", "bash", "rw_mcp"} {
+		if slices.Contains(expNames, forbid) {
+			t.Fatalf("explorer must not expose %q: %v", forbid, expNames)
+		}
+	}
+
+	// 3. worker under workspace-write inherits networkAccess=true, docker image, readableRoots, and OptionalDenyWrite.
+	workerTools, workerCloser, err := mgr.buildChildToolsWithCloser(nil, SubagentRecord{
+		ID:         "wrk-1",
+		Depth:      1,
+		Mode:       "worker",
+		WorkDir:    canonWork,
+		JournalDir: journalDir,
+	}, cfg)
+	if err != nil {
+		t.Fatalf("buildChildTools worker: %v", err)
+	}
+	if workerCloser != nil {
+		defer workerCloser()
+	}
+	if !capturedPolicy.AllowNetwork {
+		t.Fatalf("worker did not inherit ParentNetworkAccess=true")
+	}
+	if capturedPolicy.DockerImageRef != "alpine:3.21" {
+		t.Fatalf("worker DockerImageRef = %q, want alpine:3.21", capturedPolicy.DockerImageRef)
+	}
+	if !slices.Contains(capturedPolicy.ReadableRoots, canonExtra) {
+		t.Fatalf("worker did not inherit ReadableRoots %q: %v", canonExtra, capturedPolicy.ReadableRoots)
+	}
+	if len(capturedPolicy.OptionalDenyWrite) != 3 {
+		t.Fatalf("worker should use WorkspaceWriteSandboxPolicy OptionalDenyWrite, got %v", capturedPolicy.OptionalDenyWrite)
+	}
+	var workerNames []string
+	for _, tl := range workerTools {
+		workerNames = append(workerNames, tl.Spec().Name)
+	}
+	for _, want := range []string{"read", "bash", "edit", "write", "grep", "find", "ls", "ro_mcp", "rw_mcp"} {
+		if !slices.Contains(workerNames, want) {
+			t.Fatalf("worker missing %q: %v", want, workerNames)
+		}
+	}
+
+	// 4. Parent tool filter ceiling: if parent excluded bash, worker must NOT regain bash!
+	mgr.UpdateRuntimePolicy(TreeRuntimePolicy{
+		ParentMode:           "workspace-write",
+		ParentSandboxMode:    "workspace-write",
+		ParentSandboxBackend: "os",
+		ParentNetworkAccess:  true,
+		ParentAllowedTools:   []string{"read", "write", "edit", "grep"},
+		EnableV3Roles:        true,
+		SchemaVersion:        3,
+	})
+	filteredTools, filteredCloser, err := mgr.buildChildToolsWithCloser(nil, SubagentRecord{
+		ID:         "wrk-nobash",
+		Depth:      1,
+		Mode:       "worker",
+		WorkDir:    canonWork,
+		JournalDir: journalDir,
+	}, mgr.config())
+	if err != nil {
+		t.Fatalf("buildChildTools filtered worker: %v", err)
+	}
+	if filteredCloser != nil {
+		defer filteredCloser()
+	}
+	for _, tl := range filteredTools {
+		if tl.Spec().Name == "bash" {
+			t.Fatalf("worker regained excluded bash tool!")
+		}
+	}
+
+	// 5. read-only parent cannot spawn worker!
+	mgr.UpdateRuntimePolicy(TreeRuntimePolicy{
+		ParentMode:        "read-only",
+		ParentSandboxMode: "read-only",
+		EnableV3Roles:     true,
+		SchemaVersion:     3,
+	})
+	if err := checkSubagentModeAllowedWithConfig("read-only", mgr.config(), "worker", true, true); err == nil {
+		t.Fatal("read-only parent must not be allowed to spawn worker")
+	}
+}
+
+func TestV3WorkerDangerFullAccessHostBashReplayUnsafeAndRootLease(t *testing.T) {
+	ctx := context.Background()
+	workDir := t.TempDir()
+	canonWork, err := filepath.EvalSymlinks(workDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirA := filepath.Join(canonWork, "dirA")
+	dirB := filepath.Join(canonWork, "dirB")
+	if err := os.MkdirAll(dirA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dirB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(t.TempDir(), "root.sqlite")
+
+	// Verify danger-full-access worker receives real host bash with ReplayUnsafe and destructive guard.
+	mgrInspect := NewTreeManager(TreeConfig{
+		WorkDir:           canonWork,
+		ParentMode:        "danger-full-access",
+		ParentSandboxMode: "danger-full-access",
+		EnableV3Roles:     true,
+	})
+	tools, closer, err := mgrInspect.buildChildToolsWithCloser(nil, SubagentRecord{
+		ID:         "dfa-1",
+		Depth:      1,
+		Mode:       "worker",
+		WorkDir:    dirA,
+		JournalDir: t.TempDir(),
+	}, mgrInspect.config())
+	if err != nil {
+		t.Fatalf("buildChildTools danger-full-access worker: %v", err)
+	}
+	if closer != nil {
+		defer closer()
+	}
+	var bashTool agent.Tool
+	for _, tl := range tools {
+		if tl.Spec().Name == "bash" {
+			bashTool = tl
+		}
+	}
+	if bashTool == nil {
+		t.Fatal("danger-full-access worker must receive host bash tool")
+	}
+	if rs, ok := bashTool.(agent.ReplaySafeTool); ok && rs.ReplaySafe() {
+		t.Fatal("danger-full-access worker bash must remain ReplayUnsafe")
+	}
+	if rp, ok := bashTool.(durable.ToolReplayPolicy); ok && rp.ReplayPolicy() != durable.ReplayUnsafe {
+		t.Fatalf("danger-full-access worker bash ReplayPolicy = %v, want ReplayUnsafe", rp.ReplayPolicy())
+	}
+	// Real host bash succeeds for harmless command.
+	out, err := bashTool.Execute(ctx, json.RawMessage(`{"command":"pwd"}`), nil)
+	if err != nil || len(out) == 0 || !strings.Contains(out[0].Text, "dirA") {
+		t.Fatalf("worker host bash pwd failed: out=%+v err=%v", out, err)
+	}
+	// Built-in destructive bash guard blocks `rm -rf /`.
+	if _, err := bashTool.Execute(ctx, json.RawMessage(`{"command":"rm -rf /"}`), nil); err == nil || !strings.Contains(err.Error(), "destructive bash command blocked") {
+		t.Fatalf("worker host bash must block `rm -rf /`, got err=%v", err)
+	}
+
+	// Verify ROOT WriteLease on BOTH spawn and send:
+	// Worker 1 in dirA holds root lease -> spawning Worker 2 in sibling dirB MUST fail with conflict!
+	// After Worker 1 finishes -> spawning Worker 2 in dirB succeeds -> send to Worker 1 while Worker 2 is active MUST fail with conflict!
+	w1Started := make(chan struct{})
+	w1Release := make(chan struct{})
+	w2Started := make(chan struct{})
+	w2Release := make(chan struct{})
+	var w1Once, w2Once sync.Once
+	var rootStep atomic.Int32
+	var toolErrors []string
+	var errMu sync.Mutex
+
+	prov := providerFunc(func(callCtx context.Context, req agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
+		id := agent.IdentityFromContext(callCtx)
+		switch id.AgentID {
+		case "w1":
+			w1Once.Do(func() { close(w1Started) })
+			<-w1Release
+			return stopTextReply("w1 ok"), nil
+		case "w2":
+			w2Once.Do(func() { close(w2Started) })
+			<-w2Release
+			return stopTextReply("w2 ok"), nil
+		}
+		for _, m := range req.Messages {
+			if m.Role == "tool" {
+				for _, b := range m.Content {
+					if strings.Contains(b.Text, "lease") || strings.Contains(b.Text, "conflict") {
+						errMu.Lock()
+						toolErrors = append(toolErrors, b.Text)
+						errMu.Unlock()
+					}
+				}
+			}
+		}
+		switch rootStep.Add(1) {
+		case 1:
+			// Spawn w1 in dirA (non-blocking).
+			return toolCallReply(makeToolBlock("s1", "spawn_subagent", `{"id":"w1","role":"worker","work_dir":"dirA","prompt":"work A","wait":false}`)), nil
+		case 2:
+			<-w1Started
+			// Attempt to spawn w2 in sibling dirB while w1 holds root lease -> MUST fail!
+			return toolCallReply(makeToolBlock("s2", "spawn_subagent", `{"id":"w2","role":"worker","work_dir":"dirB","prompt":"work B","wait":false}`)), nil
+		case 3:
+			// Release w1 and wait for it to finish.
+			close(w1Release)
+			return toolCallReply(makeToolBlock("wt1", "wait_subagents", `{"ids":["w1"]}`)), nil
+		case 4:
+			// Now spawn w2 in dirB -> MUST succeed!
+			return toolCallReply(makeToolBlock("s3", "spawn_subagent", `{"id":"w2","role":"worker","work_dir":"dirB","prompt":"work B","wait":false}`)), nil
+		case 5:
+			<-w2Started
+			// Attempt to send follow-up to w1 (dirA) while w2 (dirB) holds root lease -> MUST fail!
+			return toolCallReply(makeToolBlock("snd1", "send_subagent", `{"id":"w1","prompt":"more A","wait":false}`)), nil
+		case 6:
+			close(w2Release)
+			return toolCallReply(makeToolBlock("wt2", "wait_subagents", `{"ids":["w2"]}`)), nil
+		default:
+			return stopTextReply("all done"), nil
+		}
+	})
+
+	mgr := NewTreeManager(TreeConfig{
+		Provider:          prov,
+		Model:             "mock",
+		WorkDir:           canonWork,
+		ParentMode:        "danger-full-access",
+		ParentSandboxMode: "danger-full-access",
+		EnableV3Roles:     true,
+	})
+	rootSess, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
+		Provider: prov,
+		Model:    "mock",
+		CWD:      canonWork,
+		Tools:    mgr.Tools(),
+		Controls: sdk.NewControls(false),
+	}, mgr.SessionOptions())
+	if err != nil {
+		t.Fatalf("OpenWithOptions: %v", err)
+	}
+	defer rootSess.Close()
+
+	if err := rootSess.Prompt(ctx, "test root lease across sibling subdirs"); err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+	errMu.Lock()
+	errsCopy := slices.Clone(toolErrors)
+	errMu.Unlock()
+	// Expect at least 2 lease conflicts: once on spawn(w2) while w1 held root lease,
+	// and once on send(w1) while w2 held root lease!
+	if len(errsCopy) < 2 {
+		t.Fatalf("expected >= 2 root write lease conflict errors (spawn + send across sibling subdirs), got %d: %v", len(errsCopy), errsCopy)
+	}
+}

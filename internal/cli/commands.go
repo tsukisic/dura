@@ -109,16 +109,12 @@ func (c *commandSet) Run(ctx context.Context, name, args string) (string, error)
 	case "import":
 		return c.importSession(ctx, args)
 	case "new", "clone":
-		var requestedMode execMode
+		var requestedMode string
 		var hasRequestedMode bool
 		if name == "new" && strings.TrimSpace(args) != "" {
 			fields := strings.Fields(args)
 			if isExecModeArg(fields[0]) {
-				m, err := parseExecMode(fields[0])
-				if err != nil {
-					return "", err
-				}
-				requestedMode = m
+				requestedMode = fields[0]
 				hasRequestedMode = true
 				args = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(args), fields[0]))
 			}
@@ -128,7 +124,7 @@ func (c *commandSet) Run(ctx context.Context, name, args string) (string, error)
 				return "", err
 			}
 			if hasRequestedMode && c.host != nil {
-				return c.host.switchExecMode(ctx, requestedMode)
+				return c.host.switchPolicyMode(ctx, requestedMode)
 			}
 			return "", nil
 		}
@@ -151,7 +147,7 @@ func (c *commandSet) Run(ctx context.Context, name, args string) (string, error)
 				return "", err
 			}
 			if hasRequestedMode && c.host != nil {
-				notice, err := c.host.switchExecMode(ctx, requestedMode)
+				notice, err := c.host.switchPolicyMode(ctx, requestedMode)
 				if err != nil {
 					return dst, err
 				}

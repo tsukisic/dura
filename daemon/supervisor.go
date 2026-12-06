@@ -13,6 +13,7 @@ import (
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/durable"
 	"github.com/tsukisic/gopi/durablesession"
+	"github.com/tsukisic/gopi/internal/policy"
 	"github.com/tsukisic/gopi/provider"
 )
 
@@ -265,23 +266,29 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 	// Build live tool candidates for fingerprint check when live tasks or pending mode switch exist.
 	var candidates []ToolCandidate
 	var candidateClosers []func() error
+	var candidateBuildErrs []error
 	defer func() {
 		for _, fn := range candidateClosers {
 			_ = fn()
 		}
 	}()
 
+	activePol, pendingPol := decodeRunPolicies(run)
 	hasLiveTasks := len(raw.LiveTasks) > 0
 	hasPendingMode := strings.TrimSpace(run.PendingExecMode) != ""
+	requireFPCheck := false
 	if (hasLiveTasks || hasPendingMode) && !run.EphemeralMCPBound && raw.Exists && !raw.Uninitialized {
+		requireFPCheck = true
 		activeTools, activeCloser, err := d.factory.BuildToolCatalog(ctx, SessionOpenParams{
 			SessionID:           run.SessionID,
 			SessionDB:           run.SessionDB,
 			JournalDir:          run.JournalDir,
 			CWD:                 run.CWD,
+			Source:              run.Source,
 			ExecMode:            run.ActiveExecMode,
 			SandboxImage:        run.ActiveSandboxImageRef,
 			Model:               run.Model,
+			Policy:              activePol,
 			AcknowledgedIntents: run.AcknowledgedIntentSet(),
 			EnableSubagents:     hasSubagentDocument(raw),
 		})
@@ -290,6 +297,8 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 			if activeCloser != nil {
 				candidateClosers = append(candidateClosers, activeCloser)
 			}
+		} else {
+			candidateBuildErrs = append(candidateBuildErrs, fmt.Errorf("active candidate: %w", err))
 		}
 		if hasPendingMode {
 			pendingTools, pendingCloser, err := d.factory.BuildToolCatalog(ctx, SessionOpenParams{
@@ -297,9 +306,11 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 				SessionDB:           run.SessionDB,
 				JournalDir:          run.JournalDir,
 				CWD:                 run.CWD,
+				Source:              run.Source,
 				ExecMode:            run.PendingExecMode,
 				SandboxImage:        run.PendingSandboxImageRef,
 				Model:               run.Model,
+				Policy:              pendingPol,
 				AcknowledgedIntents: run.AcknowledgedIntentSet(),
 				EnableSubagents:     hasSubagentDocument(raw),
 			})
@@ -308,19 +319,23 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 				if pendingCloser != nil {
 					candidateClosers = append(candidateClosers, pendingCloser)
 				}
+			} else {
+				candidateBuildErrs = append(candidateBuildErrs, fmt.Errorf("pending candidate: %w", err))
 			}
 		}
 	}
 
 	verdict := CheckRecoverySafety(ctx, SafetyCheckInput{
-		SessionDB:           run.SessionDB,
-		JournalDir:          run.JournalDir,
-		Raw:                 raw,
-		AcknowledgedIntents: run.AcknowledgedIntentSet(),
-		EphemeralMCPBound:   run.EphemeralMCPBound,
-		PendingRetry:        run.State == RunStateBackoff,
-		LiveToolsCandidates: candidates,
-		CheckLatestWhenIdle: hasPendingMode,
+		SessionDB:               run.SessionDB,
+		JournalDir:              run.JournalDir,
+		Raw:                     raw,
+		AcknowledgedIntents:     run.AcknowledgedIntentSet(),
+		EphemeralMCPBound:       run.EphemeralMCPBound,
+		PendingRetry:            run.State == RunStateBackoff,
+		LiveToolsCandidates:     candidates,
+		CheckLatestWhenIdle:     hasPendingMode,
+		RequireFingerprintCheck: requireFPCheck,
+		CandidateBuildErrors:    candidateBuildErrs,
 	})
 	if !verdict.Safe {
 		closeOwner()
@@ -351,12 +366,18 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 			run.ActiveExecMode = run.PendingExecMode
 			run.ActiveSandboxPolicyJSON = run.PendingSandboxPolicyJSON
 			run.ActiveSandboxImageRef = run.PendingSandboxImageRef
+			if run.PendingPolicyJSON != "" {
+				run.ActivePolicyJSON = run.PendingPolicyJSON
+				run.PolicySnapshotVersion = policy.PolicySnapshotVersion
+			}
+			activePol = pendingPol
 		} else {
 			_ = d.store.RollbackModeSwitchPending(ctx, run.SessionID)
 		}
 		run.PendingExecMode = ""
 		run.PendingSandboxPolicyJSON = ""
 		run.PendingSandboxImageRef = ""
+		run.PendingPolicyJSON = ""
 	}
 
 	// Close candidate tool backends before opening the real session.
@@ -372,9 +393,11 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 			SessionDB:           run.SessionDB,
 			JournalDir:          run.JournalDir,
 			CWD:                 run.CWD,
+			Source:              run.Source,
 			ExecMode:            run.ActiveExecMode,
 			SandboxImage:        run.ActiveSandboxImageRef,
 			Model:               run.Model,
+			Policy:              activePol,
 			Owner:               owner,
 			AcknowledgedIntents: run.AcknowledgedIntentSet(),
 			EnableSubagents:     hasSubagentDocument(raw),
@@ -405,9 +428,11 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 			SessionDB:           run.SessionDB,
 			JournalDir:          run.JournalDir,
 			CWD:                 run.CWD,
+			Source:              run.Source,
 			ExecMode:            run.ActiveExecMode,
 			SandboxImage:        run.ActiveSandboxImageRef,
 			Model:               run.Model,
+			Policy:              activePol,
 			Owner:               owner,
 			AcknowledgedIntents: run.AcknowledgedIntentSet(),
 			EnableSubagents:     hasSubagentDocument(raw),
@@ -437,6 +462,39 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 func hasSubagentDocument(raw durable.RawInspection) bool {
 	doc, ok := raw.Document("gopi.subagents")
 	return ok && len(doc.Value) > 0
+}
+
+func decodeRunPolicies(run SupervisedRun) (activePol, pendingPol *policy.EffectivePolicy) {
+	if run.PolicySnapshotVersion <= 0 {
+		return nil, nil
+	}
+	if strings.TrimSpace(run.ActivePolicyJSON) != "" {
+		if p, err := policy.UnmarshalSnapshot(run.ActivePolicyJSON); err == nil {
+			if strings.TrimSpace(run.ActiveExecMode) != "" && p.StoredModeString() != run.ActiveExecMode {
+				if adjusted, adjErr := p.WithModeSwitch(run.ActiveExecMode); adjErr == nil {
+					p = adjusted
+				}
+			}
+			activePol = &p
+		}
+	}
+	if strings.TrimSpace(run.PendingExecMode) != "" {
+		if strings.TrimSpace(run.PendingPolicyJSON) != "" {
+			if p, err := policy.UnmarshalSnapshot(run.PendingPolicyJSON); err == nil {
+				if p.StoredModeString() != run.PendingExecMode {
+					if adjusted, adjErr := p.WithModeSwitch(run.PendingExecMode); adjErr == nil {
+						p = adjusted
+					}
+				}
+				pendingPol = &p
+			}
+		} else if activePol != nil {
+			if adjusted, err := activePol.WithModeSwitch(run.PendingExecMode); err == nil {
+				pendingPol = &adjusted
+			}
+		}
+	}
+	return activePol, pendingPol
 }
 
 func (d *Daemon) classifySettledRun(ctx context.Context, run SupervisedRun, raw durable.RawInspection) {

@@ -93,7 +93,7 @@ func TestExecModeFlagsSettingsAndACPFourModes(t *testing.T) {
 		t.Fatalf("sandboxImage from settings = %q, want alpine:3.21", got)
 	}
 
-	// ACP Snapshot exposes all 4 modes in BOTH AvailableModes and ConfigOptions["mode"].
+	// ACP Snapshot exposes the 3 standard modes in BOTH AvailableModes and ConfigOptions["mode"].
 	ctx := context.Background()
 	cwd := t.TempDir()
 	reg, err := provider.LoadRegistry()
@@ -124,14 +124,14 @@ func TestExecModeFlagsSettingsAndACPFourModes(t *testing.T) {
 		routes: routes,
 	}
 	snap := acpSess.Snapshot()
-	if snap.Modes == nil || snap.Modes.CurrentModeID != "sandbox" {
+	if snap.Modes == nil || snap.Modes.CurrentModeID != "workspace-write" {
 		t.Fatalf("unexpected ACP modes state: %+v", snap.Modes)
 	}
 	var availIDs []string
 	for _, am := range snap.Modes.AvailableModes {
 		availIDs = append(availIDs, am.ID)
 	}
-	for _, want := range []string{"host", "sandbox", "container", "readonly"} {
+	for _, want := range []string{"workspace-write", "read-only", "danger-full-access"} {
 		if !slices.Contains(availIDs, want) {
 			t.Fatalf("ACP AvailableModes missing %q: %v", want, availIDs)
 		}
@@ -144,7 +144,7 @@ func TestExecModeFlagsSettingsAndACPFourModes(t *testing.T) {
 			}
 		}
 	}
-	for _, want := range []string{"host", "sandbox", "container", "readonly"} {
+	for _, want := range []string{"workspace-write", "read-only", "danger-full-access"} {
 		if !slices.Contains(cfgModeVals, want) {
 			t.Fatalf("ACP ConfigOptions[mode] missing %q: %v", want, cfgModeVals)
 		}

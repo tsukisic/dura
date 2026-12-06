@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/gopi/internal/policy"
 )
 
 type options struct {
@@ -31,9 +32,12 @@ type options struct {
 	excludeTools                                        string
 	mode, api, endpoint, model, session, system, tools  string
 	execMode, sandboxImage                              string
+	execModeExplicit                                    bool
+	sandboxMode, sandboxBackend                         string
+	networkAccess, networkAccessExplicit                bool
 	mcpURL, mcpTokenEnv, mcpConfig, traceFile           string
 	hooksConfig                                         string
-	subagents                                           bool
+	subagents, subagentsExplicit                        bool
 	print, ephemeral, deepSeekThinking                  bool
 	latest, resume, noTools                             bool
 	sessionID, sessionDir, exportPath, trust            string
@@ -65,8 +69,11 @@ func newOptionsFlagSet(o *options, stderr io.Writer) *flag.FlagSet {
 	f.StringVar(&o.session, "session", "", "open a session by path or ID prefix")
 	f.StringVar(&o.system, "system-prompt", "", "use system text or a file in place of the default prompt")
 	f.StringVar(&o.toolExecution, "tool-execution", "", "tool batch policy: parallel (default) or sequential")
-	f.StringVar(&o.execMode, "exec-mode", "", "execution mode: host (default), readonly, sandbox, or container")
-	f.StringVar(&o.sandboxImage, "sandbox-image", os.Getenv("GOPI_SANDBOX_IMAGE"), "Docker image reference for --exec-mode container")
+	f.StringVar(&o.sandboxMode, "sandbox", "", "sandbox mode: workspace-write (default), read-only, or danger-full-access")
+	f.StringVar(&o.sandboxBackend, "sandbox-backend", "", "sandbox backend for workspace-write: os (default) or docker")
+	f.BoolVar(&o.networkAccess, "network-access", false, "allow network access inside workspace-write sandbox")
+	f.StringVar(&o.execMode, "exec-mode", "", "legacy execution mode: host, readonly, sandbox, or container")
+	f.StringVar(&o.sandboxImage, "sandbox-image", os.Getenv("GOPI_SANDBOX_IMAGE"), "Docker image reference for docker/container sandbox")
 	f.StringVar(&o.mcpURL, "mcp-url", os.Getenv("GOPI_MCP_URL"), "external Streamable HTTP MCP endpoint URL")
 	f.StringVar(&o.mcpTokenEnv, "mcp-token-env", os.Getenv("GOPI_MCP_TOKEN_ENV"), "environment variable holding bearer token for --mcp-url")
 	f.StringVar(&o.mcpConfig, "mcp-config", os.Getenv("GOPI_MCP_CONFIG"), "path to JSON file defining mcpServers")
@@ -122,6 +129,15 @@ func parseOptions(args []string, stderr io.Writer) (options, error) {
 		if opt.Name == "tools" || opt.Name == "t" {
 			o.toolsExplicit = true
 		}
+		if opt.Name == "exec-mode" {
+			o.execModeExplicit = true
+		}
+		if opt.Name == "network-access" {
+			o.networkAccessExplicit = true
+		}
+		if opt.Name == "subagents" {
+			o.subagentsExplicit = true
+		}
 	})
 	if o.print {
 		if o.mode == "auto" {
@@ -143,6 +159,19 @@ func parseOptions(args []string, stderr io.Writer) (options, error) {
 	}
 	if err := agent.ToolExecutionMode(o.toolExecution).Validate(); err != nil {
 		return o, err
+	}
+	if strings.TrimSpace(o.sandboxMode) != "" && strings.TrimSpace(o.execMode) != "" {
+		return o, errors.New("cannot combine --sandbox and --exec-mode")
+	}
+	if strings.TrimSpace(o.sandboxMode) != "" {
+		if _, err := policy.ParseSandboxMode(o.sandboxMode); err != nil {
+			return o, err
+		}
+	}
+	if strings.TrimSpace(o.sandboxBackend) != "" {
+		if _, err := policy.ParseSandboxBackend(o.sandboxBackend); err != nil {
+			return o, err
+		}
 	}
 	if _, err := parseExecMode(o.execMode); err != nil {
 		return o, err

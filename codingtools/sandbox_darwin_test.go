@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -182,5 +183,97 @@ func TestMacOSSeatbeltRealSandbox(t *testing.T) {
 	// 9. Missing sandbox-exec binary fails closed with ErrSandboxUnavailable.
 	if _, err := newSeatbeltRunner(norm, "/nonexistent/path/sandbox-exec"); !errors.Is(err, ErrSandboxUnavailable) {
 		t.Fatalf("missing sandbox-exec must return ErrSandboxUnavailable, got %v", err)
+	}
+}
+
+func TestMacOSSeatbeltAllowNetworkIPOnlyBlocksUnixSocket(t *testing.T) {
+	ctx := context.Background()
+	// Use a short /tmp dir so Unix socket path stays well below sun_path limit (104 bytes on macOS).
+	root, err := os.MkdirTemp("/tmp", "gopi-sbx-net-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	canonRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Listen on a real Unix domain socket INSIDE the writable workspace root!
+	sockPath := filepath.Join(canonRoot, "durad.sock")
+	unixLis, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("net.Listen unix %s: %v", sockPath, err)
+	}
+	defer unixLis.Close()
+	go func() {
+		for {
+			c, err := unixLis.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = c.Write([]byte("UNIX_LEAKED"))
+			_ = c.Close()
+		}
+	}()
+
+	// Listen on a real loopback HTTP server for IP connectivity verification.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, "TCP_IP_OK")
+	}))
+	defer srv.Close()
+
+	policy := WorkspaceWriteSandboxPolicy(canonRoot, true, nil)
+	norm, err := NormalizeSandboxPolicy(policy)
+	if err != nil {
+		t.Fatalf("NormalizeSandboxPolicy: %v", err)
+	}
+	runner, err := NewOSSandboxRunner(norm)
+	if err != nil {
+		t.Fatalf("NewOSSandboxRunner: %v", err)
+	}
+	defer runner.Close()
+
+	// 1. Loopback TCP outbound AND bind/listen/accept inside sandbox MUST succeed.
+	tcpCmd := fmt.Sprintf(`python3 -c '
+import socket, urllib.request
+body = urllib.request.urlopen(%q, timeout=2).read().decode()
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.bind(("127.0.0.1", 0))
+s.listen(1)
+port = s.getsockname()[1]
+c = socket.create_connection(("127.0.0.1", port), timeout=2)
+conn, _ = s.accept()
+c.sendall(b"ping")
+got = conn.recv(16).decode()
+conn.close(); c.close(); s.close()
+print(body, got)
+'`, srv.URL)
+	res, err := runner.Run(ctx, canonRoot, tcpCmd, 10*time.Second, nil)
+	if err != nil {
+		t.Fatalf("tcp command error: %v", err)
+	}
+	if res.ExitCode != 0 || !strings.Contains(res.Output, "TCP_IP_OK ping") {
+		t.Fatalf("expected IP outbound + loopback bind/connect to succeed under AllowNetwork:true, got code=%d out=%q", res.ExitCode, res.Output)
+	}
+
+	// 2. Connecting to AF_UNIX socket (even inside the writable workspace!) MUST fail with EPERM!
+	unixCmd := fmt.Sprintf(`python3 -c '
+import errno, socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+try:
+    s.connect(%q)
+    print("UNEXPECTED_CONNECT:", s.recv(32))
+    sys.exit(0)
+except OSError as e:
+    print("ERRNO:", e.errno, errno.errorcode.get(e.errno, ""))
+    sys.exit(42 if e.errno == errno.EPERM else 99)
+'`, sockPath)
+	res, err = runner.Run(ctx, canonRoot, unixCmd, 10*time.Second, nil)
+	if err != nil {
+		t.Fatalf("unix socket command error: %v", err)
+	}
+	if res.ExitCode != 42 || strings.Contains(res.Output, "UNIX_LEAKED") || !strings.Contains(res.Output, "EPERM") {
+		t.Fatalf("expected AF_UNIX connect inside writable workspace to fail with EPERM (exit 42), got code=%d out=%q", res.ExitCode, res.Output)
 	}
 }

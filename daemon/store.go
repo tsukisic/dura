@@ -36,6 +36,9 @@ CREATE TABLE IF NOT EXISTS supervised_runs (
 	pending_exec_mode TEXT NOT NULL DEFAULT '',
 	pending_sandbox_policy_json TEXT NOT NULL DEFAULT '',
 	pending_sandbox_image_ref TEXT NOT NULL DEFAULT '',
+	policy_snapshot_version INTEGER NOT NULL DEFAULT 0,
+	active_policy_json TEXT NOT NULL DEFAULT '',
+	pending_policy_json TEXT NOT NULL DEFAULT '',
 	base_turn_key TEXT NOT NULL DEFAULT '',
 	active_attempt_key TEXT NOT NULL DEFAULT '',
 	attempt_count INTEGER NOT NULL DEFAULT 0,
@@ -160,6 +163,9 @@ type SupervisedRun struct {
 	PendingExecMode          string `json:"pendingExecMode,omitempty"`
 	PendingSandboxPolicyJSON string `json:"pendingSandboxPolicyJson,omitempty"`
 	PendingSandboxImageRef   string `json:"pendingSandboxImageRef,omitempty"`
+	PolicySnapshotVersion    int    `json:"policySnapshotVersion,omitempty"`
+	ActivePolicyJSON         string `json:"activePolicyJson,omitempty"`
+	PendingPolicyJSON        string `json:"pendingPolicyJson,omitempty"`
 	BaseTurnKey              string `json:"baseTurnKey,omitempty"`
 	ActiveAttemptKey         string `json:"activeAttemptKey,omitempty"`
 	AttemptCount             int    `json:"attemptCount"`
@@ -308,7 +314,53 @@ func OpenStore(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("daemon: initialize schema: %w", err)
 	}
+	if err := migrateSupervisedRunsPolicyColumns(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("daemon: migrate supervised_runs policy columns: %w", err)
+	}
 	return &Store{path: abs, db: db}, nil
+}
+
+func migrateSupervisedRunsPolicyColumns(db *sql.DB) error {
+	rows, err := db.Query(`PRAGMA table_info(supervised_runs)`)
+	if err != nil {
+		return err
+	}
+	existing := make(map[string]bool)
+	for rows.Next() {
+		var (
+			cid        int
+			name, ctyp string
+			notNull    int
+			dflt       sql.NullString
+			pk         int
+		)
+		if err := rows.Scan(&cid, &name, &ctyp, &notNull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		existing[name] = true
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	alters := []struct {
+		col string
+		ddl string
+	}{
+		{"policy_snapshot_version", `ALTER TABLE supervised_runs ADD COLUMN policy_snapshot_version INTEGER NOT NULL DEFAULT 0`},
+		{"active_policy_json", `ALTER TABLE supervised_runs ADD COLUMN active_policy_json TEXT NOT NULL DEFAULT ''`},
+		{"pending_policy_json", `ALTER TABLE supervised_runs ADD COLUMN pending_policy_json TEXT NOT NULL DEFAULT ''`},
+	}
+	for _, a := range alters {
+		if existing[a.col] {
+			continue
+		}
+		if _, err := db.Exec(a.ddl); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Close closes the underlying SQLite handle.
@@ -339,6 +391,7 @@ const supervisedRunCols = `
 	incident_seq, acknowledged_intents_json, model, thinking_level,
 	active_exec_mode, active_sandbox_policy_json, active_sandbox_image_ref,
 	pending_exec_mode, pending_sandbox_policy_json, pending_sandbox_image_ref,
+	policy_snapshot_version, active_policy_json, pending_policy_json,
 	base_turn_key, active_attempt_key, attempt_count, next_retry_at,
 	ephemeral_mcp_bound, last_error, created_at, updated_at`
 
@@ -350,6 +403,7 @@ func scanSupervisedRun(row interface{ Scan(...any) error }) (SupervisedRun, erro
 		&r.IncidentSeq, &r.AcknowledgedIntentsJSON, &r.Model, &r.ThinkingLevel,
 		&r.ActiveExecMode, &r.ActiveSandboxPolicyJSON, &r.ActiveSandboxImageRef,
 		&r.PendingExecMode, &r.PendingSandboxPolicyJSON, &r.PendingSandboxImageRef,
+		&r.PolicySnapshotVersion, &r.ActivePolicyJSON, &r.PendingPolicyJSON,
 		&r.BaseTurnKey, &r.ActiveAttemptKey, &r.AttemptCount, &r.NextRetryAt,
 		&eph, &r.LastError, &r.CreatedAt, &r.UpdatedAt,
 	)
@@ -398,9 +452,10 @@ func (s *Store) UpsertSupervisedRun(ctx context.Context, r SupervisedRun) error 
 			incident_seq, acknowledged_intents_json, model, thinking_level,
 			active_exec_mode, active_sandbox_policy_json, active_sandbox_image_ref,
 			pending_exec_mode, pending_sandbox_policy_json, pending_sandbox_image_ref,
+			policy_snapshot_version, active_policy_json, pending_policy_json,
 			base_turn_key, active_attempt_key, attempt_count, next_retry_at,
 			ephemeral_mcp_bound, last_error, created_at, updated_at
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(session_id) DO UPDATE SET
 			session_db = excluded.session_db,
 			journal_dir = excluded.journal_dir,
@@ -416,6 +471,9 @@ func (s *Store) UpsertSupervisedRun(ctx context.Context, r SupervisedRun) error 
 			pending_exec_mode = excluded.pending_exec_mode,
 			pending_sandbox_policy_json = excluded.pending_sandbox_policy_json,
 			pending_sandbox_image_ref = excluded.pending_sandbox_image_ref,
+			policy_snapshot_version = excluded.policy_snapshot_version,
+			active_policy_json = excluded.active_policy_json,
+			pending_policy_json = excluded.pending_policy_json,
 			base_turn_key = excluded.base_turn_key,
 			active_attempt_key = excluded.active_attempt_key,
 			attempt_count = excluded.attempt_count,
@@ -427,6 +485,7 @@ func (s *Store) UpsertSupervisedRun(ctx context.Context, r SupervisedRun) error 
 		r.IncidentSeq, r.AcknowledgedIntentsJSON, r.Model, r.ThinkingLevel,
 		r.ActiveExecMode, r.ActiveSandboxPolicyJSON, r.ActiveSandboxImageRef,
 		r.PendingExecMode, r.PendingSandboxPolicyJSON, r.PendingSandboxImageRef,
+		r.PolicySnapshotVersion, r.ActivePolicyJSON, r.PendingPolicyJSON,
 		r.BaseTurnKey, r.ActiveAttemptKey, r.AttemptCount, r.NextRetryAt,
 		boolToInt(r.EphemeralMCPBound), r.LastError, r.CreatedAt, r.UpdatedAt,
 	)
@@ -506,13 +565,19 @@ func (s *Store) DeleteSupervisedRun(ctx context.Context, sessionID string) error
 
 // BeginModeSwitchPending writes pending_* columns without touching active_*.
 func (s *Store) BeginModeSwitchPending(ctx context.Context, sessionID, mode, policyJSON, imageRef string) error {
+	return s.BeginModeSwitchPendingWithPolicy(ctx, sessionID, mode, policyJSON, imageRef, "")
+}
+
+// BeginModeSwitchPendingWithPolicy writes pending_* columns including the
+// versioned effective policy snapshot JSON without touching active_*.
+func (s *Store) BeginModeSwitchPendingWithPolicy(ctx context.Context, sessionID, mode, sandboxPolicyJSON, imageRef, pendingPolicyJSON string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE supervised_runs
-		SET pending_exec_mode = ?, pending_sandbox_policy_json = ?, pending_sandbox_image_ref = ?, updated_at = ?
+		SET pending_exec_mode = ?, pending_sandbox_policy_json = ?, pending_sandbox_image_ref = ?, pending_policy_json = ?, updated_at = ?
 		WHERE session_id = ?`,
-		mode, policyJSON, imageRef, formatTS(time.Now()), sessionID,
+		mode, sandboxPolicyJSON, imageRef, pendingPolicyJSON, formatTS(time.Now()), sessionID,
 	)
 	return err
 }
@@ -526,9 +591,12 @@ func (s *Store) CommitModeSwitchPending(ctx context.Context, sessionID string) e
 		SET active_exec_mode = CASE WHEN pending_exec_mode <> '' THEN pending_exec_mode ELSE active_exec_mode END,
 		    active_sandbox_policy_json = CASE WHEN pending_exec_mode <> '' THEN pending_sandbox_policy_json ELSE active_sandbox_policy_json END,
 		    active_sandbox_image_ref = CASE WHEN pending_exec_mode <> '' THEN pending_sandbox_image_ref ELSE active_sandbox_image_ref END,
+		    active_policy_json = CASE WHEN pending_policy_json <> '' THEN pending_policy_json ELSE active_policy_json END,
+		    policy_snapshot_version = CASE WHEN pending_policy_json <> '' THEN 1 ELSE policy_snapshot_version END,
 		    pending_exec_mode = '',
 		    pending_sandbox_policy_json = '',
 		    pending_sandbox_image_ref = '',
+		    pending_policy_json = '',
 		    updated_at = ?
 		WHERE session_id = ?`,
 		formatTS(time.Now()), sessionID,
@@ -542,7 +610,7 @@ func (s *Store) RollbackModeSwitchPending(ctx context.Context, sessionID string)
 	defer s.mu.Unlock()
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE supervised_runs
-		SET pending_exec_mode = '', pending_sandbox_policy_json = '', pending_sandbox_image_ref = '', updated_at = ?
+		SET pending_exec_mode = '', pending_sandbox_policy_json = '', pending_sandbox_image_ref = '', pending_policy_json = '', updated_at = ?
 		WHERE session_id = ?`,
 		formatTS(time.Now()), sessionID,
 	)

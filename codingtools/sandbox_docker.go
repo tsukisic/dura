@@ -261,22 +261,44 @@ func buildDockerRunArgs(
 		"-v", policy.Root+":/workspace:rw",
 	)
 
+	// Mount additional read-only roots at their canonical host paths.
+	var mountedReadable []string
+	for _, r := range policy.ReadableRoots {
+		if r == policy.Root || isWithinResolvedRoot(policy.Root, r) {
+			continue
+		}
+		info, err := lstat(r)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		args = append(args, "-v", r+":"+r+":ro")
+		mountedReadable = append(mountedReadable, r)
+	}
+
 	hideSet := make(map[string]struct{}, len(policy.DenyRead)+len(policy.ProtectedPaths))
 	var hidePaths []string
+	var readableHidePaths []string
 	for _, list := range [][]string{policy.DenyRead, policy.ProtectedPaths} {
 		for _, p := range list {
-			if !isWithinResolvedRoot(policy.Root, p) {
-				// Outside workspace root: never mounted into the container at all.
+			if isWithinResolvedRoot(policy.Root, p) {
+				if _, ok := hideSet[p]; !ok {
+					hideSet[p] = struct{}{}
+					hidePaths = append(hidePaths, p)
+				}
 				continue
 			}
-			if _, ok := hideSet[p]; !ok {
-				hideSet[p] = struct{}{}
-				hidePaths = append(hidePaths, p)
+			if _, underReadable := matchesAnyRule(mountedReadable, p); underReadable {
+				if _, ok := hideSet[p]; !ok {
+					hideSet[p] = struct{}{}
+					readableHidePaths = append(readableHidePaths, p)
+				}
 			}
 		}
 	}
 	sortByPathDepth(hidePaths)
+	sortByPathDepth(readableHidePaths)
 
+	strictROSet := make(map[string]struct{}, len(policy.DenyWrite))
 	var roPaths []string
 	for _, p := range policy.DenyWrite {
 		if !isWithinResolvedRoot(policy.Root, p) {
@@ -285,9 +307,25 @@ func buildDockerRunArgs(
 		if _, hidden := hideSet[p]; hidden {
 			continue
 		}
+		strictROSet[p] = struct{}{}
 		roPaths = append(roPaths, p)
 	}
 	sortByPathDepth(roPaths)
+
+	var optROPaths []string
+	for _, p := range policy.OptionalDenyWrite {
+		if !isWithinResolvedRoot(policy.Root, p) {
+			continue
+		}
+		if _, hidden := hideSet[p]; hidden {
+			continue
+		}
+		if _, strict := strictROSet[p]; strict {
+			continue
+		}
+		optROPaths = append(optROPaths, p)
+	}
+	sortByPathDepth(optROPaths)
 
 	containerDest := func(p string) (string, error) {
 		rel, err := filepath.Rel(policy.Root, p)
@@ -300,7 +338,7 @@ func buildDockerRunArgs(
 		return "/workspace/" + filepath.ToSlash(rel), nil
 	}
 
-	// 1. Workspace-internal DenyWrite: existing file/dir -> -v <p>:/workspace/<rel>:ro.
+	// 1. Workspace-internal strict DenyWrite: existing file/dir -> -v <p>:/workspace/<rel>:ro.
 	for _, p := range roPaths {
 		dest, err := containerDest(p)
 		if err != nil {
@@ -315,6 +353,23 @@ func buildDockerRunArgs(
 				continue
 			}
 			return nil, fmt.Errorf("codingtools: lstat DenyWrite %q: %w", p, err)
+		}
+		args = append(args, "-v", p+":"+dest+":ro")
+	}
+
+	// 1b. Workspace-internal OptionalDenyWrite (default .env/.gopi/.git/hooks):
+	//     ro-bind when present, skip ONLY on ENOENT (never creating host placeholders).
+	for _, p := range optROPaths {
+		dest, err := containerDest(p)
+		if err != nil {
+			return nil, err
+		}
+		_, err = lstat(p)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("codingtools: lstat OptionalDenyWrite %q: %w", p, err)
 		}
 		args = append(args, "-v", p+":"+dest+":ro")
 	}
@@ -341,6 +396,22 @@ func buildDockerRunArgs(
 			args = append(args, "--mount", fmt.Sprintf("type=tmpfs,destination=%s,readonly,tmpfs-size=0", dest))
 		} else {
 			args = append(args, "-v", "/dev/null:"+dest+":ro")
+		}
+	}
+
+	// 2b. Overlay any DenyRead/ProtectedPaths residing inside mounted ReadableRoots.
+	for _, p := range readableHidePaths {
+		info, err := lstat(p)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("codingtools: lstat readable-root deny %q: %w", p, err)
+		}
+		if info.IsDir() {
+			args = append(args, "--mount", fmt.Sprintf("type=tmpfs,destination=%s,readonly,tmpfs-size=0", p))
+		} else {
+			args = append(args, "-v", "/dev/null:"+p+":ro")
 		}
 	}
 

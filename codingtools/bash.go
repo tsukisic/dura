@@ -33,6 +33,9 @@ func decodeBashArgs(raw json.RawMessage) (bashArgs, error) {
 	if args.Timeout != nil && (*args.Timeout <= 0 || *args.Timeout > maxTimeoutSeconds) {
 		return args, fmt.Errorf("invalid timeout: expected a positive number of seconds up to %g", maxTimeoutSeconds)
 	}
+	if err := CheckDestructiveBashCommand(*args.Command); err != nil {
+		return args, err
+	}
 	return args, nil
 }
 

@@ -408,3 +408,120 @@ func TestBwrapArgsScenarioAAndB(t *testing.T) {
 		}
 	}
 }
+
+func TestBwrapWorkspaceWriteEmptyRepoAndReadableRoots(t *testing.T) {
+	ctx := context.Background()
+	emptyRepo := t.TempDir()
+	canonRepo, err := filepath.EvalSymlinks(emptyRepo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extraDir := t.TempDir()
+	canonExtra, err := filepath.EvalSymlinks(extraDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extraFile := filepath.Join(canonExtra, "ref.txt")
+	if err := os.WriteFile(extraFile, []byte("EXTRA_READ_CONTENT\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	extraSecret := filepath.Join(canonExtra, "secret.env")
+	if err := os.WriteFile(extraSecret, []byte("DENIED_IN_EXTRA\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Fresh empty repo (missing .env, .gopi, .git/hooks) MUST launch cleanly under WorkspaceWriteSandboxPolicy
+	//    without creating any placeholder files on host!
+	policy := WorkspaceWriteSandboxPolicy(canonRepo, true, []string{canonExtra})
+	policy.DenyRead = append(policy.DenyRead, extraSecret)
+	norm, err := NormalizeSandboxPolicy(policy)
+	if err != nil {
+		t.Fatalf("NormalizeSandboxPolicy: %v", err)
+	}
+	args, err := BuildBwrapArgs(norm, canonRepo, "echo ok")
+	if err != nil {
+		t.Fatalf("empty-repo WorkspaceWriteSandboxPolicy BuildBwrapArgs failed: %v", err)
+	}
+	joined := strings.Join(args, " ")
+	if strings.Contains(joined, "--unshare-net") {
+		t.Fatalf("AllowNetwork:true must not include --unshare-net: %s", joined)
+	}
+	if !strings.Contains(joined, "--ro-bind "+canonExtra+" "+canonExtra) {
+		t.Fatalf("expected --ro-bind for ReadableRoots %q, got: %s", canonExtra, joined)
+	}
+	// Verify zero placeholder files were created on host!
+	for _, rel := range []string{".env", ".gopi", filepath.Join(".git", "hooks")} {
+		if _, statErr := os.Lstat(filepath.Join(canonRepo, rel)); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("placeholder %q should NOT exist on host, statErr=%v", rel, statErr)
+		}
+	}
+
+	// 2. When .env DOES exist, OptionalDenyWrite ro-binds it.
+	envFile := filepath.Join(canonRepo, ".env")
+	if err := os.WriteFile(envFile, []byte("A=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args2, err := BuildBwrapArgs(norm, canonRepo, "echo ok")
+	if err != nil {
+		t.Fatalf("BuildBwrapArgs with .env: %v", err)
+	}
+	if !strings.Contains(strings.Join(args2, " "), "--ro-bind "+envFile+" "+envFile) {
+		t.Fatalf("expected existing OptionalDenyWrite .env to be ro-bound: %v", args2)
+	}
+
+	// 3. Missing explicit DenyWrite or ProtectedPaths inside writable root STILL fails closed!
+	strictExplicit := WorkspaceWriteSandboxPolicy(canonRepo, false, nil)
+	strictExplicit.DenyWrite = []string{filepath.Join(canonRepo, "explicit-missing.lock")}
+	normExplicit, err := NormalizeSandboxPolicy(strictExplicit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := BuildBwrapArgs(normExplicit, canonRepo, "echo ok"); !errors.Is(err, ErrSandboxPolicyUnenforceable) {
+		t.Fatalf("missing explicit DenyWrite must fail closed with ErrSandboxPolicyUnenforceable, got %v", err)
+	}
+
+	strictProt := WorkspaceWriteSandboxPolicy(canonRepo, false, nil)
+	strictProt.ProtectedPaths = []string{filepath.Join(canonRepo, "missing.sqlite")}
+	normProt, err := NormalizeSandboxPolicy(strictProt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := BuildBwrapArgs(normProt, canonRepo, "echo ok"); !errors.Is(err, ErrSandboxPolicyUnenforceable) {
+		t.Fatalf("missing ProtectedPaths must fail closed with ErrSandboxPolicyUnenforceable, got %v", err)
+	}
+
+	// 4. RestrictedHostBackend with ReadableRoots allows read/grep/find in extra dir,
+	//    blocks write to extra dir, blocks OptionalDenyWrite in repo, and blocks DenyRead inside extra dir.
+	sb, err := NewRestrictedHostBackendWithSandbox(canonRepo, false, noopSandboxRunner{kind: "fake"}, policy)
+	if err != nil {
+		t.Fatalf("NewRestrictedHostBackendWithSandbox: %v", err)
+	}
+	data, err := sb.ReadFile(ctx, extraFile)
+	if err != nil || !strings.Contains(string(data), "EXTRA_READ_CONTENT") {
+		t.Fatalf("ReadFile on ReadableRoot failed: data=%q err=%v", data, err)
+	}
+	if _, err := sb.ReadFile(ctx, extraSecret); !errors.Is(err, ErrSandboxPolicyDenied) {
+		t.Fatalf("ReadFile on DenyRead inside ReadableRoot must fail with ErrSandboxPolicyDenied, got %v", err)
+	}
+	if err := sb.WriteFile(ctx, extraFile, []byte("mutated")); err == nil {
+		t.Fatalf("WriteFile to ReadableRoot must fail")
+	}
+	if err := sb.WriteFile(ctx, filepath.Join(".git", "hooks", "pre-commit"), []byte("evil")); !errors.Is(err, ErrSandboxPolicyDenied) {
+		t.Fatalf("WriteFile to missing OptionalDenyWrite .git/hooks must still be denied by file tools, got %v", err)
+	}
+
+	tools, err := NewWithBackend(sb, []string{"read", "grep", "find"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawGrep, _ := json.Marshal(map[string]any{"pattern": "EXTRA_READ_CONTENT", "path": canonExtra})
+	grepOut, err := tools[1].Execute(ctx, rawGrep, nil)
+	if err != nil || len(grepOut) == 0 || !strings.Contains(grepOut[0].Text, "EXTRA_READ_CONTENT") {
+		t.Fatalf("sandbox grep on ReadableRoot failed: out=%+v err=%v", grepOut, err)
+	}
+	rawGrepDenied, _ := json.Marshal(map[string]any{"pattern": "DENIED_IN_EXTRA", "path": canonExtra})
+	grepDeniedOut, err := tools[1].Execute(ctx, rawGrepDenied, nil)
+	if err != nil || (len(grepDeniedOut) > 0 && strings.Contains(grepDeniedOut[0].Text, "DENIED_IN_EXTRA")) {
+		t.Fatalf("sandbox grep leaked DenyRead inside ReadableRoot: out=%+v err=%v", grepDeniedOut, err)
+	}
+}

@@ -126,6 +126,43 @@ func (r *Resources) ProjectSettingValue(key string) (json.RawMessage, bool) {
 	return v, ok
 }
 
+// UserSettingsMap returns a shallow copy of the user-global settings map
+// (falling back to non-project Settings for manually constructed test Resources).
+func (r *Resources) UserSettingsMap() map[string]json.RawMessage {
+	if r == nil {
+		return nil
+	}
+	if len(r.userSettings) > 0 {
+		out := make(map[string]json.RawMessage, len(r.userSettings))
+		for k, v := range r.userSettings {
+			out[k] = v
+		}
+		return out
+	}
+	if r.Home == "" && len(r.Settings) > 0 {
+		out := make(map[string]json.RawMessage, len(r.Settings))
+		for k, v := range r.Settings {
+			if _, isProj := r.projectSettings[k]; !isProj {
+				out[k] = v
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+// ProjectSettingsMap returns a shallow copy of the trusted project settings map.
+func (r *Resources) ProjectSettingsMap() map[string]json.RawMessage {
+	if r == nil || len(r.projectSettings) == 0 {
+		return nil
+	}
+	out := make(map[string]json.RawMessage, len(r.projectSettings))
+	for k, v := range r.projectSettings {
+		out[k] = v
+	}
+	return out
+}
+
 // Refresh rebuilds the snapshot using the same per-session trust decision.
 func (r *Resources) Refresh() (*Resources, error) {
 	return LoadWithOptions(r.CWD, r.Home, r.Trusted, r.loadOptions)

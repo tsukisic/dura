@@ -20,14 +20,16 @@ import (
 	"github.com/tsukisic/gopi/agent"
 	"github.com/tsukisic/gopi/durable"
 	"github.com/tsukisic/gopi/durablesession"
+	"github.com/tsukisic/gopi/internal/policy"
 	"github.com/tsukisic/gopi/workspace"
 )
 
 var (
-	ErrSessionInUseByPeers   = errors.New("daemon: session has other attached connections")
-	ErrSessionOwnedByWorkers = errors.New("daemon: session is owned by an active supervisor or queue run")
-	ErrNotActiveDriver       = errors.New("daemon: another connection is actively driving this session")
-	ErrIncompatibleHostMCP   = errors.New("daemon: incompatible host MCP configuration for shared session")
+	ErrSessionInUseByPeers        = errors.New("daemon: session has other attached connections")
+	ErrSessionOwnedByWorkers      = errors.New("daemon: session is owned by an active supervisor or queue run")
+	ErrNotActiveDriver            = errors.New("daemon: another connection is actively driving this session")
+	ErrIncompatibleHostMCP        = errors.New("daemon: incompatible host MCP configuration for shared session")
+	ErrIncompatibleAdditionalDirs = errors.New("daemon: incompatible additionalDirectories for shared session")
 )
 
 type connAttachment struct {
@@ -45,6 +47,7 @@ type sessionEntry struct {
 	cwd                string
 	session            ManagedSession
 	mcpHash            string
+	additionalDirsHash string
 	ephemeralMCP       bool
 	attachedConns      map[string]*connAttachment
 	activeDriverConnID string
@@ -320,25 +323,32 @@ func (r *SessionRegistry) CreateSession(ctx context.Context, connID string, req 
 	sessionDB := filepath.Join(dir, sessionID+".sqlite")
 	journalDir := r.journalDirForSession(sessionDB, cwd)
 
+	additionalDirs, err := policy.NormalizeReadableRoots(cwd, req.AdditionalDirectories)
+	if err != nil {
+		return nil, fmt.Errorf("daemon: invalid additionalDirectories: %w", err)
+	}
+
 	owner, err := durable.AcquireOwnership(sessionDB)
 	if err != nil {
 		return nil, err
 	}
 
 	execMode := r.daemon.cfg.DefaultACPExecMode
-	if execMode == "" {
-		execMode = "host"
+	if execMode == "" && r.daemon.cfg.DefaultSandboxMode != "" {
+		execMode = r.daemon.cfg.DefaultSandboxMode
 	}
 	sess, err := r.factory.OpenSession(ctx, SessionOpenParams{
-		SessionID:    sessionID,
-		SessionDB:    sessionDB,
-		JournalDir:   journalDir,
-		CWD:          cwd,
-		ExecMode:     execMode,
-		SandboxImage: r.daemon.cfg.DefaultSandboxImage,
-		Model:        r.daemon.cfg.Model,
-		MCPServers:   req.MCPServers,
-		Owner:        owner,
+		SessionID:             sessionID,
+		SessionDB:             sessionDB,
+		JournalDir:            journalDir,
+		CWD:                   cwd,
+		Source:                "acp",
+		ExecMode:              execMode,
+		SandboxImage:          r.daemon.cfg.DefaultSandboxImage,
+		Model:                 r.daemon.cfg.Model,
+		MCPServers:            req.MCPServers,
+		AdditionalDirectories: additionalDirs,
+		Owner:                 owner,
 	})
 	if err != nil {
 		_ = owner.Close()
@@ -346,22 +356,25 @@ func (r *SessionRegistry) CreateSession(ctx context.Context, connID string, req 
 	}
 
 	mcpHash := canonicalMCPHash(req.MCPServers)
+	additionalDirsHash := policy.CanonicalDirsHash(additionalDirs)
 	ephemeralMCP := len(req.MCPServers) > 0
 	entry := &sessionEntry{
-		sessionID:     sessionID,
-		sessionDB:     sessionDB,
-		journalDir:    journalDir,
-		cwd:           cwd,
-		session:       sess,
-		mcpHash:       mcpHash,
-		ephemeralMCP:  ephemeralMCP,
-		attachedConns: map[string]*connAttachment{connID: {connID: connID, mcpHash: mcpHash, mcpServers: slices.Clone(req.MCPServers)}},
+		sessionID:          sessionID,
+		sessionDB:          sessionDB,
+		journalDir:         journalDir,
+		cwd:                cwd,
+		session:            sess,
+		mcpHash:            mcpHash,
+		additionalDirsHash: additionalDirsHash,
+		ephemeralMCP:       ephemeralMCP,
+		attachedConns:      map[string]*connAttachment{connID: {connID: connID, mcpHash: mcpHash, mcpServers: slices.Clone(req.MCPServers)}},
 	}
 
 	r.mu.Lock()
 	r.sessions[sessionID] = entry
 	r.mu.Unlock()
 
+	snapVer, snapJSON := extractPolicySnapshot(sess)
 	_ = r.daemon.store.UpsertSupervisedRun(ctx, SupervisedRun{
 		SessionID:               sessionID,
 		SessionDB:               sessionDB,
@@ -373,6 +386,8 @@ func (r *SessionRegistry) CreateSession(ctx context.Context, connID string, req 
 		ActiveExecMode:          sess.ExecMode(),
 		ActiveSandboxPolicyJSON: sess.SandboxPolicyJSON(),
 		ActiveSandboxImageRef:   sess.SandboxImageRef(),
+		PolicySnapshotVersion:   snapVer,
+		ActivePolicyJSON:        snapJSON,
 		EphemeralMCPBound:       ephemeralMCP,
 	})
 	r.daemon.store.RecordEvent(ctx, "acp", "session_created", sessionID, "created ACP session", "", map[string]any{"cwd": cwd, "connId": connID})
@@ -408,6 +423,16 @@ func (r *SessionRegistry) OpenSession(ctx context.Context, connID string, req ac
 			if reqMCPHash != existing.mcpHash {
 				existing.mu.Unlock()
 				return nil, fmt.Errorf("%w: session %s", ErrIncompatibleHostMCP, id)
+			}
+			reqAdditionalDirs, normErr := policy.NormalizeReadableRoots(existing.cwd, req.AdditionalDirectories)
+			if normErr != nil {
+				existing.mu.Unlock()
+				return nil, fmt.Errorf("daemon: invalid additionalDirectories: %w", normErr)
+			}
+			reqDirsHash := policy.CanonicalDirsHash(reqAdditionalDirs)
+			if reqDirsHash != existing.additionalDirsHash {
+				existing.mu.Unlock()
+				return nil, fmt.Errorf("%w: session %s", ErrIncompatibleAdditionalDirs, id)
 			}
 			existing.attachedConns[connID] = &connAttachment{
 				connID:     connID,
@@ -483,16 +508,26 @@ func (r *SessionRegistry) OpenSession(ctx context.Context, connID string, req ac
 		return nil, verdict.Err()
 	}
 
+	additionalDirs, err := policy.NormalizeReadableRoots(resolvedCWD, req.AdditionalDirectories)
+	if err != nil {
+		_ = owner.Close()
+		return nil, fmt.Errorf("daemon: invalid additionalDirectories: %w", err)
+	}
+
 	execMode := r.daemon.cfg.DefaultACPExecMode
-	if execMode == "" {
-		execMode = "host"
+	if execMode == "" && r.daemon.cfg.DefaultSandboxMode != "" {
+		execMode = r.daemon.cfg.DefaultSandboxMode
 	}
 	sandboxImage := r.daemon.cfg.DefaultSandboxImage
-	if hasRun && run.ActiveExecMode != "" {
-		execMode = run.ActiveExecMode
+	var activePol *policy.EffectivePolicy
+	if hasRun {
+		if run.ActiveExecMode != "" {
+			execMode = run.ActiveExecMode
+		}
 		if run.ActiveSandboxImageRef != "" {
 			sandboxImage = run.ActiveSandboxImageRef
 		}
+		activePol, _ = decodeRunPolicies(run)
 	}
 	model := r.daemon.cfg.Model
 	if savedModel := durablesession.ReadSavedModelFromRaw(raw); savedModel != "" {
@@ -500,16 +535,19 @@ func (r *SessionRegistry) OpenSession(ctx context.Context, connID string, req ac
 	}
 
 	sess, err := r.factory.OpenSession(ctx, SessionOpenParams{
-		SessionID:           id,
-		SessionDB:           path,
-		JournalDir:          journalDir,
-		CWD:                 resolvedCWD,
-		ExecMode:            execMode,
-		SandboxImage:        sandboxImage,
-		Model:               model,
-		MCPServers:          req.MCPServers,
-		Owner:               owner,
-		AcknowledgedIntents: ackIntents,
+		SessionID:             id,
+		SessionDB:             path,
+		JournalDir:            journalDir,
+		CWD:                   resolvedCWD,
+		Source:                "acp",
+		ExecMode:              execMode,
+		SandboxImage:          sandboxImage,
+		Model:                 model,
+		MCPServers:            req.MCPServers,
+		AdditionalDirectories: additionalDirs,
+		Policy:                activePol,
+		Owner:                 owner,
+		AcknowledgedIntents:   ackIntents,
 	})
 	if err != nil {
 		_ = owner.Close()
@@ -517,16 +555,18 @@ func (r *SessionRegistry) OpenSession(ctx context.Context, connID string, req ac
 	}
 
 	mcpHash := canonicalMCPHash(req.MCPServers)
+	additionalDirsHash := policy.CanonicalDirsHash(additionalDirs)
 	ephemeralMCP := len(req.MCPServers) > 0
 	entry := &sessionEntry{
-		sessionID:     id,
-		sessionDB:     path,
-		journalDir:    journalDir,
-		cwd:           resolvedCWD,
-		session:       sess,
-		mcpHash:       mcpHash,
-		ephemeralMCP:  ephemeralMCP,
-		attachedConns: map[string]*connAttachment{connID: {connID: connID, mcpHash: mcpHash, mcpServers: slices.Clone(req.MCPServers)}},
+		sessionID:          id,
+		sessionDB:          path,
+		journalDir:         journalDir,
+		cwd:                resolvedCWD,
+		session:            sess,
+		mcpHash:            mcpHash,
+		additionalDirsHash: additionalDirsHash,
+		ephemeralMCP:       ephemeralMCP,
+		attachedConns:      map[string]*connAttachment{connID: {connID: connID, mcpHash: mcpHash, mcpServers: slices.Clone(req.MCPServers)}},
 	}
 
 	r.mu.Lock()
@@ -537,6 +577,7 @@ func (r *SessionRegistry) OpenSession(ctx context.Context, connID string, req ac
 	if hasRun && run.State != "" {
 		state = run.State
 	}
+	snapVer, snapJSON := extractPolicySnapshot(sess)
 	_ = r.daemon.store.UpsertSupervisedRun(ctx, SupervisedRun{
 		SessionID:               id,
 		SessionDB:               path,
@@ -548,6 +589,8 @@ func (r *SessionRegistry) OpenSession(ctx context.Context, connID string, req ac
 		ActiveExecMode:          sess.ExecMode(),
 		ActiveSandboxPolicyJSON: sess.SandboxPolicyJSON(),
 		ActiveSandboxImageRef:   sess.SandboxImageRef(),
+		PolicySnapshotVersion:   snapVer,
+		ActivePolicyJSON:        snapJSON,
 		EphemeralMCPBound:       ephemeralMCP,
 	})
 	return &connSessionHandle{
@@ -882,6 +925,13 @@ func (r *SessionRegistry) ListSessions(ctx context.Context, cwd string) ([]acp.S
 	return out, nil
 }
 
+func extractPolicySnapshot(sess ManagedSession) (int, string) {
+	if p, ok := sess.(policySnapshotProvider); ok {
+		return p.ActivePolicySnapshot()
+	}
+	return 0, ""
+}
+
 func canonicalPath(p string) string {
 	if resolved, err := filepath.EvalSymlinks(p); err == nil {
 		return resolved
@@ -1017,7 +1067,7 @@ func (h *connSessionHandle) SetMode(ctx context.Context, modeID string) (acp.Ses
 		ctx,
 		prep,
 		func() error {
-			return store.BeginModeSwitchPending(ctx, sid, prep.Mode, prep.SandboxPolicyJSON, prep.SandboxImageRef)
+			return store.BeginModeSwitchPendingWithPolicy(ctx, sid, prep.Mode, prep.SandboxPolicyJSON, prep.SandboxImageRef, prep.PolicyJSON)
 		},
 		func(setErr error) {
 			if setErr != nil {

@@ -26,16 +26,18 @@ type ToolCandidate struct {
 // SafetyCheckInput carries all read-only evidence needed for single-lock crash
 // recovery triage without mutating any SQLite database.
 type SafetyCheckInput struct {
-	SessionDB           string
-	JournalDir          string
-	Raw                 durable.RawInspection
-	AcknowledgedIntents map[string]bool
-	EphemeralMCPBound   bool
-	PendingRetry        bool
-	IsChild             bool
-	ChildRecord         *orchestrate.SubagentRecord
-	LiveToolsCandidates []ToolCandidate
-	CheckLatestWhenIdle bool
+	SessionDB               string
+	JournalDir              string
+	Raw                     durable.RawInspection
+	AcknowledgedIntents     map[string]bool
+	EphemeralMCPBound       bool
+	PendingRetry            bool
+	IsChild                 bool
+	ChildRecord             *orchestrate.SubagentRecord
+	LiveToolsCandidates     []ToolCandidate
+	CheckLatestWhenIdle     bool
+	RequireFingerprintCheck bool
+	CandidateBuildErrors    []error
 }
 
 // SafetyCheckResult is the deterministic triage verdict from CheckRecoverySafety.
@@ -80,7 +82,7 @@ func CheckRecoverySafety(ctx context.Context, in SafetyCheckInput) SafetyCheckRe
 	if in.IsChild && in.ChildRecord != nil {
 		rec := in.ChildRecord
 		if !in.Raw.Exists {
-			if rec.Mode == "readonly" {
+			if rec.Mode == "readonly" || rec.Mode == "explorer" {
 				if rec.LastTurn == 0 && rec.ActiveTurn <= 1 {
 					return SafetyCheckResult{Safe: true}
 				}
@@ -166,7 +168,7 @@ func CheckRecoverySafety(ctx context.Context, in SafetyCheckInput) SafetyCheckRe
 				for _, id := range ids {
 					rec := tree.Agents[id]
 					childJDir := ""
-					if rec.Mode != "readonly" {
+					if rec.Mode != "readonly" && rec.Mode != "explorer" {
 						childJDir = rec.JournalDir
 					}
 					var childRaw durable.RawInspection
@@ -222,15 +224,28 @@ func CheckRecoverySafety(ctx context.Context, in SafetyCheckInput) SafetyCheckRe
 	}
 
 	// 8. Recovered tool fingerprint verification against active (and optional pending) candidates.
-	if len(in.LiveToolsCandidates) > 0 {
-		hasLiveGen := false
-		for _, t := range in.Raw.LiveTasks {
-			if t.Kind == "gopi.conversation.generate" {
-				hasLiveGen = true
-				break
+	hasLiveGen := false
+	for _, t := range in.Raw.LiveTasks {
+		if t.Kind == "gopi.conversation.generate" {
+			hasLiveGen = true
+			break
+		}
+	}
+	needFPCheck := hasLiveGen || in.CheckLatestWhenIdle
+	if len(in.LiveToolsCandidates) == 0 {
+		if in.RequireFingerprintCheck && needFPCheck {
+			details := "no candidate tool catalog available for fingerprint verification"
+			if joined := errors.Join(in.CandidateBuildErrors...); joined != nil {
+				details = fmt.Sprintf("failed to build candidate tool catalog: %v", joined)
+			}
+			return SafetyCheckResult{
+				Safe:    false,
+				Reason:  "tool_catalog_unavailable",
+				Details: details,
 			}
 		}
-		if hasLiveGen || in.CheckLatestWhenIdle {
+	} else {
+		if needFPCheck {
 			var lastErr error
 			for _, cand := range in.LiveToolsCandidates {
 				if err := durablesession.VerifyRecoveredToolFingerprints(in.Raw.Tasks, cand.Tools, in.CheckLatestWhenIdle); err == nil {
@@ -262,7 +277,7 @@ func CheckRecoverySafety(ctx context.Context, in SafetyCheckInput) SafetyCheckRe
 func NewChildPreOpenGuard(ackIntents map[string]bool) func(ctx context.Context, rec orchestrate.SubagentRecord, raw durable.RawInspection) error {
 	return func(ctx context.Context, rec orchestrate.SubagentRecord, raw durable.RawInspection) error {
 		jDir := ""
-		if rec.Mode != "readonly" {
+		if rec.Mode != "readonly" && rec.Mode != "explorer" {
 			jDir = rec.JournalDir
 		}
 		verdict := CheckRecoverySafety(ctx, SafetyCheckInput{
