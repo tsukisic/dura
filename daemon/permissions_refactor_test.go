@@ -594,3 +594,57 @@ func TestDaemonStoreMigratesLegacySupervisedRunsSchema(t *testing.T) {
 		t.Fatalf("unexpected migrated legacy row: %+v", run)
 	}
 }
+
+func TestDaemonResolvesModelsJSONFromHomeDir(t *testing.T) {
+	ctx := context.Background()
+	homeDir := t.TempDir()
+	workDir := t.TempDir()
+	sessionDB := filepath.Join(t.TempDir(), "models-json.sqlite")
+
+	modelsJSON := `{
+  "providers": {
+    "local": {
+      "api": "openai-completions",
+      "baseUrl": "http://127.0.0.1:1/v1",
+      "models": [
+        { "id": "test-model", "name": "Test Model", "reasoning": true }
+      ]
+    }
+  }
+}`
+	if err := os.WriteFile(filepath.Join(homeDir, "models.json"), []byte(modelsJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	factory := daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{
+		HomeDir:            homeDir,
+		DefaultSandboxMode: "read-only",
+	})
+	sess, err := factory.OpenSession(ctx, daemon.SessionOpenParams{
+		SessionID: "models-json-1",
+		SessionDB: sessionDB,
+		CWD:       workDir,
+		Model:     "local/test-model",
+	})
+	if err != nil {
+		t.Fatalf("OpenSession with models.json failed: %v", err)
+	}
+	defer sess.Close()
+
+	snap := sess.Snapshot()
+	if snap.Models == nil || snap.Models.CurrentModelID != "local/test-model" {
+		t.Fatalf("expected CurrentModelID local/test-model, got %+v", snap.Models)
+	}
+	if len(snap.Models.AvailableModels) == 0 {
+		t.Fatalf("expected discovered AvailableModels from models.json")
+	}
+	hasThinking := false
+	for _, opt := range snap.ConfigOptions {
+		if opt.ID == "thought_level" {
+			hasThinking = true
+		}
+	}
+	if !hasThinking {
+		t.Fatalf("expected thought_level config option in Snapshot, got %+v", snap.ConfigOptions)
+	}
+}

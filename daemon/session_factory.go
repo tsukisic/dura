@@ -151,7 +151,70 @@ func NewStandardSessionFactory(cfg StandardFactoryConfig) *StandardSessionFactor
 	return &StandardSessionFactory{cfg: cfg}
 }
 
-func (f *StandardSessionFactory) resolveProviderAndModel(requestedModel string) (agent.Provider, string, error) {
+type registryProvider struct {
+	reg *provider.Registry
+}
+
+func (p registryProvider) Stream(ctx context.Context, req agent.Request, emit func(agent.Block) error) (agent.Reply, error) {
+	model, err := p.reg.Resolve(req.Model)
+	if err != nil {
+		return agent.Reply{}, err
+	}
+	client, err := provider.New(model.Config())
+	if err != nil {
+		return agent.Reply{}, err
+	}
+	req.Model = model.ID
+	reply, err := client.Stream(ctx, req, emit)
+	return p.reg.AccountReply(model, reply), err
+}
+
+func (p registryProvider) ModelContextWindow(selector string) int {
+	if p.reg == nil {
+		return 0
+	}
+	if m, err := p.reg.Resolve(selector); err == nil {
+		return m.ContextWindow
+	}
+	return 0
+}
+
+func (p registryProvider) ModelRouteVersion(selector string) string {
+	if p.reg == nil {
+		return ""
+	}
+	return p.reg.ModelRouteVersion(selector)
+}
+
+func (f *StandardSessionFactory) loadModelRegistry(ctx context.Context) (*provider.Registry, error) {
+	homeDir := strings.TrimSpace(f.cfg.HomeDir)
+	if homeDir == "" {
+		if env := strings.TrimSpace(os.Getenv("GOPI_HOME")); env != "" {
+			homeDir = env
+		} else if h, err := os.UserHomeDir(); err == nil {
+			homeDir = filepath.Join(h, ".gopi")
+		}
+	}
+	if homeDir == "" {
+		return nil, errors.New("daemon: model and provider/base-url are required")
+	}
+	modelPath := provider.ModelConfigPath(homeDir)
+	if _, err := os.Stat(modelPath); err != nil {
+		return nil, errors.New("daemon: model and provider/base-url are required")
+	}
+	discCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	reg, _, err := provider.LoadDiscoveredRegistry(discCtx, modelPath)
+	if err != nil || reg == nil {
+		reg, err = provider.LoadRegistry(modelPath)
+		if err != nil || reg == nil {
+			return nil, fmt.Errorf("daemon: load models.json: %w", err)
+		}
+	}
+	return reg, nil
+}
+
+func (f *StandardSessionFactory) resolveProviderAndModel(ctx context.Context, requestedModel string) (agent.Provider, string, *provider.Registry, error) {
 	model := strings.TrimSpace(requestedModel)
 	if model == "" {
 		model = strings.TrimSpace(f.cfg.Model)
@@ -160,14 +223,11 @@ func (f *StandardSessionFactory) resolveProviderAndModel(requestedModel string) 
 		if model == "" {
 			model = "default"
 		}
-		return f.cfg.Provider, model, nil
+		return f.cfg.Provider, model, nil, nil
 	}
 	api := strings.TrimSpace(f.cfg.API)
 	if api == "" {
 		api = strings.TrimSpace(os.Getenv("GOPI_API"))
-	}
-	if api == "" {
-		api = "openai-completions"
 	}
 	baseURL := strings.TrimSpace(f.cfg.BaseURL)
 	if baseURL == "" {
@@ -180,8 +240,34 @@ func (f *StandardSessionFactory) resolveProviderAndModel(requestedModel string) 
 	if model == "" {
 		model = strings.TrimSpace(os.Getenv("GOPI_MODEL"))
 	}
-	if baseURL == "" || model == "" {
-		return nil, "", errors.New("daemon: model and provider/base-url are required")
+	if baseURL == "" {
+		reg, regErr := f.loadModelRegistry(ctx)
+		if regErr != nil {
+			return nil, "", nil, errors.New("daemon: model and provider/base-url are required")
+		}
+		if model == "" {
+			if ep := reg.DefaultEndpoint(); ep != "" {
+				model = strings.TrimSpace(reg.PreferredEndpointModel(ep))
+			}
+			if model == "" {
+				if listed := reg.List(); len(listed) > 0 {
+					model = listed[0].Selector()
+				}
+			}
+		}
+		if model == "" {
+			return nil, "", nil, errors.New("daemon: model and provider/base-url are required")
+		}
+		if _, err := reg.Resolve(model); err != nil {
+			return nil, "", nil, err
+		}
+		return registryProvider{reg: reg}, model, reg, nil
+	}
+	if model == "" {
+		return nil, "", nil, errors.New("daemon: model and provider/base-url are required")
+	}
+	if api == "" {
+		api = "openai-completions"
 	}
 	var provAPI provider.API
 	switch api {
@@ -192,9 +278,9 @@ func (f *StandardSessionFactory) resolveProviderAndModel(requestedModel string) 
 	}
 	prov, err := provider.New(provider.Config{API: provAPI, BaseURL: baseURL, APIKey: apiKey})
 	if err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
-	return prov, model, nil
+	return prov, model, nil, nil
 }
 
 func normalizeExecMode(raw, fallback string) (string, error) {
@@ -575,6 +661,7 @@ func (f *StandardSessionFactory) buildToolsForPolicy(
 type preparedRuntime struct {
 	prov               agent.Provider
 	model              string
+	registry           *provider.Registry
 	cwd                string
 	resolved           policy.ResolvedConfig
 	effPolicy          policy.EffectivePolicy
@@ -612,7 +699,7 @@ func (r *preparedRuntime) closeResources() error {
 }
 
 func (f *StandardSessionFactory) prepareRuntime(ctx context.Context, params SessionOpenParams, createJournal bool) (*preparedRuntime, error) {
-	prov, model, err := f.resolveProviderAndModel(params.Model)
+	prov, model, reg, err := f.resolveProviderAndModel(ctx, params.Model)
 	if err != nil {
 		return nil, err
 	}
@@ -723,6 +810,7 @@ func (f *StandardSessionFactory) prepareRuntime(ctx context.Context, params Sess
 	return &preparedRuntime{
 		prov:               prov,
 		model:              model,
+		registry:           reg,
 		cwd:                cwd,
 		resolved:           resolved,
 		effPolicy:          eff,
@@ -810,6 +898,7 @@ func (f *StandardSessionFactory) OpenSession(ctx context.Context, params Session
 		path:               params.SessionDB,
 		journalDir:         params.JournalDir,
 		provider:           rt.prov,
+		registry:           rt.registry,
 		system:             rt.system,
 		ds:                 ds,
 		treeMgr:            rt.treeMgr,
@@ -838,6 +927,7 @@ type standardManagedSession struct {
 	path       string
 	journalDir string
 	provider   agent.Provider
+	registry   *provider.Registry
 	system     string
 	ds         *durablesession.Session
 	treeMgr    *orchestrate.TreeManager
@@ -1064,6 +1154,74 @@ func (s *standardManagedSession) Snapshot() acp.SessionSnapshot {
 	curMode := s.effPolicy.ACPModeID()
 	s.mu.Unlock()
 	curModel := s.Model()
+	availModels := []acp.ModelInfo{{ModelID: curModel, Name: curModel}}
+	modelOpts := []acp.SessionConfigSelectOption{{Value: curModel, Name: curModel}}
+	if s.registry != nil {
+		if listed := s.registry.List(); len(listed) > 0 {
+			availModels = make([]acp.ModelInfo, 0, len(listed))
+			modelOpts = make([]acp.SessionConfigSelectOption, 0, len(listed))
+			seenCur := false
+			for _, m := range listed {
+				sel := m.Selector()
+				name := m.Name
+				if strings.TrimSpace(name) == "" {
+					name = sel
+				}
+				if sel == curModel {
+					seenCur = true
+				}
+				availModels = append(availModels, acp.ModelInfo{ModelID: sel, Name: name})
+				modelOpts = append(modelOpts, acp.SessionConfigSelectOption{Value: sel, Name: name})
+			}
+			if !seenCur && curModel != "" {
+				availModels = append([]acp.ModelInfo{{ModelID: curModel, Name: curModel}}, availModels...)
+				modelOpts = append([]acp.SessionConfigSelectOption{{Value: curModel, Name: curModel}}, modelOpts...)
+			}
+		}
+	}
+	configOptions := []acp.SessionConfigOption{
+		{
+			ID:           "model",
+			Name:         "Model",
+			Category:     "model",
+			Type:         "select",
+			CurrentValue: curModel,
+			Options:      modelOpts,
+		},
+	}
+	if s.registry != nil {
+		if resolvedModel, err := s.registry.Resolve(curModel); err == nil && len(resolvedModel.ThinkingLevels) > 0 {
+			curThinking := string(resolvedModel.Thinking)
+			if curThinking == "" {
+				curThinking = "default"
+			}
+			thinkingOpts := make([]acp.SessionConfigSelectOption, 0, len(resolvedModel.ThinkingLevels)+1)
+			thinkingOpts = append(thinkingOpts, acp.SessionConfigSelectOption{Value: "default", Name: "Default"})
+			for _, lvl := range resolvedModel.ThinkingLevels {
+				thinkingOpts = append(thinkingOpts, acp.SessionConfigSelectOption{Value: string(lvl), Name: string(lvl)})
+			}
+			configOptions = append(configOptions, acp.SessionConfigOption{
+				ID:           "thought_level",
+				Name:         "Thinking",
+				Category:     "thought_level",
+				Type:         "select",
+				CurrentValue: curThinking,
+				Options:      thinkingOpts,
+			})
+		}
+	}
+	configOptions = append(configOptions, acp.SessionConfigOption{
+		ID:           "mode",
+		Name:         "Execution mode",
+		Category:     "mode",
+		Type:         "select",
+		CurrentValue: curMode,
+		Options: []acp.SessionConfigSelectOption{
+			{Value: string(policy.SandboxWorkspaceWrite), Name: "Workspace Write"},
+			{Value: string(policy.SandboxReadOnly), Name: "Read-only"},
+			{Value: string(policy.SandboxDangerFullAccess), Name: "Danger Full Access"},
+		},
+	})
 	return acp.SessionSnapshot{
 		Modes: &acp.SessionModeState{
 			CurrentModeID: curMode,
@@ -1074,33 +1232,10 @@ func (s *standardManagedSession) Snapshot() acp.SessionSnapshot {
 			},
 		},
 		Models: &acp.SessionModelState{
-			CurrentModelID: curModel,
-			AvailableModels: []acp.ModelInfo{
-				{ModelID: curModel, Name: curModel},
-			},
+			CurrentModelID:  curModel,
+			AvailableModels: availModels,
 		},
-		ConfigOptions: []acp.SessionConfigOption{
-			{
-				ID:           "model",
-				Name:         "Model",
-				Category:     "model",
-				Type:         "select",
-				CurrentValue: curModel,
-				Options:      []acp.SessionConfigSelectOption{{Value: curModel, Name: curModel}},
-			},
-			{
-				ID:           "mode",
-				Name:         "Execution mode",
-				Category:     "mode",
-				Type:         "select",
-				CurrentValue: curMode,
-				Options: []acp.SessionConfigSelectOption{
-					{Value: string(policy.SandboxWorkspaceWrite), Name: "Workspace Write"},
-					{Value: string(policy.SandboxReadOnly), Name: "Read-only"},
-					{Value: string(policy.SandboxDangerFullAccess), Name: "Danger Full Access"},
-				},
-			},
-		},
+		ConfigOptions: configOptions,
 	}
 }
 
