@@ -3,7 +3,6 @@ package cli
 import (
 	"cmp"
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"os"
@@ -171,58 +170,6 @@ func (c *commandSet) OpenSession(ctx context.Context, path string) error {
 		return errors.New("project session switching is unavailable")
 	}
 	return c.openProjectSession(ctx, path, target)
-}
-
-func (c *commandSet) importSession(ctx context.Context, source string) (string, error) {
-	if source == "" {
-		return "", errors.New("usage: /import PATH")
-	}
-	c.mu.RLock()
-	cwd, home, sessionDir := c.res.CWD, c.res.Home, c.sessionDir
-	c.mu.RUnlock()
-	source = projectPath(cwd, source)
-	metadata, _, err := workspace.ReadTranscriptMetadata(ctx, source)
-	if err != nil {
-		return "", err
-	}
-	if metadata.CWD != "" && !filepath.IsAbs(metadata.CWD) {
-		return "", fmt.Errorf("source session workspace is not absolute: %q", metadata.CWD)
-	}
-	dir := sessionDir
-	if dir == "" {
-		project := cwd
-		if metadata.CWD != "" {
-			project = metadata.CWD
-		}
-		if canonical, err := filepath.EvalSymlinks(project); err == nil {
-			project = canonical
-		}
-		dir = sessionDirectory(home, project)
-	}
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return "", err
-	}
-	name := metadata.ID
-	if len(name) > 160 || !validSessionID.MatchString(name) {
-		name = rand.Text()
-	}
-	ext := c.suffix()
-	path := filepath.Join(dir, name+ext)
-	for {
-		err := c.session.Import(ctx, source, path)
-		if errors.Is(err, os.ErrExist) {
-			path = filepath.Join(dir, name+"-"+rand.Text()+ext)
-			continue
-		}
-		if err != nil {
-			return "", err
-		}
-		break
-	}
-	if err := c.OpenSession(ctx, path); err != nil {
-		return path, fmt.Errorf("imported to %s; could not open session: %w", path, err)
-	}
-	return path, nil
 }
 
 func projectPath(cwd, path string) string {

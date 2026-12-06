@@ -101,10 +101,7 @@ func TestSessionInfoUsageSurvivesReopenAndFork(t *testing.T) {
 			}
 			routes := newModelRoutes(reg)
 			cfg := sdk.Config{CWD: dir, Provider: routes, Model: "gateway/auto", Tools: tools}
-			ext := ".jsonl"
-			if engine == "durable" {
-				ext = ".sqlite"
-			}
+			ext := ".sqlite"
 			ctx := t.Context()
 			open := func(path string) *workspace.Workspace {
 				w, err := workspace.Open(ctx, path, engine, cfg)

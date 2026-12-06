@@ -37,6 +37,9 @@ type sessionChange struct {
 }
 
 func (w *Workspace) replaceSession(ctx context.Context, path string, change sessionChange) error {
+	if err := rejectJSONLSessionPath(path); err != nil {
+		return err
+	}
 	path, err := canonicalPath(path)
 	if err != nil {
 		return err
@@ -98,7 +101,7 @@ func (w *Workspace) replaceSession(ctx context.Context, path string, change sess
 			case detectErr == nil && detected == "durable":
 				engine = "durable"
 			case detectErr == nil:
-				err = fmt.Errorf("%s is a JSONL archive; use /import to open it as a durable SQLite session", path)
+				err = fmt.Errorf("%s is not a durable SQLite session", path)
 			case errors.Is(detectErr, os.ErrNotExist) && change.configure == nil:
 				engine = "durable"
 				rollback, err = prepareTranscript(ctx, path, engine, cfg, nil)

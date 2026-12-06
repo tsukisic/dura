@@ -48,18 +48,13 @@ func (c *commandSet) StatusBadge() string {
 }
 
 func (c *commandSet) builtinCommandNames() []string {
-	return []string{"session", "export", "trust", "new", "clone", "import", "effort", "name", "mode", "trace", "agents"}
+	return []string{"session", "export", "trust", "new", "clone", "effort", "name", "mode", "trace", "agents"}
 }
 
 // CanRunWithoutArgs reports which commands offer a default action from the menu.
 // Skill invocations are inserted for further editing.
 func (c *commandSet) CanRunWithoutArgs(name string) bool {
-	switch name {
-	case "import":
-		return false
-	default:
-		return slices.Contains(c.builtinCommandNames(), name)
-	}
+	return slices.Contains(c.builtinCommandNames(), name)
 }
 
 func (c *commandSet) Names() []string {
@@ -106,8 +101,6 @@ func (c *commandSet) Run(ctx context.Context, name, args string) (string, error)
 			return "", errors.New("agents inspection is unavailable")
 		}
 		return c.host.agentsCommand(ctx, args)
-	case "import":
-		return c.importSession(ctx, args)
 	case "new", "clone":
 		var requestedMode string
 		var hasRequestedMode bool

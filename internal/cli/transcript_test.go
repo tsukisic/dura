@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -18,44 +19,26 @@ import (
 	"github.com/tsukisic/dura/workspace"
 )
 
-func TestExportSavedNativeJSONL(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "native.jsonl")
-	stamp := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-	entries := []transcript.Entry{
-		{ID: "root", Type: transcript.EntryMessage, Time: stamp, Message: &agent.Message{
-			Role: "user", Content: []agent.Block{{Type: "text", Text: "<native>"}},
-		}},
-		{ID: "compact", ParentID: "root", Type: transcript.EntryCompaction, Time: stamp, Compaction: &transcript.Compaction{
-			Summary: "earlier conversation",
-		}},
-	}
-	var journal bytes.Buffer
-	for _, entry := range entries {
-		if err := json.NewEncoder(&journal).Encode(entry); err != nil {
-			t.Fatal(err)
-		}
-	}
-	journal.WriteString(`{"type":"message","id":"interrupted"`)
-	if err := os.WriteFile(path, journal.Bytes(), 0600); err != nil {
+func TestExportRejectsJSONLInput(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "legacy.jsonl")
+	if err := os.WriteFile(path, []byte(`{"type":"dura-session","id":"legacy"}`+"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	html := runSavedExport(t, path, filepath.Join(filepath.Dir(path), "native.html"))
-	if !bytes.Contains(html, []byte("&lt;native&gt;")) {
-		t.Fatalf("HTML omitted the original pre-compaction message: %s", html)
-	}
-	destination := filepath.Join(filepath.Dir(path), "native-export.jsonl")
-	runSavedExport(t, path, destination)
-	archive, err := readSavedArchive(t.Context(), destination)
+	t.Setenv("DURA_HOME", t.TempDir())
+	ioFile, err := os.CreateTemp(t.TempDir(), "io-*")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if archive.ID != "native" || !archive.Timestamp.Equal(stamp) || len(archive.Entries) != 2 ||
-		archive.Entries[1].ParentID != "root" || archive.Entries[1].Compaction.Summary != "earlier conversation" {
-		t.Fatalf("native archive: %+v", archive)
+	defer ioFile.Close()
+	stderr := new(bytes.Buffer)
+	dest := filepath.Join(dir, "out.html")
+	err = Run(t.Context(), []string{"--export", path, dest}, ioFile, ioFile, stderr)
+	if err == nil || !strings.Contains(err.Error(), "JSONL") {
+		t.Fatalf("--export .jsonl input: err=%v, want JSONL rejection", err)
 	}
-	unchanged, err := os.ReadFile(path)
-	if err != nil || !bytes.Equal(unchanged, journal.Bytes()) {
-		t.Fatalf("native source changed during export: %v", err)
+	if _, statErr := os.Stat(dest); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("rejected export created destination: %v", statErr)
 	}
 }
 
@@ -92,13 +75,13 @@ func TestExportSavedSQLiteLeavesPendingPromptSuspended(t *testing.T) {
 		t.Fatalf("HTML omitted the saved prompt: %s", html)
 	}
 	destination := filepath.Join(filepath.Dir(path), "durable-export.jsonl")
-	runSavedExport(t, path, destination)
-	archive, err := readSavedArchive(t.Context(), destination)
-	if err != nil {
-		t.Fatal(err)
+	rawExport := runSavedExport(t, path, destination)
+	header, exportedEntries := decodeExportedJSONL(t, rawExport)
+	if header.ID == "" {
+		t.Fatalf("exported JSONL missing header ID: %+v", header)
 	}
-	if len(archive.Entries) != 1 || archive.Entries[0].Message.Content[0].Text != "pending request" {
-		t.Fatalf("SQLite entries: %+v", archive.Entries)
+	if len(exportedEntries) != 1 || exportedEntries[0].Message == nil || exportedEntries[0].Message.Content[0].Text != "pending request" {
+		t.Fatalf("SQLite JSONL export entries: %+v", exportedEntries)
 	}
 	forkDir := t.TempDir()
 	_, closeFrontend := startTestFrontend(t, t.Context(), "--fork", path, "--session-dir", forkDir,
@@ -148,6 +131,36 @@ func runSavedExport(t *testing.T, path, destination string) []byte {
 		t.Fatal(err)
 	}
 	return data
+}
+
+func decodeExportedJSONL(t *testing.T, raw []byte) (transcript.TranscriptMetadata, []transcript.Entry) {
+	t.Helper()
+	scanner := bufio.NewScanner(bytes.NewReader(raw))
+	var header transcript.TranscriptMetadata
+	var entries []transcript.Entry
+	first := true
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		if first {
+			first = false
+			if meta, ok := transcript.DecodeTranscriptHeader(line); ok {
+				header = meta
+				continue
+			}
+		}
+		var entry transcript.Entry
+		if err := json.Unmarshal(line, &entry); err != nil {
+			t.Fatalf("decode export entry %q: %v", line, err)
+		}
+		entries = append(entries, entry)
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatalf("scan export: %v", err)
+	}
+	return header, entries
 }
 
 // An SDK history can select an older leaf or the root without appending an entry.

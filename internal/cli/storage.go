@@ -107,7 +107,17 @@ type sessionMatch struct {
 	crossProject bool
 }
 
+func rejectJSONLSessionInput(selector string) error {
+	if strings.EqualFold(filepath.Ext(strings.TrimSpace(selector)), ".jsonl") {
+		return fmt.Errorf("JSONL session files are no longer supported as input (%q); only durable SQLite sessions are accepted", selector)
+	}
+	return nil
+}
+
 func (o options) findSession(home, cwd, selector string) (sessionMatch, error) {
+	if err := rejectJSONLSessionInput(selector); err != nil {
+		return sessionMatch{}, err
+	}
 	path, err := filepath.Abs(selector)
 	if err != nil {
 		return sessionMatch{}, err
@@ -122,7 +132,6 @@ func (o options) findSession(home, cwd, selector string) (sessionMatch, error) {
 	}
 	switch {
 	case strings.ContainsAny(selector, "/\\"),
-		strings.EqualFold(filepath.Ext(selector), ".jsonl"),
 		strings.EqualFold(filepath.Ext(selector), ".sqlite"):
 		// An explicit path is also a valid destination for --session.
 		return sessionMatch{path: path}, nil

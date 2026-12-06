@@ -76,13 +76,13 @@ func TestUnifiedDurableEntrypoint(t *testing.T) {
 		t.Fatalf("continued session name = %q, %v", got, err)
 	}
 
-	// Passing a JSONL archive to --session is rejected cleanly (must use --fork or /import).
+	// Passing a JSONL file to --session is rejected cleanly (JSONL input is retired).
 	archive := filepath.Join(sessions, "legacy.jsonl")
 	if err := os.WriteFile(archive, []byte(`{"type":"dura-session","id":"legacy","cwd":"`+project+`"}`+"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	out, err := run("", "--offline", "--no-approve", "--session-dir", sessions, "-p", "--session", archive, "should fail")
-	if err == nil || !strings.Contains(out, "JSONL archive") {
-		t.Fatalf("expected JSONL archive rejection, got %q, %v", out, err)
+	if err == nil || !strings.Contains(out, "JSONL session files are no longer supported") {
+		t.Fatalf("expected JSONL session rejection, got %q, %v", out, err)
 	}
 }

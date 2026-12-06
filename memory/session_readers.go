@@ -102,8 +102,6 @@ type SessionSourceRoots struct {
 	AntigravityProvider []string
 	// Pi is ~/.pi/agent/sessions.
 	Pi []string
-	// GoPi is ~/.dura/sessions (legacy JSONL transcripts).
-	GoPi []string
 	// Dura holds native Dura durable SQLite session roots (*.sqlite).
 	Dura []string
 	// ClaudeCode is ~/.claude/projects.
@@ -137,7 +135,6 @@ func DefaultSessionSourceRoots() (SessionSourceRoots, error) {
 		Antigravity:         antigravity,
 		AntigravityProvider: []string{t3Provider},
 		Pi:                  []string{filepath.Join(home, ".pi", "agent", "sessions")},
-		GoPi:                []string{filepath.Join(home, ".dura", "sessions")},
 		Dura:                []string{filepath.Join(home, ".dura", "sessions")},
 		ClaudeCode: []string{filepath.Join(home, ".claude", "projects")},
 	}, nil
@@ -279,7 +276,6 @@ func (r SessionSourceRoots) sessionSources() ([]sessionSource, error) {
 	}{
 		{r.Codex, "codex", "rollout-"},
 		{r.Pi, "pi", ""},
-		{r.GoPi, "gopi", ""},
 		{r.ClaudeCode, "claude-code", ""},
 	}
 	for _, spec := range walkSpecs {
@@ -303,7 +299,7 @@ func (r SessionSourceRoots) sessionSources() ([]sessionSource, error) {
 				return nil
 			}
 			if entry.IsDir() {
-				if entry.Name() == ".subagents" {
+				if entry.Name() == ".subagents" || strings.HasSuffix(entry.Name(), ".subagents") {
 					return filepath.SkipDir
 				}
 				return nil
@@ -1004,14 +1000,6 @@ func readSessionMeta(agent, path string) (sessionMeta, error) {
 		if json.Unmarshal(line, &header) == nil && header.Type == "session" {
 			return sessionMeta{sessionID: header.ID, cwd: strings.TrimSpace(header.Cwd)}, nil
 		}
-	case "gopi":
-		var header struct {
-			Cwd  string `json:"cwd"`
-			Time string `json:"time"`
-		}
-		if json.Unmarshal(line, &header) == nil {
-			return sessionMeta{cwd: strings.TrimSpace(header.Cwd)}, nil
-		}
 	case "claude-code":
 		var header struct {
 			SessionID string `json:"sessionId"`
@@ -1144,7 +1132,6 @@ var sessionLineHandlers = map[string]sessionLineHandler{
 	"codex":       parseCodexLine,
 	"antigravity": parseAntigravityLine,
 	"pi":          func(line []byte, b *turnBuilder, _ *SessionTranscript) error { return parseMessageSessionLine("pi", "Pi", line, b) },
-	"gopi":        func(line []byte, b *turnBuilder, _ *SessionTranscript) error { return parseMessageSessionLine("gopi", "GoPi", line, b) },
 	"claude-code": func(line []byte, b *turnBuilder, _ *SessionTranscript) error { return parseMessageSessionLine("claude-code", "Claude Code", line, b) },
 }
 
@@ -1366,13 +1353,12 @@ func antigravityCwd(text string) string {
 	return ""
 }
 
-// ---- Pi / GoPi / Claude Code -----------------------------------------------
+// ---- Pi / Claude Code ------------------------------------------------------
 
 func parseMessageSessionLine(agent, label string, line []byte, builder *turnBuilder) error {
 	var record struct {
 		Type      string          `json:"type"`
 		Timestamp string          `json:"timestamp"`
-		Time      string          `json:"time"`
 		Message   json.RawMessage `json:"message"`
 	}
 	if err := json.Unmarshal(line, &record); err != nil {
@@ -1396,11 +1382,7 @@ func parseMessageSessionLine(agent, label string, line []byte, builder *turnBuil
 	if err := json.Unmarshal(record.Message, &message); err != nil {
 		return fmt.Errorf("无法解析 %s 消息：%w", label, err)
 	}
-	ts := record.Timestamp
-	if agent == "gopi" {
-		ts = record.Time
-	}
-	at := parseSessionTime(ts)
+	at := parseSessionTime(record.Timestamp)
 	parsed := extractMessageContent(message.Content)
 	role := message.Role
 	if agent == "claude-code" && role == "" {
@@ -1420,17 +1402,13 @@ func parseMessageSessionLine(agent, label string, line []byte, builder *turnBuil
 		}
 	case "assistant":
 		builder.addAssistant(parsed.text, parsed.names, parsed.files, at)
-	case "toolResult", "tool":
-		if agent == "pi" && role == "toolResult" {
+	case "toolResult":
+		if agent == "pi" {
 			if message.IsError || errorSnippet(parsed.text) != "" {
 				snippet := errorSnippet(parsed.text)
 				if snippet == "" {
 					snippet = parsed.text
 				}
-				builder.addError("tool", snippet, parsed.files, at)
-			}
-		} else if agent == "gopi" && role == "tool" {
-			if snippet := errorSnippet(parsed.text); snippet != "" {
 				builder.addError("tool", snippet, parsed.files, at)
 			}
 		}

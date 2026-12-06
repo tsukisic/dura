@@ -93,6 +93,19 @@ func TestSwitchDurableSessionsAndRejectInvalidOrJSONL(t *testing.T) {
 	if err := w.Switch(ctx, archive); err == nil || w.Path() != first {
 		t.Fatalf("JSONL archive switch should fail, err=%v path=%s", err, w.Path())
 	}
+	newJSONL := filepath.Join(dir, "new.jsonl")
+	if err := w.Switch(ctx, newJSONL); err == nil || w.Path() != first {
+		t.Fatalf("non-existent .jsonl switch should fail, err=%v path=%s", err, w.Path())
+	}
+	if _, err := workspace.Open(ctx, newJSONL, "durable", cfg); err == nil {
+		t.Fatal("workspace.Open accepted non-existent .jsonl path")
+	}
+	if _, err := workspace.DetectEngine(newJSONL); err == nil {
+		t.Fatal("workspace.DetectEngine accepted .jsonl path")
+	}
+	if _, err := os.Stat(newJSONL); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rejected .jsonl path was created on disk: %v", err)
+	}
 	if err := w.Prompt(ctx, "after failed switch"); err != nil {
 		t.Fatal(err)
 	}

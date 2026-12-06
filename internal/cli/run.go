@@ -97,19 +97,29 @@ func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer,
 	if options.exportPath != "" {
 		return exportSaved(ctx, options, out)
 	}
-	if !options.listModels && options.session != "" && (options.trust == "" || len(options.args) != 0) {
-		// An explicit transcript path supplies the workspace before loading resources.
-		if _, statErr := os.Stat(options.session); statErr == nil {
-			metadata, _, err := workspace.ReadTranscriptMetadata(ctx, options.session)
-			if err != nil {
-				return err
-			}
-			if metadata.CWD != "" {
-				cwd, err = savedWorkspace(metadata.CWD)
+	if !options.listModels && options.session != "" {
+		if err := rejectJSONLSessionInput(options.session); err != nil {
+			return err
+		}
+		if options.trust == "" || len(options.args) != 0 {
+			// An explicit transcript path supplies the workspace before loading resources.
+			if _, statErr := os.Stat(options.session); statErr == nil {
+				metadata, _, err := workspace.ReadTranscriptMetadata(ctx, options.session)
 				if err != nil {
 					return err
 				}
+				if metadata.CWD != "" {
+					cwd, err = savedWorkspace(metadata.CWD)
+					if err != nil {
+						return err
+					}
+				}
 			}
+		}
+	}
+	if !options.listModels && options.sourceFork != "" {
+		if err := rejectJSONLSessionInput(options.sourceFork); err != nil {
+			return err
 		}
 	}
 	if options.trust != "" {
@@ -186,10 +196,13 @@ func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer,
 		}
 	}
 	if path != "" {
+		if err := rejectJSONLSessionInput(path); err != nil {
+			return err
+		}
 		if !fork {
 			actual, detectErr := workspace.DetectEngine(path)
 			if detectErr == nil && actual != "durable" {
-				return fmt.Errorf("session %q is a JSONL archive; use --fork or /import to open it as a durable SQLite session", path)
+				return fmt.Errorf("session %q is not a durable SQLite session", path)
 			}
 			if detectErr != nil && !errors.Is(detectErr, os.ErrNotExist) {
 				return detectErr

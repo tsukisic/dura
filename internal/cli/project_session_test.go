@@ -8,12 +8,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
-	"time"
 
-	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/provider"
 	"github.com/tsukisic/dura/resources"
 	"github.com/tsukisic/dura/sdk"
@@ -21,7 +18,7 @@ import (
 	"github.com/tsukisic/dura/workspace"
 )
 
-func TestCrossProjectResumeAndImport(t *testing.T) {
+func TestCrossProjectResume(t *testing.T) {
 	for _, customDir := range []bool{false, true} {
 		name := "default-dir"
 		if customDir {
@@ -143,34 +140,17 @@ func TestCrossProjectResumeAndImport(t *testing.T) {
 				t.Fatalf("destination tool cwd = %+v", output)
 			}
 
-			source := filepath.Join(b, "source.jsonl")
-			writeBranchedNativeSession(t, source, a)
-			first, err := c.Run(ctx, "import", "source.jsonl")
-			if err != nil {
+			if _, err := c.Run(ctx, "import", "source.jsonl"); err == nil || !strings.Contains(err.Error(), "unknown command") {
+				t.Fatalf("/import should be removed, got err=%v", err)
+			}
+			if err := c.OpenSession(ctx, aPath); err != nil {
 				t.Fatal(err)
 			}
-			second, err := c.Run(ctx, "import", source)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if first == second || filepath.Dir(first) != aDir || filepath.Dir(second) != aDir || c.WorkingDirectory() != a || w.Engine() != engine {
-				t.Fatalf("imports first=%s second=%s cwd=%s engine=%s", first, second, c.WorkingDirectory(), w.Engine())
+			if c.WorkingDirectory() != a || w.Engine() != engine {
+				t.Fatalf("reopened A: cwd=%s engine=%s", c.WorkingDirectory(), w.Engine())
 			}
 			if _, _, trusted, err := c.ProjectTrust(); err != nil || trusted {
 				t.Fatalf("source trust = %t, %v", trusted, err)
-			}
-			for _, path := range []string{first, second} {
-				archive, err := readSavedArchive(ctx, path)
-				if err != nil {
-					t.Fatal(err)
-				}
-				ids := make([]string, 0, len(archive.Entries))
-				for _, entry := range archive.Entries {
-					ids = append(ids, entry.ID)
-				}
-				if archive.ID != "upstream-id" || archive.CWD != a || !slices.Equal(ids, []string{"root", "left", "right"}) || archive.Entries[1].ParentID != "root" || archive.Entries[2].ParentID != "root" {
-					t.Fatalf("imported archive at %s: %+v", path, archive)
-				}
 			}
 			if err := w.Prompt(ctx, "list tools"); err != nil {
 				t.Fatal(err)
@@ -188,7 +168,7 @@ func TestCrossProjectResumeAndImport(t *testing.T) {
 			}
 			t.Chdir(b)
 			t.Setenv("DURA_HOME", home)
-			front, _ := startTestFrontend(t, ctx, "--session", first, "--offline",
+			front, _ := startTestFrontend(t, ctx, "--session", aPath, "--offline",
 				"--api", "openai-completions", "--base-url", "http://127.0.0.1:1", "--model", "fixture", "--no-tools")
 			if status := front.command(t, "trust", ""); !strings.HasPrefix(status, a+" trusted=false") {
 				t.Fatalf("startup workspace: %s", status)
@@ -238,30 +218,6 @@ func projectTestDir(t *testing.T, name, tool string) string {
 	}
 	writeResourceJSON(t, filepath.Join(dir, resources.ProjectDir, "settings.json"), map[string]any{"defaultTools": []string{tool}})
 	return dir
-}
-
-func writeBranchedNativeSession(t *testing.T, path, cwd string) {
-	t.Helper()
-	stamp := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-	file, err := os.Create(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	archive := transcriptArchive{TranscriptMetadata: transcript.TranscriptMetadata{ID: "upstream-id", CWD: cwd, Timestamp: stamp}}
-	for _, id := range []string{"root", "left", "right"} {
-		msg := agent.Message{Role: "user", Content: []agent.Block{{Type: "text", Text: id}}}
-		entry := transcript.Entry{ID: id, Type: transcript.EntryMessage, Time: stamp, Message: &msg}
-		if id != "root" {
-			entry.ParentID = "root"
-		}
-		archive.Entries = append(archive.Entries, entry)
-	}
-	if err := exportArchive(file, path, archive, ""); err != nil {
-		t.Error(err)
-	}
-	if err := file.Close(); err != nil {
-		t.Fatal(err)
-	}
 }
 
 func TestCrossProjectModelRoutesFollowTrust(t *testing.T) {

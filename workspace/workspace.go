@@ -72,6 +72,9 @@ func OpenWithOptions(ctx context.Context, path, engine string, cfg sdk.Config, o
 	if engine != "durable" {
 		return nil, fmt.Errorf("unsupported workspace engine %q (only durable is supported)", engine)
 	}
+	if err := rejectJSONLSessionPath(path); err != nil {
+		return nil, err
+	}
 	path, err := canonicalPath(path)
 	if err != nil {
 		return nil, err

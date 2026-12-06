@@ -79,16 +79,6 @@ func piFixture(t *testing.T, root string) string {
 	)
 }
 
-func gopiFixture(t *testing.T, root string) string {
-	t.Helper()
-	return writeSessionFile(t, root, "gopi/agent-1/20261127-070000-ABCDEFGHIJKLMNOPQRSTUVWXYZ.jsonl",
-		`{"id":"m1","type":"message","time":"2026-11-27T07:00:00Z","message":{"role":"user","content":[{"type":"text","text":"你好"}]}}`,
-		`{"id":"m2","type":"message","time":"2026-11-27T07:00:02Z","message":{"role":"assistant","content":[{"type":"text","text":"先看看仓库"},{"type":"tool_call","id":"c1","name":"bash","arguments":{"command":"ls"}}]}}`,
-		`{"id":"m3","type":"message","time":"2026-11-27T07:00:03Z","message":{"role":"tool","toolCallId":"c1","content":[{"type":"text","text":"command not found: rgx"}]}}`,
-		`{"id":"m4","type":"message","time":"2026-11-27T07:00:04Z","message":{"role":"assistant","content":[{"type":"text","text":"改用 rg"}]}}`,
-	)
-}
-
 func claudeFixture(t *testing.T, root string) string {
 	t.Helper()
 	return writeSessionFile(t, root, "claude/-Users-me-repo/session-01a2ff.jsonl",
@@ -106,7 +96,6 @@ func fixtureRoots(root string) *SessionSourceRoots {
 		Antigravity:         []string{filepath.Join(root, "antigravity")},
 		AntigravityProvider: []string{filepath.Join(root, "t3provider")},
 		Pi:                  []string{filepath.Join(root, "pi")},
-		GoPi:                []string{filepath.Join(root, "gopi")},
 		ClaudeCode:          []string{filepath.Join(root, "claude")},
 	}
 }
@@ -117,7 +106,6 @@ func TestSessionReadersParseAllFourHarnesses(t *testing.T) {
 	codex := codexFixture(t, root)
 	antigravity := antigravityFixture(t, root, "0e9801a6-dda9-4156-a133-e779d86fd6f4")
 	pi := piFixture(t, root)
-	gopi := gopiFixture(t, root)
 	claude := claudeFixture(t, root)
 	// A T3 provider brain directory: the reader must find it through the
 	// provider root, which is how T3 Codex keeps T3 Gemini conversations.
@@ -204,17 +192,6 @@ func TestSessionReadersParseAllFourHarnesses(t *testing.T) {
 				t.Fatalf("pi error turn: %+v", transcript.Turns[1])
 			}
 		}},
-		{agent: "gopi", path: gopi, wantTurns: 3, check: func(t *testing.T, transcript SessionTranscript) {
-			if transcript.SessionID != "20261127-070000-ABCDEFGHIJKLMNOPQRSTUVWXYZ" {
-				t.Fatalf("gopi session id: %q", transcript.SessionID)
-			}
-			if transcript.Turns[0].Text != "你好" {
-				t.Fatalf("gopi user text: %+v", transcript.Turns[0])
-			}
-			if !strings.Contains(transcript.Turns[1].ErrorSnippet, "command not found") {
-				t.Fatalf("gopi error: %+v", transcript.Turns[1])
-			}
-		}},
 		{agent: "claude-code", path: claude, wantTurns: 3, check: func(t *testing.T, transcript SessionTranscript) {
 			if transcript.SessionID != "01a2ff" {
 				t.Fatalf("claude session id: %q", transcript.SessionID)
@@ -260,7 +237,7 @@ func TestSessionReadersParseAllFourHarnesses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if report.Scanned != 6 {
+	if report.Scanned != 5 {
 		t.Fatalf("scan did not reach every fixture: %+v", report.Sessions)
 	}
 	if report.Events == 0 {
@@ -659,7 +636,7 @@ func TestSessionSourceRootsDefaults(t *testing.T) {
 		filepath.Join(home, ".claude", "projects"),
 	} {
 		if !containsPath(roots.Codex, want) && !containsPath(roots.Pi, want) &&
-			!containsPath(roots.GoPi, want) && !containsPath(roots.ClaudeCode, want) {
+			!containsPath(roots.Dura, want) && !containsPath(roots.ClaudeCode, want) {
 			t.Fatalf("missing source root %s in %+v", want, roots)
 		}
 	}
@@ -668,6 +645,23 @@ func TestSessionSourceRootsDefaults(t *testing.T) {
 	}
 	if len(roots.AntigravityProvider) == 0 {
 		t.Fatal("missing T3 provider root")
+	}
+}
+
+func TestDuraSQLiteWalkerSkipsStemSubagentsDirectories(t *testing.T) {
+	root := t.TempDir()
+	mainSession := writeSessionFile(t, root, "proj-1234567890/main.sqlite", "")
+	writeSessionFile(t, root, "proj-1234567890/main.subagents/child-1.sqlite", "")
+	writeSessionFile(t, root, "proj-1234567890/.subagents/child-2.sqlite", "")
+	writeSessionFile(t, root, "proj-1234567890/legacy.jsonl", `{"type":"dura-session","id":"legacy"}`)
+
+	roots := &SessionSourceRoots{Dura: []string{root}}
+	sources, err := roots.sessionSources()
+	if err != nil {
+		t.Fatalf("sessionSources: %v", err)
+	}
+	if len(sources) != 1 || sources[0].Path != mainSession || sources[0].Agent != "dura" {
+		t.Fatalf("expected only main durable sqlite session %q, got %+v", mainSession, sources)
 	}
 }
 

@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -76,5 +78,42 @@ func TestSessionSelectorLookup(t *testing.T) {
 		if _, err := (options{}).findSession(home, cwd, tc.selector); err == nil || !strings.Contains(err.Error(), tc.message) {
 			t.Errorf("%s: got %v, want %q", tc.selector, err, tc.message)
 		}
+	}
+}
+
+func TestSessionRejectsJSONLPaths(t *testing.T) {
+	home, cwd := t.TempDir(), t.TempDir()
+	existing := filepath.Join(cwd, "existing.jsonl")
+	if err := os.WriteFile(existing, []byte(`{"type":"dura-session","id":"old"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(cwd, "a.jsonl")
+
+	for _, candidate := range []string{existing, missing} {
+		if _, err := (options{}).findSession(home, cwd, candidate); err == nil || !strings.Contains(err.Error(), "JSONL") {
+			t.Fatalf("findSession(%q): err=%v, want JSONL rejection", candidate, err)
+		}
+	}
+
+	t.Setenv("DURA_HOME", home)
+	t.Chdir(cwd)
+	ioFile, err := os.CreateTemp(t.TempDir(), "io-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ioFile.Close()
+	for _, args := range [][]string{
+		{"--session", existing, "--offline", "--no-tools", "--api", "openai-completions", "--base-url", "http://127.0.0.1:1", "--model", "fixture"},
+		{"--session", missing, "--offline", "--no-tools", "--api", "openai-completions", "--base-url", "http://127.0.0.1:1", "--model", "fixture"},
+		{"--fork", existing, "--offline", "--no-tools", "--api", "openai-completions", "--base-url", "http://127.0.0.1:1", "--model", "fixture"},
+	} {
+		stderr := new(bytes.Buffer)
+		err := Run(t.Context(), args, ioFile, ioFile, stderr)
+		if err == nil || !strings.Contains(err.Error(), "JSONL") {
+			t.Fatalf("Run(%v): err=%v, want JSONL rejection", args, err)
+		}
+	}
+	if _, err := os.Stat(missing); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rejected non-existent .jsonl was created on disk: %v", err)
 	}
 }

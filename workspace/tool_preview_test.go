@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/codingtools"
@@ -104,15 +103,13 @@ func TestToolPreviewStaysInTranscriptAcrossEnginesAndPi(t *testing.T) {
 			reopened := open(path)
 			assertEntries(reopened.Entries())
 
-			journal := filepath.Join(dir, "native.jsonl")
-			writeNativeJournal(t, journal, transcript.TranscriptMetadata{ID: "preview", CWD: dir, Timestamp: time.Now()}, reopened.Entries())
-			importPath := filepath.Join(dir, "imported")
-			if err := workspace.ImportTranscript(ctx, journal, importPath, engine, cfg); err != nil {
+			clonePath := filepath.Join(dir, "cloned.sqlite")
+			if err := workspace.CloneTranscript(ctx, path, clonePath, engine, cfg); err != nil {
 				t.Fatal(err)
 			}
-			imported := open(importPath)
-			assertEntries(imported.Entries())
-			if err := imported.Prompt(ctx, "continue"); err != nil {
+			cloned := open(clonePath)
+			assertEntries(cloned.Entries())
+			if err := cloned.Prompt(ctx, "continue"); err != nil {
 				t.Fatal(err)
 			}
 		})

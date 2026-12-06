@@ -1,17 +1,16 @@
 package workspace_test
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/durablesession"
 	"github.com/tsukisic/dura/sdk"
 	"github.com/tsukisic/dura/transcript"
 	"github.com/tsukisic/dura/workspace"
@@ -32,8 +31,8 @@ func TestNavigateTreeSummarizesAbandonedPath(t *testing.T) {
 				return agent.Reply{Content: []agent.Block{{Type: "text", Text: "path recap"}}}, responseErr
 			})}
 			dir := t.TempDir()
-			path := filepath.Join(dir, "source")
-			fixture := filepath.Join(dir, "fixture.jsonl")
+			path := filepath.Join(dir, "source.sqlite")
+			fixture := filepath.Join(dir, "fixture.sqlite")
 			stamp := time.Now().UTC()
 			message := func(id, parent, role, text string) transcript.Entry {
 				return transcript.Entry{ID: id, ParentID: parent, Time: stamp, Type: transcript.EntryMessage,
@@ -48,8 +47,8 @@ func TestNavigateTreeSummarizesAbandonedPath(t *testing.T) {
 				{ID: "compact", ParentID: "right", Time: stamp, Type: transcript.EntryCompaction,
 					Compaction: &transcript.Compaction{Summary: "previous recap"}},
 			}
-			writeNativeJournal(t, fixture, transcript.TranscriptMetadata{ID: "fixture", CWD: dir, Timestamp: stamp}, entries)
-			if err := workspace.ImportTranscript(ctx, fixture, path, engine, cfg); err != nil {
+			writeSQLiteFixture(t, fixture, transcript.TranscriptMetadata{ID: "fixture", CWD: dir, Timestamp: stamp}, entries)
+			if err := workspace.CloneTranscript(ctx, fixture, path, engine, cfg); err != nil {
 				t.Fatal(err)
 			}
 			w, err := workspace.Open(ctx, path, engine, cfg)
@@ -94,8 +93,9 @@ func TestNavigateTreeSummarizesAbandonedPath(t *testing.T) {
 				tip.Type != transcript.EntryBranchSummary || tip.BranchSummary.FromID != "compact" {
 				t.Fatalf("unexpected new tip: %+v", tip)
 			}
-			writeNativeJournal(t, fixture, transcript.TranscriptMetadata{ID: "fixture", CWD: dir, Timestamp: stamp}, saved)
-			_, decoded, err := workspace.ReadTranscript(ctx, fixture)
+			savedFixture := filepath.Join(dir, "saved-fixture.sqlite")
+			writeSQLiteFixture(t, savedFixture, transcript.TranscriptMetadata{ID: "fixture", CWD: dir, Timestamp: stamp}, saved)
+			_, decoded, err := workspace.ReadTranscript(ctx, savedFixture)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -103,18 +103,18 @@ func TestNavigateTreeSummarizesAbandonedPath(t *testing.T) {
 			if last.ParentID != "common" || last.BranchSummary == nil || *last.BranchSummary != *tip.BranchSummary {
 				t.Fatalf("round-trip tip = %+v", last)
 			}
-			importedPath := filepath.Join(dir, "round-trip")
-			if err := workspace.ImportTranscript(ctx, fixture, importedPath, engine, cfg); err != nil {
+			clonedPath := filepath.Join(dir, "round-trip.sqlite")
+			if err := workspace.CloneTranscript(ctx, savedFixture, clonedPath, engine, cfg); err != nil {
 				t.Fatal(err)
 			}
-			imported, err := workspace.Open(ctx, importedPath, engine, cfg)
+			cloned, err := workspace.Open(ctx, clonedPath, engine, cfg)
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer imported.Close()
-			if messages := imported.Messages(); imported.Head() != tip.ID || len(messages) != 3 ||
+			defer cloned.Close()
+			if messages := cloned.Messages(); cloned.Head() != tip.ID || len(messages) != 3 ||
 				!strings.Contains(messages[2].Content[0].Text, "path recap") {
-				t.Fatalf("imported head %q, context %v", imported.Head(), messages)
+				t.Fatalf("cloned head %q, context %v", cloned.Head(), messages)
 			}
 			if err := w.Close(); err != nil {
 				t.Fatal(err)
@@ -136,19 +136,13 @@ func TestNavigateTreeSummarizesAbandonedPath(t *testing.T) {
 	}
 }
 
-func writeNativeJournal(t *testing.T, file string, metadata transcript.TranscriptMetadata, entries []transcript.Entry) {
+func writeSQLiteFixture(t *testing.T, file string, metadata transcript.TranscriptMetadata, entries []transcript.Entry) {
 	t.Helper()
-	var journal bytes.Buffer
-	encoder := json.NewEncoder(&journal)
-	if err := transcript.EncodeTranscriptHeader(encoder, metadata); err != nil {
+	rt, err := durable.Open(file)
+	if err != nil {
 		t.Fatal(err)
 	}
-	for _, entry := range entries {
-		if err := encoder.Encode(entry); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := os.WriteFile(file, journal.Bytes(), 0600); err != nil {
+	if err := errors.Join(durablesession.SeedTranscriptWithMetadata(t.Context(), rt, entries, metadata), rt.Close()); err != nil {
 		t.Fatal(err)
 	}
 }

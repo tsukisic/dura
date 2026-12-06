@@ -154,24 +154,24 @@ func TestCloneAndImportPreserveTranscriptTree(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer w.Close()
-			imported := filepath.Join(dir, engine+"-imported")
-			if err := w.Import(ctx, srcPath, imported); err != nil {
+			clonedFromSrc := filepath.Join(dir, engine+"-cloned-from-src")
+			if err := workspace.CloneTranscript(ctx, srcPath, clonedFromSrc, engine, cfg); err != nil {
 				t.Fatal(err)
 			}
 			if w.Path() != initial {
-				t.Fatalf("Import selected another session: %s", w.Path())
+				t.Fatalf("CloneTranscript selected another session: %s", w.Path())
 			}
-			if err := w.Import(ctx, srcPath, imported); !errors.Is(err, os.ErrExist) {
-				t.Fatalf("import over existing file: %v", err)
+			if err := workspace.CloneTranscript(ctx, srcPath, clonedFromSrc, engine, cfg); !errors.Is(err, os.ErrExist) {
+				t.Fatalf("clone over existing file: %v", err)
 			}
-			if err := w.Switch(ctx, imported); err != nil {
+			if err := w.Switch(ctx, clonedFromSrc); err != nil {
 				t.Fatal(err)
 			}
 			cloned := filepath.Join(dir, engine+"-cloned")
 			if err := w.Clone(ctx, cloned); err != nil {
 				t.Fatal(err)
 			}
-			for _, path := range []string{cloned, imported} {
+			for _, path := range []string{cloned, clonedFromSrc} {
 				if err := w.Switch(ctx, path); err != nil {
 					t.Fatal(err)
 				}

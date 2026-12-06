@@ -1,8 +1,6 @@
 package workspace
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -18,9 +16,20 @@ import (
 	"github.com/tsukisic/dura/transcript"
 )
 
-// DetectEngine reads existing transcript content. A missing path returns the
-// underlying filesystem error so the caller can choose a creation engine.
+func rejectJSONLSessionPath(path string) error {
+	if strings.EqualFold(filepath.Ext(strings.TrimSpace(path)), ".jsonl") {
+		return fmt.Errorf("JSONL session files are no longer supported as input (%q); only durable SQLite sessions are accepted", path)
+	}
+	return nil
+}
+
+// DetectEngine reads existing transcript content and verifies it is a durable
+// SQLite session. A missing non-JSONL path returns os.ErrNotExist so the caller
+// can create a new durable SQLite session. JSONL paths and files are rejected.
 func DetectEngine(path string) (string, error) {
+	if err := rejectJSONLSessionPath(path); err != nil {
+		return "", err
+	}
 	info, err := os.Stat(path)
 	if err != nil {
 		return "", err
@@ -42,45 +51,28 @@ func DetectEngine(path string) (string, error) {
 	if string(header[:n]) == sqliteHeader {
 		return "durable", nil
 	}
-	prefix := bytes.TrimSpace(bytes.TrimPrefix(header[:n], []byte("\xef\xbb\xbf")))
-	if len(prefix) > 0 && prefix[0] != '{' {
-		return "", fmt.Errorf("%s has an unrecognized session format", path)
-	}
-	return "jsonl", nil
+	return "", fmt.Errorf("%s is not a durable SQLite session (JSONL session input is unsupported)", path)
 }
 
 // Clone copies the selected transcript into a new session file.
 func (w *Workspace) Clone(ctx context.Context, newPath string) error {
+	if err := rejectJSONLSessionPath(newPath); err != nil {
+		return err
+	}
 	return w.perform(ctx, func(ctx context.Context, current *durablesession.Session) error {
 		return w.writeTranscript(ctx, newPath, current.Entries())
 	})
 }
 
-// Import copies a transcript into a new file using the selected engine.
-func (w *Workspace) Import(ctx context.Context, source, dest string) error {
-	return w.perform(ctx, func(ctx context.Context, _ *durablesession.Session) error {
-		w.control.Lock()
-		cfg, engine := w.cfg, w.engine
-		w.control.Unlock()
-		return ImportTranscript(ctx, source, dest, engine, cfg)
-	})
-}
-
-// ImportTranscript copies committed history and source identity into a new file.
-func ImportTranscript(ctx context.Context, source, dest, engine string, cfg sdk.Config) error {
-	metadata, entries, err := readTranscript(ctx, source)
-	if err != nil {
+// CloneTranscript copies committed history from a durable SQLite session into
+// a new session in the destination workspace.
+func CloneTranscript(ctx context.Context, source, dest, engine string, cfg sdk.Config) error {
+	if err := rejectJSONLSessionPath(source); err != nil {
 		return err
 	}
-	if metadata.CWD == "" {
-		metadata.CWD = cfg.CWD
+	if err := rejectJSONLSessionPath(dest); err != nil {
+		return err
 	}
-	return writeTranscriptWithMetadata(ctx, dest, engine, metadata, entries)
-}
-
-// CloneTranscript copies committed history into a new session in the
-// destination workspace.
-func CloneTranscript(ctx context.Context, source, dest, engine string, cfg sdk.Config) error {
 	_, entries, err := readTranscript(ctx, source)
 	if err != nil {
 		return err
@@ -88,58 +80,29 @@ func CloneTranscript(ctx context.Context, source, dest, engine string, cfg sdk.C
 	return writeTranscript(ctx, dest, engine, cfg, entries)
 }
 
-// ReadTranscript loads committed entries from a SQLite durable session or an exported JSONL transcript.
+// ReadTranscript loads committed entries from a SQLite durable session.
 func ReadTranscript(ctx context.Context, path string) (transcript.TranscriptMetadata, []transcript.Entry, error) {
 	return readTranscript(ctx, path)
 }
 
 func readTranscript(ctx context.Context, path string) (transcript.TranscriptMetadata, []transcript.Entry, error) {
-	metadata, engine, err := ReadTranscriptMetadata(ctx, path)
+	metadata, _, err := ReadTranscriptMetadata(ctx, path)
 	if err != nil {
 		return metadata, nil, err
 	}
-	var entries []transcript.Entry
-	if engine == "durable" {
-		entries, err = durablesession.ReadTranscript(ctx, path)
-	} else {
-		entries, err = readJSONLEntries(ctx, path)
-	}
+	entries, err := durablesession.ReadTranscript(ctx, path)
 	if metadata.Timestamp.IsZero() && len(entries) > 0 {
 		metadata.Timestamp = entries[0].Time
 	}
 	return metadata, entries, err
 }
 
-func readJSONLEntries(ctx context.Context, path string) ([]transcript.Entry, error) {
-	file, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-	entries, err := transcript.ReadEntries(ctx, file)
-	if err != nil {
-		return nil, err
-	}
-	if err := transcript.ValidateEntries(ctx, entries); err != nil {
-		return nil, err
-	}
-	return entries, nil
-}
-
-// ReadSavedModel reads an existing transcript without starting its backend.
+// ReadSavedModel reads an existing durable SQLite transcript without starting its backend.
 func ReadSavedModel(ctx context.Context, path string, recoverPending bool) (string, error) {
-	engine, err := DetectEngine(path)
-	if err != nil {
+	if _, err := DetectEngine(path); err != nil {
 		return "", err
 	}
-	if engine == "durable" {
-		return durablesession.ReadSavedModel(ctx, path, recoverPending)
-	}
-	entries, err := readJSONLEntries(ctx, path)
-	if err != nil || len(entries) == 0 {
-		return "", err
-	}
-	return transcript.BranchModel(entries, entries[len(entries)-1].ID), nil
+	return durablesession.ReadSavedModel(ctx, path, recoverPending)
 }
 
 // ReadTranscriptMetadata reads identity without loading the conversation.
@@ -148,12 +111,7 @@ func ReadTranscriptMetadata(ctx context.Context, path string) (transcript.Transc
 	if err != nil {
 		return transcript.TranscriptMetadata{}, "", err
 	}
-	var metadata transcript.TranscriptMetadata
-	if engine == "durable" {
-		metadata, err = durablesession.ReadTranscriptMetadata(ctx, path)
-	} else {
-		metadata, err = readJSONLMetadata(path)
-	}
+	metadata, err := durablesession.ReadTranscriptMetadata(ctx, path)
 	if metadata.ID == "" {
 		metadata.ID = transcriptID(path)
 	}
@@ -162,30 +120,6 @@ func ReadTranscriptMetadata(ctx context.Context, path string) (transcript.Transc
 
 func transcriptID(path string) string {
 	return strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
-}
-
-func readJSONLMetadata(path string) (transcript.TranscriptMetadata, error) {
-	file, err := os.Open(path)
-	if err != nil {
-		return transcript.TranscriptMetadata{}, err
-	}
-	defer file.Close()
-	// Skip large message records without loading them during discovery.
-	reader := bufio.NewReaderSize(file, 64<<10)
-	for {
-		line, err := reader.ReadSlice('\n')
-		if errors.Is(err, bufio.ErrBufferFull) {
-			return transcript.TranscriptMetadata{}, nil
-		}
-		if err != nil && !errors.Is(err, io.EOF) {
-			return transcript.TranscriptMetadata{}, err
-		}
-		line = bytes.TrimSpace(bytes.TrimPrefix(line, []byte("\xef\xbb\xbf")))
-		if len(line) != 0 || errors.Is(err, io.EOF) {
-			metadata, _ := transcript.DecodeTranscriptHeader(line)
-			return metadata, nil
-		}
-	}
 }
 
 func (w *Workspace) writeTranscript(ctx context.Context, path string, entries []transcript.Entry) error {
@@ -220,6 +154,9 @@ func writeTranscriptWithMetadata(ctx context.Context, path, engine string, metad
 	}
 	if path == "" {
 		return errors.New("a new session file path is required")
+	}
+	if err := rejectJSONLSessionPath(path); err != nil {
+		return err
 	}
 	path, err := canonicalPath(path)
 	if err != nil {
