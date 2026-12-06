@@ -22,13 +22,13 @@ func TestV1AndV2DocumentsUpgradeToCommitBaseline(t *testing.T) {
 			}
 			defer r.Close()
 			def := DocumentDefinition{Key: "legacy", Version: 1}
-			history, err := r.SnapshotAt(ctx, def, 1)
-			if err != nil || history.Revision != 1 || string(history.Value) != `"before"` {
-				t.Fatalf("legacy revision: %+v, %v", history, err)
-			}
-			baseline, err := r.SnapshotAsOf(ctx, def, 0)
+			baseline, err := r.Snapshot(ctx, def)
 			if err != nil || baseline.Revision != 2 || baseline.Commit != 0 || string(baseline.Value) != `"baseline"` {
 				t.Fatalf("baseline document: %+v, %v", baseline, err)
+			}
+			var rev1Val string
+			if err := r.db.QueryRowContext(ctx, `SELECT value FROM documents WHERE document_id = ? AND revision = 1`, baseline.Record.ID).Scan(&rev1Val); err != nil || rev1Val != `"before"` {
+				t.Fatalf("legacy revision 1: %q, %v", rev1Val, err)
 			}
 			if err := r.Transaction(ctx, func(tx *Tx) error { return tx.PutDocument(def, "new") }); err != nil {
 				t.Fatal(err)
@@ -36,6 +36,17 @@ func TestV1AndV2DocumentsUpgradeToCommitBaseline(t *testing.T) {
 			current, err := r.Snapshot(ctx, def)
 			if err != nil || current.Record.ID != baseline.Record.ID || current.Revision != 3 || current.Commit != 1 {
 				t.Fatalf("first post-upgrade revision: %+v, %v", current, err)
+			}
+			if err := r.Close(); err != nil {
+				t.Fatal(err)
+			}
+			var reopened Document
+			if err := ReadSnapshot(ctx, path, func(document func(DocumentDefinition) (Document, error)) error {
+				var err error
+				reopened, err = document(def)
+				return err
+			}); err != nil || reopened.Revision != 3 || string(reopened.Value) != `"new"` {
+				t.Fatalf("reopened migrated document: %+v, %v", reopened, err)
 			}
 		})
 	}

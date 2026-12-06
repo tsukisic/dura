@@ -69,8 +69,4 @@ func TestDocumentRollbackAndMigration(t *testing.T) {
 	if _, err := r.Snapshot(ctx, v1); !errors.Is(err, durable.ErrDocumentVersion) {
 		t.Fatalf("older definition: %v", err)
 	}
-	history, err := r.SnapshotAt(ctx, v1, 1)
-	if err != nil || string(history.Value) != "42" {
-		t.Fatalf("historical revision: %+v, %v", history, err)
-	}
 }

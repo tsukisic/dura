@@ -61,37 +61,22 @@
 // Transaction(context.Context, func(*Tx) error) can atomically submit
 // tasks, deliver signals, and put documents. Use the Tx methods inside the
 // callback so reads see its writes and callback failure rolls back all changes.
-// Queued callbacks on disjoint document keys can share a SQLite commit.
-// Go readers observe the batch atomically and commit subscriptions deliver
-// each stored transaction in sequence.
+// Queued callbacks on disjoint document keys can share a SQLite commit, and
+// Go readers observe the batch atomically.
 //
 // TransactionWithOptions and TaskContext.CommitWithOptions accept
 // CommitOptions. PersistDeferred allows existing root documents with HistoryLatest
 // or HistorySnapshot to publish live progress before it reaches storage.
 // Snapshot and WatchDocument expose this state with Document.Deferred.
-// Historical reads and WatchCommits follow stored revisions. A transaction
-// that reads a held value and writes a durable result stores both together.
-// The earliest deadline, FlushDeferred, and Close also store held values.
+// A transaction that reads a held value and writes a durable result stores both
+// together. The earliest deadline and Close also store held values.
 //
-// Runtime.ObserveCommits(ctx) follows stored transactions after attachment.
-// Runtime.WatchCommits(after) follows a durable sequence, including after
-// reopening the database. Each publication identifies changed tasks and
-// documents. Runtime.TaskGraph(ctx) gives a detached snapshot of live tasks.
-// WatchTaskGraph and ObserveTaskGraph follow its latest state, and intermediate
-// graph states may coalesce if the consumer is behind.
+// Runtime.TaskGraph(ctx) gives a detached snapshot of live tasks.
+// WatchTaskGraph follows its latest state, and intermediate graph states may
+// coalesce if the consumer is behind.
 //
-// Snapshot and SnapshotAt read the latest and historical document revisions.
-// SnapshotAsOf selects the document alive at a commit and its final value at
-// that commit. Schema upgrades retain older revisions and group them at commit
-// zero because the original database did not record their commit sequences.
-// WatchDocument follows a document incarnation from a revision cursor.
-// A read migration stays in memory. Access through Tx.Document writes a
-// migration at commit. Tx.GetOrCreateDocument initializes a missing document
-// in the same transaction.
-//
-// Tx.PutTaskDocument and Tx.GetOrCreateTaskDocument scope a document to a
-// TaskID. The task's terminal commit retires its documents, including ones
-// created in that transaction. A task in Completing still owns its documents.
-// WatchTaskDocument delivers retirement as a final event. Retiring and later
-// recreating a key gives it a new DocumentID.
+// Snapshot reads the current document revision and WatchDocument follows a
+// document incarnation from a revision cursor. A read migration stays in memory.
+// Access through Tx.Document writes a migration at commit. Tx.GetOrCreateDocument
+// initializes a missing document in the same transaction.
 package durable

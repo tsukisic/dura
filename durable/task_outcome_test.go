@@ -2,7 +2,6 @@ package durable_test
 
 import (
 	"context"
-	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -18,18 +17,10 @@ func TestMissingDefinitionRemainsLiveUntilOrphaned(t *testing.T) {
 	r := openRuntime(t, path)
 	defer r.Close()
 
-	doc := durable.DocumentDefinition{Key: "temporary", Version: 1}
 	def := abortRecoveryTask(nil)
 	register(t, r, def)
-	var id durable.TaskID
-	if err := r.Transaction(ctx, func(tx *durable.Tx) error {
-		var err error
-		id, err = tx.Submit(durable.Submission{Kind: def.Kind, Version: 1})
-		if err != nil {
-			return err
-		}
-		return tx.PutTaskDocument(id, doc, true)
-	}); err != nil {
+	id, err := r.Submit(ctx, durable.Submission{Kind: def.Kind, Version: 1})
+	if err != nil {
 		t.Fatal(err)
 	}
 	if err := r.Close(); err != nil {
@@ -44,14 +35,6 @@ func TestMissingDefinitionRemainsLiveUntilOrphaned(t *testing.T) {
 	if err != nil || graph.Tasks[id].Status != durable.Pending || graph.Tasks[id].Blocked != durable.TaskGraphMissingTask {
 		t.Fatalf("blocked task: %+v, %v", graph, err)
 	}
-	watch, err := r.WatchTaskDocument(ctx, id, doc, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	commits, err := r.ObserveCommits(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
 	if err := r.Cancel(ctx, id, "orphan test"); err != nil {
 		t.Fatal(err)
 	}
@@ -60,14 +43,9 @@ func TestMissingDefinitionRemainsLiveUntilOrphaned(t *testing.T) {
 		receipt.CancelReason != "orphan test" {
 		t.Fatalf("orphan receipt: %+v, %v", receipt, err)
 	}
-	publication, err := commits.Next(ctx)
-	if err != nil || len(publication.Tasks) != 1 || publication.Tasks[0] != id ||
-		len(publication.Documents) != 1 || publication.Documents[0].Kind != durable.DocumentRetired {
-		t.Fatalf("orphan publication: %+v, %v", publication, err)
-	}
-	retired, err := watch.Next(ctx)
-	if err != nil || retired.Record.RetiredAt != publication.Seq {
-		t.Fatalf("orphan document retirement: %+v, %v", retired, err)
+	after, err := r.TaskGraph(ctx)
+	if err != nil || len(after.Tasks) != 0 {
+		t.Fatalf("task graph after orphan settlement: %+v, %v", after, err)
 	}
 }
 
@@ -80,7 +58,6 @@ func TestFaultWaitsForOwnedCleanupBeforeRetirement(t *testing.T) {
 	}
 	defer r.Close()
 
-	doc := durable.DocumentDefinition{Key: "temporary", Version: 1}
 	childCleanup := make(chan struct{})
 	release := make(chan struct{})
 	child := durable.TaskDefinition{
@@ -102,10 +79,7 @@ func TestFaultWaitsForOwnedCleanupBeforeRetirement(t *testing.T) {
 			"start": func(ctx context.Context, task *durable.TaskContext) error {
 				if err := task.Commit(ctx, func(tx *durable.Tx) error {
 					_, err := tx.Child(durable.Submission{Key: "child", Kind: child.Kind, Version: 1})
-					if err != nil {
-						return err
-					}
-					return tx.PutTaskDocument(task.Task().ID, doc, "before fault")
+					return err
 				}); err != nil {
 					return err
 				}
@@ -131,24 +105,9 @@ func TestFaultWaitsForOwnedCleanupBeforeRetirement(t *testing.T) {
 	if err != nil || graph.Tasks[id].Status != durable.Completing || graph.Tasks[id].Outcome != durable.Faulted {
 		t.Fatalf("fault held for cleanup: %+v, %v", graph, err)
 	}
-	watch, err := r.WatchTaskDocument(ctx, id, doc, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	before, err := watch.Next(ctx)
-	if err != nil || before.Record.RetiredAt != 0 || string(before.Value) != "\"before fault\"" {
-		t.Fatalf("held task document: %+v, %v", before, err)
-	}
 	close(release)
 	receipt, err := r.Wait(ctx, id)
 	if err != nil || receipt.Status != durable.Faulted || !strings.Contains(receipt.Error, "fault parent") {
 		t.Fatalf("fault receipt: %+v, %v", receipt, err)
-	}
-	retired, err := watch.Next(ctx)
-	if err != nil || retired.Record.RetiredAt == 0 {
-		t.Fatalf("fault retirement: %+v, %v", retired, err)
-	}
-	if _, err := watch.Next(ctx); !errors.Is(err, durable.ErrDocumentRetired) {
-		t.Fatalf("document after fault retirement: %v", err)
 	}
 }

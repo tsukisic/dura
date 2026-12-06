@@ -68,10 +68,6 @@ func TestDeferredVisibilityAndDurableDependency(t *testing.T) {
 			// A permitted creation is immediately durable.
 			putCommitDocument(t, r, progressDocument, "initial", opts)
 			base := requireCommitDocument(t, r, progressDocument, `"initial"`, 1, false)
-			commits, err := r.ObserveCommits(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
 			watch, err := r.WatchDocument(progressDocument, base.Revision)
 			if err != nil {
 				t.Fatal(err)
@@ -87,12 +83,8 @@ func TestDeferredVisibilityAndDurableDependency(t *testing.T) {
 			live := requireCommitDocument(t, r, progressDocument, `"complete"`, 1, true)
 			live.Value[1] = 'X'
 			requireCommitDocument(t, r, progressDocument, `"complete"`, 1, true)
-			stored, err := r.SnapshotAsOf(ctx, progressDocument, base.Commit)
-			if err != nil || string(stored.Value) != `"initial"` || stored.Deferred {
-				t.Fatalf("stored baseline %+v (%s), %v", stored, stored.Value, err)
-			}
-			if latest, err := r.LatestCommit(ctx); err != nil || latest != base.Commit {
-				t.Fatalf("latest = %v, %v, want %v", latest, err, base.Commit)
+			if graph, err := r.TaskGraph(ctx); err != nil || graph.Commit != base.Commit {
+				t.Fatalf("latest commit while held = %v, %v, want %v", graph.Commit, err, base.Commit)
 			}
 
 			reject := errors.New("reject callback")
@@ -127,14 +119,10 @@ func TestDeferredVisibilityAndDurableDependency(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			publication, err := commits.Next(ctx)
-			if err != nil || publication.Seq != base.Commit+1 || len(publication.Documents) != 2 {
-				t.Fatalf("dependency publication %+v, %v", publication, err)
-			}
 			source := requireCommitDocument(t, r, progressDocument, `"complete"`, 2, false)
 			result := requireCommitDocument(t, r, derived, `"complete"`, 1, false)
-			if source.Commit != publication.Seq || result.Commit != publication.Seq {
-				t.Fatalf("dependency and result: commits %d and %d, published %d", source.Commit, result.Commit, publication.Seq)
+			if source.Commit != base.Commit+1 || result.Commit != source.Commit {
+				t.Fatalf("dependency and result: commits %d and %d, want %d", source.Commit, result.Commit, base.Commit+1)
 			}
 
 			putCommitDocument(t, r, progressDocument, "third", opts)
@@ -171,10 +159,6 @@ func TestDeferredDeadlineFlushesAllHeldDocuments(t *testing.T) {
 			for _, def := range []durable.DocumentDefinition{progressDocument, second} {
 				putCommitDocument(t, r, def, "initial", durable.CommitOptions{})
 			}
-			commits, err := r.ObserveCommits(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
 			now := r.Now()
 			within := time.Second
 			putCommitDocument(t, r, progressDocument, "first", durable.CommitOptions{Persistence: durable.PersistDeferred, Within: &within})
@@ -184,9 +168,27 @@ func TestDeferredDeadlineFlushesAllHeldDocuments(t *testing.T) {
 			putCommitDocument(t, r, second, "second", durable.CommitOptions{Persistence: durable.PersistDeferred})
 			clock.advance(now.Add(within))
 			timer.wake()
-			publication, err := commits.Next(ctx)
-			if err != nil || len(publication.Documents) != 2 {
-				t.Fatalf("deadline publication %+v, %v", publication, err)
+			waitFlushed := func(def durable.DocumentDefinition) durable.Document {
+				t.Helper()
+				for {
+					doc, err := r.Snapshot(ctx, def)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !doc.Deferred {
+						return doc
+					}
+					select {
+					case <-ctx.Done():
+						t.Fatalf("timed out waiting for deferred flush of %s: %+v", def.Key, doc)
+					case <-time.After(5 * time.Millisecond):
+					}
+				}
+			}
+			d1 := waitFlushed(progressDocument)
+			d2 := waitFlushed(second)
+			if d1.Commit != d2.Commit {
+				t.Fatalf("deadline flushed documents in separate commits: %d vs %d", d1.Commit, d2.Commit)
 			}
 			requireCommitDocument(t, r, progressDocument, `"updated"`, 2, false)
 			requireCommitDocument(t, r, second, `"second"`, 2, false)
@@ -195,7 +197,7 @@ func TestDeferredDeadlineFlushesAllHeldDocuments(t *testing.T) {
 }
 
 func TestDeferredSQLitePersistenceBoundaries(t *testing.T) {
-	for _, mode := range []string{"held", "flush", "close", "dependent"} {
+	for _, mode := range []string{"held", "close", "dependent"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
@@ -207,20 +209,32 @@ func TestDeferredSQLitePersistenceBoundaries(t *testing.T) {
 			if !errors.As(err, &exit) || exit.ExitCode() != crashExit {
 				t.Fatalf("crash subprocess: %v\n%s", err, output)
 			}
-			r, err := durable.Open(file)
-			if err != nil {
-				t.Fatal(err)
+			// Verify persisted state via an independent read-only reader first.
+			var roDoc durable.Document
+			if err := durable.ReadSnapshot(ctx, file, func(document func(durable.DocumentDefinition) (durable.Document, error)) error {
+				var err error
+				roDoc, err = document(progressDocument)
+				return err
+			}); err != nil {
+				t.Fatalf("ReadSnapshot: %v", err)
 			}
-			defer r.Close()
 			if mode == "held" {
-				requireCommitDocument(t, r, progressDocument, `"initial"`, 1, false)
+				if string(roDoc.Value) != `"initial"` || roDoc.Revision != 1 {
+					t.Fatalf("held ReadSnapshot = %+v (%s)", roDoc, roDoc.Value)
+				}
 				return
 			}
-			doc := requireCommitDocument(t, r, progressDocument, `"live"`, 2, false)
+			if string(roDoc.Value) != `"live"` || roDoc.Revision != 2 || roDoc.Deferred {
+				t.Fatalf("%s ReadSnapshot = %+v (%s)", mode, roDoc, roDoc.Value)
+			}
 			if mode == "dependent" {
-				result := requireCommitDocument(t, r, durable.DocumentDefinition{Key: "derived", Version: 1}, `"live"`, 1, false)
-				if result.Commit != doc.Commit {
-					t.Fatalf("dependency stored at %d, derived at %d", doc.Commit, result.Commit)
+				var roDerived durable.Document
+				if err := durable.ReadSnapshot(ctx, file, func(document func(durable.DocumentDefinition) (durable.Document, error)) error {
+					var err error
+					roDerived, err = document(durable.DocumentDefinition{Key: "derived", Version: 1})
+					return err
+				}); err != nil || string(roDerived.Value) != `"live"` || roDerived.Commit != roDoc.Commit {
+					t.Fatalf("dependency ReadSnapshot: %+v (%s), %v (source commit %d)", roDerived, roDerived.Value, err, roDoc.Commit)
 				}
 			}
 		})
@@ -240,8 +254,6 @@ func TestDeferredSQLiteProcess(t *testing.T) {
 	putCommitDocument(t, r, progressDocument, "live", durable.CommitOptions{Persistence: durable.PersistDeferred})
 	requireCommitDocument(t, r, progressDocument, `"live"`, 1, true)
 	switch os.Getenv("DURA_DEFERRED_CRASH_MODE") {
-	case "flush":
-		err = r.FlushDeferred(t.Context())
 	case "close":
 		err = r.Close()
 	case "dependent":
@@ -259,7 +271,7 @@ func TestDeferredSQLiteProcess(t *testing.T) {
 	os.Exit(crashExit)
 }
 
-func TestDeferredRetirementAndVersionChange(t *testing.T) {
+func TestDeferredVersionChangeFlushesHeldDocument(t *testing.T) {
 	for _, backend := range []string{"memory", "file"} {
 		t.Run(backend, func(t *testing.T) {
 			ctx := t.Context()
@@ -282,33 +294,7 @@ func TestDeferredRetirementAndVersionChange(t *testing.T) {
 			}
 			requireCommitDocument(t, r, progressDocument, `"live"`, 2, false)
 			putCommitDocument(t, r, v2, "version-two", opts)
-			doc = requireCommitDocument(t, r, v2, `"version-two"`, 3, false)
-			putCommitDocument(t, r, v2, "held-before-retirement", opts)
-			watch, err := r.WatchDocument(v2, doc.Revision)
-			if err != nil {
-				t.Fatal(err)
-			}
-			commits, err := r.ObserveCommits(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := r.TransactionWithOptions(ctx, opts, func(tx *durable.Tx) error {
-				return tx.RetireDocument(v2.Key)
-			}); err != nil {
-				t.Fatal(err)
-			}
-			ev, err := commits.Next(ctx)
-			if err != nil || len(ev.Documents) != 1 || ev.Documents[0].Kind != durable.DocumentRetired {
-				t.Fatalf("retirement publication %+v, %v", ev, err)
-			}
-			retired, err := watch.Next(ctx)
-			if err != nil || retired.Record.RetiredAt != ev.Seq || retired.Value != nil {
-				t.Fatalf("retired watch %+v, %v", retired, err)
-			}
-			version, err := r.SnapshotAt(ctx, v2, doc.Revision+1)
-			if err != nil || string(version.Value) != `"held-before-retirement"` {
-				t.Fatalf("final historical version %+v (%s), %v", version, version.Value, err)
-			}
+			requireCommitDocument(t, r, v2, `"version-two"`, 3, false)
 		})
 	}
 }

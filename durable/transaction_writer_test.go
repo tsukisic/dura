@@ -116,14 +116,10 @@ func TestCommitGroupSavepointVisibility(t *testing.T) {
 			if err := <-badDone; !errors.Is(err, bad) {
 				t.Fatal(err)
 			}
-			commits, err := r.WatchCommits(0)
-			if err != nil {
-				t.Fatal(err)
-			}
 			for i, want := range []DocumentDefinition{a, b, c} {
-				got, err := commits.Next(ctx)
-				if err != nil || got.Seq != CommitSeq(i+1) || len(got.Documents) != 1 || got.Documents[0].Record.Key != want.Key {
-					t.Fatalf("publication %d = %+v, %v", i, got, err)
+				got, err := r.Snapshot(ctx, want)
+				if err != nil || got.Commit != CommitSeq(i+1) || string(got.Value) != `"`+want.Key+`"` {
+					t.Fatalf("document %s = %+v (%s), %v", want.Key, got, got.Value, err)
 				}
 			}
 			if _, err := r.Snapshot(ctx, rejected); !errors.Is(err, ErrNotFound) {
@@ -165,8 +161,8 @@ func TestCommitGroupProcessExitBoundary(t *testing.T) {
 			if boundary == "stored" {
 				wantCommit = 3
 			}
-			if commit, err := r.LatestCommit(ctx); err != nil || commit != wantCommit {
-				t.Fatalf("latest commit = %d, %v, want %d", commit, err, wantCommit)
+			if graph, err := r.TaskGraph(ctx); err != nil || graph.Commit != wantCommit {
+				t.Fatalf("latest commit = %d, %v, want %d", graph.Commit, err, wantCommit)
 			}
 			for _, key := range []string{"first", "second"} {
 				doc, err := r.Snapshot(ctx, DocumentDefinition{Key: key, Version: 1})
@@ -256,14 +252,11 @@ func TestDeferredStorageFailureSealsRuntime(t *testing.T) {
 	if _, err := r.db.ExecContext(ctx, "PRAGMA query_only=ON"); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.FlushDeferred(ctx); !errors.Is(err, ErrRuntimeFailed) {
-		t.Fatalf("failed flush = %v", err)
-	}
-	if _, err := r.LatestCommit(ctx); !errors.Is(err, ErrRuntimeFailed) {
-		t.Fatalf("read after failed flush = %v", err)
-	}
 	if err := r.Close(); !errors.Is(err, ErrRuntimeFailed) {
 		t.Fatalf("close after failed flush = %v", err)
+	}
+	if _, err := r.Snapshot(ctx, def); !errors.Is(err, ErrRuntimeFailed) {
+		t.Fatalf("read after failed flush = %v", err)
 	}
 	reopened, err := Open(file)
 	if err != nil {

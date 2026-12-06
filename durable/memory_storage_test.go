@@ -36,7 +36,7 @@ func TestMemoryStorageKeepsOnePrivateConnection(t *testing.T) {
 	if !errors.Is(err, driver.ErrBadConn) {
 		t.Fatal(err)
 	}
-	if _, err := r.LatestCommit(ctx); err == nil || !strings.Contains(err.Error(), "in-memory database connection lost") {
+	if _, err := r.TaskGraph(ctx); err == nil || !strings.Contains(err.Error(), "in-memory database connection lost") {
 		t.Fatalf("read after losing the private connection: %v", err)
 	}
 }

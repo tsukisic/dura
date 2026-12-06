@@ -27,17 +27,6 @@ func (r *Runtime) WatchDocument(def DocumentDefinition, afterRevision int64) (*D
 	return r.watchDocument(context.Background(), 0, def, afterRevision)
 }
 
-// WatchTaskDocument follows a document belonging to owner until retirement.
-func (r *Runtime) WatchTaskDocument(ctx context.Context, owner TaskID, def DocumentDefinition, afterRevision int64) (*DocumentSubscription, error) {
-	if owner <= 0 {
-		return nil, errors.New("durable: a task document requires a positive owner ID")
-	}
-	if _, err := r.GetTask(ctx, owner); err != nil {
-		return nil, err
-	}
-	return r.watchDocument(ctx, owner, def, afterRevision)
-}
-
 func (r *Runtime) watchDocument(ctx context.Context, owner TaskID, def DocumentDefinition, afterRevision int64) (*DocumentSubscription, error) {
 	if err := def.validate(); err != nil {
 		return nil, err

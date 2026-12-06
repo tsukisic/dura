@@ -164,12 +164,6 @@ func (tx *Tx) storeAcquired() error {
 	return nil
 }
 
-// FlushDeferred stores every currently held document in one transaction.
-// It also serves as a boundary before an application discards live views.
-func (r *Runtime) FlushDeferred(ctx context.Context) error {
-	return r.Transaction(ctx, func(tx *Tx) error { return tx.flushDeferred(false) })
-}
-
 func (tx *Tx) flushDeferred(atDeadline bool) error {
 	if err := tx.awaitPublication(nil); err != nil {
 		return err

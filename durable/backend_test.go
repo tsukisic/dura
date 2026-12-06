@@ -67,14 +67,11 @@ func TestRuntimeBackendConformance(t *testing.T) {
 			}); !errors.Is(err, rollback) {
 				t.Fatal(err)
 			}
-			if seq, err := r.LatestCommit(ctx); err != nil || seq != 0 {
-				t.Fatalf("commit after rollback: %d, %v", seq, err)
-			}
 			if _, err := r.Snapshot(ctx, doc); !errors.Is(err, durable.ErrNotFound) {
 				t.Fatalf("document after rollback: %v", err)
 			}
 			graph, err := r.TaskGraph(ctx)
-			if err != nil || len(graph.Tasks) != 0 {
+			if err != nil || graph.Commit != 0 || len(graph.Tasks) != 0 {
 				t.Fatalf("tasks after rollback: %+v, %v", graph, err)
 			}
 			watch, err := r.WatchDocument(doc, 0)
@@ -116,10 +113,6 @@ func TestRuntimeBackendConformance(t *testing.T) {
 					t.Fatalf("increment %d: %q, %v", want, update.Value, err)
 				}
 			}
-			first, err := r.SnapshotAt(ctx, doc, 1)
-			if err != nil || string(first.Value) != "1" {
-				t.Fatalf("first committed revision: %+v, %v", first, err)
-			}
 			latest, err := r.Snapshot(ctx, doc)
 			if err != nil || latest.Revision != count || string(latest.Value) != strconv.Itoa(count) {
 				t.Fatalf("latest committed revision: %+v, %v", latest, err)
@@ -149,8 +142,8 @@ func TestMemoryInstancesAreIndependent(t *testing.T) {
 	defer b.Close()
 	doc := durable.DocumentDefinition{Key: "same-key", Version: 1}
 	for i, r := range []*durable.Runtime{a, b} {
-		if seq, err := r.LatestCommit(ctx); err != nil || seq != 0 {
-			t.Fatalf("instance %d initial commit: %d, %v", i, seq, err)
+		if graph, err := r.TaskGraph(ctx); err != nil || graph.Commit != 0 {
+			t.Fatalf("instance %d initial commit: %+v, %v", i, graph, err)
 		}
 		if err := r.Transaction(ctx, func(tx *durable.Tx) error {
 			return tx.PutDocument(doc, i)

@@ -111,7 +111,6 @@ func (c *Candidate) Cleanup() {
 // MCP servers may not shadow.
 func ReservedBuiltinToolNames() []string {
 	names, _ := codingtools.ToolNames(codingtools.ModeExecute)
-	names = append(names, "spawn_subagents")
 	return append(names, orchestrate.ReservedSubagentToolNames()...)
 }
 

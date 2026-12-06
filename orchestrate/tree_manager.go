@@ -1162,6 +1162,43 @@ func (m *TreeManager) abortDriver(ctx context.Context, task *durable.TaskContext
 	return m.settleCanceledDriver(ctx, host, task, input, reason)
 }
 
+func watchTurnLimit(subscribe func(func(agent.Event)) func(), maxTurns int, onExceeded func()) (*atomic.Int32, *atomic.Bool, func()) {
+	var turns atomic.Int32
+	var limitHit atomic.Bool
+	unsub := subscribe(func(ev agent.Event) {
+		if ev.Type == agent.EventTurnStart && int(turns.Add(1)) > maxTurns {
+			limitHit.Store(true)
+			if onExceeded != nil {
+				onExceeded()
+			}
+		}
+	})
+	return &turns, &limitHit, unsub
+}
+
+func lastAssistantText(messages []agent.Message, limit int) (string, bool) {
+	for i := len(messages) - 1; i >= 0; i-- {
+		if messages[i].Role != "assistant" {
+			continue
+		}
+		var b strings.Builder
+		for _, block := range messages[i].Content {
+			if block.Type == "text" && block.Text != "" {
+				if b.Len() > 0 {
+					b.WriteByte('\n')
+				}
+				b.WriteString(block.Text)
+			}
+		}
+		text := b.String()
+		if limit > 0 && len(text) > limit {
+			return text[:limit] + "\n[truncated]", true
+		}
+		return text, false
+	}
+	return "", false
+}
+
 func (m *TreeManager) buildChildTools(host *durablesession.SubagentHost, rec SubagentRecord, cfg TreeConfig) ([]agent.Tool, error) {
 	tools, _, err := m.buildChildToolsWithCloser(host, rec, cfg)
 	return tools, err

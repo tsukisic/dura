@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"maps"
 	"reflect"
 	"time"
@@ -135,27 +134,6 @@ func (r *Runtime) WatchTaskGraph(ctx context.Context) (*TaskGraphSubscription, e
 		return nil, err
 	}
 	return &TaskGraphSubscription{runtime: r, initial: initial}, nil
-}
-
-// ObserveTaskGraph calls observer for the initial graph and subsequent
-// snapshots. The caller owns cancellation and may run it in a goroutine.
-func (r *Runtime) ObserveTaskGraph(ctx context.Context, observer func(TaskGraph) error) error {
-	if observer == nil {
-		return errors.New("durable: a task graph observer is required")
-	}
-	watch, err := r.WatchTaskGraph(ctx)
-	if err != nil {
-		return err
-	}
-	for {
-		graph, err := watch.Next(ctx)
-		if err != nil {
-			return err
-		}
-		if err := observer(graph); err != nil {
-			return err
-		}
-	}
 }
 
 // Next returns the initial graph or waits for a change to its live nodes.

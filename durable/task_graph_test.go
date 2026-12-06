@@ -45,10 +45,6 @@ func TestTaskGraphAndCommitCursorAcrossReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	commits, err := r.ObserveCommits(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
 	initial, err := watch.Next(ctx)
 	if err != nil || len(initial.Tasks) != 0 {
 		t.Fatalf("initial graph: %+v, %v", initial, err)
@@ -64,16 +60,16 @@ func TestTaskGraphAndCommitCursorAcrossReopen(t *testing.T) {
 	if !errors.Is(err, rollback) {
 		t.Fatal(err)
 	}
-	if seq, err := r.LatestCommit(ctx); seq != 0 || err != nil {
-		t.Fatalf("sequence after rollback: %d, %v", seq, err)
+	if afterRollback, err := r.TaskGraph(ctx); err != nil || afterRollback.Commit != 0 || len(afterRollback.Tasks) != 0 {
+		t.Fatalf("graph after rollback: %+v, %v", afterRollback, err)
 	}
 	root, err := r.Submit(ctx, durable.Submission{Kind: parent.Kind, Version: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
-	publication, err := commits.Next(ctx)
-	if err != nil || publication.Seq != 1 || !slices.Equal(publication.Tasks, []durable.TaskID{root}) {
-		t.Fatalf("submit publication: %+v, %v", publication, err)
+	submitted, err := watch.Next(ctx)
+	if err != nil || submitted.Commit != 1 || submitted.Tasks[root].Status != durable.Pending {
+		t.Fatalf("submit graph: %+v, %v", submitted, err)
 	}
 	if err := r.RunUntilIdle(ctx); err != nil {
 		t.Fatal(err)
@@ -113,14 +109,6 @@ func TestTaskGraphAndCommitCursorAcrossReopen(t *testing.T) {
 	registered, err := watch.Next(ctx)
 	if err != nil || registered.Commit != reopened.Commit || registered.Tasks[id].Blocked != "" {
 		t.Fatalf("registration change: %+v, %v", registered, err)
-	}
-	replay, err := r.WatchCommits(publication.Seq)
-	if err != nil {
-		t.Fatal(err)
-	}
-	next, err := replay.Next(ctx)
-	if err != nil || next.Seq != publication.Seq+1 || !slices.Equal(next.Tasks, []durable.TaskID{root}) {
-		t.Fatalf("replayed reservation: %+v, %v", next, err)
 	}
 	if err := r.Cancel(ctx, root, "finished test"); err != nil {
 		t.Fatal(err)

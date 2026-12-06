@@ -92,10 +92,6 @@ const documentColumns = `r.id, r.key, coalesce(r.owner, 0), r.created_at,
 const documentRows = "SELECT " + documentColumns + " FROM document_records r JOIN documents d ON d.document_id = r.id"
 const documentAddress = "coalesce(r.owner, 0) = ? AND r.key = ?"
 const currentDocument = documentRows + " WHERE " + documentAddress + " AND r.retired_at IS NULL ORDER BY d.revision DESC LIMIT 1"
-const asOfDocument = documentRows + " WHERE " + documentAddress + `
-	AND r.created_at <= ? AND (r.retired_at IS NULL OR r.retired_at > ?) AND d.commit_seq <= ?
-	AND ? <= (SELECT coalesce(max(seq), 0) FROM commits)
-	ORDER BY r.id DESC, d.revision DESC LIMIT 1`
 
 func scanDocument(row rowScanner) (Document, error) {
 	var doc Document
@@ -173,29 +169,6 @@ func (r *Runtime) snapshotLive(ctx context.Context, key string) (Document, error
 	return scanDocument(r.db.QueryRowContext(ctx, currentDocument, 0, key))
 }
 
-// SnapshotAt returns a revision of the most recent incarnation of the key.
-func (r *Runtime) SnapshotAt(ctx context.Context, def DocumentDefinition, revision int64) (Document, error) {
-	return r.readDocument(ctx, def, documentRows+` WHERE d.revision = ? AND r.id = (
-		SELECT id FROM document_records WHERE owner IS NULL AND key = ? ORDER BY id DESC LIMIT 1)`, revision, def.Key)
-}
-
-// SnapshotAsOf returns the document that was live at the given commit.
-// Commit zero addresses the database baseline.
-func (r *Runtime) SnapshotAsOf(ctx context.Context, def DocumentDefinition, at CommitSeq) (Document, error) {
-	if at < 0 {
-		return Document{}, errors.New("durable: invalid document commit")
-	}
-	return r.readDocument(ctx, def, asOfDocument, 0, def.Key, at, at, at, at)
-}
-
-// SnapshotTaskDocument reads a task-owned document while its owner is live.
-func (r *Runtime) SnapshotTaskDocument(ctx context.Context, owner TaskID, def DocumentDefinition) (Document, error) {
-	if owner <= 0 {
-		return Document{}, errors.New("durable: a task document requires a positive owner ID")
-	}
-	return r.readDocument(ctx, def, currentDocument, owner, def.Key)
-}
-
 func (r *Runtime) readDocument(ctx context.Context, def DocumentDefinition, query string, args ...any) (Document, error) {
 	if err := def.validate(); err != nil {
 		return Document{}, err
@@ -214,37 +187,6 @@ func (r *Runtime) readDocument(ctx context.Context, def DocumentDefinition, quer
 // stages a newer version if migration is required.
 func (tx *Tx) Document(def DocumentDefinition) (Document, error) {
 	return tx.document(0, def)
-}
-
-// TaskDocument is Document scoped to an existing live task.
-func (tx *Tx) TaskDocument(owner TaskID, def DocumentDefinition) (Document, error) {
-	if err := tx.requireDocumentOwner(owner); err != nil {
-		return Document{}, err
-	}
-	return tx.document(owner, def)
-}
-
-func (tx *Tx) requireDocumentOwner(owner TaskID) error {
-	if owner <= 0 {
-		return errors.New("durable: a task document requires a positive owner ID")
-	}
-	task, err := tx.GetTask(owner)
-	if err != nil {
-		return err
-	}
-	if task.Status.Terminal() {
-		return ErrDocumentRetired
-	}
-	if tx.task != nil && tx.task.task.ID == owner && tx.next != nil && tx.next.status.Terminal() {
-		live, err := tx.hasLiveChildren(owner)
-		if err != nil {
-			return err
-		}
-		if !live {
-			return ErrDocumentRetired
-		}
-	}
-	return nil
 }
 
 func (tx *Tx) document(owner TaskID, def DocumentDefinition) (Document, error) {
@@ -275,14 +217,6 @@ func (tx *Tx) GetOrCreateDocument(def DocumentDefinition, initial func() (any, e
 	return tx.getOrCreateDocument(0, def, initial)
 }
 
-// GetOrCreateTaskDocument acquires a document scoped to owner.
-func (tx *Tx) GetOrCreateTaskDocument(owner TaskID, def DocumentDefinition, initial func() (any, error)) (Document, error) {
-	if err := tx.requireDocumentOwner(owner); err != nil {
-		return Document{}, err
-	}
-	return tx.getOrCreateDocument(owner, def, initial)
-}
-
 func (tx *Tx) getOrCreateDocument(owner TaskID, def DocumentDefinition, initial func() (any, error)) (Document, error) {
 	doc, err := tx.document(owner, def)
 	if err != ErrNotFound {
@@ -306,14 +240,6 @@ func (tx *Tx) getOrCreateDocument(owner TaskID, def DocumentDefinition, initial 
 // migration, produce one final revision per incarnation in a commit.
 func (tx *Tx) PutDocument(def DocumentDefinition, value any) error {
 	return tx.putDocument(0, def, value)
-}
-
-// PutTaskDocument writes a document owned by an existing live task.
-func (tx *Tx) PutTaskDocument(owner TaskID, def DocumentDefinition, value any) error {
-	if err := tx.requireDocumentOwner(owner); err != nil {
-		return err
-	}
-	return tx.putDocument(owner, def, value)
 }
 
 func (tx *Tx) putDocument(owner TaskID, def DocumentDefinition, value any) error {
@@ -382,41 +308,6 @@ func (tx *Tx) writeDocument(doc Document, data []byte) (Document, error) {
 	}
 	tx.noteDocument(DocumentChange{Kind: DocumentChanged, Record: doc.Record, Revision: doc.Revision})
 	return doc, nil
-}
-
-// RetireDocument ends the current lifetime, if any, at this commit.
-func (tx *Tx) RetireDocument(key string) error { return tx.retireDocument(0, key) }
-
-// RetireTaskDocument ends the current lifetime at an owned key, if any.
-func (tx *Tx) RetireTaskDocument(owner TaskID, key string) error {
-	if err := tx.requireDocumentOwner(owner); err != nil {
-		return err
-	}
-	return tx.retireDocument(owner, key)
-}
-
-func (tx *Tx) retireDocument(owner TaskID, key string) error {
-	if err := tx.check(); err != nil {
-		return err
-	}
-	if key == "" {
-		return errors.New("durable: a document key is required")
-	}
-	doc, err := tx.currentDocument(owner, key)
-	switch {
-	case errors.Is(err, ErrNotFound):
-		return nil
-	case err != nil:
-		return err
-	default:
-		doc = tx.acquireDocument(doc)
-		if doc.Deferred {
-			if _, err := tx.writeDocument(doc, doc.Value); err != nil {
-				return err
-			}
-		}
-		return tx.retireDocumentRecord(doc.Record)
-	}
 }
 
 func (tx *Tx) retireDocumentRecord(record DocumentRecord) error {
