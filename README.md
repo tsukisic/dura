@@ -27,7 +27,7 @@ mkdir -p "$bin" &&
 | --- | --- | --- |
 | `dura` | 默认入口 | 终端 TUI（Bubble Tea）、无头文本/JSON 模式、子代理/记忆/Hook/MCP 子命令 |
 | `durad` | `dura daemon` / `dura durad` | 本机常驻守护进程（`run` / `status` / `logs` / `approve`） |
-| `dura-acp` | `dura acp` | 标准 ACP v1（NDJSON-RPC 2.0 over stdio），默认优先代理至运行中的 `durad` `acp.sock`，未运行时安全回落到进程内独立模式 |
+| `dura-acp` | `dura acp` | 标准 ACP v1（NDJSON-RPC 2.0 over stdio），统一代理至运行中的 `durad` `acp.sock`（未启动 `durad` 时显式报错） |
 
 ---
 

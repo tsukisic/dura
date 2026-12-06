@@ -44,7 +44,7 @@ func (simpleTestProvider) Stream(_ context.Context, _ agent.Request, emit func(a
 	return agent.Reply{Content: []agent.Block{blk}, StopReason: "stop"}, nil
 }
 
-// E2E-5E: dura-acp proxy fallback & error semantics + durad status --json & durad logs CLI.
+// E2E-5E: dura-acp proxy error semantics (no standalone fallback) + durad status --json & durad logs CLI.
 func TestE2E5_DuraACPProxyFallbackErrorSemanticsAndDuradCLI(t *testing.T) {
 	ctx := context.Background()
 
@@ -140,60 +140,75 @@ func TestE2E5_DuraACPProxyFallbackErrorSemanticsAndDuradCLI(t *testing.T) {
 		}
 	})
 
-	// 2. ENOENT -> fallback = true, err = nil
-	t.Run("enoent_falls_back_to_standalone", func(t *testing.T) {
+	// 2. ENOENT -> explicit error with socket path, underlying error, and durad startup hint.
+	t.Run("enoent_returns_explicit_error_with_hint", func(t *testing.T) {
 		missing := filepath.Join(shortCLITempDir(t), "acp.sock")
-		fallback, err := proxyACPToDaemon(ctx, missing, 200*time.Millisecond, strings.NewReader(""), &bytes.Buffer{})
-		if err != nil || !fallback {
-			t.Fatalf("ENOENT: got fallback=%v err=%v, want fallback=true err=nil", fallback, err)
+		err := proxyACPToDaemon(ctx, missing, 200*time.Millisecond, strings.NewReader(""), &bytes.Buffer{})
+		if err == nil {
+			t.Fatalf("ENOENT: expected non-nil error, got nil")
+		}
+		if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOENT) {
+			t.Fatalf("ENOENT: expected underlying ENOENT/ErrNotExist, got %v", err)
+		}
+		if !strings.Contains(err.Error(), missing) || !strings.Contains(err.Error(), "durad") {
+			t.Fatalf("ENOENT: expected socket path and durad hint in error, got %q", err.Error())
 		}
 	})
 
-	// 3. ECONNREFUSED (stale socket with no listener) -> fallback = true, err = nil
-	t.Run("econnrefused_falls_back_to_standalone", func(t *testing.T) {
+	// 3. ECONNREFUSED (stale socket with no listener) -> explicit error with socket path and hint.
+	t.Run("econnrefused_returns_explicit_error_with_hint", func(t *testing.T) {
 		sockPath := filepath.Join(shortCLITempDir(t), "acp.sock")
 		lis, err := net.Listen("unix", sockPath)
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Keep the socket file on disk after closing listener by unlinking false via UnixListener.SetUnlinkOnClose(false).
 		lis.(*net.UnixListener).SetUnlinkOnClose(false)
 		_ = lis.Close()
 
-		fallback, err := proxyACPToDaemon(ctx, sockPath, 200*time.Millisecond, strings.NewReader(""), &bytes.Buffer{})
-		if err != nil || !fallback {
-			t.Fatalf("ECONNREFUSED: got fallback=%v err=%v, want fallback=true err=nil", fallback, err)
+		err = proxyACPToDaemon(ctx, sockPath, 200*time.Millisecond, strings.NewReader(""), &bytes.Buffer{})
+		if err == nil {
+			t.Fatalf("ECONNREFUSED: expected non-nil error, got nil")
+		}
+		if !errors.Is(err, syscall.ECONNREFUSED) {
+			t.Fatalf("ECONNREFUSED: expected underlying ECONNREFUSED, got %v", err)
+		}
+		if !strings.Contains(err.Error(), sockPath) || !strings.Contains(err.Error(), "durad") {
+			t.Fatalf("ECONNREFUSED: expected socket path and durad hint in error, got %q", err.Error())
 		}
 	})
 
-	// 4. EACCES -> MUST fail loudly (fallback = false, err != nil)
-	t.Run("eacces_fails_loudly_no_fallback", func(t *testing.T) {
+	// 4. EACCES -> fails loudly with EACCES.
+	t.Run("eacces_fails_loudly", func(t *testing.T) {
 		origDial := acpProxyDial
 		t.Cleanup(func() { acpProxyDial = origDial })
 		acpProxyDial = func(_ context.Context, _ string, _ time.Duration) (net.Conn, error) {
 			return nil, &os.PathError{Op: "connect", Path: "acp.sock", Err: syscall.EACCES}
 		}
-		fallback, err := proxyACPToDaemon(ctx, "/tmp/acp.sock", 200*time.Millisecond, strings.NewReader(""), &bytes.Buffer{})
-		if fallback || !errors.Is(err, syscall.EACCES) {
-			t.Fatalf("EACCES: got fallback=%v err=%v, want fallback=false EACCES", fallback, err)
+		err := proxyACPToDaemon(ctx, "/tmp/acp.sock", 200*time.Millisecond, strings.NewReader(""), &bytes.Buffer{})
+		if !errors.Is(err, syscall.EACCES) {
+			t.Fatalf("EACCES: got err=%v, want EACCES", err)
 		}
 	})
 
-	// 5. Dial timeout -> MUST fail loudly (fallback = false, err != nil)
-	t.Run("timeout_fails_loudly_no_fallback", func(t *testing.T) {
+	// 5. Dial timeout -> fails loudly.
+	t.Run("timeout_fails_loudly", func(t *testing.T) {
 		origDial := acpProxyDial
 		t.Cleanup(func() { acpProxyDial = origDial })
 		acpProxyDial = func(_ context.Context, _ string, _ time.Duration) (net.Conn, error) {
 			return nil, fakeTimeoutErr{}
 		}
-		fallback, err := proxyACPToDaemon(ctx, "/tmp/acp.sock", 50*time.Millisecond, strings.NewReader(""), &bytes.Buffer{})
-		if fallback || err == nil {
-			t.Fatalf("timeout: got fallback=%v err=%v, want fallback=false non-nil err", fallback, err)
+		err := proxyACPToDaemon(ctx, "/tmp/acp.sock", 50*time.Millisecond, strings.NewReader(""), &bytes.Buffer{})
+		if err == nil {
+			t.Fatalf("timeout: expected non-nil err")
+		}
+		var netErr net.Error
+		if !errors.As(err, &netErr) || !netErr.Timeout() {
+			t.Fatalf("timeout: expected timeout error, got %v", err)
 		}
 	})
 
-	// 6. Mid-stream daemon disconnect (before client EOF) -> MUST fail loudly (fallback = false, err != nil)
-	t.Run("mid_stream_disconnect_fails_loudly_no_fallback", func(t *testing.T) {
+	// 6. Mid-stream daemon disconnect (before client EOF) -> fails loudly.
+	t.Run("mid_stream_disconnect_fails_loudly", func(t *testing.T) {
 		sockPath := filepath.Join(shortCLITempDir(t), "acp.sock")
 		lis, err := net.Listen("unix", sockPath)
 		if err != nil {
@@ -206,7 +221,6 @@ func TestE2E5_DuraACPProxyFallbackErrorSemanticsAndDuradCLI(t *testing.T) {
 			if err != nil {
 				return
 			}
-			// Read first line, write one byte/line, then abruptly close socket mid-stream!
 			buf := make([]byte, 256)
 			_, _ = conn.Read(buf)
 			_, _ = conn.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{}}` + "\n"))
@@ -217,11 +231,50 @@ func TestE2E5_DuraACPProxyFallbackErrorSemanticsAndDuradCLI(t *testing.T) {
 		defer inW.Close()
 		defer inR.Close()
 		_, _ = inW.Write([]byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}` + "\n"))
-		// Keep inW OPEN (client has NOT reached EOF!) so server close is a mid-stream disconnect.
 		var out bytes.Buffer
-		fallback, proxyErr := proxyACPToDaemon(ctx, sockPath, 500*time.Millisecond, inR, &out)
-		if fallback || proxyErr == nil || !strings.Contains(proxyErr.Error(), "mid-stream") {
-			t.Fatalf("mid-stream disconnect: got fallback=%v err=%v, want fallback=false mid-stream error", fallback, proxyErr)
+		proxyErr := proxyACPToDaemon(ctx, sockPath, 500*time.Millisecond, inR, &out)
+		if proxyErr == nil || !strings.Contains(proxyErr.Error(), "mid-stream") {
+			t.Fatalf("mid-stream disconnect: got err=%v, want mid-stream error", proxyErr)
+		}
+	})
+
+	// 7. dura-acp dedicated option parsing rejects flags that cannot be forwarded over acp.sock.
+	t.Run("rejects_unforwardable_client_flags_and_missing_data_dir", func(t *testing.T) {
+		for _, badArgs := range [][]string{
+			{"--offline"},
+			{"--no-tools"},
+			{"--model", "local/mock-model"},
+			{"--standalone"},
+			{"unexpected-positional"},
+		} {
+			var stderr bytes.Buffer
+			err := RunExecutable(ctx, "dura-acp", badArgs, nil, nil, &stderr)
+			if err == nil {
+				t.Fatalf("dura-acp %v: expected error, got nil", badArgs)
+			}
+		}
+
+		// --version succeeds cleanly without contacting durad.
+		verFile, err := os.CreateTemp(shortCLITempDir(t), "ver-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := RunExecutable(ctx, "dura-acp", []string{"--version"}, nil, verFile, &bytes.Buffer{}); err != nil {
+			t.Fatalf("dura-acp --version: %v", err)
+		}
+		_ = verFile.Close()
+		verBytes, _ := os.ReadFile(verFile.Name())
+		if !strings.HasPrefix(string(verBytes), "dura-acp ") {
+			t.Fatalf("unexpected --version output: %q", string(verBytes))
+		}
+
+		// resolveDaemonDataDir failure surfaces explicitly.
+		t.Setenv("DURA_DATA_DIR", "")
+		t.Setenv("HOME", "")
+		t.Setenv("XDG_CONFIG_HOME", "")
+		err = RunExecutable(ctx, "dura-acp", nil, nil, nil, &bytes.Buffer{})
+		if err == nil || !strings.Contains(err.Error(), "resolve daemon data dir") {
+			t.Fatalf("expected resolve daemon data dir error, got %v", err)
 		}
 	})
 }

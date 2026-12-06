@@ -26,10 +26,10 @@ var (
 	}
 )
 
-// isACPFallbackDialErr returns true ONLY for pre-first-byte ENOENT or
-// ECONNREFUSED, indicating durad is not running and standalone fallback is safe.
-// Permission errors (EACCES/EPERM), timeouts, and other errors MUST NOT fall back.
-func isACPFallbackDialErr(err error) bool {
+// isDaemonUnavailableErr reports whether err indicates that durad is not
+// listening on acp.sock (ENOENT / ECONNREFUSED). Permission errors, timeouts,
+// and other failures return false so they preserve their direct connect error.
+func isDaemonUnavailableErr(err error) bool {
 	if err == nil {
 		return false
 	}
@@ -44,19 +44,18 @@ func isACPFallbackDialErr(err error) bool {
 }
 
 // proxyACPToDaemon connects stdio to durad's acp.sock.
-// Returns fallback=true ONLY if initial pre-first-byte dial failed with ENOENT
-// or ECONNREFUSED. Permission errors, timeouts, and mid-stream disconnects
-// always return fallback=false with an explicit non-nil error.
-func proxyACPToDaemon(ctx context.Context, sockPath string, timeout time.Duration, in io.Reader, out io.Writer) (fallback bool, err error) {
+// Any dial failure (including ENOENT and ECONNREFUSED), permission error,
+// timeout, or mid-stream disconnect returns an explicit non-nil error.
+func proxyACPToDaemon(ctx context.Context, sockPath string, timeout time.Duration, in io.Reader, out io.Writer) error {
 	if timeout <= 0 {
 		timeout = acpProxyDialTimeout
 	}
 	conn, err := acpProxyDial(ctx, sockPath, timeout)
 	if err != nil {
-		if isACPFallbackDialErr(err) {
-			return true, nil
+		if isDaemonUnavailableErr(err) {
+			return fmt.Errorf("dura-acp: durad is not running or unreachable at %s: %w (start durad first, e.g. run 'durad')", sockPath, err)
 		}
-		return false, fmt.Errorf("dura-acp: connect %s: %w", sockPath, err)
+		return fmt.Errorf("dura-acp: connect %s: %w", sockPath, err)
 	}
 	defer conn.Close()
 
@@ -82,22 +81,22 @@ func proxyACPToDaemon(ctx context.Context, sockPath string, timeout time.Duratio
 
 	// Daemon closed stream cleanly or with error.
 	if ctx.Err() != nil {
-		return false, nil
+		return nil
 	}
 	if outErr != nil {
-		return false, fmt.Errorf("dura-acp: daemon connection lost mid-stream: %w", outErr)
+		return fmt.Errorf("dura-acp: daemon connection lost mid-stream: %w", outErr)
 	}
 	if !clientEOF.Load() {
 		// Daemon closed the socket BEFORE client closed stdin -> mid-stream disconnect!
-		return false, errors.New("dura-acp: daemon disconnected mid-stream (unexpected EOF)")
+		return errors.New("dura-acp: daemon disconnected mid-stream (unexpected EOF)")
 	}
 	// Wait briefly for in->conn goroutine to finish cleanly.
 	select {
 	case inErr := <-inErrCh:
 		if inErr != nil && !errors.Is(inErr, net.ErrClosed) {
-			return false, fmt.Errorf("dura-acp: write to daemon failed mid-stream: %w", inErr)
+			return fmt.Errorf("dura-acp: write to daemon failed mid-stream: %w", inErr)
 		}
 	case <-time.After(2 * time.Second):
 	}
-	return false, nil
+	return nil
 }

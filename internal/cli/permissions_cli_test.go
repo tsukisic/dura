@@ -9,9 +9,12 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tsukisic/dura/acp"
 	"github.com/tsukisic/dura/codingtools"
+	"github.com/tsukisic/dura/daemon"
+	"github.com/tsukisic/dura/internal/policy"
 	"github.com/tsukisic/dura/provider"
 	"github.com/tsukisic/dura/resources"
 )
@@ -128,18 +131,22 @@ func TestCLIStandardSandboxFlagsAndCrossModeToolFiltering(t *testing.T) {
 
 func TestCLIACPAdditionalDirectoriesAndModeAliases(t *testing.T) {
 	ctx := context.Background()
-	homeDir := t.TempDir()
-	workDir := t.TempDir()
-	extraDir := t.TempDir()
+	root := shortCLITempDir(t)
+	homeDir := filepath.Join(root, "home")
+	dataDir := filepath.Join(root, "data")
+	memDir := filepath.Join(root, "mem")
+	workDir := filepath.Join(root, "work")
+	extraDir := filepath.Join(root, "extra")
+	for _, dir := range []string{homeDir, workDir, extraDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
 	extraFile := filepath.Join(extraDir, "info.txt")
-	if err := os.WriteFile(extraFile, []byte("STANDALONE_ACP_EXTRA\n"), 0o644); err != nil {
+	if err := os.WriteFile(extraFile, []byte("DURAD_ACP_EXTRA\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	gopiHome := filepath.Join(homeDir, ".dura")
-	if err := os.MkdirAll(gopiHome, 0o700); err != nil {
-		t.Fatal(err)
-	}
 	modelsJSON := `{
   "providers": {
     "local": {
@@ -150,20 +157,74 @@ func TestCLIACPAdditionalDirectoriesAndModeAliases(t *testing.T) {
     }
   }
 }`
-	if err := os.WriteFile(provider.ModelConfigPath(gopiHome), []byte(modelsJSON), 0o600); err != nil {
+	if err := os.WriteFile(provider.ModelConfigPath(homeDir), []byte(modelsJSON), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	opts, err := parseOptions([]string{"--model", "local/mock-model", "--offline"}, io.Discard)
+	factory := daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{
+		HomeDir: homeDir,
+		Model:   "local/mock-model",
+	})
+
+	// Default mode is workspace-write; extraDir is readable and NOT writable.
+	normDirs, err := policy.NormalizeReadableRoots(workDir, []string{extraDir})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("NormalizeReadableRoots: %v", err)
 	}
-	backend := &cliACPBackend{
-		home:       gopiHome,
-		defaultCWD: workDir,
-		baseOpts:   opts,
-		stderr:     io.Discard,
+	tools, cleanup, err := factory.BuildToolCatalog(ctx, daemon.SessionOpenParams{
+		CWD:                   workDir,
+		Source:                "acp",
+		Model:                 "local/mock-model",
+		AdditionalDirectories: normDirs,
+	})
+	if err != nil {
+		t.Fatalf("BuildToolCatalog: %v", err)
 	}
+	defer func() { _ = cleanup() }()
+
+	var readCalled, writeChecked bool
+	for _, tl := range tools {
+		switch tl.Spec().Name {
+		case "read":
+			args, _ := json.Marshal(map[string]any{"path": extraFile})
+			blocks, err := tl.Execute(ctx, args, nil)
+			var text strings.Builder
+			for _, b := range blocks {
+				text.WriteString(b.Text)
+			}
+			if err != nil || !strings.Contains(text.String(), "DURAD_ACP_EXTRA") {
+				t.Fatalf("expected additionalDirectory read to succeed: text=%q err=%v", text.String(), err)
+			}
+			readCalled = true
+		case "write":
+			args, _ := json.Marshal(map[string]any{"path": extraFile, "content": "nope"})
+			_, err := tl.Execute(ctx, args, nil)
+			if err == nil {
+				t.Fatalf("expected additionalDirectory write to fail")
+			}
+			writeChecked = true
+		}
+	}
+	if !readCalled || !writeChecked {
+		t.Fatalf("expected both read (%v) and write (%v) tools in workspace-write catalog", readCalled, writeChecked)
+	}
+
+	d, err := daemon.Start(ctx, daemon.Config{
+		DataDir:            dataDir,
+		MemoryDir:          memDir,
+		HomeDir:            homeDir,
+		DefaultCWD:         workDir,
+		Model:              "local/mock-model",
+		SessionFactory:     factory,
+		DisableMemoryLoops: true,
+		TickInterval:       25 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("daemon.Start: %v", err)
+	}
+	defer d.Close()
+
+	backend := d.Registry().NewConnBackend()
 	handle, err := backend.CreateSession(ctx, acp.CreateSessionRequest{
 		CWD:                   workDir,
 		AdditionalDirectories: []string{extraDir},
@@ -173,18 +234,9 @@ func TestCLIACPAdditionalDirectoriesAndModeAliases(t *testing.T) {
 	}
 	defer handle.Close()
 
-	// Default mode is workspace-write; extraDir is readable and NOT writable.
 	snap := handle.Snapshot()
 	if snap.Modes == nil || snap.Modes.CurrentModeID != "workspace-write" {
 		t.Fatalf("initial CurrentModeID = %+v, want workspace-write", snap.Modes)
-	}
-	sess := handle.(*cliACPSession)
-	data, err := sess.host.runtime.sandboxBackend.ReadFile(ctx, extraFile)
-	if err != nil || !strings.Contains(string(data), "STANDALONE_ACP_EXTRA") {
-		t.Fatalf("expected additionalDirectory read to succeed: data=%q err=%v", data, err)
-	}
-	if err := sess.host.runtime.sandboxBackend.WriteFile(ctx, extraFile, []byte("nope")); err == nil {
-		t.Fatal("expected additionalDirectory write to fail")
 	}
 
 	// SetMode accepts standard modes AND legacy aliases (readonly -> read-only, host -> danger-full-access).

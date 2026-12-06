@@ -5,7 +5,37 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/tsukisic/dura/daemon"
 )
+
+func TestSessionDirectoryMatchesDaemonAndResolvesSymlinks(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	dirA := filepath.Join(root, "one", "proj")
+	dirB := filepath.Join(root, "two", "proj")
+	for _, d := range []string{dirA, dirB} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	linkA := filepath.Join(root, "proj-link")
+	if err := os.Symlink(dirA, linkA); err != nil {
+		t.Fatal(err)
+	}
+	gotA := sessionDirectory(home, dirA)
+	gotB := sessionDirectory(home, dirB)
+	gotLink := sessionDirectory(home, linkA)
+	if gotA == gotB {
+		t.Fatalf("distinct dirs with same basename collided: %s", gotA)
+	}
+	if gotA != gotLink {
+		t.Fatalf("symlink alias bucket mismatch: %q vs %q", gotLink, gotA)
+	}
+	if gotA != daemon.SessionDirectory(home, dirA) {
+		t.Fatalf("CLI/daemon bucket mismatch: %q vs %q", gotA, daemon.SessionDirectory(home, dirA))
+	}
+}
 
 func TestSessionSelectorLookup(t *testing.T) {
 	home, cwd, other := t.TempDir(), t.TempDir(), t.TempDir()

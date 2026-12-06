@@ -13,8 +13,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tsukisic/dura/acp"
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/codingtools"
+	"github.com/tsukisic/dura/daemon"
 	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/provider"
 	"github.com/tsukisic/dura/resources"
@@ -93,36 +95,33 @@ func TestExecModeFlagsSettingsAndACPFourModes(t *testing.T) {
 		t.Fatalf("sandboxImage from settings = %q, want alpine:3.21", got)
 	}
 
-	// ACP Snapshot exposes the 3 standard modes in BOTH AvailableModes and ConfigOptions["mode"].
+	// ACP Snapshot (via durad) exposes the 3 standard modes in BOTH AvailableModes and ConfigOptions["mode"].
 	ctx := context.Background()
-	cwd := t.TempDir()
-	reg, err := provider.LoadRegistry()
-	if err != nil {
+	root := shortCLITempDir(t)
+	cwd := filepath.Join(root, "work")
+	if err := os.MkdirAll(cwd, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	routes := newModelRoutes(reg)
-	ws, err := workspace.Open(ctx, "", "durable", sdk.Config{
-		CWD:      cwd,
-		Provider: routes,
-		Model:    "mock/model",
+	d, err := daemon.Start(ctx, daemon.Config{
+		DataDir:            filepath.Join(root, "data"),
+		MemoryDir:          filepath.Join(root, "mem"),
+		HomeDir:            filepath.Join(root, "home"),
+		DefaultCWD:         cwd,
+		Model:              "mock/model",
+		SessionFactory:     daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{Provider: simpleTestProvider{}, Model: "mock/model"}),
+		DisableMemoryLoops: true,
+		TickInterval:       25 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ws.Close()
-	host := &toolHost{
-		cwd:     cwd,
-		home:    t.TempDir(),
-		target:  ws,
-		runtime: &modeRuntime{mode: execModeSandbox},
+	defer d.Close()
+
+	acpSess, err := d.Registry().NewConnBackend().CreateSession(ctx, acp.CreateSessionRequest{CWD: cwd})
+	if err != nil {
+		t.Fatal(err)
 	}
-	acpSess := &cliACPSession{
-		id:     "s1",
-		cwd:    cwd,
-		ws:     ws,
-		host:   host,
-		routes: routes,
-	}
+	defer acpSess.Close()
 	snap := acpSess.Snapshot()
 	if snap.Modes == nil || snap.Modes.CurrentModeID != "workspace-write" {
 		t.Fatalf("unexpected ACP modes state: %+v", snap.Modes)

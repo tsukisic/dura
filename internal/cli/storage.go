@@ -5,7 +5,6 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tsukisic/dura/daemon"
 	"github.com/tsukisic/dura/sdk"
 	"github.com/tsukisic/dura/workspace"
 )
@@ -26,8 +26,7 @@ type sessionFile struct {
 }
 
 func sessionDirectory(home, cwd string) string {
-	digest := sha256.Sum256([]byte(cwd))
-	return filepath.Join(home, "sessions", fmt.Sprintf("%s-%x", filepath.Base(cwd), digest[:5]))
+	return daemon.SessionDirectory(home, cwd)
 }
 
 func listSessions(dir string) ([]sessionFile, error) {
@@ -188,7 +187,7 @@ func (o options) sessionMatches(dir, cwd, selector string, crossProject bool) (l
 			id = metadata.ID
 			if metadata.CWD != "" {
 				match.cwd = metadata.CWD
-				match.crossProject = filepath.Clean(metadata.CWD) != cwd
+				match.crossProject = daemon.NormalizeSessionCWD(metadata.CWD) != daemon.NormalizeSessionCWD(cwd)
 			}
 		}
 		if !strings.HasPrefix(id, selector) {

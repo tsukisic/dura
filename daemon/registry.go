@@ -215,17 +215,39 @@ func (r *SessionRegistry) sessionsRootDir() string {
 	return filepath.Join(r.daemon.cfg.HomeDir, "sessions")
 }
 
+// NormalizeSessionCWD resolves cwd to a cleaned absolute path and follows
+// symlinks when possible so symlink aliases map to the same session bucket.
+func NormalizeSessionCWD(cwd string) string {
+	cleaned := strings.TrimSpace(cwd)
+	if cleaned == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(cleaned); err == nil {
+		cleaned = abs
+	}
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
+		cleaned = resolved
+	}
+	return filepath.Clean(cleaned)
+}
+
+// SessionDirectory returns the canonical per-CWD session bucket directory
+// under <home>/sessions/<basename>-<sha256[:5]> (10 lowercase hex chars).
+func SessionDirectory(home, cwd string) string {
+	norm := NormalizeSessionCWD(cwd)
+	digest := sha256.Sum256([]byte(norm))
+	base := filepath.Base(norm)
+	if base == "" || base == "." || base == string(filepath.Separator) {
+		base = "root"
+	}
+	return filepath.Join(home, "sessions", fmt.Sprintf("%s-%x", base, digest[:5]))
+}
+
 func (r *SessionRegistry) sessionDirForCWD(cwd string) string {
 	if strings.TrimSpace(r.daemon.cfg.SessionDir) != "" {
 		return r.daemon.cfg.SessionDir
 	}
-	cleaned := strings.ReplaceAll(strings.TrimLeft(cwd, `/\`), string(filepath.Separator), "-")
-	cleaned = strings.ReplaceAll(cleaned, "/", "-")
-	cleaned = strings.ReplaceAll(cleaned, ":", "-")
-	if cleaned == "" {
-		cleaned = "root"
-	}
-	return filepath.Join(r.daemon.cfg.HomeDir, "sessions", "--"+cleaned+"--")
+	return SessionDirectory(r.daemon.cfg.HomeDir, cwd)
 }
 
 func (r *SessionRegistry) journalDirForSession(sessionDB, cwd string) string {
@@ -684,7 +706,7 @@ func (r *SessionRegistry) Close(ctx context.Context, connID, sessionID string) e
 //     never self-deadlocking with ErrOwnerLocked), unlinks files under that lock,
 //     releases lock, and removes registry & supervised_runs entries.
 //   - If NOT open in SessionRegistry: acquires durable.AcquireOwnership(sessionDB)
-//     (refusing with ErrOwnerLocked if held by an external --standalone process),
+//     (refusing with ErrOwnerLocked if held by an external process),
 //     unlinks files under lock, releases lock.
 func (r *SessionRegistry) Delete(ctx context.Context, connID, sessionID string) error {
 	id, err := validateSessionID(sessionID)
@@ -775,7 +797,7 @@ func (r *SessionRegistry) Delete(ctx context.Context, connID, sessionID string) 
 	}
 
 	// Not open in registry: find file, acquire exclusive OwnerHandle (rejects if
-	// held by external --standalone CLI!), unlink under lock, release.
+	// held by an external process), unlink under lock, release.
 	path, err := r.findSessionFile(ctx, id, "")
 	if err != nil {
 		return err
@@ -933,10 +955,7 @@ func extractPolicySnapshot(sess ManagedSession) (int, string) {
 }
 
 func canonicalPath(p string) string {
-	if resolved, err := filepath.EvalSymlinks(p); err == nil {
-		return resolved
-	}
-	return p
+	return NormalizeSessionCWD(p)
 }
 
 // connACPBackend adapts SessionRegistry to acp.Backend + PreMutationSessionController + CancelSessionController for one connection.
