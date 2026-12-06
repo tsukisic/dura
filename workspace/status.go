@@ -12,9 +12,6 @@ var _ sdk.SessionStatusProvider = (*Workspace)(nil)
 var _ sdk.SelectionResumer = (*Workspace)(nil)
 var _ sdk.TaskController = (*Workspace)(nil)
 
-// The built-in backends each represent one fixed selection.
-const backendSelectionID uint64 = 1
-
 type selection struct {
 	id      uint64
 	engine  string
@@ -112,7 +109,7 @@ func (w *Workspace) SignalTask(ctx context.Context, selectionID uint64, taskID i
 	var result sdk.TaskSignalResult
 	err := w.withSelectedTasks(selectionID, func(tasks *durablesession.Session) error {
 		var err error
-		result, err = tasks.SignalTask(ctx, backendSelectionID, taskID, key, value)
+		result, err = tasks.SignalTask(ctx, taskID, key, value)
 		return err
 	})
 	return result, err
@@ -120,12 +117,12 @@ func (w *Workspace) SignalTask(ctx context.Context, selectionID uint64, taskID i
 
 func (w *Workspace) CancelTask(ctx context.Context, selectionID uint64, taskID int64) error {
 	return w.withSelectedTasks(selectionID, func(tasks *durablesession.Session) error {
-		return tasks.CancelTask(ctx, backendSelectionID, taskID)
+		return tasks.CancelTask(ctx, taskID)
 	})
 }
 
 func (w *Workspace) AbortPending(ctx context.Context, selectionID uint64, generationID int64) error {
 	return w.performSelected(ctx, &selectionID, func(ctx context.Context, current *durablesession.Session) error {
-		return current.AbortPending(ctx, backendSelectionID, generationID)
+		return current.AbortPending(ctx, generationID)
 	})
 }

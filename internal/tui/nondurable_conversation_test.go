@@ -52,4 +52,14 @@ func TestNonDurableExternalConversationStreamingAndInterrupt(t *testing.T) {
 	if !strings.Contains(view, "search") {
 		t.Fatalf("expected interrupted tool call rendered in view, got:\n%s", view)
 	}
+
+	// Minimal sdk.Conversation mocks explicitly report unsupported /tasks and /resume without silent degradation.
+	m.openTasks()
+	if m.panel != nil || !strings.Contains(m.notice, "/tasks is available in durable sessions") {
+		t.Fatalf("non-durable /tasks: panel=%v notice=%q", m.panel, m.notice)
+	}
+	m.resume()
+	if !strings.Contains(m.notice, "does not support resuming") {
+		t.Fatalf("non-durable /resume: notice=%q", m.notice)
+	}
 }

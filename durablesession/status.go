@@ -8,21 +8,11 @@ import (
 	"github.com/tsukisic/dura/sdk"
 )
 
-const selectionID uint64 = 1
-
 var _ sdk.SessionStatusProvider = (*Session)(nil)
-var _ sdk.SelectionResumer = (*Session)(nil)
-var _ sdk.TaskController = (*Session)(nil)
-
-func (s *Session) ResumeSelection(ctx context.Context, selected uint64) error {
-	if selected != selectionID {
-		return sdk.ErrSelectionChanged
-	}
-	return s.Resume(ctx)
-}
+var _ sdk.DirectTaskController = (*Session)(nil)
 
 func (s *Session) SessionStatus(ctx context.Context) (sdk.SessionStatus, error) {
-	status := sdk.SessionStatus{SelectionID: selectionID, Engine: "durable"}
+	status := sdk.SessionStatus{Engine: "durable"}
 	var progress Progress
 	err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
 		state, err := readState(tx)

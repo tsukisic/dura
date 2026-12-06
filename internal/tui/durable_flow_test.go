@@ -529,16 +529,16 @@ func TestDurableTUIStatusDiscardsLateSelectionAndRequest(t *testing.T) {
 	parked := sdk.SessionStatus{SelectionID: 1, Engine: "durable", HasPending: true, Parked: true}
 	m.applySessionStatus(sessionStatusResult{request: 5, epoch: 1, status: parked})
 	m.sessionChanging()
-	newStatus := sdk.SessionStatus{SelectionID: 2, Engine: "session", HasPending: true}
+	newStatus := sdk.SessionStatus{SelectionID: 2, Engine: "durable", HasPending: true}
 	m.applySessionStatus(sessionStatusResult{request: m.statusRequest, epoch: 2, status: newStatus})
 	for _, result := range []sessionStatusResult{
 		{request: 5, epoch: 1, status: parked},
 		{request: m.statusRequest, epoch: 1, status: parked},
 		{request: m.statusRequest, epoch: 2, status: parked},
-		{request: 5, epoch: 2, status: sdk.SessionStatus{SelectionID: 2, Engine: "session"}},
+		{request: 5, epoch: 2, status: sdk.SessionStatus{SelectionID: 2, Engine: "durable"}},
 	} {
 		m.applySessionStatus(result)
-		if m.sessionStatus != newStatus || !strings.Contains(m.status(), "jsonl · pending") {
+		if m.sessionStatus != newStatus || !strings.Contains(m.status(), "durable · pending") || strings.Contains(m.status(), "parked") {
 			t.Fatalf("accepted stale status %+v, view: %s", result, m.status())
 		}
 	}
@@ -774,7 +774,7 @@ func TestDurableTUIResumesWithQueuedBackgroundCompaction(t *testing.T) {
 	if err != nil || len(list.Tasks) != 1 {
 		t.Fatalf("tasks: %+v, %v", list, err)
 	}
-	if result, err := w.SignalTask(ui.ctx, list.SelectionID, list.Tasks[0].TaskID, "decision", json.RawMessage("true")); err != nil || result != sdk.TaskSignalDelivered {
+	if result, err := w.SignalTask(ui.ctx, list.Tasks[0].TaskID, "decision", json.RawMessage("true")); err != nil || result != sdk.TaskSignalDelivered {
 		t.Fatalf("signal: %s, %v", result, err)
 	}
 	ui.submit("/resume")

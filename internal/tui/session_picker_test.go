@@ -25,7 +25,7 @@ func (*resumePickerHost) Run(context.Context, string, string) (string, error) {
 
 func (h *resumePickerHost) SavedSessions(_ context.Context, all bool) ([]sdk.SavedSession, error) {
 	h.scopes = append(h.scopes, all)
-	items := []sdk.SavedSession{{Path: "/tmp/local.jsonl", CWD: "/projects/local", Engine: "session"}}
+	items := []sdk.SavedSession{{Path: "/tmp/local.sqlite", CWD: "/projects/local", Engine: "durable"}}
 	if all {
 		items = append(items, sdk.SavedSession{Path: "/tmp/remote.sqlite", ID: "original-id", CWD: "/projects/remote", Engine: "durable"})
 	}
@@ -42,12 +42,12 @@ func TestResumePickerTogglesScopeAndUsesTypedOpen(t *testing.T) {
 	m := newModel(t.Context(), idleConversation{}, &inbox{ready: make(chan struct{}, 1)}, nil, []sdk.Commands{host})
 	m.Update(tea.WindowSizeMsg{Width: 100, Height: 20})
 	m.command("resume", "list")
-	if view := ansi.Strip(m.View().Content); !strings.Contains(view, "current project") || !strings.Contains(view, "local.jsonl") || strings.Contains(view, "remote.sqlite") {
+	if view := ansi.Strip(m.View().Content); !strings.Contains(view, "current project") || !strings.Contains(view, "local.sqlite") || strings.Contains(view, "remote.sqlite") {
 		t.Fatalf("current project view: %s", view)
 	}
 	m.panel.update(tea.PasteMsg{Content: "original-id"})
 	m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyTab}))
-	if view := ansi.Strip(m.View().Content); !strings.Contains(view, "all projects") || !strings.Contains(view, "remote.sqlite") || !strings.Contains(view, "/projects/remote") || strings.Contains(view, "local.jsonl") {
+	if view := ansi.Strip(m.View().Content); !strings.Contains(view, "all projects") || !strings.Contains(view, "remote.sqlite") || !strings.Contains(view, "/projects/remote") || strings.Contains(view, "local.sqlite") {
 		t.Fatalf("all projects view: %s", view)
 	}
 	_, cmd := m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter}))
@@ -65,7 +65,7 @@ type pendingPickerConversation struct {
 	resumed bool
 }
 
-func (*pendingPickerConversation) Path() string     { return "/tmp/local.jsonl" }
+func (*pendingPickerConversation) Path() string     { return "/tmp/local.sqlite" }
 func (*pendingPickerConversation) HasPending() bool { return true }
 func (c *pendingPickerConversation) Resume(context.Context) error {
 	c.resumed = true

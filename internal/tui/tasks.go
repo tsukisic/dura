@@ -35,8 +35,38 @@ type taskActionResult struct {
 	err    error
 }
 
+type directTaskAdapter struct {
+	direct sdk.DirectTaskController
+}
+
+func (a directTaskAdapter) Tasks(ctx context.Context) (sdk.TaskList, error) {
+	return a.direct.Tasks(ctx)
+}
+
+func (a directTaskAdapter) SignalTask(ctx context.Context, _ uint64, taskID int64, key string, value json.RawMessage) (sdk.TaskSignalResult, error) {
+	return a.direct.SignalTask(ctx, taskID, key, value)
+}
+
+func (a directTaskAdapter) CancelTask(ctx context.Context, _ uint64, taskID int64) error {
+	return a.direct.CancelTask(ctx, taskID)
+}
+
+func (a directTaskAdapter) AbortPending(ctx context.Context, _ uint64, generationID int64) error {
+	return a.direct.AbortPending(ctx, generationID)
+}
+
+func resolveTaskController(convo sdk.Conversation) (sdk.TaskController, bool) {
+	if controller, ok := convo.(sdk.TaskController); ok {
+		return controller, true
+	}
+	if direct, ok := convo.(sdk.DirectTaskController); ok {
+		return directTaskAdapter{direct: direct}, true
+	}
+	return nil, false
+}
+
 func (m *model) openTasks() tea.Cmd {
-	controller, ok := m.convo.(sdk.TaskController)
+	controller, ok := resolveTaskController(m.convo)
 	if !ok {
 		m.taskControlNotice(sdk.ErrTasksUnsupported)
 		return nil

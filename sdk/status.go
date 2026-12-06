@@ -34,7 +34,7 @@ type SelectionResumer interface {
 type SessionStatus struct {
 	SelectionID  uint64
 	GenerationID int64  // Active generation task ID, or zero.
-	Engine       string // "durable" or "session"
+	Engine       string // "durable" for built-in durable sessions, or empty for custom conversations
 	HasPending   bool
 	Parked       bool
 	Progress     *SessionProgress
@@ -90,12 +90,24 @@ type TaskList struct {
 	Tasks        []TaskInfo
 }
 
-// TaskController optionally controls durable tasks. Pass the SelectionID
-// from the snapshot that supplied the task. AbortPending also requires its GenerationID.
-// SignalTask and CancelTask commit independently of Resume.
+// TaskController optionally controls durable tasks on a session host that
+// supports cross-session switching (such as workspace.Workspace). Pass the
+// SelectionID from the snapshot that supplied the task. AbortPending also
+// requires its GenerationID. SignalTask and CancelTask commit independently of Resume.
 type TaskController interface {
 	Tasks(ctx context.Context) (TaskList, error)
 	SignalTask(ctx context.Context, selectionID uint64, taskID int64, key string, value json.RawMessage) (TaskSignalResult, error)
 	CancelTask(ctx context.Context, selectionID uint64, taskID int64) error
 	AbortPending(ctx context.Context, selectionID uint64, generationID int64) error
+}
+
+// DirectTaskController optionally controls durable tasks on a single
+// non-switching session (such as *durablesession.Session embedded directly).
+// AbortPending still requires the GenerationID from the snapshot to fence
+// against aborting a newer round.
+type DirectTaskController interface {
+	Tasks(ctx context.Context) (TaskList, error)
+	SignalTask(ctx context.Context, taskID int64, key string, value json.RawMessage) (TaskSignalResult, error)
+	CancelTask(ctx context.Context, taskID int64) error
+	AbortPending(ctx context.Context, generationID int64) error
 }

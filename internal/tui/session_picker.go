@@ -49,10 +49,7 @@ func (m *model) showResume() tea.Cmd {
 		var items []panelItem
 		for _, saved := range sessions {
 			file := filepath.Base(saved.Path)
-			format := "JSONL"
-			if saved.Engine == "durable" {
-				format = "SQLite"
-			}
+			format := "SQLite"
 			date := saved.Modified.Format("2006-01-02 15:04")
 			if !matchesPicker(query, saved.Path+" "+saved.ID+" "+saved.CWD+" "+saved.Name+" "+format+" "+date) {
 				continue

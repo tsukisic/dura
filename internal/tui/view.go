@@ -301,9 +301,6 @@ func (m *model) status() string {
 		parts = append(parts, badge)
 	}
 	if engine := m.sessionEngine(); engine != "" {
-		if engine == "session" {
-			engine = "jsonl"
-		}
 		switch {
 		case m.sessionStatus.Parked:
 			engine += " · parked"

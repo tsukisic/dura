@@ -71,7 +71,7 @@ func (s *Session) Tasks(ctx context.Context) (sdk.TaskList, error) {
 	if err != nil {
 		return sdk.TaskList{}, err
 	}
-	list := sdk.TaskList{SelectionID: selectionID, GenerationID: generationID}
+	list := sdk.TaskList{GenerationID: generationID}
 	for _, receipt := range receipts {
 		list.Tasks = append(list.Tasks, sdk.TaskInfo{
 			TaskID: int64(receipt.TaskID), CallID: receipt.CallID, Name: receipt.Name,
@@ -82,10 +82,7 @@ func (s *Session) Tasks(ctx context.Context) (sdk.TaskList, error) {
 	return list, nil
 }
 
-func (s *Session) SignalTask(ctx context.Context, selected uint64, id int64, key string, value json.RawMessage) (sdk.TaskSignalResult, error) {
-	if selected != selectionID {
-		return "", sdk.ErrSelectionChanged
-	}
+func (s *Session) SignalTask(ctx context.Context, id int64, key string, value json.RawMessage) (sdk.TaskSignalResult, error) {
 	result, err := s.SignalTool(ctx, durable.TaskID(id), key, value)
 	if err != nil {
 		return "", err
@@ -93,10 +90,7 @@ func (s *Session) SignalTask(ctx context.Context, selected uint64, id int64, key
 	return sdk.TaskSignalResult(result), nil
 }
 
-func (s *Session) CancelTask(ctx context.Context, selected uint64, id int64) error {
-	if selected != selectionID {
-		return sdk.ErrSelectionChanged
-	}
+func (s *Session) CancelTask(ctx context.Context, id int64) error {
 	return s.CancelTool(ctx, durable.TaskID(id))
 }
 
@@ -215,10 +209,7 @@ func (s *Session) CancelTool(ctx context.Context, id durable.TaskID) error {
 }
 
 // AbortPending settles a parked generation and runs its tools' cleanup.
-func (s *Session) AbortPending(ctx context.Context, selected uint64, generationID int64) error {
-	if selected != selectionID {
-		return sdk.ErrSelectionChanged
-	}
+func (s *Session) AbortPending(ctx context.Context, generationID int64) error {
 	if generationID <= 0 {
 		return sdk.ErrGenerationChanged
 	}

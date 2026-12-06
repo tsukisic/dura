@@ -63,7 +63,7 @@ func TestApprovalStatusAndTaskControl(t *testing.T) {
 	}
 	s = open()
 	list, err := s.Tasks(ctx)
-	if err != nil || list.SelectionID != 1 || len(list.Tasks) != 2 {
+	if err != nil || list.SelectionID != 0 || len(list.Tasks) != 2 {
 		t.Fatalf("reopened tasks: %+v, %v", list, err)
 	}
 	task := list.Tasks[0]
@@ -71,7 +71,7 @@ func TestApprovalStatusAndTaskControl(t *testing.T) {
 		t.Fatalf("approval task: %+v", task)
 	}
 	reopened, err := s.SessionStatus(ctx)
-	if err != nil || reopened.SelectionID != list.SelectionID || reopened.Engine != "durable" ||
+	if err != nil || reopened.SelectionID != 0 || reopened.Engine != "durable" ||
 		!reopened.HasPending || !reopened.Parked || !reflect.DeepEqual(reopened.Progress, before.Progress) ||
 		reopened.Progress == nil || reopened.Progress.Assistant != nil || len(reopened.Progress.Tools) != 2 {
 		t.Fatalf("reopened status: %+v, progress=%+v, err=%v", reopened, reopened.Progress, err)
@@ -83,7 +83,7 @@ func TestApprovalStatusAndTaskControl(t *testing.T) {
 	}
 	reopened.Progress.Tools[0].Name = "edited by caller"
 	for _, want := range []sdk.TaskSignalResult{sdk.TaskSignalDelivered, sdk.TaskSignalDuplicate} {
-		got, err := s.SignalTask(ctx, list.SelectionID, task.TaskID, "approval", json.RawMessage("true"))
+		got, err := s.SignalTask(ctx, task.TaskID, "approval", json.RawMessage("true"))
 		if err != nil || got != want {
 			t.Fatalf("signal: got %q, %v, want %q", got, err, want)
 		}
@@ -92,11 +92,8 @@ func TestApprovalStatusAndTaskControl(t *testing.T) {
 	if err != nil || !ready.HasPending || ready.Parked || ready.Progress == nil || ready.Progress.Tools[0] != progress {
 		t.Fatalf("signaled status: %+v, progress=%+v, err=%v", ready, ready.Progress, err)
 	}
-	if err := s.ResumeSelection(ctx, 2); !errors.Is(err, sdk.ErrSelectionChanged) {
-		t.Fatalf("resume with wrong selection: %v", err)
-	}
 	done := make(chan error, 1)
-	go func() { done <- s.ResumeSelection(ctx, 1) }()
+	go func() { done <- s.Resume(ctx) }()
 	awaitBatch(t, ctx, woke)
 	running, err := s.SessionStatus(ctx)
 	if err != nil || !running.HasPending || running.Parked || running.Progress == nil || running.Progress.Tools[0].Status != "running" {
@@ -140,10 +137,10 @@ func TestCancelTaskAndAbortPendingCleanUpApprovalSiblings(t *testing.T) {
 		t.Fatalf("tasks: %+v, %v", list, err)
 	}
 	first, second := list.Tasks[0], list.Tasks[1]
-	if err := s.CancelTask(ctx, list.SelectionID, first.TaskID); err != nil {
+	if err := s.CancelTask(ctx, first.TaskID); err != nil {
 		t.Fatal(err)
 	}
-	if result, err := s.SignalTask(ctx, list.SelectionID, first.TaskID, "approval", json.RawMessage("true")); err != nil || result != sdk.TaskSignalClosed {
+	if result, err := s.SignalTask(ctx, first.TaskID, "approval", json.RawMessage("true")); err != nil || result != sdk.TaskSignalClosed {
 		t.Fatalf("canceled task signal: %q, %v", result, err)
 	}
 	// Resume settles the cancellation while the sibling still awaits approval.
@@ -158,7 +155,7 @@ func TestCancelTaskAndAbortPendingCleanUpApprovalSiblings(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(siblingDir, "canceled")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("sibling cleaned up early: %v", err)
 	}
-	if err := s.AbortPending(ctx, list.SelectionID, list.GenerationID); err != nil {
+	if err := s.AbortPending(ctx, list.GenerationID); err != nil {
 		t.Fatal(err)
 	}
 	for _, dir := range []string{dir, siblingDir} {
@@ -202,19 +199,19 @@ func TestAbortPendingFencesGenerationAndEmitsNoStaleEvents(t *testing.T) {
 		return list
 	}
 	a := park("A")
-	if result, err := s.SignalTask(ctx, a.SelectionID, a.Tasks[0].TaskID, "approval", json.RawMessage("true")); err != nil || result != sdk.TaskSignalDelivered {
+	if result, err := s.SignalTask(ctx, a.Tasks[0].TaskID, "approval", json.RawMessage("true")); err != nil || result != sdk.TaskSignalDelivered {
 		t.Fatalf("signal A: %s, %v", result, err)
 	}
 	if err := s.Resume(ctx); err != nil {
 		t.Fatal(err)
 	}
 	b := park("B")
-	if b.GenerationID == a.GenerationID || b.SelectionID != a.SelectionID {
+	if b.GenerationID == a.GenerationID {
 		t.Fatalf("A=%+v B=%+v", a, b)
 	}
 	var events []agent.EventType
 	detach := s.Subscribe(func(event agent.Event) { events = append(events, event.Type) })
-	if err := s.AbortPending(ctx, a.SelectionID, a.GenerationID); !errors.Is(err, sdk.ErrGenerationChanged) {
+	if err := s.AbortPending(ctx, a.GenerationID); !errors.Is(err, sdk.ErrGenerationChanged) {
 		t.Fatalf("stale abort: %v", err)
 	}
 	detach()
@@ -227,7 +224,7 @@ func TestAbortPendingFencesGenerationAndEmitsNoStaleEvents(t *testing.T) {
 	if _, err := os.Stat(cleanup); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("unexpected cleanup before aborting B: %v", err)
 	}
-	if err := s.AbortPending(ctx, b.SelectionID, b.GenerationID); err != nil || s.HasPending() {
+	if err := s.AbortPending(ctx, b.GenerationID); err != nil || s.HasPending() {
 		t.Fatalf("abort B: pending=%v err=%v", s.HasPending(), err)
 	}
 	if log, err := os.ReadFile(cleanup); err != nil || string(log) != "{\"ticket\":7}\n" {
