@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"time"
 
-	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/dura/agent"
 )
 
 // ToolPreview carries presentation data that cannot be recovered from the

@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/tui"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/tui"
 )
 
 type testFrontend struct {

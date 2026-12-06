@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tsukisic/gopi/durablesession"
-	"github.com/tsukisic/gopi/trace"
+	"github.com/tsukisic/dura/durablesession"
+	"github.com/tsukisic/dura/trace"
 )
 
 const (

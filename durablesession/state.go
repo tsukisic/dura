@@ -10,12 +10,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/transcript"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/transcript"
 )
 
-var stateDocument = durable.DocumentDefinition{Key: "gopi.conversation", Version: schemaVersion}
+var stateDocument = durable.DocumentDefinition{Key: "dura.conversation", Version: schemaVersion}
 
 // TurnRecord tracks the durable admission and terminal receipt of one keyed turn.
 type TurnRecord struct {
@@ -105,7 +105,7 @@ func transcriptState(document func(durable.DocumentDefinition) (durable.Document
 
 func messageDocument(index int) durable.DocumentDefinition {
 	return durable.DocumentDefinition{
-		Key: "gopi.conversation.message/" + strconv.Itoa(index), Version: schemaVersion,
+		Key: "dura.conversation.message/" + strconv.Itoa(index), Version: schemaVersion,
 	}
 }
 
@@ -135,7 +135,7 @@ func restore(ctx context.Context, rt *durable.Runtime) ([]transcript.Entry, pers
 }
 
 // TranscriptSnapshot is an atomic read-only view of a saved Dura session
-// captured within a single SQLite transaction without acquiring gopi-owner.lock.
+// captured within a single SQLite transaction without acquiring dura-owner.lock.
 type TranscriptSnapshot struct {
 	SchemaVersion  int
 	WatermarkSeq   int64
@@ -149,7 +149,7 @@ type TranscriptSnapshot struct {
 
 // ReadTranscriptSnapshot reads the version-projected watermark, metadata, and
 // validated transcript entries in one read-only SQLite transaction without
-// touching gopi-owner.lock.
+// touching dura-owner.lock.
 func ReadTranscriptSnapshot(ctx context.Context, path string) (TranscriptSnapshot, error) {
 	var snap TranscriptSnapshot
 	err := durable.ReadSnapshotWithMeta(ctx, path, func(meta durable.SnapshotMeta, document func(durable.DocumentDefinition) (durable.Document, error)) error {

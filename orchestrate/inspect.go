@@ -9,8 +9,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/durablesession"
+	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/durablesession"
 )
 
 // AgentInspection combines root tree metadata with lock-free WAL snapshot telemetry
@@ -36,7 +36,7 @@ type AgentInspection struct {
 }
 
 // Inspect reads the subagent tree attached to this TreeManager without acquiring
-// any child session's .gopi-owner.lock.
+// any child session's .dura-owner.lock.
 func (m *TreeManager) Inspect(ctx context.Context, filterID string) ([]AgentInspection, error) {
 	return m.inspectHost(ctx, m.hostForContext(ctx), filterID)
 }

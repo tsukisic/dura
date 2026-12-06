@@ -9,12 +9,12 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/codingtools"
-	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/durablesession"
-	"github.com/tsukisic/gopi/sdk/durabletool"
-	"github.com/tsukisic/gopi/transcript"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/codingtools"
+	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/durablesession"
+	"github.com/tsukisic/dura/sdk/durabletool"
+	"github.com/tsukisic/dura/transcript"
 )
 
 type goldenSubagentToolRecord struct {

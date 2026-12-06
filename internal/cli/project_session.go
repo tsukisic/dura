@@ -10,14 +10,14 @@ import (
 	"sync"
 	"time"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/codingtools"
-	"github.com/tsukisic/gopi/hooks"
-	"github.com/tsukisic/gopi/mcpclient"
-	"github.com/tsukisic/gopi/orchestrate"
-	"github.com/tsukisic/gopi/resources"
-	"github.com/tsukisic/gopi/tui"
-	"github.com/tsukisic/gopi/workspace"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/codingtools"
+	"github.com/tsukisic/dura/hooks"
+	"github.com/tsukisic/dura/mcpclient"
+	"github.com/tsukisic/dura/orchestrate"
+	"github.com/tsukisic/dura/resources"
+	"github.com/tsukisic/dura/tui"
+	"github.com/tsukisic/dura/workspace"
 )
 
 func (h *toolHost) openProjectSession(ctx context.Context, path, cwd string) error {

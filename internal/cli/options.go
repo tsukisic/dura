@@ -11,8 +11,8 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/internal/policy"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/internal/policy"
 )
 
 type options struct {
@@ -49,7 +49,7 @@ type options struct {
 var validSessionID = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9_.-]*[a-zA-Z0-9])?$`)
 
 func newOptionsFlagSet(o *options, stderr io.Writer) *flag.FlagSet {
-	f := flag.NewFlagSet("gopi", flag.ContinueOnError)
+	f := flag.NewFlagSet("dura", flag.ContinueOnError)
 	f.SetOutput(stderr)
 	o.resourceFlags(f)
 	f.StringVar(&o.sourceFork, "fork", "", "start a new session from a saved transcript")
@@ -63,9 +63,9 @@ func newOptionsFlagSet(o *options, stderr io.Writer) *flag.FlagSet {
 	f.StringVar(&o.mode, "mode", "auto", "auto, tui, text or json")
 	f.StringVar(&o.tuiMode, "tui-mode", "", "terminal display: fullscreen or regular")
 	f.BoolVar(&o.offline, "offline", offlineEnv(), "skip automatic network activity")
-	f.StringVar(&o.api, "api", os.Getenv("GOPI_API"), "openai-responses or openai-completions")
-	f.StringVar(&o.endpoint, "base-url", os.Getenv("GOPI_BASE_URL"), "model API base URL")
-	f.StringVar(&o.model, "model", os.Getenv("GOPI_MODEL"), "model ID sent to the provider")
+	f.StringVar(&o.api, "api", os.Getenv("DURA_API"), "openai-responses or openai-completions")
+	f.StringVar(&o.endpoint, "base-url", os.Getenv("DURA_BASE_URL"), "model API base URL")
+	f.StringVar(&o.model, "model", os.Getenv("DURA_MODEL"), "model ID sent to the provider")
 	f.StringVar(&o.session, "session", "", "open a session by path or ID prefix")
 	f.StringVar(&o.system, "system-prompt", "", "use system text or a file in place of the default prompt")
 	f.StringVar(&o.toolExecution, "tool-execution", "", "tool batch policy: parallel (default) or sequential")
@@ -73,12 +73,12 @@ func newOptionsFlagSet(o *options, stderr io.Writer) *flag.FlagSet {
 	f.StringVar(&o.sandboxBackend, "sandbox-backend", "", "sandbox backend for workspace-write: os (default) or docker")
 	f.BoolVar(&o.networkAccess, "network-access", false, "allow network access inside workspace-write sandbox")
 	f.StringVar(&o.execMode, "exec-mode", "", "legacy execution mode: host, readonly, sandbox, or container")
-	f.StringVar(&o.sandboxImage, "sandbox-image", os.Getenv("GOPI_SANDBOX_IMAGE"), "Docker image reference for docker/container sandbox")
-	f.StringVar(&o.mcpURL, "mcp-url", os.Getenv("GOPI_MCP_URL"), "external Streamable HTTP MCP endpoint URL")
-	f.StringVar(&o.mcpTokenEnv, "mcp-token-env", os.Getenv("GOPI_MCP_TOKEN_ENV"), "environment variable holding bearer token for --mcp-url")
-	f.StringVar(&o.mcpConfig, "mcp-config", os.Getenv("GOPI_MCP_CONFIG"), "path to JSON file defining mcpServers")
-	f.StringVar(&o.hooksConfig, "hooks-config", os.Getenv("GOPI_HOOKS_CONFIG"), "path to JSON file defining external lifecycle hooks")
-	f.StringVar(&o.traceFile, "trace-file", os.Getenv("GOPI_TRACE_FILE"), "path to whitelist JSONL execution trace file")
+	f.StringVar(&o.sandboxImage, "sandbox-image", os.Getenv("DURA_SANDBOX_IMAGE"), "Docker image reference for docker/container sandbox")
+	f.StringVar(&o.mcpURL, "mcp-url", os.Getenv("DURA_MCP_URL"), "external Streamable HTTP MCP endpoint URL")
+	f.StringVar(&o.mcpTokenEnv, "mcp-token-env", os.Getenv("DURA_MCP_TOKEN_ENV"), "environment variable holding bearer token for --mcp-url")
+	f.StringVar(&o.mcpConfig, "mcp-config", os.Getenv("DURA_MCP_CONFIG"), "path to JSON file defining mcpServers")
+	f.StringVar(&o.hooksConfig, "hooks-config", os.Getenv("DURA_HOOKS_CONFIG"), "path to JSON file defining external lifecycle hooks")
+	f.StringVar(&o.traceFile, "trace-file", os.Getenv("DURA_TRACE_FILE"), "path to whitelist JSONL execution trace file")
 	f.BoolVar(&o.subagents, "subagents", false, "enable durable tree subagent tools (spawn_subagent, send_subagent, wait_subagents, inspect_subagent, cancel_subagent)")
 	f.StringVar(&o.tools, "tools", "read,write,edit,bash", "comma-separated tool names")
 	f.StringVar(&o.tools, "t", "read,write,edit,bash", "tool selection")
@@ -101,7 +101,7 @@ func newOptionsFlagSet(o *options, stderr io.Writer) *flag.FlagSet {
 	f.BoolVar(&o.version, "version", false, "print build version")
 	f.BoolVar(&o.version, "v", false, "print build version")
 	f.Usage = func() {
-		fmt.Fprintln(stderr, "Usage: gopi [options] [@file ...] [prompt ...]")
+		fmt.Fprintln(stderr, "Usage: dura [options] [@file ...] [prompt ...]")
 		fmt.Fprintln(stderr, "      ", connectUsage)
 		f.PrintDefaults()
 	}
@@ -117,7 +117,7 @@ func parseOptions(args []string, stderr io.Writer) (options, error) {
 	}
 	o.args = operands
 	if o.apiKey == "" {
-		o.apiKey = os.Getenv("GOPI_API_KEY")
+		o.apiKey = os.Getenv("DURA_API_KEY")
 	}
 	f.Visit(func(opt *flag.Flag) {
 		if opt.Name == "compact-at" {
@@ -207,7 +207,7 @@ func parseOptions(args []string, stderr io.Writer) (options, error) {
 }
 
 func offlineEnv() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("GOPI_OFFLINE"))) {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("DURA_OFFLINE"))) {
 	case "1", "true", "yes", "on":
 		return true
 	default:
@@ -216,14 +216,14 @@ func offlineEnv() bool {
 }
 
 func agentHome() (string, error) {
-	if dir := os.Getenv("GOPI_HOME"); dir != "" {
+	if dir := os.Getenv("DURA_HOME"); dir != "" {
 		return filepath.Abs(dir)
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(home, ".gopi"), nil
+	return filepath.Join(home, ".dura"), nil
 }
 
 func splitOption(arg string) (name string, inline bool) {

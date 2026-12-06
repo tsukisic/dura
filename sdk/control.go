@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/dura/agent"
 )
 
 var (

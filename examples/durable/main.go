@@ -10,7 +10,7 @@ import (
 	"log"
 	"time"
 
-	"github.com/tsukisic/gopi/durable"
+	"github.com/tsukisic/dura/durable"
 )
 
 var receipt = durable.DocumentDefinition{Key: "order/42/receipt", Version: 1}

@@ -150,7 +150,7 @@ func TestCommitGroupProcessExitBoundary(t *testing.T) {
 			defer cancel()
 			file := filepath.Join(t.TempDir(), "group.sqlite")
 			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestCommitGroupProcess$")
-			cmd.Env = append(os.Environ(), "GOPI_GROUP_CRASH_FILE="+file, "GOPI_GROUP_CRASH_BOUNDARY="+boundary)
+			cmd.Env = append(os.Environ(), "DURA_GROUP_CRASH_FILE="+file, "DURA_GROUP_CRASH_BOUNDARY="+boundary)
 			output, err := cmd.CombinedOutput()
 			var exit *exec.ExitError
 			if !errors.As(err, &exit) || exit.ExitCode() != 87 {
@@ -182,7 +182,7 @@ func TestCommitGroupProcessExitBoundary(t *testing.T) {
 }
 
 func TestCommitGroupProcess(t *testing.T) {
-	file := os.Getenv("GOPI_GROUP_CRASH_FILE")
+	file := os.Getenv("DURA_GROUP_CRASH_FILE")
 	if file == "" {
 		t.Skip("crash subprocess helper")
 	}
@@ -219,7 +219,7 @@ func TestCommitGroupProcess(t *testing.T) {
 			if err := put(tx, "second"); err != nil {
 				return err
 			}
-			if os.Getenv("GOPI_GROUP_CRASH_BOUNDARY") == "open" {
+			if os.Getenv("DURA_GROUP_CRASH_BOUNDARY") == "open" {
 				os.Exit(87)
 			}
 			return nil

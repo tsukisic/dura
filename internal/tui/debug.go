@@ -54,7 +54,7 @@ func (m *model) debug() tea.Cmd {
 }
 
 func (d terminalDiagnostics) write() (string, error) {
-	file, err := os.CreateTemp("", "gopi-debug-*.json")
+	file, err := os.CreateTemp("", "dura-debug-*.json")
 	if err != nil {
 		return "", err
 	}

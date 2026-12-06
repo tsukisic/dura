@@ -13,7 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/dura/agent"
 )
 
 type bashArgs struct {
@@ -231,7 +231,7 @@ func (o *bashOutput) Write(data []byte) (int, error) {
 	}
 	o.appendText(strings.ToValidUTF8(string(decoded), "�"))
 	if o.spool == nil && (o.truncated() || o.raw.Len() > maxBytes*2) {
-		spool, err := os.CreateTemp("", "gopi-bash-*.log")
+		spool, err := os.CreateTemp("", "dura-bash-*.log")
 		if err == nil {
 			o.spool = spool
 			_, err = o.raw.WriteTo(spool)
@@ -290,7 +290,7 @@ func (o *bashOutput) finish() error {
 	}
 	// A final replacement rune can bring output over the byte cap.
 	if o.spool == nil && o.truncated() && o.err == nil {
-		o.spool, o.err = os.CreateTemp("", "gopi-bash-*.log")
+		o.spool, o.err = os.CreateTemp("", "dura-bash-*.log")
 		if o.err == nil {
 			_, o.err = o.raw.WriteTo(o.spool)
 		}

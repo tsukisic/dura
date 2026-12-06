@@ -16,9 +16,9 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/codingtools"
-	"github.com/tsukisic/gopi/durable"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/codingtools"
+	"github.com/tsukisic/dura/durable"
 )
 
 // ErrJournalFrozen is returned when recovery cannot verify pre-image integrity.
@@ -458,7 +458,7 @@ func openAuthorizedParentRoot(
 }
 
 func atomicWriteInRoot(parent *os.Root, baseName string, data []byte, perm fs.FileMode) error {
-	tmpName := ".gopi-fj-" + rand.Text()
+	tmpName := ".dura-fj-" + rand.Text()
 	f, err := parent.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
 	if err != nil {
 		return err
@@ -607,7 +607,7 @@ func atomicWriteFile(target string, data []byte, perm fs.FileMode) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, ".gopi-fj-*")
+	tmp, err := os.CreateTemp(dir, ".dura-fj-*")
 	if err != nil {
 		return err
 	}

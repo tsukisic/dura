@@ -7,7 +7,7 @@ import (
 
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
-	"github.com/tsukisic/gopi/sdk"
+	"github.com/tsukisic/dura/sdk"
 )
 
 func (m *model) savedSessionHost() sdk.SavedSessionHost {

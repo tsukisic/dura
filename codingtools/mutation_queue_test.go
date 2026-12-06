@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/dura/agent"
 )
 
 func TestWriteAndEditSharePathQueue(t *testing.T) {

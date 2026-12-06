@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gopi/durable"
+	"github.com/tsukisic/dura/durable"
 )
 
 func TestMissingDefinitionRemainsLiveUntilOrphaned(t *testing.T) {

@@ -8,8 +8,8 @@ import (
 	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
-	"github.com/tsukisic/gopi/codingtools"
-	journal "github.com/tsukisic/gopi/transcript"
+	"github.com/tsukisic/dura/codingtools"
+	journal "github.com/tsukisic/dura/transcript"
 )
 
 type bashRun struct {

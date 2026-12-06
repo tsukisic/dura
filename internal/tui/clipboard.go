@@ -11,8 +11,8 @@ import (
 
 	"charm.land/bubbles/v2/textarea"
 	tea "charm.land/bubbletea/v2"
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/internal/autocomplete"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/internal/autocomplete"
 )
 
 // Cocoa exposes copied Finder items and image data on the same pasteboard as

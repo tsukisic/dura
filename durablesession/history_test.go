@@ -10,10 +10,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/transcript"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/transcript"
 )
 
 type historyProvider func(context.Context, agent.Request, func(agent.Block) error) (agent.Reply, error)

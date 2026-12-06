@@ -9,7 +9,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/tsukisic/gopi/sdk"
+	"github.com/tsukisic/dura/sdk"
 )
 
 type resumePickerHost struct {

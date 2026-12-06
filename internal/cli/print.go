@@ -6,8 +6,8 @@ import (
 	"io"
 	"strings"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/sdk"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/sdk"
 )
 
 // Print runs prompts sequentially. JSON mode streams the same execution events

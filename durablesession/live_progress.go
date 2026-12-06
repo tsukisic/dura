@@ -9,12 +9,12 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/durable"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/durable"
 )
 
 var liveDocument = durable.DocumentDefinition{
-	Key: "gopi.conversation.live", Version: 1,
+	Key: "dura.conversation.live", Version: 1,
 	History: durable.HistorySnapshot,
 }
 

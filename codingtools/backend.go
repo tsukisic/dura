@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/dura/agent"
 )
 
 // Mode selects the stage-based tool capability set (vertical permission convergence).

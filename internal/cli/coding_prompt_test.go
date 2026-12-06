@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tsukisic/gopi/codingtools"
+	"github.com/tsukisic/dura/codingtools"
 )
 
 func TestCodingPromptReflectsSelectedTools(t *testing.T) {

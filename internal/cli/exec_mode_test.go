@@ -12,13 +12,13 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/provider"
-	"github.com/tsukisic/gopi/resources"
-	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/trace"
-	"github.com/tsukisic/gopi/workspace"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/provider"
+	"github.com/tsukisic/dura/resources"
+	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/trace"
+	"github.com/tsukisic/dura/workspace"
 )
 
 func TestModeHotSwitchHostContainedJournalReadOnlyAndTrace(t *testing.T) {

@@ -15,10 +15,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/codingtools"
-	"github.com/tsukisic/gopi/durablesession"
-	"github.com/tsukisic/gopi/sdk"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/codingtools"
+	"github.com/tsukisic/dura/durablesession"
+	"github.com/tsukisic/dura/sdk"
 )
 
 func appendCallLog(logPath, tag string) {
@@ -99,13 +99,13 @@ func runSIGKILLCrashAndRecover(t *testing.T, scenario string) (dbPath, logPath s
 	// Phase 1: Spawn real child process and send real SIGKILL at the exact crash window.
 	crashCmd := exec.Command(os.Args[0], "-test.run=^TestSubagentSIGKILLHelper$")
 	crashCmd.Env = append(os.Environ(),
-		"GOPI_SIGKILL_HELPER=1",
-		"GOPI_SIGKILL_SCENARIO="+scenario,
-		"GOPI_SIGKILL_PHASE=crash",
-		"GOPI_SIGKILL_DB="+dbPath,
-		"GOPI_SIGKILL_WORKDIR="+workDir,
-		"GOPI_SIGKILL_MARKER="+markerPath,
-		"GOPI_SIGKILL_LOG="+logPath,
+		"DURA_SIGKILL_HELPER=1",
+		"DURA_SIGKILL_SCENARIO="+scenario,
+		"DURA_SIGKILL_PHASE=crash",
+		"DURA_SIGKILL_DB="+dbPath,
+		"DURA_SIGKILL_WORKDIR="+workDir,
+		"DURA_SIGKILL_MARKER="+markerPath,
+		"DURA_SIGKILL_LOG="+logPath,
 	)
 	var crashOut strings.Builder
 	crashCmd.Stdout = &crashOut
@@ -156,13 +156,13 @@ func runSIGKILLCrashAndRecover(t *testing.T, scenario string) (dbPath, logPath s
 	// Phase 2: Launch fresh process to Resume with auto-compaction disabled and no TUI.
 	recoverCmd := exec.Command(os.Args[0], "-test.run=^TestSubagentSIGKILLHelper$")
 	recoverCmd.Env = append(os.Environ(),
-		"GOPI_SIGKILL_HELPER=1",
-		"GOPI_SIGKILL_SCENARIO="+scenario,
-		"GOPI_SIGKILL_PHASE=recover",
-		"GOPI_SIGKILL_DB="+dbPath,
-		"GOPI_SIGKILL_WORKDIR="+workDir,
-		"GOPI_SIGKILL_MARKER="+markerPath,
-		"GOPI_SIGKILL_LOG="+logPath,
+		"DURA_SIGKILL_HELPER=1",
+		"DURA_SIGKILL_SCENARIO="+scenario,
+		"DURA_SIGKILL_PHASE=recover",
+		"DURA_SIGKILL_DB="+dbPath,
+		"DURA_SIGKILL_WORKDIR="+workDir,
+		"DURA_SIGKILL_MARKER="+markerPath,
+		"DURA_SIGKILL_LOG="+logPath,
 	)
 	out, err := recoverCmd.CombinedOutput()
 	if err != nil {
@@ -244,16 +244,16 @@ func TestSubagentSIGKILLWindow3ChildDoneBeforeRootBackfill(t *testing.T) {
 
 // TestSubagentSIGKILLHelper is executed only inside spawned child test processes.
 func TestSubagentSIGKILLHelper(t *testing.T) {
-	if os.Getenv("GOPI_SIGKILL_HELPER") != "1" {
+	if os.Getenv("DURA_SIGKILL_HELPER") != "1" {
 		t.Skip("helper subprocess only")
 	}
 	ctx := context.Background()
-	scenario := os.Getenv("GOPI_SIGKILL_SCENARIO")
-	phase := os.Getenv("GOPI_SIGKILL_PHASE")
-	dbPath := os.Getenv("GOPI_SIGKILL_DB")
-	workDir := os.Getenv("GOPI_SIGKILL_WORKDIR")
-	markerPath := os.Getenv("GOPI_SIGKILL_MARKER")
-	logPath := os.Getenv("GOPI_SIGKILL_LOG")
+	scenario := os.Getenv("DURA_SIGKILL_SCENARIO")
+	phase := os.Getenv("DURA_SIGKILL_PHASE")
+	dbPath := os.Getenv("DURA_SIGKILL_DB")
+	workDir := os.Getenv("DURA_SIGKILL_WORKDIR")
+	markerPath := os.Getenv("DURA_SIGKILL_MARKER")
+	logPath := os.Getenv("DURA_SIGKILL_LOG")
 
 	var rootTurn atomic.Int32
 	prov := providerFunc(func(ctx context.Context, req agent.Request, _ func(agent.Block) error) (agent.Reply, error) {

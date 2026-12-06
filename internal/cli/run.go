@@ -13,19 +13,19 @@ import (
 	"time"
 
 	"github.com/charmbracelet/x/term"
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/internal/preferences"
-	"github.com/tsukisic/gopi/resources"
-	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/transcript"
-	"github.com/tsukisic/gopi/tui"
-	"github.com/tsukisic/gopi/workspace"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/internal/preferences"
+	"github.com/tsukisic/dura/resources"
+	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/transcript"
+	"github.com/tsukisic/dura/tui"
+	"github.com/tsukisic/dura/workspace"
 )
 
 func isTerminal(file *os.File) bool { return term.IsTerminal(file.Fd()) }
 
 func Run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer) error {
-	return RunExecutable(ctx, "gopi", args, in, out, stderr)
+	return RunExecutable(ctx, "dura", args, in, out, stderr)
 }
 
 // RunExecutable runs GoPi using the unified durable SQLite engine.
@@ -90,7 +90,7 @@ func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer,
 		if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" {
 			version = info.Main.Version
 		}
-		_, err := fmt.Fprintln(out, "gopi", version)
+		_, err := fmt.Fprintln(out, "dura", version)
 		return err
 	}
 	mode := options.frontendMode(in, out)

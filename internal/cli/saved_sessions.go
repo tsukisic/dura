@@ -11,8 +11,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/workspace"
+	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/workspace"
 )
 
 func (c *commandSet) SavedSessions(ctx context.Context, all bool) ([]sdk.SavedSession, error) {

@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gopi/durable"
+	"github.com/tsukisic/dura/durable"
 )
 
 const crashExit = 86
@@ -34,9 +34,9 @@ func TestSQLiteCrashRecovery(t *testing.T) {
 			dir := t.TempDir()
 			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSQLiteCrashProcess$")
 			cmd.Env = append(os.Environ(),
-				"GOPI_CRASH_DIR="+dir,
-				"GOPI_CRASH_POLICY="+string(test.policy),
-				"GOPI_CRASH_WINDOW="+test.window)
+				"DURA_CRASH_DIR="+dir,
+				"DURA_CRASH_POLICY="+string(test.policy),
+				"DURA_CRASH_WINDOW="+test.window)
 			output, err := cmd.CombinedOutput()
 			var exit *exec.ExitError
 			if !errors.As(err, &exit) || exit.ExitCode() != crashExit {
@@ -93,7 +93,7 @@ func TestSQLiteCrashRecovery(t *testing.T) {
 }
 
 func TestSQLiteCrashProcess(t *testing.T) {
-	dir := os.Getenv("GOPI_CRASH_DIR")
+	dir := os.Getenv("DURA_CRASH_DIR")
 	if dir == "" {
 		t.Skip("crash subprocess helper")
 	}
@@ -102,8 +102,8 @@ func TestSQLiteCrashProcess(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	policy := durable.ReplayPolicy(os.Getenv("GOPI_CRASH_POLICY"))
-	if err := r.Register(effectTask(dir, policy, os.Getenv("GOPI_CRASH_WINDOW"))); err != nil {
+	policy := durable.ReplayPolicy(os.Getenv("DURA_CRASH_POLICY"))
+	if err := r.Register(effectTask(dir, policy, os.Getenv("DURA_CRASH_WINDOW"))); err != nil {
 		t.Fatal(err)
 	}
 	ctx := context.Background()

@@ -21,7 +21,7 @@ func TestStage2ThinCoreTopicCardsAndSelectiveWorkspaceLoading(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(memRoot, memorySummariesDir), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	sumGopi := "---\nsession_id: s-gopi\nagent: antigravity\ndomain: project\nscope: project:github.com/tsukisic/gopi\ntopic: gopi 架构定位\nupdated_at: \"2026-11-28T10:00:00Z\"\n---\n\n# gopi 架构定位\n\ngopi 坚持单机瘦 Harness，文件写走 file-journal。\n"
+	sumGopi := "---\nsession_id: s-gopi\nagent: antigravity\ndomain: project\nscope: project:github.com/tsukisic/dura\ntopic: gopi 架构定位\nupdated_at: \"2026-11-28T10:00:00Z\"\n---\n\n# gopi 架构定位\n\ngopi 坚持单机瘦 Harness，文件写走 file-journal。\n"
 	sumSTL := "---\nsession_id: s-stl\nagent: antigravity\ndomain: project\nscope: project:dir:/home/yangxi/workspace_research/stl\ntopic: TriAxis SEVIR 消融\nupdated_at: \"2026-11-28T10:05:00Z\"\n---\n\n# TriAxis SEVIR 消融\n\n推进三条机制消融与 MeteoNet SE 泛化。\n"
 	if err := os.WriteFile(filepath.Join(memRoot, memorySummariesDir, "2026-11-28-antigravity-sgopi-gopi.md"), []byte(sumGopi), 0o600); err != nil {
 		t.Fatal(err)
@@ -59,7 +59,7 @@ func TestStage2ThinCoreTopicCardsAndSelectiveWorkspaceLoading(t *testing.T) {
     {
       "slug": "gopi",
       "title": "gopi 执行引擎",
-      "scopes": ["project:github.com/tsukisic/gopi"],
+      "scopes": ["project:github.com/tsukisic/dura"],
       "related": ["gateway", "nonexistent-ghost"],
       "source_files": ["summaries/2026-11-28-antigravity-sgopi-gopi.md"],
       "notes": "记录单机瘦 Harness 定位"
@@ -110,7 +110,7 @@ func TestStage2ThinCoreTopicCardsAndSelectiveWorkspaceLoading(t *testing.T) {
 	}
 
 	// 1. In gopi workspace: should load gopi (primary) + gateway (related), NEVER research-triaxis!
-	gopiCtx, err := engine.Context(t.TempDir(), "project:github.com/tsukisic/gopi")
+	gopiCtx, err := engine.Context(t.TempDir(), "project:github.com/tsukisic/dura")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -294,7 +294,7 @@ func TestHookSessionContextAdmitsWholeBlocksWithoutMidCardTruncation(t *testing.
 		Body:     "# gateway\n\n" + strings.Repeat("- gateway 关联设计条目。\n", 450),
 	}
 	res := MemoryContextResult{
-		Scope:         "project:github.com/tsukisic/gopi",
+		Scope:         "project:github.com/tsukisic/dura",
 		Cwd:           "/Users/akane/project/gopi",
 		MemorySummary: "# Memory Summary\n\n## User Profile\n- akane\n\n## User Preferences\n- ok\n\n## General Tips\n- ok\n\n## Topic Map\n" + strings.Repeat("- 主题条目说明。\n", 260),
 		Topics:        []MemoryTopicCard{bigCardA, bigCardB},
@@ -508,7 +508,7 @@ func TestSelectContextTopicsRespectsDeclaredRelatedPriorityAndReadFragments(t *t
 		{Slug: "life-writing", Title: "诗歌", Scopes: []string{"project:github.com/tsukisic/obsidian_lib"}, Related: nil, UpdatedAt: "2026-11-28T10:00:00Z", Body: "# life"},
 		{Slug: "control", Title: "Control", Scopes: []string{"project:github.com/tsukisic/control"}, UpdatedAt: "2026-11-28T10:00:00Z", Body: "# control"},
 		{Slug: "gateway", Title: "Gateway", Scopes: []string{"project:github.com/tsukisic/gateway"}, UpdatedAt: "2026-11-28T10:00:00Z", Body: "# gateway"},
-		{Slug: "gopi", Title: "GoPi", Scopes: []string{"project:github.com/tsukisic/gopi"}, UpdatedAt: "2026-11-28T10:00:00Z", Body: "# gopi"},
+		{Slug: "gopi", Title: "GoPi", Scopes: []string{"project:github.com/tsukisic/dura"}, UpdatedAt: "2026-11-28T10:00:00Z", Body: "# gopi"},
 	}
 	for _, c := range cards {
 		if _, err := engine.writeTopicCard(c); err != nil {

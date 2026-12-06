@@ -17,13 +17,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gopi/acp"
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/codingtools"
-	"github.com/tsukisic/gopi/daemon"
-	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/internal/policy"
-	"github.com/tsukisic/gopi/resources"
+	"github.com/tsukisic/dura/acp"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/codingtools"
+	"github.com/tsukisic/dura/daemon"
+	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/internal/policy"
+	"github.com/tsukisic/dura/resources"
 	_ "modernc.org/sqlite"
 )
 
@@ -54,7 +54,7 @@ func TestRecoveryPrecheckEmptyCandidatesNeedsAttention(t *testing.T) {
 		Raw: durable.RawInspection{
 			Exists: true,
 			LiveTasks: []durable.Task{
-				{ID: 1, Kind: "gopi.conversation.generate", Status: durable.Running},
+				{ID: 1, Kind: "dura.conversation.generate", Status: durable.Running},
 			},
 		},
 		RequireFingerprintCheck: true,
@@ -404,7 +404,7 @@ func TestDaemonUnifiedUserSettingsAndQueueIsolation(t *testing.T) {
 	mcpSrv := startMockMixedMCPServer(t)
 	defer mcpSrv.Close()
 
-	// Write ~/.gopi/settings.json + ~/.gopi/AGENTS.md.
+	// Write ~/.dura/settings.json + ~/.dura/AGENTS.md.
 	userSettings, _ := json.Marshal(map[string]any{
 		"sandboxMode":   "workspace-write",
 		"networkAccess": true,
@@ -420,7 +420,7 @@ func TestDaemonUnifiedUserSettingsAndQueueIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Trusted project tries to escalate to danger-full-access and defines a project hook.
-	if err := os.MkdirAll(filepath.Join(workDir, ".gopi"), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Join(workDir, ".dura"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	projSettings, _ := json.Marshal(map[string]any{
@@ -429,7 +429,7 @@ func TestDaemonUnifiedUserSettingsAndQueueIsolation(t *testing.T) {
 			"proj_mcp": map[string]any{"url": mcpSrv.URL, "trusted": true},
 		},
 	})
-	if err := os.WriteFile(filepath.Join(workDir, ".gopi", "settings.json"), projSettings, 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(workDir, ".dura", "settings.json"), projSettings, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := resources.SetTrust(workDir, homeDir, true); err != nil {
@@ -501,10 +501,10 @@ func TestDaemonUnifiedUserSettingsAndQueueIsolation(t *testing.T) {
 	mu.Unlock()
 
 	if !acpPol.AllowNetwork {
-		t.Fatal("expected ACP session to inherit networkAccess=true from ~/.gopi/settings.json")
+		t.Fatal("expected ACP session to inherit networkAccess=true from ~/.dura/settings.json")
 	}
 	if !strings.Contains(sysPrompt, "USER_GLOBAL_AGENTS_MARKER") {
-		t.Fatalf("expected durad ACP session to load ~/.gopi/AGENTS.md, got system=%q", sysPrompt)
+		t.Fatalf("expected durad ACP session to load ~/.dura/AGENTS.md, got system=%q", sysPrompt)
 	}
 	if !slices.Contains(acpTools, "spawn_subagent") {
 		t.Fatalf("expected agents.enabled=true to expose spawn_subagent, got %v", acpTools)
@@ -531,7 +531,7 @@ func TestDaemonUnifiedUserSettingsAndQueueIsolation(t *testing.T) {
 	queuePol := capturedPolicies[len(capturedPolicies)-1]
 	mu.Unlock()
 	if queuePol.AllowNetwork {
-		t.Fatal("background queue MUST have AllowNetwork=false even when ~/.gopi/settings.json has networkAccess=true")
+		t.Fatal("background queue MUST have AllowNetwork=false even when ~/.dura/settings.json has networkAccess=true")
 	}
 }
 

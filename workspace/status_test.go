@@ -9,10 +9,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/sdk/durabletool"
-	"github.com/tsukisic/gopi/workspace"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/sdk/durabletool"
+	"github.com/tsukisic/dura/workspace"
 )
 
 func approvalWorkspaceConfig() sdk.Config {

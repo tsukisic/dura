@@ -7,8 +7,8 @@ import (
 	"sync"
 
 	tea "charm.land/bubbletea/v2"
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/sdk"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/sdk"
 )
 
 // Run opens the terminal frontend and hosts local dialogs.

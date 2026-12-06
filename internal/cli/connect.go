@@ -7,10 +7,10 @@ import (
 	"fmt"
 	"io"
 
-	"github.com/tsukisic/gopi/provider"
+	"github.com/tsukisic/dura/provider"
 )
 
-const connectUsage = "Usage: gopi connect URL [--provider NAME] [--api API] [--api-key-env VAR]"
+const connectUsage = "Usage: dura connect URL [--provider NAME] [--api API] [--api-key-env VAR]"
 
 func connectCommand(ctx context.Context, args []string, out, stderr io.Writer) error {
 	var profile provider.EndpointProfile

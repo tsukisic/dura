@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/daemon"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/daemon"
 )
 
 func shortCLITempDir(t *testing.T) string {

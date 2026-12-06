@@ -14,9 +14,9 @@ import (
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/trace"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/trace"
 )
 
 // FailPolicy controls how hook execution errors or timeouts are handled.
@@ -399,7 +399,7 @@ type preToolRecord struct {
 
 func preToolDecisionDocument(eventID string) durable.DocumentDefinition {
 	return durable.DocumentDefinition{
-		Key:     "gopi.conversation.pretool/" + eventID,
+		Key:     "dura.conversation.pretool/" + eventID,
 		Version: schemaVersion,
 	}
 }

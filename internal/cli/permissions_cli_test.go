@@ -10,10 +10,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tsukisic/gopi/acp"
-	"github.com/tsukisic/gopi/codingtools"
-	"github.com/tsukisic/gopi/provider"
-	"github.com/tsukisic/gopi/resources"
+	"github.com/tsukisic/dura/acp"
+	"github.com/tsukisic/dura/codingtools"
+	"github.com/tsukisic/dura/provider"
+	"github.com/tsukisic/dura/resources"
 )
 
 func TestCLIStandardSandboxFlagsAndCrossModeToolFiltering(t *testing.T) {
@@ -136,7 +136,7 @@ func TestCLIACPAdditionalDirectoriesAndModeAliases(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	gopiHome := filepath.Join(homeDir, ".gopi")
+	gopiHome := filepath.Join(homeDir, ".dura")
 	if err := os.MkdirAll(gopiHome, 0o700); err != nil {
 		t.Fatal(err)
 	}

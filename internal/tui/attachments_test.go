@@ -6,8 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/sdk"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/sdk"
 )
 
 type fileCompletionHost struct{ dir string }

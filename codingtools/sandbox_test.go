@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/dura/agent"
 )
 
 type noopSandboxRunner struct {
@@ -101,7 +101,7 @@ func TestSandboxPolicyNormalizeHashAndEscape(t *testing.T) {
 		Root:                   root,
 		WritableRoots:          []string{root, os.TempDir()},
 		DenyRead:               []string{filepath.Join(root, "secretA"), filepath.Join(root, "secretB")},
-		DenyWrite:              []string{filepath.Join(root, ".env"), filepath.Join(root, ".gopi")},
+		DenyWrite:              []string{filepath.Join(root, ".env"), filepath.Join(root, ".dura")},
 		ProtectedPaths:         []string{filepath.Join(root, "db.sqlite")},
 		AllowNetwork:           false,
 		AllowFallback:          false,
@@ -119,7 +119,7 @@ func TestSandboxPolicyNormalizeHashAndEscape(t *testing.T) {
 
 	reordered := basePolicy
 	reordered.DenyRead = []string{filepath.Join(root, "secretB"), filepath.Join(root, "secretA")}
-	reordered.DenyWrite = []string{filepath.Join(root, ".gopi"), filepath.Join(root, ".env")}
+	reordered.DenyWrite = []string{filepath.Join(root, ".dura"), filepath.Join(root, ".env")}
 	reorderedNorm, err := NormalizeSandboxPolicy(reordered)
 	if err != nil {
 		t.Fatal(err)
@@ -245,9 +245,9 @@ func TestSandboxToolsThreeTierPolicyAndOpenProbeZero(t *testing.T) {
 		t.Fatalf("read normal file: out=%+v err=%v", readOut, err)
 	}
 
-	// 2. DenyWrite: write/edit rejected for both existing (.env, .git/hooks/pre-commit) and missing (.gopi/cfg.json),
+	// 2. DenyWrite: write/edit rejected for both existing (.env, .git/hooks/pre-commit) and missing (.dura/cfg.json),
 	//    while existing .env & .git/hooks/pre-commit remain readable!
-	for _, target := range []string{".env", ".git/hooks/pre-commit", ".gopi/cfg.json"} {
+	for _, target := range []string{".env", ".git/hooks/pre-commit", ".dura/cfg.json"} {
 		args, _ := json.Marshal(map[string]string{"path": target, "content": "pwned"})
 		if _, err := byName["write"].Execute(ctx, args, nil); !errors.Is(err, ErrSandboxPolicyDenied) {
 			t.Fatalf("write %q should fail with ErrSandboxPolicyDenied, got %v", target, err)
@@ -351,7 +351,7 @@ func TestBwrapArgsScenarioAAndB(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(canonRoot, ".git", "hooks"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(canonRoot, ".gopi"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(canonRoot, ".dura"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(canonRoot, ".env"), []byte("K=V\n"), 0o644); err != nil {
@@ -377,7 +377,7 @@ func TestBwrapArgsScenarioAAndB(t *testing.T) {
 	policyB := SandboxPolicy{
 		Root:                   canonRoot,
 		WritableRoots:          []string{canonRoot, os.TempDir()},
-		DenyWrite:              []string{filepath.Join(canonRoot, ".env"), filepath.Join(canonRoot, ".gopi"), filepath.Join(canonRoot, ".git", "hooks")},
+		DenyWrite:              []string{filepath.Join(canonRoot, ".env"), filepath.Join(canonRoot, ".dura"), filepath.Join(canonRoot, ".git", "hooks")},
 		DenyRead:               []string{secretDir, secretFile},
 		ProtectedPaths:         []string{protDir, protFile},
 		AllowNetwork:           false,
@@ -430,7 +430,7 @@ func TestBwrapWorkspaceWriteEmptyRepoAndReadableRoots(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Fresh empty repo (missing .env, .gopi, .git/hooks) MUST launch cleanly under WorkspaceWriteSandboxPolicy
+	// 1. Fresh empty repo (missing .env, .dura, .git/hooks) MUST launch cleanly under WorkspaceWriteSandboxPolicy
 	//    without creating any placeholder files on host!
 	policy := WorkspaceWriteSandboxPolicy(canonRepo, true, []string{canonExtra})
 	policy.DenyRead = append(policy.DenyRead, extraSecret)
@@ -450,7 +450,7 @@ func TestBwrapWorkspaceWriteEmptyRepoAndReadableRoots(t *testing.T) {
 		t.Fatalf("expected --ro-bind for ReadableRoots %q, got: %s", canonExtra, joined)
 	}
 	// Verify zero placeholder files were created on host!
-	for _, rel := range []string{".env", ".gopi", filepath.Join(".git", "hooks")} {
+	for _, rel := range []string{".env", ".dura", filepath.Join(".git", "hooks")} {
 		if _, statErr := os.Lstat(filepath.Join(canonRepo, rel)); !errors.Is(statErr, os.ErrNotExist) {
 			t.Fatalf("placeholder %q should NOT exist on host, statErr=%v", rel, statErr)
 		}

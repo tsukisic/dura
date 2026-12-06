@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/tsukisic/gopi/resources"
+	"github.com/tsukisic/dura/resources"
 )
 
 func loadKeybindings(res *resources.Resources) (map[string]string, error) {

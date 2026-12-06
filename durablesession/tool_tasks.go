@@ -11,10 +11,10 @@ import (
 	"sync"
 
 	"github.com/google/jsonschema-go/jsonschema"
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/sdk/durabletool"
-	"github.com/tsukisic/gopi/transcript"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/sdk/durabletool"
+	"github.com/tsukisic/dura/transcript"
 )
 
 type toolTaskIdentity struct {

@@ -8,10 +8,10 @@ import (
 	"os"
 	"slices"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/durablesession"
-	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/transcript"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/durablesession"
+	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/transcript"
 )
 
 type sessionSetup func(context.Context, sdk.Config, *durablesession.Session, string) (rollback func() error, err error)

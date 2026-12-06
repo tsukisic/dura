@@ -7,7 +7,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/tsukisic/gopi/resources"
+	"github.com/tsukisic/dura/resources"
 )
 
 func writeJSONFile(t *testing.T, p string, v any) {
@@ -38,7 +38,7 @@ func TestResolveUserCeilingAndProjectNarrowingOnly(t *testing.T) {
 		"filesystem":    map[string]any{"readableRoots": []string{extraUser}},
 	})
 	// Trusted project attempts to ESCALATE sandboxMode -> danger-full-access, networkAccess -> true, readableRoots -> [extraProj]
-	writeJSONFile(t, filepath.Join(work, ".gopi", "settings.json"), map[string]any{
+	writeJSONFile(t, filepath.Join(work, ".dura", "settings.json"), map[string]any{
 		"sandboxMode":   "danger-full-access",
 		"networkAccess": true,
 		"filesystem":    map[string]any{"readableRoots": []string{extraProj}},
@@ -70,7 +70,7 @@ func TestResolveUserCeilingAndProjectNarrowingOnly(t *testing.T) {
 	}
 
 	// Project CAN narrow sandboxMode -> read-only and agents.enabled -> false!
-	writeJSONFile(t, filepath.Join(work, ".gopi", "settings.json"), map[string]any{
+	writeJSONFile(t, filepath.Join(work, ".dura", "settings.json"), map[string]any{
 		"sandboxMode": "read-only",
 		"agents":      map[string]any{"enabled": false},
 	})
@@ -114,7 +114,7 @@ func TestResolveDefaultsAndQueueIsolation(t *testing.T) {
 		"networkAccess": true,
 		"agents":        map[string]any{"enabled": true},
 	})
-	writeJSONFile(t, filepath.Join(work, ".gopi", "settings.json"), map[string]any{
+	writeJSONFile(t, filepath.Join(work, ".dura", "settings.json"), map[string]any{
 		"mcpServers": map[string]any{
 			"proj_stdio": map[string]any{"command": "echo"},
 		},

@@ -27,7 +27,7 @@ func ReadSnapshot(ctx context.Context, path string, read func(func(DocumentDefin
 
 // ReadSnapshotWithMeta reads committed global documents alongside the schema
 // version and version-projected watermark inside one read-only transaction,
-// without starting the scheduler or acquiring gopi-owner.lock.
+// without starting the scheduler or acquiring dura-owner.lock.
 //
 // When PRAGMA user_version == 0 (a brand-new empty SQLite file before schema
 // initialization commits), read receives SnapshotMeta{Uninitialized: true} and

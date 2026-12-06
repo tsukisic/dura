@@ -15,7 +15,7 @@ import (
 )
 
 // OwnerHandle represents a process-exclusive advisory lock on a durable SQLite
-// database (.gopi-owner.lock). It can be inspected read-only via InspectRaw
+// database (.dura-owner.lock). It can be inspected read-only via InspectRaw
 // before opening, and consumed at most once by OpenWithOwner.
 type OwnerHandle struct {
 	mu       sync.Mutex
@@ -72,7 +72,7 @@ func (r RawInspection) InFlightTools() []RawToolRecord {
 	return out
 }
 
-// AcquireOwnership acquires the exclusive non-blocking .gopi-owner.lock for the
+// AcquireOwnership acquires the exclusive non-blocking .dura-owner.lock for the
 // canonical database path. If another process or handle holds the lock, it
 // returns an error wrapping ErrOwnerLocked (and syscall.EWOULDBLOCK/EAGAIN).
 func AcquireOwnership(path string) (*OwnerHandle, error) {
@@ -86,7 +86,7 @@ func AcquireOwnership(path string) (*OwnerHandle, error) {
 	// Keep scheduler ownership exclusive without blocking read-only WAL
 	// snapshots. Use a separate lock file because macOS SQLite byte-range
 	// locks conflict with a whole-file lock on the database itself.
-	owner, err := os.OpenFile(absolute+".gopi-owner.lock", os.O_RDWR|os.O_CREATE, 0o600)
+	owner, err := os.OpenFile(absolute+".dura-owner.lock", os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		return nil, err
 	}
@@ -134,12 +134,12 @@ func (h *OwnerHandle) CanonicalPath() string {
 	return h.absolute
 }
 
-// LockPath returns the path to the .gopi-owner.lock file.
+// LockPath returns the path to the .dura-owner.lock file.
 func (h *OwnerHandle) LockPath() string {
 	if h == nil || h.absolute == "" {
 		return ""
 	}
-	return h.absolute + ".gopi-owner.lock"
+	return h.absolute + ".dura-owner.lock"
 }
 
 // Close releases the exclusive ownership lock if this handle has not been

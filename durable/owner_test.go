@@ -11,7 +11,7 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/tsukisic/gopi/durable"
+	"github.com/tsukisic/dura/durable"
 	_ "modernc.org/sqlite"
 )
 
@@ -214,7 +214,7 @@ func TestInspectRawLegacySchemasAndNoMutation(t *testing.T) {
 				VALUES (1, 'k1', 'demo', 1, '{}', 'running', 'p1');
 			INSERT INTO tools (task_id, key, intent_id, name, arguments, replay, status)
 				VALUES (1, 't1', 'intent-v1', 'bash', '{}', 'unsafe', 'intent');
-			INSERT INTO documents (key, revision, version, value) VALUES ('gopi.conversation', 1, 1, '{"count":0}');
+			INSERT INTO documents (key, revision, version, value) VALUES ('dura.conversation', 1, 1, '{"count":0}');
 		`)
 		if err != nil {
 			t.Fatal(err)
@@ -237,8 +237,8 @@ func TestInspectRawLegacySchemasAndNoMutation(t *testing.T) {
 		if len(inFlight) != 1 || inFlight[0].IntentID != "intent-v1" || inFlight[0].ReplayPolicy != durable.ReplayUnsafe {
 			t.Fatalf("unexpected v1 tools: %+v", inFlight)
 		}
-		if _, ok := raw.Document("gopi.conversation"); !ok {
-			t.Fatal("missing v1 gopi.conversation document")
+		if _, ok := raw.Document("dura.conversation"); !ok {
+			t.Fatal("missing v1 dura.conversation document")
 		}
 		// Verify InspectRaw did NOT mutate user_version or reset running task.
 		db2, err := sql.Open("sqlite", p)
@@ -286,7 +286,7 @@ func TestInspectRawLegacySchemasAndNoMutation(t *testing.T) {
 				CREATE TABLE documents (document_id INTEGER NOT NULL, revision INTEGER NOT NULL, version INTEGER NOT NULL, value BLOB NOT NULL, commit_seq INTEGER NOT NULL, PRIMARY KEY (document_id, revision));
 				INSERT INTO tasks (id, request_key, kind, version, input, status, phase) VALUES (1, 'k', 'demo', 1, '{}', 'running', 'p');
 				INSERT INTO tools (task_id, key, intent_id, name, arguments, replay, status) VALUES (1, 't1', 'int-legacy', 'write', '{}', 'unsafe', 'intent');
-				INSERT INTO document_records (id, key, created_at) VALUES (1, 'gopi.conversation', 1);
+				INSERT INTO document_records (id, key, created_at) VALUES (1, 'dura.conversation', 1);
 				INSERT INTO documents (document_id, revision, version, value, commit_seq) VALUES (1, 1, 1, '{"count":0}', 1);
 			`)
 			if err != nil {
@@ -309,8 +309,8 @@ func TestInspectRawLegacySchemasAndNoMutation(t *testing.T) {
 			if raw.SchemaVersion != ver || len(raw.LiveTasks) != 1 || len(raw.Tools) != 1 {
 				t.Fatalf("unexpected v%d raw: %+v", ver, raw)
 			}
-			if _, ok := raw.Document("gopi.conversation"); !ok {
-				t.Fatalf("missing v%d gopi.conversation doc", ver)
+			if _, ok := raw.Document("dura.conversation"); !ok {
+				t.Fatalf("missing v%d dura.conversation doc", ver)
 			}
 		})
 	}

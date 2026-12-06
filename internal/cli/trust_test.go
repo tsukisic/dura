@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/tsukisic/gopi/resources"
+	"github.com/tsukisic/dura/resources"
 )
 
 func TestProjectCannotSetItsOwnDefaultTrust(t *testing.T) {

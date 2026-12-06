@@ -13,6 +13,6 @@ go build -o "$demo_dir/approval" ./examples/durabletool
 
 用另一个 SQLite 文件运行 `start`，再执行 `abort`，可以观察清理回调收到上次停驻的 checkpoint，以及任务的 `canceled` 回执。
 
-另一个 Go 模块可以复制 `main.go`，用 `go mod edit -require=github.com/tsukisic/gopi@v0.0.0 -replace=github.com/tsukisic/gopi=/绝对路径/gopi` 接入本地代码，再运行 `go mod tidy` 和 `go build`。
+另一个 Go 模块可以复制 `main.go`，用 `go mod edit -require=github.com/tsukisic/dura@v0.0.0 -replace=github.com/tsukisic/dura=/绝对路径/gopi` 接入本地代码，再运行 `go mod tidy` 和 `go build`。
 
 通过 `Workspace.DurableTools()` 获取控制接口。用 `ToolTasks` 查询任务，用 `SignalTool` 提交信号，再调用会话的 `Resume`。用 `ToolReceipt` 查询回执。用 `CancelTool` 取消指定任务并在恢复时执行清理，或用 `AbortPending` 终止整个停驻会话。

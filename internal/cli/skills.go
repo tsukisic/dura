@@ -8,8 +8,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/resources"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/resources"
 )
 
 func skillReader(tools []agent.Tool) string {

@@ -9,7 +9,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/tsukisic/gopi/internal/cli"
+	"github.com/tsukisic/dura/internal/cli"
 )
 
 func main() {

@@ -7,12 +7,12 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/codingtools"
-	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/durablesession"
-	"github.com/tsukisic/gopi/filejournal"
-	"github.com/tsukisic/gopi/sdk"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/codingtools"
+	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/durablesession"
+	"github.com/tsukisic/dura/filejournal"
+	"github.com/tsukisic/dura/sdk"
 )
 
 // TestParentAndChildStaleIntentRollback verifies both leasedParentTool and

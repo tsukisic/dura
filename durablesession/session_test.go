@@ -13,10 +13,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/durablesession"
-	"github.com/tsukisic/gopi/sdk"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/durablesession"
+	"github.com/tsukisic/dura/sdk"
 )
 
 const crashExitCode = 88
@@ -146,8 +146,8 @@ func TestReplaySafeAndUnsafeAcrossProcessCrash(t *testing.T) {
 			path := filepath.Join(dir, "session.sqlite")
 			command := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestDurableSessionCrashProcess$")
 			command.Env = append(os.Environ(),
-				"GOPI_DURABLE_CRASH_DIR="+dir,
-				"GOPI_DURABLE_CRASH_POLICY="+string(test.policy),
+				"DURA_DURABLE_CRASH_DIR="+dir,
+				"DURA_DURABLE_CRASH_POLICY="+string(test.policy),
 			)
 			output, err := command.CombinedOutput()
 			var exit *exec.ExitError
@@ -209,11 +209,11 @@ func TestReplaySafeAndUnsafeAcrossProcessCrash(t *testing.T) {
 }
 
 func TestDurableSessionCrashProcess(t *testing.T) {
-	dir := os.Getenv("GOPI_DURABLE_CRASH_DIR")
+	dir := os.Getenv("DURA_DURABLE_CRASH_DIR")
 	if dir == "" {
 		t.Skip("subprocess helper")
 	}
-	policy := durable.ReplayPolicy(os.Getenv("GOPI_DURABLE_CRASH_POLICY"))
+	policy := durable.ReplayPolicy(os.Getenv("DURA_DURABLE_CRASH_POLICY"))
 	tool := &testTool{
 		version: "v1",
 		policy:  policy,

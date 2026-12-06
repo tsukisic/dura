@@ -13,7 +13,7 @@ import (
 	"io"
 	"math"
 
-	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/dura/agent"
 	_ "golang.org/x/image/bmp"
 	_ "golang.org/x/image/webp"
 )

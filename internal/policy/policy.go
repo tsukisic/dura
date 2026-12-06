@@ -2,8 +2,8 @@
 // settings.json resolver used by CLI, dura-acp, and durad.
 //
 // Security boundary invariants:
-//   - Global user ~/.gopi/settings.json is loaded separately from project
-//     <cwd>/.gopi/settings.json BEFORE merging so user/daemon config defines the
+//   - Global user ~/.dura/settings.json is loaded separately from project
+//     <cwd>/.dura/settings.json BEFORE merging so user/daemon config defines the
 //     security ceiling.
 //   - Project settings can only NARROW (never escalate) sandboxMode,
 //     networkAccess, agents.enabled, or readableRoots.
@@ -25,9 +25,9 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/tsukisic/gopi/hooks"
-	"github.com/tsukisic/gopi/mcpclient"
-	"github.com/tsukisic/gopi/resources"
+	"github.com/tsukisic/dura/hooks"
+	"github.com/tsukisic/dura/mcpclient"
+	"github.com/tsukisic/dura/resources"
 )
 
 // PolicySnapshotVersion is the current schema version persisted in daemon.db.
@@ -323,7 +323,7 @@ func Resolve(in ResolveInput) (ResolvedConfig, error) {
 		}
 	}
 
-	// 1. Load user-global settings (~/.gopi/settings.json) separately.
+	// 1. Load user-global settings (~/.dura/settings.json) separately.
 	var userSettings map[string]json.RawMessage
 	if in.Resources != nil {
 		userSettings = in.Resources.UserSettingsMap()
@@ -347,7 +347,7 @@ func Resolve(in ResolveInput) (ResolvedConfig, error) {
 		}
 	}
 
-	// 3. Load project settings (<cwd>/.gopi/settings.json) ONLY when trusted and not queue.
+	// 3. Load project settings (<cwd>/.dura/settings.json) ONLY when trusted and not queue.
 	var projectSettings map[string]json.RawMessage
 	if projectTrusted && !isQueue {
 		if in.Resources != nil {
@@ -931,7 +931,7 @@ func resolveMCPServers(
 	configs := make(map[string]mcpclient.Config)
 	var diags []mcpclient.Diagnostic
 
-	// 1. User-global settings (~/.gopi/settings.json): always allowed.
+	// 1. User-global settings (~/.dura/settings.json): always allowed.
 	if raw, ok := userSettings["mcpServers"]; ok {
 		entries, err := decodeMCPServersMap(raw)
 		if err != nil {
@@ -941,7 +941,7 @@ func resolveMCPServers(
 		}
 	}
 
-	// 2. Project-level settings (<cwd>/.gopi/settings.json): strictly trust-gated & disabled in queue.
+	// 2. Project-level settings (<cwd>/.dura/settings.json): strictly trust-gated & disabled in queue.
 	if projectTrusted && !isQueue {
 		if raw, ok := projectSettings["mcpServers"]; ok {
 			entries, err := decodeMCPServersMap(raw)
@@ -1013,7 +1013,7 @@ func resolveHooksConfig(
 	var cfg hooks.Config
 	var diags []hooks.Diagnostic
 
-	// 1. User-global settings (~/.gopi/settings.json): always allowed.
+	// 1. User-global settings (~/.dura/settings.json): always allowed.
 	if raw, ok := userSettings["hooks"]; ok && len(bytes.TrimSpace(raw)) > 0 && !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 		parsed, err := hooks.ParseConfig(raw)
 		if err != nil {
@@ -1023,7 +1023,7 @@ func resolveHooksConfig(
 		}
 	}
 
-	// 2. Project-level settings (<cwd>/.gopi/settings.json): strictly trust-gated & disabled in queue.
+	// 2. Project-level settings (<cwd>/.dura/settings.json): strictly trust-gated & disabled in queue.
 	if projectTrusted && !isQueue {
 		if raw, ok := projectSettings["hooks"]; ok && len(bytes.TrimSpace(raw)) > 0 && !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 			parsed, err := hooks.ParseConfig(raw)

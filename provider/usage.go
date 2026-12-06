@@ -5,7 +5,7 @@ import (
 	"math"
 	"strings"
 
-	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/dura/agent"
 )
 
 // TokenCost contains prices per million tokens, in USD. A rate omitted from a

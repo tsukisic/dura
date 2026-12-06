@@ -7,8 +7,8 @@ import (
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
-	"github.com/tsukisic/gopi/resources"
-	"github.com/tsukisic/gopi/sdk"
+	"github.com/tsukisic/dura/resources"
+	"github.com/tsukisic/dura/sdk"
 )
 
 type projectTrustHost interface {

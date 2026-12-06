@@ -6,9 +6,9 @@ import (
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/sdk"
-	journal "github.com/tsukisic/gopi/transcript"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/sdk"
+	journal "github.com/tsukisic/dura/transcript"
 )
 
 type sessionEntry = journal.Entry

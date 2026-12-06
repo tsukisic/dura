@@ -11,10 +11,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/codingtools"
-	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/durablesession"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/codingtools"
+	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/durablesession"
 )
 
 // ErrWriteLeaseConflict is returned when a parent or subagent attempts to write to

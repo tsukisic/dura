@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"time"
 
-	"github.com/tsukisic/gopi/memory"
+	"github.com/tsukisic/dura/memory"
 )
 
 func (d *Daemon) runOutboxLoop(ctx context.Context) {

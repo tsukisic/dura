@@ -1,4 +1,4 @@
-module github.com/tsukisic/gopi
+module github.com/tsukisic/dura
 
 go 1.27.1
 

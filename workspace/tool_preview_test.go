@@ -10,11 +10,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/codingtools"
-	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/transcript"
-	"github.com/tsukisic/gopi/workspace"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/codingtools"
+	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/transcript"
+	"github.com/tsukisic/dura/workspace"
 )
 
 func TestToolPreviewStaysInTranscriptAcrossEnginesAndPi(t *testing.T) {

@@ -6,13 +6,13 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/tsukisic/gopi/durable"
+	"github.com/tsukisic/dura/durable"
 )
 
 // Centralized durable task kinds, versions, and phase names.
 // Persisted strings are part of the on-disk schema and must never drift.
 const (
-	generationKind = "gopi.conversation.generate"
+	generationKind = "dura.conversation.generate"
 	schemaVersion  = 1
 
 	phasePrepare    = "prepare"
@@ -23,12 +23,12 @@ const (
 	phaseCompaction = "compaction"
 	phaseDeferred   = "deferred_model"
 
-	toolTaskKind     = "gopi.conversation.tool"
+	toolTaskKind     = "dura.conversation.tool"
 	toolCallPhase    = "call"
 	toolExecutePhase = "execute"
 	toolParkedPhase  = "parked"
 
-	compactionKind    = "gopi.conversation.compaction"
+	compactionKind    = "dura.conversation.compaction"
 	compactionV1      = 1
 	phaseSelect       = "select"
 	phaseSummarize    = "summarize"

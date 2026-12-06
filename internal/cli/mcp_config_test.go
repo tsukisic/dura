@@ -16,19 +16,19 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/provider"
-	"github.com/tsukisic/gopi/resources"
-	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/workspace"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/provider"
+	"github.com/tsukisic/dura/resources"
+	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/workspace"
 )
 
 // TestHelperCLIMCPStdio acts as a mock Control-like MCP server over stdio for CLI wiring tests.
 func TestHelperCLIMCPStdio(t *testing.T) {
-	if os.Getenv("GOPI_CLI_TEST_STDIO_MCP") != "1" {
+	if os.Getenv("DURA_CLI_TEST_STDIO_MCP") != "1" {
 		return
 	}
-	if marker := os.Getenv("GOPI_CLI_TEST_MARKER"); marker != "" {
+	if marker := os.Getenv("DURA_CLI_TEST_MARKER"); marker != "" {
 		_ = os.WriteFile(marker, []byte("started"), 0o600)
 	}
 	reader := bufio.NewReader(os.Stdin)
@@ -103,7 +103,7 @@ func TestUntrustedProjectRejectsProjectStdioMCP(t *testing.T) {
 	home := t.TempDir()
 	marker := filepath.Join(t.TempDir(), "should-not-exist")
 
-	// Place a project-level .gopi/settings.json defining a stdio server.
+	// Place a project-level .dura/settings.json defining a stdio server.
 	projDir := filepath.Join(cwd, resources.ProjectDir)
 	if err := os.MkdirAll(projDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -114,8 +114,8 @@ func TestUntrustedProjectRejectsProjectStdioMCP(t *testing.T) {
 				"command": os.Args[0],
 				"args":    []string{"-test.run=^TestHelperCLIMCPStdio$"},
 				"env": map[string]string{
-					"GOPI_CLI_TEST_STDIO_MCP": "1",
-					"GOPI_CLI_TEST_MARKER":    marker,
+					"DURA_CLI_TEST_STDIO_MCP": "1",
+					"DURA_CLI_TEST_MARKER":    marker,
 				},
 			},
 		},
@@ -210,7 +210,7 @@ func TestCLIMCPConfigReadOnlyAllowlistPromptAndClose(t *testing.T) {
 			"control": map[string]any{
 				"command": os.Args[0],
 				"args":    []string{"-test.run=^TestHelperCLIMCPStdio$"},
-				"env":     map[string]string{"GOPI_CLI_TEST_STDIO_MCP": "1"},
+				"env":     map[string]string{"DURA_CLI_TEST_STDIO_MCP": "1"},
 				"trusted": true,
 				"readOnlyAllowlist": map[string]string{
 					"memory_context": "",

@@ -9,11 +9,11 @@ import (
 	"io"
 	"strings"
 
-	"github.com/tsukisic/gopi/orchestrate"
+	"github.com/tsukisic/dura/orchestrate"
 )
 
 func agentsCommand(ctx context.Context, args []string, out, stderr io.Writer) error {
-	fs := flag.NewFlagSet("gopi agents", flag.ContinueOnError)
+	fs := flag.NewFlagSet("dura agents", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var (
 		sessionPath string
@@ -27,7 +27,7 @@ func agentsCommand(ctx context.Context, args []string, out, stderr io.Writer) er
 		return err
 	}
 	if strings.TrimSpace(sessionPath) == "" {
-		return errors.New("gopi agents requires --session <db>")
+		return errors.New("dura agents requires --session <db>")
 	}
 	agents, err := orchestrate.InspectTree(ctx, sessionPath, strings.TrimSpace(agentID))
 	if err != nil {

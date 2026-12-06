@@ -9,12 +9,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tsukisic/gopi/durable"
+	"github.com/tsukisic/dura/durable"
 )
 
 // SubagentDriverTaskKind is the reserved background driver task kind used by
 // the durable tree subagent coordinator.
-const SubagentDriverTaskKind = "gopi.subagent.run"
+const SubagentDriverTaskKind = "dura.subagent.run"
 
 // SubagentHooks registers lifecycle callbacks invoked on parent Abort/AbortPending and Close.
 // Hooks are always called outside Session mutexes and SQLite transactions.
@@ -53,7 +53,7 @@ func SubagentHostFromContext(ctx context.Context) *SubagentHost {
 
 // SubagentTx is a scoped transaction handle for subagent tree coordination.
 // It permits reading and writing subagent documents and managing background
-// gopi.subagent.run driver tasks while blocking writes to core conversation documents.
+// dura.subagent.run driver tasks while blocking writes to core conversation documents.
 type SubagentTx interface {
 	Document(def durable.DocumentDefinition) (durable.Document, error)
 	PutDocument(def durable.DocumentDefinition, value any) error
@@ -258,7 +258,7 @@ func (s *Session) runSubagentAbortHooks(ctx context.Context) {
 
 // isAuthorizedSubagentWait strictly gates non-owned WaitTasks dependencies to
 // the built-in subagent coordination tools waiting on root background
-// gopi.subagent.run tasks when that task definition is registered on this session.
+// dura.subagent.run tasks when that task definition is registered on this session.
 func (s *Session) isAuthorizedSubagentWait(toolName string, policy durable.WaitPolicy, target durable.Task) bool {
 	if !s.hasSubagentDriver || policy == durable.WaitFailFast {
 		return false

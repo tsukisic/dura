@@ -14,8 +14,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/internal/redact"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/internal/redact"
 )
 
 // API selects the wire protocol.
@@ -204,7 +204,7 @@ func (c *Client) Stream(ctx context.Context, req agent.Request, emit func(agent.
 	}
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "text/event-stream")
-	request.Header.Set("X-Client", "gopi")
+	request.Header.Set("X-Client", "dura")
 	id := agent.IdentityFromContext(ctx)
 	if id.TraceID != "" {
 		request.Header.Set("X-Trace-Id", id.TraceID)

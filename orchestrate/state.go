@@ -10,12 +10,12 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/durablesession"
+	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/durablesession"
 )
 
 const (
-	subagentsDocKey       = "gopi.subagents"
+	subagentsDocKey       = "dura.subagents"
 	subagentsDocVersion   = 1
 	defaultMaxSummarySize = 16 * 1024
 	rootNamespace         = "$root"
@@ -29,7 +29,7 @@ var SubagentsDocument = durable.DocumentDefinition{
 
 var validSubagentID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
 
-// SubagentTreeState is persisted atomically in the root session's gopi.subagents document.
+// SubagentTreeState is persisted atomically in the root session's dura.subagents document.
 type SubagentTreeState struct {
 	NextSeq        int                       `json:"nextSeq,omitempty"`
 	Agents         map[string]SubagentRecord `json:"agents,omitempty"`

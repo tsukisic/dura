@@ -13,14 +13,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/codingtools"
-	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/durablesession"
-	"github.com/tsukisic/gopi/filejournal"
-	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/sdk/durabletool"
-	"github.com/tsukisic/gopi/trace"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/codingtools"
+	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/durablesession"
+	"github.com/tsukisic/dura/filejournal"
+	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/sdk/durabletool"
+	"github.com/tsukisic/dura/trace"
 )
 
 func toolCallReply(calls ...agent.Block) agent.Reply {
@@ -706,13 +706,13 @@ func TestCancelAbortCloseResumeAndLockFreeInspect(t *testing.T) {
 	}
 	<-child1Started
 
-	// Concurrent lock-free inspect while child DB holds .gopi-owner.lock must succeed!
+	// Concurrent lock-free inspect while child DB holds .dura-owner.lock must succeed!
 	inspected, err := InspectTree(ctx, dbPath, "c-cancel")
 	if err != nil || len(inspected) != 1 || !inspected[0].Running {
 		t.Fatalf("lock-free inspect failed while child running: %+v err=%v", inspected, err)
 	}
 
-	// Cancel running child -> stops runner, releases .gopi-owner.lock, releases write lease.
+	// Cancel running child -> stops runner, releases .dura-owner.lock, releases write lease.
 	ids, err := mgr1.CancelSubtree(ctx, "c-cancel", "user requested cancel")
 	if err != nil || len(ids) != 1 || ids[0] != "c-cancel" {
 		t.Fatalf("CancelSubtree: ids=%v err=%v", ids, err)

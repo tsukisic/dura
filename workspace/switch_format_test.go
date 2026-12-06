@@ -10,9 +10,9 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/workspace"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/workspace"
 )
 
 func TestSwitchDurableSessionsAndRejectInvalidOrJSONL(t *testing.T) {
@@ -87,7 +87,7 @@ func TestSwitchDurableSessionsAndRejectInvalidOrJSONL(t *testing.T) {
 		t.Fatalf("invalid switch: path=%s engine=%s messages=%d err=%v", w.Path(), w.Engine(), len(w.Messages()), err)
 	}
 	archive := filepath.Join(dir, "archive.jsonl")
-	if err := os.WriteFile(archive, []byte(`{"type":"gopi-session","id":"arch"}`+"\n"), 0600); err != nil {
+	if err := os.WriteFile(archive, []byte(`{"type":"dura-session","id":"arch"}`+"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err := w.Switch(ctx, archive); err == nil || w.Path() != first {

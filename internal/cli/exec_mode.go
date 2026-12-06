@@ -13,17 +13,17 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/codingtools"
-	"github.com/tsukisic/gopi/durablesession"
-	"github.com/tsukisic/gopi/filejournal"
-	"github.com/tsukisic/gopi/hooks"
-	"github.com/tsukisic/gopi/internal/policy"
-	"github.com/tsukisic/gopi/mcpclient"
-	"github.com/tsukisic/gopi/orchestrate"
-	"github.com/tsukisic/gopi/resources"
-	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/trace"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/codingtools"
+	"github.com/tsukisic/dura/durablesession"
+	"github.com/tsukisic/dura/filejournal"
+	"github.com/tsukisic/dura/hooks"
+	"github.com/tsukisic/dura/internal/policy"
+	"github.com/tsukisic/dura/mcpclient"
+	"github.com/tsukisic/dura/orchestrate"
+	"github.com/tsukisic/dura/resources"
+	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/trace"
 )
 
 type execMode string
@@ -551,7 +551,7 @@ func (h *toolHost) sessionProtectedPaths(cwd, journalDir string) []string {
 			db,
 			db+"-wal",
 			db+"-shm",
-			db+".gopi-owner.lock",
+			db+".dura-owner.lock",
 			db+".name",
 			db+".subagents",
 		)

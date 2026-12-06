@@ -12,7 +12,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/tsukisic/gopi/internal/redact"
+	"github.com/tsukisic/dura/internal/redact"
 )
 
 // transport abstracts JSON-RPC 2.0 request/notification delivery over Streamable HTTP or Stdio.

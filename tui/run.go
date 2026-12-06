@@ -5,9 +5,9 @@ import (
 	"context"
 	"io"
 
-	"github.com/tsukisic/gopi/agent"
-	terminal "github.com/tsukisic/gopi/internal/tui"
-	"github.com/tsukisic/gopi/sdk"
+	"github.com/tsukisic/dura/agent"
+	terminal "github.com/tsukisic/dura/internal/tui"
+	"github.com/tsukisic/dura/sdk"
 )
 
 // Options configures one terminal frontend.

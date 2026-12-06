@@ -12,9 +12,9 @@ import (
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/internal/preferences"
-	"github.com/tsukisic/gopi/sdk"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/internal/preferences"
+	"github.com/tsukisic/dura/sdk"
 )
 
 type operationState struct {

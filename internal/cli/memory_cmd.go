@@ -5,7 +5,7 @@ import (
 	"io"
 	"os"
 
-	"github.com/tsukisic/gopi/memory"
+	"github.com/tsukisic/dura/memory"
 )
 
 func memoryCommand(ctx context.Context, args []string, out, stderr io.Writer) error {

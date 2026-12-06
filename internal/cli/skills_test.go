@@ -12,14 +12,14 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tsukisic/gopi/resources"
+	"github.com/tsukisic/dura/resources"
 )
 
 func TestSkillCLIRequestsAcrossEngines(t *testing.T) {
 	root := t.TempDir()
 	home, cwd := filepath.Join(root, "gopi"), filepath.Join(root, "repo")
 	t.Setenv("HOME", filepath.Join(root, "personal"))
-	t.Setenv("GOPI_HOME", home)
+	t.Setenv("DURA_HOME", home)
 	write := func(path, content string) {
 		t.Helper()
 		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {

@@ -3,7 +3,7 @@ package tui
 import (
 	"testing"
 
-	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/dura/agent"
 )
 
 func TestToolTranscriptShowsLiveEndsInAnnouncedRows(t *testing.T) {

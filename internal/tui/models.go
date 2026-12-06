@@ -6,7 +6,7 @@ import (
 	"unicode"
 
 	tea "charm.land/bubbletea/v2"
-	"github.com/tsukisic/gopi/provider"
+	"github.com/tsukisic/dura/provider"
 )
 
 type modelHost interface {

@@ -12,7 +12,7 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/tsukisic/gopi/provider"
+	"github.com/tsukisic/dura/provider"
 )
 
 func (c *commandSet) AvailableModels() []provider.Model {

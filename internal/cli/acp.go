@@ -15,22 +15,22 @@ import (
 	"sync"
 	"time"
 
-	"github.com/tsukisic/gopi/acp"
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/daemon"
-	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/internal/policy"
-	"github.com/tsukisic/gopi/mcpclient"
-	"github.com/tsukisic/gopi/provider"
-	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/workspace"
+	"github.com/tsukisic/dura/acp"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/daemon"
+	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/internal/policy"
+	"github.com/tsukisic/dura/mcpclient"
+	"github.com/tsukisic/dura/provider"
+	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/workspace"
 )
 
 const defaultACPThinkingValue = "default"
 
 func isACPExecutableName(execName string) bool {
 	base := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(execName))), ".exe")
-	return base == "dura-acp" || base == "gopi-acp"
+	return base == "dura-acp"
 }
 
 func acpCommand(ctx context.Context, args []string, in, out *os.File, stderr io.Writer) error {
@@ -42,7 +42,7 @@ func acpCommand(ctx context.Context, args []string, in, out *os.File, stderr io.
 		return err
 	}
 	if opts.version {
-		_, err := fmt.Fprintln(out, "dura-acp", gopiBuildVersion())
+		_, err := fmt.Fprintln(out, "dura-acp", duraBuildVersion())
 		return err
 	}
 	// By default, proxy stdio <-> <dataDir>/acp.sock unless --standalone is set.
@@ -81,7 +81,7 @@ func acpCommand(ctx context.Context, args []string, in, out *os.File, stderr io.
 	return server.Serve(ctx)
 }
 
-func gopiBuildVersion() string {
+func duraBuildVersion() string {
 	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
 		return info.Main.Version
 	}
@@ -99,7 +99,7 @@ func (b *cliACPBackend) AgentInfo() acp.Implementation {
 	return acp.Implementation{
 		Name:    "dura",
 		Title:   "Dura",
-		Version: gopiBuildVersion(),
+		Version: duraBuildVersion(),
 	}
 }
 

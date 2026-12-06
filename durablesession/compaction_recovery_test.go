@@ -13,11 +13,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/durablesession"
-	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/transcript"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/durablesession"
+	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/transcript"
 )
 
 const summarySystem = "You summarize conversation history for continuity."
@@ -134,7 +134,7 @@ func TestCompactionRestoresPinnedRequest(t *testing.T) {
 			}
 			var taskID durable.TaskID
 			for id, node := range graph.Tasks {
-				if node.Kind == "gopi.conversation.compaction" && node.Phase == "summarize" {
+				if node.Kind == "dura.conversation.compaction" && node.Phase == "summarize" {
 					taskID = id
 					if reason == "manual" {
 						if node.Owner != 0 {
@@ -236,7 +236,7 @@ func TestCompactionRestoresPinnedRequest(t *testing.T) {
 }
 
 func TestCompactionSelectionSurvivesProcessCrash(t *testing.T) {
-	if path := os.Getenv("GOPI_COMPACTION_CRASH_DB"); path != "" {
+	if path := os.Getenv("DURA_COMPACTION_CRASH_DB"); path != "" {
 		cfg := sdk.Config{Model: "pinned", Provider: &compactionProvider{stream: func(_ context.Context, r agent.Request) (agent.Reply, error) {
 			if r.System == summarySystem {
 				// The first summary starts only after the cut is checkpointed.
@@ -255,7 +255,7 @@ func TestCompactionSelectionSurvivesProcessCrash(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	command := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestCompactionSelectionSurvivesProcessCrash$")
-	command.Env = append(os.Environ(), "GOPI_COMPACTION_CRASH_DB="+path)
+	command.Env = append(os.Environ(), "DURA_COMPACTION_CRASH_DB="+path)
 	output, err := command.CombinedOutput()
 	var exit *exec.ExitError
 	if !errors.As(err, &exit) || exit.ExitCode() != crashExitCode {

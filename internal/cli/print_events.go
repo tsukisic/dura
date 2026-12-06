@@ -7,7 +7,7 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/dura/agent"
 )
 
 func writePrintEvents(s interface {

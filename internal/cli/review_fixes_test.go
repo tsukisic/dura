@@ -8,12 +8,12 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/codingtools"
-	"github.com/tsukisic/gopi/orchestrate"
-	"github.com/tsukisic/gopi/resources"
-	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/workspace"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/codingtools"
+	"github.com/tsukisic/dura/orchestrate"
+	"github.com/tsukisic/dura/resources"
+	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/workspace"
 )
 
 type cliStubProvider struct {
@@ -38,7 +38,7 @@ func TestP1_Hook_2_FailedProjectSwitchPreservesOriginalHooksAndPool(t *testing.T
 	projB := t.TempDir()
 
 	// Project A has a valid BeforePrompt hook that injects a marker.
-	if err := os.MkdirAll(filepath.Join(projA, ".gopi"), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Join(projA, ".dura"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	projASettings := `{
@@ -48,7 +48,7 @@ func TestP1_Hook_2_FailedProjectSwitchPreservesOriginalHooksAndPool(t *testing.T
 			]
 		}
 	}`
-	if err := os.WriteFile(filepath.Join(projA, ".gopi", "settings.json"), []byte(projASettings), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(projA, ".dura", "settings.json"), []byte(projASettings), 0o600); err != nil {
 		t.Fatal(err)
 	}
 

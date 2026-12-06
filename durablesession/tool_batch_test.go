@@ -15,10 +15,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/durablesession"
-	"github.com/tsukisic/gopi/sdk"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/durablesession"
+	"github.com/tsukisic/dura/sdk"
 )
 
 type batchTool struct {
@@ -292,13 +292,13 @@ func crashBatchTools(dir string, hang bool) []agent.Tool {
 }
 
 func TestToolBatchCrashProcess(t *testing.T) {
-	dir := os.Getenv("GOPI_BATCH_CRASH_DIR")
+	dir := os.Getenv("DURA_BATCH_CRASH_DIR")
 	if dir == "" {
 		t.Skip("subprocess helper")
 	}
 	var mode agent.ToolExecutionMode
 	names := []string{"unsafe", "safe", "settled"}
-	if os.Getenv("GOPI_BATCH_CRASH_LEGACY") == "1" {
+	if os.Getenv("DURA_BATCH_CRASH_LEGACY") == "1" {
 		mode = agent.ToolExecutionSequential
 		names = []string{"settled", "unsafe", "safe"}
 	}
@@ -324,9 +324,9 @@ func TestToolBatchProcessCrashAndReopen(t *testing.T) {
 			dir := t.TempDir()
 			path := filepath.Join(dir, "session.sqlite")
 			command := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestToolBatchCrashProcess$")
-			command.Env = append(os.Environ(), "GOPI_BATCH_CRASH_DIR="+dir)
+			command.Env = append(os.Environ(), "DURA_BATCH_CRASH_DIR="+dir)
 			if kind == "legacy" {
-				command.Env = append(command.Env, "GOPI_BATCH_CRASH_LEGACY=1")
+				command.Env = append(command.Env, "DURA_BATCH_CRASH_LEGACY=1")
 			}
 			out, err := command.StdoutPipe()
 			if err != nil {

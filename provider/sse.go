@@ -9,7 +9,7 @@ import (
 	"io"
 	"strings"
 
-	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/dura/agent"
 )
 
 type emitter struct {

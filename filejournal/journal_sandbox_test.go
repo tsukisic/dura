@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gopi/codingtools"
+	"github.com/tsukisic/dura/codingtools"
 )
 
 type stubRunner struct{}
@@ -50,13 +50,13 @@ func TestFileJournalSandboxRelativeReopenAndParentSymlinkSubstitution(t *testing
 	}
 	defer backend.Close()
 
-	// 1. PrepareFile rejects DenyWrite (.env, .gopi, .git/hooks) and ProtectedPaths.
+	// 1. PrepareFile rejects DenyWrite (.env, .dura, .git/hooks) and ProtectedPaths.
 	j1, err := Open(canonRoot, stateDir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	j1.SetTargetValidator(backend.ResolveAuthorizedWriteTarget)
-	for _, blocked := range []string{".env", ".gopi/config.json", ".git/hooks/pre-commit", "protected_state/victim.txt"} {
+	for _, blocked := range []string{".env", ".dura/config.json", ".git/hooks/pre-commit", "protected_state/victim.txt"} {
 		if _, err := j1.PrepareFile(ctx, blocked); !errors.Is(err, codingtools.ErrSandboxPolicyDenied) {
 			t.Fatalf("PrepareFile(%q) expected ErrSandboxPolicyDenied, got %v", blocked, err)
 		}

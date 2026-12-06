@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 
-	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/transcript"
+	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/transcript"
 )
 
 // SeedTranscript initializes an empty SQLite transcript from entries in append

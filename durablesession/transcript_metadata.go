@@ -5,11 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 
-	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/transcript"
+	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/transcript"
 )
 
-var transcriptMetadataDocument = durable.DocumentDefinition{Key: "gopi.conversation.metadata", Version: 1}
+var transcriptMetadataDocument = durable.DocumentDefinition{Key: "dura.conversation.metadata", Version: 1}
 
 // ReadTranscriptMetadata reads saved SQLite identity without opening the scheduler.
 func ReadTranscriptMetadata(ctx context.Context, path string) (metadata transcript.TranscriptMetadata, err error) {
@@ -26,7 +26,7 @@ func ReadTranscriptMetadata(ctx context.Context, path string) (metadata transcri
 	return metadata, err
 }
 
-// SetTranscriptMetadata writes gopi.conversation.metadata if not yet populated.
+// SetTranscriptMetadata writes dura.conversation.metadata if not yet populated.
 func (s *Session) SetTranscriptMetadata(ctx context.Context, meta transcript.TranscriptMetadata) error {
 	return s.rt.Transaction(ctx, func(tx *durable.Tx) error {
 		if doc, err := tx.Document(transcriptMetadataDocument); err == nil {

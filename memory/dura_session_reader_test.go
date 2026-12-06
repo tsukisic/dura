@@ -12,10 +12,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/durablesession"
-	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/transcript"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/durablesession"
+	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/transcript"
 )
 
 type duraTestProvider struct {
@@ -104,10 +104,10 @@ func seedLegacyDuraV1OrV2DB(t *testing.T, path string, version int, cwd string) 
 		rev int
 		val []byte
 	}{
-		{"gopi.conversation.metadata", 1, metaJSON},
-		{"gopi.conversation.message/1", 2, e1JSON},
-		{"gopi.conversation.message/2", 3, e2JSON},
-		{"gopi.conversation", 4, stateJSON},
+		{"dura.conversation.metadata", 1, metaJSON},
+		{"dura.conversation.message/1", 2, e1JSON},
+		{"dura.conversation.message/2", 3, e2JSON},
+		{"dura.conversation", 4, stateJSON},
 	}
 	for _, r := range rows {
 		if _, err := db.Exec(`INSERT INTO documents (key, revision, version, value) VALUES (?, ?, 1, ?)`, r.key, r.rev, r.val); err != nil {
@@ -159,12 +159,12 @@ func TestDuraSessionReader_ActiveOwnerLockAndWALOnlyGrowth(t *testing.T) {
 	})
 	defer s.Close()
 
-	// Case 1: Active writer holds gopi-owner.lock while scanning (no lock conflict).
+	// Case 1: Active writer holds dura-owner.lock while scanning (no lock conflict).
 	if err := s.Prompt(ctx, "DURA_USER_TURN_1"); err != nil {
 		t.Fatalf("turn 1: %v", err)
 	}
-	if _, err := os.Stat(dbPath + ".gopi-owner.lock"); err != nil {
-		t.Fatalf("expected active writer to hold gopi-owner.lock: %v", err)
+	if _, err := os.Stat(dbPath + ".dura-owner.lock"); err != nil {
+		t.Fatalf("expected active writer to hold dura-owner.lock: %v", err)
 	}
 
 	roots := &SessionSourceRoots{Dura: []string{sessionsRoot}}

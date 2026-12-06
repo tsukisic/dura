@@ -5,7 +5,7 @@ package sdk
 import (
 	"context"
 
-	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/dura/agent"
 )
 
 // Conversation accepts one active prompt. Steer joins the current exchange at

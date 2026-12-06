@@ -5,9 +5,9 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/tsukisic/gopi/provider"
-	"github.com/tsukisic/gopi/resources"
-	"github.com/tsukisic/gopi/workspace"
+	"github.com/tsukisic/dura/provider"
+	"github.com/tsukisic/dura/resources"
+	"github.com/tsukisic/dura/workspace"
 )
 
 func TestNewSessionInheritsActiveModel(t *testing.T) {

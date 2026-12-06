@@ -10,9 +10,9 @@ import (
 	"syscall"
 	"testing"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/codingtools"
-	"github.com/tsukisic/gopi/durable"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/codingtools"
+	"github.com/tsukisic/dura/durable"
 )
 
 func TestJournalPrepareRestoreAndFreeze(t *testing.T) {
@@ -283,7 +283,7 @@ func TestSingleFileEditCrashRecoveryReplay(t *testing.T) {
 }
 
 func TestSIGKILLSingleFileContainedFiveWindows(t *testing.T) {
-	if os.Getenv("GOPI_FJ_FAULT_CHILD") == "1" {
+	if os.Getenv("DURA_FJ_FAULT_CHILD") == "1" {
 		runFaultChild(t)
 		return
 	}
@@ -309,11 +309,11 @@ func TestSIGKILLSingleFileContainedFiveWindows(t *testing.T) {
 			runChild := func(window string) {
 				cmd := exec.Command(os.Args[0], "-test.run=^TestSIGKILLSingleFileContainedFiveWindows$")
 				cmd.Env = append(os.Environ(),
-					"GOPI_FJ_FAULT_CHILD=1",
-					"GOPI_FJ_FAULT_WINDOW="+window,
-					"GOPI_FJ_FAULT_CWD="+cwd,
-					"GOPI_FJ_FAULT_STATE="+stateDir,
-					"GOPI_FJ_FAULT_DB="+dbPath,
+					"DURA_FJ_FAULT_CHILD=1",
+					"DURA_FJ_FAULT_WINDOW="+window,
+					"DURA_FJ_FAULT_CWD="+cwd,
+					"DURA_FJ_FAULT_STATE="+stateDir,
+					"DURA_FJ_FAULT_DB="+dbPath,
 				)
 				out, err := cmd.CombinedOutput()
 				if err == nil {
@@ -397,10 +397,10 @@ func TestSIGKILLSingleFileContainedFiveWindows(t *testing.T) {
 }
 
 func runFaultChild(t *testing.T) {
-	win := os.Getenv("GOPI_FJ_FAULT_WINDOW")
-	cwd := os.Getenv("GOPI_FJ_FAULT_CWD")
-	stateDir := os.Getenv("GOPI_FJ_FAULT_STATE")
-	dbPath := os.Getenv("GOPI_FJ_FAULT_DB")
+	win := os.Getenv("DURA_FJ_FAULT_WINDOW")
+	cwd := os.Getenv("DURA_FJ_FAULT_CWD")
+	stateDir := os.Getenv("DURA_FJ_FAULT_STATE")
+	dbPath := os.Getenv("DURA_FJ_FAULT_DB")
 
 	ctx := context.Background()
 	j, err := Open(cwd, stateDir)

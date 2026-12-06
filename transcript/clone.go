@@ -3,7 +3,7 @@ package transcript
 import (
 	"slices"
 
-	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/dura/agent"
 )
 
 func cloneBlock(block agent.Block) agent.Block {

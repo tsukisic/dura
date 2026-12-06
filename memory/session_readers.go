@@ -102,7 +102,7 @@ type SessionSourceRoots struct {
 	AntigravityProvider []string
 	// Pi is ~/.pi/agent/sessions.
 	Pi []string
-	// GoPi is ~/.gopi/sessions (legacy JSONL transcripts).
+	// GoPi is ~/.dura/sessions (legacy JSONL transcripts).
 	GoPi []string
 	// Dura holds native Dura durable SQLite session roots (*.sqlite).
 	Dura []string
@@ -137,11 +137,8 @@ func DefaultSessionSourceRoots() (SessionSourceRoots, error) {
 		Antigravity:         antigravity,
 		AntigravityProvider: []string{t3Provider},
 		Pi:                  []string{filepath.Join(home, ".pi", "agent", "sessions")},
-		GoPi:                []string{filepath.Join(home, ".gopi", "sessions")},
-		Dura: []string{
-			filepath.Join(home, ".gopi", "sessions"),
-			filepath.Join(home, ".dura", "sessions"),
-		},
+		GoPi:                []string{filepath.Join(home, ".dura", "sessions")},
+		Dura:                []string{filepath.Join(home, ".dura", "sessions")},
 		ClaudeCode: []string{filepath.Join(home, ".claude", "projects")},
 	}, nil
 }

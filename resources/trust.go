@@ -10,7 +10,7 @@ import (
 )
 
 // ProjectDir names the configuration directory relative to the working directory.
-const ProjectDir = ".gopi"
+const ProjectDir = ".dura"
 
 var ErrUntrusted = errors.New("project resources require trust")
 
@@ -162,7 +162,7 @@ func writeJSON(path string, value any) error {
 		return err
 	}
 	dir := filepath.Dir(path)
-	file, err := os.CreateTemp(dir, ".gopi-*")
+	file, err := os.CreateTemp(dir, ".dura-*")
 	if err != nil {
 		return err
 	}

@@ -13,7 +13,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/tsukisic/gopi/durablesession"
+	"github.com/tsukisic/dura/durablesession"
 )
 
 // CommandHookConfig configures one external command invoked for a lifecycle facet.

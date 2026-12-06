@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/provider"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/provider"
 )
 
 func TestStreamTruncatedToolCall(t *testing.T) {

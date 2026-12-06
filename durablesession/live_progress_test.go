@@ -13,11 +13,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/durablesession"
-	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/sdk/durabletool"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/durablesession"
+	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/sdk/durabletool"
 )
 
 type progressProvider func(context.Context, agent.Request, func(agent.Block) error) (agent.Reply, error)
@@ -198,7 +198,7 @@ func TestLiveProgressProcessRecovery(t *testing.T) {
 			defer cancel()
 			file := filepath.Join(t.TempDir(), "progress.sqlite")
 			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestLiveProgressCrashProcess$")
-			cmd.Env = append(os.Environ(), "GOPI_LIVE_PROGRESS_FILE="+file, "GOPI_LIVE_PROGRESS_CRASH="+mode)
+			cmd.Env = append(os.Environ(), "DURA_LIVE_PROGRESS_FILE="+file, "DURA_LIVE_PROGRESS_CRASH="+mode)
 			output, err := cmd.CombinedOutput()
 			var exit *exec.ExitError
 			if !errors.As(err, &exit) || exit.ExitCode() != liveProgressCrashExit {
@@ -256,11 +256,11 @@ func TestLiveProgressProcessRecovery(t *testing.T) {
 }
 
 func TestLiveProgressCrashProcess(t *testing.T) {
-	file := os.Getenv("GOPI_LIVE_PROGRESS_FILE")
+	file := os.Getenv("DURA_LIVE_PROGRESS_FILE")
 	if file == "" {
 		t.Skip("crash subprocess helper")
 	}
-	mode := os.Getenv("GOPI_LIVE_PROGRESS_CRASH")
+	mode := os.Getenv("DURA_LIVE_PROGRESS_CRASH")
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	var s *durablesession.Session

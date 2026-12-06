@@ -13,7 +13,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/dura/agent"
 )
 
 type ThinkingLevel string

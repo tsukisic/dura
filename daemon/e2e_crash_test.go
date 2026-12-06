@@ -16,15 +16,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gopi/acp"
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/daemon"
-	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/durablesession"
-	"github.com/tsukisic/gopi/filejournal"
-	"github.com/tsukisic/gopi/memory"
-	"github.com/tsukisic/gopi/orchestrate"
-	"github.com/tsukisic/gopi/sdk"
+	"github.com/tsukisic/dura/acp"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/daemon"
+	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/durablesession"
+	"github.com/tsukisic/dura/filejournal"
+	"github.com/tsukisic/dura/memory"
+	"github.com/tsukisic/dura/orchestrate"
+	"github.com/tsukisic/dura/sdk"
 )
 
 // shortTempDir creates a short temp directory under /tmp so macOS Unix domain
@@ -77,7 +77,7 @@ func (p *scriptedProvider) Stream(_ context.Context, req agent.Request, emit fun
 }
 
 // containedCrashTool is a ReplayContained tool backed by a real filejournal.Journal.
-// When GOPI_E2E_CRASH_ON_EXEC=1, it mutates the target file with partial corrupt
+// When DURA_E2E_CRASH_ON_EXEC=1, it mutates the target file with partial corrupt
 // bytes, prints READY_FOR_SIGKILL, and blocks forever awaiting SIGKILL.
 type containedCrashTool struct {
 	journal *filejournal.Journal
@@ -129,7 +129,7 @@ func (c *containedCrashTool) Execute(_ context.Context, raw json.RawMessage, _ f
 		return nil, err
 	}
 	target := filepath.Join(c.cwd, in.Path)
-	if os.Getenv("GOPI_E2E_CRASH_ON_EXEC") == "1" {
+	if os.Getenv("DURA_E2E_CRASH_ON_EXEC") == "1" {
 		if err := os.WriteFile(target, []byte("PARTIAL_CORRUPT"), 0o600); err != nil {
 			return nil, err
 		}
@@ -152,14 +152,14 @@ func (c *containedCrashTool) Execute(_ context.Context, raw json.RawMessage, _ f
 
 // TestE2E1SubprocessHelper is invoked as a real child process for SIGKILL tests.
 func TestE2E1SubprocessHelper(t *testing.T) {
-	mode := os.Getenv("GOPI_E2E1_MODE")
+	mode := os.Getenv("DURA_E2E1_MODE")
 	if mode == "" {
 		return // no-op when running normal `go test`
 	}
 	ctx := context.Background()
-	workDir := os.Getenv("GOPI_E2E1_WORKDIR")
-	dbPath := os.Getenv("GOPI_E2E1_DB")
-	journalDir := os.Getenv("GOPI_E2E1_JOURNAL")
+	workDir := os.Getenv("DURA_E2E1_WORKDIR")
+	dbPath := os.Getenv("DURA_E2E1_DB")
+	journalDir := os.Getenv("DURA_E2E1_JOURNAL")
 
 	switch mode {
 	case "contained":
@@ -256,11 +256,11 @@ func TestE2E1_SIGKILLReplayContainedAutoResume(t *testing.T) {
 	// 1. Launch real subprocess and SIGKILL it mid-ReplayContained tool execution.
 	cmd := exec.Command(os.Args[0], "-test.run=^TestE2E1SubprocessHelper$")
 	cmd.Env = append(os.Environ(),
-		"GOPI_E2E1_MODE=contained",
-		"GOPI_E2E_CRASH_ON_EXEC=1",
-		"GOPI_E2E1_WORKDIR="+workDir,
-		"GOPI_E2E1_DB="+dbPath,
-		"GOPI_E2E1_JOURNAL="+journalDir,
+		"DURA_E2E1_MODE=contained",
+		"DURA_E2E_CRASH_ON_EXEC=1",
+		"DURA_E2E1_WORKDIR="+workDir,
+		"DURA_E2E1_DB="+dbPath,
+		"DURA_E2E1_JOURNAL="+journalDir,
 	)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -378,9 +378,9 @@ func TestE2E1_SIGKILLWindow1FirstSubagentDispatch(t *testing.T) {
 	// 1. Run real subprocess and SIGKILL right before child DB is created.
 	cmd := exec.Command(os.Args[0], "-test.run=^TestE2E1SubprocessHelper$")
 	cmd.Env = append(os.Environ(),
-		"GOPI_E2E1_MODE=window1_subagent",
-		"GOPI_E2E1_WORKDIR="+workDir,
-		"GOPI_E2E1_DB="+dbPath,
+		"DURA_E2E1_MODE=window1_subagent",
+		"DURA_E2E1_WORKDIR="+workDir,
+		"DURA_E2E1_DB="+dbPath,
 	)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -400,7 +400,7 @@ func TestE2E1_SIGKILLWindow1FirstSubagentDispatch(t *testing.T) {
 	}
 	_ = cmd.Wait()
 
-	// Verify child DB does NOT exist yet on disk, while root gopi.subagents has ActiveTurn=1, LastTurn=0.
+	// Verify child DB does NOT exist yet on disk, while root dura.subagents has ActiveTurn=1, LastTurn=0.
 	childDB := filepath.Join(root, "s-window1.subagents", "worker-1.sqlite")
 	if _, statErr := os.Stat(childDB); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("expected child DB to not exist yet at Window-1 crash, statErr=%v", statErr)

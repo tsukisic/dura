@@ -10,10 +10,10 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/durablesession"
-	"github.com/tsukisic/gopi/orchestrate"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/durablesession"
+	"github.com/tsukisic/dura/orchestrate"
 )
 
 // ToolCandidate pairs a named configuration slot ("active" or "pending") with
@@ -226,7 +226,7 @@ func CheckRecoverySafety(ctx context.Context, in SafetyCheckInput) SafetyCheckRe
 	// 8. Recovered tool fingerprint verification against active (and optional pending) candidates.
 	hasLiveGen := false
 	for _, t := range in.Raw.LiveTasks {
-		if t.Kind == "gopi.conversation.generate" {
+		if t.Kind == "dura.conversation.generate" {
 			hasLiveGen = true
 			break
 		}

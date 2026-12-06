@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gopi/durable"
+	"github.com/tsukisic/dura/durable"
 )
 
 var cleanupDocument = durable.DocumentDefinition{Key: "abort-cleanup", Version: 1}
@@ -35,7 +35,7 @@ func TestAbortHandlerCrashRecovery(t *testing.T) {
 			defer cancel()
 			path := filepath.Join(t.TempDir(), "abort.sqlite")
 			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAbortCrashProcess$")
-			cmd.Env = append(os.Environ(), "GOPI_ABORT_CRASH_DB="+path)
+			cmd.Env = append(os.Environ(), "DURA_ABORT_CRASH_DB="+path)
 			output, err := cmd.CombinedOutput()
 			var exit *exec.ExitError
 			if !errors.As(err, &exit) || exit.ExitCode() != crashExit {
@@ -109,7 +109,7 @@ func TestAbortHandlerCrashRecovery(t *testing.T) {
 }
 
 func TestAbortCrashProcess(t *testing.T) {
-	path := os.Getenv("GOPI_ABORT_CRASH_DB")
+	path := os.Getenv("DURA_ABORT_CRASH_DB")
 	if path == "" {
 		t.Skip("crash subprocess helper")
 	}

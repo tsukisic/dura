@@ -11,11 +11,11 @@ import (
 	"strings"
 	"sync/atomic"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/internal/providercap"
-	"github.com/tsukisic/gopi/provider"
-	"github.com/tsukisic/gopi/resources"
-	"github.com/tsukisic/gopi/workspace"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/internal/providercap"
+	"github.com/tsukisic/dura/provider"
+	"github.com/tsukisic/dura/resources"
+	"github.com/tsukisic/dura/workspace"
 )
 
 type modelRoutes struct {

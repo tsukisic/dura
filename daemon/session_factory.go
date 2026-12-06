@@ -14,21 +14,21 @@ import (
 	"sync"
 	"time"
 
-	"github.com/tsukisic/gopi/acp"
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/codingtools"
-	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/durablesession"
-	"github.com/tsukisic/gopi/filejournal"
-	"github.com/tsukisic/gopi/hooks"
-	"github.com/tsukisic/gopi/internal/policy"
-	"github.com/tsukisic/gopi/mcpclient"
-	"github.com/tsukisic/gopi/orchestrate"
-	"github.com/tsukisic/gopi/provider"
-	"github.com/tsukisic/gopi/resources"
-	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/trace"
-	"github.com/tsukisic/gopi/transcript"
+	"github.com/tsukisic/dura/acp"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/codingtools"
+	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/durablesession"
+	"github.com/tsukisic/dura/filejournal"
+	"github.com/tsukisic/dura/hooks"
+	"github.com/tsukisic/dura/internal/policy"
+	"github.com/tsukisic/dura/mcpclient"
+	"github.com/tsukisic/dura/orchestrate"
+	"github.com/tsukisic/dura/provider"
+	"github.com/tsukisic/dura/resources"
+	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/trace"
+	"github.com/tsukisic/dura/transcript"
 )
 
 // SessionOpenParams configures opening or creating a managed durable session.
@@ -189,10 +189,10 @@ func (p registryProvider) ModelRouteVersion(selector string) string {
 func (f *StandardSessionFactory) loadModelRegistry(ctx context.Context) (*provider.Registry, error) {
 	homeDir := strings.TrimSpace(f.cfg.HomeDir)
 	if homeDir == "" {
-		if env := strings.TrimSpace(os.Getenv("GOPI_HOME")); env != "" {
+		if env := strings.TrimSpace(os.Getenv("DURA_HOME")); env != "" {
 			homeDir = env
 		} else if h, err := os.UserHomeDir(); err == nil {
-			homeDir = filepath.Join(h, ".gopi")
+			homeDir = filepath.Join(h, ".dura")
 		}
 	}
 	if homeDir == "" {
@@ -227,18 +227,18 @@ func (f *StandardSessionFactory) resolveProviderAndModel(ctx context.Context, re
 	}
 	api := strings.TrimSpace(f.cfg.API)
 	if api == "" {
-		api = strings.TrimSpace(os.Getenv("GOPI_API"))
+		api = strings.TrimSpace(os.Getenv("DURA_API"))
 	}
 	baseURL := strings.TrimSpace(f.cfg.BaseURL)
 	if baseURL == "" {
-		baseURL = strings.TrimSpace(os.Getenv("GOPI_BASE_URL"))
+		baseURL = strings.TrimSpace(os.Getenv("DURA_BASE_URL"))
 	}
 	apiKey := strings.TrimSpace(f.cfg.APIKey)
 	if apiKey == "" {
-		apiKey = strings.TrimSpace(os.Getenv("GOPI_API_KEY"))
+		apiKey = strings.TrimSpace(os.Getenv("DURA_API_KEY"))
 	}
 	if model == "" {
-		model = strings.TrimSpace(os.Getenv("GOPI_MODEL"))
+		model = strings.TrimSpace(os.Getenv("DURA_MODEL"))
 	}
 	if baseURL == "" {
 		reg, regErr := f.loadModelRegistry(ctx)
@@ -310,7 +310,7 @@ func defaultProtectedPaths(sessionDB, journalDir string) []string {
 			abs,
 			abs+"-wal",
 			abs+"-shm",
-			abs+".gopi-owner.lock",
+			abs+".dura-owner.lock",
 			stem+".subagents",
 		)
 	}

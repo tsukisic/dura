@@ -17,13 +17,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/durablesession"
-	"github.com/tsukisic/gopi/hooks"
-	"github.com/tsukisic/gopi/orchestrate"
-	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/trace"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/durablesession"
+	"github.com/tsukisic/dura/hooks"
+	"github.com/tsukisic/dura/orchestrate"
+	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/trace"
 	_ "modernc.org/sqlite"
 )
 
@@ -78,7 +78,7 @@ func buildDuraBinary(t *testing.T) string {
 		t.Fatalf("resolve repo root: %v", err)
 	}
 	binPath := filepath.Join(t.TempDir(), "dura")
-	cmd := exec.Command("go", "build", "-o", binPath, "./cmd/gopi")
+	cmd := exec.Command("go", "build", "-o", binPath, "./cmd/dura")
 	cmd.Dir = repoRoot
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -840,7 +840,7 @@ func runSixMemoryHookScenarios(t *testing.T, binPath, dataEnvKey, memEnvKey, dbF
 	})
 }
 
-// TestDualBinaryDuraMemoryE2E builds gopi's own binary (`./cmd/gopi`) and runs
+// TestDualBinaryDuraMemoryE2E builds gopi's own binary (`./cmd/dura`) and runs
 // ALL 6 hook scenarios plus live `dura mcp` verification. It is 100%
 // self-contained and NEVER skipped.
 func TestDualBinaryDuraMemoryE2E(t *testing.T) {

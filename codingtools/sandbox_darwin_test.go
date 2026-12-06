@@ -54,7 +54,7 @@ func TestMacOSSeatbeltRealSandbox(t *testing.T) {
 	if err := os.MkdirAll(protDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	danglingTarget := filepath.Join(canonRoot, ".gopi", "missing.conf")
+	danglingTarget := filepath.Join(canonRoot, ".dura", "missing.conf")
 	danglingLink := filepath.Join(canonRoot, "dangling_gopi_link")
 	if err := os.Symlink(danglingTarget, danglingLink); err != nil {
 		t.Fatal(err)
@@ -71,7 +71,7 @@ func TestMacOSSeatbeltRealSandbox(t *testing.T) {
 	policy := SandboxPolicy{
 		Root:                   canonRoot,
 		WritableRoots:          []string{canonRoot, os.TempDir()},
-		DenyWrite:              []string{envFile, filepath.Join(canonRoot, ".git", "hooks"), filepath.Join(canonRoot, ".gopi"), weirdDeny},
+		DenyWrite:              []string{envFile, filepath.Join(canonRoot, ".git", "hooks"), filepath.Join(canonRoot, ".dura"), weirdDeny},
 		DenyRead:               []string{secretFile, secretDir},
 		ProtectedPaths:         []string{protDB, protDir},
 		AllowNetwork:           false,
@@ -133,10 +133,10 @@ func TestMacOSSeatbeltRealSandbox(t *testing.T) {
 		t.Fatalf("missing DenyWrite target was created!")
 	}
 
-	// 4. Dangling symlink pointing into missing DenyWrite (.gopi/missing.conf): write denied!
-	res = run(`mkdir -p .gopi && echo "x" > dangling_gopi_link`)
+	// 4. Dangling symlink pointing into missing DenyWrite (.dura/missing.conf): write denied!
+	res = run(`mkdir -p .dura && echo "x" > dangling_gopi_link`)
 	if res.ExitCode == 0 {
-		t.Fatalf("writing via dangling symlink into .gopi must fail, got exit 0")
+		t.Fatalf("writing via dangling symlink into .dura must fail, got exit 0")
 	}
 
 	// 5. Quoted & backslash path protected by escapeSBPLString!

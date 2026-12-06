@@ -12,11 +12,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/internal/preferences"
-	"github.com/tsukisic/gopi/provider"
-	"github.com/tsukisic/gopi/resources"
-	"github.com/tsukisic/gopi/workspace"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/internal/preferences"
+	"github.com/tsukisic/dura/provider"
+	"github.com/tsukisic/dura/resources"
+	"github.com/tsukisic/dura/workspace"
 )
 
 // commandSet binds project resources and local product commands to one session.
@@ -212,7 +212,7 @@ func (c *commandSet) sessionName(name string) (string, error) {
 		}
 		return string(b), err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".gopi-name-*")
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".dura-name-*")
 	if err != nil {
 		return "", err
 	}

@@ -8,10 +8,10 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/durablesession"
-	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/sdk/durabletool"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/durablesession"
+	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/sdk/durabletool"
 )
 
 type model struct{}

@@ -10,7 +10,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/dura/agent"
 )
 
 type handshakeSessionKey struct{}
@@ -163,7 +163,7 @@ func (t *httpTransport) close(ctx context.Context) error {
 		}
 		t.applyCustomHeaders(req)
 		if req.Header.Get("X-Client") == "" {
-			req.Header.Set("X-Client", "gopi")
+			req.Header.Set("X-Client", "dura")
 		}
 		if proto != "" {
 			req.Header.Set("MCP-Protocol-Version", proto)
@@ -214,7 +214,7 @@ func (t *httpTransport) post(ctx context.Context, body []byte, withIdempotency b
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	if req.Header.Get("X-Client") == "" {
-		req.Header.Set("X-Client", "gopi")
+		req.Header.Set("X-Client", "dura")
 	}
 	var proto, sid string
 	var epoch uint64

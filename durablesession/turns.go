@@ -11,11 +11,11 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/sdk/durabletool"
-	"github.com/tsukisic/gopi/transcript"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/sdk/durabletool"
+	"github.com/tsukisic/dura/transcript"
 )
 
 func hashTurnPrompt(prompt string) string {
@@ -592,7 +592,7 @@ func (s *Session) RetryFailedTurn(ctx context.Context, baseTurnKey, nextAttemptK
 }
 
 // ConversationSummary is a read-only decoded view of the persisted
-// gopi.conversation document extracted from a durable.RawInspection.
+// dura.conversation document extracted from a durable.RawInspection.
 type ConversationSummary struct {
 	Active    durable.TaskID
 	SessionID string
@@ -604,7 +604,7 @@ type ConversationSummary struct {
 	Turns     map[string]TurnRecord
 }
 
-// ParseRawConversation decodes gopi.conversation from a durable.RawInspection
+// ParseRawConversation decodes dura.conversation from a durable.RawInspection
 // without opening SQLite again.
 func ParseRawConversation(raw durable.RawInspection) (ConversationSummary, error) {
 	doc, ok := raw.Document(stateDocument.Key)
@@ -648,7 +648,7 @@ func ReadSavedModelFromRaw(raw durable.RawInspection) string {
 		var prev string
 		valid := true
 		for i := 1; i <= conv.Count; i++ {
-			doc, ok := raw.Document("gopi.conversation.message/" + strconv.Itoa(i))
+			doc, ok := raw.Document("dura.conversation.message/" + strconv.Itoa(i))
 			if !ok {
 				valid = false
 				break
@@ -697,7 +697,7 @@ type SessionSnapshot struct {
 }
 
 // InspectSnapshot reads committed state, live progress, and tool statistics from a
-// durable session database without acquiring the exclusive .gopi-owner.lock.
+// durable session database without acquiring the exclusive .dura-owner.lock.
 func InspectSnapshot(ctx context.Context, path string) (SessionSnapshot, error) {
 	var snap SessionSnapshot
 	err := durable.ReadSnapshotWithTasks(ctx, path, func(

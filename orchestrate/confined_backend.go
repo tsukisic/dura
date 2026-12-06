@@ -10,11 +10,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/codingtools"
-	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/filejournal"
-	"github.com/tsukisic/gopi/mcpclient"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/codingtools"
+	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/filejournal"
+	"github.com/tsukisic/dura/mcpclient"
 )
 
 // confinedSubagentBackend wraps RestrictedHostBackend to block access to SQLite
@@ -67,7 +67,7 @@ func isForbiddenSubagentPath(rel string) bool {
 			strings.HasSuffix(lower, ".db.wal") ||
 			strings.HasSuffix(lower, ".db.shm") ||
 			strings.HasSuffix(lower, ".db.journal") ||
-			strings.HasSuffix(lower, ".gopi-owner.lock") {
+			strings.HasSuffix(lower, ".dura-owner.lock") {
 			return true
 		}
 	}

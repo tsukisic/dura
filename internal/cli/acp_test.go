@@ -14,21 +14,20 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gopi/acp"
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/codingtools"
-	"github.com/tsukisic/gopi/orchestrate"
-	"github.com/tsukisic/gopi/provider"
+	"github.com/tsukisic/dura/acp"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/codingtools"
+	"github.com/tsukisic/dura/orchestrate"
+	"github.com/tsukisic/dura/provider"
 )
 
 func TestIsACPExecutableName(t *testing.T) {
 	cases := map[string]bool{
-		"dura-acp":                   true,
-		"/usr/local/bin/dura-acp":    true,
-		"gopi-acp":                   true,
-		"/opt/bin/DURA-ACP.EXE":      true,
-		"gopi":                       false,
-		"/Users/test/.local/bin/gopi": false,
+		"dura-acp":                    true,
+		"/usr/local/bin/dura-acp":     true,
+		"/opt/bin/DURA-ACP.EXE":       true,
+		"dura":                        false,
+		"/Users/test/.local/bin/dura": false,
 	}
 	for input, want := range cases {
 		if got := isACPExecutableName(input); got != want {
@@ -66,9 +65,9 @@ func TestACPCommandEndToEndDurableSession(t *testing.T) {
 	homeDir := t.TempDir()
 	workDir := t.TempDir()
 	t.Setenv("HOME", homeDir)
-	t.Setenv("GOPI_AGENT_DIR", filepath.Join(homeDir, ".gopi"))
+	t.Setenv("DURA_AGENT_DIR", filepath.Join(homeDir, ".dura"))
 
-	gopiHome := filepath.Join(homeDir, ".gopi")
+	gopiHome := filepath.Join(homeDir, ".dura")
 	if err := os.MkdirAll(gopiHome, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -358,9 +357,9 @@ func TestACPBackendTracePropagationAndHostInjectedMCP(t *testing.T) {
 	workDir := t.TempDir()
 	traceFile := filepath.Join(t.TempDir(), "acp-trace.jsonl")
 	t.Setenv("HOME", homeDir)
-	t.Setenv("GOPI_AGENT_DIR", filepath.Join(homeDir, ".gopi"))
+	t.Setenv("DURA_AGENT_DIR", filepath.Join(homeDir, ".dura"))
 
-	gopiHome := filepath.Join(homeDir, ".gopi")
+	gopiHome := filepath.Join(homeDir, ".dura")
 	if err := os.MkdirAll(gopiHome, 0o700); err != nil {
 		t.Fatal(err)
 	}

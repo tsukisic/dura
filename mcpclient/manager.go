@@ -8,7 +8,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/dura/agent"
 )
 
 // Diagnostic captures a structured non-fatal or startup issue for one MCP server.

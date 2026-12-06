@@ -1,6 +1,6 @@
 package transcript
 
-import "github.com/tsukisic/gopi/agent"
+import "github.com/tsukisic/dura/agent"
 
 // ErrContextOverflow can be returned by custom providers to enable recovery.
 var ErrContextOverflow = agent.ErrContextOverflow

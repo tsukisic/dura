@@ -357,7 +357,7 @@ func buildDockerRunArgs(
 		args = append(args, "-v", p+":"+dest+":ro")
 	}
 
-	// 1b. Workspace-internal OptionalDenyWrite (default .env/.gopi/.git/hooks):
+	// 1b. Workspace-internal OptionalDenyWrite (default .env/.dura/.git/hooks):
 	//     ro-bind when present, skip ONLY on ENOENT (never creating host placeholders).
 	for _, p := range optROPaths {
 		dest, err := containerDest(p)

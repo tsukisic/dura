@@ -11,7 +11,7 @@ reference/
 *.sqlite
 *.sqlite-shm
 *.sqlite-wal
-*.gopi-owner.lock
+*.dura-owner.lock
 
 # Build and test artifacts
 /gopi

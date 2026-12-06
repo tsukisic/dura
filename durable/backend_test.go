@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gopi/durable"
+	"github.com/tsukisic/dura/durable"
 )
 
 func TestRuntimeBackendConformance(t *testing.T) {

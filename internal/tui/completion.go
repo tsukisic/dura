@@ -5,7 +5,7 @@ import (
 	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
-	"github.com/tsukisic/gopi/internal/autocomplete"
+	"github.com/tsukisic/dura/internal/autocomplete"
 )
 
 type completion struct {

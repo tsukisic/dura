@@ -10,11 +10,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/provider"
-	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/transcript"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/provider"
+	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/transcript"
 )
 
 type compactionStream func(context.Context, agent.Request) (agent.Reply, error)
@@ -191,7 +191,7 @@ func TestCompactionRetryDeadlineAndUsageSurviveReopen(t *testing.T) {
 	}
 	var deadline time.Time
 	for _, node := range graph.Tasks {
-		if node.Kind == "gopi.conversation.compaction" && node.Status == durable.Sleeping && node.Phase == "retry" {
+		if node.Kind == "dura.conversation.compaction" && node.Status == durable.Sleeping && node.Phase == "retry" {
 			deadline = node.Until
 		}
 	}

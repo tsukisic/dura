@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/dura/agent"
 )
 
 func executeTool(t *testing.T, tool agent.Tool, input any) (string, error) {

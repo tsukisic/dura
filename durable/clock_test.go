@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gopi/durable"
+	"github.com/tsukisic/dura/durable"
 )
 
 type virtualTimer struct {

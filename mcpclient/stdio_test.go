@@ -18,7 +18,7 @@ import (
 
 // TestHelperStdioMCPProcess is invoked as a subprocess by stdio transport tests.
 func TestHelperStdioMCPProcess(t *testing.T) {
-	mode := os.Getenv("GOPI_TEST_STDIO_MCP")
+	mode := os.Getenv("DURA_TEST_STDIO_MCP")
 	if mode == "" {
 		return
 	}
@@ -145,7 +145,7 @@ func helperStdioConfig(t *testing.T, mode string) Config {
 		Transport:         "stdio",
 		Command:           os.Args[0],
 		Args:              []string{"-test.run=^TestHelperStdioMCPProcess$"},
-		Env:               map[string]string{"GOPI_TEST_STDIO_MCP": mode, "TEST_STDIO_ENV": "custom-ok", "MOCK_SECRET_TOKEN": "top-secret-env-val"},
+		Env:               map[string]string{"DURA_TEST_STDIO_MCP": mode, "TEST_STDIO_ENV": "custom-ok", "MOCK_SECRET_TOKEN": "top-secret-env-val"},
 		Trusted:           true,
 		ReadOnlyAllowlist: map[string]string{"echo": ""},
 	}

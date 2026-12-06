@@ -12,10 +12,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/durablesession"
-	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/transcript"
+	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/durablesession"
+	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/transcript"
 )
 
 // DetectEngine reads existing transcript content. A missing path returns the
@@ -225,7 +225,7 @@ func writeTranscriptWithMetadata(ctx context.Context, path, engine string, metad
 	if err != nil {
 		return err
 	}
-	dir, err := os.MkdirTemp(filepath.Dir(path), ".gopi-session-")
+	dir, err := os.MkdirTemp(filepath.Dir(path), ".dura-session-")
 	if err != nil {
 		return err
 	}

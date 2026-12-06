@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gopi/daemon"
-	"github.com/tsukisic/gopi/durablesession"
+	"github.com/tsukisic/dura/daemon"
+	"github.com/tsukisic/dura/durablesession"
 )
 
 // newFakeOpenAIHTTPServer creates a real local HTTP SSE OpenAI-completions

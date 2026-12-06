@@ -7,11 +7,11 @@ import (
 	"io"
 	"path/filepath"
 
-	"github.com/tsukisic/gopi/trace"
+	"github.com/tsukisic/dura/trace"
 )
 
 func traceCommand(args []string, out, stderr io.Writer) error {
-	fs := flag.NewFlagSet("gopi trace", flag.ContinueOnError)
+	fs := flag.NewFlagSet("dura trace", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var (
 		filePath   string

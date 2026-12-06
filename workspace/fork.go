@@ -3,8 +3,8 @@ package workspace
 import (
 	"context"
 
-	"github.com/tsukisic/gopi/durablesession"
-	"github.com/tsukisic/gopi/transcript"
+	"github.com/tsukisic/dura/durablesession"
+	"github.com/tsukisic/dura/transcript"
 )
 
 // CloneAt copies the ancestry of entryID into a new session file. An empty

@@ -6,7 +6,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/tsukisic/gopi/resources"
+	"github.com/tsukisic/dura/resources"
 )
 
 type resourceOptions struct {

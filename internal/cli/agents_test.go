@@ -11,12 +11,12 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/codingtools"
-	"github.com/tsukisic/gopi/orchestrate"
-	"github.com/tsukisic/gopi/resources"
-	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/workspace"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/codingtools"
+	"github.com/tsukisic/dura/orchestrate"
+	"github.com/tsukisic/dura/resources"
+	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/workspace"
 )
 
 type cliTestProvider func(context.Context, agent.Request, func(agent.Block) error) (agent.Reply, error)
@@ -109,7 +109,7 @@ func TestWorkspaceReopenAutoRegistersSubagentDriverAndCLIAgentsCommands(t *testi
 	}
 	<-promptDone
 
-	// Reopen via workspace.OpenWithOptions: gopi.subagent.run definition is automatically ready
+	// Reopen via workspace.OpenWithOptions: dura.subagent.run definition is automatically ready
 	// and Resume completes worker-1 without manual task registration!
 	childRunningPhase.Store(1)
 	mgr2 := orchestrate.NewTreeManager(orchestrate.TreeConfig{
@@ -177,7 +177,7 @@ func TestWorkspaceReopenAutoRegistersSubagentDriverAndCLIAgentsCommands(t *testi
 	}
 	defer outFile.Close()
 	var stderrBuf bytes.Buffer
-	if err := RunExecutable(ctx, "gopi", []string{"agents", "--session", dbPath}, os.Stdin, outFile, &stderrBuf); err != nil {
+	if err := RunExecutable(ctx, "dura", []string{"agents", "--session", dbPath}, os.Stdin, outFile, &stderrBuf); err != nil {
 		t.Fatalf("RunExecutable agents: %v (stderr=%s)", err, stderrBuf.String())
 	}
 	if _, err := outFile.Seek(0, 0); err != nil {

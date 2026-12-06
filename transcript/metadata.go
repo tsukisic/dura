@@ -12,7 +12,7 @@ type TranscriptMetadata struct {
 	Timestamp time.Time `json:"timestamp"`
 }
 
-const transcriptHeaderType = "gopi-session"
+const transcriptHeaderType = "dura-session"
 
 type transcriptHeader struct {
 	Type string `json:"type"`

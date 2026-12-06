@@ -6,7 +6,7 @@ import (
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
-	"github.com/tsukisic/gopi/provider"
+	"github.com/tsukisic/dura/provider"
 )
 
 const modelPickerRows = 6

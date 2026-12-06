@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/daemon"
-	"github.com/tsukisic/gopi/durablesession"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/daemon"
+	"github.com/tsukisic/dura/durablesession"
 )
 
 // E2E-4A: Queue + Outbox all 3 crash points:

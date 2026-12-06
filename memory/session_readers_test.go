@@ -11,7 +11,7 @@ import (
 )
 
 // These tests drive the four session readers on fixtures written into a
-// temporary directory: no test reads the real ~/.codex, ~/.pi or ~/.gopi, and no
+// temporary directory: no test reads the real ~/.codex, ~/.pi or ~/.dura, and no
 // test depends on which harnesses happen to be installed.
 
 // writeSessionFile writes one fixture file under root and returns its path.
@@ -655,7 +655,7 @@ func TestSessionSourceRootsDefaults(t *testing.T) {
 	for _, want := range []string{
 		filepath.Join(home, ".codex", "sessions"),
 		filepath.Join(home, ".pi", "agent", "sessions"),
-		filepath.Join(home, ".gopi", "sessions"),
+		filepath.Join(home, ".dura", "sessions"),
 		filepath.Join(home, ".claude", "projects"),
 	} {
 		if !containsPath(roots.Codex, want) && !containsPath(roots.Pi, want) &&

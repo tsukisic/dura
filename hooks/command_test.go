@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tsukisic/gopi/durablesession"
-	"github.com/tsukisic/gopi/trace"
+	"github.com/tsukisic/dura/durablesession"
+	"github.com/tsukisic/dura/trace"
 )
 
 func TestParseConfigAliasesAndValidation(t *testing.T) {

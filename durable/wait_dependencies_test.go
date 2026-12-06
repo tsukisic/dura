@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gopi/durable"
+	"github.com/tsukisic/dura/durable"
 )
 
 func submitDependencyTask(t *testing.T, ctx context.Context, r *durable.Runtime, kind string) durable.TaskID {

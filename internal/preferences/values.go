@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"github.com/tsukisic/gopi/sdk"
+	"github.com/tsukisic/dura/sdk"
 )
 
 const (

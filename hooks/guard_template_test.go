@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/tsukisic/gopi/durablesession"
+	"github.com/tsukisic/dura/durablesession"
 )
 
 func TestGuardDestructiveBashTemplate(t *testing.T) {

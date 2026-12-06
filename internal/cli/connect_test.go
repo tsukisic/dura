@@ -16,19 +16,19 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/provider"
-	"github.com/tsukisic/gopi/resources"
-	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/workspace"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/provider"
+	"github.com/tsukisic/dura/resources"
+	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/workspace"
 )
 
 func connectTestHome(t *testing.T) string {
 	t.Helper()
 	t.Chdir(t.TempDir())
 	home := t.TempDir()
-	t.Setenv("GOPI_HOME", home)
-	for _, key := range []string{"GOPI_MODEL", "GOPI_API", "GOPI_BASE_URL", "GOPI_API_KEY", "GOPI_OFFLINE", "OPENAI_API_KEY", "DEEPSEEK_API_KEY"} {
+	t.Setenv("DURA_HOME", home)
+	for _, key := range []string{"DURA_MODEL", "DURA_API", "DURA_BASE_URL", "DURA_API_KEY", "DURA_OFFLINE", "OPENAI_API_KEY", "DEEPSEEK_API_KEY"} {
 		t.Setenv(key, "")
 	}
 	return home
@@ -62,7 +62,7 @@ func endpointTestReply(w http.ResponseWriter, text string) {
 
 func TestConnectRoutesAndOfflineCatalog(t *testing.T) {
 	home := connectTestHome(t)
-	t.Setenv("GOPI_TEST_ENDPOINT_KEY", "scoped-key")
+	t.Setenv("DURA_TEST_ENDPOINT_KEY", "scoped-key")
 	var discoveryCalls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if got := r.Header.Get("Authorization"); got != "Bearer scoped-key" {
@@ -104,7 +104,7 @@ func TestConnectRoutesAndOfflineCatalog(t *testing.T) {
 			"gateway": map[string]any{"modelOverrides": map[string]any{"deepseek/org/model": map[string]any{"contextWindow": 240000}}},
 		},
 	})
-	if out, stderr, err := runConnectTestCLI(t, ctx, "connect", server.URL+"/v1/models", "--api-key-env", "GOPI_TEST_ENDPOINT_KEY"); err != nil || !strings.Contains(out, "discovered 2 models") {
+	if out, stderr, err := runConnectTestCLI(t, ctx, "connect", server.URL+"/v1/models", "--api-key-env", "DURA_TEST_ENDPOINT_KEY"); err != nil || !strings.Contains(out, "discovered 2 models") {
 		t.Fatalf("connect stdout=%q stderr=%q err=%v", out, stderr, err)
 	}
 	registry, discoveryErr, err := provider.LoadDiscoveredRegistry(ctx, modelsPath)
@@ -208,7 +208,7 @@ func TestExplicitModelRoutesWithoutDiscovery(t *testing.T) {
 
 func TestEndpointCredentialsStayWithConnectedURL(t *testing.T) {
 	home := connectTestHome(t)
-	t.Setenv("GOPI_TEST_ENDPOINT_KEY", "original-key")
+	t.Setenv("DURA_TEST_ENDPOINT_KEY", "original-key")
 	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/models" || r.Header.Get("Authorization") != "Bearer original-key" {
 			t.Error("discovery request did not use the profile credential")
@@ -224,7 +224,7 @@ func TestEndpointCredentialsStayWithConnectedURL(t *testing.T) {
 	}))
 	defer overlay.Close()
 	ctx := t.Context()
-	if _, _, err := runConnectTestCLI(t, ctx, "connect", endpoint.URL, "--api-key-env", "GOPI_TEST_ENDPOINT_KEY"); err != nil {
+	if _, _, err := runConnectTestCLI(t, ctx, "connect", endpoint.URL, "--api-key-env", "DURA_TEST_ENDPOINT_KEY"); err != nil {
 		t.Fatal(err)
 	}
 	path := provider.ModelConfigPath(home)
@@ -260,7 +260,7 @@ func TestEndpointCredentialsStayWithConnectedURL(t *testing.T) {
 
 func TestConnectDoesNotFollowDiscoveryRedirect(t *testing.T) {
 	connectTestHome(t)
-	t.Setenv("GOPI_TEST_ENDPOINT_KEY", "discovery-key")
+	t.Setenv("DURA_TEST_ENDPOINT_KEY", "discovery-key")
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Error("discovery followed a redirect")
 		fmt.Fprint(w, `{"data":[{"id":"redirected"}]}`)
@@ -273,19 +273,19 @@ func TestConnectDoesNotFollowDiscoveryRedirect(t *testing.T) {
 		http.Redirect(w, r, target.URL+"/v1/models", http.StatusTemporaryRedirect)
 	}))
 	defer endpoint.Close()
-	_, _, err := runConnectTestCLI(t, t.Context(), "connect", endpoint.URL, "--api-key-env", "GOPI_TEST_ENDPOINT_KEY")
+	_, _, err := runConnectTestCLI(t, t.Context(), "connect", endpoint.URL, "--api-key-env", "DURA_TEST_ENDPOINT_KEY")
 	if err == nil || !strings.Contains(err.Error(), "HTTP 307") {
 		t.Fatalf("discovery redirect returned %v", err)
 	}
 }
 
 func TestModelRoutesReadAPIKeysAndRedactErrors(t *testing.T) {
-	t.Setenv("GOPI_API_KEY", "")
+	t.Setenv("DURA_API_KEY", "")
 	t.Setenv("OPENAI_API_KEY", "fixture-default")
 	ctx := context.Background()
 	home, cwd := t.TempDir(), t.TempDir()
 	const gatewayKey = "fixture-gateway"
-	t.Setenv("GOPI_TEST_ENDPOINT_KEY", gatewayKey)
+	t.Setenv("DURA_TEST_ENDPOINT_KEY", gatewayKey)
 	requests := make(chan string, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests <- r.Header.Get("Authorization")
@@ -302,7 +302,7 @@ func TestModelRoutesReadAPIKeysAndRedactErrors(t *testing.T) {
 	}))
 	defer server.Close()
 
-	config := fmt.Sprintf(`{"providers":{"gateway":{"api":"openai-completions","baseUrl":%q,"apiKeyEnv":"GOPI_TEST_ENDPOINT_KEY","models":[{"id":"registered"}]}}}`, server.URL+"/v1")
+	config := fmt.Sprintf(`{"providers":{"gateway":{"api":"openai-completions","baseUrl":%q,"apiKeyEnv":"DURA_TEST_ENDPOINT_KEY","models":[{"id":"registered"}]}}}`, server.URL+"/v1")
 	if err := os.WriteFile(provider.ModelConfigPath(home), []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -333,7 +333,7 @@ func TestModelRoutesReadAPIKeysAndRedactErrors(t *testing.T) {
 	stream(options{model: "gateway/registered"}, "Bearer "+gatewayKey)
 	local := options{offline: true, model: "plain", endpoint: server.URL + "/v1", api: string(provider.OpenAIChatCompletions)}
 	stream(local, "")
-	t.Setenv("GOPI_API_KEY", gatewayKey)
+	t.Setenv("DURA_API_KEY", gatewayKey)
 	parsed, err := parseOptions(nil, io.Discard)
 	if err != nil {
 		t.Fatal(err)

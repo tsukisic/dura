@@ -7,9 +7,9 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/sdk"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/sdk"
 )
 
 func (a *compactionAttempt) Stream(ctx context.Context, req agent.Request, emit func(agent.Block) error) (agent.Reply, error) {

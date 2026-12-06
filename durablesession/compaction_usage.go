@@ -5,11 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/durable"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/durable"
 )
 
-var compactionUsageDocument = durable.DocumentDefinition{Key: "gopi.conversation.compaction.usage", Version: 1}
+var compactionUsageDocument = durable.DocumentDefinition{Key: "dura.conversation.compaction.usage", Version: 1}
 
 // CompactionUsage returns committed summarization usage by configured model.
 // It includes attempts that fail, retry, or produce a stale summary.

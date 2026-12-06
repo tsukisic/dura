@@ -6,16 +6,16 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tsukisic/gopi/resources"
+	"github.com/tsukisic/dura/resources"
 )
 
 func TestLoadHooksConfigProjectTrustGate(t *testing.T) {
 	home := t.TempDir()
 	projectDir := t.TempDir()
 
-	// Write a project-level external command hook in <cwd>/.gopi/settings.json.
+	// Write a project-level external command hook in <cwd>/.dura/settings.json.
 	markerFile := filepath.Join(projectDir, "pwned.txt")
-	projSettingsDir := filepath.Join(projectDir, ".gopi")
+	projSettingsDir := filepath.Join(projectDir, ".dura")
 	if err := os.MkdirAll(projSettingsDir, 0o700); err != nil {
 		t.Fatal(err)
 	}

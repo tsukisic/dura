@@ -12,14 +12,14 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tsukisic/gopi/daemon"
-	"github.com/tsukisic/gopi/internal/policy"
-	"github.com/tsukisic/gopi/memory"
+	"github.com/tsukisic/dura/daemon"
+	"github.com/tsukisic/dura/internal/policy"
+	"github.com/tsukisic/dura/memory"
 )
 
 func isDaemonExecutableName(execName string) bool {
 	base := strings.TrimSuffix(strings.ToLower(filepath.Base(strings.TrimSpace(execName))), ".exe")
-	return base == "durad" || base == "gopi-daemon"
+	return base == "durad"
 }
 
 func daemonCommand(ctx context.Context, args []string, out io.Writer, stderr io.Writer) error {
@@ -79,18 +79,18 @@ func daemonRunCommand(ctx context.Context, args []string, out, stderr io.Writer)
 	)
 	fs.StringVar(&dataDir, "data-dir", "", "Dura data directory (default DURA_DATA_DIR or user config dir)")
 	fs.StringVar(&memoryDir, "memory-dir", "", "Markdown memory directory override")
-	fs.StringVar(&homeDir, "home", "", "Dura/GoPi home directory override")
+	fs.StringVar(&homeDir, "home", "", "Dura home directory override")
 	fs.StringVar(&sessionDir, "session-dir", "", "sessions directory override")
 	fs.StringVar(&sandboxMode, "sandbox", "", "default ACP sandbox mode (workspace-write, read-only, danger-full-access)")
 	fs.StringVar(&sandboxBackend, "sandbox-backend", "", "default sandbox backend (os, docker)")
 	fs.BoolVar(&networkAccess, "network-access", false, "allow network access inside workspace-write sandbox")
 	fs.BoolVar(&subagents, "subagents", false, "override default subagents enabled state")
 	fs.StringVar(&execMode, "exec-mode", "", "legacy ACP execution mode (host, readonly, sandbox, container)")
-	fs.StringVar(&sandboxImage, "sandbox-image", os.Getenv("GOPI_SANDBOX_IMAGE"), "Docker image for docker/container sandbox")
-	fs.StringVar(&model, "model", os.Getenv("GOPI_MODEL"), "default model selector")
-	fs.StringVar(&api, "api", os.Getenv("GOPI_API"), "provider API (openai-completions or openai-responses)")
-	fs.StringVar(&baseURL, "base-url", os.Getenv("GOPI_BASE_URL"), "provider base URL")
-	fs.StringVar(&apiKey, "api-key", os.Getenv("GOPI_API_KEY"), "provider API key")
+	fs.StringVar(&sandboxImage, "sandbox-image", os.Getenv("DURA_SANDBOX_IMAGE"), "Docker image for docker/container sandbox")
+	fs.StringVar(&model, "model", os.Getenv("DURA_MODEL"), "default model selector")
+	fs.StringVar(&api, "api", os.Getenv("DURA_API"), "provider API (openai-completions or openai-responses)")
+	fs.StringVar(&baseURL, "base-url", os.Getenv("DURA_BASE_URL"), "provider base URL")
+	fs.StringVar(&apiKey, "api-key", os.Getenv("DURA_API_KEY"), "provider API key")
 	fs.DurationVar(&tick, "tick", time.Second, "supervisor/scheduler/outbox tick interval")
 	fs.BoolVar(&version, "version", false, "print build version and exit")
 	if err := fs.Parse(args); err != nil {
@@ -109,7 +109,7 @@ func daemonRunCommand(ctx context.Context, args []string, out, stderr io.Writer)
 		}
 	})
 	if version {
-		_, err := fmt.Fprintln(out, "durad", gopiBuildVersion())
+		_, err := fmt.Fprintln(out, "durad", duraBuildVersion())
 		return err
 	}
 	if strings.TrimSpace(sandboxMode) != "" && strings.TrimSpace(execMode) != "" {

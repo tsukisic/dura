@@ -10,8 +10,8 @@ import (
 	"unicode"
 
 	tea "charm.land/bubbletea/v2"
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/sdk"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/sdk"
 )
 
 func (m *model) key(msg tea.KeyPressMsg) tea.Cmd {

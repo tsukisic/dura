@@ -14,12 +14,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/provider"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/provider"
 )
 
 func TestRegistryRoutingAndThinking(t *testing.T) {
-	t.Setenv("GOPI_REGISTRY_TEST_KEY", "model-key")
+	t.Setenv("DURA_REGISTRY_TEST_KEY", "model-key")
 	requests := make(chan string, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/chat/completions" || r.Header.Get("Authorization") != "Bearer model-key" {
@@ -34,7 +34,7 @@ func TestRegistryRoutingAndThinking(t *testing.T) {
 	}))
 	defer server.Close()
 	path := filepath.Join(t.TempDir(), "models.json")
-	content := fmt.Sprintf(`{"aliases":{"local":"test/org/model:latest:high"},"providers":{"test":{"api":"openai-completions","baseUrl":%q,"apiKeyEnv":"GOPI_REGISTRY_TEST_KEY","models":[{"id":"org/model:latest","reasoning":true,"thinkingLevelMap":{"high":"custom-high"}}]}}}`, server.URL+"/v1")
+	content := fmt.Sprintf(`{"aliases":{"local":"test/org/model:latest:high"},"providers":{"test":{"api":"openai-completions","baseUrl":%q,"apiKeyEnv":"DURA_REGISTRY_TEST_KEY","models":[{"id":"org/model:latest","reasoning":true,"thinkingLevelMap":{"high":"custom-high"}}]}}}`, server.URL+"/v1")
 	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -107,8 +107,8 @@ func TestModelRouteVersionIgnoresCredentialsAndHTTPClient(t *testing.T) {
 		}
 		return registry
 	}
-	t.Setenv("GOPI_VERSION_KEY", "key-from-env")
-	endpoint := load(`{"endpoints":{"local":{"baseUrl":"https://example.net/v1","apiKeyEnv":"GOPI_VERSION_KEY"}}}`)
+	t.Setenv("DURA_VERSION_KEY", "key-from-env")
+	endpoint := load(`{"endpoints":{"local":{"baseUrl":"https://example.net/v1","apiKeyEnv":"DURA_VERSION_KEY"}}}`)
 	explicit := load(`{"providers":{"local":{"baseUrl":"https://example.net/v1","api":"openai-responses","apiKey":"literal-key"}}}`)
 	selector := "local/same:off"
 	left, err := endpoint.Resolve(selector)

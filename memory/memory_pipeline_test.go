@@ -213,7 +213,7 @@ func TestPrioritizeStage1BodiesKeepsUserAndErrorsFirst(t *testing.T) {
 func TestSessionScanFallsBackToHookWindowScope(t *testing.T) {
 	engine, store, _ := sessionEngine(t)
 	if _, err := store.db.Exec(`INSERT INTO hook_windows (session_id, scope, tool_count, error_count, updated_at)
-		VALUES ('sess-ag-1', 'project:github.com/tsukisic/gopi', 5, 0, '2026-11-27T10:00:00Z')`); err != nil {
+		VALUES ('sess-ag-1', 'project:github.com/tsukisic/dura', 5, 0, '2026-11-27T10:00:00Z')`); err != nil {
 		t.Fatal(err)
 	}
 	brain := filepath.Join(t.TempDir(), "brain")
@@ -238,8 +238,8 @@ func TestSessionScanFallsBackToHookWindowScope(t *testing.T) {
 	if err := store.db.QueryRow(`SELECT scope FROM events WHERE session_id = 'sess-ag-1' LIMIT 1`).Scan(&scope); err != nil {
 		t.Fatal(err)
 	}
-	if scope != "project:github.com/tsukisic/gopi" {
-		t.Fatalf("scope=%q want project:github.com/tsukisic/gopi", scope)
+	if scope != "project:github.com/tsukisic/dura" {
+		t.Fatalf("scope=%q want project:github.com/tsukisic/dura", scope)
 	}
 }
 
@@ -324,7 +324,7 @@ func TestStage2TruncatedReplyDoesNotOverwriteSummaryOrWatermark(t *testing.T) {
 
 func TestStage1LessonSupersedesExistingIntoRevisionChain(t *testing.T) {
 	engine, store, _ := sessionEngine(t)
-	scope := "project:github.com/tsukisic/gopi"
+	scope := "project:github.com/tsukisic/dura"
 	// Existing v1 pitfall already in SQLite.
 	seedMemory(t, store, "m_edit_chain", []seedRevision{
 		{id: "r_v1", scope: scope, title: "edit 无法重放", status: "active",

@@ -13,13 +13,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/durablesession"
-	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/sdk/durabletool"
-	"github.com/tsukisic/gopi/transcript"
-	"github.com/tsukisic/gopi/workspace"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/durablesession"
+	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/sdk/durabletool"
+	"github.com/tsukisic/dura/transcript"
+	"github.com/tsukisic/dura/workspace"
 )
 
 func durableReply(names ...string) agent.Reply {
@@ -90,12 +90,12 @@ func parkCrashConfig(dir string, safe, crash bool, model agent.Provider) sdk.Con
 }
 
 func TestDurableToolParkProcess(t *testing.T) {
-	if mode := os.Getenv("GOPI_DURABLE_TOOL_CHILD"); mode != "" {
-		dir := os.Getenv("GOPI_DURABLE_TOOL_DIR")
+	if mode := os.Getenv("DURA_DURABLE_TOOL_CHILD"); mode != "" {
+		dir := os.Getenv("DURA_DURABLE_TOOL_DIR")
 		model := &scriptedProvider{handler: func(agent.Request) (agent.Reply, []agent.Block) {
 			return durableReply("park", "ordinary"), nil
 		}}
-		cfg := parkCrashConfig(dir, os.Getenv("GOPI_DURABLE_TOOL_SAFE") == "true", mode == "wake", model)
+		cfg := parkCrashConfig(dir, os.Getenv("DURA_DURABLE_TOOL_SAFE") == "true", mode == "wake", model)
 		s, err := durablesession.Open(t.Context(), filepath.Join(dir, "session.sqlite"), cfg)
 		if err != nil {
 			t.Fatal(err)
@@ -195,7 +195,7 @@ func TestDurableToolParkProcess(t *testing.T) {
 func runAndKillToolChild(t *testing.T, ctx context.Context, dir string, safe bool, mode, marker string) {
 	t.Helper()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestDurableToolParkProcess$")
-	cmd.Env = append(os.Environ(), "GOPI_DURABLE_TOOL_CHILD="+mode, "GOPI_DURABLE_TOOL_DIR="+dir, fmt.Sprintf("GOPI_DURABLE_TOOL_SAFE=%t", safe))
+	cmd.Env = append(os.Environ(), "DURA_DURABLE_TOOL_CHILD="+mode, "DURA_DURABLE_TOOL_DIR="+dir, fmt.Sprintf("DURA_DURABLE_TOOL_SAFE=%t", safe))
 	reader, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)

@@ -5,10 +5,10 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/transcript"
-	"github.com/tsukisic/gopi/workspace"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/transcript"
+	"github.com/tsukisic/dura/workspace"
 )
 
 func TestHistoricalModelSelection(t *testing.T) {

@@ -9,8 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/tsukisic/gopi/hooks"
-	"github.com/tsukisic/gopi/resources"
+	"github.com/tsukisic/dura/hooks"
+	"github.com/tsukisic/dura/resources"
 )
 
 // loadHooksConfig collects external command hook definitions across user settings,
@@ -25,7 +25,7 @@ func loadHooksConfig(res *resources.Resources, opts options) (hooks.Config, []ho
 		cwd = res.CWD
 	}
 
-	// 1. User-global settings (~/.gopi/settings.json): always allowed.
+	// 1. User-global settings (~/.dura/settings.json): always allowed.
 	if raw, ok := userHooksRaw(res); ok {
 		parsed, err := hooks.ParseConfig(raw)
 		if err != nil {
@@ -35,7 +35,7 @@ func loadHooksConfig(res *resources.Resources, opts options) (hooks.Config, []ho
 		}
 	}
 
-	// 2. Project-level settings (<cwd>/.gopi/settings.json): strictly trust-gated.
+	// 2. Project-level settings (<cwd>/.dura/settings.json): strictly trust-gated.
 	if res != nil {
 		if res.Trusted {
 			if raw, ok := res.ProjectSettingValue("hooks"); ok {

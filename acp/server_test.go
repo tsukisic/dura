@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gopi/acp"
-	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/dura/acp"
+	"github.com/tsukisic/dura/agent"
 )
 
 type fakeSession struct {

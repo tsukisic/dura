@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 
-	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/sdk"
+	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/sdk"
 )
 
 const selectionID uint64 = 1

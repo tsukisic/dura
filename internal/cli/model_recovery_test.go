@@ -15,19 +15,19 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/durablesession"
-	"github.com/tsukisic/gopi/provider"
-	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/transcript"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/durablesession"
+	"github.com/tsukisic/dura/provider"
+	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/transcript"
 )
 
 func TestDurableReopenChecksModelRoute(t *testing.T) {
 	for _, change := range []string{"endpoint", "credential"} {
 		t.Run(change, func(t *testing.T) {
 			home := connectTestHome(t)
-			const keyEnv = "GOPI_RECOVERY_KEY"
+			const keyEnv = "DURA_RECOVERY_KEY"
 			t.Setenv(keyEnv, "original")
 			first := make(chan struct{})
 			var attempts, wrongEndpoint atomic.Int32
@@ -100,8 +100,8 @@ func TestDurableReopenChecksModelRoute(t *testing.T) {
 
 func TestEndpointSelectorsSurviveReopenAndFork(t *testing.T) {
 	home := connectTestHome(t)
-	t.Setenv("GOPI_FIRST_KEY", "first-key")
-	t.Setenv("GOPI_SECOND_KEY", "second-key")
+	t.Setenv("DURA_FIRST_KEY", "first-key")
+	t.Setenv("DURA_SECOND_KEY", "second-key")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var request struct{ Model string }
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.Model != "same" {
@@ -126,8 +126,8 @@ func TestEndpointSelectorsSurviveReopenAndFork(t *testing.T) {
 	defer server.Close()
 
 	endpoints := map[string]provider.EndpointProfile{
-		"first":  {BaseURL: server.URL + "/responses/v1", APIKeyEnv: "GOPI_FIRST_KEY"},
-		"second": {BaseURL: server.URL + "/chat/v1", API: provider.OpenAIChatCompletions, APIKeyEnv: "GOPI_SECOND_KEY"},
+		"first":  {BaseURL: server.URL + "/responses/v1", APIKeyEnv: "DURA_FIRST_KEY"},
+		"second": {BaseURL: server.URL + "/chat/v1", API: provider.OpenAIChatCompletions, APIKeyEnv: "DURA_SECOND_KEY"},
 	}
 	configure := func() {
 		t.Helper()
@@ -173,7 +173,7 @@ func TestDurableCompactionRecoveryChecksRegistryRoute(t *testing.T) {
 				ctx, stop := context.WithTimeout(t.Context(), 10*time.Second)
 				defer stop()
 				home := connectTestHome(t)
-				const keyEnv = "GOPI_COMPACTION_RECOVERY_KEY"
+				const keyEnv = "DURA_COMPACTION_RECOVERY_KEY"
 				t.Setenv(keyEnv, "original")
 				started := make(chan struct{})
 				var original, replacement atomic.Int32
@@ -326,7 +326,7 @@ func savedCompactionTask(t *testing.T, ctx context.Context, path string) durable
 		t.Fatal(err)
 	}
 	for id, node := range graph.Tasks {
-		if node.Kind == "gopi.conversation.compaction" {
+		if node.Kind == "dura.conversation.compaction" {
 			return id
 		}
 	}

@@ -11,11 +11,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/durablesession"
-	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/transcript"
-	"github.com/tsukisic/gopi/workspace"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/durablesession"
+	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/transcript"
+	"github.com/tsukisic/dura/workspace"
 )
 
 func TestExportSavedNativeJSONL(t *testing.T) {
@@ -127,7 +127,7 @@ func TestExportSavedSQLiteLeavesPendingPromptSuspended(t *testing.T) {
 
 func runSavedExport(t *testing.T, path, destination string) []byte {
 	t.Helper()
-	t.Setenv("GOPI_HOME", t.TempDir())
+	t.Setenv("DURA_HOME", t.TempDir())
 	stdout, err := os.CreateTemp(t.TempDir(), "stdout-*")
 	if err != nil {
 		t.Fatal(err)

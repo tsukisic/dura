@@ -10,7 +10,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/dura/agent"
 )
 
 func mockHTTPMCPServer(t *testing.T, name, instructions string, tools []ToolDefinition, deleted *atomic.Int64) *httptest.Server {

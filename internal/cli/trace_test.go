@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tsukisic/gopi/trace"
+	"github.com/tsukisic/dura/trace"
 )
 
 func TestTraceCommandFilteringAndRendering(t *testing.T) {

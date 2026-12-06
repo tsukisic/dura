@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/dura/agent"
 )
 
 func TestClientHandshakePaginationCallsAndSafety(t *testing.T) {
@@ -201,8 +201,8 @@ func TestReadOnlyAnnotationAndSameOriginProbe(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
-		if r.Header.Get("X-Client") != "gopi" {
-			t.Errorf("expected X-Client=gopi, got %q", r.Header.Get("X-Client"))
+		if r.Header.Get("X-Client") != "dura" {
+			t.Errorf("expected X-Client=dura, got %q", r.Header.Get("X-Client"))
 		}
 		var req struct {
 			ID     *int64 `json:"id"`

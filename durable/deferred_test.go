@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gopi/durable"
+	"github.com/tsukisic/dura/durable"
 )
 
 var progressDocument = durable.DocumentDefinition{
@@ -201,7 +201,7 @@ func TestDeferredSQLitePersistenceBoundaries(t *testing.T) {
 			defer cancel()
 			file := filepath.Join(t.TempDir(), "deferred.sqlite")
 			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestDeferredSQLiteProcess$")
-			cmd.Env = append(os.Environ(), "GOPI_DEFERRED_CRASH_FILE="+file, "GOPI_DEFERRED_CRASH_MODE="+mode)
+			cmd.Env = append(os.Environ(), "DURA_DEFERRED_CRASH_FILE="+file, "DURA_DEFERRED_CRASH_MODE="+mode)
 			output, err := cmd.CombinedOutput()
 			var exit *exec.ExitError
 			if !errors.As(err, &exit) || exit.ExitCode() != crashExit {
@@ -228,7 +228,7 @@ func TestDeferredSQLitePersistenceBoundaries(t *testing.T) {
 }
 
 func TestDeferredSQLiteProcess(t *testing.T) {
-	file := os.Getenv("GOPI_DEFERRED_CRASH_FILE")
+	file := os.Getenv("DURA_DEFERRED_CRASH_FILE")
 	if file == "" {
 		t.Skip("crash subprocess helper")
 	}
@@ -239,7 +239,7 @@ func TestDeferredSQLiteProcess(t *testing.T) {
 	putCommitDocument(t, r, progressDocument, "initial", durable.CommitOptions{})
 	putCommitDocument(t, r, progressDocument, "live", durable.CommitOptions{Persistence: durable.PersistDeferred})
 	requireCommitDocument(t, r, progressDocument, `"live"`, 1, true)
-	switch os.Getenv("GOPI_DEFERRED_CRASH_MODE") {
+	switch os.Getenv("DURA_DEFERRED_CRASH_MODE") {
 	case "flush":
 		err = r.FlushDeferred(t.Context())
 	case "close":

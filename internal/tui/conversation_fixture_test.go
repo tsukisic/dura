@@ -2,7 +2,7 @@ package tui
 
 import (
 	"context"
-	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/dura/agent"
 )
 
 type idleConversation struct{}

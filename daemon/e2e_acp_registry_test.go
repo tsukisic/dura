@@ -10,10 +10,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/daemon"
-	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/memory"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/daemon"
+	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/memory"
 )
 
 // E2E-5A: Dual-client same sessionID pre-mutation arbitration, single-driver

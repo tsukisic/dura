@@ -19,10 +19,10 @@ import (
 // TestDockerHelperProcess acts as a deterministic fake `docker` CLI binary
 // invoked via DockerRunnerOptions.ExecCmd.
 func TestDockerHelperProcess(t *testing.T) {
-	if os.Getenv("GOPI_FAKE_DOCKER_HELPER") != "1" {
+	if os.Getenv("DURA_FAKE_DOCKER_HELPER") != "1" {
 		return
 	}
-	stateDir := os.Getenv("GOPI_FAKE_DOCKER_STATE")
+	stateDir := os.Getenv("DURA_FAKE_DOCKER_STATE")
 	args := os.Args
 	sep := slices.Index(args, "--")
 	if sep < 0 || sep+1 >= len(args) {
@@ -45,7 +45,7 @@ func TestDockerHelperProcess(t *testing.T) {
 	case "image":
 		// docker image inspect --format {{.Id}} <image>
 		if len(dockerArgs) >= 5 && dockerArgs[1] == "inspect" {
-			digest := os.Getenv("GOPI_FAKE_DOCKER_DIGEST")
+			digest := os.Getenv("DURA_FAKE_DOCKER_DIGEST")
 			if digest == "" {
 				digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 			}
@@ -67,7 +67,7 @@ func TestDockerHelperProcess(t *testing.T) {
 	case "exec":
 		// Case 1: post-return descendant reap call: docker exec <cid> /bin/sh -c <reapScript>
 		if len(dockerArgs) >= 5 && dockerArgs[2] == "/bin/sh" && dockerArgs[3] == "-c" {
-			if os.Getenv("GOPI_FAKE_DOCKER_REAP_FAIL") == "1" {
+			if os.Getenv("DURA_FAKE_DOCKER_REAP_FAIL") == "1" {
 				fmt.Fprintln(os.Stderr, "simulated reap failure")
 				os.Exit(1)
 			}
@@ -76,7 +76,7 @@ func TestDockerHelperProcess(t *testing.T) {
 		}
 		// Case 2: normal command: docker exec -w <containerCWD> <cid> /bin/bash -c <command>
 		if len(dockerArgs) >= 7 && dockerArgs[1] == "-w" && dockerArgs[4] == "/bin/bash" {
-			hostRoot := os.Getenv("GOPI_FAKE_DOCKER_HOST_ROOT")
+			hostRoot := os.Getenv("DURA_FAKE_DOCKER_HOST_ROOT")
 			containerCWD := dockerArgs[2]
 			command := dockerArgs[6]
 			workDir := hostRoot
@@ -150,10 +150,10 @@ func fakeDockerExecFn(t *testing.T, stateDir, hostRoot, digest string, extraEnv 
 		cmdArgs := append([]string{"-test.run=^TestDockerHelperProcess$", "--"}, args...)
 		cmd := exec.Command(exe, cmdArgs...)
 		env := append(os.Environ(),
-			"GOPI_FAKE_DOCKER_HELPER=1",
-			"GOPI_FAKE_DOCKER_STATE="+stateDir,
-			"GOPI_FAKE_DOCKER_HOST_ROOT="+hostRoot,
-			"GOPI_FAKE_DOCKER_DIGEST="+digest,
+			"DURA_FAKE_DOCKER_HELPER=1",
+			"DURA_FAKE_DOCKER_STATE="+stateDir,
+			"DURA_FAKE_DOCKER_HOST_ROOT="+hostRoot,
+			"DURA_FAKE_DOCKER_DIGEST="+digest,
 		)
 		env = append(env, extraEnv...)
 		cmd.Env = env
@@ -223,7 +223,7 @@ func TestDockerSandboxScenarioAAndFullLifecycle(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(canonRoot, ".git", "hooks"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(canonRoot, ".gopi"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(canonRoot, ".dura"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(canonRoot, ".env"), []byte("K=V\n"), 0o644); err != nil {
@@ -244,7 +244,7 @@ func TestDockerSandboxScenarioAAndFullLifecycle(t *testing.T) {
 	policyB := SandboxPolicy{
 		Root:                   canonRoot,
 		WritableRoots:          []string{canonRoot, os.TempDir()},
-		DenyWrite:              []string{filepath.Join(canonRoot, ".env"), filepath.Join(canonRoot, ".gopi"), filepath.Join(canonRoot, ".git", "hooks")},
+		DenyWrite:              []string{filepath.Join(canonRoot, ".env"), filepath.Join(canonRoot, ".dura"), filepath.Join(canonRoot, ".git", "hooks")},
 		ProtectedPaths:         []string{protDir, protFile},
 		AllowNetwork:           false,
 		StrictMissingDenyWrite: true,
@@ -476,7 +476,7 @@ func TestDockerWorkspaceWriteEmptyRepoAndReadableRoots(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Fresh empty repo (missing .env, .gopi, .git/hooks) succeeds under WorkspaceWriteSandboxPolicy
+	// 1. Fresh empty repo (missing .env, .dura, .git/hooks) succeeds under WorkspaceWriteSandboxPolicy
 	//    without creating host files, and mounts ReadableRoots read-only.
 	policy := WorkspaceWriteSandboxPolicy(canonRepo, true, []string{canonExtra})
 	policy.DockerImageRef = "sha256:deadbeef"
@@ -495,7 +495,7 @@ func TestDockerWorkspaceWriteEmptyRepoAndReadableRoots(t *testing.T) {
 	if !strings.Contains(joined, "-v "+canonExtra+":"+canonExtra+":ro") {
 		t.Fatalf("expected -v %s:%s:ro for ReadableRoots, got: %s", canonExtra, canonExtra, joined)
 	}
-	for _, rel := range []string{".env", ".gopi", filepath.Join(".git", "hooks")} {
+	for _, rel := range []string{".env", ".dura", filepath.Join(".git", "hooks")} {
 		if _, statErr := os.Lstat(filepath.Join(canonRepo, rel)); !errors.Is(statErr, os.ErrNotExist) {
 			t.Fatalf("Docker build args must never create host placeholder %q, statErr=%v", rel, statErr)
 		}

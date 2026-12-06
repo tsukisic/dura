@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gopi/durable"
+	"github.com/tsukisic/dura/durable"
 )
 
 func TestDatabaseExclusiveAcrossProcesses(t *testing.T) {
@@ -19,7 +19,7 @@ func TestDatabaseExclusiveAcrossProcesses(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "state.sqlite")
 	command := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestDatabaseLockProcess$")
-	command.Env = append(os.Environ(), "GOPI_LOCK_DATABASE="+path)
+	command.Env = append(os.Environ(), "DURA_LOCK_DATABASE="+path)
 	command.Stderr = os.Stderr
 	stdout, err := command.StdoutPipe()
 	if err != nil {
@@ -64,7 +64,7 @@ func TestDatabaseExclusiveAcrossProcesses(t *testing.T) {
 }
 
 func TestDatabaseLockProcess(t *testing.T) {
-	path := os.Getenv("GOPI_LOCK_DATABASE")
+	path := os.Getenv("DURA_LOCK_DATABASE")
 	if path == "" {
 		t.Skip("subprocess helper")
 	}

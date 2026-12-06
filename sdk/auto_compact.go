@@ -3,7 +3,7 @@ package sdk
 import (
 	"errors"
 
-	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/dura/agent"
 )
 
 // AutoCompactionConfig controls proactive compaction. ThresholdTokens is an

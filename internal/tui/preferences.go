@@ -5,8 +5,8 @@ import (
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
-	"github.com/tsukisic/gopi/internal/preferences"
-	"github.com/tsukisic/gopi/sdk"
+	"github.com/tsukisic/dura/internal/preferences"
+	"github.com/tsukisic/dura/sdk"
 )
 
 type preferenceHost interface {

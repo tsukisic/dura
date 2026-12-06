@@ -7,16 +7,16 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/provider"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/provider"
 )
 
 func TestSelectedModelContextWindowDrivesCompaction(t *testing.T) {
 	for _, engine := range []string{"durable"} {
 		t.Run(engine, func(t *testing.T) {
 			home := t.TempDir()
-			t.Setenv("GOPI_HOME", home)
-			for _, key := range []string{"GOPI_API_KEY", "GOPI_BASE_URL", "GOPI_API", "GOPI_MODEL"} {
+			t.Setenv("DURA_HOME", home)
+			for _, key := range []string{"DURA_API_KEY", "DURA_BASE_URL", "DURA_API", "DURA_MODEL"} {
 				t.Setenv(key, "")
 			}
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

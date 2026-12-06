@@ -14,8 +14,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/tsukisic/gopi/acp"
-	"github.com/tsukisic/gopi/memory"
+	"github.com/tsukisic/dura/acp"
+	"github.com/tsukisic/dura/memory"
 )
 
 const (
@@ -145,10 +145,10 @@ func Start(ctx context.Context, cfg Config) (*Daemon, error) {
 		return nil, fmt.Errorf("daemon: create data dir: %w", err)
 	}
 	if strings.TrimSpace(cfg.HomeDir) == "" {
-		if env := strings.TrimSpace(os.Getenv("GOPI_HOME")); env != "" {
+		if env := strings.TrimSpace(os.Getenv("DURA_HOME")); env != "" {
 			cfg.HomeDir, _ = filepath.Abs(env)
 		} else if home, err := os.UserHomeDir(); err == nil {
-			cfg.HomeDir = filepath.Join(home, ".gopi")
+			cfg.HomeDir = filepath.Join(home, ".dura")
 		} else {
 			cfg.HomeDir = filepath.Join(cfg.DataDir, "home")
 		}

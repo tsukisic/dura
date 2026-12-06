@@ -4,14 +4,14 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/dura/agent"
 )
 
 // defaultCodingPrompt describes the configured coding tools. Other tools
 // publish their own request schemas.
 func defaultCodingPrompt(tools []agent.Tool) string {
 	var b strings.Builder
-	b.WriteString("You are a coding assistant running inside GoPi. Help the user inspect their project, run commands, and modify code.")
+	b.WriteString("You are a coding assistant running inside Dura. Help the user inspect their project, run commands, and modify code.")
 	var hasBash, hasSearch, hasEdit, hasWrite bool
 	var descriptions []string
 	for _, tool := range tools {

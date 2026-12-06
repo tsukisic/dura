@@ -10,16 +10,16 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/tsukisic/gopi/workspace"
+	"github.com/tsukisic/dura/workspace"
 )
 
 func TestUnifiedDurableEntrypoint(t *testing.T) {
 	bin, home, project, sessions := t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()
-	for _, key := range []string{"GOPI_API", "GOPI_API_KEY", "GOPI_BASE_URL", "GOPI_MODEL", "GOPI_OFFLINE"} {
+	for _, key := range []string{"DURA_API", "DURA_API_KEY", "DURA_BASE_URL", "DURA_MODEL", "DURA_OFFLINE"} {
 		t.Setenv(key, "")
 	}
-	t.Setenv("GOPI_HOME", home)
-	t.Setenv("GOPI_TEST_ENDPOINT_KEY", "fixture-key")
+	t.Setenv("DURA_HOME", home)
+	t.Setenv("DURA_TEST_ENDPOINT_KEY", "fixture-key")
 	build := exec.CommandContext(t.Context(), "go", "build", "-buildvcs=false", "-o", filepath.Join(bin, "gopi"), ".")
 	if output, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build GoPi: %v\n%s", err, output)
@@ -56,7 +56,7 @@ func TestUnifiedDurableEntrypoint(t *testing.T) {
 	}))
 	defer server.Close()
 
-	check("", "discovered 1 models", "connect", server.URL+"/v1", "--api-key-env", "GOPI_TEST_ENDPOINT_KEY")
+	check("", "discovered 1 models", "connect", server.URL+"/v1", "--api-key-env", "DURA_TEST_ENDPOINT_KEY")
 	check("", "gateway/short-entry", "--list-models")
 
 	start := func(want string, args ...string) {
@@ -78,7 +78,7 @@ func TestUnifiedDurableEntrypoint(t *testing.T) {
 
 	// Passing a JSONL archive to --session is rejected cleanly (must use --fork or /import).
 	archive := filepath.Join(sessions, "legacy.jsonl")
-	if err := os.WriteFile(archive, []byte(`{"type":"gopi-session","id":"legacy","cwd":"`+project+`"}`+"\n"), 0600); err != nil {
+	if err := os.WriteFile(archive, []byte(`{"type":"dura-session","id":"legacy","cwd":"`+project+`"}`+"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	out, err := run("", "--offline", "--no-approve", "--session-dir", sessions, "-p", "--session", archive, "should fail")

@@ -10,9 +10,9 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/workspace"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/workspace"
 )
 
 type providerFunc func(context.Context, agent.Request, func(agent.Block) error) (agent.Reply, error)

@@ -1,6 +1,6 @@
 package providercap
 
-import "github.com/tsukisic/gopi/agent"
+import "github.com/tsukisic/dura/agent"
 
 // Find discovers optional capabilities through transparent provider wrappers.
 func Find[T any](provider any) (T, bool) {

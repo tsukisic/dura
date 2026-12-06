@@ -10,11 +10,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/durablesession"
-	"github.com/tsukisic/gopi/internal/policy"
-	"github.com/tsukisic/gopi/provider"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/durablesession"
+	"github.com/tsukisic/dura/internal/policy"
+	"github.com/tsukisic/dura/provider"
 )
 
 // ErrorClass categorizes turn execution errors for supervisor retry/triage.
@@ -460,7 +460,7 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 }
 
 func hasSubagentDocument(raw durable.RawInspection) bool {
-	doc, ok := raw.Document("gopi.subagents")
+	doc, ok := raw.Document("dura.subagents")
 	return ok && len(doc.Value) > 0
 }
 
@@ -552,7 +552,7 @@ func (d *Daemon) classifySettledRun(ctx context.Context, run SupervisedRun, raw 
 	var latestGen *durable.Task
 	for i := range raw.Tasks {
 		t := raw.Tasks[i]
-		if t.Kind == "gopi.conversation.generate" {
+		if t.Kind == "dura.conversation.generate" {
 			if latestGen == nil || t.ID > latestGen.ID {
 				tc := t
 				latestGen = &tc

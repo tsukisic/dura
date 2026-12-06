@@ -8,8 +8,8 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/tsukisic/gopi/internal/tui"
-	"github.com/tsukisic/gopi/resources"
+	"github.com/tsukisic/dura/internal/tui"
+	"github.com/tsukisic/dura/resources"
 )
 
 type projectTrust uint8
@@ -128,7 +128,7 @@ func (h *toolHost) saveTrust(choice string) (string, error) {
 	if h.options.approve || h.options.ignoreProject {
 		return "Saved project trust. The command-line trust override applies until restart.", nil
 	}
-	return "Saved project trust. Restart GoPi to apply it.", nil
+	return "Saved project trust. Restart Dura to apply it.", nil
 }
 
 func readDefaultTrust(home string) (string, error) {

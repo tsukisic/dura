@@ -50,7 +50,7 @@ func DefaultSandboxPolicy(root string) SandboxPolicy {
 	p := SandboxPolicy{
 		Root:                   root,
 		WritableRoots:          []string{root, os.TempDir()},
-		DenyWrite:              []string{filepath.Join(root, ".git", "hooks"), filepath.Join(root, ".gopi"), filepath.Join(root, ".env")},
+		DenyWrite:              []string{filepath.Join(root, ".git", "hooks"), filepath.Join(root, ".dura"), filepath.Join(root, ".env")},
 		AllowNetwork:           false,
 		AllowFallback:          false,
 		StrictMissingDenyWrite: true,
@@ -68,7 +68,7 @@ func DefaultSandboxPolicy(root string) SandboxPolicy {
 }
 
 // WorkspaceWriteSandboxPolicy builds the standard workspace-write SandboxPolicy
-// where the 3 default workspace metadata paths (.git/hooks, .gopi, .env) are
+// where the 3 default workspace metadata paths (.git/hooks, .dura, .env) are
 // enforced when present (and blocked in file tools/Seatbelt even when missing)
 // while skipping only ENOENT mounts on bwrap/Docker for fresh empty repos.
 // Explicit DenyWrite, DenyRead, and ProtectedPaths still fail closed.
@@ -77,7 +77,7 @@ func WorkspaceWriteSandboxPolicy(root string, allowNetwork bool, readableRoots [
 		Root:                   root,
 		WritableRoots:          []string{root, os.TempDir()},
 		ReadableRoots:          slices.Clone(readableRoots),
-		OptionalDenyWrite:      []string{filepath.Join(root, ".git", "hooks"), filepath.Join(root, ".gopi"), filepath.Join(root, ".env")},
+		OptionalDenyWrite:      []string{filepath.Join(root, ".git", "hooks"), filepath.Join(root, ".dura"), filepath.Join(root, ".env")},
 		AllowNetwork:           allowNetwork,
 		AllowFallback:          false,
 		StrictMissingDenyWrite: true,

@@ -13,12 +13,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/provider"
-	"github.com/tsukisic/gopi/resources"
-	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/transcript"
-	"github.com/tsukisic/gopi/workspace"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/provider"
+	"github.com/tsukisic/dura/resources"
+	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/transcript"
+	"github.com/tsukisic/dura/workspace"
 )
 
 func TestCrossProjectResumeAndImport(t *testing.T) {
@@ -187,7 +187,7 @@ func TestCrossProjectResumeAndImport(t *testing.T) {
 				t.Fatalf("new session %s: %+v %s %v", path, meta, storedEngine, err)
 			}
 			t.Chdir(b)
-			t.Setenv("GOPI_HOME", home)
+			t.Setenv("DURA_HOME", home)
 			front, _ := startTestFrontend(t, ctx, "--session", first, "--offline",
 				"--api", "openai-completions", "--base-url", "http://127.0.0.1:1", "--model", "fixture", "--no-tools")
 			if status := front.command(t, "trust", ""); !strings.HasPrefix(status, a+" trusted=false") {
@@ -268,7 +268,7 @@ func TestCrossProjectModelRoutesFollowTrust(t *testing.T) {
 	home := connectTestHome(t)
 	a, b := projectTestDir(t, "denied", "read"), projectTestDir(t, "trusted", "read")
 	t.Chdir(a)
-	t.Setenv("GOPI_PROJECT_ROUTE_KEY", "trusted-key")
+	t.Setenv("DURA_PROJECT_ROUTE_KEY", "trusted-key")
 	for dir, trusted := range map[string]bool{a: false, b: true} {
 		if err := resources.SetTrust(dir, home, trusted); err != nil {
 			t.Fatal(err)
@@ -291,7 +291,7 @@ func TestCrossProjectModelRoutesFollowTrust(t *testing.T) {
 	}
 	writeModels(home, "/personal", "")
 	writeModels(filepath.Join(a, resources.ProjectDir), "/denied", "")
-	writeModels(filepath.Join(b, resources.ProjectDir), "/trusted", "GOPI_PROJECT_ROUTE_KEY")
+	writeModels(filepath.Join(b, resources.ProjectDir), "/trusted", "DURA_PROJECT_ROUTE_KEY")
 	ctx := t.Context()
 	frontend, _ := startTestFrontend(t, ctx, "--offline", "--no-tools", "--no-session",
 		"--provider", "gateway", "--model", "same", "--api-key", "launch-key")

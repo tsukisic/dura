@@ -15,12 +15,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/daemon"
-	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/durablesession"
-	"github.com/tsukisic/gopi/orchestrate"
-	"github.com/tsukisic/gopi/sdk"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/daemon"
+	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/durablesession"
+	"github.com/tsukisic/dura/orchestrate"
+	"github.com/tsukisic/dura/sdk"
 	_ "modernc.org/sqlite"
 )
 
@@ -54,7 +54,7 @@ func (u *unsafeSideEffectTool) Execute(_ context.Context, raw json.RawMessage, _
 	}
 	_, _ = f.WriteString(in.Tag + "\n")
 	_ = f.Close()
-	if os.Getenv("GOPI_E2E2_CRASH_ON_TAG") == in.Tag {
+	if os.Getenv("DURA_E2E2_CRASH_ON_TAG") == in.Tag {
 		fmt.Println("READY_FOR_SIGKILL")
 		select {}
 	}
@@ -63,16 +63,16 @@ func (u *unsafeSideEffectTool) Execute(_ context.Context, raw json.RawMessage, _
 
 // TestE2E2SubprocessHelper runs a real process for SIGKILL during ReplayUnsafe tool execution.
 func TestE2E2SubprocessHelper(t *testing.T) {
-	if os.Getenv("GOPI_E2E2_SUBPROC") != "1" {
+	if os.Getenv("DURA_E2E2_SUBPROC") != "1" {
 		return
 	}
 	ctx := context.Background()
-	workDir := os.Getenv("GOPI_E2E2_WORKDIR")
-	dbPath := os.Getenv("GOPI_E2E2_DB")
-	logFile := os.Getenv("GOPI_E2E2_LOG")
-	tag := os.Getenv("GOPI_E2E2_CRASH_ON_TAG")
-	turnKey := os.Getenv("GOPI_E2E2_TURNKEY")
-	callID := os.Getenv("GOPI_E2E2_CALLID")
+	workDir := os.Getenv("DURA_E2E2_WORKDIR")
+	dbPath := os.Getenv("DURA_E2E2_DB")
+	logFile := os.Getenv("DURA_E2E2_LOG")
+	tag := os.Getenv("DURA_E2E2_CRASH_ON_TAG")
+	turnKey := os.Getenv("DURA_E2E2_TURNKEY")
+	callID := os.Getenv("DURA_E2E2_CALLID")
 
 	tool := &unsafeSideEffectTool{name: "unsafe_fire", version: "v1", logFile: logFile}
 	prov := &scriptedProvider{handler: func(call int, req agent.Request) (agent.Reply, error) {
@@ -107,13 +107,13 @@ func runUnsafeSIGKILLSubproc(t *testing.T, workDir, dbPath, logFile, tag, turnKe
 	t.Helper()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestE2E2SubprocessHelper$")
 	cmd.Env = append(os.Environ(),
-		"GOPI_E2E2_SUBPROC=1",
-		"GOPI_E2E2_WORKDIR="+workDir,
-		"GOPI_E2E2_DB="+dbPath,
-		"GOPI_E2E2_LOG="+logFile,
-		"GOPI_E2E2_CRASH_ON_TAG="+tag,
-		"GOPI_E2E2_TURNKEY="+turnKey,
-		"GOPI_E2E2_CALLID="+callID,
+		"DURA_E2E2_SUBPROC=1",
+		"DURA_E2E2_WORKDIR="+workDir,
+		"DURA_E2E2_DB="+dbPath,
+		"DURA_E2E2_LOG="+logFile,
+		"DURA_E2E2_CRASH_ON_TAG="+tag,
+		"DURA_E2E2_TURNKEY="+turnKey,
+		"DURA_E2E2_CALLID="+callID,
 	)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -660,13 +660,13 @@ func TestE2E2_LegacyV1ToV6InspectAndScan(t *testing.T) {
 				taskCols += `, background INTEGER NOT NULL DEFAULT 0, restarts INTEGER NOT NULL DEFAULT 0, abort_running INTEGER NOT NULL DEFAULT 0`
 			}
 			docDDL := `CREATE TABLE documents (key TEXT NOT NULL, revision INTEGER NOT NULL, version INTEGER NOT NULL, value BLOB NOT NULL, PRIMARY KEY (key, revision));
-				INSERT INTO documents (key, revision, version, value) VALUES ('gopi.conversation', 1, 1, '{"count":0}');`
+				INSERT INTO documents (key, revision, version, value) VALUES ('dura.conversation', 1, 1, '{"count":0}');`
 			if ver >= 3 {
 				docDDL = `CREATE TABLE commits (seq INTEGER PRIMARY KEY, changes BLOB NOT NULL DEFAULT '{}');
 					INSERT INTO commits (seq, changes) VALUES (1, '{}');
 					CREATE TABLE document_records (id INTEGER PRIMARY KEY, owner INTEGER, key TEXT NOT NULL, created_at INTEGER NOT NULL, retired_at INTEGER);
 					CREATE TABLE documents (document_id INTEGER NOT NULL, revision INTEGER NOT NULL, version INTEGER NOT NULL, value BLOB NOT NULL, commit_seq INTEGER NOT NULL, PRIMARY KEY (document_id, revision));
-					INSERT INTO document_records (id, key, created_at) VALUES (1, 'gopi.conversation', 1);
+					INSERT INTO document_records (id, key, created_at) VALUES (1, 'dura.conversation', 1);
 					INSERT INTO documents (document_id, revision, version, value, commit_seq) VALUES (1, 1, 1, '{"count":0}', 1);`
 			}
 			ddl := fmt.Sprintf(`

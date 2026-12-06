@@ -9,12 +9,12 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/sdk/durabletool"
-	"github.com/tsukisic/gopi/trace"
-	"github.com/tsukisic/gopi/transcript"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/sdk/durabletool"
+	"github.com/tsukisic/dura/trace"
+	"github.com/tsukisic/dura/transcript"
 )
 
 type Session struct {
@@ -220,7 +220,7 @@ func (s *Session) Close() error {
 }
 
 // CloseRetainingOwnership suspends an active generation, waits for it, and
-// closes SQLite while retaining the exact .gopi-owner.lock FD as a fresh
+// closes SQLite while retaining the exact .dura-owner.lock FD as a fresh
 // unconsumed *durable.OwnerHandle (zero cross-process unlock gap).
 func (s *Session) CloseRetainingOwnership() (*durable.OwnerHandle, error) {
 	return s.closeSession(true)

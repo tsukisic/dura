@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"maps"
 
-	"github.com/tsukisic/gopi/internal/preferences"
-	"github.com/tsukisic/gopi/resources"
-	"github.com/tsukisic/gopi/sdk"
+	"github.com/tsukisic/dura/internal/preferences"
+	"github.com/tsukisic/dura/resources"
+	"github.com/tsukisic/dura/sdk"
 )
 
 func (o options) configuredPreferences(res *resources.Resources) (preferences.Values, error) {

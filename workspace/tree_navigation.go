@@ -3,8 +3,8 @@ package workspace
 import (
 	"context"
 
-	"github.com/tsukisic/gopi/durablesession"
-	"github.com/tsukisic/gopi/transcript"
+	"github.com/tsukisic/dura/durablesession"
+	"github.com/tsukisic/dura/transcript"
 )
 
 // NavigateTree selects a branch of the current transcript.

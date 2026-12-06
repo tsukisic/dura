@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/dura/agent"
 )
 
 const (

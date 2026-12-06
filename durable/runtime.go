@@ -426,7 +426,7 @@ func (r *Runtime) Close() error {
 }
 
 // CloseRetainingOwnership seals the runtime, stops the scheduler and writer,
-// and closes SQLite cleanly while retaining the exact .gopi-owner.lock FD and
+// and closes SQLite cleanly while retaining the exact .dura-owner.lock FD and
 // returning it wrapped in a fresh unconsumed OwnerHandle (zero unlock gap).
 func (r *Runtime) CloseRetainingOwnership() (*OwnerHandle, error) {
 	return r.closeRuntime(true)

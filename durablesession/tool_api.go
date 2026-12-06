@@ -5,18 +5,18 @@ import (
 	"encoding/json"
 	"errors"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/sdk/durabletool"
-	"github.com/tsukisic/gopi/trace"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/sdk/durabletool"
+	"github.com/tsukisic/dura/trace"
 )
 
 // Options registers application-owned task definitions and lifecycle hooks.
 type Options struct {
 	Tasks []durable.TaskDefinition
 	// Owner supplies a pre-acquired exclusive OwnerHandle to be consumed by
-	// OpenWithOptions / OpenWithOwner without re-acquiring .gopi-owner.lock.
+	// OpenWithOptions / OpenWithOwner without re-acquiring .dura-owner.lock.
 	Owner *durable.OwnerHandle
 	// OnOpen runs after task definitions are registered and transcript state is restored,
 	// immediately before the background scheduler starts.

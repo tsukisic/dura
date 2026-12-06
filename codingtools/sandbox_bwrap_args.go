@@ -141,7 +141,7 @@ func buildBwrapArgsWithStat(
 		args = append(args, "--ro-bind", p, p)
 	}
 
-	// 1b. Enforce OptionalDenyWrite (default workspace metadata like .env/.gopi/.git/hooks):
+	// 1b. Enforce OptionalDenyWrite (default workspace metadata like .env/.dura/.git/hooks):
 	//     ro-bind when present, skip ONLY on ENOENT without creating host files.
 	for _, p := range optROPaths {
 		_, err := lstat(p)

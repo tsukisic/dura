@@ -13,15 +13,15 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/transcript"
-	"github.com/tsukisic/gopi/workspace"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/transcript"
+	"github.com/tsukisic/dura/workspace"
 )
 
 var transcriptPage = template.Must(template.New("transcript").Parse(`<!doctype html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>GoPi conversation</title><style>body{font:16px/1.5 system-ui;max-width:54rem;margin:auto;padding:2rem}pre{white-space:pre-wrap;overflow-wrap:anywhere}article{border-top:1px solid #aaa}h2{font-size:1rem}</style></head>
+<title>Dura conversation</title><style>body{font:16px/1.5 system-ui;max-width:54rem;margin:auto;padding:2rem}pre{white-space:pre-wrap;overflow-wrap:anywhere}article{border-top:1px solid #aaa}h2{font-size:1rem}</style></head>
 <body>{{range .}}<article><h2>{{.Role}}</h2>{{range .Content}}{{if eq .Type "tool_call"}}<pre>{{.Name}} {{printf "%s" .Arguments}}</pre>{{else if eq .Type "image"}}<p>Image ({{.MIMEType}})</p>{{else}}<pre>{{.Text}}</pre>{{end}}{{end}}</article>{{end}}</body></html>`))
 
 type transcriptArchive struct {
@@ -146,7 +146,7 @@ func writeTranscript(path string, conversation sdk.Conversation) error {
 
 func writeExport(path string, render func(io.Writer) error) error {
 	// Publish only a complete export and preserve an existing destination.
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".gopi-export-*")
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".dura-export-*")
 	if err != nil {
 		return err
 	}

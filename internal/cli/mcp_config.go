@@ -10,8 +10,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/tsukisic/gopi/mcpclient"
-	"github.com/tsukisic/gopi/resources"
+	"github.com/tsukisic/dura/mcpclient"
+	"github.com/tsukisic/dura/resources"
 )
 
 type mcpServerEntry struct {
@@ -95,7 +95,7 @@ func loadMCPServerConfigs(res *resources.Resources, opts options) (map[string]mc
 		cwd = res.CWD
 	}
 
-	// 1. User-global settings (~/.gopi/settings.json): always allowed (HTTP + Stdio).
+	// 1. User-global settings (~/.dura/settings.json): always allowed (HTTP + Stdio).
 	if raw, ok := userMCPServersRaw(res); ok {
 		entries, err := decodeMCPServersMap(raw)
 		if err != nil {
@@ -105,7 +105,7 @@ func loadMCPServerConfigs(res *resources.Resources, opts options) (map[string]mc
 		}
 	}
 
-	// 2. Project-level settings (<cwd>/.gopi/settings.json): trust-gated.
+	// 2. Project-level settings (<cwd>/.dura/settings.json): trust-gated.
 	if res != nil {
 		if res.Trusted {
 			if raw, ok := res.ProjectSettingValue("mcpServers"); ok {

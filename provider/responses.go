@@ -9,7 +9,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/dura/agent"
 )
 
 func responsesRequest(config Config, req agent.Request) map[string]any {

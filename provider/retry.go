@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/dura/agent"
 )
 
 // RetryConfig bounds the number of attempts and each backoff delay.

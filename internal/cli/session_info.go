@@ -6,8 +6,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/transcript"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/transcript"
 )
 
 type usageTotal struct {

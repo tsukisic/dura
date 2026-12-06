@@ -11,7 +11,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/tsukisic/gopi/agent"
+	"github.com/tsukisic/dura/agent"
 )
 
 // Separate tool catalogs share these queues. Each file's front entry owns the

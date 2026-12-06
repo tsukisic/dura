@@ -9,12 +9,12 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/durablesession"
-	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/trace"
-	"github.com/tsukisic/gopi/transcript"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/durablesession"
+	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/trace"
+	"github.com/tsukisic/dura/transcript"
 )
 
 // ErrClosed indicates that the workspace has closed.
@@ -190,7 +190,7 @@ func (w *Workspace) Close() error {
 }
 
 // CloseRetainingOwnership cancels and waits for the active operation, then
-// closes SQLite while retaining the session's .gopi-owner.lock FD.
+// closes SQLite while retaining the session's .dura-owner.lock FD.
 func (w *Workspace) CloseRetainingOwnership() (*durable.OwnerHandle, error) {
 	return w.closeWorkspace(true)
 }

@@ -8,11 +8,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/durablesession"
-	"github.com/tsukisic/gopi/internal/providercap"
-	"github.com/tsukisic/gopi/provider"
-	"github.com/tsukisic/gopi/sdk"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/durablesession"
+	"github.com/tsukisic/dura/internal/providercap"
+	"github.com/tsukisic/dura/provider"
+	"github.com/tsukisic/dura/sdk"
 )
 
 type deferredRouteFixture struct {
@@ -54,10 +54,10 @@ func TestSDKDeferredModelRoutes(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "models.json")
 			models := `{"providers":{
-				"fixture":{"api":"openai-completions","baseUrl":"https://fixture.example/v1","apiKeyEnv":"GOPI_DEFERRED_ROUTE_KEY","models":[{"id":"native-model"}]},
+				"fixture":{"api":"openai-completions","baseUrl":"https://fixture.example/v1","apiKeyEnv":"DURA_DEFERRED_ROUTE_KEY","models":[{"id":"native-model"}]},
 				"plain":{"api":"openai-completions","baseUrl":"https://plain.example/v1","models":[{"id":"stream-model"}]}
 			}}`
-			t.Setenv("GOPI_DEFERRED_ROUTE_KEY", "fixture")
+			t.Setenv("DURA_DEFERRED_ROUTE_KEY", "fixture")
 			if err := os.WriteFile(path, []byte(models), 0600); err != nil {
 				t.Fatal(err)
 			}

@@ -1,6 +1,6 @@
-# Dura (`gopi`)
+# Dura
 
-Dura 是一个用 Go 编写的可恢复 Agent 运行时与本机常驻守护进程，以单一可执行文件提供终端交互（`dura` / `gopi`）、常驻单写者守护进程（`durad`）和标准 ACP v1 服务端（`dura-acp`）三种入口。
+Dura 是一个用 Go 编写的可恢复 Agent 运行时与本机常驻守护进程，以单一可执行文件提供终端交互（`dura`）、常驻单写者守护进程（`durad`）和标准 ACP v1 服务端（`dura-acp`）三种入口。
 
 核心能力覆盖五层：
 1. **Durable 会话与崩溃恢复**：统一使用 SQLite WAL 持久化任务树、工具意图与回执；受控文件写入/编辑前保存原内容，崩溃后先做 SHA-256 校验再还原重放，异常时冻结日志保留现场。
@@ -18,17 +18,16 @@ Dura 是一个用 Go 编写的可恢复 Agent 运行时与本机常驻守护进�
 ```sh
 bin="$HOME/.local/bin"
 mkdir -p "$bin" &&
-  go build -o "$bin/gopi" ./cmd/gopi &&
-  ln -sfn gopi "$bin/dura" &&
-  ln -sfn gopi "$bin/durad" &&
-  ln -sfn gopi "$bin/dura-acp"
+  go build -o "$bin/dura" ./cmd/dura &&
+  ln -sfn dura "$bin/durad" &&
+  ln -sfn dura "$bin/dura-acp"
 ```
 
 | 入口名 | 等价子命令 | 职责 |
 | --- | --- | --- |
-| `dura` / `gopi` | 默认入口 | 终端 TUI（Bubble Tea）、无头文本/JSON 模式、子代理/记忆/Hook/MCP 子命令 |
-| `durad` | `gopi daemon` / `gopi durad` | 本机常驻守护进程（`run` / `status` / `logs` / `approve`） |
-| `dura-acp` | `gopi acp` | 标准 ACP v1（NDJSON-RPC 2.0 over stdio），默认优先代理至运行中的 `durad` `acp.sock`，未运行时安全回落到进程内独立模式 |
+| `dura` | 默认入口 | 终端 TUI（Bubble Tea）、无头文本/JSON 模式、子代理/记忆/Hook/MCP 子命令 |
+| `durad` | `dura daemon` / `dura durad` | 本机常驻守护进程（`run` / `status` / `logs` / `approve`） |
+| `dura-acp` | `dura acp` | 标准 ACP v1（NDJSON-RPC 2.0 over stdio），默认优先代理至运行中的 `durad` `acp.sock`，未运行时安全回落到进程内独立模式 |
 
 ---
 
@@ -37,7 +36,7 @@ mkdir -p "$bin" &&
 ### 1. 连接模型端点与常用终端命令
 
 ```sh
-# 发现网关 /v1/models 并写入 ~/.gopi/models.json
+# 发现网关 /v1/models 并写入 ~/.dura/models.json
 dura connect http://127.0.0.1:8080/v1 --provider gateway
 
 # 交互式 TUI（默认持久化 SQLite 会话 + workspace-write 沙箱）
@@ -54,7 +53,7 @@ dura --export history.sqlite history.html
 
 ### 2. 配置执行沙箱与正交权限
 
-全局用户配置位于 `~/.gopi/settings.json`（决定权限天花板），受信任项目可在 `<cwd>/.gopi/settings.json` 中收紧（不可提权）：
+全局用户配置位于 `~/.dura/settings.json`（决定权限天花板），受信任项目可在 `<cwd>/.dura/settings.json` 中收紧（不可提权）：
 
 ```json
 {
@@ -86,7 +85,7 @@ durad logs
 durad approve <session.db> --action ack-interrupted|unfreeze|retry
 ```
 
-`durad` 在数据目录维护 `durad.lock`、`memory-writer.lock`、`durad.sock`、`acp.sock`、`daemon.db`、`memory.db` 与 `config.json`。在 T3 Code 等支持本地 ACP Provider 的客户端中将命令路径指向 `~/.local/bin/dura-acp` 即可自动连接 `durad`，共享模型目录（`~/.gopi/models.json`）、`thought_level` 与 `workspace-write` / `read-only` / `danger-full-access` 模式切换。
+`durad` 在数据目录维护 `durad.lock`、`memory-writer.lock`、`durad.sock`、`acp.sock`、`daemon.db`、`memory.db` 与 `config.json`。在 T3 Code 等支持本地 ACP Provider 的客户端中将命令路径指向 `~/.local/bin/dura-acp` 即可自动连接 `durad`，共享模型目录（`~/.dura/models.json`）、`thought_level` 与 `workspace-write` / `read-only` / `danger-full-access` 模式切换。
 
 ### 4. 跨会话记忆、Hook 与 MCP 服务端
 
@@ -116,7 +115,7 @@ dura hook <host> ...
 
 ### 嵌入对话与 TUI
 
-第三方 Go 应用可导入 `github.com/tsukisic/gopi/durablesession` 与 `github.com/tsukisic/gopi/tui`，统一实现 `sdk.Conversation`：
+第三方 Go 应用可导入 `github.com/tsukisic/dura/durablesession` 与 `github.com/tsukisic/dura/tui`，统一实现 `sdk.Conversation`：
 
 ```go
 sess, err := durablesession.Open(ctx, "/path/to/session.sqlite", cfg)
@@ -131,7 +130,7 @@ return tui.Run(ctx, sess, os.Stdin, os.Stdout, nil)
 
 ### 独立 Durable 任务运行时
 
-仅需可恢复工作流编排时，可直接导入 `github.com/tsukisic/gopi/durable`：
+仅需可恢复工作流编排时，可直接导入 `github.com/tsukisic/dura/durable`：
 
 - 任务由名称、版本与阶段函数组成，可在同一 SQLite 事务内更新文档、创建子任务、等待信号或定时器并提交下一阶段。
 - `TaskContext.Tool` 在执行外部工具前持久化意图、返回后落盘回执；崩溃发生在两者之间时，safe 工具携带同一意图 ID 重放，unsafe 工具向调用方显式报告结果未知。
@@ -148,7 +147,7 @@ go test -race -count=1 ./...
 
 | 路径 | 职责 |
 | --- | --- |
-| `cmd/gopi` | 单一二进制入口，按可执行文件名分发 `dura` / `durad` / `dura-acp` |
+| `cmd/dura` | 单一二进制入口，按可执行文件名分发 `dura` / `durad` / `dura-acp` |
 | `internal/cli` | CLI 参数解析、TUI 启动、ACP stdio 代理（`acp_proxy.go`）、守护进程与记忆子命令分发 |
 | `internal/policy` | 跨 CLI / `dura-acp` / `durad` 统一的权限快照、`settings.json` 分层合并与项目信任天花板 |
 | `agent` | 通用 Agent 循环、消息/块契约、事件流与重试接口 |

@@ -13,14 +13,14 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/codingtools"
-	"github.com/tsukisic/gopi/durable"
-	"github.com/tsukisic/gopi/durablesession"
-	"github.com/tsukisic/gopi/filejournal"
-	"github.com/tsukisic/gopi/sdk"
-	"github.com/tsukisic/gopi/sdk/durabletool"
-	"github.com/tsukisic/gopi/trace"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/codingtools"
+	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/durablesession"
+	"github.com/tsukisic/dura/filejournal"
+	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/sdk/durabletool"
+	"github.com/tsukisic/dura/trace"
 )
 
 // TreeConfig configures a durable tree subagent manager attached to one root session.
@@ -116,7 +116,7 @@ type TreeManager struct {
 }
 
 // NewTreeManager creates a TreeManager. Pass mgr.SessionOptions() to
-// durablesession.OpenWithOptions or workspace.OpenWithOptions so gopi.subagent.run
+// durablesession.OpenWithOptions or workspace.OpenWithOptions so dura.subagent.run
 // is registered and attached before the background scheduler starts.
 func NewTreeManager(cfg TreeConfig) *TreeManager {
 	if cfg.MaxDepth <= 0 {
@@ -152,7 +152,7 @@ func NewTreeManager(cfg TreeConfig) *TreeManager {
 	}
 }
 
-// SessionOptions returns durablesession.Options that register gopi.subagent.run
+// SessionOptions returns durablesession.Options that register dura.subagent.run
 // and bind this manager to the opened root session before background recovery starts.
 func (m *TreeManager) SessionOptions() durablesession.Options {
 	return durablesession.Options{
@@ -365,7 +365,7 @@ func (m *TreeManager) ensureStoragePaths(host *durablesession.SubagentHost, agen
 		dir := m.tempStateDirs[host]
 		if dir == "" {
 			var err error
-			dir, err = os.MkdirTemp("", "gopi-subagents-*")
+			dir, err = os.MkdirTemp("", "dura-subagents-*")
 			if err != nil {
 				m.mu.Unlock()
 				return "", "", err
@@ -452,7 +452,7 @@ type driverWaitCheckpoint struct {
 	Waiters []string `json:"waiters,omitempty"`
 }
 
-// DriverTaskDefinition returns the durable.TaskDefinition for gopi.subagent.run.
+// DriverTaskDefinition returns the durable.TaskDefinition for dura.subagent.run.
 func (m *TreeManager) DriverTaskDefinition() durable.TaskDefinition {
 	return durable.TaskDefinition{
 		Kind:         durablesession.SubagentDriverTaskKind,
@@ -482,7 +482,7 @@ func (m *TreeManager) unregisterRunner(host *durablesession.SubagentHost, agentI
 }
 
 // stopRunner interrupts a running subagent session outside any SQLite transaction
-// or Session mutex and waits for it to close and release its .gopi-owner.lock.
+// or Session mutex and waits for it to close and release its .dura-owner.lock.
 func (m *TreeManager) stopRunner(host *durablesession.SubagentHost, agentID string) {
 	m.runnerMu.Lock()
 	r := m.runners[runnerKey{host: host, agentID: agentID}]
@@ -1152,7 +1152,7 @@ func (m *TreeManager) abortDriver(ctx context.Context, task *durable.TaskContext
 		return task.Commit(ctx, func(tx *durable.Tx) error { return tx.Abort(nil) })
 	}
 	host := m.hostForContext(ctx)
-	// Ensure any active runner has exited and released .gopi-owner.lock outside the transaction.
+	// Ensure any active runner has exited and released .dura-owner.lock outside the transaction.
 	m.stopRunner(host, input.AgentID)
 	reason := task.Task().CancelReason
 	if reason == "" {
@@ -1175,7 +1175,7 @@ func appendSubagentProtectedPaths(policy *codingtools.SandboxPolicy, host *durab
 			base,
 			base+"-wal",
 			base+"-shm",
-			base+".gopi-owner.lock",
+			base+".dura-owner.lock",
 			base+".name",
 			base+".subagents",
 		)
@@ -1501,7 +1501,7 @@ func (m *TreeManager) cancelSubtreeOnHost(ctx context.Context, host *durablesess
 	}
 
 	// Stage 2: Outside any transaction or Session mutex, stop active child runners
-	// and wait for their SQLite handles (.gopi-owner.lock) to close cleanly.
+	// and wait for their SQLite handles (.dura-owner.lock) to close cleanly.
 	for _, id := range ids {
 		m.stopRunner(host, id)
 	}

@@ -5,8 +5,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/tsukisic/gopi/agent"
-	"github.com/tsukisic/gopi/transcript"
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/transcript"
 )
 
 func TestBuildCompactionHonorsCheckpointAndRetainsToolExchange(t *testing.T) {
