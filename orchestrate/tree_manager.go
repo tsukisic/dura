@@ -18,6 +18,7 @@ import (
 	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/durablesession"
 	"github.com/tsukisic/dura/filejournal"
+	"github.com/tsukisic/dura/mcpclient"
 	"github.com/tsukisic/dura/sdk"
 	"github.com/tsukisic/dura/sdk/durabletool"
 	"github.com/tsukisic/dura/trace"
@@ -1244,7 +1245,7 @@ func (m *TreeManager) buildChildToolsWithCloser(host *durablesession.SubagentHos
 			}
 			tools = append(tools, built...)
 		}
-		tools = append(tools, filterTrustedReadOnlyMCPTools(cfg.MCPTools)...)
+		tools = append(tools, mcpclient.FilterReadOnlyTools(cfg.MCPTools)...)
 	case "host":
 		if err := checkSubagentModeAllowedWithConfig(callerCheckMode, cfg, rec.Mode, true, true); err != nil {
 			return nil, nil, err

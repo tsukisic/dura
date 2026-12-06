@@ -175,7 +175,7 @@ func TestCrossProjectResumeAndImport(t *testing.T) {
 			if err := w.Prompt(ctx, "list tools"); err != nil {
 				t.Fatal(err)
 			}
-			if req := receiveProjectRequest(t, requests); len(req.Tools) != 4 {
+			if req := receiveProjectRequest(t, requests); len(req.Tools) != 7 {
 				t.Fatalf("untrusted project loaded its defaultTools: %+v", req.Tools)
 			}
 			path, err := c.NewSession(ctx, "")

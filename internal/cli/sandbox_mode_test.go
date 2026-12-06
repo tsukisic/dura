@@ -283,6 +283,9 @@ func TestSwitchExecModeTurnAdmissionMutexActiveParkedCandidateFailAndIdle(t *tes
 	if sandboxRunner.closed.Load() != 0 {
 		t.Fatalf("old sandbox runner was closed on candidate failure!")
 	}
+	if resCmd, cmdErr := host.runtime.sandboxBackend.RunCommand(ctx, "echo ok", time.Second, nil); cmdErr != nil || resCmd.Output != "ok-sbx-1" {
+		t.Fatalf("old sandbox backend unusable after candidate failure: res=%+v err=%v", resCmd, cmdErr)
+	}
 	failCandidate.Store(false)
 
 	// 2. Active turn running: switchExecMode MUST reject immediately without blocking on drained!

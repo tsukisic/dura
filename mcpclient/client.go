@@ -91,6 +91,21 @@ type ReadOnlyTool interface {
 	IsReadOnly() bool
 }
 
+// FilterReadOnlyTools returns the subset of tools implementing ReadOnlyTool
+// with IsReadOnly() == true, preserving original tool instances and order.
+func FilterReadOnlyTools(tools []agent.Tool) []agent.Tool {
+	var out []agent.Tool
+	for _, t := range tools {
+		if t == nil {
+			continue
+		}
+		if ro, ok := t.(ReadOnlyTool); ok && ro.IsReadOnly() {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
 // RemoteToolInfo exposes the underlying MCP server and wire tool name.
 type RemoteToolInfo interface {
 	RemoteName() string

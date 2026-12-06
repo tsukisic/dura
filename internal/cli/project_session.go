@@ -113,8 +113,6 @@ type toolHost struct {
 	treeMgr               *orchestrate.TreeManager
 	runtime               *modeRuntime
 	runtimeInitialized    bool
-	extraMCPServers       map[string]mcpclient.Config
-	additionalDirectories []string
 	sandboxRunnerFactory  func(mode execMode, policy codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error)
 }
 
@@ -196,7 +194,7 @@ func (h *toolHost) installExecution(ctx context.Context, res *resources.Resource
 		restorePrevMCP()
 		return err
 	}
-	defer cand.cleanup()
+	defer cand.Cleanup()
 	settings, err := h.options.configuredPreferences(res)
 	if err != nil {
 		restorePrevMCP()
@@ -213,12 +211,12 @@ func (h *toolHost) installExecution(ctx context.Context, res *resources.Resource
 	defer c.mu.Unlock()
 	registry := routes.registry.Load()
 	execution := routes.execution()
-	system := h.modeSystemPrompt(res, cand.tools)
+	system := h.modeSystemPrompt(res, cand.Tools)
 	var drained <-chan struct{}
 	if switchSession != nil {
-		drained, err = switchSession(model, execution, system, cand.tools)
+		drained, err = switchSession(model, execution, system, cand.Tools)
 	} else {
-		drained, err = h.target.SetExecution(execution, system, cand.tools)
+		drained, err = h.target.SetExecution(execution, system, cand.Tools)
 	}
 	if err != nil {
 		restorePrevMCP()

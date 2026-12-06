@@ -14,7 +14,6 @@ import (
 	"github.com/tsukisic/dura/codingtools"
 	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/filejournal"
-	"github.com/tsukisic/dura/mcpclient"
 )
 
 // confinedSubagentBackend wraps RestrictedHostBackend to block access to SQLite
@@ -334,20 +333,6 @@ func (t guardedSubagentFileTool) DurableToolVersion() string {
 
 func (t guardedSubagentFileTool) Execute(ctx context.Context, args json.RawMessage, update func(string)) ([]agent.Block, error) {
 	return t.inner.Execute(ctx, args, update)
-}
-
-// filterTrustedReadOnlyMCPTools extracts trusted read-only MCP tools for readonly subagents.
-func filterTrustedReadOnlyMCPTools(tools []agent.Tool) []agent.Tool {
-	var out []agent.Tool
-	for _, t := range tools {
-		if t == nil {
-			continue
-		}
-		if ro, ok := t.(mcpclient.ReadOnlyTool); ok && ro.IsReadOnly() {
-			out = append(out, t)
-		}
-	}
-	return out
 }
 
 func validateChildWorkDir(parentWorkDir, requested string) (string, error) {

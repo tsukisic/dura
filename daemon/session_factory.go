@@ -22,6 +22,7 @@ import (
 	"github.com/tsukisic/dura/filejournal"
 	"github.com/tsukisic/dura/hooks"
 	"github.com/tsukisic/dura/internal/policy"
+	"github.com/tsukisic/dura/internal/toolruntime"
 	"github.com/tsukisic/dura/mcpclient"
 	"github.com/tsukisic/dura/orchestrate"
 	"github.com/tsukisic/dura/provider"
@@ -61,27 +62,15 @@ type PreparedModeSwitch struct {
 	Tools             []agent.Tool
 	System            string
 	effPolicy         policy.EffectivePolicy
-	allowedBuiltins   []string
-	backend           *codingtools.RestrictedHostBackend
-	journal           *filejournal.Journal
-	cleanupOnce       sync.Once
-	committed         bool
+	cand              *toolruntime.Candidate
 }
 
 // Cleanup releases candidate resources if the switch was not committed.
 func (p *PreparedModeSwitch) Cleanup() {
-	if p == nil {
+	if p == nil || p.cand == nil {
 		return
 	}
-	p.cleanupOnce.Do(func() {
-		if p.committed {
-			return
-		}
-		if p.backend != nil {
-			_ = p.backend.Close()
-			p.backend = nil
-		}
-	})
+	p.cand.Cleanup()
 }
 
 // ManagedSession is the runtime handle managed by SessionRegistry and Supervisor.
@@ -321,25 +310,6 @@ func defaultProtectedPaths(sessionDB, journalDir string) []string {
 	return paths
 }
 
-func filterReadOnlyMCPTools(tools []agent.Tool) []agent.Tool {
-	var out []agent.Tool
-	for _, t := range tools {
-		if t == nil {
-			continue
-		}
-		if ro, ok := t.(mcpclient.ReadOnlyTool); ok && ro.IsReadOnly() {
-			out = append(out, t)
-		}
-	}
-	return out
-}
-
-func reservedDaemonBuiltinToolNames() []string {
-	names, _ := codingtools.ToolNames(codingtools.ModeExecute)
-	names = append(names, "spawn_subagents")
-	return append(names, orchestrate.ReservedSubagentToolNames()...)
-}
-
 func firstNonEmpty(vals ...string) string {
 	for _, v := range vals {
 		if trimmed := strings.TrimSpace(v); trimmed != "" {
@@ -435,7 +405,7 @@ func (f *StandardSessionFactory) connectSessionMCP(
 	var mgr *mcpclient.Manager
 	if len(cfgs) > 0 || strings.TrimSpace(resolved.Policy.MCPURL) != "" {
 		var err error
-		mgr, err = mcpclient.NewManager(ctx, cfgs, mcpclient.WithReservedToolNames(reservedDaemonBuiltinToolNames()...))
+		mgr, err = mcpclient.NewManager(ctx, cfgs, mcpclient.WithReservedToolNames(toolruntime.ReservedBuiltinToolNames()...))
 		if err != nil {
 			return nil, nil, fmt.Errorf("daemon: discover MCP servers: %w", err)
 		}
@@ -464,198 +434,69 @@ func (f *StandardSessionFactory) connectSessionMCP(
 	return nil, nil, nil
 }
 
-func (f *StandardSessionFactory) buildToolsForPolicy(
+func (f *StandardSessionFactory) buildCandidate(
 	ctx context.Context,
 	params SessionOpenParams,
 	eff policy.EffectivePolicy,
 	treeMgr *orchestrate.TreeManager,
 	mcpTools []agent.Tool,
 	createJournal bool,
-) (tools []agent.Tool, allowedBuiltins []string, backend *codingtools.RestrictedHostBackend, journal *filejournal.Journal, policyJSON, imageRef string, err error) {
-	cwd := params.CWD
-	if strings.TrimSpace(cwd) == "" {
-		cwd, _ = os.Getwd()
-	}
-	cwd, err = filepath.Abs(cwd)
-	if err != nil {
-		return nil, nil, nil, nil, "", "", err
-	}
+) (*toolruntime.Candidate, error) {
+	extraTools := make([]agent.Tool, 0, len(f.cfg.ExtraTools)+len(params.ExtraTools))
+	extraTools = append(extraTools, f.cfg.ExtraTools...)
+	extraTools = append(extraTools, params.ExtraTools...)
 
-	if eff.ToolFilter.NoTools {
-		return nil, nil, nil, nil, "", "", nil
-	}
-
-	effectiveMCP := mcpTools
-	switch eff.SandboxMode {
-	case policy.SandboxReadOnly:
-		rb, err := codingtools.NewRestrictedHostBackendWithReadableRoots(cwd, true, eff.ReadableRoots)
-		if err != nil {
-			return nil, nil, nil, nil, "", "", err
-		}
-		allRO, err := codingtools.ToolNames(codingtools.ModeReadOnly)
-		if err != nil {
-			return nil, nil, nil, nil, "", "", err
-		}
-		names, err := policy.FilterBuiltinToolNames(allRO, allRO, eff.ToolFilter)
-		if err != nil {
-			return nil, nil, nil, nil, "", "", err
-		}
-		allowedBuiltins = names
-		if len(names) > 0 {
-			base, err := codingtools.NewWithBackend(rb, names)
+	var openJournal toolruntime.JournalOpener
+	if createJournal {
+		openJournal = func(dir string) (*filejournal.Journal, string, bool, error) {
+			if strings.TrimSpace(params.JournalDir) == "" {
+				return nil, "", false, nil
+			}
+			j, err := filejournal.Open(dir, params.JournalDir)
 			if err != nil {
-				return nil, nil, nil, nil, "", "", err
+				return nil, "", false, err
 			}
-			tools = append(tools, base...)
+			return j, "", false, nil
 		}
-		// Never leak mutating/untrusted MCP tools in read-only mode.
-		effectiveMCP = filterReadOnlyMCPTools(mcpTools)
-
-	case policy.SandboxDangerFullAccess:
-		allExec, err := codingtools.ToolNames(codingtools.ModeExecute)
-		if err != nil {
-			return nil, nil, nil, nil, "", "", err
-		}
-		names, err := policy.FilterBuiltinToolNames(allExec, allExec, eff.ToolFilter)
-		if err != nil {
-			return nil, nil, nil, nil, "", "", err
-		}
-		allowedBuiltins = names
-		if len(names) > 0 {
-			base, err := codingtools.New(cwd, names)
-			if err != nil {
-				return nil, nil, nil, nil, "", "", err
+	} else {
+		openJournal = func(dir string) (*filejournal.Journal, string, bool, error) {
+			if eff.SandboxMode == policy.SandboxDangerFullAccess && strings.TrimSpace(params.JournalDir) == "" {
+				return nil, "", false, nil
 			}
-			if createJournal && strings.TrimSpace(params.JournalDir) != "" {
-				j, err := filejournal.Open(cwd, params.JournalDir)
-				if err != nil {
-					return nil, nil, nil, nil, "", "", err
-				}
-				journal = j
-				base = filejournal.Wrap(base, j)
-			} else if !createJournal && strings.TrimSpace(params.JournalDir) != "" {
-				// For read-only fingerprint verification, avoid MkdirAll if journalDir doesn't exist yet,
-				// but use a temporary journal wrapper so ReplayContained tool types/fingerprints match.
-				tmpDir, mkErr := os.MkdirTemp("", "durad-fp-journal-*")
-				if mkErr == nil {
-					if j, jErr := filejournal.Open(cwd, tmpDir); jErr == nil {
-						base = filejournal.Wrap(base, j)
-					}
-					_ = os.RemoveAll(tmpDir)
-				}
+			tmpDir, mkErr := os.MkdirTemp("", "durad-fp-journal-*")
+			if mkErr != nil {
+				return nil, "", false, nil
 			}
-			if treeMgr != nil {
-				base = orchestrate.WrapParentTools(base, treeMgr, cwd)
+			j, jErr := filejournal.Open(dir, tmpDir)
+			if jErr != nil {
+				_ = os.RemoveAll(tmpDir)
+				return nil, "", false, nil
 			}
-			tools = append(tools, base...)
+			return j, tmpDir, true, nil
 		}
-
-	case policy.SandboxWorkspaceWrite:
-		var sbPolicy codingtools.SandboxPolicy
-		if eff.IsLegacy() && params.Source != "queue" {
-			sbPolicy = codingtools.DefaultSandboxPolicy(cwd)
-			sbPolicy.AllowNetwork = eff.NetworkAccess
-			sbPolicy.ReadableRoots = slices.Clone(eff.ReadableRoots)
-		} else {
-			sbPolicy = codingtools.WorkspaceWriteSandboxPolicy(cwd, eff.NetworkAccess, eff.ReadableRoots)
-		}
-		sbPolicy.ProtectedPaths = append(sbPolicy.ProtectedPaths, defaultProtectedPaths(params.SessionDB, params.JournalDir)...)
-		if eff.SandboxBackend == policy.BackendDocker {
-			img := firstNonEmpty(eff.SandboxImage, params.SandboxImage, f.cfg.SandboxImage)
-			sbPolicy.DockerImageRef = img
-		}
-		norm, err := codingtools.NormalizeSandboxPolicy(sbPolicy)
-		if err != nil {
-			return nil, nil, nil, nil, "", "", err
-		}
-		var runner codingtools.CommandRunner
-		if eff.SandboxBackend == policy.BackendDocker {
-			if f.cfg.SandboxRunnerFactory != nil {
-				runner, err = f.cfg.SandboxRunnerFactory(norm)
-			} else {
-				runner, err = codingtools.NewDockerSandboxRunner(ctx, norm, codingtools.DockerRunnerOptions{
-					Image:     norm.DockerImageRef,
-					SessionID: params.SessionID,
-				})
-			}
-		} else {
-			if f.cfg.SandboxRunnerFactory != nil {
-				runner, err = f.cfg.SandboxRunnerFactory(norm)
-			} else {
-				runner, err = codingtools.NewOSSandboxRunner(norm)
-			}
-		}
-		if err != nil {
-			return nil, nil, nil, nil, "", "", err
-		}
-		sb, err := codingtools.NewRestrictedHostBackendWithSandbox(cwd, false, runner, sbPolicy)
-		if err != nil {
-			_ = runner.Close()
-			return nil, nil, nil, nil, "", "", err
-		}
-		backend = sb
-		if b, mErr := json.Marshal(sb.SandboxPolicy()); mErr == nil {
-			policyJSON = string(b)
-		}
-		imageRef = sb.SandboxPolicy().DockerImageRef
-
-		allExec, err := codingtools.ToolNames(codingtools.ModeExecute)
-		if err != nil {
-			_ = sb.Close()
-			return nil, nil, nil, nil, "", "", err
-		}
-		names, err := policy.FilterBuiltinToolNames(allExec, allExec, eff.ToolFilter)
-		if err != nil {
-			_ = sb.Close()
-			return nil, nil, nil, nil, "", "", err
-		}
-		allowedBuiltins = names
-		if len(names) > 0 {
-			base, err := codingtools.NewWithBackend(sb, names)
-			if err != nil {
-				_ = sb.Close()
-				return nil, nil, nil, nil, "", "", err
-			}
-			if createJournal && strings.TrimSpace(params.JournalDir) != "" {
-				j, err := filejournal.Open(cwd, params.JournalDir)
-				if err != nil {
-					_ = sb.Close()
-					return nil, nil, nil, nil, "", "", err
-				}
-				j.SetTargetValidator(sb.ResolveAuthorizedWriteTarget)
-				journal = j
-				base = filejournal.Wrap(base, j)
-			} else if !createJournal {
-				tmpDir, mkErr := os.MkdirTemp("", "durad-fp-journal-*")
-				if mkErr == nil {
-					if j, jErr := filejournal.Open(cwd, tmpDir); jErr == nil {
-						j.SetTargetValidator(sb.ResolveAuthorizedWriteTarget)
-						base = filejournal.Wrap(base, j)
-					}
-					_ = os.RemoveAll(tmpDir)
-				}
-			}
-			if treeMgr != nil {
-				base = orchestrate.WrapParentTools(base, treeMgr, cwd)
-			}
-			tools = append(tools, base...)
-		}
-
-	default:
-		return nil, nil, nil, nil, "", "", fmt.Errorf("daemon: unsupported sandbox mode %q", eff.SandboxMode)
 	}
 
-	tools = append(tools, effectiveMCP...)
-	if len(f.cfg.ExtraTools) > 0 {
-		tools = append(tools, f.cfg.ExtraTools...)
+	var runnerFn toolruntime.SandboxRunnerFunc
+	if f.cfg.SandboxRunnerFactory != nil {
+		runnerFn = func(_ policy.EffectivePolicy, norm codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
+			return f.cfg.SandboxRunnerFactory(norm)
+		}
 	}
-	if len(params.ExtraTools) > 0 {
-		tools = append(tools, params.ExtraTools...)
-	}
-	if (eff.AgentsEnabled || params.EnableSubagents) && treeMgr != nil {
-		tools = append(tools, treeMgr.Tools()...)
-	}
-	return tools, allowedBuiltins, backend, journal, policyJSON, imageRef, nil
+
+	return toolruntime.Build(ctx, toolruntime.BuildRequest{
+		CWD:                 params.CWD,
+		Policy:              eff,
+		Source:              params.Source,
+		SessionID:           params.SessionID,
+		ProtectedPaths:      defaultProtectedPaths(params.SessionDB, params.JournalDir),
+		FallbackDockerImage: firstNonEmpty(params.SandboxImage, f.cfg.SandboxImage),
+		TreeManager:         treeMgr,
+		EnableSubagents:     eff.AgentsEnabled || params.EnableSubagents,
+		MCPTools:            mcpTools,
+		ExtraTools:          extraTools,
+		OpenJournal:         openJournal,
+		SandboxRunner:       runnerFn,
+	})
 }
 
 type preparedRuntime struct {
@@ -666,11 +507,7 @@ type preparedRuntime struct {
 	resolved           policy.ResolvedConfig
 	effPolicy          policy.EffectivePolicy
 	policySnapshotJSON string
-	sandboxPolicyJSON  string
-	imageRef           string
-	tools              []agent.Tool
-	backend            *codingtools.RestrictedHostBackend
-	journal            *filejournal.Journal
+	cand               *toolruntime.Candidate
 	treeMgr            *orchestrate.TreeManager
 	mcpMgr             *mcpclient.Manager
 	mcpTools           []agent.Tool
@@ -681,9 +518,8 @@ type preparedRuntime struct {
 
 func (r *preparedRuntime) closeResources() error {
 	var errs []error
-	if r.backend != nil {
-		errs = append(errs, r.backend.Close())
-		r.backend = nil
+	if r.cand != nil {
+		r.cand.Cleanup()
 	}
 	if r.mcpMgr != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -743,29 +579,26 @@ func (f *StandardSessionFactory) prepareRuntime(ctx context.Context, params Sess
 
 	childMCP := mcpTools
 	if eff.SandboxMode == policy.SandboxReadOnly {
-		childMCP = filterReadOnlyMCPTools(mcpTools)
+		childMCP = mcpclient.FilterReadOnlyTools(mcpTools)
 	}
-	schemaVer := 1
-	if !eff.IsLegacy() {
-		schemaVer = 3
-	}
+	treePol := toolruntime.TreeRuntimePolicy(eff, nil)
 	treeCfg := orchestrate.TreeConfig{
 		Provider:             prov,
 		Model:                model,
 		WorkDir:              cwd,
-		ParentMode:           eff.StoredModeString(),
-		ParentSandboxMode:    string(eff.SandboxMode),
-		ParentSandboxBackend: string(eff.SandboxBackend),
-		ParentNetworkAccess:  eff.NetworkAccess,
-		ParentSandboxImage:   eff.SandboxImage,
-		ParentReadableRoots:  eff.ReadableRoots,
-		ParentNoBuiltins:     eff.ToolFilter.NoBuiltins || eff.ToolFilter.NoTools,
+		ParentMode:           treePol.ParentMode,
+		ParentSandboxMode:    treePol.ParentSandboxMode,
+		ParentSandboxBackend: treePol.ParentSandboxBackend,
+		ParentNetworkAccess:  treePol.ParentNetworkAccess,
+		ParentSandboxImage:   treePol.ParentSandboxImage,
+		ParentReadableRoots:  treePol.ParentReadableRoots,
+		ParentNoBuiltins:     treePol.ParentNoBuiltins,
 		MaxDepth:             1,
 		MCPTools:             childMCP,
 		Trace:                traceRec,
 		SandboxRunnerFactory: f.cfg.SandboxRunnerFactory,
-		EnableV3Roles:        !eff.IsLegacy(),
-		SchemaVersion:        schemaVer,
+		EnableV3Roles:        treePol.EnableV3Roles,
+		SchemaVersion:        treePol.SchemaVersion,
 		ChildPreOpenGuard:    NewChildPreOpenGuard(params.AcknowledgedIntents),
 	}
 	if hookAdapter != nil {
@@ -773,7 +606,7 @@ func (f *StandardSessionFactory) prepareRuntime(ctx context.Context, params Sess
 	}
 	treeMgr := orchestrate.NewTreeManager(treeCfg)
 
-	tools, allowedBuiltins, backend, journal, sandboxPolicyJSON, imageRef, err := f.buildToolsForPolicy(ctx, params, eff, treeMgr, mcpTools, createJournal)
+	cand, err := f.buildCandidate(ctx, params, eff, treeMgr, mcpTools, createJournal)
 	if err != nil {
 		if mcpMgr != nil {
 			_ = mcpMgr.Close(context.Background())
@@ -784,18 +617,7 @@ func (f *StandardSessionFactory) prepareRuntime(ctx context.Context, params Sess
 		return nil, err
 	}
 	// Sync exact parent built-in tool ceiling onto treeMgr so children never regain excluded tools.
-	treeMgr.UpdateRuntimePolicy(orchestrate.TreeRuntimePolicy{
-		ParentMode:           eff.StoredModeString(),
-		ParentSandboxMode:    string(eff.SandboxMode),
-		ParentSandboxBackend: string(eff.SandboxBackend),
-		ParentNetworkAccess:  eff.NetworkAccess,
-		ParentSandboxImage:   eff.SandboxImage,
-		ParentReadableRoots:  eff.ReadableRoots,
-		ParentAllowedTools:   allowedBuiltins,
-		ParentNoBuiltins:     eff.ToolFilter.NoBuiltins || eff.ToolFilter.NoTools,
-		EnableV3Roles:        !eff.IsLegacy(),
-		SchemaVersion:        schemaVer,
-	})
+	treeMgr.UpdateRuntimePolicy(toolruntime.TreeRuntimePolicy(eff, cand.AllowedBuiltins))
 
 	system := params.System
 	if system == "" {
@@ -815,11 +637,7 @@ func (f *StandardSessionFactory) prepareRuntime(ctx context.Context, params Sess
 		resolved:           resolved,
 		effPolicy:          eff,
 		policySnapshotJSON: policySnapshotJSON,
-		sandboxPolicyJSON:  sandboxPolicyJSON,
-		imageRef:           imageRef,
-		tools:              tools,
-		backend:            backend,
-		journal:            journal,
+		cand:               cand,
 		treeMgr:            treeMgr,
 		mcpMgr:             mcpMgr,
 		mcpTools:           mcpTools,
@@ -837,7 +655,7 @@ func (f *StandardSessionFactory) BuildToolCatalog(ctx context.Context, params Se
 	if err != nil {
 		return nil, nil, err
 	}
-	return rt.tools, rt.closeResources, nil
+	return rt.cand.Tools, rt.closeResources, nil
 }
 
 // OpenSession opens or creates a ManagedSession, consuming params.Owner if supplied.
@@ -861,7 +679,7 @@ func (f *StandardSessionFactory) OpenSession(ctx context.Context, params Session
 		Controls: controls,
 		Model:    rt.model,
 		System:   rt.system,
-		Tools:    rt.tools,
+		Tools:    rt.cand.Tools,
 	}
 	sOpts := rt.treeMgr.SessionOptions()
 	if rt.hookAdapter != nil {
@@ -891,6 +709,7 @@ func (f *StandardSessionFactory) OpenSession(ctx context.Context, params Session
 		})
 	}
 
+	backend, journal, _, _ := rt.cand.TakeResources()
 	return &standardManagedSession{
 		factory:            f,
 		id:                 params.SessionID,
@@ -909,10 +728,10 @@ func (f *StandardSessionFactory) OpenSession(ctx context.Context, params Session
 		mode:               rt.effPolicy.StoredModeString(),
 		effPolicy:          rt.effPolicy,
 		policySnapshotJSON: rt.policySnapshotJSON,
-		policyJSON:         rt.sandboxPolicyJSON,
-		imageRef:           rt.imageRef,
-		backend:            rt.backend,
-		journal:            rt.journal,
+		policyJSON:         rt.cand.SandboxPolicyJSON,
+		imageRef:           rt.cand.SandboxImageRef,
+		backend:            backend,
+		journal:            journal,
 	}, nil
 }
 
@@ -1047,21 +866,19 @@ func (s *standardManagedSession) PrepareModeSwitch(ctx context.Context, modeID s
 	}
 	candParams := s.params
 	candParams.ExecMode = nextPol.StoredModeString()
-	tools, allowedBuiltins, backend, journal, sandboxPolicyJSON, imageRef, err := s.factory.buildToolsForPolicy(ctx, candParams, nextPol, s.treeMgr, s.mcpTools, true)
+	cand, err := s.factory.buildCandidate(ctx, candParams, nextPol, s.treeMgr, s.mcpTools, true)
 	if err != nil {
 		return nil, err
 	}
 	return &PreparedModeSwitch{
 		Mode:              nextPol.StoredModeString(),
-		SandboxPolicyJSON: sandboxPolicyJSON,
-		SandboxImageRef:   imageRef,
+		SandboxPolicyJSON: cand.SandboxPolicyJSON,
+		SandboxImageRef:   cand.SandboxImageRef,
 		PolicyJSON:        nextPolJSON,
-		Tools:             tools,
+		Tools:             cand.Tools,
 		System:            s.system,
 		effPolicy:         nextPol,
-		allowedBuiltins:   allowedBuiltins,
-		backend:           backend,
-		journal:           journal,
+		cand:              cand,
 	}, nil
 }
 
@@ -1094,41 +911,19 @@ func (s *standardManagedSession) CommitModeSwitch(
 		if setErr != nil {
 			return setErr
 		}
+		backend, journal, _, _ := prep.cand.TakeResources()
 		s.mu.Lock()
 		oldBackend = s.backend
-		s.backend = prep.backend
-		s.journal = prep.journal
+		s.backend = backend
+		s.journal = journal
 		s.mode = prep.Mode
 		s.effPolicy = prep.effPolicy
 		s.policySnapshotJSON = prep.PolicyJSON
 		s.policyJSON = prep.SandboxPolicyJSON
 		s.imageRef = prep.SandboxImageRef
-		prep.committed = true
 		s.mu.Unlock()
 
-		if s.treeMgr != nil {
-			childMCP := s.mcpTools
-			if prep.effPolicy.SandboxMode == policy.SandboxReadOnly {
-				childMCP = filterReadOnlyMCPTools(s.mcpTools)
-			}
-			s.treeMgr.UpdateConfig(s.provider, s.ds.Model(), prep.Mode, s.cwd, childMCP)
-			schemaVer := 1
-			if !prep.effPolicy.IsLegacy() {
-				schemaVer = 3
-			}
-			s.treeMgr.UpdateRuntimePolicy(orchestrate.TreeRuntimePolicy{
-				ParentMode:           prep.Mode,
-				ParentSandboxMode:    string(prep.effPolicy.SandboxMode),
-				ParentSandboxBackend: string(prep.effPolicy.SandboxBackend),
-				ParentNetworkAccess:  prep.effPolicy.NetworkAccess,
-				ParentSandboxImage:   prep.effPolicy.SandboxImage,
-				ParentReadableRoots:  prep.effPolicy.ReadableRoots,
-				ParentAllowedTools:   prep.allowedBuiltins,
-				ParentNoBuiltins:     prep.effPolicy.ToolFilter.NoBuiltins || prep.effPolicy.ToolFilter.NoTools,
-				EnableV3Roles:        !prep.effPolicy.IsLegacy(),
-				SchemaVersion:        schemaVer,
-			})
-		}
+		toolruntime.SyncTreeManager(s.treeMgr, s.provider, s.ds.Model(), s.cwd, prep.effPolicy, prep.cand.AllowedBuiltins, s.mcpTools)
 		if drained != nil {
 			timer := time.NewTimer(5 * time.Second)
 			select {

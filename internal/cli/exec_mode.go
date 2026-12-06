@@ -19,6 +19,7 @@ import (
 	"github.com/tsukisic/dura/filejournal"
 	"github.com/tsukisic/dura/hooks"
 	"github.com/tsukisic/dura/internal/policy"
+	"github.com/tsukisic/dura/internal/toolruntime"
 	"github.com/tsukisic/dura/mcpclient"
 	"github.com/tsukisic/dura/orchestrate"
 	"github.com/tsukisic/dura/resources"
@@ -172,49 +173,29 @@ func resolveExecMode(flagVal string, res *resources.Resources) (execMode, error)
 	return parseExecMode(resolveSetting(flagVal, res, "execMode"))
 }
 
-func newSubagentTreeManager(prov agent.Provider, model, workDir string, mode execMode, rec *trace.Recorder) *orchestrate.TreeManager {
-	pool := orchestrate.NewPool(orchestrate.PoolConfig{
-		MaxConcurrency: 4,
-		AllowedMode:    codingtools.ModeExecute,
-		Trace:          rec,
-	})
-	return orchestrate.NewTreeManager(orchestrate.TreeConfig{
-		Pool:       pool,
-		Provider:   prov,
-		Model:      model,
-		WorkDir:    workDir,
-		ParentMode: string(mode),
-		MaxDepth:   1,
-		Trace:      rec,
-	})
-}
-
 func newSubagentTreeManagerForPolicy(prov agent.Provider, model, workDir string, eff policy.EffectivePolicy, rec *trace.Recorder) *orchestrate.TreeManager {
 	pool := orchestrate.NewPool(orchestrate.PoolConfig{
 		MaxConcurrency: 4,
 		AllowedMode:    codingtools.ModeExecute,
 		Trace:          rec,
 	})
-	schemaVer := 1
-	if !eff.IsLegacy() {
-		schemaVer = 3
-	}
+	treePol := toolruntime.TreeRuntimePolicy(eff, nil)
 	return orchestrate.NewTreeManager(orchestrate.TreeConfig{
 		Pool:                 pool,
 		Provider:             prov,
 		Model:                model,
 		WorkDir:              workDir,
-		ParentMode:           eff.StoredModeString(),
-		ParentSandboxMode:    string(eff.SandboxMode),
-		ParentSandboxBackend: string(eff.SandboxBackend),
-		ParentNetworkAccess:  eff.NetworkAccess,
-		ParentSandboxImage:   eff.SandboxImage,
-		ParentReadableRoots:  eff.ReadableRoots,
-		ParentNoBuiltins:     eff.ToolFilter.NoBuiltins || eff.ToolFilter.NoTools,
+		ParentMode:           treePol.ParentMode,
+		ParentSandboxMode:    treePol.ParentSandboxMode,
+		ParentSandboxBackend: treePol.ParentSandboxBackend,
+		ParentNetworkAccess:  treePol.ParentNetworkAccess,
+		ParentSandboxImage:   treePol.ParentSandboxImage,
+		ParentReadableRoots:  treePol.ParentReadableRoots,
+		ParentNoBuiltins:     treePol.ParentNoBuiltins,
 		MaxDepth:             1,
 		Trace:                rec,
-		EnableV3Roles:        !eff.IsLegacy(),
-		SchemaVersion:        schemaVer,
+		EnableV3Roles:        treePol.EnableV3Roles,
+		SchemaVersion:        treePol.SchemaVersion,
 	})
 }
 
@@ -277,7 +258,7 @@ func (h *toolHost) initRuntimeFromSettings(ctx context.Context, res *resources.R
 	if h.runtime == nil {
 		h.runtime = &modeRuntime{}
 	}
-	resolved, err := resolvePolicyFromCLI(h.options, res, h.home, h.additionalDirectories)
+	resolved, err := resolvePolicyFromCLI(h.options, res, h.home, nil)
 	if err != nil {
 		return err
 	}
@@ -398,25 +379,13 @@ func (h *toolHost) publishHooks(adapter *hooks.CommandAdapter, diags []hooks.Dia
 }
 
 func reservedBuiltinToolNames() []string {
-	names, _ := codingtools.ToolNames(codingtools.ModeExecute)
-	names = append(names, "spawn_subagents")
-	return append(names, orchestrate.ReservedSubagentToolNames()...)
+	return toolruntime.ReservedBuiltinToolNames()
 }
 
 func (h *toolHost) discoverMCPManager(ctx context.Context, res *resources.Resources, routes *modelRoutes) (*mcpclient.Manager, error) {
 	serverConfigs, trustDiags, err := loadMCPServerConfigs(res, h.options)
 	if err != nil {
 		return nil, err
-	}
-	if len(h.extraMCPServers) > 0 {
-		if serverConfigs == nil {
-			serverConfigs = make(map[string]mcpclient.Config, len(h.extraMCPServers))
-		}
-		for name, cfg := range h.extraMCPServers {
-			if _, exists := serverConfigs[name]; !exists {
-				serverConfigs[name] = cfg
-			}
-		}
 	}
 
 	mgr, err := mcpclient.NewManager(ctx, serverConfigs, mcpclient.WithReservedToolNames(reservedBuiltinToolNames()...))
@@ -501,104 +470,21 @@ func (h *toolHost) modeSystemPrompt(res *resources.Resources, tools []agent.Tool
 	return prompt
 }
 
-func (h *toolHost) ensureFileJournal(cwd string) (*filejournal.Journal, error) {
-	if h.runtime.journal != nil && h.runtime.journal.CWD() == cwd {
-		return h.runtime.journal, nil
-	}
-	h.runtime.resetJournal()
-	stateDir, ephemeral := h.journalStateDir(cwd)
-	j, err := filejournal.Open(cwd, stateDir)
-	if err != nil {
-		return nil, err
-	}
-	h.runtime.journal = j
-	if ephemeral {
-		h.runtime.journalTempDir = stateDir
-	}
-	return j, nil
-}
-
-type modeToolsCandidate struct {
-	mode            execMode
-	effPolicy       policy.EffectivePolicy
-	allowedBuiltins []string
-	tools           []agent.Tool
-	sandboxBackend  *codingtools.RestrictedHostBackend
-	journal         *filejournal.Journal
-	journalTempDir  string
-	journalOwned    bool
-}
-
-func (c *modeToolsCandidate) cleanup() {
-	if c == nil {
-		return
-	}
-	if c.sandboxBackend != nil {
-		_ = c.sandboxBackend.Close()
-		c.sandboxBackend = nil
-	}
-	if c.journalOwned && c.journalTempDir != "" {
-		_ = os.RemoveAll(c.journalTempDir)
-		c.journalTempDir = ""
-	}
-}
-
-func (h *toolHost) sessionProtectedPaths(cwd, journalDir string) []string {
+func (h *toolHost) sessionProtectedPaths() []string {
 	var paths []string
 	if h.target != nil && h.target.Path() != "" {
 		db := h.target.Path()
+		stem := strings.TrimSuffix(db, filepath.Ext(db))
 		paths = append(paths,
 			db,
 			db+"-wal",
 			db+"-shm",
 			db+".dura-owner.lock",
 			db+".name",
-			db+".subagents",
+			stem+".subagents",
 		)
 	}
-	if strings.TrimSpace(journalDir) != "" {
-		paths = append(paths, journalDir)
-	} else {
-		jDir, _ := h.journalStateDir(cwd)
-		if jDir != "" {
-			paths = append(paths, jDir)
-		}
-	}
 	return paths
-}
-
-func (h *toolHost) buildSandboxPolicyFor(res *resources.Resources, eff policy.EffectivePolicy, journalDir string) codingtools.SandboxPolicy {
-	var sbPolicy codingtools.SandboxPolicy
-	if eff.IsLegacy() {
-		sbPolicy = codingtools.DefaultSandboxPolicy(res.CWD)
-		sbPolicy.AllowNetwork = eff.NetworkAccess
-		sbPolicy.ReadableRoots = append(sbPolicy.ReadableRoots, eff.ReadableRoots...)
-	} else {
-		sbPolicy = codingtools.WorkspaceWriteSandboxPolicy(res.CWD, eff.NetworkAccess, eff.ReadableRoots)
-	}
-	sbPolicy.ProtectedPaths = append(sbPolicy.ProtectedPaths, h.sessionProtectedPaths(res.CWD, journalDir)...)
-	if eff.SandboxBackend == policy.BackendDocker {
-		img := eff.SandboxImage
-		if img == "" {
-			img = resolveSetting(h.options.sandboxImage, res, "sandboxImage")
-		}
-		if img == "" && h.runtime != nil {
-			img = h.runtime.sandboxImage
-		}
-		sbPolicy.DockerImageRef = img
-	}
-	return sbPolicy
-}
-
-func (h *toolHost) buildSandboxPolicy(res *resources.Resources, mode execMode, journalDir string) codingtools.SandboxPolicy {
-	eff := legacyPolicyFromExecMode(mode, "", false)
-	if h.runtime != nil && h.runtime.effPolicy != nil {
-		eff = *h.runtime.effPolicy
-		if mode == execModeContainer {
-			eff.SandboxBackend = policy.BackendDocker
-		}
-	}
-	return h.buildSandboxPolicyFor(res, eff, journalDir)
 }
 
 func (h *toolHost) openCandidateJournal(cwd string) (*filejournal.Journal, string, bool, error) {
@@ -650,15 +536,10 @@ func (h *toolHost) effectivePolicyForMode(res *resources.Resources, target execM
 	}
 	eff := legacyPolicyFromExecMode(target, sandboxImage, subagents)
 	eff.ToolFilter = tf
-	if len(h.additionalDirectories) > 0 {
-		if roots, rErr := policy.NormalizeReadableRoots(res.CWD, h.additionalDirectories); rErr == nil {
-			eff.ReadableRoots = roots
-		}
-	}
 	return eff, nil
 }
 
-func (h *toolHost) buildCandidateModeTools(ctx context.Context, res *resources.Resources, target execMode) (*modeToolsCandidate, error) {
+func (h *toolHost) buildCandidateModeTools(ctx context.Context, res *resources.Resources, target execMode) (*toolruntime.Candidate, error) {
 	eff, err := h.effectivePolicyForMode(res, target)
 	if err != nil {
 		return nil, err
@@ -666,178 +547,69 @@ func (h *toolHost) buildCandidateModeTools(ctx context.Context, res *resources.R
 	return h.buildCandidatePolicyTools(ctx, res, eff)
 }
 
-func (h *toolHost) buildCandidatePolicyTools(ctx context.Context, res *resources.Resources, eff policy.EffectivePolicy) (*modeToolsCandidate, error) {
-	target := execModeFromPolicy(eff)
-	cand := &modeToolsCandidate{mode: target, effPolicy: eff}
-	if h.options.noTools || eff.ToolFilter.NoTools {
-		return cand, nil
+func (h *toolHost) buildCandidatePolicyTools(ctx context.Context, res *resources.Resources, eff policy.EffectivePolicy) (*toolruntime.Candidate, error) {
+	if h.options.noTools {
+		eff.ToolFilter.NoTools = true
 	}
 	var (
 		mcpTools  []agent.Tool
 		treeMgr   *orchestrate.TreeManager
 		subagents bool
+		fallbackImg = resolveSetting(h.options.sandboxImage, res, "sandboxImage")
 	)
 	if h.runtime != nil {
 		mcpTools = h.runtime.mcpTools
 		treeMgr = h.runtime.treeMgr
 		subagents = h.runtime.subagents
+		if fallbackImg == "" {
+			fallbackImg = h.runtime.sandboxImage
+		}
 	}
 	if eff.AgentsEnabled {
 		subagents = true
 	}
-
-	var tools []agent.Tool
-	switch eff.SandboxMode {
-	case policy.SandboxDangerFullAccess:
-		allExec := []string{"read", "bash", "edit", "write", "grep", "find", "ls"}
-		defaults := []string{"read", "bash", "edit", "write"}
-		names, err := policy.FilterBuiltinToolNames(allExec, defaults, eff.ToolFilter)
-		if err != nil {
-			return nil, err
-		}
-		cand.allowedBuiltins = names
-		if len(names) > 0 {
-			base, err := codingtools.New(res.CWD, names)
-			if err != nil {
-				return nil, err
-			}
-			j, tempDir, owned, err := h.openCandidateJournal(res.CWD)
-			if err != nil {
-				return nil, err
-			}
-			cand.journal = j
-			cand.journalTempDir = tempDir
-			cand.journalOwned = owned
-			base = filejournal.Wrap(base, j)
-			base = orchestrate.WrapParentTools(base, treeMgr, res.CWD)
-			tools = append(tools, base...)
-		}
-		tools = append(tools, mcpTools...)
-	case policy.SandboxReadOnly:
-		allRO, err := codingtools.ToolNames(codingtools.ModeReadOnly)
-		if err != nil {
-			return nil, err
-		}
-		names, err := policy.FilterBuiltinToolNames(allRO, allRO, eff.ToolFilter)
-		if err != nil {
-			return nil, err
-		}
-		cand.allowedBuiltins = names
-		if len(names) > 0 {
-			var roBackend *codingtools.RestrictedHostBackend
-			if len(eff.ReadableRoots) == 0 {
-				roBackend, err = codingtools.NewRestrictedHostBackend(res.CWD, true)
-			} else {
-				roBackend, err = codingtools.NewRestrictedHostBackendWithReadableRoots(res.CWD, true, eff.ReadableRoots)
-			}
-			if err != nil {
-				return nil, err
-			}
-			base, err := codingtools.NewWithBackend(roBackend, names)
-			if err != nil {
-				return nil, err
-			}
-			tools = append(tools, base...)
-		}
-		for _, t := range mcpTools {
-			if ro, ok := t.(mcpclient.ReadOnlyTool); ok && ro.IsReadOnly() {
-				tools = append(tools, t)
-			}
-		}
-	case policy.SandboxWorkspaceWrite:
-		j, tempDir, owned, err := h.openCandidateJournal(res.CWD)
-		if err != nil {
-			return nil, err
-		}
-		cand.journal = j
-		cand.journalTempDir = tempDir
-		cand.journalOwned = owned
-
-		sbPolicy := h.buildSandboxPolicyFor(res, eff, j.StateDir())
-		norm, err := codingtools.NormalizeSandboxPolicy(sbPolicy)
-		if err != nil {
-			cand.cleanup()
-			return nil, err
-		}
-		var runner codingtools.CommandRunner
-		if h.sandboxRunnerFactory != nil {
-			runner, err = h.sandboxRunnerFactory(target, norm)
-		} else if eff.SandboxBackend == policy.BackendDocker {
-			sessionID := ""
-			if h.target != nil && h.target.Path() != "" {
-				sessionID = strings.TrimSuffix(filepath.Base(h.target.Path()), ".sqlite")
-			}
-			runner, err = codingtools.NewDockerSandboxRunner(ctx, norm, codingtools.DockerRunnerOptions{
-				Image:     norm.DockerImageRef,
-				SessionID: sessionID,
-			})
-		} else {
-			runner, err = codingtools.NewOSSandboxRunner(norm)
-		}
-		if err != nil {
-			cand.cleanup()
-			return nil, err
-		}
-		sandboxBackend, err := codingtools.NewRestrictedHostBackendWithSandbox(res.CWD, false, runner, sbPolicy)
-		if err != nil {
-			_ = runner.Close()
-			cand.cleanup()
-			return nil, err
-		}
-		cand.sandboxBackend = sandboxBackend
-
-		allExec, err := codingtools.ToolNames(codingtools.ModeExecute)
-		if err != nil {
-			cand.cleanup()
-			return nil, err
-		}
-		names, err := policy.FilterBuiltinToolNames(allExec, allExec, eff.ToolFilter)
-		if err != nil {
-			cand.cleanup()
-			return nil, err
-		}
-		cand.allowedBuiltins = names
-		if len(names) > 0 {
-			base, err := codingtools.NewWithBackend(sandboxBackend, names)
-			if err != nil {
-				cand.cleanup()
-				return nil, err
-			}
-			j.SetTargetValidator(sandboxBackend.ResolveAuthorizedWriteTarget)
-			base = filejournal.Wrap(base, j)
-			base = orchestrate.WrapParentTools(base, treeMgr, res.CWD)
-			tools = append(tools, base...)
-		}
-		tools = append(tools, mcpTools...)
-	default:
-		return nil, fmt.Errorf("unknown sandbox mode %q", eff.SandboxMode)
+	sessionID := ""
+	if h.target != nil && h.target.Path() != "" {
+		sessionID = strings.TrimSuffix(filepath.Base(h.target.Path()), ".sqlite")
 	}
-
-	if subagents && treeMgr != nil {
-		tools = append(tools, treeMgr.Tools()...)
+	var runnerFn toolruntime.SandboxRunnerFunc
+	if h.sandboxRunnerFactory != nil {
+		runnerFn = func(e policy.EffectivePolicy, norm codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
+			return h.sandboxRunnerFactory(execModeFromPolicy(e), norm)
+		}
 	}
-	cand.tools = tools
-	return cand, nil
+	return toolruntime.Build(ctx, toolruntime.BuildRequest{
+		CWD:                 res.CWD,
+		Policy:              eff,
+		Source:              "cli",
+		SessionID:           sessionID,
+		ProtectedPaths:      h.sessionProtectedPaths(),
+		ProtectJournalDir:   true,
+		FallbackDockerImage: fallbackImg,
+		TreeManager:         treeMgr,
+		EnableSubagents:     subagents,
+		MCPTools:            mcpTools,
+		OpenJournal:         h.openCandidateJournal,
+		SandboxRunner:       runnerFn,
+	})
 }
 
-func (h *toolHost) commitCandidateLocked(cand *modeToolsCandidate, res *resources.Resources, routes *modelRoutes) *codingtools.RestrictedHostBackend {
+func (h *toolHost) commitCandidateLocked(cand *toolruntime.Candidate, res *resources.Resources, routes *modelRoutes) *codingtools.RestrictedHostBackend {
 	if h.runtime == nil {
 		h.runtime = &modeRuntime{mode: execModeHost}
 	}
 	oldBackend := h.runtime.sandboxBackend
-	h.runtime.mode = cand.mode
-	effCopy := cand.effPolicy
+	effCopy := cand.Policy
+	h.runtime.mode = execModeFromPolicy(effCopy)
 	h.runtime.effPolicy = &effCopy
-	h.runtime.sandboxBackend = cand.sandboxBackend
-	cand.sandboxBackend = nil
-	if cand.journal != nil {
-		if cand.journalOwned {
+	backend, journal, journalTempDir, journalOwned := cand.TakeResources()
+	h.runtime.sandboxBackend = backend
+	if journal != nil {
+		if journalOwned {
 			h.runtime.resetJournal()
-			h.runtime.journalTempDir = cand.journalTempDir
-			cand.journalTempDir = ""
-			cand.journalOwned = false
+			h.runtime.journalTempDir = journalTempDir
 		}
-		h.runtime.journal = cand.journal
+		h.runtime.journal = journal
 	}
 	if h.runtime.treeMgr != nil {
 		var prov agent.Provider
@@ -852,33 +624,7 @@ func (h *toolHost) commitCandidateLocked(cand *modeToolsCandidate, res *resource
 		if res != nil {
 			cwd = res.CWD
 		}
-		childMCP := h.runtime.mcpTools
-		if effCopy.SandboxMode == policy.SandboxReadOnly {
-			var roOnly []agent.Tool
-			for _, t := range childMCP {
-				if ro, ok := t.(mcpclient.ReadOnlyTool); ok && ro.IsReadOnly() {
-					roOnly = append(roOnly, t)
-				}
-			}
-			childMCP = roOnly
-		}
-		h.runtime.treeMgr.UpdateConfig(prov, model, effCopy.StoredModeString(), cwd, childMCP)
-		schemaVer := 1
-		if !effCopy.IsLegacy() {
-			schemaVer = 3
-		}
-		h.runtime.treeMgr.UpdateRuntimePolicy(orchestrate.TreeRuntimePolicy{
-			ParentMode:           effCopy.StoredModeString(),
-			ParentSandboxMode:    string(effCopy.SandboxMode),
-			ParentSandboxBackend: string(effCopy.SandboxBackend),
-			ParentNetworkAccess:  effCopy.NetworkAccess,
-			ParentSandboxImage:   effCopy.SandboxImage,
-			ParentReadableRoots:  effCopy.ReadableRoots,
-			ParentAllowedTools:   cand.allowedBuiltins,
-			ParentNoBuiltins:     effCopy.ToolFilter.NoBuiltins || effCopy.ToolFilter.NoTools,
-			EnableV3Roles:        !effCopy.IsLegacy(),
-			SchemaVersion:        schemaVer,
-		})
+		toolruntime.SyncTreeManager(h.runtime.treeMgr, prov, model, cwd, effCopy, cand.AllowedBuiltins, h.runtime.mcpTools)
 	}
 	return oldBackend
 }
@@ -899,7 +645,7 @@ func (h *toolHost) buildModeTools(ctx context.Context, res *resources.Resources,
 	if oldBackend != nil {
 		_ = oldBackend.Close()
 	}
-	return cand.tools, nil
+	return cand.Tools, nil
 }
 
 // journalStateDir derives a deterministic state directory per persisted durable
@@ -920,19 +666,6 @@ func (h *toolHost) currentMode() execMode {
 		return execModeHost
 	}
 	return h.runtime.mode
-}
-
-func (h *toolHost) currentACPModeID() string {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.runtime != nil && h.runtime.effPolicy != nil {
-		return h.runtime.effPolicy.ACPModeID()
-	}
-	mode := execModeHost
-	if h.runtime != nil && h.runtime.mode != "" {
-		mode = h.runtime.mode
-	}
-	return legacyPolicyFromExecMode(mode, "", false).ACPModeID()
 }
 
 func (h *toolHost) statusBadge() string {
@@ -1013,7 +746,7 @@ func (h *toolHost) switchPolicyMode(ctx context.Context, rawMode string) (string
 	if err != nil {
 		return "", err
 	}
-	defer cand.cleanup()
+	defer cand.Cleanup()
 
 	commitUnderLock := func(activeOrParked bool) error {
 		if activeOrParked {
@@ -1030,9 +763,9 @@ func (h *toolHost) switchPolicyMode(ctx context.Context, rawMode string) (string
 		if c != nil {
 			c.modelControlMu.Lock()
 			execution := c.routes.execution()
-			system := h.modeSystemPrompt(res, cand.tools)
+			system := h.modeSystemPrompt(res, cand.Tools)
 			if h.target != nil {
-				drained, setErr = h.target.SetExecution(execution, system, cand.tools)
+				drained, setErr = h.target.SetExecution(execution, system, cand.Tools)
 			}
 			c.modelControlMu.Unlock()
 		}

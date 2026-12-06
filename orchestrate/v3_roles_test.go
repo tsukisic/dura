@@ -183,6 +183,49 @@ func TestV3RolesWorkerInheritsWorkspaceWriteNetworkBackendAndToolCeiling(t *test
 	if err := checkSubagentModeAllowedWithConfig("read-only", mgr.config(), "worker", true, true); err == nil {
 		t.Fatal("read-only parent must not be allowed to spawn worker")
 	}
+
+	// 6. danger-full-access parent with unified 7 built-ins: explorer keeps grep/find/ls;
+	//    legacy host subagent never gets bash.
+	mgr.UpdateRuntimePolicy(TreeRuntimePolicy{
+		ParentMode:         "danger-full-access",
+		ParentSandboxMode:  "danger-full-access",
+		ParentAllowedTools: []string{"read", "bash", "edit", "write", "grep", "find", "ls"},
+		EnableV3Roles:      true,
+		SchemaVersion:      3,
+	})
+	dfaExplorerTools, err := mgr.buildChildTools(nil, SubagentRecord{
+		ID:      "exp-dfa",
+		Depth:   1,
+		Mode:    "explorer",
+		WorkDir: canonWork,
+	}, mgr.config())
+	if err != nil {
+		t.Fatalf("buildChildTools dfa explorer: %v", err)
+	}
+	var dfaExpNames []string
+	for _, tl := range dfaExplorerTools {
+		dfaExpNames = append(dfaExpNames, tl.Spec().Name)
+	}
+	for _, want := range []string{"read", "grep", "find", "ls"} {
+		if !slices.Contains(dfaExpNames, want) {
+			t.Fatalf("danger-full-access explorer missing %q: %v", want, dfaExpNames)
+		}
+	}
+	hostChildTools, err := mgr.buildChildTools(nil, SubagentRecord{
+		ID:         "host-nobash",
+		Depth:      1,
+		Mode:       "host",
+		WorkDir:    canonWork,
+		JournalDir: journalDir,
+	}, mgr.config())
+	if err != nil {
+		t.Fatalf("buildChildTools host: %v", err)
+	}
+	for _, tl := range hostChildTools {
+		if tl.Spec().Name == "bash" {
+			t.Fatalf("host subagent must not expose bash")
+		}
+	}
 }
 
 func TestV3WorkerDangerFullAccessHostBashReplayUnsafeAndRootLease(t *testing.T) {
