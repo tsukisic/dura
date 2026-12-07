@@ -444,9 +444,13 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 		now := host.Now()
 		if isWritableSubagentMode(mode) {
 			leasePath := writeLeasePathForSubagent(cfg, mode, workDir)
+			if err := m.checkMemoryLeaseConflict(host, id, leasePath); err != nil {
+				return err
+			}
 			if err := acquireWriteLeaseLocked(&state, id, id, leasePath, false, now); err != nil {
 				return err
 			}
+			m.materializeMemoryIntentLeases(host, &state)
 		}
 
 		turnKey := subagentTurnKey(id, 1)
@@ -623,9 +627,13 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 		now := host.Now()
 		if isWritableSubagentMode(rec.Mode) {
 			leasePath := writeLeasePathForSubagent(cfg, rec.Mode, rec.WorkDir)
+			if err := m.checkMemoryLeaseConflict(host, rec.ID, leasePath); err != nil {
+				return err
+			}
 			if err := acquireWriteLeaseLocked(&state, rec.ID, rec.ID, leasePath, false, now); err != nil {
 				return err
 			}
+			m.materializeMemoryIntentLeases(host, &state)
 		}
 
 		nextTurn := max(rec.LastTurn, rec.ActiveTurn) + 1

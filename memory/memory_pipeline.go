@@ -349,25 +349,23 @@ func (e *MemoryEngine) runStage1SessionSummaries(ctx context.Context, client *Ch
 		}
 		key := batch.Agent + "/" + batch.SessionID
 		if !out.Skip && strings.TrimSpace(out.Summary) != "" {
-			if reason := sensitiveReason(out.Topic + "\n" + out.Summary + "\n" + strings.Join(out.ReusableKnowledge, "\n")); reason == "" {
-				lessonScope := resolveStage1LessonScope(batch, out, existingTopics)
-				recorded, lErr := e.recordStage1Lessons(batch, out, lessonScope, priorHeads, now)
-				if lErr != nil {
-					return written, scopes, addedLessons, calls, lErr
-				}
-				addedLessons += len(recorded)
-				rel, wErr := e.writeStage1SummaryFile(batch, out, lessonScope, recorded, prior, now)
-				if wErr != nil {
-					return written, scopes, addedLessons, calls, wErr
-				}
-				written = append(written, rel)
-				addScope(lessonScope)
-				if prior != nil && prior.Scope != "" {
-					addScope(prior.Scope)
-				}
-				if out.Domain == "user" || out.Domain == "life" || out.Domain == "infra" || out.Domain == "general" {
-					addScope(memoryGlobalScope)
-				}
+			lessonScope := resolveStage1LessonScope(batch, out, existingTopics)
+			recorded, lErr := e.recordStage1Lessons(batch, out, lessonScope, priorHeads, now)
+			if lErr != nil {
+				return written, scopes, addedLessons, calls, lErr
+			}
+			addedLessons += len(recorded)
+			rel, wErr := e.writeStage1SummaryFile(batch, out, lessonScope, recorded, prior, now)
+			if wErr != nil {
+				return written, scopes, addedLessons, calls, wErr
+			}
+			written = append(written, rel)
+			addScope(lessonScope)
+			if prior != nil && prior.Scope != "" {
+				addScope(prior.Scope)
+			}
+			if out.Domain == "user" || out.Domain == "life" || out.Domain == "infra" || out.Domain == "general" {
+				addScope(memoryGlobalScope)
 			}
 		}
 		if err := saveWatermark(e.store, watermark{
@@ -746,9 +744,6 @@ func (e *MemoryEngine) recordStage1Lessons(batch stage1SessionBatch, out stage1S
 				title = firstLineOf(body)
 			}
 			if body == "" || (symptom == "" && title == "") {
-				continue
-			}
-			if reason := sensitiveReason(title + "\n" + symptom + "\n" + body); reason != "" {
 				continue
 			}
 			if symptom == "" {
@@ -1338,9 +1333,6 @@ func (st *stage2State) compile(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if reason := sensitiveReason(cardBody); reason != "" {
-			return fmt.Errorf("%w：主题卡 %s 命中%s", errMemorySensitive, upd.Slug, reason)
-		}
 		title := oneLineText(upd.Title)
 		if title == "" && hasPrior {
 			title = priorCard.Title
@@ -1437,9 +1429,6 @@ func (st *stage2State) fitBudget(ctx context.Context) error {
 		if err := validateMemorySummaryTopicMap(coreContent, st.finalActiveCards); err != nil {
 			return err
 		}
-	}
-	if reason := sensitiveReason(coreContent); reason != "" {
-		return fmt.Errorf("%w：总览输出命中%s", errMemorySensitive, reason)
 	}
 	st.coreContent = coreContent
 	return nil
@@ -2192,9 +2181,6 @@ func (e *MemoryEngine) MergeTopicCards(ctx context.Context, fromSlug, intoSlug, 
 				dst.Slug, len(strings.TrimSpace(mergedBody)), memoryTopicHardBytes,
 			)
 		}
-	}
-	if r := sensitiveReason(mergedBody); r != "" {
-		return MemoryTopicCard{}, MemoryTopicCard{}, calls, fmt.Errorf("%w：合并后的主题卡 %s 命中%s", errMemorySensitive, dst.Slug, r)
 	}
 
 	unlock, err := e.acquireTopicLifecycleLock()

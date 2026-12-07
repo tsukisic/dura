@@ -12,19 +12,6 @@ import (
 	"github.com/tsukisic/dura/resources"
 )
 
-func skillReader(tools []agent.Tool) string {
-	reader := ""
-	for _, tool := range tools {
-		switch tool.Spec().Name {
-		case "read":
-			return "read"
-		case "bash":
-			reader = "bash"
-		}
-	}
-	return reader
-}
-
 func (c *commandSet) expandMessageSkills(messages []agent.Message) {
 	for i := range messages {
 		for j, block := range messages[i].Content {

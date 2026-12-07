@@ -189,10 +189,10 @@ func TestMCPHandshakeAndProtocolErrors(t *testing.T) {
 	}
 	// A failing memory_add reports through isError too.
 	reply = session.rpc("tools/call", map[string]any{"name": "memory_add",
-		"arguments": map[string]any{"text": "我的密码是 hunter2"}}, false)
+		"arguments": map[string]any{"text": "   "}}, false)
 	result, _ = reply["result"].(map[string]any)
 	if isErr, _ := result["isError"].(bool); !isErr {
-		t.Fatalf("sensitive text accepted: %+v", reply)
+		t.Fatalf("empty text accepted: %+v", reply)
 	}
 }
 

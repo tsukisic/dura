@@ -8,6 +8,7 @@ import (
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/internal/autocomplete"
 	"github.com/tsukisic/dura/sdk"
 	journal "github.com/tsukisic/dura/transcript"
 )
@@ -242,7 +243,7 @@ func (m *model) showHelp() {
 	if m.modelHost() != nil {
 		add("app.thinking.cycle", "Cycle thinking level")
 	}
-	lines = append(lines, "/tree              Browse conversation history", "/settings          Display settings", "/debug             Save a local terminal diagnostic", "/quit              Exit GoPi")
+	lines = append(lines, "/tree              Browse conversation history", "/settings          Display settings", "/debug             Save a local terminal diagnostic", "/quit              Exit Dura")
 	if m.canSetModel() {
 		lines = append(lines, "/model [id]      Switch model")
 		add("app.model.select", "Open the model selector")
@@ -264,7 +265,16 @@ func (m *model) showHelp() {
 		}
 		for _, name := range commands.Names() {
 			if !names[name] {
-				lines = append(lines, "/"+singleLine(name))
+				clean := singleLine(name)
+				desc := autocomplete.CommandDescription(name)
+				if desc == "" && strings.HasPrefix(clean, "skill:") {
+					desc = "Run skill " + strings.TrimPrefix(clean, "skill:")
+				}
+				if desc != "" {
+					lines = append(lines, fmt.Sprintf("/%-17s %s", clean, desc))
+				} else {
+					lines = append(lines, "/"+clean)
+				}
 				names[name] = true
 			}
 		}

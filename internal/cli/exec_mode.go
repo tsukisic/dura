@@ -461,13 +461,11 @@ func hasConfiguredEndpoint(configs map[string]mcpclient.Config, endpoint string)
 }
 
 func (h *toolHost) modeSystemPrompt(res *resources.Resources, tools []agent.Tool) string {
-	prompt := res.SystemPromptWithReader(defaultCodingPrompt(tools), skillReader(tools))
-	if h.runtime != nil && h.runtime.mcpManager != nil {
-		if instr := strings.TrimSpace(h.runtime.mcpManager.Instructions()); instr != "" {
-			prompt += "\n\n<mcp_instructions>\n" + instr + "\n</mcp_instructions>"
-		}
+	var mcpMgr *mcpclient.Manager
+	if h.runtime != nil {
+		mcpMgr = h.runtime.mcpManager
 	}
-	return prompt
+	return toolruntime.AssembleSystemPrompt(res, tools, mcpMgr)
 }
 
 func (h *toolHost) sessionProtectedPaths() []string {
@@ -829,7 +827,7 @@ func (h *toolHost) traceCommand(args string) (string, error) {
 		if traceID == "" {
 			return "no active trace_id and no --trace-file configured", nil
 		}
-		out.WriteString("(no --trace-file configured; use this trace_id to query gateway /admin/traces/" + traceID + ")")
+		out.WriteString("(no --trace-file configured; use this trace_id to query CapGate /admin/traces/" + traceID + ")")
 		return out.String(), nil
 	}
 	events, err := trace.ReadFile(tracePath, trace.Filter{TraceID: traceID})

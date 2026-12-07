@@ -28,7 +28,7 @@ func Run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer)
 	return RunExecutable(ctx, "dura", args, in, out, stderr)
 }
 
-// RunExecutable runs GoPi using the unified durable SQLite engine.
+// RunExecutable runs Dura using the unified durable SQLite engine.
 func RunExecutable(ctx context.Context, execName string, args []string, in, out *os.File, stderr io.Writer) error {
 	if isACPExecutableName(execName) {
 		return acpCommand(ctx, args, in, out, stderr)

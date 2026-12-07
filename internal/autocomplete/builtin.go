@@ -88,13 +88,32 @@ func slashCommands(prefix string, convo sdk.Conversation, commands []sdk.Command
 	return items
 }
 
+// CommandDescription returns the short help description for a built-in or host
+// slash command, or "" when none is registered.
+func CommandDescription(name string) string {
+	return commandHelp[name]
+}
+
 var commandHelp = map[string]string{
-	"resume": "Continue interrupted work. Use /resume list for saved sessions",
-	"tasks":  "Inspect, signal, or cancel durable work",
-	"tree":   "Navigate the current conversation tree", "fork": "Start a branch from an earlier message",
-	"compact": "Summarize older messages", "model": "Choose the active model", "effort": "Choose the reasoning effort",
-	"settings": "Change terminal and session settings", "debug": "Save local terminal diagnostics",
-	"new": "Start a conversation", "session": "Show current session details", "export": "Export the current transcript",
-	"copy": "Copy the last assistant reply", "quit": "Exit GoPi", "hotkeys": "Show keyboard shortcuts",
-	"agents": "Inspect durable subagent tree and live progress",
+	"resume":   "Continue interrupted work. Use /resume list for saved sessions",
+	"tasks":    "Inspect, signal, or cancel durable work",
+	"tree":     "Navigate the current conversation tree",
+	"fork":     "Start a branch from an earlier message",
+	"compact":  "Summarize older messages",
+	"model":    "Choose the active model",
+	"effort":   "Choose the reasoning effort",
+	"settings": "Change terminal and session settings",
+	"debug":    "Save local terminal diagnostics",
+	"new":      "Start a conversation",
+	"clone":    "Clone this session to a new file",
+	"name":     "Show or set the session display name",
+	"mode":     "Show or switch execution mode",
+	"trace":    "Show execution trace for this session",
+	"trust":    "Manage project folder trust",
+	"session":  "Show current session details",
+	"export":   "Export the current transcript",
+	"copy":     "Copy the last assistant reply",
+	"quit":     "Exit Dura",
+	"hotkeys":  "Show keyboard shortcuts",
+	"agents":   "Inspect durable subagent tree and live progress",
 }

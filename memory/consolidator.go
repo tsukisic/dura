@@ -1000,9 +1000,6 @@ func normalizeAction(action memoryAction) (memoryAction, error) {
 		if action.Content == "" {
 			return memoryAction{}, errors.New("add/revise 需要 content")
 		}
-		if reason := sensitiveReason(action.Title + "\n" + action.Content); reason != "" {
-			return memoryAction{}, fmt.Errorf("%w：命中%s", errMemorySensitive, reason)
-		}
 	}
 	if action.Title == "" {
 		action.Title = firstLineOf(action.Content)

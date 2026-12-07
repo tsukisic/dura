@@ -91,7 +91,7 @@ func (m *model) regularExitView() tea.View {
 	if path == "" {
 		return tea.NewView(" ")
 	}
-	command := "gopi --tui-mode regular --session '" + strings.ReplaceAll(path, "'", "'\"'\"'") + "'"
+	command := "dura --tui-mode regular --session '" + strings.ReplaceAll(path, "'", "'\"'\"'") + "'"
 	// Bubble Tea clears the final row when it returns control to the shell.
 	lines := wrapText("To resume this session: "+command, m.width, m.colors.text)
 	return tea.NewView(strings.Join(append(lines, " "), "\n"))

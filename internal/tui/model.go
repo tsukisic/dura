@@ -95,7 +95,6 @@ type model struct {
 
 func newModel(ctx context.Context, c sdk.Conversation, inbox *inbox, initial []agent.Message, commands []sdk.Commands) *model {
 	editor := textarea.New()
-	editor.Placeholder = "Message GoPi"
 	editor.Placeholder = "Message"
 	editor.ShowLineNumbers = false
 	editor.CharLimit = 0

@@ -112,6 +112,9 @@ type TreeManager struct {
 	runnerMu sync.Mutex
 	runners  map[runnerKey]*activeRunner
 
+	leaseMu      sync.Mutex
+	memoryLeases map[*durablesession.SubagentHost]map[string]*inMemoryLease
+
 	notifiedMu    sync.Mutex
 	notifiedStops map[string]bool
 }
@@ -149,6 +152,7 @@ func NewTreeManager(cfg TreeConfig) *TreeManager {
 		hostDetachers: make(map[*durablesession.SubagentHost]func()),
 		tempStateDirs: make(map[*durablesession.SubagentHost]string),
 		runners:       make(map[runnerKey]*activeRunner),
+		memoryLeases:  make(map[*durablesession.SubagentHost]map[string]*inMemoryLease),
 		notifiedStops: make(map[string]bool),
 	}
 }
@@ -187,6 +191,7 @@ func (m *TreeManager) AttachSession(s *durablesession.Session) error {
 		},
 		OnClose: func() {
 			m.drainRunnersForHost(host)
+			m.clearMemoryLeasesForHost(host)
 			m.cleanupTempStateDir(host)
 			m.mu.Lock()
 			if fn := m.hostDetachers[host]; fn != nil {

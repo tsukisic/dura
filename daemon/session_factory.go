@@ -514,6 +514,7 @@ type preparedRuntime struct {
 	hookAdapter        *hooks.CommandAdapter
 	traceRec           *trace.Recorder
 	system             string
+	explicitSystem     bool
 }
 
 func (r *preparedRuntime) closeResources() error {
@@ -623,10 +624,9 @@ func (f *StandardSessionFactory) prepareRuntime(ctx context.Context, params Sess
 	if system == "" {
 		system = f.cfg.System
 	}
-	if createJournal && system == "" && strings.TrimSpace(f.cfg.HomeDir) != "" {
-		if res, rErr := resources.LoadWithOptions(cwd, f.cfg.HomeDir, resolved.ProjectTrusted, resources.LoadOptions{}); rErr == nil {
-			system = res.SystemPrompt("")
-		}
+	explicitSystem := system != ""
+	if createJournal && !explicitSystem {
+		system = f.assembleSystemPrompt(cwd, resolved.ProjectTrusted, cand.Tools, mcpMgr)
 	}
 
 	return &preparedRuntime{
@@ -644,7 +644,18 @@ func (f *StandardSessionFactory) prepareRuntime(ctx context.Context, params Sess
 		hookAdapter:        hookAdapter,
 		traceRec:           traceRec,
 		system:             system,
+		explicitSystem:     explicitSystem,
 	}, nil
+}
+
+func (f *StandardSessionFactory) assembleSystemPrompt(cwd string, projectTrusted bool, tools []agent.Tool, mcpMgr *mcpclient.Manager) string {
+	var res *resources.Resources
+	if strings.TrimSpace(f.cfg.HomeDir) != "" {
+		if loaded, err := resources.LoadWithOptions(cwd, f.cfg.HomeDir, projectTrusted, resources.LoadOptions{}); err == nil {
+			res = loaded
+		}
+	}
+	return toolruntime.AssembleSystemPrompt(res, tools, mcpMgr)
 }
 
 // BuildToolCatalog constructs a candidate live tool catalog for fingerprint
@@ -719,6 +730,8 @@ func (f *StandardSessionFactory) OpenSession(ctx context.Context, params Session
 		provider:           rt.prov,
 		registry:           rt.registry,
 		system:             rt.system,
+		explicitSystem:     rt.explicitSystem,
+		projectTrusted:     rt.resolved.ProjectTrusted,
 		ds:                 ds,
 		treeMgr:            rt.treeMgr,
 		mcpMgr:             rt.mcpMgr,
@@ -745,10 +758,12 @@ type standardManagedSession struct {
 	cwd        string
 	path       string
 	journalDir string
-	provider   agent.Provider
-	registry   *provider.Registry
-	system     string
-	ds         *durablesession.Session
+	provider       agent.Provider
+	registry       *provider.Registry
+	system         string
+	explicitSystem bool
+	projectTrusted bool
+	ds             *durablesession.Session
 	treeMgr    *orchestrate.TreeManager
 	mcpMgr     *mcpclient.Manager
 	mcpTools   []agent.Tool
@@ -855,6 +870,7 @@ func (s *standardManagedSession) SetThinking(_ context.Context, level string) (a
 func (s *standardManagedSession) PrepareModeSwitch(ctx context.Context, modeID string) (*PreparedModeSwitch, error) {
 	s.mu.Lock()
 	curPol := s.effPolicy
+	curSystem := s.system
 	s.mu.Unlock()
 	nextPol, err := curPol.WithModeSwitch(modeID)
 	if err != nil {
@@ -870,13 +886,17 @@ func (s *standardManagedSession) PrepareModeSwitch(ctx context.Context, modeID s
 	if err != nil {
 		return nil, err
 	}
+	nextSystem := curSystem
+	if !s.explicitSystem {
+		nextSystem = s.factory.assembleSystemPrompt(s.cwd, s.projectTrusted, cand.Tools, s.mcpMgr)
+	}
 	return &PreparedModeSwitch{
 		Mode:              nextPol.StoredModeString(),
 		SandboxPolicyJSON: cand.SandboxPolicyJSON,
 		SandboxImageRef:   cand.SandboxImageRef,
 		PolicyJSON:        nextPolJSON,
 		Tools:             cand.Tools,
-		System:            s.system,
+		System:            nextSystem,
 		effPolicy:         nextPol,
 		cand:              cand,
 	}, nil
@@ -916,6 +936,7 @@ func (s *standardManagedSession) CommitModeSwitch(
 		oldBackend = s.backend
 		s.backend = backend
 		s.journal = journal
+		s.system = prep.System
 		s.mode = prep.Mode
 		s.effPolicy = prep.effPolicy
 		s.policySnapshotJSON = prep.PolicyJSON

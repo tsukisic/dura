@@ -150,3 +150,116 @@ func TestSessionDirectoryNormalizationAndRegistryLookup(t *testing.T) {
 	}
 	_ = hFlat.Close()
 }
+
+func TestDeleteSessionRemovesEmptyBucketDirAndPreservesNonEmptyDir(t *testing.T) {
+	ctx := context.Background()
+	root := shortTempDir(t)
+	home := filepath.Join(root, "home")
+	workSingle := filepath.Join(root, "work-single")
+	workShared := filepath.Join(root, "work-shared")
+	for _, dir := range []string{workSingle, workShared} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	d, err := daemon.Start(ctx, daemon.Config{
+		DataDir:            filepath.Join(root, "data"),
+		MemoryDir:          filepath.Join(root, "mem"),
+		HomeDir:            home,
+		DefaultCWD:         workSingle,
+		Model:              "test-model",
+		SessionFactory:     daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{Provider: dirTestProvider{}, Model: "test-model", DefaultExecMode: "host"}),
+		DisableMemoryLoops: true,
+		TickInterval:       25 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	backend := d.Registry().NewConnBackend()
+
+	// Case 1: Deleting the sole active session in a bucket removes the empty bucket directory.
+	h1, err := backend.CreateSession(ctx, acp.CreateSessionRequest{CWD: workSingle})
+	if err != nil {
+		t.Fatalf("CreateSession workSingle: %v", err)
+	}
+	bucketSingle := daemon.SessionDirectory(home, workSingle)
+	if _, err := os.Stat(bucketSingle); err != nil {
+		t.Fatalf("expected bucket %s to exist: %v", bucketSingle, err)
+	}
+	if err := backend.DeleteSession(ctx, h1.ID()); err != nil {
+		t.Fatalf("DeleteSession active sole session: %v", err)
+	}
+	if _, err := os.Stat(bucketSingle); !os.IsNotExist(err) {
+		t.Fatalf("expected empty bucket %s to be removed after deleting sole session, stat err=%v", bucketSingle, err)
+	}
+
+	// Case 2: Deleting one session when another session shares the same bucket MUST keep the directory and sibling.
+	hA, err := backend.CreateSession(ctx, acp.CreateSessionRequest{CWD: workShared})
+	if err != nil {
+		t.Fatalf("CreateSession workShared A: %v", err)
+	}
+	hB, err := backend.CreateSession(ctx, acp.CreateSessionRequest{CWD: workShared})
+	if err != nil {
+		t.Fatalf("CreateSession workShared B: %v", err)
+	}
+	idA, idB := hA.ID(), hB.ID()
+	bucketShared := daemon.SessionDirectory(home, workShared)
+	if err := hA.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := hB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Delete closed session A while closed session B remains.
+	if err := backend.DeleteSession(ctx, idA); err != nil {
+		t.Fatalf("DeleteSession closed A: %v", err)
+	}
+	if _, err := os.Stat(bucketShared); err != nil {
+		t.Fatalf("expected non-empty bucket %s to remain: %v", bucketShared, err)
+	}
+	if _, err := os.Stat(filepath.Join(bucketShared, idB+".sqlite")); err != nil {
+		t.Fatalf("expected sibling session B to remain: %v", err)
+	}
+
+	// Now delete the last remaining closed session B -> bucket MUST be removed.
+	if err := backend.DeleteSession(ctx, idB); err != nil {
+		t.Fatalf("DeleteSession closed B: %v", err)
+	}
+	if _, err := os.Stat(bucketShared); !os.IsNotExist(err) {
+		t.Fatalf("expected bucket %s to be removed after deleting last session, stat err=%v", bucketShared, err)
+	}
+
+	// Case 3: Flat SessionDir root MUST NOT be removed even when empty.
+	flatDir := filepath.Join(root, "flat-sessions")
+	dFlat, err := daemon.Start(ctx, daemon.Config{
+		DataDir:            filepath.Join(root, "data-flat"),
+		MemoryDir:          filepath.Join(root, "mem-flat"),
+		HomeDir:            filepath.Join(root, "home-flat"),
+		SessionDir:         flatDir,
+		DefaultCWD:         workSingle,
+		Model:              "test-model",
+		SessionFactory:     daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{Provider: dirTestProvider{}, Model: "test-model", DefaultExecMode: "host"}),
+		DisableMemoryLoops: true,
+		TickInterval:       25 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dFlat.Close()
+
+	flatBackend := dFlat.Registry().NewConnBackend()
+	hFlat, err := flatBackend.CreateSession(ctx, acp.CreateSessionRequest{CWD: workSingle})
+	if err != nil {
+		t.Fatalf("CreateSession flat: %v", err)
+	}
+	if err := flatBackend.DeleteSession(ctx, hFlat.ID()); err != nil {
+		t.Fatalf("DeleteSession flat: %v", err)
+	}
+	if _, err := os.Stat(flatDir); err != nil {
+		t.Fatalf("expected flat SessionDir root %s to remain: %v", flatDir, err)
+	}
+}

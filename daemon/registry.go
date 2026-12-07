@@ -780,6 +780,7 @@ func (r *SessionRegistry) Delete(ctx context.Context, connID, sessionID string) 
 		}
 		unlinkErr := unlinkSessionArtifacts(sessionDB, journalDir)
 		releaseErr := owner.Close()
+		r.removeEmptySessionDir(sessionDB)
 
 		entry.mu.Lock()
 		entry.closed = true
@@ -812,6 +813,7 @@ func (r *SessionRegistry) Delete(ctx context.Context, connID, sessionID string) 
 	}
 	unlinkErr := unlinkSessionArtifacts(path, journalDir)
 	releaseErr := owner.Close()
+	r.removeEmptySessionDir(path)
 	_ = r.daemon.store.DeleteSupervisedRun(ctx, id)
 	r.daemon.store.RecordEvent(ctx, "acp", "session_deleted", id, "deleted closed session under OwnerHandle", "", map[string]any{"connId": connID})
 	return errors.Join(unlinkErr, releaseErr)
@@ -836,6 +838,21 @@ func unlinkSessionArtifacts(sessionDB, journalDir string) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// removeEmptySessionDir best-effort removes the per-CWD session bucket directory
+// after session artifacts and .dura-owner.lock have been unlinked. Non-empty
+// directories and the top-level sessions root directory are left untouched.
+func (r *SessionRegistry) removeEmptySessionDir(sessionDB string) {
+	if strings.TrimSpace(sessionDB) == "" {
+		return
+	}
+	dir := filepath.Clean(filepath.Dir(sessionDB))
+	root := filepath.Clean(r.sessionsRootDir())
+	if dir == "" || dir == "." || dir == string(filepath.Separator) || dir == root {
+		return
+	}
+	_ = os.Remove(dir)
 }
 
 // Cancel allows ONLY the current activeDriverConnID to cancel an active turn.

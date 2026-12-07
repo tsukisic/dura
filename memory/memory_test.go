@@ -238,48 +238,61 @@ func TestMemoryScopeFallsBackToDirectory(t *testing.T) {
 	}
 }
 
-func TestSensitiveMemoryIsRefusedAndOrdinaryNumbersPass(t *testing.T) {
-	refused := []struct{ text, want string }{
-		{"我的密码是 hunter2", "密码"},
-		{"OPENAI_API_KEY=sk-abcdefghijklmnop1234", "密钥"},
-		{"token ghp_abcdefghijklmnopqrstuvwx", "密钥"},
-		{"github_pat_11ABCDEFG0123456789_abcdefghijklmnop", "密钥"},
-		{"AKIAIOSFODNN7EXAMPLE 是访问密钥", "密钥"},
-		{"-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n", "私钥"},
-		{"card 4111 1111 1111 1111", "银行卡"},
-		{"手机号 13800138000", "银行卡"},
-		{"身份证 110101199003071234", "身份证"},
-		{"验证码 839201 已发送", "验证码"},
-		{"卡号 6222021234567890123", "卡号"},
-		{"联系我 zhang.san+dev@example.com", "邮箱"},
-		{"我住在朝阳区建国路 88 号 3 单元", "地址"},
-		{"PIN 4321", "密码"},
+func TestMemoryAllowsChineseTechnicalTermsInAddConsolidateAndTopicCard(t *testing.T) {
+	engine, _, _ := testEngine(t)
+	ctx := context.Background()
+
+	// 1. AddMemory accepts Chinese technical descriptions mentioning 身份证 / 密码 / 密钥.
+	res, err := engine.AddMemory(ctx, MemoryAddInput{
+		Title: "鉴权字段与密钥轮换说明",
+		Text:  "排查登录流程：密码哈希改用 argon2id，密钥从环境变量读取，身份证号校验仅在表单层脱敏展示。",
+		Kind:  "decision",
+		Scope: "global",
+	})
+	if err != nil {
+		t.Fatalf("AddMemory refused technical note containing 身份证/密码/密钥: %v", err)
 	}
-	for _, sample := range refused {
-		reason := sensitiveReason(sample.text)
-		if reason == "" {
-			t.Errorf("not refused: %q", sample.text)
-			continue
-		}
-		if !strings.Contains(reason, sample.want) {
-			t.Errorf("reason for %q = %q, want it to mention %q", sample.text, reason, sample.want)
-		}
+	if res.ID == "" {
+		t.Fatalf("expected memory ID, got %+v", res)
 	}
-	allowed := []string{
-		"Go 1.27.3 上 modernc.org/sqlite 1.62.0 编译正常",
-		"服务监听 127.0.0.1:43873，只有本机可连",
-		"提交 3f9c1a2 修好了 wt.execPath 的竞态",
-		"2026-11-27 决定把记忆放在 ~/.agents/memory",
-		"端口 8080 被占用时改用 8081",
-		"版本 v2 的 head 来自 revisions 表",
-		"短 sha 8d3f0aa 与长 sha 8d3f0aa1b2c3d4e5f60718293a4b5c6d7e8f90a1 都只是标识",
-		"窗口 2026-11-27T02:45:00+08:00 内没有报错",
-		"refresh the token before the request to avoid a 401",
-		"用 tokenize = 'unicode61' 建 FTS5 表",
+
+	// 2. Consolidation action normalization accepts the same terms.
+	act, err := normalizeAction(memoryAction{
+		Op:      "add",
+		Kind:    "fact",
+		Scope:   "global",
+		Title:   "密钥与密码配置约定",
+		Content: "CI 注入的密钥与密码只在运行时读取；身份证字段走统一脱敏中间件。",
+	})
+	if err != nil {
+		t.Fatalf("normalizeAction refused technical note: %v", err)
 	}
-	for _, text := range allowed {
-		if reason := sensitiveReason(text); reason != "" {
-			t.Errorf("refused a harmless note %q as %q", text, reason)
+	if act.Title == "" || act.Content == "" {
+		t.Fatalf("unexpected validated action: %+v", act)
+	}
+
+	// 3. Topic card consolidation / merge accepts cards containing 身份证 / 密码 / 密钥.
+	if _, err := engine.writeTopicCard(MemoryTopicCard{
+		Slug:  "auth-src",
+		Title: "鉴权子卡",
+		Body:  "# 鉴权子卡\n\n- 密码重置链路与身份证实名校验走独立接口。",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.writeTopicCard(MemoryTopicCard{
+		Slug:  "auth-dst",
+		Title: "鉴权总卡",
+		Body:  "# 鉴权总卡\n\n- 密钥轮换周期 90 天。",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	merged, _, _, err := engine.MergeTopicCards(ctx, "auth-src", "auth-dst", "合并鉴权主题", false, false, time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("MergeTopicCards refused topic card containing 身份证/密码/密钥: %v", err)
+	}
+	for _, want := range []string{"密码", "身份证", "密钥"} {
+		if !strings.Contains(merged.Body, want) {
+			t.Fatalf("merged topic card missing %q:\n%s", want, merged.Body)
 		}
 	}
 }
@@ -342,10 +355,17 @@ func TestAddMemoryAppendsDailyFileAndJournalsEvent(t *testing.T) {
 	}
 }
 
-func TestAddMemoryRefusesSensitiveTextAndBadInput(t *testing.T) {
+func TestAddMemoryRefusesBadInput(t *testing.T) {
 	engine, store, memRoot := testEngine(t)
-	if _, err := engine.AddMemory(context.Background(), MemoryAddInput{Text: "我的密码是 hunter2"}); !errors.Is(err, errMemorySensitive) {
-		t.Fatalf("sensitive text accepted: %v", err)
+	for _, in := range []MemoryAddInput{
+		{Text: "   "},
+		{Text: "正常内容", Kind: "nonsense"},
+		{Text: "正常内容", Source: "nonsense"},
+		{Text: strings.Repeat("长", memoryMaxRunes+1)},
+	} {
+		if _, err := engine.AddMemory(context.Background(), in); err == nil {
+			t.Fatalf("accepted invalid input %+v", in)
+		}
 	}
 	var count int
 	if err := store.db.QueryRow(`SELECT COUNT(*) FROM events`).Scan(&count); err != nil || count != 0 {
@@ -357,16 +377,6 @@ func TestAddMemoryRefusesSensitiveTextAndBadInput(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Fatalf("refused entry was written: %v", entries)
-	}
-	for _, in := range []MemoryAddInput{
-		{Text: "   "},
-		{Text: "正常内容", Kind: "nonsense"},
-		{Text: "正常内容", Source: "nonsense"},
-		{Text: strings.Repeat("长", memoryMaxRunes+1)},
-	} {
-		if _, err := engine.AddMemory(context.Background(), in); err == nil {
-			t.Fatalf("accepted invalid input %+v", in)
-		}
 	}
 }
 
@@ -977,7 +987,7 @@ func TestMemoryDispatchRejectsUnknownPathsAndBadJSON(t *testing.T) {
 // The CLI is what a harness actually runs, so the command layer is exercised
 // end to end, offline, and against a real daily file.
 func TestMemoryCLIAddContextRecallTraceAndRead(t *testing.T) {
-	_, store, memRoot := testEngine(t)
+	_, store, _ := testEngine(t)
 	repo := writeGitRepo(t, filepath.Join(t.TempDir(), "repo"), "git@github.com:tsukisic/agents.git")
 	scope := "project:github.com/tsukisic/agents"
 	var stdout, stderr strings.Builder
@@ -1056,27 +1066,12 @@ func TestMemoryCLIAddContextRecallTraceAndRead(t *testing.T) {
 		t.Fatalf("read: %q %v", readReply, err)
 	}
 
-	// The sensitive guard is reachable from the CLI, and reaches the engine.
-	stdout.Reset()
-	stderr.Reset()
-	err := runMemoryCommand(context.Background(), []string{"add", "--text", "密码是 hunter2", "--cwd", repo}, &stdout, &stderr)
-	if !errors.Is(err, errMemorySensitive) {
-		t.Fatalf("sensitive add: %v", err)
-	}
 	// A command that needs a subcommand says so.
 	if err := runMemoryCommand(context.Background(), nil, &stdout, &stderr); err == nil {
 		t.Fatal("memory without a subcommand was accepted")
 	}
 	if err := runMemoryCommand(context.Background(), []string{"nope"}, &stdout, &stderr); err == nil {
 		t.Fatal("unknown memory subcommand was accepted")
-	}
-	// Nothing the CLI refused reached the daily file.
-	data, err := os.ReadFile(filepath.Join(memRoot, "daily", result.TS.Format("2006-01-02")+".md"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(data), "hunter2") {
-		t.Fatal("sensitive text reached the daily file")
 	}
 }
 
@@ -1183,10 +1178,9 @@ func TestMemoryAccessUsesTheRunningSocket(t *testing.T) {
 		t.Fatalf("socket write did not reach the app store: %q %v", body, err)
 	}
 	// A failing request comes back as the engine's own message, not a status
-	// code. The error's identity does not cross the socket, so the CLI test
-	// above checks errors.Is on the in-process path and this one checks words.
-	err = access.call(context.Background(), "/memory/add", MemoryAddInput{Text: "我的密码是 hunter2"}, nil)
-	if err == nil || !strings.Contains(err.Error(), "敏感信息") {
+	// code.
+	err = access.call(context.Background(), "/memory/add", MemoryAddInput{Text: "   "}, nil)
+	if err == nil || !strings.Contains(err.Error(), "记忆正文为空") {
 		t.Fatalf("socket error lost: %v", err)
 	}
 	// A dead socket falls back rather than failing the command.
