@@ -32,7 +32,7 @@ type mcpTool struct {
 func memoryTools() []mcpTool {
 	return []mcpTool{
 		{Name: "memory_add",
-			Description: "记住一条值得跨会话、跨场景保留的信息（不限于代码：个人目标与主线、项目定位与亮点、VPS/代理运维、健身与生活偏好、协作要求、关键踩坑等）。立即写入 daily/ 并生效，后台总编也会同步归并到全局总览。密钥、口令、证件/银行卡/手机号、邮箱和住址会被拒绝。",
+			Description: "记住一条值得跨会话、跨场景保留的信息（不限于代码：个人目标与主线、项目定位与亮点、VPS/代理运维、健身与生活偏好、协作要求、关键踩坑等）。立即写入 daily/ 并生效，后台总编也会同步归并到全局总览。",
 			InputSchema: json.RawMessage(`{
 	"type":"object",
 	"properties":{

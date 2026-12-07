@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/tsukisic/dura/acp"
@@ -338,9 +339,6 @@ func (r *SessionRegistry) CreateSession(ctx context.Context, connID string, req 
 		return nil, err
 	}
 	dir := r.sessionDirForCWD(cwd)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, err
-	}
 	sessionID := time.Now().Format("20060102-150405") + "-" + rand.Text()
 	sessionDB := filepath.Join(dir, sessionID+".sqlite")
 	journalDir := r.journalDirForSession(sessionDB, cwd)
@@ -350,9 +348,21 @@ func (r *SessionRegistry) CreateSession(ctx context.Context, connID string, req 
 		return nil, fmt.Errorf("daemon: invalid additionalDirectories: %w", err)
 	}
 
-	owner, err := durable.AcquireOwnership(sessionDB)
-	if err != nil {
-		return nil, err
+	var owner *durable.OwnerHandle
+	const maxCreateAttempts = 4
+	for attempt := 0; attempt < maxCreateAttempts; attempt++ {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, err
+		}
+		owner, err = durable.AcquireOwnership(sessionDB)
+		if err == nil {
+			break
+		}
+		// Retry if a concurrent Delete removed the empty bucket directory
+		// between MkdirAll and AcquireOwnership.
+		if !errors.Is(err, os.ErrNotExist) || attempt == maxCreateAttempts-1 {
+			return nil, err
+		}
 	}
 
 	execMode := r.daemon.cfg.DefaultACPExecMode
@@ -758,6 +768,7 @@ func (r *SessionRegistry) Delete(ctx context.Context, connID, sessionID string) 
 		}
 		sessionDB := entry.sessionDB
 		journalDir := entry.journalDir
+		sessionCWD := entry.cwd
 		entry.mu.Unlock()
 
 		if cancel != nil {
@@ -780,7 +791,7 @@ func (r *SessionRegistry) Delete(ctx context.Context, connID, sessionID string) 
 		}
 		unlinkErr := unlinkSessionArtifacts(sessionDB, journalDir)
 		releaseErr := owner.Close()
-		r.removeEmptySessionDir(sessionDB)
+		r.removeEmptySessionDir(sessionDB, sessionCWD)
 
 		entry.mu.Lock()
 		entry.closed = true
@@ -803,9 +814,13 @@ func (r *SessionRegistry) Delete(ctx context.Context, connID, sessionID string) 
 	if err != nil {
 		return err
 	}
-	var journalDir string
+	var (
+		journalDir string
+		sessionCWD string
+	)
 	if run, ok, _ := r.daemon.store.GetSupervisedRun(ctx, id); ok {
 		journalDir = run.JournalDir
+		sessionCWD = run.CWD
 	}
 	owner, err := durable.AcquireOwnership(path)
 	if err != nil {
@@ -813,7 +828,7 @@ func (r *SessionRegistry) Delete(ctx context.Context, connID, sessionID string) 
 	}
 	unlinkErr := unlinkSessionArtifacts(path, journalDir)
 	releaseErr := owner.Close()
-	r.removeEmptySessionDir(path)
+	r.removeEmptySessionDir(path, sessionCWD)
 	_ = r.daemon.store.DeleteSupervisedRun(ctx, id)
 	r.daemon.store.RecordEvent(ctx, "acp", "session_deleted", id, "deleted closed session under OwnerHandle", "", map[string]any{"connId": connID})
 	return errors.Join(unlinkErr, releaseErr)
@@ -840,19 +855,54 @@ func unlinkSessionArtifacts(sessionDB, journalDir string) error {
 	return errors.Join(errs...)
 }
 
-// removeEmptySessionDir best-effort removes the per-CWD session bucket directory
-// after session artifacts and .dura-owner.lock have been unlinked. Non-empty
-// directories and the top-level sessions root directory are left untouched.
-func (r *SessionRegistry) removeEmptySessionDir(sessionDB string) {
-	if strings.TrimSpace(sessionDB) == "" {
+// removeEmptySessionDir best-effort removes an empty per-CWD managed session
+// bucket directory after session artifacts and .dura-owner.lock have been
+// unlinked. Explicit SessionDir layouts, external directories, root aliases,
+// symlink buckets, and non-empty directories are never removed.
+func (r *SessionRegistry) removeEmptySessionDir(sessionDB, sessionCWD string) {
+	if strings.TrimSpace(sessionDB) == "" || strings.TrimSpace(r.daemon.cfg.SessionDir) != "" {
 		return
 	}
-	dir := filepath.Clean(filepath.Dir(sessionDB))
-	root := filepath.Clean(r.sessionsRootDir())
-	if dir == "" || dir == "." || dir == string(filepath.Separator) || dir == root {
+	root := strings.TrimSpace(r.sessionsRootDir())
+	if root == "" {
 		return
 	}
-	_ = os.Remove(dir)
+	rootAbs, err := filepath.Abs(root)
+	if err != nil {
+		return
+	}
+	rootReal, err := filepath.EvalSymlinks(rootAbs)
+	if err != nil {
+		return
+	}
+	rootReal = filepath.Clean(rootReal)
+
+	dirAbs, err := filepath.Abs(filepath.Dir(sessionDB))
+	if err != nil {
+		return
+	}
+	dirAbs = filepath.Clean(dirAbs)
+	if dirAbs == "" || dirAbs == "." || dirAbs == string(filepath.Separator) || dirAbs == rootReal {
+		return
+	}
+	// Require dirAbs to be a direct child of the real managed sessions root.
+	parentReal, err := filepath.EvalSymlinks(filepath.Dir(dirAbs))
+	if err != nil || filepath.Clean(parentReal) != rootReal {
+		return
+	}
+	if strings.TrimSpace(sessionCWD) != "" {
+		expectedBucket := SessionDirectory(r.daemon.cfg.HomeDir, sessionCWD)
+		if filepath.Base(dirAbs) != filepath.Base(expectedBucket) {
+			return
+		}
+	}
+	// Reject symlinks explicitly and use rmdir(2) so only an empty real
+	// directory can ever be removed.
+	fi, err := os.Lstat(dirAbs)
+	if err != nil || !fi.IsDir() {
+		return
+	}
+	_ = syscall.Rmdir(dirAbs)
 }
 
 // Cancel allows ONLY the current activeDriverConnID to cancel an active turn.

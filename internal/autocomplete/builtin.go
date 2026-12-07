@@ -82,16 +82,24 @@ func slashCommands(prefix string, convo sdk.Conversation, commands []sdk.Command
 	items := make([]Item, 0, len(names))
 	for _, name := range names {
 		value := "/" + name
-		items = append(items, Item{Value: value, Label: value, Description: commandHelp[name],
+		items = append(items, Item{Value: value, Label: value, Description: CommandDescription(name),
 			Edit: &Edit{End: len(prefix) + 1, Text: value + " "}})
 	}
 	return items
 }
 
-// CommandDescription returns the short help description for a built-in or host
-// slash command, or "" when none is registered.
+// CommandDescription returns the short help description for a built-in, host,
+// or skill slash command, or "" when none is registered.
 func CommandDescription(name string) string {
-	return commandHelp[name]
+	if desc := commandHelp[name]; desc != "" {
+		return desc
+	}
+	if strings.HasPrefix(name, "skill:") {
+		if skill := strings.TrimPrefix(name, "skill:"); skill != "" {
+			return "Run skill " + skill
+		}
+	}
+	return ""
 }
 
 var commandHelp = map[string]string{

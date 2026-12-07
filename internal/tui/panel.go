@@ -266,10 +266,7 @@ func (m *model) showHelp() {
 		for _, name := range commands.Names() {
 			if !names[name] {
 				clean := singleLine(name)
-				desc := autocomplete.CommandDescription(name)
-				if desc == "" && strings.HasPrefix(clean, "skill:") {
-					desc = "Run skill " + strings.TrimPrefix(clean, "skill:")
-				}
+				desc := autocomplete.CommandDescription(clean)
 				if desc != "" {
 					lines = append(lines, fmt.Sprintf("/%-17s %s", clean, desc))
 				} else {

@@ -61,6 +61,7 @@ type SubagentTx interface {
 	CancelDriver(id durable.TaskID, reason string) error
 	GetTask(id durable.TaskID) (durable.Task, error)
 	ActiveToolSnapshots() ([]string, error)
+	ActiveToolIntents() ([]durable.ToolIntent, error)
 }
 
 type subagentTx struct {
@@ -124,6 +125,10 @@ func (t *subagentTx) ActiveToolSnapshots() ([]string, error) {
 	return t.tx.ActiveToolSnapshots()
 }
 
+func (t *subagentTx) ActiveToolIntents() ([]durable.ToolIntent, error) {
+	return t.tx.ActiveToolIntents()
+}
+
 // Path returns the backing SQLite file path, or empty for in-memory sessions.
 func (s *Session) Path() string {
 	return s.path
@@ -145,6 +150,7 @@ func (s *Session) SubagentHost() *SubagentHost {
 }
 
 func (h *SubagentHost) Path() string          { return h.session.Path() }
+func (h *SubagentHost) CWD() string           { return h.session.cwd }
 func (h *SubagentHost) Now() time.Time        { return h.session.Now() }
 func (h *SubagentHost) TraceID() string       { return h.session.TraceID() }
 func (h *SubagentHost) SessionID() string     { return h.session.SessionID() }

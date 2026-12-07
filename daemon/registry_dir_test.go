@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -261,5 +262,157 @@ func TestDeleteSessionRemovesEmptyBucketDirAndPreservesNonEmptyDir(t *testing.T)
 	}
 	if _, err := os.Stat(flatDir); err != nil {
 		t.Fatalf("expected flat SessionDir root %s to remain: %v", flatDir, err)
+	}
+}
+
+func TestDeleteSessionDirSafetyAndConcurrentCreateDelete(t *testing.T) {
+	ctx := context.Background()
+	root := shortTempDir(t)
+	home := filepath.Join(root, "home")
+	work := filepath.Join(root, "work")
+	if err := os.MkdirAll(work, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	d, err := daemon.Start(ctx, daemon.Config{
+		DataDir:            filepath.Join(root, "data"),
+		MemoryDir:          filepath.Join(root, "mem"),
+		HomeDir:            home,
+		DefaultCWD:         work,
+		Model:              "test-model",
+		SessionFactory:     daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{Provider: dirTestProvider{}, Model: "test-model", DefaultExecMode: "host"}),
+		DisableMemoryLoops: true,
+		TickInterval:       25 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	backend := d.Registry().NewConnBackend()
+
+	// 1. External DB path registered in supervised_runs MUST NOT remove its external parent directory.
+	extDir := filepath.Join(root, "external-dir")
+	if err := os.MkdirAll(extDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	extID := "20261207-ext-session"
+	extDB := filepath.Join(extDir, extID+".sqlite")
+	if err := os.WriteFile(extDB, []byte("placeholder"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Store().UpsertSupervisedRun(ctx, daemon.SupervisedRun{
+		SessionID: extID,
+		SessionDB: extDB,
+		CWD:       work,
+		Source:    "acp",
+		State:     daemon.RunStateIdle,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := backend.DeleteSession(ctx, extID); err != nil {
+		t.Fatalf("DeleteSession external DB: %v", err)
+	}
+	if _, err := os.Stat(extDir); err != nil {
+		t.Fatalf("external directory %s MUST NOT be removed on DeleteSession: %v", extDir, err)
+	}
+
+	// 2. Symlink bucket under <home>/sessions pointing to a real directory with a sibling session
+	//    MUST NOT be unlinked when deleting one session from it.
+	sessionsRoot := filepath.Join(home, "sessions")
+	if err := os.MkdirAll(sessionsRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	symTarget := filepath.Join(root, "symlink-target-bucket")
+	if err := os.MkdirAll(symTarget, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	symWork := filepath.Join(root, "work-sym")
+	if err := os.MkdirAll(symWork, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	symBucket := daemon.SessionDirectory(home, symWork)
+	if err := os.Symlink(symTarget, symBucket); err != nil {
+		t.Fatal(err)
+	}
+	symDelID := "20261207-sym-del"
+	symKeepID := "20261207-sym-keep"
+	if err := os.WriteFile(filepath.Join(symTarget, symDelID+".sqlite"), []byte("del"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(symTarget, symKeepID+".sqlite"), []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Store().UpsertSupervisedRun(ctx, daemon.SupervisedRun{
+		SessionID: symDelID,
+		SessionDB: filepath.Join(symBucket, symDelID+".sqlite"),
+		CWD:       symWork,
+		Source:    "acp",
+		State:     daemon.RunStateIdle,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := backend.DeleteSession(ctx, symDelID); err != nil {
+		t.Fatalf("DeleteSession in symlink bucket: %v", err)
+	}
+	if fi, err := os.Lstat(symBucket); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("symlink bucket %s MUST NOT be unlinked (err=%v, mode=%v)", symBucket, err, fi)
+	}
+	if _, err := os.Stat(filepath.Join(symTarget, symKeepID+".sqlite")); err != nil {
+		t.Fatalf("sibling session in symlink target MUST remain: %v", err)
+	}
+
+	// 3. Relative/root-alias DB directly under sessions root MUST NOT remove sessions root.
+	rootAliasID := "20261207-root-alias"
+	rootAliasDB := filepath.Join(sessionsRoot, rootAliasID+".sqlite")
+	if err := os.WriteFile(rootAliasDB, []byte("root"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Store().UpsertSupervisedRun(ctx, daemon.SupervisedRun{
+		SessionID: rootAliasID,
+		SessionDB: filepath.Join(sessionsRoot, ".", rootAliasID+".sqlite"),
+		CWD:       work,
+		Source:    "acp",
+		State:     daemon.RunStateIdle,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := backend.DeleteSession(ctx, rootAliasID); err != nil {
+		t.Fatalf("DeleteSession root alias: %v", err)
+	}
+	if _, err := os.Stat(sessionsRoot); err != nil {
+		t.Fatalf("sessions root %s MUST NOT be removed: %v", sessionsRoot, err)
+	}
+
+	// 4. Concurrent DeleteSession + CreateSession on the same CWD MUST NOT fail with ENOENT.
+	raceWork := filepath.Join(root, "work-race")
+	if err := os.MkdirAll(raceWork, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	errCh := make(chan error, 2)
+	const iters = 20
+	for g := 0; g < 2; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			b := d.Registry().NewConnBackend()
+			for i := 0; i < iters; i++ {
+				h, err := b.CreateSession(ctx, acp.CreateSessionRequest{CWD: raceWork})
+				if err != nil {
+					errCh <- err
+					return
+				}
+				if err := b.DeleteSession(ctx, h.ID()); err != nil {
+					errCh <- err
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent CreateSession/DeleteSession failed: %v", err)
 	}
 }

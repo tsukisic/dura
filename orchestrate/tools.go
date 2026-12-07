@@ -402,10 +402,13 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 	}
 
 	var (
-		assign  TurnAssignment
+		assign   TurnAssignment
 		admitted bool
+		matKeys  []string
 	)
-	if err := host.Transaction(ctx, func(tx durablesession.SubagentTx) error {
+	unlockLeases := m.lockHostLeases(host)
+	txErr := host.Transaction(ctx, func(tx durablesession.SubagentTx) error {
+		matKeys = nil
 		state, err := readTreeStateTx(tx)
 		if err != nil {
 			return err
@@ -450,7 +453,7 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 			if err := acquireWriteLeaseLocked(&state, id, id, leasePath, false, now); err != nil {
 				return err
 			}
-			m.materializeMemoryIntentLeases(host, &state)
+			matKeys = m.stageMemoryIntentLeases(host, &state)
 		}
 
 		turnKey := subagentTurnKey(id, 1)
@@ -496,8 +499,13 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 		state.OpDedup[opKey] = assign
 		admitted = true
 		return writeTreeStateTx(tx, state)
-	}); err != nil {
-		return durabletool.ToolExecution{}, err
+	})
+	if txErr == nil && len(matKeys) > 0 {
+		m.deleteMemoryLeases(host, matKeys...)
+	}
+	unlockLeases()
+	if txErr != nil {
+		return durabletool.ToolExecution{}, txErr
 	}
 
 	if admitted {
@@ -597,8 +605,11 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 	var (
 		assign   TurnAssignment
 		admitted bool
+		matKeys  []string
 	)
-	if err := host.Transaction(ctx, func(tx durablesession.SubagentTx) error {
+	unlockLeases := m.lockHostLeases(host)
+	txErr := host.Transaction(ctx, func(tx durablesession.SubagentTx) error {
+		matKeys = nil
 		state, err := readTreeStateTx(tx)
 		if err != nil {
 			return err
@@ -633,7 +644,7 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 			if err := acquireWriteLeaseLocked(&state, rec.ID, rec.ID, leasePath, false, now); err != nil {
 				return err
 			}
-			m.materializeMemoryIntentLeases(host, &state)
+			matKeys = m.stageMemoryIntentLeases(host, &state)
 		}
 
 		nextTurn := max(rec.LastTurn, rec.ActiveTurn) + 1
@@ -671,8 +682,13 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 		state.OpDedup[opKey] = assign
 		admitted = true
 		return writeTreeStateTx(tx, state)
-	}); err != nil {
-		return durabletool.ToolExecution{}, err
+	})
+	if txErr == nil && len(matKeys) > 0 {
+		m.deleteMemoryLeases(host, matKeys...)
+	}
+	unlockLeases()
+	if txErr != nil {
+		return durabletool.ToolExecution{}, txErr
 	}
 
 	if admitted {

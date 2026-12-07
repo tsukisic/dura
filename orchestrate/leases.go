@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tsukisic/dura/agent"
@@ -130,11 +131,6 @@ func acquireWriteLeaseLocked(state *SubagentTreeState, leaseKey, ownerID, canoni
 
 const rootIntentLeasePrefix = "$root-intent:"
 
-type inMemoryLease struct {
-	lease     WriteLease
-	persisted bool // true once atomically materialized into SQLite state.WriteLeases
-}
-
 func normalizeLeaseOwner(ownerID string) string {
 	if ownerID == "" || ownerID == "root" || ownerID == rootNamespace {
 		return rootNamespace
@@ -160,12 +156,33 @@ func hasActiveSubagentOrLease(state SubagentTreeState) bool {
 	return false
 }
 
+// lockHostLeases serializes in-memory lease mutations, materialization, and
+// release for host around SQLite transactions so in-memory and persisted lease
+// sets remain strictly disjoint even across transaction rollbacks or concurrent
+// release/spawn calls.
+// Lock ordering: hostLeaseMu -> leaseMu (leaseMu never waits on hostLeaseMu or SQLite).
+func (m *TreeManager) lockHostLeases(host *durablesession.SubagentHost) func() {
+	m.leaseMu.Lock()
+	if m.hostLeaseMus == nil {
+		m.hostLeaseMus = make(map[*durablesession.SubagentHost]*sync.Mutex)
+	}
+	hmu := m.hostLeaseMus[host]
+	if hmu == nil {
+		hmu = &sync.Mutex{}
+		m.hostLeaseMus[host] = hmu
+	}
+	m.leaseMu.Unlock()
+	hmu.Lock()
+	return hmu.Unlock
+}
+
 func (m *TreeManager) clearMemoryLeasesForHost(host *durablesession.SubagentHost) {
 	if m == nil || host == nil {
 		return
 	}
 	m.leaseMu.Lock()
 	delete(m.memoryLeases, host)
+	delete(m.hostLeaseMus, host)
 	m.leaseMu.Unlock()
 }
 
@@ -173,75 +190,107 @@ func (m *TreeManager) putMemoryLease(host *durablesession.SubagentHost, leaseKey
 	m.leaseMu.Lock()
 	defer m.leaseMu.Unlock()
 	if m.memoryLeases == nil {
-		m.memoryLeases = make(map[*durablesession.SubagentHost]map[string]*inMemoryLease)
+		m.memoryLeases = make(map[*durablesession.SubagentHost]map[string]WriteLease)
 	}
 	table := m.memoryLeases[host]
 	if table == nil {
-		table = make(map[string]*inMemoryLease)
+		table = make(map[string]WriteLease)
 		m.memoryLeases[host] = table
 	}
-	if existing, ok := table[leaseKey]; ok {
-		existing.lease = lease
-		return
-	}
-	table[leaseKey] = &inMemoryLease{lease: lease}
+	table[leaseKey] = lease
 }
 
-func (m *TreeManager) deleteMemoryLease(host *durablesession.SubagentHost, leaseKey string) (existed, persisted bool) {
+func (m *TreeManager) swapMemoryLease(host *durablesession.SubagentHost, oldKey, newKey string, lease WriteLease) {
+	m.leaseMu.Lock()
+	defer m.leaseMu.Unlock()
+	if m.memoryLeases == nil {
+		m.memoryLeases = make(map[*durablesession.SubagentHost]map[string]WriteLease)
+	}
+	table := m.memoryLeases[host]
+	if table == nil {
+		table = make(map[string]WriteLease)
+		m.memoryLeases[host] = table
+	}
+	table[newKey] = lease
+	if oldKey != "" && oldKey != newKey {
+		delete(table, oldKey)
+	}
+}
+
+func (m *TreeManager) deleteMemoryLease(host *durablesession.SubagentHost, leaseKey string) bool {
+	if leaseKey == "" {
+		return false
+	}
 	m.leaseMu.Lock()
 	defer m.leaseMu.Unlock()
 	table := m.memoryLeases[host]
 	if table == nil {
-		return false, false
+		return false
 	}
-	entry, ok := table[leaseKey]
-	if !ok {
-		return false, false
+	if _, ok := table[leaseKey]; !ok {
+		return false
 	}
 	delete(table, leaseKey)
-	return true, entry.persisted
+	return true
+}
+
+func (m *TreeManager) deleteMemoryLeases(host *durablesession.SubagentHost, keys ...string) {
+	if len(keys) == 0 {
+		return
+	}
+	m.leaseMu.Lock()
+	defer m.leaseMu.Unlock()
+	table := m.memoryLeases[host]
+	if table == nil {
+		return
+	}
+	for _, key := range keys {
+		if key != "" {
+			delete(table, key)
+		}
+	}
 }
 
 func (m *TreeManager) checkMemoryLeaseConflict(host *durablesession.SubagentHost, ownerID, canonicalPath string) error {
 	m.leaseMu.Lock()
 	defer m.leaseMu.Unlock()
 	table := m.memoryLeases[host]
-	for _, entry := range table {
-		if entry.lease.OwnerID == ownerID {
+	for _, lease := range table {
+		if lease.OwnerID == ownerID {
 			continue
 		}
-		if PathsOverlap(entry.lease.Path, canonicalPath) {
+		if PathsOverlap(lease.Path, canonicalPath) {
 			return fmt.Errorf("%w: %q conflicts with active lease on %q held by %q",
-				ErrWriteLeaseConflict, canonicalPath, entry.lease.Path, entry.lease.OwnerID)
+				ErrWriteLeaseConflict, canonicalPath, lease.Path, lease.OwnerID)
 		}
 	}
 	return nil
 }
 
-// materializeMemoryIntentLeases persists any unsettled in-memory $root-intent:*
-// leases into state.WriteLeases inside the same SQLite transaction that admits
-// a writable subagent or non-root write lease. This guarantees crash-recovery
-// isolation if a writable subagent is spawned concurrently while a root
-// FileJournal write/edit is in flight on a disjoint path.
-func (m *TreeManager) materializeMemoryIntentLeases(host *durablesession.SubagentHost, state *SubagentTreeState) {
+// stageMemoryIntentLeases copies unsettled in-memory $root-intent:* leases into
+// state.WriteLeases without mutating memoryLeases. The caller MUST remove the
+// returned keys from memoryLeases only after the surrounding SQLite transaction
+// commits so a rollback never loses in-memory path protection.
+func (m *TreeManager) stageMemoryIntentLeases(host *durablesession.SubagentHost, state *SubagentTreeState) []string {
 	m.leaseMu.Lock()
 	defer m.leaseMu.Unlock()
 	table := m.memoryLeases[host]
 	if len(table) == 0 {
-		return
+		return nil
 	}
 	state.initMaps()
-	for key, entry := range table {
+	var staged []string
+	for key, lease := range table {
 		if !strings.HasPrefix(key, rootIntentLeasePrefix) {
 			continue
 		}
 		if _, exists := state.WriteLeases[key]; !exists {
-			lease := entry.lease
 			lease.Ephemeral = false
 			state.WriteLeases[key] = lease
 		}
-		entry.persisted = true
+		staged = append(staged, key)
 	}
+	return staged
 }
 
 // AcquireWriteLease acquires a write lease for ownerID on path and returns a
@@ -265,9 +314,13 @@ func (m *TreeManager) AcquireWriteLease(ctx context.Context, ownerID, path strin
 	}
 	ownerID = normalizeLeaseOwner(ownerID)
 	ephemeral := ownerID == rootNamespace
-	leaseKey := ownerID
+
+	unlock := m.lockHostLeases(host)
+	defer unlock()
+
 	if ephemeral {
-		leaseKey = rootNamespace + ":" + rand.Text()
+		leaseKey := rootNamespace + ":" + rand.Text()
+		var acquiredAt time.Time
 		err = host.Transaction(ctx, func(tx durablesession.SubagentTx) error {
 			state, err := readTreeStateTx(tx)
 			if err != nil {
@@ -276,22 +329,25 @@ func (m *TreeManager) AcquireWriteLease(ctx context.Context, ownerID, path strin
 			if err := checkWriteLeaseConflict(state.WriteLeases, rootNamespace, canon); err != nil {
 				return err
 			}
-			m.putMemoryLease(host, leaseKey, WriteLease{
-				OwnerID:    rootNamespace,
-				Path:       canon,
-				Ephemeral:  true,
-				AcquiredAt: host.Now(),
-			})
+			acquiredAt = host.Now()
 			return nil
 		})
 		if err != nil {
-			m.deleteMemoryLease(host, leaseKey)
 			return "", err
 		}
+		m.putMemoryLease(host, leaseKey, WriteLease{
+			OwnerID:    rootNamespace,
+			Path:       canon,
+			Ephemeral:  true,
+			AcquiredAt: acquiredAt,
+		})
 		return leaseKey, nil
 	}
 
+	leaseKey := ownerID
+	var matKeys []string
 	err = host.Transaction(ctx, func(tx durablesession.SubagentTx) error {
+		matKeys = nil
 		state, err := readTreeStateTx(tx)
 		if err != nil {
 			return err
@@ -302,12 +358,19 @@ func (m *TreeManager) AcquireWriteLease(ctx context.Context, ownerID, path strin
 		if err := acquireWriteLeaseLocked(&state, leaseKey, ownerID, canon, false, host.Now()); err != nil {
 			return err
 		}
-		m.materializeMemoryIntentLeases(host, &state)
-		return writeTreeStateTx(tx, state)
+		matKeys = m.stageMemoryIntentLeases(host, &state)
+		if err := writeTreeStateTx(tx, state); err != nil {
+			return err
+		}
+		if m.testAfterLeaseTxCallback != nil {
+			m.testAfterLeaseTxCallback()
+		}
+		return nil
 	})
 	if err != nil {
 		return "", err
 	}
+	m.deleteMemoryLeases(host, matKeys...)
 	return leaseKey, nil
 }
 
@@ -323,8 +386,21 @@ func (m *TreeManager) acquirePersistentRootLease(ctx context.Context, leaseKey, 
 	if err != nil {
 		return err
 	}
-	var addedMem bool
+
+	unlock := m.lockHostLeases(host)
+	defer unlock()
+
+	const (
+		actionNone = iota
+		actionStoreMem
+		actionDropMem
+	)
+	var (
+		action int
+		lease  WriteLease
+	)
 	err = host.Transaction(ctx, func(tx durablesession.SubagentTx) error {
+		action = actionNone
 		state, err := readTreeStateTx(tx)
 		if err != nil {
 			return err
@@ -335,28 +411,42 @@ func (m *TreeManager) acquirePersistentRootLease(ctx context.Context, leaseKey, 
 		if existing, ok := state.WriteLeases[leaseKey]; ok &&
 			existing.OwnerID == rootNamespace && existing.Path == canon && !existing.Ephemeral {
 			// Already persisted identically in SQLite; avoid redundant WAL write.
+			action = actionDropMem
 			return nil
 		}
 		if !hasActiveSubagentOrLease(state) {
-			m.putMemoryLease(host, leaseKey, WriteLease{
+			lease = WriteLease{
 				OwnerID:    rootNamespace,
 				Path:       canon,
 				Ephemeral:  false,
 				AcquiredAt: host.Now(),
-			})
-			addedMem = true
+			}
+			action = actionStoreMem
 			return nil
 		}
 		if err := acquireWriteLeaseLocked(&state, leaseKey, rootNamespace, canon, false, host.Now()); err != nil {
 			return err
 		}
-		m.deleteMemoryLease(host, leaseKey)
-		return writeTreeStateTx(tx, state)
+		action = actionDropMem
+		if err := writeTreeStateTx(tx, state); err != nil {
+			return err
+		}
+		if m.testAfterLeaseTxCallback != nil {
+			m.testAfterLeaseTxCallback()
+		}
+		return nil
 	})
-	if err != nil && addedMem {
-		m.deleteMemoryLease(host, leaseKey)
+	if err != nil {
+		// Preserve any pre-existing in-memory lease intact on rollback.
+		return err
 	}
-	return err
+	switch action {
+	case actionStoreMem:
+		m.putMemoryLease(host, leaseKey, lease)
+	case actionDropMem:
+		m.deleteMemoryLeases(host, leaseKey)
+	}
+	return nil
 }
 
 func (m *TreeManager) promoteRootIntentLease(ctx context.Context, tempKey, snapshotRef, path string) error {
@@ -371,9 +461,22 @@ func (m *TreeManager) promoteRootIntentLease(ctx context.Context, tempKey, snaps
 	if err != nil {
 		return err
 	}
+
+	unlock := m.lockHostLeases(host)
+	defer unlock()
+
 	intentKey := rootIntentLeaseKey(snapshotRef)
-	var addedMem bool
+	const (
+		promoteNone = iota
+		promoteMem
+		promotePersisted
+	)
+	var (
+		action int
+		lease  WriteLease
+	)
 	err = host.Transaction(ctx, func(tx durablesession.SubagentTx) error {
+		action = promoteNone
 		state, err := readTreeStateTx(tx)
 		if err != nil {
 			return err
@@ -388,32 +491,33 @@ func (m *TreeManager) promoteRootIntentLease(ctx context.Context, tempKey, snaps
 				hadTempInDB = true
 			}
 		}
-		if !hasActiveSubagentOrLease(state) && !hadTempInDB {
-			if tempKey != "" {
-				m.deleteMemoryLease(host, tempKey)
-			}
-			m.putMemoryLease(host, intentKey, WriteLease{
+		_, intentInDB := state.WriteLeases[intentKey]
+		if !hasActiveSubagentOrLease(state) && !hadTempInDB && !intentInDB {
+			lease = WriteLease{
 				OwnerID:    rootNamespace,
 				Path:       canon,
 				Ephemeral:  false,
 				AcquiredAt: host.Now(),
-			})
-			addedMem = true
+			}
+			action = promoteMem
 			return nil
 		}
 		if err := acquireWriteLeaseLocked(&state, intentKey, rootNamespace, canon, false, host.Now()); err != nil {
 			return err
 		}
-		if tempKey != "" {
-			m.deleteMemoryLease(host, tempKey)
-		}
-		m.deleteMemoryLease(host, intentKey)
+		action = promotePersisted
 		return writeTreeStateTx(tx, state)
 	})
-	if err != nil && addedMem {
-		m.deleteMemoryLease(host, intentKey)
+	if err != nil {
+		return err
 	}
-	return err
+	switch action {
+	case promoteMem:
+		m.swapMemoryLease(host, tempKey, intentKey, lease)
+	case promotePersisted:
+		m.deleteMemoryLeases(host, tempKey, intentKey)
+	}
+	return nil
 }
 
 // ReleaseWriteLease removes a previously acquired write lease from memory and,
@@ -426,7 +530,10 @@ func (m *TreeManager) ReleaseWriteLease(ctx context.Context, leaseKey string) er
 	if host == nil {
 		return nil
 	}
-	if existed, persisted := m.deleteMemoryLease(host, leaseKey); existed && !persisted {
+	unlock := m.lockHostLeases(host)
+	defer unlock()
+
+	if m.deleteMemoryLease(host, leaseKey) {
 		return nil
 	}
 	return host.Transaction(ctx, func(tx durablesession.SubagentTx) error {
@@ -446,18 +553,32 @@ func (m *TreeManager) reconcileRootLeases(ctx context.Context, host *durablesess
 	if host == nil {
 		return nil
 	}
-	return host.Transaction(ctx, func(tx durablesession.SubagentTx) error {
+	workDir := strings.TrimSpace(m.config().WorkDir)
+	if workDir == "" {
+		workDir = strings.TrimSpace(host.CWD())
+	}
+	unlock := m.lockHostLeases(host)
+	defer unlock()
+
+	type restoredLease struct {
+		key   string
+		lease WriteLease
+	}
+	var restored []restoredLease
+
+	err := host.Transaction(ctx, func(tx durablesession.SubagentTx) error {
+		restored = nil
 		state, err := readTreeStateTx(tx)
 		if err != nil {
 			return err
 		}
-		activeRefs, err := tx.ActiveToolSnapshots()
+		intents, err := tx.ActiveToolIntents()
 		if err != nil {
 			return err
 		}
-		activeSet := make(map[string]bool, len(activeRefs))
-		for _, ref := range activeRefs {
-			activeSet[ref] = true
+		activeSet := make(map[string]bool, len(intents))
+		for _, intent := range intents {
+			activeSet[intent.SnapshotRef] = true
 		}
 		changed := false
 		for key, lease := range state.WriteLeases {
@@ -474,11 +595,45 @@ func (m *TreeManager) reconcileRootLeases(ctx context.Context, host *durablesess
 				}
 			}
 		}
+		now := host.Now()
+		for _, intent := range intents {
+			if intent.Name != "write" && intent.Name != "edit" {
+				continue
+			}
+			key := rootIntentLeaseKey(intent.SnapshotRef)
+			if _, persisted := state.WriteLeases[key]; persisted {
+				continue
+			}
+			target, err := resolveToolLeaseTarget(intent.Name, workDir, intent.Arguments)
+			if err != nil {
+				return fmt.Errorf("orchestrate: restore intent lease %q (%s): %w", key, intent.Name, err)
+			}
+			canon, err := CanonicalLeasePath(target)
+			if err != nil {
+				return fmt.Errorf("orchestrate: canonicalize restored intent lease %q: %w", key, err)
+			}
+			restored = append(restored, restoredLease{
+				key: key,
+				lease: WriteLease{
+					OwnerID:    rootNamespace,
+					Path:       canon,
+					Ephemeral:  false,
+					AcquiredAt: now,
+				},
+			})
+		}
 		if !changed {
 			return nil
 		}
 		return writeTreeStateTx(tx, state)
 	})
+	if err != nil {
+		return err
+	}
+	for _, r := range restored {
+		m.putMemoryLease(host, r.key, r.lease)
+	}
+	return nil
 }
 
 // WrapParentTools wraps parent host mutating tools ("write", "edit", "bash") and any

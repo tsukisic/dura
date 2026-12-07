@@ -369,3 +369,16 @@ func TestMemoryDispatchAnswersSameOnSocketAndOffline(t *testing.T) {
 		t.Fatalf("dispatch %+v vs access %+v", direct, viaAccess)
 	}
 }
+
+func TestMemoryAddToolDescriptionOmitsRemovedSensitiveRefusal(t *testing.T) {
+	for _, tool := range memoryTools() {
+		if tool.Name != "memory_add" {
+			continue
+		}
+		if strings.Contains(tool.Description, "会被拒绝") {
+			t.Fatalf("memory_add description still promises sensitive refusal: %q", tool.Description)
+		}
+		return
+	}
+	t.Fatal("memory_add tool not found in memoryTools()")
+}

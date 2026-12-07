@@ -113,10 +113,13 @@ type TreeManager struct {
 	runners  map[runnerKey]*activeRunner
 
 	leaseMu      sync.Mutex
-	memoryLeases map[*durablesession.SubagentHost]map[string]*inMemoryLease
+	hostLeaseMus map[*durablesession.SubagentHost]*sync.Mutex
+	memoryLeases map[*durablesession.SubagentHost]map[string]WriteLease
 
 	notifiedMu    sync.Mutex
 	notifiedStops map[string]bool
+
+	testAfterLeaseTxCallback func()
 }
 
 // NewTreeManager creates a TreeManager. Pass mgr.SessionOptions() to
@@ -152,7 +155,8 @@ func NewTreeManager(cfg TreeConfig) *TreeManager {
 		hostDetachers: make(map[*durablesession.SubagentHost]func()),
 		tempStateDirs: make(map[*durablesession.SubagentHost]string),
 		runners:       make(map[runnerKey]*activeRunner),
-		memoryLeases:  make(map[*durablesession.SubagentHost]map[string]*inMemoryLease),
+		hostLeaseMus:  make(map[*durablesession.SubagentHost]*sync.Mutex),
+		memoryLeases:  make(map[*durablesession.SubagentHost]map[string]WriteLease),
 		notifiedStops: make(map[string]bool),
 	}
 }
