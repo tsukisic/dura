@@ -168,13 +168,17 @@ func (d *Daemon) reconcileRunningEvent(ctx context.Context, ev QueueEvent) {
 
 	run, hasRun, err := d.store.GetSupervisedRun(ctx, ev.SessionID)
 	if err != nil {
+		d.recordPersistError(ctx, "scheduler", "GetSupervisedRun", ev.SessionID, err, map[string]any{"eventId": ev.ID})
 		return
 	}
 
 	// State ④: supervised_runs reached a terminal state -> settle event_queue ONCE.
 	if hasRun && IsTerminalRunState(run.State) {
 		summary := d.readEventTurnSummary(ctx, ev.SessionDB, run.ActiveAttemptKey, ev.ID)
-		if settled, sErr := d.store.SettleQueueEvent(ctx, ev.ID, run.State, summary, run.LastError); sErr == nil && settled {
+		settled, sErr := d.store.SettleQueueEvent(ctx, ev.ID, run.State, summary, run.LastError)
+		if sErr != nil {
+			d.recordPersistError(ctx, "scheduler", "SettleQueueEvent", ev.SessionID, sErr, map[string]any{"eventId": ev.ID, "status": run.State})
+		} else if settled {
 			d.store.RecordEvent(ctx, "scheduler", "event_settled", ev.SessionID, "settled queue event from terminal supervised_run", run.LastError, map[string]any{
 				"eventId": ev.ID,
 				"status":  run.State,
@@ -266,7 +270,10 @@ func (d *Daemon) executeQueueEvent(ctx context.Context, ev QueueEvent) {
 		return
 	}
 
-	run, hasRun, _ := d.store.GetSupervisedRun(ctx, ev.SessionID)
+	run, hasRun, getErr := d.store.GetSupervisedRun(ctx, ev.SessionID)
+	if getErr != nil {
+		d.recordPersistError(ctx, "scheduler", "GetSupervisedRun", ev.SessionID, getErr, map[string]any{"eventId": ev.ID})
+	}
 	var ackIntents map[string]bool
 	if hasRun {
 		ackIntents = run.AcknowledgedIntentSet()
@@ -281,7 +288,7 @@ func (d *Daemon) executeQueueEvent(ctx context.Context, ev QueueEvent) {
 		if !verdict.Safe {
 			closeOwner()
 			if !hasRun {
-				_ = d.store.UpsertSupervisedRun(ctx, SupervisedRun{
+				if uErr := d.store.UpsertSupervisedRun(ctx, SupervisedRun{
 					SessionID:        ev.SessionID,
 					SessionDB:        ev.SessionDB,
 					JournalDir:       ev.JournalDir,
@@ -291,17 +298,25 @@ func (d *Daemon) executeQueueEvent(ctx context.Context, ev QueueEvent) {
 					ActiveExecMode:   ev.ExecMode,
 					BaseTurnKey:      ev.ID,
 					ActiveAttemptKey: ev.ID,
-				})
+				}); uErr != nil {
+					d.recordPersistError(ctx, "scheduler", "UpsertSupervisedRun", ev.SessionID, uErr, map[string]any{"eventId": ev.ID})
+				}
 			}
-			_, _, _ = d.store.TransitionNeedsAttentionWithOutbox(
+			if _, _, tErr := d.store.TransitionNeedsAttentionWithOutbox(
 				ctx, ev.SessionID, "scheduler", verdict.Reason,
 				fmt.Sprintf("Queued task %s needs attention (%s)", ev.ID, verdict.Reason),
 				verdict.Details, "",
 				map[string]any{"eventId": ev.ID, "sessionId": ev.SessionID, "reason": verdict.Reason, "blockingIntents": verdict.BlockingIntents},
 				verdict.Details,
-			)
-			_ = d.FlushOutbox(ctx)
-			_, _ = d.store.SettleQueueEvent(ctx, ev.ID, QueueStatusNeedsAttention, "", verdict.Details)
+			); tErr != nil {
+				d.recordPersistError(ctx, "scheduler", "TransitionNeedsAttentionWithOutbox", ev.SessionID, tErr, map[string]any{"eventId": ev.ID, "reason": verdict.Reason})
+			}
+			if fErr := d.FlushOutbox(ctx); fErr != nil {
+				d.recordPersistError(ctx, "scheduler", "FlushOutbox", ev.SessionID, fErr, map[string]any{"eventId": ev.ID})
+			}
+			if _, sErr := d.store.SettleQueueEvent(ctx, ev.ID, QueueStatusNeedsAttention, "", verdict.Details); sErr != nil {
+				d.recordPersistError(ctx, "scheduler", "SettleQueueEvent", ev.SessionID, sErr, map[string]any{"eventId": ev.ID, "status": QueueStatusNeedsAttention})
+			}
 			return
 		}
 	}
@@ -330,7 +345,9 @@ func (d *Daemon) executeQueueEvent(ctx context.Context, ev QueueEvent) {
 	if err != nil {
 		d.store.RecordEvent(ctx, "scheduler", "open_error", ev.SessionID, "failed to open queue session", err.Error(), nil)
 		// If sandbox/policy failed permanently at open, fail & settle queue event cleanly.
-		_, _ = d.store.SettleQueueEvent(ctx, ev.ID, QueueStatusFailed, "", err.Error())
+		if _, sErr := d.store.SettleQueueEvent(ctx, ev.ID, QueueStatusFailed, "", err.Error()); sErr != nil {
+			d.recordPersistError(ctx, "scheduler", "SettleQueueEvent", ev.SessionID, sErr, map[string]any{"eventId": ev.ID, "status": QueueStatusFailed})
+		}
 		return
 	}
 	owner = nil // consumed by sess
@@ -353,6 +370,7 @@ func (d *Daemon) executeQueueEvent(ctx context.Context, ev QueueEvent) {
 		BaseTurnKey:             ev.ID,
 		ActiveAttemptKey:        ev.ID,
 	}); err != nil {
+		d.recordPersistError(ctx, "scheduler", "UpsertSupervisedRun", ev.SessionID, err, map[string]any{"eventId": ev.ID})
 		_ = sess.Close()
 		return
 	}
@@ -376,8 +394,14 @@ func (d *Daemon) executeQueueEvent(ctx context.Context, ev QueueEvent) {
 	// Only settle event_queue if supervised_runs entered a terminal state!
 	// If it entered 'backoff' (State ③), leave event_queue in 'running' so Supervisor retries!
 	updatedRun, ok, err := d.store.GetSupervisedRun(ctx, ev.SessionID)
-	if err == nil && ok && IsTerminalRunState(updatedRun.State) {
+	if err != nil {
+		d.recordPersistError(ctx, "scheduler", "GetSupervisedRun", ev.SessionID, err, map[string]any{"eventId": ev.ID})
+		return
+	}
+	if ok && IsTerminalRunState(updatedRun.State) {
 		summary := d.readEventTurnSummary(ctx, ev.SessionDB, updatedRun.ActiveAttemptKey, ev.ID)
-		_, _ = d.store.SettleQueueEvent(ctx, ev.ID, updatedRun.State, summary, updatedRun.LastError)
+		if _, sErr := d.store.SettleQueueEvent(ctx, ev.ID, updatedRun.State, summary, updatedRun.LastError); sErr != nil {
+			d.recordPersistError(ctx, "scheduler", "SettleQueueEvent", ev.SessionID, sErr, map[string]any{"eventId": ev.ID, "status": updatedRun.State})
+		}
 	}
 }

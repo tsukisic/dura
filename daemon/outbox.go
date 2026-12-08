@@ -9,7 +9,9 @@ import (
 )
 
 func (d *Daemon) runOutboxLoop(ctx context.Context) {
-	_ = d.FlushOutbox(ctx)
+	if err := d.FlushOutbox(ctx); err != nil && ctx.Err() == nil {
+		d.recordPersistError(ctx, "outbox", "FlushOutbox", "", err, nil)
+	}
 
 	tick := d.cfg.TickInterval
 	if tick <= 0 {
@@ -22,7 +24,9 @@ func (d *Daemon) runOutboxLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-timer.C:
-			_ = d.FlushOutbox(ctx)
+			if err := d.FlushOutbox(ctx); err != nil && ctx.Err() == nil {
+				d.recordPersistError(ctx, "outbox", "FlushOutbox", "", err, nil)
+			}
 		}
 	}
 }

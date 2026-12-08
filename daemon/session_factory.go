@@ -272,24 +272,6 @@ func (f *StandardSessionFactory) resolveProviderAndModel(ctx context.Context, re
 	return prov, model, nil, nil
 }
 
-func normalizeExecMode(raw, fallback string) (string, error) {
-	mode := strings.ToLower(strings.TrimSpace(raw))
-	if mode == "" {
-		mode = strings.ToLower(strings.TrimSpace(fallback))
-	}
-	if mode == "" {
-		mode = "host"
-	}
-	switch mode {
-	case "host", "readonly", "sandbox", "container":
-		return mode, nil
-	case "ro":
-		return "readonly", nil
-	default:
-		return "", fmt.Errorf("unknown exec mode %q (use host, readonly, sandbox, or container)", raw)
-	}
-}
-
 func defaultProtectedPaths(sessionDB, journalDir string) []string {
 	var paths []string
 	if strings.TrimSpace(sessionDB) != "" {
@@ -465,12 +447,12 @@ func (f *StandardSessionFactory) buildCandidate(
 			}
 			tmpDir, mkErr := os.MkdirTemp("", "durad-fp-journal-*")
 			if mkErr != nil {
-				return nil, "", false, nil
+				return nil, "", false, fmt.Errorf("daemon: create temp fingerprint journal dir: %w", mkErr)
 			}
 			j, jErr := filejournal.Open(dir, tmpDir)
 			if jErr != nil {
 				_ = os.RemoveAll(tmpDir)
-				return nil, "", false, nil
+				return nil, "", false, fmt.Errorf("daemon: open temp fingerprint journal: %w", jErr)
 			}
 			return j, tmpDir, true, nil
 		}
@@ -753,22 +735,22 @@ type policySnapshotProvider interface {
 }
 
 type standardManagedSession struct {
-	factory    *StandardSessionFactory
-	id         string
-	cwd        string
-	path       string
-	journalDir string
+	factory        *StandardSessionFactory
+	id             string
+	cwd            string
+	path           string
+	journalDir     string
 	provider       agent.Provider
 	registry       *provider.Registry
 	system         string
 	explicitSystem bool
 	projectTrusted bool
 	ds             *durablesession.Session
-	treeMgr    *orchestrate.TreeManager
-	mcpMgr     *mcpclient.Manager
-	mcpTools   []agent.Tool
-	traceRec   *trace.Recorder
-	params     SessionOpenParams
+	treeMgr        *orchestrate.TreeManager
+	mcpMgr         *mcpclient.Manager
+	mcpTools       []agent.Tool
+	traceRec       *trace.Recorder
+	params         SessionOpenParams
 
 	mu                 sync.Mutex
 	mode               string
@@ -783,13 +765,13 @@ type standardManagedSession struct {
 	closeErr  error
 }
 
-func (s *standardManagedSession) ID() string          { return s.id }
-func (s *standardManagedSession) CWD() string         { return s.cwd }
-func (s *standardManagedSession) Path() string        { return s.path }
-func (s *standardManagedSession) JournalDir() string  { return s.journalDir }
-func (s *standardManagedSession) Model() string       { return s.ds.Model() }
+func (s *standardManagedSession) ID() string                { return s.id }
+func (s *standardManagedSession) CWD() string               { return s.cwd }
+func (s *standardManagedSession) Path() string              { return s.path }
+func (s *standardManagedSession) JournalDir() string        { return s.journalDir }
+func (s *standardManagedSession) Model() string             { return s.ds.Model() }
 func (s *standardManagedSession) Messages() []agent.Message { return s.ds.Messages() }
-func (s *standardManagedSession) Abort()              { s.ds.Abort() }
+func (s *standardManagedSession) Abort()                    { s.ds.Abort() }
 
 func (s *standardManagedSession) ExecMode() string {
 	s.mu.Lock()
