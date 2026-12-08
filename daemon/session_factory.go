@@ -604,8 +604,12 @@ func (f *StandardSessionFactory) prepareRuntime(ctx context.Context, params Sess
 		system = f.cfg.System
 	}
 	explicitSystem := system != ""
-	if createJournal && !explicitSystem {
-		system = f.assembleSystemPrompt(cwd, resolved.ProjectTrusted, cand.Tools, mcpMgr)
+	if createJournal {
+		if !explicitSystem {
+			system = f.assembleSystemPrompt(cwd, resolved.ProjectTrusted, cand.Tools, mcpMgr)
+		} else if deferredBlock := mcpclient.FormatDeferredCatalogBlock(cand.Tools); deferredBlock != "" {
+			system += "\n\n" + deferredBlock + "\nUse mcp_tool_search to inspect input schemas and mcp_tool_call to execute tools listed in <deferred_mcp_tools>."
+		}
 	}
 
 	return &preparedRuntime{
@@ -817,13 +821,28 @@ func (s *standardManagedSession) Resume(ctx context.Context) error {
 	return s.ds.Resume(ctx)
 }
 
+func (s *standardManagedSession) syncTreeConfigLocked() {
+	if s.treeMgr == nil {
+		return
+	}
+	childMCP := s.mcpTools
+	if s.effPolicy.SandboxMode == policy.SandboxReadOnly && s.mcpTools != nil {
+		filtered := mcpclient.FilterReadOnlyTools(s.mcpTools)
+		if filtered == nil {
+			filtered = []agent.Tool{}
+		}
+		childMCP = filtered
+	}
+	s.treeMgr.UpdateConfig(s.provider, s.ds.Model(), s.effPolicy.StoredModeString(), s.cwd, childMCP)
+}
+
 func (s *standardManagedSession) SetModel(_ context.Context, modelID string) (acp.SessionSnapshot, error) {
 	if err := s.ds.SetModel(modelID); err != nil {
 		return acp.SessionSnapshot{}, err
 	}
-	if s.treeMgr != nil {
-		s.treeMgr.UpdateConfig(s.provider, s.ds.Model(), s.ExecMode(), s.cwd, s.mcpTools)
-	}
+	s.mu.Lock()
+	s.syncTreeConfigLocked()
+	s.mu.Unlock()
 	return s.Snapshot(), nil
 }
 
@@ -840,16 +859,15 @@ func (s *standardManagedSession) SetThinking(_ context.Context, level string) (a
 	if err := s.ds.SetModel(next); err != nil {
 		return acp.SessionSnapshot{}, err
 	}
-	if s.treeMgr != nil {
-		s.treeMgr.UpdateConfig(s.provider, s.ds.Model(), s.ExecMode(), s.cwd, s.mcpTools)
-	}
+	s.mu.Lock()
+	s.syncTreeConfigLocked()
+	s.mu.Unlock()
 	return s.Snapshot(), nil
 }
 
 func (s *standardManagedSession) PrepareModeSwitch(ctx context.Context, modeID string) (*PreparedModeSwitch, error) {
 	s.mu.Lock()
 	curPol := s.effPolicy
-	curSystem := s.system
 	s.mu.Unlock()
 	nextPol, err := curPol.WithModeSwitch(modeID)
 	if err != nil {
@@ -865,9 +883,18 @@ func (s *standardManagedSession) PrepareModeSwitch(ctx context.Context, modeID s
 	if err != nil {
 		return nil, err
 	}
-	nextSystem := curSystem
+	var nextSystem string
 	if !s.explicitSystem {
 		nextSystem = s.factory.assembleSystemPrompt(s.cwd, s.projectTrusted, cand.Tools, s.mcpMgr)
+	} else {
+		baseSys := s.params.System
+		if baseSys == "" {
+			baseSys = s.factory.cfg.System
+		}
+		nextSystem = baseSys
+		if deferredBlock := mcpclient.FormatDeferredCatalogBlock(cand.Tools); deferredBlock != "" {
+			nextSystem += "\n\n" + deferredBlock + "\nUse mcp_tool_search to inspect input schemas and mcp_tool_call to execute tools listed in <deferred_mcp_tools>."
+		}
 	}
 	return &PreparedModeSwitch{
 		Mode:              nextPol.StoredModeString(),

@@ -3,6 +3,8 @@ package mcpclient
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,8 +33,9 @@ const (
 	// MCP tools.
 	DeferredToolCallName = "mcp_tool_call"
 
-	defaultDeferredSearchLimit = 10
-	maxDeferredSearchLimit     = 25
+	defaultDeferredSearchLimit    = 10
+	maxDeferredSearchLimit        = 25
+	defaultDeferredSearchMaxBytes = 32 * 1024
 )
 
 var (
@@ -199,7 +202,7 @@ func ApplyDeferredProxy(tools []agent.Tool, readOnly bool, opts DeferredOptions)
 	out := make([]agent.Tool, 0, len(eager)+2)
 	out = append(out, eager...)
 	out = append(out,
-		deferredSearchTool{reg: reg},
+		deferredSearchTool{reg: reg, readOnly: readOnly},
 		deferredCallTool{reg: reg, readOnly: readOnly},
 	)
 	return out
@@ -289,6 +292,11 @@ type deferredRegistry struct {
 	byServerRemote map[string]map[string]int
 	byFullName     map[string]int
 	byRemote       map[string][]int
+	digest         string
+}
+
+type durableVersionedTool interface {
+	DurableToolVersion() string
 }
 
 func newDeferredRegistry(tools []agent.Tool) *deferredRegistry {
@@ -299,6 +307,7 @@ func newDeferredRegistry(tools []agent.Tool) *deferredRegistry {
 		byFullName:     make(map[string]int, len(tools)),
 		byRemote:       make(map[string][]int),
 	}
+	h := sha256.New()
 	for _, tl := range tools {
 		if tl == nil {
 			continue
@@ -321,6 +330,13 @@ func newDeferredRegistry(tools []agent.Tool) *deferredRegistry {
 			isRO = true
 		}
 		schema := bytes.Clone(compactSchema(spec.Parameters))
+		var innerVer string
+		if v, ok := tl.(durableVersionedTool); ok {
+			innerVer = v.DurableToolVersion()
+		}
+		_, _ = fmt.Fprintf(h, "%s\x00%s\x00%s\x00%t\x00%s\x00", srv, remote, spec.Name, isRO, innerVer)
+		_, _ = h.Write(schema)
+		_, _ = h.Write([]byte{'\n'})
 		entry := deferredEntry{
 			server:      srv,
 			remoteName:  remote,
@@ -345,6 +361,7 @@ func newDeferredRegistry(tools []agent.Tool) *deferredRegistry {
 		reg.byFullName[entry.fullName] = idx
 		reg.byRemote[entry.remoteName] = append(reg.byRemote[entry.remoteName], idx)
 	}
+	reg.digest = hex.EncodeToString(h.Sum(nil))[:16]
 	return reg
 }
 
@@ -360,11 +377,22 @@ func (r *deferredRegistry) resolve(server, tool string) (deferredEntry, error) {
 		if !ok {
 			return deferredEntry{}, fmt.Errorf("mcp_tool_call: unknown deferred MCP server %q (use %s to discover available tools)", server, DeferredToolSearchName)
 		}
-		if idx, found := srvTools[tool]; found {
-			return r.entries[idx], nil
+		idxRemote, hasRemote := srvTools[tool]
+		idxFull, hasFull := r.byFullName[tool]
+		if hasFull && r.entries[idxFull].server != server {
+			hasFull = false
 		}
-		if idx, found := r.byFullName[tool]; found && r.entries[idx].server == server {
-			return r.entries[idx], nil
+		if hasRemote && hasFull && idxRemote != idxFull {
+			return deferredEntry{}, fmt.Errorf(
+				"mcp_tool_call: tool %q on server %q is ambiguous between remote %q (full %q) and public %q (remote %q); use the unambiguous remote or full name",
+				tool, server, r.entries[idxRemote].remoteName, r.entries[idxRemote].fullName, r.entries[idxFull].fullName, r.entries[idxFull].remoteName,
+			)
+		}
+		if hasRemote {
+			return r.entries[idxRemote], nil
+		}
+		if hasFull {
+			return r.entries[idxFull], nil
 		}
 		if trimmed, ok := strings.CutPrefix(tool, server+"__"); ok {
 			if idx, found := srvTools[trimmed]; found {
@@ -374,14 +402,24 @@ func (r *deferredRegistry) resolve(server, tool string) (deferredEntry, error) {
 		return deferredEntry{}, fmt.Errorf("mcp_tool_call: unknown deferred tool %q on server %q (use %s to discover available tools)", tool, server, DeferredToolSearchName)
 	}
 
-	if idx, found := r.byFullName[tool]; found {
-		return r.entries[idx], nil
+	idxFull, hasFull := r.byFullName[tool]
+	remoteMatches := r.byRemote[tool]
+	if hasFull {
+		for _, idx := range remoteMatches {
+			if idx != idxFull {
+				return deferredEntry{}, fmt.Errorf(
+					"mcp_tool_call: tool %q is ambiguous between public name %q (server %q) and remote name %q (server %q); specify \"server\" and the exact full name",
+					tool, r.entries[idxFull].fullName, r.entries[idxFull].server, r.entries[idx].remoteName, r.entries[idx].server,
+				)
+			}
+		}
+		return r.entries[idxFull], nil
 	}
-	if matches := r.byRemote[tool]; len(matches) == 1 {
-		return r.entries[matches[0]], nil
-	} else if len(matches) > 1 {
-		servers := make([]string, 0, len(matches))
-		for _, idx := range matches {
+	if len(remoteMatches) == 1 {
+		return r.entries[remoteMatches[0]], nil
+	} else if len(remoteMatches) > 1 {
+		servers := make([]string, 0, len(remoteMatches))
+		for _, idx := range remoteMatches {
 			servers = append(servers, r.entries[idx].server)
 		}
 		slices.Sort(servers)
@@ -391,7 +429,8 @@ func (r *deferredRegistry) resolve(server, tool string) (deferredEntry, error) {
 }
 
 type deferredSearchTool struct {
-	reg *deferredRegistry
+	reg      *deferredRegistry
+	readOnly bool
 }
 
 func (t deferredSearchTool) Spec() agent.ToolSpec {
@@ -402,9 +441,18 @@ func (t deferredSearchTool) Spec() agent.ToolSpec {
 	}
 }
 
-func (t deferredSearchTool) IsReadOnly() bool           { return true }
-func (t deferredSearchTool) ReplaySafe() bool           { return true }
-func (t deferredSearchTool) DurableToolVersion() string { return "1/mcp/tool_search" }
+func (t deferredSearchTool) IsReadOnly() bool { return t.readOnly }
+func (t deferredSearchTool) ReplaySafe() bool { return true }
+func (t deferredSearchTool) DurableToolVersion() string {
+	digest := ""
+	if t.reg != nil {
+		digest = t.reg.digest
+	}
+	if t.readOnly {
+		return "1/mcp/tool_search/ro/" + digest
+	}
+	return "1/mcp/tool_search/" + digest
+}
 
 func (t deferredSearchTool) DeferredCatalog() []DeferredToolSummary {
 	if t.reg == nil {
@@ -515,15 +563,23 @@ func (t deferredSearchTool) Execute(ctx context.Context, args json.RawMessage, _
 	}
 
 	hits := make([]deferredSearchToolHit, 0, len(matches))
+	usedBytes := 0
 	for _, m := range matches {
-		hits = append(hits, deferredSearchToolHit{
+		hit := deferredSearchToolHit{
 			Name:        m.entry.fullName,
 			Server:      m.entry.server,
 			Tool:        m.entry.remoteName,
 			Description: m.entry.description,
 			ReadOnly:    m.entry.readOnly,
 			InputSchema: bytes.Clone(m.entry.inputSchema),
-		})
+		}
+		hitBytes := len(hit.Name) + len(hit.Server) + len(hit.Tool) + len(hit.Description) + len(hit.InputSchema) + 64
+		if len(hits) > 0 && usedBytes+hitBytes > defaultDeferredSearchMaxBytes {
+			truncated = true
+			break
+		}
+		usedBytes += hitBytes
+		hits = append(hits, hit)
 	}
 
 	out, err := json.Marshal(deferredSearchResult{
@@ -559,10 +615,14 @@ func (t deferredCallTool) IsReadOnly() bool { return t.readOnly }
 func (t deferredCallTool) ReplaySafe() bool { return false }
 
 func (t deferredCallTool) DurableToolVersion() string {
-	if t.readOnly {
-		return "1/mcp/tool_call/ro"
+	digest := ""
+	if t.reg != nil {
+		digest = t.reg.digest
 	}
-	return "1/mcp/tool_call"
+	if t.readOnly {
+		return "1/mcp/tool_call/ro/" + digest
+	}
+	return "1/mcp/tool_call/" + digest
 }
 
 type deferredCallArgs struct {

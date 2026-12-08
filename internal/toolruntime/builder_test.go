@@ -445,8 +445,8 @@ func TestBuildDeferredMCPProxyAcrossModeSwitches(t *testing.T) {
 	if wwCall.(mcpclient.ReadOnlyTool).IsReadOnly() {
 		t.Fatal("workspace-write mcp_tool_call must not be read-only")
 	}
-	if ver := wwCall.(versioned).DurableToolVersion(); ver != "1/mcp/tool_call" {
-		t.Fatalf("workspace-write mcp_tool_call version = %q, want 1/mcp/tool_call", ver)
+	if ver := wwCall.(versioned).DurableToolVersion(); !strings.HasPrefix(ver, "1/mcp/tool_call/") || strings.HasPrefix(ver, "1/mcp/tool_call/ro/") {
+		t.Fatalf("workspace-write mcp_tool_call version = %q, want 1/mcp/tool_call/<digest>", ver)
 	}
 
 	// 2. read-only rebuilt from same raw MCPTools: small keeps only RO tools, large folds into RO proxy.
@@ -482,8 +482,8 @@ func TestBuildDeferredMCPProxyAcrossModeSwitches(t *testing.T) {
 	if !roCall.(mcpclient.ReadOnlyTool).IsReadOnly() {
 		t.Fatal("read-only mcp_tool_call must report IsReadOnly() == true")
 	}
-	if ver := roCall.(versioned).DurableToolVersion(); ver != "1/mcp/tool_call/ro" {
-		t.Fatalf("read-only mcp_tool_call version = %q, want 1/mcp/tool_call/ro", ver)
+	if ver := roCall.(versioned).DurableToolVersion(); !strings.HasPrefix(ver, "1/mcp/tool_call/ro/") {
+		t.Fatalf("read-only mcp_tool_call version = %q, want 1/mcp/tool_call/ro/<digest>", ver)
 	}
 	// Attempting to call a writable deferred tool in read-only mode fails.
 	if _, err := roCall.Execute(ctx, json.RawMessage(`{"server":"large","tool":"op_05"}`), nil); err == nil {

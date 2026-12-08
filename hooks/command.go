@@ -166,11 +166,12 @@ func (a *CommandAdapter) runFacetLoop(
 	ctx context.Context,
 	spec facetSpec,
 	eventCWD, traceID, toolName, toolCallID string,
+	filterAliases []string,
 	payloadFn func() map[string]any,
 	onOutput func(CommandHookConfig, normalizedOutput, error) (stop bool, err error),
 ) error {
 	for _, h := range spec.selectHooks(&a.cfg) {
-		if h.Disabled || (spec.filterByTool && !matchesToolFilter(h.Tools, toolName)) {
+		if h.Disabled || (spec.filterByTool && !matchesAnyToolFilter(h.Tools, toolName, filterAliases)) {
 			continue
 		}
 		out, err := a.execCommand(ctx, spec.phase, h, eventCWD, traceID, toolName, toolCallID, payloadFn(), spec.defaultTimeoutMS)
@@ -189,10 +190,11 @@ func (a *CommandAdapter) runContextFacet(
 	ctx context.Context,
 	spec facetSpec,
 	eventCWD, traceID, toolName, toolCallID string,
+	filterAliases []string,
 	payload map[string]any,
 ) (string, error) {
 	var contexts []string
-	err := a.runFacetLoop(ctx, spec, eventCWD, traceID, toolName, toolCallID, func() map[string]any { return payload },
+	err := a.runFacetLoop(ctx, spec, eventCWD, traceID, toolName, toolCallID, filterAliases, func() map[string]any { return payload },
 		func(_ CommandHookConfig, out normalizedOutput, err error) (bool, error) {
 			if err != nil {
 				if ctx.Err() != nil {
@@ -214,7 +216,7 @@ func (a *CommandAdapter) runContextFacet(
 
 func (a *CommandAdapter) SessionStart(ctx context.Context, ev durablesession.SessionStartEvent) (durablesession.SessionStartResult, error) {
 	payload := a.basePayload(facetSessionStart, ev.SessionID, ev.EventID, ev.CWD, ev.TraceID)
-	text, err := a.runContextFacet(ctx, facetSessionStart, ev.CWD, ev.TraceID, "", "", payload)
+	text, err := a.runContextFacet(ctx, facetSessionStart, ev.CWD, ev.TraceID, "", "", nil, payload)
 	return durablesession.SessionStartResult{AdditionalContext: text}, err
 }
 
@@ -222,7 +224,7 @@ func (a *CommandAdapter) BeforePrompt(ctx context.Context, ev durablesession.Bef
 	payload := a.basePayload(facetBeforePrompt, ev.SessionID, ev.EventID, ev.CWD, ev.TraceID)
 	payload["entry_id"] = ev.EventID
 	payload["prompt"] = ev.Prompt
-	text, err := a.runContextFacet(ctx, facetBeforePrompt, ev.CWD, ev.TraceID, "", "", payload)
+	text, err := a.runContextFacet(ctx, facetBeforePrompt, ev.CWD, ev.TraceID, "", "", nil, payload)
 	return durablesession.BeforePromptResult{AdditionalContext: text}, err
 }
 
@@ -230,7 +232,8 @@ func (a *CommandAdapter) PreToolUse(ctx context.Context, ev durablesession.PreTo
 	currentArgs := bytes.Clone(ev.Arguments)
 	var updated json.RawMessage
 	result := durablesession.PreToolUseResult{Decision: durablesession.PreToolAllow}
-	err := a.runFacetLoop(ctx, facetPreToolUse, ev.CWD, ev.TraceID, ev.ToolName, ev.ToolCallID, func() map[string]any {
+	aliases := deferredCallTargetAliases(ev.ToolName, ev.Arguments)
+	err := a.runFacetLoop(ctx, facetPreToolUse, ev.CWD, ev.TraceID, ev.ToolName, ev.ToolCallID, aliases, func() map[string]any {
 		payload := a.basePayload(facetPreToolUse, ev.SessionID, ev.EventID, ev.CWD, ev.TraceID)
 		payload["tool_use_id"] = ev.EventID
 		payload["tool_call_id"] = ev.ToolCallID
@@ -282,7 +285,8 @@ func (a *CommandAdapter) PostToolUse(ctx context.Context, ev durablesession.Post
 	payload["error"] = ev.Error
 	payload["files"] = ev.Files
 	payload["args_summary"] = ev.ArgsSummary
-	text, err := a.runContextFacet(ctx, facetPostToolUse, ev.CWD, ev.TraceID, ev.ToolName, ev.ToolCallID, payload)
+	aliases := deferredCallTargetAliases(ev.ToolName, ev.Arguments)
+	text, err := a.runContextFacet(ctx, facetPostToolUse, ev.CWD, ev.TraceID, ev.ToolName, ev.ToolCallID, aliases, payload)
 	return durablesession.PostToolUseResult{AdditionalContext: text}, err
 }
 
@@ -291,7 +295,7 @@ func (a *CommandAdapter) TurnEnd(ctx context.Context, ev durablesession.TurnEndE
 	payload["generation_id"] = ev.GenerationID
 	payload["status"] = ev.Status
 	payload["error"] = ev.Error
-	_ = a.runFacetLoop(ctx, facetTurnEnd, ev.CWD, ev.TraceID, "", "", func() map[string]any { return payload }, nil)
+	_ = a.runFacetLoop(ctx, facetTurnEnd, ev.CWD, ev.TraceID, "", "", nil, func() map[string]any { return payload }, nil)
 	return nil
 }
 
@@ -303,7 +307,7 @@ func (a *CommandAdapter) SubagentStop(ctx context.Context, ev durablesession.Sub
 	payload["status"] = ev.Status
 	payload["summary"] = ev.Summary
 	payload["error"] = ev.Error
-	_ = a.runFacetLoop(ctx, facetSubagentStop, ev.CWD, ev.TraceID, "", "", func() map[string]any { return payload }, nil)
+	_ = a.runFacetLoop(ctx, facetSubagentStop, ev.CWD, ev.TraceID, "", "", nil, func() map[string]any { return payload }, nil)
 	return nil
 }
 
@@ -410,6 +414,46 @@ func hookLabel(h CommandHookConfig) string {
 		return h.Name
 	}
 	return h.Command
+}
+
+func matchesAnyToolFilter(filters []string, toolName string, aliases []string) bool {
+	if matchesToolFilter(filters, toolName) {
+		return true
+	}
+	for _, alias := range aliases {
+		if alias != "" && matchesToolFilter(filters, alias) {
+			return true
+		}
+	}
+	return false
+}
+
+// deferredCallTargetAliases extracts candidate target tool names when a
+// deferred MCP call arrives via mcp_tool_call so existing PreToolUse/PostToolUse
+// hooks scoped to <server>__<tool> or <tool> still match after a server crosses
+// the deferred proxy threshold.
+func deferredCallTargetAliases(toolName string, args json.RawMessage) []string {
+	if !strings.EqualFold(strings.TrimSpace(toolName), "mcp_tool_call") {
+		return nil
+	}
+	var call struct {
+		Server string `json:"server"`
+		Tool   string `json:"tool"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(args), &call); err != nil {
+		return nil
+	}
+	server := strings.TrimSpace(call.Server)
+	tool := strings.TrimSpace(call.Tool)
+	if tool == "" {
+		return nil
+	}
+	var out []string
+	out = append(out, tool)
+	if server != "" && !strings.HasPrefix(tool, server+"__") {
+		out = append(out, server+"__"+tool)
+	}
+	return out
 }
 
 func matchesToolFilter(filters []string, toolName string) bool {

@@ -118,7 +118,7 @@ func TestDeferredMCPProxyHookBoundaryAndFingerprints(t *testing.T) {
 	}
 
 	_, searchPol, searchVer := fingerprint(rwProxy[0])
-	if searchPol != durable.ReplaySafe || searchVer != "1/mcp/tool_search" {
+	if searchPol != durable.ReplaySafe || !strings.HasPrefix(searchVer, "1/mcp/tool_search/") || strings.HasPrefix(searchVer, "1/mcp/tool_search/ro/") {
 		t.Fatalf("mcp_tool_search binding mismatch: pol=%s ver=%q", searchPol, searchVer)
 	}
 	rwFP, rwPol, rwVer := fingerprint(rwProxy[1])
@@ -126,7 +126,7 @@ func TestDeferredMCPProxyHookBoundaryAndFingerprints(t *testing.T) {
 	if rwPol != durable.ReplayUnsafe || roPol != durable.ReplayUnsafe {
 		t.Fatalf("mcp_tool_call must be ReplayUnsafe: rw=%s ro=%s", rwPol, roPol)
 	}
-	if rwVer != "1/mcp/tool_call" || roVer != "1/mcp/tool_call/ro" {
+	if !strings.HasPrefix(rwVer, "1/mcp/tool_call/") || strings.HasPrefix(rwVer, "1/mcp/tool_call/ro/") || !strings.HasPrefix(roVer, "1/mcp/tool_call/ro/") {
 		t.Fatalf("mcp_tool_call versions mismatch: rw=%q ro=%q", rwVer, roVer)
 	}
 	if rwFP == roFP {

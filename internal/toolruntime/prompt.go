@@ -138,16 +138,20 @@ func DefaultHarnessPrompt(tools []agent.Tool) string {
 func AssembleSystemPrompt(res *resources.Resources, tools []agent.Tool, mcpMgr *mcpclient.Manager) string {
 	base := DefaultHarnessPrompt(tools)
 	var prompt string
+	usedDefaultBase := true
 	if res != nil {
 		prompt = res.SystemPromptWithReader(base, SkillReader(tools))
+		usedDefaultBase = strings.TrimSpace(res.System) == ""
 	} else {
 		prompt = base
 	}
-	if deferredBlock := mcpclient.FormatDeferredCatalogBlock(tools); deferredBlock != "" && !strings.Contains(prompt, "<deferred_mcp_tools>") {
-		if prompt != "" {
-			prompt += "\n\n"
+	if !usedDefaultBase {
+		if deferredBlock := mcpclient.FormatDeferredCatalogBlock(tools); deferredBlock != "" {
+			if prompt != "" {
+				prompt += "\n\n"
+			}
+			prompt += deferredBlock + "\nUse mcp_tool_search to inspect input schemas and mcp_tool_call to execute tools listed in <deferred_mcp_tools>."
 		}
-		prompt += deferredBlock + "\nUse mcp_tool_search to inspect input schemas and mcp_tool_call to execute tools listed in <deferred_mcp_tools>."
 	}
 	if mcpMgr != nil {
 		if instr := strings.TrimSpace(mcpMgr.Instructions()); instr != "" {

@@ -449,17 +449,27 @@ func TestDeferredProxyReplayPolicyAndDurableToolVersion(t *testing.T) {
 	roProxied := ApplyDeferredProxy(tools, true, DeferredOptions{})
 
 	rwSearch := findToolByName(rwProxied, DeferredToolSearchName)
+	roSearch := findToolByName(roProxied, DeferredToolSearchName)
 	rwCall := findToolByName(rwProxied, DeferredToolCallName)
 	roCall := findToolByName(roProxied, DeferredToolCallName)
 
 	if !rwSearch.(agent.ReplaySafeTool).ReplaySafe() {
 		t.Fatal("mcp_tool_search must be ReplaySafe")
 	}
-	if !rwSearch.(ReadOnlyTool).IsReadOnly() {
-		t.Fatal("mcp_tool_search must be ReadOnly")
+	if rwSearch.(ReadOnlyTool).IsReadOnly() {
+		t.Fatal("writable mcp_tool_search must NOT report IsReadOnly() == true (prevents FilterReadOnlyTools schema leak)")
 	}
-	if got := rwSearch.(versioned).DurableToolVersion(); got != "1/mcp/tool_search" {
-		t.Fatalf("mcp_tool_search DurableToolVersion = %q, want 1/mcp/tool_search", got)
+	if !roSearch.(ReadOnlyTool).IsReadOnly() {
+		t.Fatal("read-only mcp_tool_search must report IsReadOnly() == true")
+	}
+	if leaked := FilterReadOnlyTools(rwProxied); len(leaked) != 0 {
+		t.Fatalf("FilterReadOnlyTools on writable proxy must drop both search and call tools, got %d", len(leaked))
+	}
+	if got := rwSearch.(versioned).DurableToolVersion(); !strings.HasPrefix(got, "1/mcp/tool_search/") || strings.HasPrefix(got, "1/mcp/tool_search/ro/") {
+		t.Fatalf("writable mcp_tool_search DurableToolVersion = %q, want 1/mcp/tool_search/<digest>", got)
+	}
+	if got := roSearch.(versioned).DurableToolVersion(); !strings.HasPrefix(got, "1/mcp/tool_search/ro/") {
+		t.Fatalf("read-only mcp_tool_search DurableToolVersion = %q, want 1/mcp/tool_search/ro/<digest>", got)
 	}
 
 	if rwCall.(agent.ReplaySafeTool).ReplaySafe() {
@@ -468,11 +478,83 @@ func TestDeferredProxyReplayPolicyAndDurableToolVersion(t *testing.T) {
 	if roCall.(agent.ReplaySafeTool).ReplaySafe() {
 		t.Fatal("read-only mcp_tool_call must be ReplayUnsafe (ReplaySafe() == false)")
 	}
-	if got := rwCall.(versioned).DurableToolVersion(); got != "1/mcp/tool_call" {
-		t.Fatalf("writable mcp_tool_call DurableToolVersion = %q, want 1/mcp/tool_call", got)
+	if got := rwCall.(versioned).DurableToolVersion(); !strings.HasPrefix(got, "1/mcp/tool_call/") || strings.HasPrefix(got, "1/mcp/tool_call/ro/") {
+		t.Fatalf("writable mcp_tool_call DurableToolVersion = %q, want 1/mcp/tool_call/<digest>", got)
 	}
-	if got := roCall.(versioned).DurableToolVersion(); got != "1/mcp/tool_call/ro" {
-		t.Fatalf("read-only mcp_tool_call DurableToolVersion = %q, want 1/mcp/tool_call/ro", got)
+	if got := roCall.(versioned).DurableToolVersion(); !strings.HasPrefix(got, "1/mcp/tool_call/ro/") {
+		t.Fatalf("read-only mcp_tool_call DurableToolVersion = %q, want 1/mcp/tool_call/ro/<digest>", got)
+	}
+
+	// Contract drift: mutating one deferred tool's schema must change DurableToolVersion digest.
+	mutated := make([]agent.Tool, len(tools))
+	copy(mutated, tools)
+	changed := newStubRemoteTool("srv", "t_00", "d", true)
+	changed.schema = json.RawMessage(`{"type":"object","properties":{"v2":{"type":"string"}}}`)
+	mutated[0] = changed
+	mutCall := findToolByName(ApplyDeferredProxy(mutated, false, DeferredOptions{}), DeferredToolCallName)
+	if mutCall.(versioned).DurableToolVersion() == rwCall.(versioned).DurableToolVersion() {
+		t.Fatal("changing deferred tool schema must change DurableToolVersion digest")
+	}
+}
+
+func TestDeferredCallRejectsAmbiguousCustomPrefixAndSearchByteCap(t *testing.T) {
+	ctx := context.Background()
+
+	// Custom prefix "x_" with remote "update" (full "x_update") and remote "x_update" (full "x_x_update").
+	tA := &stubDeferredTool{
+		server:      "custom",
+		remote:      "update",
+		fullName:    "x_update",
+		description: "first update tool",
+		schema:      json.RawMessage(`{"type":"object"}`),
+		readOnly:    true,
+		hasInfo:     true,
+	}
+	tB := &stubDeferredTool{
+		server:      "custom",
+		remote:      "x_update",
+		fullName:    "x_x_update",
+		description: "second update tool",
+		schema:      json.RawMessage(`{"type":"object"}`),
+		readOnly:    true,
+		hasInfo:     true,
+	}
+	proxied := ApplyDeferredProxy([]agent.Tool{tA, tB}, false, DeferredOptions{MaxEagerTools: 1})
+	callTool := findToolByName(proxied, DeferredToolCallName)
+	if _, err := callTool.Execute(ctx, json.RawMessage(`{"server":"custom","tool":"x_update"}`), nil); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatalf("expected ambiguity error for (server=custom, tool=x_update), got %v", err)
+	}
+	if _, err := callTool.Execute(ctx, json.RawMessage(`{"tool":"x_update"}`), nil); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatalf("expected ambiguity error for (tool=x_update), got %v", err)
+	}
+	// Unambiguous remote/full names still execute cleanly.
+	if _, err := callTool.Execute(ctx, json.RawMessage(`{"server":"custom","tool":"update"}`), nil); err != nil {
+		t.Fatalf("unambiguous remote name update failed: %v", err)
+	}
+	if _, err := callTool.Execute(ctx, json.RawMessage(`{"server":"custom","tool":"x_x_update"}`), nil); err != nil {
+		t.Fatalf("unambiguous full name x_x_update failed: %v", err)
+	}
+
+	// Search byte cap: 10 tools with ~6KB schema each must truncate well before returning all 10 (~60KB > 32KB).
+	bigPad := strings.Repeat("z", 6*1024)
+	var bigTools []agent.Tool
+	for i := range 10 {
+		st := newStubRemoteTool("huge", fmt.Sprintf("op_%02d", i), "huge op", true)
+		st.schema = json.RawMessage(fmt.Sprintf(`{"type":"object","description":%q}`, bigPad))
+		bigTools = append(bigTools, st)
+	}
+	bigProxied := ApplyDeferredProxy(bigTools, false, DeferredOptions{})
+	searchTool := findToolByName(bigProxied, DeferredToolSearchName)
+	blocks, err := searchTool.Execute(ctx, json.RawMessage(`{"limit":10}`), nil)
+	if err != nil {
+		t.Fatalf("big search failed: %v", err)
+	}
+	var res deferredSearchResult
+	if err := json.Unmarshal([]byte(blocks[0].Text), &res); err != nil {
+		t.Fatalf("decode search result: %v", err)
+	}
+	if !res.Truncated || res.TotalMatches != 10 || res.Returned == 0 || res.Returned >= 10 {
+		t.Fatalf("expected byte-capped truncation, got total=%d returned=%d truncated=%v", res.TotalMatches, res.Returned, res.Truncated)
 	}
 }
 
