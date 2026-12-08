@@ -596,7 +596,7 @@ func (e *MemoryEngine) appendDaily(rel string, block []byte) error {
 	case err == nil:
 		heading := "# " + strings.TrimSuffix(filepath.Base(path), ".md") + "\n\n"
 		if _, err := file.WriteString(heading); err != nil {
-			file.Close()
+			_ = file.Close()
 			return err
 		}
 	case errors.Is(err, os.ErrExist):
@@ -611,7 +611,7 @@ func (e *MemoryEngine) appendDaily(rel string, block []byte) error {
 	for len(data) > 0 {
 		written, writeErr := file.Write(data)
 		if writeErr != nil {
-			file.Close()
+			_ = file.Close()
 			return writeErr
 		}
 		data = data[written:]

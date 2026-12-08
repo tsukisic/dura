@@ -132,11 +132,22 @@ func TestSandboxPolicyNormalizeHashAndEscape(t *testing.T) {
 		name   string
 		mutate func(*SandboxPolicy)
 	}{
-		{"Root", func(p *SandboxPolicy) { other := t.TempDir(); p.Root = other; p.WritableRoots = []string{other}; p.DenyRead = nil; p.DenyWrite = nil; p.ProtectedPaths = nil }},
+		{"Root", func(p *SandboxPolicy) {
+			other := t.TempDir()
+			p.Root = other
+			p.WritableRoots = []string{other}
+			p.DenyRead = nil
+			p.DenyWrite = nil
+			p.ProtectedPaths = nil
+		}},
 		{"WritableRoots", func(p *SandboxPolicy) { p.WritableRoots = append(slices.Clone(p.WritableRoots), t.TempDir()) }},
 		{"DenyRead", func(p *SandboxPolicy) { p.DenyRead = append(slices.Clone(p.DenyRead), filepath.Join(root, "secretC")) }},
-		{"DenyWrite", func(p *SandboxPolicy) { p.DenyWrite = append(slices.Clone(p.DenyWrite), filepath.Join(root, ".git/hooks")) }},
-		{"ProtectedPaths", func(p *SandboxPolicy) { p.ProtectedPaths = append(slices.Clone(p.ProtectedPaths), filepath.Join(root, "db.sqlite-wal")) }},
+		{"DenyWrite", func(p *SandboxPolicy) {
+			p.DenyWrite = append(slices.Clone(p.DenyWrite), filepath.Join(root, ".git/hooks"))
+		}},
+		{"ProtectedPaths", func(p *SandboxPolicy) {
+			p.ProtectedPaths = append(slices.Clone(p.ProtectedPaths), filepath.Join(root, "db.sqlite-wal"))
+		}},
 		{"AllowNetwork", func(p *SandboxPolicy) { p.AllowNetwork = true }},
 		{"AllowFallback", func(p *SandboxPolicy) { p.AllowFallback = true }},
 		{"StrictMissingDenyWrite", func(p *SandboxPolicy) { p.StrictMissingDenyWrite = false }},

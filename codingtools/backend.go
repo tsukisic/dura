@@ -115,7 +115,9 @@ func NewRestrictedHostBackendWithSandbox(root string, readOnly bool, runner Comm
 		return nil, err
 	}
 	if runner != nil {
-		if rp, ok := runner.(interface{ Policy() NormalizedSandboxPolicy }); ok {
+		if rp, ok := runner.(interface {
+			Policy() NormalizedSandboxPolicy
+		}); ok {
 			norm = rp.Policy()
 		}
 	}
@@ -364,11 +366,6 @@ func resolveConfinedPath(resolvedRoot, full string, depth int) (string, error) {
 	}
 }
 
-func (b *RestrictedHostBackend) openConfined(ctx context.Context, relPath string) (*os.Root, string, error) {
-	root, _, rel, err := b.openConfinedAuth(ctx, relPath, false)
-	return root, rel, err
-}
-
 func (b *RestrictedHostBackend) openConfinedAuth(ctx context.Context, relPath string, write bool) (*os.Root, string, string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, "", "", err
@@ -426,12 +423,12 @@ func (b *RestrictedHostBackend) ReadFile(ctx context.Context, relPath string) ([
 	if err != nil {
 		return nil, err
 	}
-	defer root.Close()
+	defer func() { _ = root.Close() }()
 	f, err := root.Open(rel)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
 	if err != nil {
 		return nil, err
@@ -453,7 +450,7 @@ func (b *RestrictedHostBackend) WriteFile(ctx context.Context, relPath string, d
 	if err != nil {
 		return err
 	}
-	defer root.Close()
+	defer func() { _ = root.Close() }()
 	if rel == "." {
 		return errors.New("cannot write to workspace root directory")
 	}
@@ -476,7 +473,7 @@ func (b *RestrictedHostBackend) Stat(ctx context.Context, relPath string) (os.Fi
 	if err != nil {
 		return nil, err
 	}
-	defer root.Close()
+	defer func() { _ = root.Close() }()
 	return root.Stat(rel)
 }
 
@@ -485,12 +482,12 @@ func (b *RestrictedHostBackend) ReadDir(ctx context.Context, relPath string) ([]
 	if err != nil {
 		return nil, err
 	}
-	defer root.Close()
+	defer func() { _ = root.Close() }()
 	f, err := root.Open(rel)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	entries, err := f.ReadDir(-1)
 	if err != nil {
 		return nil, err
@@ -642,7 +639,7 @@ func backendRead(ctx context.Context, b Backend, raw json.RawMessage) ([]agent.B
 		start = max(0, boundedCount(*offset-1))
 	}
 	if start >= len(lines) {
-		return nil, fmt.Errorf("Offset %d is beyond end of file (%d lines total)", start+1, len(lines))
+		return nil, fmt.Errorf("offset %d is beyond end of file (%d lines total)", start+1, len(lines))
 	}
 	end := len(lines)
 	if limit != nil && *limit >= 0 {

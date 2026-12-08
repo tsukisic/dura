@@ -50,7 +50,7 @@ func TestApprovalStatusAndTaskControl(t *testing.T) {
 	}
 	s := open()
 	err := s.Prompt(ctx, "request approval")
-	if sdk.ErrSessionParked != durabletool.ErrSessionParked ||
+	if sdk.ErrSessionParked != durabletool.ErrSessionParked || //nolint:errorlint // intentionally checking sentinel alias identity
 		!errors.Is(err, sdk.ErrSessionParked) || !errors.Is(err, durabletool.ErrSessionParked) {
 		t.Fatalf("parked sentinel: %v", err)
 	}

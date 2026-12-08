@@ -63,7 +63,7 @@ var _ durabletool.DurableTools = legacyToolControls{}
 func (s *Session) DurableTools() durabletool.DurableTools { return legacyToolControls{s} }
 
 func (s legacyToolControls) AbortPending(ctx context.Context) error {
-	return s.Session.abortPending(ctx, 0)
+	return s.abortPending(ctx, 0)
 }
 
 func (s *Session) Tasks(ctx context.Context) (sdk.TaskList, error) {

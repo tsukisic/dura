@@ -12,6 +12,7 @@ import (
 
 func TestDuraMemoryWatchInboxHookMCPCLIDispatch(t *testing.T) {
 	ctx := context.Background()
+	t.Setenv("HOME", t.TempDir())
 	dataDir := filepath.Join(t.TempDir(), "dura-data")
 	memDir := filepath.Join(t.TempDir(), "dura-memory")
 	t.Setenv("DURA_DATA_DIR", dataDir)

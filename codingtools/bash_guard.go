@@ -43,7 +43,7 @@ func checkDestructiveBashCommand(command string, depth int) error {
 // parseShellSegments tokenizes a shell string into command segments split by
 // `;`, `&&`, `||`, `|`, `|&`, `&`, newlines, and grouping tokens `(`, `)`, `{`, `}`.
 // Single-quoted strings are treated literally; double-quoted and unquoted
-// command substitutions (`$(...)` and `` `...` ``) are extracted for recursive checks.
+// command substitutions (`$(...)` and “ `...` “) are extracted for recursive checks.
 func parseShellSegments(src string) (segments [][]string, subshells []string) {
 	var curSeg []string
 	var curWord strings.Builder

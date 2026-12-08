@@ -60,7 +60,7 @@ func (r *Runtime) TaskGraph(ctx context.Context) (TaskGraph, error) {
 	if err != nil {
 		return TaskGraph{}, err
 	}
-	defer raw.Rollback()
+	defer func() { _ = raw.Rollback() }()
 	graph := TaskGraph{Tasks: make(map[TaskID]TaskGraphNode)}
 	if err := raw.QueryRowContext(ctx, "SELECT coalesce(max(seq), 0) FROM commits").Scan(&graph.Commit); err != nil {
 		return TaskGraph{}, err
@@ -71,7 +71,7 @@ func (r *Runtime) TaskGraph(ctx context.Context) (TaskGraph, error) {
 	if err != nil {
 		return TaskGraph{}, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var node TaskGraphNode
 		var parked []byte

@@ -26,6 +26,7 @@ func TestCrossProjectResume(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
+			t.Setenv("HOME", t.TempDir())
 			home := t.TempDir()
 			a := projectTestDir(t, "A", "read")
 			b := projectTestDir(t, "B", "ls")

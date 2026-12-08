@@ -27,7 +27,6 @@ func TestRedactSecretsAPIErrorAndChain(t *testing.T) {
 		t.Fatalf("original APIError was mutated: %+v", origAPI)
 	}
 
-	type sentinelErr struct{ detail string }
 	baseErr := errors.New("transport failed with sk-secret-xyz")
 	nonAPI := redactSecrets(fmt.Errorf("outer: %w", baseErr), "sk-secret-xyz")
 	if !errors.Is(nonAPI, baseErr) {
@@ -36,5 +35,4 @@ func TestRedactSecretsAPIErrorAndChain(t *testing.T) {
 	if nonAPI.Error() != "outer: transport failed with [redacted]" {
 		t.Fatalf("unexpected non-API message: %q", nonAPI.Error())
 	}
-	_ = sentinelErr{}
 }

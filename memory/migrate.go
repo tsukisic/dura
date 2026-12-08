@@ -106,7 +106,7 @@ func MigrateControlDB(ctx context.Context, opts MigrateOptions) (MigrateReport, 
 	if err != nil {
 		return MigrateReport{}, fmt.Errorf("open source db: %w", err)
 	}
-	defer srcDB.Close()
+	defer func() { _ = srcDB.Close() }()
 	srcDB.SetMaxOpenConns(1)
 
 	tempPath := filepath.Join(filepath.Dir(absTo), ".migrate-"+rand.Text()+".db")
@@ -248,16 +248,16 @@ func readTableCounts(ctx context.Context, db *sql.DB) (map[string]int, error) {
 	for rows.Next() {
 		var name string
 		if err := rows.Scan(&name); err != nil {
-			rows.Close()
+			_ = rows.Close()
 			return nil, err
 		}
 		present[name] = true
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
+		_ = rows.Close()
 		return nil, err
 	}
-	rows.Close()
+	_ = rows.Close()
 
 	counts := make(map[string]int, len(memoryMigrationTables))
 	for _, tbl := range memoryMigrationTables {

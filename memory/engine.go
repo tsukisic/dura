@@ -519,17 +519,17 @@ func atomicWriteMode(path string, data []byte, perm os.FileMode) (err error) {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(file.Name())
+	defer func() { _ = os.Remove(file.Name()) }()
 	if err = file.Chmod(perm); err != nil {
-		file.Close()
+		_ = file.Close()
 		return err
 	}
 	if _, err = file.Write(data); err != nil {
-		file.Close()
+		_ = file.Close()
 		return err
 	}
 	if err = file.Sync(); err != nil {
-		file.Close()
+		_ = file.Close()
 		return err
 	}
 	if err = file.Close(); err != nil {

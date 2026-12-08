@@ -134,7 +134,7 @@ func readSSEResponse(r io.Reader, targetID int64, limit int64) (rpcEnvelope, err
 		dataLines = nil
 		var in incomingEnvelope
 		if err := json.Unmarshal([]byte(payload), &in); err != nil {
-			return rpcEnvelope{}, false, nil
+			return rpcEnvelope{}, false, nil //nolint:nilerr // ignore non-JSON SSE events while awaiting matching JSON-RPC response
 		}
 		env, ok := in.toRPCEnvelope()
 		if ok && env.ID != nil && *env.ID == targetID {

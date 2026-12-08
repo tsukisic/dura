@@ -43,7 +43,7 @@ func readTool(ctx context.Context, cwd string, raw json.RawMessage, _ func(strin
 	if err != nil {
 		return nil, err
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 
 	info, err := file.Stat()
 	if err != nil {
@@ -89,7 +89,7 @@ func readTool(ctx context.Context, cwd string, raw json.RawMessage, _ func(strin
 		return nil, err
 	}
 	if start >= total {
-		return nil, fmt.Errorf("Offset %d is beyond end of file (%d lines total)", start+1, total)
+		return nil, fmt.Errorf("offset %d is beyond end of file (%d lines total)", start+1, total)
 	}
 	if firstLineBytes > maxBytes {
 		quotedPath := "'" + strings.ReplaceAll(target, "'", "'\"'\"'") + "'"
@@ -131,9 +131,9 @@ func readText(ctx context.Context, reader *bufio.Reader, start, end int) (int, *
 		}
 		if index >= start && index < end && output.limitedBy == "" {
 			switch {
-			case err == io.EOF && lineBytes == 0, r == '\n' && index+1 == end && lineBytes == 0:
+			case errors.Is(err, io.EOF) && lineBytes == 0, r == '\n' && index+1 == end && lineBytes == 0:
 				output.trailingNewline()
-			case err == io.EOF || r == '\n':
+			case errors.Is(err, io.EOF) || r == '\n':
 				output.add(line.String(), lineBytes)
 				if index == start {
 					firstLineBytes = lineBytes
@@ -147,7 +147,7 @@ func readText(ctx context.Context, reader *bufio.Reader, start, end int) (int, *
 				}
 			}
 		}
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			return index + 1, output, firstLineBytes, ctx.Err()
 		}
 		if r == '\n' {

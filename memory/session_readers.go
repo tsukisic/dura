@@ -136,7 +136,7 @@ func DefaultSessionSourceRoots() (SessionSourceRoots, error) {
 		AntigravityProvider: []string{t3Provider},
 		Pi:                  []string{filepath.Join(home, ".pi", "agent", "sessions")},
 		Dura:                []string{filepath.Join(home, ".dura", "sessions")},
-		ClaudeCode: []string{filepath.Join(home, ".claude", "projects")},
+		ClaudeCode:          []string{filepath.Join(home, ".claude", "projects")},
 	}, nil
 }
 
@@ -357,7 +357,7 @@ func (e *MemoryEngine) ScanSessions(ctx context.Context, opts SessionScanOptions
 	if e == nil || e.store == nil {
 		return SessionScanReport{}, errors.New("记忆存储未打开")
 	}
-	roots := SessionSourceRoots{}
+	var roots SessionSourceRoots
 	if opts.Roots != nil {
 		roots = *opts.Roots
 	} else {
@@ -728,7 +728,7 @@ func prefixFingerprint(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	buffer := make([]byte, sessionPrefixBytes)
 	n, err := io.ReadFull(file, buffer)
 	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
@@ -896,7 +896,7 @@ func scanJSONLines(path string, offset int64, handle func(line []byte) error) (i
 	if err != nil {
 		return offset, err
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	if offset > 0 {
 		if _, err := file.Seek(offset, io.SeekStart); err != nil {
 			return offset, err
@@ -935,7 +935,7 @@ func readSessionMeta(agent, path string) (sessionMeta, error) {
 	if err != nil {
 		return sessionMeta{}, err
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	reader := bufio.NewReaderSize(file, 128<<10)
 	line, err := reader.ReadBytes('\n')
 	if err != nil && !errors.Is(err, io.EOF) {
@@ -1131,8 +1131,12 @@ type sessionLineHandler func(line []byte, b *turnBuilder, transcript *SessionTra
 var sessionLineHandlers = map[string]sessionLineHandler{
 	"codex":       parseCodexLine,
 	"antigravity": parseAntigravityLine,
-	"pi":          func(line []byte, b *turnBuilder, _ *SessionTranscript) error { return parseMessageSessionLine("pi", "Pi", line, b) },
-	"claude-code": func(line []byte, b *turnBuilder, _ *SessionTranscript) error { return parseMessageSessionLine("claude-code", "Claude Code", line, b) },
+	"pi": func(line []byte, b *turnBuilder, _ *SessionTranscript) error {
+		return parseMessageSessionLine("pi", "Pi", line, b)
+	},
+	"claude-code": func(line []byte, b *turnBuilder, _ *SessionTranscript) error {
+		return parseMessageSessionLine("claude-code", "Claude Code", line, b)
+	},
 }
 
 // ---- Codex / T3 Codex -------------------------------------------------------
@@ -1166,7 +1170,7 @@ func parseCodexLine(line []byte, builder *turnBuilder, transcript *SessionTransc
 			Arguments string          `json:"arguments"`
 		}
 		if err := json.Unmarshal(record.Payload, &payload); err != nil {
-			return nil
+			return nil //nolint:nilerr // ignore response_item records whose payload does not match object schema
 		}
 		switch payload.Type {
 		case "message":
@@ -1615,7 +1619,7 @@ func lineNumberAtOffset(path string, offset int64) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	reader := bufio.NewReaderSize(io.LimitReader(file, offset), 64<<10)
 	lines := 0
 	for {

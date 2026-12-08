@@ -543,7 +543,7 @@ func (s *Store) ListSupervisedRuns(ctx context.Context, states ...string) ([]Sup
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []SupervisedRun
 	for rows.Next() {
 		r, err := scanSupervisedRun(rows)
@@ -684,7 +684,7 @@ func (s *Store) TransitionNeedsAttentionWithOutbox(
 	if err != nil {
 		return "", false, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	var curState, curReason string
 	var incidentSeq int
@@ -745,7 +745,7 @@ func (s *Store) ApproveRun(ctx context.Context, sessionID, action string, intent
 	if err != nil {
 		return SupervisedRun{}, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	run, err := scanSupervisedRun(tx.QueryRowContext(ctx, `SELECT `+supervisedRunCols+` FROM supervised_runs WHERE session_id = ?`, sessionID))
 	if err != nil {
@@ -839,7 +839,7 @@ func (s *Store) ListScheduledJobs(ctx context.Context) ([]ScheduledJob, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []ScheduledJob
 	for rows.Next() {
 		var j ScheduledJob
@@ -874,7 +874,7 @@ func (s *Store) AdvanceDueJobs(ctx context.Context, now time.Time, computeNext f
 	if err != nil {
 		return 0, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	nowStr := formatTS(now)
 	rows, err := tx.QueryContext(ctx, `
@@ -987,7 +987,7 @@ func (s *Store) ClaimNextQueuedEvent(
 	if err != nil {
 		return QueueEvent{}, false, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	row := tx.QueryRowContext(ctx, `
 		SELECT `+queueEventCols+`
@@ -1071,7 +1071,7 @@ func (s *Store) ListQueueEvents(ctx context.Context, statuses ...string) ([]Queu
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []QueueEvent
 	for rows.Next() {
 		ev, err := scanQueueEvent(rows)
@@ -1113,7 +1113,7 @@ func (s *Store) ListUndeliveredOutbox(ctx context.Context) ([]OutboxNotification
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []OutboxNotification
 	for rows.Next() {
 		var n OutboxNotification
@@ -1198,7 +1198,7 @@ func (s *Store) ListDaemonEvents(ctx context.Context, tail int, component string
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []DaemonEvent
 	for rows.Next() {
 		var ev DaemonEvent

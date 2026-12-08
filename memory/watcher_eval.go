@@ -186,7 +186,7 @@ func (check *watcherCheck) collect(ctx context.Context, now time.Time) ([]watche
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var candidates []watcherCandidate
 	for rows.Next() {
 		var watcher Watcher
@@ -260,11 +260,11 @@ func (check *watcherCheck) gate(ctx context.Context, now time.Time, candidates [
 	for i, candidate := range candidates {
 		answer, ok := result.Answers[strconv.Itoa(i)]
 		if !ok || answer.Type != "choice" {
-			return nil, fmt.Errorf("Jev 哨兵判别结果不完整：%s", candidate.watcher.ID)
+			return nil, fmt.Errorf("jev 哨兵判别结果不完整：%s", candidate.watcher.ID)
 		}
 		choice := strings.ToLower(strings.TrimSpace(answer.Choice))
 		if choice != "met" && choice != "not_met" && choice != "insufficient" {
-			return nil, fmt.Errorf("Jev 哨兵判别返回了未知选项 %q", answer.Choice)
+			return nil, fmt.Errorf("jev 哨兵判别返回了未知选项 %q", answer.Choice)
 		}
 		certainty := answer.Certainty()
 		judgement := WatcherJudgement{WatcherID: candidate.watcher.ID, Name: candidate.watcher.Name,
@@ -384,7 +384,7 @@ func (check *watcherCheck) apply(ctx context.Context, verdict watcherVerdict, no
 	if err != nil {
 		return effect, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.Exec(`UPDATE watchers SET last_fired_at = ?, enabled = ?, state_json = ? WHERE id = ?`,
 		now.UTC().Format(time.RFC3339), boolInt(!watcher.Once), state, watcher.ID); err != nil {
 		return effect, err
@@ -523,17 +523,17 @@ func (check *watcherCheck) evidence(scope string) (head, events string, err erro
 	for rows.Next() {
 		var ts, source, kind, body string
 		if err := rows.Scan(&ts, &source, &kind, &body); err != nil {
-			rows.Close()
+			_ = rows.Close()
 			return "", "", err
 		}
 		recent = append(recent, fmt.Sprintf("- [%s] source=%s kind=%s %s",
 			ts, source, kind, limitRunes(oneLineText(body), watcherEvidenceRunes)))
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
+		_ = rows.Close()
 		return "", "", err
 	}
-	rows.Close()
+	_ = rows.Close()
 	slices.Reverse(recent)
 	if len(recent) == 0 {
 		events = "（该 scope 近期无事件）"

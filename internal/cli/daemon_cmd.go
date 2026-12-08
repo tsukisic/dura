@@ -40,7 +40,7 @@ func daemonCommand(ctx context.Context, args []string, out io.Writer, stderr io.
 		case "run":
 			return daemonRunCommand(ctx, args[1:], out, stderr)
 		case "help", "-h", "--help":
-			fmt.Fprintln(out, "Usage: durad [run | status | logs | approve] [flags]")
+			_, _ = fmt.Fprintln(out, "Usage: durad [run | status | logs | approve] [flags]")
 			return nil
 		default:
 			return fmt.Errorf("unknown durad subcommand %q (use run, status, logs, or approve)", args[0])
@@ -167,7 +167,7 @@ func daemonRunCommand(ctx context.Context, args []string, out, stderr io.Writer)
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "durad listening on %s and %s (pid=%d)\n", d.DaemonSocketPath(), d.ACPSocketPath(), os.Getpid())
+	_, _ = fmt.Fprintf(out, "durad listening on %s and %s (pid=%d)\n", d.DaemonSocketPath(), d.ACPSocketPath(), os.Getpid())
 	return d.Run(ctx)
 }
 
@@ -197,15 +197,15 @@ func daemonStatusCommand(ctx context.Context, args []string, out, stderr io.Writ
 		enc.SetIndent("", "  ")
 		return enc.Encode(status)
 	}
-	fmt.Fprintf(out, "durad pid=%d started=%s\n", status.PID, status.StartedAt)
-	fmt.Fprintf(out, "  data_dir:     %s\n", status.DataDir)
-	fmt.Fprintf(out, "  durad.sock:   %s\n", status.DaemonSocket)
-	fmt.Fprintf(out, "  acp.sock:     %s\n", status.ACPSocket)
-	fmt.Fprintf(out, "  writer_lock:  %v\n", status.WriterLockHeld)
-	fmt.Fprintf(out, "  acp:          sessions=%d conns=%d\n", status.OpenACPSessions, status.ActiveACPConns)
-	fmt.Fprintf(out, "  runs:         total=%d counts=%v\n", len(status.SupervisedRuns), status.RunCounts)
-	fmt.Fprintf(out, "  scheduler:    jobs=%d queue=%v outbox_pending=%d\n", status.ScheduledJobs, status.QueueCounts, status.UndeliveredOutbox)
-	fmt.Fprintf(out, "  memory:       revisions=%d watchers=%d inbox_pending=%d\n", status.Memory.ActiveRevisions, status.Memory.EnabledWatchers, status.Memory.PendingInbox)
+	_, _ = fmt.Fprintf(out, "durad pid=%d started=%s\n", status.PID, status.StartedAt)
+	_, _ = fmt.Fprintf(out, "  data_dir:     %s\n", status.DataDir)
+	_, _ = fmt.Fprintf(out, "  durad.sock:   %s\n", status.DaemonSocket)
+	_, _ = fmt.Fprintf(out, "  acp.sock:     %s\n", status.ACPSocket)
+	_, _ = fmt.Fprintf(out, "  writer_lock:  %v\n", status.WriterLockHeld)
+	_, _ = fmt.Fprintf(out, "  acp:          sessions=%d conns=%d\n", status.OpenACPSessions, status.ActiveACPConns)
+	_, _ = fmt.Fprintf(out, "  runs:         total=%d counts=%v\n", len(status.SupervisedRuns), status.RunCounts)
+	_, _ = fmt.Fprintf(out, "  scheduler:    jobs=%d queue=%v outbox_pending=%d\n", status.ScheduledJobs, status.QueueCounts, status.UndeliveredOutbox)
+	_, _ = fmt.Fprintf(out, "  memory:       revisions=%d watchers=%d inbox_pending=%d\n", status.Memory.ActiveRevisions, status.Memory.EnabledWatchers, status.Memory.PendingInbox)
 	return nil
 }
 
@@ -248,7 +248,7 @@ func daemonLogsCommand(ctx context.Context, args []string, out, stderr io.Writer
 		if ev.Error != "" {
 			line += " err=" + ev.Error
 		}
-		fmt.Fprintln(out, line)
+		_, _ = fmt.Fprintln(out, line)
 	}
 	return nil
 }

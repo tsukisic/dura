@@ -200,7 +200,7 @@ func (h *OwnerHandle) InspectRaw(ctx context.Context) (insp RawInspection, err e
 	if err != nil {
 		return RawInspection{}, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	var version int
 	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
@@ -238,7 +238,7 @@ func (h *OwnerHandle) InspectRaw(ctx context.Context) (insp RawInspection, err e
 			return RawInspection{}, scanErr
 		}
 		insp.Tasks = append(insp.Tasks, st.Task)
-		if !st.Task.Status.Terminal() {
+		if !st.Status.Terminal() {
 			insp.LiveTasks = append(insp.LiveTasks, st.Task)
 		}
 	}

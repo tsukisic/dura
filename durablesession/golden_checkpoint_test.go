@@ -529,7 +529,7 @@ func (t *be31570StepTool) Spec() agent.ToolSpec {
 		Parameters:  json.RawMessage(`{"type":"object","properties":{"n":{"type":"integer"}}}`),
 	}
 }
-func (t *be31570StepTool) DurableToolVersion() string        { return "golden-step/v1" }
+func (t *be31570StepTool) DurableToolVersion() string         { return "golden-step/v1" }
 func (t *be31570StepTool) ReplayPolicy() durable.ReplayPolicy { return durable.ReplaySafe }
 func (t *be31570StepTool) Execute(_ context.Context, args json.RawMessage, _ func(string)) ([]agent.Block, error) {
 	t.mu.Lock()
@@ -550,7 +550,7 @@ func (t *be31570BlockTool) Spec() agent.ToolSpec {
 		Parameters:  json.RawMessage(`{"type":"object"}`),
 	}
 }
-func (t *be31570BlockTool) DurableToolVersion() string        { return "golden-block/v1" }
+func (t *be31570BlockTool) DurableToolVersion() string         { return "golden-block/v1" }
 func (t *be31570BlockTool) ReplayPolicy() durable.ReplayPolicy { return durable.ReplaySafe }
 func (t *be31570BlockTool) Execute(_ context.Context, _ json.RawMessage, _ func(string)) ([]agent.Block, error) {
 	t.mu.Lock()

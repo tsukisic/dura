@@ -35,7 +35,7 @@ type Config struct {
 	// APIKey supplies bearer auth. Leave it empty for a local service without auth.
 	APIKey string
 	// HTTPClient defaults to http.DefaultClient.
-	HTTPClient *http.Client
+	HTTPClient *http.Client `json:"-"`
 	// MaxTokens limits output.
 	MaxTokens int
 	// DeepSeekThinking enables DeepSeek's thinking mode on Chat Completions.
@@ -233,7 +233,7 @@ func (c *Client) Stream(ctx context.Context, req agent.Request, emit func(agent.
 		}
 		return agent.Reply{}, redactSecrets(err, token, c.config.APIKey)
 	}
-	defer response.Body.Close()
+	defer func() { _ = response.Body.Close() }()
 
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		err := httpError(response)

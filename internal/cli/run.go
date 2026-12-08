@@ -145,7 +145,7 @@ func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer,
 	}
 	if !options.listModels {
 		if err := errors.Join(base.Diagnostics...); err != nil {
-			fmt.Fprintln(stderr, err)
+			_, _ = fmt.Fprintln(stderr, err)
 		}
 	}
 	registry := routes.registry.Load()

@@ -99,6 +99,7 @@ func TestHelperCLIMCPStdio(t *testing.T) {
 
 func TestUntrustedProjectRejectsProjectStdioMCP(t *testing.T) {
 	ctx := context.Background()
+	t.Setenv("HOME", t.TempDir())
 	cwd := t.TempDir()
 	home := t.TempDir()
 	marker := filepath.Join(t.TempDir(), "should-not-exist")
@@ -169,6 +170,7 @@ func TestUntrustedProjectRejectsProjectStdioMCP(t *testing.T) {
 
 func TestCLIMCPConfigReadOnlyAllowlistPromptAndClose(t *testing.T) {
 	ctx := context.Background()
+	t.Setenv("HOME", t.TempDir())
 	cwd := t.TempDir()
 	home := t.TempDir()
 

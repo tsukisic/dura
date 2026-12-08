@@ -35,8 +35,8 @@ func parseACPOptions(args []string, stderr io.Writer) (acpOptions, error) {
 	fs.BoolVar(&o.version, "version", false, "print build version")
 	fs.BoolVar(&o.version, "v", false, "print build version")
 	fs.Usage = func() {
-		fmt.Fprintln(stderr, "Usage: dura-acp [--data-dir PATH] [--version]")
-		fmt.Fprintln(stderr, "Proxies ACP stdio to a running durad instance (configure model/policy flags on durad).")
+		_, _ = fmt.Fprintln(stderr, "Usage: dura-acp [--data-dir PATH] [--version]")
+		_, _ = fmt.Fprintln(stderr, "Proxies ACP stdio to a running durad instance (configure model/policy flags on durad).")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {

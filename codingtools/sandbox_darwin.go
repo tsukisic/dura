@@ -38,7 +38,7 @@ func newSeatbeltRunner(policy NormalizedSandboxPolicy, sandboxExecPath string) (
 	}
 	if _, statErr := os.Stat(sandboxExecPath); statErr != nil {
 		if !policy.AllowFallback {
-			return nil, fmt.Errorf("%w: %s: %v", ErrSandboxUnavailable, sandboxExecPath, statErr)
+			return nil, fmt.Errorf("%w: %s: %w", ErrSandboxUnavailable, sandboxExecPath, statErr)
 		}
 		sandboxExecPath = ""
 	}
@@ -75,7 +75,7 @@ func (r *SeatbeltRunner) Run(ctx context.Context, cwd, command string, timeout t
 		}
 	}
 	if info, err := os.Stat(workDir); err != nil || !info.IsDir() {
-		return CommandResult{}, fmt.Errorf("Working directory does not exist: %s\nCannot execute bash commands.", workDir)
+		return CommandResult{}, fmt.Errorf("working directory does not exist: %s\ncannot execute bash commands", workDir)
 	}
 
 	bashPath := r.bashPath
@@ -92,7 +92,7 @@ func (r *SeatbeltRunner) Run(ctx context.Context, cwd, command string, timeout t
 	} else {
 		if _, err := os.Stat(r.sandboxExecPath); err != nil {
 			if !r.policy.AllowFallback {
-				return CommandResult{}, fmt.Errorf("%w: %s: %v", ErrSandboxUnavailable, r.sandboxExecPath, err)
+				return CommandResult{}, fmt.Errorf("%w: %s: %w", ErrSandboxUnavailable, r.sandboxExecPath, err)
 			}
 			cmd = exec.Command(bashPath, "-c", command)
 		} else {

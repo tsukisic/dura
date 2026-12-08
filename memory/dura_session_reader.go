@@ -66,7 +66,7 @@ func (s *sessionScanner) baselineDuraSession(ctx context.Context, source session
 	item := SessionScanItem{Agent: "dura", Path: source.Path, SessionID: sessionIDForPath("dura", source.Path)}
 	snap, err := durablesession.ReadTranscriptSnapshot(ctx, source.Path)
 	if err != nil {
-		return item, false, nil
+		return item, false, nil //nolint:nilerr // skip unreadable session DB during first-run baseline without aborting other sources
 	}
 	if snap.Uninitialized {
 		// Brand-new DB before schema init commits: skip cleanly without advancing watermark.

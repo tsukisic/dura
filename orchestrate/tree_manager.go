@@ -26,22 +26,22 @@ import (
 
 // TreeConfig configures a durable tree subagent manager attached to one root session.
 type TreeConfig struct {
-	Pool            *Pool
-	Provider        agent.Provider
-	Model           string
-	System          string
-	WorkDir         string
-	ParentMode               string   // "readonly" | "sandbox" | "container" | "host" (default "host")
-	ParentSandboxMode        string   // "" (legacy) | "read-only" | "workspace-write" | "danger-full-access"
-	ParentSandboxBackend     string   // "" | "os" | "docker"
+	Pool                     *Pool
+	Provider                 agent.Provider
+	Model                    string
+	System                   string
+	WorkDir                  string
+	ParentMode               string // "readonly" | "sandbox" | "container" | "host" (default "host")
+	ParentSandboxMode        string // "" (legacy) | "read-only" | "workspace-write" | "danger-full-access"
+	ParentSandboxBackend     string // "" | "os" | "docker"
 	ParentNetworkAccess      bool
 	ParentSandboxImage       string
 	ParentReadableRoots      []string
 	ParentAllowedTools       []string // nil = unrestricted; non-nil = exact built-in tool ceiling inherited from parent
 	ParentNoBuiltins         bool
-	MaxDepth                 int    // default 1
-	MaxTurns                 int    // default 16 per subagent turn
-	MaxOutputBytes           int    // default 16 KiB
+	MaxDepth                 int // default 1
+	MaxTurns                 int // default 16 per subagent turn
+	MaxOutputBytes           int // default 16 KiB
 	MCPTools                 []agent.Tool
 	ExtraChildTools          []agent.Tool
 	Trace                    *trace.Recorder

@@ -197,7 +197,7 @@ func TestMemoryScopeNormalizesRemoteSpellings(t *testing.T) {
 		"not-a-remote": "",
 	}
 	for raw, want := range cases {
-		if got := normalizeRemoteURL(raw); got != want && !(raw == "file:///Users/someone/repo.git" && got == "project:/Users/someone/repo") {
+		if got := normalizeRemoteURL(raw); got != want && (raw != "file:///Users/someone/repo.git" || got != "project:/Users/someone/repo") {
 			t.Errorf("normalizeRemoteURL(%q) = %q, want %q", raw, got, want)
 		}
 	}

@@ -41,7 +41,7 @@ func editTool(ctx context.Context, cwd string, raw json.RawMessage, _ func(strin
 		if err != nil {
 			return fmt.Errorf("could not edit file: %s: %w", path, err)
 		}
-		defer file.Close()
+		defer func() { _ = file.Close() }()
 		info, err := file.Stat()
 		if err != nil {
 			return err

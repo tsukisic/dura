@@ -133,7 +133,7 @@ func runBash(ctx context.Context, cwd, command string, update func(string)) (bas
 func runBashOutput(ctx context.Context, cwd, command string, output bashOutput) (bashOutput, processResult, error) {
 	if cwd != "" {
 		if info, err := os.Stat(cwd); err != nil || !info.IsDir() {
-			return bashOutput{}, processResult{}, fmt.Errorf("Working directory does not exist: %s\nCannot execute bash commands.", cwd)
+			return bashOutput{}, processResult{}, fmt.Errorf("working directory does not exist: %s\ncannot execute bash commands", cwd)
 		}
 	}
 	cmd := exec.Command("bash", "-c", command)
@@ -298,7 +298,7 @@ func (o *bashOutput) finish() error {
 	if o.spool != nil {
 		o.err = errors.Join(o.err, o.spool.Close())
 		if o.err != nil || !o.truncated() {
-			os.Remove(o.spool.Name())
+			_ = os.Remove(o.spool.Name()) // best-effort temp spool cleanup
 		}
 	}
 	return o.err

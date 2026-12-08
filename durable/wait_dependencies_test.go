@@ -134,13 +134,13 @@ func TestWaitTasksChecksCyclesAndOwnership(t *testing.T) {
 				return task.Commit(ctx, func(tx *durable.Tx) error {
 					if err := tx.WaitTasks("test", nil, durable.WaitAny, first); !errors.Is(err, durable.ErrWaitCycle) ||
 						!strings.Contains(err.Error(), fmt.Sprintf("[%d %d %d]", second, first, second)) {
-						return fmt.Errorf("two-task cycle: %v", err)
+						return fmt.Errorf("two-task cycle: %w", err)
 					}
 					if err := tx.WaitTasks("test", nil, durable.WaitAny, second); !errors.Is(err, durable.ErrWaitCycle) {
-						return fmt.Errorf("self cycle: %v", err)
+						return fmt.Errorf("self cycle: %w", err)
 					}
 					if err := tx.WaitTasks("test", nil, durable.WaitAllSettled, 999); !errors.Is(err, durable.ErrNotFound) {
-						return fmt.Errorf("missing dependency: %v", err)
+						return fmt.Errorf("missing dependency: %w", err)
 					}
 					if err := tx.Wait("test", nil, first); err == nil {
 						return errors.New("legacy child wait accepted a root")
@@ -161,7 +161,7 @@ func TestWaitTasksChecksCyclesAndOwnership(t *testing.T) {
 			"test": func(ctx context.Context, task *durable.TaskContext) error {
 				return task.Commit(ctx, func(tx *durable.Tx) error {
 					if err := tx.WaitTasks("test", nil, durable.WaitAllSettled, second); !errors.Is(err, durable.ErrWaitCycle) {
-						return fmt.Errorf("ownership cycle: %v", err)
+						return fmt.Errorf("ownership cycle: %w", err)
 					}
 					return tx.WaitTasks("finish", nil, durable.WaitAny)
 				})
@@ -257,11 +257,11 @@ func TestWaitFailFastCancelsOtherOwnedDependencies(t *testing.T) {
 				return task.Commit(ctx, func(tx *durable.Tx) error {
 					failedTask, err := tx.GetTask(failed)
 					if err != nil || failedTask.Status != durable.Completing {
-						return fmt.Errorf("held failure: %+v, %v", failedTask, err)
+						return fmt.Errorf("held failure: %+v, %w", failedTask, err)
 					}
 					other, err := tx.GetTask(remaining)
 					if err != nil || !other.CancelRequested {
-						return fmt.Errorf("sibling cancellation before cleanup: %+v, %v", other, err)
+						return fmt.Errorf("sibling cancellation before cleanup: %+v, %w", other, err)
 					}
 					return tx.Abort(nil)
 				})

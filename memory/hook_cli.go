@@ -185,17 +185,17 @@ func runHookCommand(ctx context.Context, args []string, stdin io.Reader, stdout,
 }
 
 func hookUsage(w io.Writer) {
-	fmt.Fprintln(w, "usage: Control hook <claude|codex|agy|dura> <event> [--window 50] [--nudge-window 25] [--jev] [--route-topics]")
-	fmt.Fprintln(w)
-	fmt.Fprintln(w, "Reads one JSON object on stdin and prints one JSON object in the host's own schema.")
-	fmt.Fprintln(w, "Anything it cannot do becomes {} with exit status 0, so a hook never blocks the host:")
-	fmt.Fprintln(w)
-	fmt.Fprintln(w, "  session-start        facet A: thin core + scope card + head (pass --route-topics when paired with user-prompt/pre-invocation)")
-	fmt.Fprintln(w, "  user-prompt          first-turn Jev full-card topic routing (Claude Code / Codex / Dura UserPromptSubmit)")
-	fmt.Fprintln(w, "  pre-tool             facet B: count the call, recall on a full window or an error")
-	fmt.Fprintln(w, "  post-tool            facet B, plus the tool response's exit status and error lines")
-	fmt.Fprintln(w, "  post-tool-failure    facet B, Claude Code's failure event")
-	fmt.Fprintln(w, "  pre-invocation       first-turn Jev routing + facet B for Antigravity (injectSteps)")
+	_, _ = fmt.Fprintln(w, "usage: Control hook <claude|codex|agy|dura> <event> [--window 50] [--nudge-window 25] [--jev] [--route-topics]")
+	_, _ = fmt.Fprintln(w)
+	_, _ = fmt.Fprintln(w, "Reads one JSON object on stdin and prints one JSON object in the host's own schema.")
+	_, _ = fmt.Fprintln(w, "Anything it cannot do becomes {} with exit status 0, so a hook never blocks the host:")
+	_, _ = fmt.Fprintln(w)
+	_, _ = fmt.Fprintln(w, "  session-start        facet A: thin core + scope card + head (pass --route-topics when paired with user-prompt/pre-invocation)")
+	_, _ = fmt.Fprintln(w, "  user-prompt          first-turn Jev full-card topic routing (Claude Code / Codex / Dura UserPromptSubmit)")
+	_, _ = fmt.Fprintln(w, "  pre-tool             facet B: count the call, recall on a full window or an error")
+	_, _ = fmt.Fprintln(w, "  post-tool            facet B, plus the tool response's exit status and error lines")
+	_, _ = fmt.Fprintln(w, "  post-tool-failure    facet B, Claude Code's failure event")
+	_, _ = fmt.Fprintln(w, "  pre-invocation       first-turn Jev routing + facet B for Antigravity (injectSteps)")
 }
 
 func parseHookHost(raw string) (string, error) {
@@ -334,7 +334,7 @@ func hookFail(stderr io.Writer, err error) {
 	if stderr == nil {
 		return
 	}
-	fmt.Fprintln(stderr, "control hook:", err)
+	_, _ = fmt.Fprintln(stderr, "control hook:", err)
 }
 
 // writeHookJSON prints one JSON object and nothing else. nil becomes {}, the
@@ -575,7 +575,7 @@ func renderSessionContext(result MemoryContextResult, maxBytes, maxRunes int) (s
 		return true
 	}
 
-	showHead := head != "" && !(result.Scope == memoryGlobalScope && (summary != "" || profile != ""))
+	showHead := head != "" && (result.Scope != memoryGlobalScope || (summary == "" && profile == ""))
 	headBlock := ""
 	headRunes := 0
 	if showHead {
@@ -1088,7 +1088,7 @@ func hookLooksLikePath(value string) bool {
 	// The extension is letters only, which is what tells "store.go" from a
 	// version like "v0.10.0" and from a number.
 	for _, r := range base[dot+1:] {
-		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z') {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') {
 			return false
 		}
 	}
@@ -1139,7 +1139,7 @@ func readTranscriptTail(path string, stderr io.Writer) hookTailFeature {
 	if err != nil {
 		return feature
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	info, err := file.Stat()
 	if err != nil || info.Size() <= 0 {
 		return feature

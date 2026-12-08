@@ -33,6 +33,7 @@ func (p cliStubProvider) Stream(_ context.Context, _ agent.Request, emit func(ag
 // 2. P1-Tree-1: toolHost reuses the single initial *orchestrate.Pool from treeMgr instead of creating a second Pool.
 func TestP1_Hook_2_FailedProjectSwitchPreservesOriginalHooksAndPool(t *testing.T) {
 	ctx := context.Background()
+	t.Setenv("HOME", t.TempDir())
 	home := t.TempDir()
 	projA := t.TempDir()
 	projB := t.TempDir()

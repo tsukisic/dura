@@ -381,7 +381,7 @@ func (tx *Tx) ActiveToolSnapshots() ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var refs []string
 	for rows.Next() {
 		var ref string
@@ -404,7 +404,7 @@ func (tx *Tx) ActiveToolIntents() ([]ToolIntent, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var intents []ToolIntent
 	for rows.Next() {
 		var (

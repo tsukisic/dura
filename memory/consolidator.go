@@ -402,7 +402,7 @@ func (e *MemoryEngine) filterByScopeWatermarks(explicit []explicitEvidence, sess
 	if err != nil {
 		return nil, nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	cursors := make(map[string]time.Time)
 	for rows.Next() {
 		var scope, ts string
@@ -523,7 +523,7 @@ func (e *MemoryEngine) newExplicitEvidence() ([]explicitEvidence, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []explicitEvidence
 	for rows.Next() {
 		var item explicitEvidence
@@ -553,7 +553,7 @@ func (e *MemoryEngine) newSessionEvidence() ([]sessionEvidence, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []sessionEvidence
 	for rows.Next() {
 		var item sessionEvidence
@@ -1169,7 +1169,7 @@ func (e *MemoryEngine) storeActions(run func(tx *sql.Tx) error) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	if err := run(tx); err != nil {
 		return err
 	}
@@ -1685,7 +1685,7 @@ func (e *MemoryEngine) activeScopes() ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []string
 	for rows.Next() {
 		var scope string
@@ -1708,7 +1708,7 @@ func (e *MemoryEngine) renderScopeHead(scope string, profile bool) (string, erro
 	if err != nil {
 		return "", err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var b strings.Builder
 	if profile {
 		b.WriteString("# 长期画像\n\n<!-- 由 Control 从 scope=global 的活跃修订投影，可用 memory_trace 溯源 -->\n\n")
@@ -1757,7 +1757,7 @@ func (e *MemoryEngine) renderIndex() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	type row struct {
 		scope, updated string
 		count          int
@@ -1775,7 +1775,7 @@ func (e *MemoryEngine) renderIndex() (string, error) {
 	if err := rows.Err(); err != nil {
 		return "", err
 	}
-	rows.Close()
+	_ = rows.Close()
 	var lines []string
 	for _, item := range collected {
 		summary := e.scopeSummary(item.scope)

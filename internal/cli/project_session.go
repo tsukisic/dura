@@ -103,17 +103,17 @@ func askSessionTrust(ctx context.Context, ui *tui.UI, cwd, home string) (project
 
 // toolHost prepares the execution configuration at startup and project switches.
 type toolHost struct {
-	mu                    sync.Mutex
-	cwd, home             string
-	options               options
-	stderr                io.Writer
-	target                *workspace.Workspace
-	commands              *commandSet
-	ui                    *tui.UI
-	treeMgr               *orchestrate.TreeManager
-	runtime               *modeRuntime
-	runtimeInitialized    bool
-	sandboxRunnerFactory  func(mode execMode, policy codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error)
+	mu                   sync.Mutex
+	cwd, home            string
+	options              options
+	stderr               io.Writer
+	target               *workspace.Workspace
+	commands             *commandSet
+	ui                   *tui.UI
+	treeMgr              *orchestrate.TreeManager
+	runtime              *modeRuntime
+	runtimeInitialized   bool
+	sandboxRunnerFactory func(mode execMode, policy codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error)
 }
 
 func (h *toolHost) close() error {
@@ -135,7 +135,7 @@ func (h *toolHost) close() error {
 
 func (h *toolHost) installExecution(ctx context.Context, res *resources.Resources, routes *modelRoutes, trust projectTrust, model string, switchSession workspace.SwitchExecution) error {
 	if h.options.verbose {
-		fmt.Fprintf(h.stderr, "%d context files, %d skills\n", len(res.Context), len(res.Skills))
+		_, _ = fmt.Fprintf(h.stderr, "%d context files, %d skills\n", len(res.Context), len(res.Skills))
 	}
 	mode := agent.ToolExecutionMode(h.options.toolExecution)
 	if mode == "" {

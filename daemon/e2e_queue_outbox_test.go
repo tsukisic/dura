@@ -16,9 +16,11 @@ import (
 )
 
 // E2E-4A: Queue + Outbox all 3 crash points:
-//   ① Claimed before DB create
-//   ② After PromptMessageWithKey before queue update
-//   ③ After memory.db inbox insert before delivered_at backfill
+//
+//	① Claimed before DB create
+//	② After PromptMessageWithKey before queue update
+//	③ After memory.db inbox insert before delivered_at backfill
+//
 // Plus subsequent new incident on same session creates a 2nd inbox item!
 func TestE2E4_QueueAndOutboxAllThreeCrashPoints(t *testing.T) {
 	ctx := context.Background()

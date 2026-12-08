@@ -57,7 +57,7 @@ func proxyACPToDaemon(ctx context.Context, sockPath string, timeout time.Duratio
 		}
 		return fmt.Errorf("dura-acp: connect %s: %w", sockPath, err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	stopClose := context.AfterFunc(ctx, func() {
 		_ = conn.Close()

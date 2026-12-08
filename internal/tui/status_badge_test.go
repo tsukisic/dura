@@ -12,9 +12,9 @@ import (
 
 type badgeCommands struct{ badge string }
 
-func (b badgeCommands) Names() []string                                   { return nil }
+func (b badgeCommands) Names() []string                                     { return nil }
 func (b badgeCommands) Run(context.Context, string, string) (string, error) { return "", nil }
-func (b badgeCommands) StatusBadge() string                               { return b.badge }
+func (b badgeCommands) StatusBadge() string                                 { return b.badge }
 
 type noopConvo struct{}
 

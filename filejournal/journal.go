@@ -259,12 +259,12 @@ func (j *Journal) restoreFile(ctx context.Context, snapID, expectedRawPath strin
 	rawMeta, err := os.ReadFile(filepath.Join(dir, "meta.json"))
 	if err != nil {
 		_ = j.Freeze("file journal metadata missing: " + err.Error())
-		return fmt.Errorf("%w: %v", ErrJournalFrozen, err)
+		return fmt.Errorf("%w: %w", ErrJournalFrozen, err)
 	}
 	var meta entryMeta
 	if err := json.Unmarshal(rawMeta, &meta); err != nil {
 		_ = j.Freeze("file journal metadata corrupt: " + err.Error())
-		return fmt.Errorf("%w: %v", ErrJournalFrozen, err)
+		return fmt.Errorf("%w: %w", ErrJournalFrozen, err)
 	}
 	if strings.TrimSpace(meta.Target) == "" {
 		_ = j.Freeze("file journal metadata missing target path")
@@ -320,7 +320,7 @@ func (j *Journal) loadVerifiedPreimage(dir string, meta entryMeta, target string
 	data, err := os.ReadFile(filepath.Join(dir, "preimage"))
 	if err != nil {
 		_ = j.Freeze("file journal preimage missing: " + err.Error())
-		return nil, 0, fmt.Errorf("%w: %v", ErrJournalFrozen, err)
+		return nil, 0, fmt.Errorf("%w: %w", ErrJournalFrozen, err)
 	}
 	sum := sha256.Sum256(data)
 	if hex.EncodeToString(sum[:]) != meta.SHA256 {
@@ -368,7 +368,7 @@ func (j *Journal) restoreUnderValidatedRoot(
 	if !exists {
 		return nil
 	}
-	defer parentRoot.Close()
+	defer func() { _ = parentRoot.Close() }()
 
 	// Verify final component is not a symlink before unlinking or overwriting.
 	if info, lstatErr := parentRoot.Lstat(baseName); lstatErr == nil {

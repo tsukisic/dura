@@ -50,7 +50,7 @@ func ReadSnapshotWithMeta(ctx context.Context, path string, read func(SnapshotMe
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	var version int
 	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return err
@@ -127,7 +127,7 @@ func ReadSnapshotWithTasks(ctx context.Context, path string, read func(func(Docu
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	var version int
 	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return err

@@ -373,7 +373,7 @@ func TestToolBatchProcessCrashAndReopen(t *testing.T) {
 				t.Fatal(err)
 			}
 			var exit *exec.ExitError
-			if err := command.Wait(); !errors.As(err, &exit) || exit.ProcessState.Success() {
+			if err := command.Wait(); !errors.As(err, &exit) || exit.Success() {
 				t.Fatalf("crash child exit = %v", err)
 			}
 

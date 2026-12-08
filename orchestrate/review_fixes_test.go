@@ -274,13 +274,13 @@ func TestP0_3_NestedCancelEnforcesStrictDescendantNoDeadlock(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "nested-cancel.sqlite")
 
 	var (
-		mu             sync.Mutex
-		selfCancelErr  string
-		sibCancelErr   string
-		grandCanceled  bool
-		sibStarted     = make(chan struct{})
-		releaseSib     = make(chan struct{})
-		grandStarted   = make(chan struct{})
+		mu            sync.Mutex
+		selfCancelErr string
+		sibCancelErr  string
+		grandCanceled bool
+		sibStarted    = make(chan struct{})
+		releaseSib    = make(chan struct{})
+		grandStarted  = make(chan struct{})
 	)
 
 	var rootStep, childAStep atomic.Int32

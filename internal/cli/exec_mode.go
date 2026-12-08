@@ -125,10 +125,6 @@ func (m *modeRuntime) resetJournal() {
 	m.journal = nil
 }
 
-func (m *modeRuntime) close() error {
-	return m.closeWithDrain(nil)
-}
-
 func (m *modeRuntime) closeWithDrain(drained <-chan struct{}) error {
 	if m == nil {
 		return nil
@@ -359,7 +355,7 @@ func (h *toolHost) buildCandidateHookAdapter(res *resources.Resources) (*hooks.C
 func (h *toolHost) publishHooks(adapter *hooks.CommandAdapter, diags []hooks.Diagnostic) {
 	if h.stderr != nil {
 		for _, d := range diags {
-			fmt.Fprintln(h.stderr, d.Error())
+			_, _ = fmt.Fprintln(h.stderr, d.Error())
 		}
 	}
 	if h.runtime != nil {
@@ -427,7 +423,7 @@ func (h *toolHost) discoverMCPManager(ctx context.Context, res *resources.Resour
 					})
 					if probeErr != nil {
 						if h.options.verbose {
-							fmt.Fprintf(h.stderr, "mcp probe (%s): %v\n", model.BaseURL, probeErr)
+							_, _ = fmt.Fprintf(h.stderr, "mcp probe (%s): %v\n", model.BaseURL, probeErr)
 						}
 					} else if c != nil {
 						if err := mgr.AttachClient("same-origin", c, tools); err != nil {
@@ -441,7 +437,7 @@ func (h *toolHost) discoverMCPManager(ctx context.Context, res *resources.Resour
 
 	if h.stderr != nil {
 		for _, d := range mgr.Diagnostics() {
-			fmt.Fprintln(h.stderr, d.Error())
+			_, _ = fmt.Fprintln(h.stderr, d.Error())
 		}
 	}
 	return mgr, nil
@@ -550,9 +546,9 @@ func (h *toolHost) buildCandidatePolicyTools(ctx context.Context, res *resources
 		eff.ToolFilter.NoTools = true
 	}
 	var (
-		mcpTools  []agent.Tool
-		treeMgr   *orchestrate.TreeManager
-		subagents bool
+		mcpTools    []agent.Tool
+		treeMgr     *orchestrate.TreeManager
+		subagents   bool
 		fallbackImg = resolveSetting(h.options.sandboxImage, res, "sandboxImage")
 	)
 	if h.runtime != nil {
@@ -857,16 +853,4 @@ func stringSetting(res *resources.Resources, key string) string {
 		return strings.TrimSpace(s)
 	}
 	return ""
-}
-
-func boolSetting(res *resources.Resources, key string) bool {
-	if res == nil || res.Settings == nil {
-		return false
-	}
-	raw, ok := res.Settings[key]
-	if !ok {
-		return false
-	}
-	var b bool
-	return json.Unmarshal(raw, &b) == nil && b
 }

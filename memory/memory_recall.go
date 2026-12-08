@@ -277,7 +277,7 @@ func (e *MemoryEngine) memoryIndex() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var lines []string
 	for rows.Next() {
 		var scope string

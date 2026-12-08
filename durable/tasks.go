@@ -476,7 +476,7 @@ func (tx *Tx) Sleep(phase string, value any, until time.Time, signals ...string)
 		return fmt.Errorf("%w: a deadline or signal is required", ErrInvalidSleep)
 	}
 	if _, err := until.MarshalJSON(); err != nil {
-		return fmt.Errorf("%w: %v", ErrInvalidSleep, err)
+		return fmt.Errorf("%w: %w", ErrInvalidSleep, err)
 	}
 	for _, key := range signals {
 		if key == "" {

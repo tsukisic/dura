@@ -14,16 +14,20 @@ import (
 )
 
 func TestUnifiedDurableEntrypoint(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping slow subprocess/e2e test in -short mode")
+	}
 	bin, home, project, sessions := t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()
+	build := exec.CommandContext(t.Context(), "go", "build", "-buildvcs=false", "-o", filepath.Join(bin, "gopi"), ".")
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build GoPi: %v\n%s", err, output)
+	}
+	t.Setenv("HOME", t.TempDir())
 	for _, key := range []string{"DURA_API", "DURA_API_KEY", "DURA_BASE_URL", "DURA_MODEL", "DURA_OFFLINE"} {
 		t.Setenv(key, "")
 	}
 	t.Setenv("DURA_HOME", home)
 	t.Setenv("DURA_TEST_ENDPOINT_KEY", "fixture-key")
-	build := exec.CommandContext(t.Context(), "go", "build", "-buildvcs=false", "-o", filepath.Join(bin, "gopi"), ".")
-	if output, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build GoPi: %v\n%s", err, output)
-	}
 
 	run := func(input string, args ...string) (string, error) {
 		cmd := exec.CommandContext(t.Context(), filepath.Join(bin, "gopi"), args...)

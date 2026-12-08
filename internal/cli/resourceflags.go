@@ -46,7 +46,7 @@ func promptText(text string) (string, error) {
 	}
 	stat, err := os.Stat(text)
 	if err != nil || !stat.Mode().IsRegular() {
-		return text, nil
+		return text, nil //nolint:nilerr // non-existent path means text is a literal prompt rather than a file path
 	}
 	data, err := os.ReadFile(text)
 	return strings.TrimPrefix(string(data), "\ufeff"), err

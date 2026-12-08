@@ -26,6 +26,7 @@ import (
 func connectTestHome(t *testing.T) string {
 	t.Helper()
 	t.Chdir(t.TempDir())
+	t.Setenv("HOME", t.TempDir())
 	home := t.TempDir()
 	t.Setenv("DURA_HOME", home)
 	for _, key := range []string{"DURA_MODEL", "DURA_API", "DURA_BASE_URL", "DURA_API_KEY", "DURA_OFFLINE", "OPENAI_API_KEY", "DEEPSEEK_API_KEY"} {

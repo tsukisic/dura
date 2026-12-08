@@ -321,7 +321,7 @@ func (r *Runtime) initialize(ctx context.Context, journalMode string) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	var version int
 	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
@@ -402,7 +402,7 @@ func tableHasColumn(ctx context.Context, tx *sql.Tx, table, column string) (bool
 	if err != nil {
 		return false, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var cid int
 		var name, ctype string

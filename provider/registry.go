@@ -167,17 +167,17 @@ func ModelConfigPath(home string) string { return filepath.Join(home, "models.js
 // LoadRegistry loads built-in routes and overlays each supplied models.json in
 // order. Missing paths are permitted so the default personal file is optional.
 func LoadRegistry(paths ...string) (*Registry, error) {
-	registry, _, err := loadRegistry(nil, paths)
+	registry, _, err := loadRegistry(context.Background(), paths, false)
 	return registry, err
 }
 
 // LoadDiscoveredRegistry loads config and discovers endpoint models in memory.
 // Discovery failures leave the configured routes usable.
 func LoadDiscoveredRegistry(ctx context.Context, paths ...string) (*Registry, error, error) {
-	return loadRegistry(ctx, paths)
+	return loadRegistry(ctx, paths, true)
 }
 
-func loadRegistry(ctx context.Context, paths []string) (*Registry, error, error) {
+func loadRegistry(ctx context.Context, paths []string, discover bool) (*Registry, error, error) {
 	r := &Registry{
 		aliases: make(map[string]string), models: builtinModels(), routes: make(map[string]Model),
 		profiles: make(map[string]EndpointProfile), endpointOrder: make(map[string][]string),
@@ -219,7 +219,7 @@ func loadRegistry(ctx context.Context, paths []string) (*Registry, error, error)
 		profile := r.profiles[name]
 		route := Model{Provider: name, API: profile.API, BaseURL: profile.BaseURL, endpointProfile: &profile}
 		r.routes[name] = route
-		if ctx != nil {
+		if discover && ctx != nil {
 			entries, err := fetchEndpointModels(ctx, name, profile, nil)
 			if err != nil {
 				discoveryErrors = append(discoveryErrors, fmt.Errorf("model discovery for %s: %w", name, err))

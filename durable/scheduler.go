@@ -332,7 +332,7 @@ func (tx *Tx) liveTasks() ([]storedTask, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var tasks []storedTask
 	for rows.Next() {
 		task, err := scanTask(rows)
@@ -365,7 +365,7 @@ func (tx *Tx) resetRunningScope(crashed bool, scope scheduleScope) error {
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var id TaskID
 		if err := rows.Scan(&id); err != nil {

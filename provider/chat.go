@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"errors"
 	"io"
 	"maps"
 	"slices"
@@ -211,7 +212,7 @@ func readChat(body io.Reader, emit emitter) (agent.Reply, error) {
 
 	for {
 		event, err := stream.next()
-		if err == io.EOF && reply.StopReason != "" {
+		if errors.Is(err, io.EOF) && reply.StopReason != "" {
 			break
 		}
 		if err != nil {

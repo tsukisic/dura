@@ -32,7 +32,7 @@ func TestStringAndErrorPreservesChain(t *testing.T) {
 	}
 	// No match returns original error directly.
 	same := Error(orig, "not-present")
-	if same != orig {
+	if same != orig { //nolint:errorlint // intentionally verifying unwrapped error identity
 		t.Fatalf("expected original error when no secret matches")
 	}
 }

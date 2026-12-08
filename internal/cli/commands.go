@@ -209,7 +209,7 @@ func (c *commandSet) sessionName(name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer os.Remove(tmp.Name())
+	defer func() { _ = os.Remove(tmp.Name()) }()
 	_, err = tmp.WriteString(name)
 	if err = errors.Join(err, tmp.Close()); err != nil {
 		return "", err

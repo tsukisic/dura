@@ -44,13 +44,13 @@ type waitParkCheckpoint struct {
 }
 
 type subagentOutcomeItem struct {
-	SubagentID   string         `json:"subagent_id"`
-	TaskID       durable.TaskID `json:"task_id,omitempty"`
-	Turn         int            `json:"turn"`
-	Status       string         `json:"status"`
-	Summary      string         `json:"summary,omitempty"`
-	Error        string         `json:"error,omitempty"`
-	PendingIDs   []string       `json:"pending_ids,omitempty"`
+	SubagentID string         `json:"subagent_id"`
+	TaskID     durable.TaskID `json:"task_id,omitempty"`
+	Turn       int            `json:"turn"`
+	Status     string         `json:"status"`
+	Summary    string         `json:"summary,omitempty"`
+	Error      string         `json:"error,omitempty"`
+	PendingIDs []string       `json:"pending_ids,omitempty"`
 }
 
 func jsonToolResult(v any) (durabletool.ToolExecution, error) {
@@ -177,10 +177,6 @@ func effectiveWriteCallerMode(callerMode, rootParentMode string) string {
 		return callerMode
 	}
 	return rootParentMode
-}
-
-func checkWriteModeAllowed(callerMode string, poolCeiling codingtools.Mode, targetMode string) error {
-	return checkSubagentModeAllowed(callerMode, poolCeiling, targetMode, true)
 }
 
 func checkSubagentModeAllowed(callerMode string, poolCeiling codingtools.Mode, targetMode string, allowSandbox bool) error {

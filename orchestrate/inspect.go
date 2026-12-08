@@ -16,23 +16,23 @@ import (
 // AgentInspection combines root tree metadata with lock-free WAL snapshot telemetry
 // from the subagent's own SQLite database.
 type AgentInspection struct {
-	ID           string   `json:"id"`
-	ParentID     string   `json:"parent_id,omitempty"`
-	Depth        int      `json:"depth"`
-	Mode         string   `json:"mode"`
-	WorkDir      string   `json:"work_dir"`
-	DBPath       string   `json:"db_path"`
-	Running      bool     `json:"running"`
-	Cancelled    bool     `json:"cancelled"`
-	ActiveTurn   int      `json:"active_turn"`
-	LastTurn     int      `json:"last_turn"`
-	LastStatus   string   `json:"last_status,omitempty"`
-	LastSummary  string   `json:"last_summary,omitempty"`
-	LastError    string   `json:"last_error,omitempty"`
-	Phase        string   `json:"phase,omitempty"`
-	EntryCount   int      `json:"entry_count"`
-	ToolCalls    int      `json:"tool_calls"`
-	ActiveTools  []string `json:"active_tools,omitempty"`
+	ID          string   `json:"id"`
+	ParentID    string   `json:"parent_id,omitempty"`
+	Depth       int      `json:"depth"`
+	Mode        string   `json:"mode"`
+	WorkDir     string   `json:"work_dir"`
+	DBPath      string   `json:"db_path"`
+	Running     bool     `json:"running"`
+	Cancelled   bool     `json:"cancelled"`
+	ActiveTurn  int      `json:"active_turn"`
+	LastTurn    int      `json:"last_turn"`
+	LastStatus  string   `json:"last_status,omitempty"`
+	LastSummary string   `json:"last_summary,omitempty"`
+	LastError   string   `json:"last_error,omitempty"`
+	Phase       string   `json:"phase,omitempty"`
+	EntryCount  int      `json:"entry_count"`
+	ToolCalls   int      `json:"tool_calls"`
+	ActiveTools []string `json:"active_tools,omitempty"`
 }
 
 // Inspect reads the subagent tree attached to this TreeManager without acquiring

@@ -89,7 +89,7 @@ func (tx *Tx) markCanceled(scope, filter, reason string, args ...any) error {
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var canceled TaskID
 		if err := rows.Scan(&canceled); err != nil {

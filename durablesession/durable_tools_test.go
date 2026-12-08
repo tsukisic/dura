@@ -323,7 +323,7 @@ func TestDurableToolWaitsOnOwnedTask(t *testing.T) {
 			var child durable.TaskID
 			err := json.Unmarshal(call.Checkpoint, &child)
 			if err != nil || call.Wake.Reason != durable.WakeTasks || !reflect.DeepEqual(call.Wake.Tasks, []durable.TaskID{child}) {
-				return durabletool.ToolExecution{}, fmt.Errorf("wrong wake: %+v, %s, %v", call.Wake, call.Checkpoint, err)
+				return durabletool.ToolExecution{}, fmt.Errorf("wrong wake: %+v, %s, %w", call.Wake, call.Checkpoint, err)
 			}
 			return durabletool.ToolExecution{Result: &durabletool.ToolResult{Output: []agent.Block{{Type: "text", Text: "work finished"}}}}, nil
 		},

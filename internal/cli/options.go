@@ -18,31 +18,31 @@ import (
 type options struct {
 	sessionTrust projectTrust
 	resourceOptions
-	version                                             bool
-	offline                                             bool
-	tuiMode                                             string
-	tuiModeExplicit                                     bool
-	sourceFork, sessionName                             string
-	compactTokens, keepMessages                         int
-	compactTokensExplicit                               bool
-	thinking, providerName, apiKey                      string
-	listModels                                          bool
-	toolExecution                                       string
-	toolsExplicit                                       bool
-	excludeTools                                        string
-	mode, api, endpoint, model, session, system, tools  string
-	execMode, sandboxImage                              string
-	execModeExplicit                                    bool
-	sandboxMode, sandboxBackend                         string
-	networkAccess, networkAccessExplicit                bool
-	mcpURL, mcpTokenEnv, mcpConfig, traceFile           string
-	hooksConfig                                         string
-	subagents, subagentsExplicit                        bool
-	print, ephemeral, deepSeekThinking                  bool
-	latest, resume, noTools                             bool
-	sessionID, sessionDir, exportPath, trust            string
-	dataDir                                             string
-	args                                                []string
+	version                                            bool
+	offline                                            bool
+	tuiMode                                            string
+	tuiModeExplicit                                    bool
+	sourceFork, sessionName                            string
+	compactTokens, keepMessages                        int
+	compactTokensExplicit                              bool
+	thinking, providerName, apiKey                     string
+	listModels                                         bool
+	toolExecution                                      string
+	toolsExplicit                                      bool
+	excludeTools                                       string
+	mode, api, endpoint, model, session, system, tools string
+	execMode, sandboxImage                             string
+	execModeExplicit                                   bool
+	sandboxMode, sandboxBackend                        string
+	networkAccess, networkAccessExplicit               bool
+	mcpURL, mcpTokenEnv, mcpConfig, traceFile          string
+	hooksConfig                                        string
+	subagents, subagentsExplicit                       bool
+	print, ephemeral, deepSeekThinking                 bool
+	latest, resume, noTools                            bool
+	sessionID, sessionDir, exportPath, trust           string
+	dataDir                                            string
+	args                                               []string
 }
 
 var validSessionID = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9_.-]*[a-zA-Z0-9])?$`)
@@ -99,8 +99,8 @@ func newOptionsFlagSet(o *options, stderr io.Writer) *flag.FlagSet {
 	f.BoolVar(&o.version, "version", false, "print build version")
 	f.BoolVar(&o.version, "v", false, "print build version")
 	f.Usage = func() {
-		fmt.Fprintln(stderr, "Usage: dura [options] [@file ...] [prompt ...]")
-		fmt.Fprintln(stderr, "      ", connectUsage)
+		_, _ = fmt.Fprintln(stderr, "Usage: dura [options] [@file ...] [prompt ...]")
+		_, _ = fmt.Fprintln(stderr, "      ", connectUsage)
 		f.PrintDefaults()
 	}
 	return f

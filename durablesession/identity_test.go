@@ -14,9 +14,8 @@ import (
 )
 
 type identityTool struct {
-	name     string
-	seen     []agent.RequestIdentity
-	failOnce bool
+	name string
+	seen []agent.RequestIdentity
 }
 
 func (t *identityTool) Spec() agent.ToolSpec {

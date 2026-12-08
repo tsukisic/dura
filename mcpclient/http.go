@@ -90,7 +90,7 @@ func (t *httpTransport) do(ctx context.Context, body []byte, withIdempotency boo
 	if err != nil {
 		return rpcEnvelope{}, nil, redactSecrets(err, secrets...)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		cleanBody := redactString(strings.TrimSpace(string(msg)), secrets...)
@@ -129,7 +129,7 @@ func (t *httpTransport) notify(ctx context.Context, body []byte) error {
 	if err != nil {
 		return redactSecrets(err, secrets...)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		cleanBody := redactString(strings.TrimSpace(string(msg)), secrets...)
@@ -184,7 +184,7 @@ func (t *httpTransport) close(ctx context.Context) error {
 			t.closeErr = redactSecrets(err, secrets...)
 			return
 		}
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			return

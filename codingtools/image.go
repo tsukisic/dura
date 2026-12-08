@@ -94,7 +94,7 @@ func readImage(ctx context.Context, reader io.Reader, mimeType string) ([]agent.
 	}
 	config, _, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil || config.Width <= 0 || config.Height <= 0 || int64(config.Width)*int64(config.Height) > maxPixels {
-		return textResult(note + "\n" + omitted), nil
+		return textResult(note + "\n" + omitted), nil //nolint:nilerr // unreadable or oversized image is omitted with a text note
 	}
 
 	width, height := config.Width, config.Height
@@ -103,7 +103,7 @@ func readImage(ctx context.Context, reader io.Reader, mimeType string) ([]agent.
 	if resized || mimeType == "image/bmp" {
 		img, _, err := image.Decode(bytes.NewReader(data))
 		if err != nil {
-			return textResult(note + "\n" + omitted), nil
+			return textResult(note + "\n" + omitted), nil //nolint:nilerr // undecodable image is omitted with a text note
 		}
 		if !resized {
 			var pngData bytes.Buffer

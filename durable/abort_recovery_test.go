@@ -63,12 +63,12 @@ func TestAbortHandlerCrashRecovery(t *testing.T) {
 					}
 					return rollback
 				}); !errors.Is(err, rollback) {
-					return fmt.Errorf("abort rollback: %v", err)
+					return fmt.Errorf("abort rollback: %w", err)
 				}
 				return task.Commit(ctx, func(tx *durable.Tx) error {
 					progress, err := tx.Document(cleanupDocument)
 					if err != nil || string(progress.Value) != "\"before crash\"" {
-						return fmt.Errorf("persisted cleanup progress: %+v, %v", progress, err)
+						return fmt.Errorf("persisted cleanup progress: %+v, %w", progress, err)
 					}
 					if err := tx.PutDocument(cleanupDocument, "finished"); err != nil {
 						return err

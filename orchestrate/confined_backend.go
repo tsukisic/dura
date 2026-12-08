@@ -73,10 +73,6 @@ func isForbiddenSubagentPath(rel string) bool {
 	return false
 }
 
-func (b *confinedSubagentBackend) resolveConfinedPath(rawPath string) (string, error) {
-	return b.resolveAuthorizedPath(rawPath, false)
-}
-
 func (b *confinedSubagentBackend) resolveAuthorizedPath(rawPath string, write bool) (string, error) {
 	if b.inner.SandboxPolicy() != nil {
 		canonAbs, err := b.inner.ResolveAuthorizedTarget(rawPath, write)

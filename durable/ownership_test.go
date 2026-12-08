@@ -89,7 +89,7 @@ func TestCancelOwnedTreeDrainsActivePhase(t *testing.T) {
 				return tx.Complete("late completion")
 			})
 			if !errors.Is(err, durable.ErrTaskCanceled) {
-				interrupted <- fmt.Errorf("late commit: %v", err)
+				interrupted <- fmt.Errorf("late commit: %w", err)
 			}
 			return err
 		},
@@ -213,6 +213,6 @@ func TestSQLiteOwnerExcludesConcurrentOpen(t *testing.T) {
 	defer reopened.Close()
 	doc, err := reopened.Snapshot(context.Background(), durable.DocumentDefinition{Key: "owner", Version: 1})
 	if err != nil || string(doc.Value) != `"committed"` {
-		t.Fatal(fmt.Errorf("reopened owner document: %+v, %v", doc, err))
+		t.Fatalf("reopened owner document: %+v, %v", doc, err)
 	}
 }

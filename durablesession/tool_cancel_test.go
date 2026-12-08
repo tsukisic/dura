@@ -77,7 +77,7 @@ func TestAbortKeepsSuccessfulToolResults(t *testing.T) {
 				go func() { done <- s.Prompt(ctx, "run") }()
 				awaitBatch(t, ctx, started)
 				awaitBatch(t, ctx, started)
-				var toolsAPI durabletool.DurableTools = s.DurableTools()
+				toolsAPI := s.DurableTools()
 				if round == "with-park" {
 					for {
 						receipts, err := toolsAPI.ToolTasks(ctx)
