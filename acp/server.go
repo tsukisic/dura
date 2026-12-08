@@ -55,6 +55,19 @@ type SessionHandle interface {
 	Close() error
 }
 
+// SlashCommandResult carries the output of an intercepted ACP slash command.
+type SlashCommandResult struct {
+	Text     string
+	Snapshot *SessionSnapshot
+}
+
+// SlashCommandHandler is optionally implemented by a SessionHandle to advertise
+// and execute ACP slash commands without invoking SessionHandle.Prompt.
+type SlashCommandHandler interface {
+	AvailableCommands() []AvailableCommand
+	ExecuteSlashCommand(ctx context.Context, cmdLine string) (SlashCommandResult, bool, error)
+}
+
 // Backend bridges ACP lifecycle RPCs to the concrete agent runtime.
 type Backend interface {
 	AgentInfo() Implementation
@@ -240,6 +253,43 @@ func (s *Server) handleFrame(ctx context.Context, line []byte) {
 		return
 	}
 	_ = s.transport.SendResponse(req.ID, result)
+	s.maybeAdvertiseCommands(req.Method, req.Params, result)
+}
+
+func (s *Server) maybeAdvertiseCommands(method string, params json.RawMessage, result any) {
+	var sessionID string
+	switch method {
+	case "session/new":
+		if r, ok := result.(NewSessionResult); ok {
+			sessionID = r.SessionID
+		}
+	case "session/load", "session/resume":
+		var p SessionIDParams
+		if err := json.Unmarshal(params, &p); err == nil {
+			sessionID = p.SessionID
+		}
+	default:
+		return
+	}
+	if strings.TrimSpace(sessionID) == "" {
+		return
+	}
+	ms := s.getSession(sessionID)
+	if ms == nil {
+		return
+	}
+	handler, ok := ms.handle.(SlashCommandHandler)
+	if !ok {
+		return
+	}
+	cmds := handler.AvailableCommands()
+	if len(cmds) == 0 {
+		return
+	}
+	_ = s.sendUpdate(sessionID, AvailableCommandsUpdateNotification{
+		SessionUpdate:     "available_commands_update",
+		AvailableCommands: cmds,
+	}, nil)
 }
 
 func (s *Server) handleNotification(method string, params json.RawMessage) {
@@ -666,6 +716,42 @@ func (s *Server) handlePrompt(ctx context.Context, params json.RawMessage) (Prom
 		ms.turnMu.Unlock()
 		close(turnDone)
 	}()
+
+	if slashHandler, ok := ms.handle.(SlashCommandHandler); ok && len(p.Prompt) == 1 && p.Prompt[0].Type == "text" {
+		if trimmed := strings.TrimSpace(p.Prompt[0].Text); strings.HasPrefix(trimmed, "/") {
+			res, handled, cmdErr := slashHandler.ExecuteSlashCommand(turnCtx, trimmed)
+			if handled {
+				if turnCtx.Err() != nil || errors.Is(cmdErr, context.Canceled) {
+					return PromptResult{StopReason: "cancelled"}, nil
+				}
+				if cmdErr != nil {
+					return PromptResult{}, &RPCError{Code: ErrCodeInternalError, Message: cmdErr.Error()}
+				}
+				if res.Text != "" {
+					_ = s.sendUpdate(p.SessionID, MessageChunkUpdate{
+						SessionUpdate: "agent_message_chunk",
+						MessageID:     newShortID(),
+						Content:       ContentBlock{Type: "text", Text: res.Text},
+					}, nil)
+				}
+				if res.Snapshot != nil {
+					if res.Snapshot.Modes != nil && res.Snapshot.Modes.CurrentModeID != "" {
+						_ = s.sendUpdate(p.SessionID, CurrentModeUpdateNotification{
+							SessionUpdate: "current_mode_update",
+							CurrentModeID: res.Snapshot.Modes.CurrentModeID,
+						}, nil)
+					}
+					if len(res.Snapshot.ConfigOptions) > 0 {
+						_ = s.sendUpdate(p.SessionID, ConfigOptionUpdateNotification{
+							SessionUpdate: "config_option_update",
+							ConfigOptions: res.Snapshot.ConfigOptions,
+						}, nil)
+					}
+				}
+				return PromptResult{StopReason: "end_turn"}, nil
+			}
+		}
+	}
 
 	streamer := newTurnStreamer(s, p.SessionID, ms.handle.Snapshot().ContextWindow)
 	unsubscribe := ms.handle.Subscribe(streamer.onEvent)

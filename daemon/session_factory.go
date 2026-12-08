@@ -84,10 +84,14 @@ type ManagedSession interface {
 	SandboxPolicyJSON() string
 	SandboxImageRef() string
 	Messages() []agent.Message
+	Entries() []transcript.Entry
+	Head() string
+	Fork(ctx context.Context, entryID string) error
 	Snapshot() acp.SessionSnapshot
 	SetModel(ctx context.Context, modelID string) (acp.SessionSnapshot, error)
 	SetThinking(ctx context.Context, level string) (acp.SessionSnapshot, error)
 	PrepareModeSwitch(ctx context.Context, modeID string) (*PreparedModeSwitch, error)
+	PreparePolicySwitch(ctx context.Context, patch policy.PolicyPatch) (*PreparedModeSwitch, error)
 	CommitModeSwitch(ctx context.Context, prep *PreparedModeSwitch, beforeSetExec func() error, afterSetExec func(error)) (acp.SessionSnapshot, error)
 	PromptMessageWithKey(ctx context.Context, turnKey string, msg agent.Message) error
 	RetryFailedTurn(ctx context.Context, baseTurnKey, nextAttemptKey string) error
@@ -726,6 +730,7 @@ func (f *StandardSessionFactory) OpenSession(ctx context.Context, params Session
 		policySnapshotJSON: rt.policySnapshotJSON,
 		policyJSON:         rt.cand.SandboxPolicyJSON,
 		imageRef:           rt.cand.SandboxImageRef,
+		tools:              slices.Clone(rt.cand.Tools),
 		backend:            backend,
 		journal:            journal,
 	}, nil
@@ -733,6 +738,13 @@ func (f *StandardSessionFactory) OpenSession(ctx context.Context, params Session
 
 type policySnapshotProvider interface {
 	ActivePolicySnapshot() (int, string)
+}
+
+type slashCommandSession interface {
+	EffectivePolicy() policy.EffectivePolicy
+	Provider() agent.Provider
+	Tools() []agent.Tool
+	AppendRecalledContext(ctx context.Context, query, summary string) error
 }
 
 type standardManagedSession struct {
@@ -759,6 +771,7 @@ type standardManagedSession struct {
 	policySnapshotJSON string
 	policyJSON         string
 	imageRef           string
+	tools              []agent.Tool
 	backend            *codingtools.RestrictedHostBackend
 	journal            *filejournal.Journal
 
@@ -766,13 +779,34 @@ type standardManagedSession struct {
 	closeErr  error
 }
 
-func (s *standardManagedSession) ID() string                { return s.id }
-func (s *standardManagedSession) CWD() string               { return s.cwd }
-func (s *standardManagedSession) Path() string              { return s.path }
-func (s *standardManagedSession) JournalDir() string        { return s.journalDir }
-func (s *standardManagedSession) Model() string             { return s.ds.Model() }
-func (s *standardManagedSession) Messages() []agent.Message { return s.ds.Messages() }
-func (s *standardManagedSession) Abort()                    { s.ds.Abort() }
+func (s *standardManagedSession) ID() string                  { return s.id }
+func (s *standardManagedSession) CWD() string                 { return s.cwd }
+func (s *standardManagedSession) Path() string                { return s.path }
+func (s *standardManagedSession) JournalDir() string          { return s.journalDir }
+func (s *standardManagedSession) Model() string               { return s.ds.Model() }
+func (s *standardManagedSession) Messages() []agent.Message   { return s.ds.Messages() }
+func (s *standardManagedSession) Entries() []transcript.Entry { return s.ds.Entries() }
+func (s *standardManagedSession) Head() string                { return s.ds.Head() }
+func (s *standardManagedSession) Fork(ctx context.Context, entryID string) error {
+	return s.ds.Fork(ctx, entryID)
+}
+func (s *standardManagedSession) AppendRecalledContext(ctx context.Context, query, summary string) error {
+	return s.ds.AppendRecalledContext(ctx, query, summary)
+}
+func (s *standardManagedSession) Provider() agent.Provider { return s.provider }
+func (s *standardManagedSession) Abort()                   { s.ds.Abort() }
+
+func (s *standardManagedSession) EffectivePolicy() policy.EffectivePolicy {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.effPolicy
+}
+
+func (s *standardManagedSession) Tools() []agent.Tool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.tools)
+}
 
 func (s *standardManagedSession) ExecMode() string {
 	s.mu.Lock()
@@ -873,12 +907,28 @@ func (s *standardManagedSession) PrepareModeSwitch(ctx context.Context, modeID s
 	if err != nil {
 		return nil, err
 	}
+	return s.preparePolicyCandidate(ctx, nextPol)
+}
+
+func (s *standardManagedSession) PreparePolicySwitch(ctx context.Context, patch policy.PolicyPatch) (*PreparedModeSwitch, error) {
+	s.mu.Lock()
+	curPol := s.effPolicy
+	s.mu.Unlock()
+	nextPol, err := curPol.WithPolicyPatch(patch)
+	if err != nil {
+		return nil, err
+	}
+	return s.preparePolicyCandidate(ctx, nextPol)
+}
+
+func (s *standardManagedSession) preparePolicyCandidate(ctx context.Context, nextPol policy.EffectivePolicy) (*PreparedModeSwitch, error) {
 	nextPolJSON, err := nextPol.MarshalSnapshot()
 	if err != nil {
 		return nil, err
 	}
 	candParams := s.params
 	candParams.ExecMode = nextPol.StoredModeString()
+	candParams.EnableSubagents = nextPol.AgentsEnabled
 	cand, err := s.factory.buildCandidate(ctx, candParams, nextPol, s.treeMgr, s.mcpTools, true)
 	if err != nil {
 		return nil, err
@@ -948,6 +998,7 @@ func (s *standardManagedSession) CommitModeSwitch(
 		s.policySnapshotJSON = prep.PolicyJSON
 		s.policyJSON = prep.SandboxPolicyJSON
 		s.imageRef = prep.SandboxImageRef
+		s.tools = slices.Clone(prep.Tools)
 		s.mu.Unlock()
 
 		toolruntime.SyncTreeManager(s.treeMgr, s.provider, s.ds.Model(), s.cwd, prep.effPolicy, prep.cand.AllowedBuiltins, s.mcpTools)
@@ -1044,6 +1095,14 @@ func (s *standardManagedSession) Snapshot() acp.SessionSnapshot {
 			{Value: string(policy.SandboxDangerFullAccess), Name: "Danger Full Access"},
 		},
 	})
+	var contextWindow int64
+	if cw, ok := s.provider.(interface{ ModelContextWindow(string) int }); ok {
+		contextWindow = int64(cw.ModelContextWindow(curModel))
+	} else if s.registry != nil {
+		if resolvedModel, err := s.registry.Resolve(curModel); err == nil {
+			contextWindow = int64(resolvedModel.ContextWindow)
+		}
+	}
 	return acp.SessionSnapshot{
 		Modes: &acp.SessionModeState{
 			CurrentModeID: curMode,
@@ -1058,6 +1117,7 @@ func (s *standardManagedSession) Snapshot() acp.SessionSnapshot {
 			AvailableModels: availModels,
 		},
 		ConfigOptions: configOptions,
+		ContextWindow: contextWindow,
 	}
 }
 

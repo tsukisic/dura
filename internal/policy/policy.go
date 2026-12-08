@@ -170,6 +170,173 @@ func (p EffectivePolicy) WithModeSwitch(targetMode string) (EffectivePolicy, err
 	return next, nil
 }
 
+// PolicyPatch captures partial 4-dimensional execution policy updates parsed
+// from `/mode` arguments. Nil fields preserve the existing value.
+type PolicyPatch struct {
+	SandboxMode    *SandboxMode
+	SandboxBackend *SandboxBackend
+	NetworkAccess  *bool
+	AgentsEnabled  *bool
+}
+
+// IsEmpty reports whether patch specifies no changes.
+func (p PolicyPatch) IsEmpty() bool {
+	return p.SandboxMode == nil && p.SandboxBackend == nil && p.NetworkAccess == nil && p.AgentsEnabled == nil
+}
+
+func isRetiredLegacyModeToken(tok string) bool {
+	switch tok {
+	case "host", "readonly", "ro", "sandbox", "container":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseOnOffBool(raw string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "on", "true":
+		return true, nil
+	case "off", "false":
+		return false, nil
+	default:
+		return false, fmt.Errorf("invalid boolean value %q (use on, off, true, or false)", raw)
+	}
+}
+
+func parseStrictSandboxBackend(raw string) (SandboxBackend, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case string(BackendOS):
+		return BackendOS, nil
+	case string(BackendDocker):
+		return BackendDocker, nil
+	default:
+		return "", fmt.Errorf("unknown sandbox backend %q (use os or docker)", raw)
+	}
+}
+
+// ParseModePatch parses space-separated 4-dimensional `/mode` arguments:
+//   - SandboxMode: read-only | workspace-write | danger-full-access (or sandbox=<mode> / mode=<mode>)
+//   - SandboxBackend: backend=os | backend=docker (or os | docker)
+//   - NetworkAccess: net=on|off|true|false | network=on|off|true|false
+//   - AgentsEnabled: agents=on|off|true|false
+//
+// Retired legacy names (host, readonly, ro, sandbox, container) and unknown tokens
+// are rejected with a clear error.
+func ParseModePatch(args string) (PolicyPatch, error) {
+	fields := strings.Fields(args)
+	if len(fields) == 0 {
+		return PolicyPatch{}, nil
+	}
+	var patch PolicyPatch
+	for _, raw := range fields {
+		tok := strings.ToLower(strings.TrimSpace(raw))
+		if key, val, hasEq := strings.Cut(tok, "="); hasEq {
+			switch key {
+			case "sandbox", "mode":
+				if isRetiredLegacyModeToken(val) {
+					return PolicyPatch{}, fmt.Errorf("legacy mode %q has been retired; use read-only, workspace-write, or danger-full-access", val)
+				}
+				sm, err := ParseSandboxMode(val)
+				if err != nil {
+					return PolicyPatch{}, err
+				}
+				patch.SandboxMode = &sm
+			case "backend":
+				sb, err := parseStrictSandboxBackend(val)
+				if err != nil {
+					return PolicyPatch{}, err
+				}
+				patch.SandboxBackend = &sb
+			case "net", "network":
+				b, err := parseOnOffBool(val)
+				if err != nil {
+					return PolicyPatch{}, fmt.Errorf("%s: %w", key, err)
+				}
+				patch.NetworkAccess = &b
+			case "agents":
+				b, err := parseOnOffBool(val)
+				if err != nil {
+					return PolicyPatch{}, fmt.Errorf("%s: %w", key, err)
+				}
+				patch.AgentsEnabled = &b
+			default:
+				return PolicyPatch{}, fmt.Errorf("unknown /mode option %q (use read-only|workspace-write|danger-full-access, backend=os|docker, net=on|off, agents=on|off)", raw)
+			}
+			continue
+		}
+
+		if isRetiredLegacyModeToken(tok) {
+			return PolicyPatch{}, fmt.Errorf("legacy mode %q has been retired; use read-only, workspace-write, or danger-full-access", raw)
+		}
+		if sm, err := ParseSandboxMode(tok); err == nil {
+			patch.SandboxMode = &sm
+			continue
+		}
+		if sb, err := parseStrictSandboxBackend(tok); err == nil {
+			patch.SandboxBackend = &sb
+			continue
+		}
+		return PolicyPatch{}, fmt.Errorf("unknown /mode argument %q (use read-only|workspace-write|danger-full-access, backend=os|docker, net=on|off, agents=on|off)", raw)
+	}
+	return patch, nil
+}
+
+// WithPolicyPatch applies a 4-dimensional PolicyPatch onto p and returns the
+// updated EffectivePolicy.
+func (p EffectivePolicy) WithPolicyPatch(patch PolicyPatch) (EffectivePolicy, error) {
+	next := p
+	next.Version = PolicySnapshotVersion
+	if patch.SandboxMode != nil {
+		sm, err := ParseSandboxMode(string(*patch.SandboxMode))
+		if err != nil {
+			return EffectivePolicy{}, err
+		}
+		next.SandboxMode = sm
+	}
+	if patch.SandboxBackend != nil {
+		sb, err := parseStrictSandboxBackend(string(*patch.SandboxBackend))
+		if err != nil {
+			return EffectivePolicy{}, err
+		}
+		next.SandboxBackend = sb
+	}
+	if patch.NetworkAccess != nil {
+		next.NetworkAccess = *patch.NetworkAccess
+	}
+	if patch.AgentsEnabled != nil {
+		next.AgentsEnabled = *patch.AgentsEnabled
+	}
+	if next.SandboxMode == "" {
+		next.SandboxMode = SandboxWorkspaceWrite
+	}
+	if next.SandboxBackend == "" {
+		next.SandboxBackend = BackendOS
+	}
+	return next, nil
+}
+
+// FormatSummary renders all 4 execution policy dimensions in a concise line.
+func (p EffectivePolicy) FormatSummary() string {
+	mode := p.SandboxMode
+	if mode == "" {
+		mode = SandboxWorkspaceWrite
+	}
+	backend := p.SandboxBackend
+	if backend == "" {
+		backend = BackendOS
+	}
+	netStr := "off"
+	if p.NetworkAccess {
+		netStr = "on"
+	}
+	agentsStr := "off"
+	if p.AgentsEnabled {
+		agentsStr = "on"
+	}
+	return fmt.Sprintf("mode=%s backend=%s net=%s agents=%s", mode, backend, netStr, agentsStr)
+}
+
 // MarshalSnapshot encodes p as canonical JSON.
 func (p EffectivePolicy) MarshalSnapshot() (string, error) {
 	if p.Version <= 0 {

@@ -189,3 +189,97 @@ func TestModeHotSwitchHostContainedJournalReadOnlyAndTrace(t *testing.T) {
 		t.Fatalf("/trace: out=%q err=%v", trOut, err)
 	}
 }
+
+type cliEchoProvider struct{}
+
+func (cliEchoProvider) Stream(_ context.Context, req agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
+	last := req.Messages[len(req.Messages)-1].Content[0].Text
+	return agent.Reply{Content: []agent.Block{{Type: "text", Text: "echo:" + last}}, StopReason: "stop"}, nil
+}
+
+func TestCLIMode4DAndRewind(t *testing.T) {
+	ctx := context.Background()
+	cwd := t.TempDir()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	reg, err := provider.LoadRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	routes := newModelRoutes(reg)
+
+	s, err := workspace.Open(ctx, "", "durable", sdk.Config{
+		CWD:      cwd,
+		Provider: cliEchoProvider{},
+		Model:    "test-model",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	commands := &commandSet{session: s, routes: routes, dir: filepath.Join(home, "sessions"), launchCWD: cwd}
+	host := &toolHost{
+		cwd: cwd, home: home,
+		options:  options{sandboxMode: "workspace-write", offline: true},
+		stderr:   io.Discard,
+		target:   s,
+		commands: commands,
+	}
+	defer host.close()
+	commands.host = host
+
+	res := &resources.Resources{CWD: cwd, Settings: map[string]json.RawMessage{}}
+	if err := host.installExecution(ctx, res, routes, trustAllowed, "", nil); err != nil {
+		t.Fatalf("installExecution: %v", err)
+	}
+
+	// 1. Bare /mode prints all 4 dimensions.
+	bare, err := commands.Run(ctx, "mode", "")
+	if err != nil || bare != "mode=workspace-write backend=os net=off agents=on" {
+		t.Fatalf("bare /mode = %q, err=%v", bare, err)
+	}
+
+	// 2. 4D hot-switch toggles mode, net, and agents simultaneously.
+	sw, err := commands.Run(ctx, "mode", "read-only net=on agents=off")
+	if err != nil || sw != "mode=read-only backend=os net=on agents=off" {
+		t.Fatalf("4D /mode = %q, err=%v", sw, err)
+	}
+	tools, err := host.buildModeTools(ctx, res, routes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tl := range tools {
+		if tl.Spec().Name == "spawn_subagent" || tl.Spec().Name == "spawn_agent" {
+			t.Fatalf("expected subagent tools disabled with agents=off, found %q", tl.Spec().Name)
+		}
+	}
+
+	// 3. /rewind (list, default 1-turn, entry_id jump back, past turn 1 to root).
+	if _, err := s.SetExecution(cliEchoProvider{}, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, msg := range []string{"first turn", "second turn"} {
+		if err := s.PromptMessage(ctx, agent.Message{Role: "user", Content: []agent.Block{{Type: "text", Text: msg}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	head2 := s.Head()
+
+	listOut, err := commands.Run(ctx, "rewind", "list")
+	if err != nil || !strings.Contains(listOut, "second turn") || !strings.Contains(listOut, "first turn") {
+		t.Fatalf("/rewind list = %q, err=%v", listOut, err)
+	}
+	rw1, err := commands.Run(ctx, "rewind", "")
+	if err != nil || !strings.Contains(rw1, "Rewound 1 user turn") || len(s.Messages()) != 2 {
+		t.Fatalf("/rewind default: out=%q msgs=%d err=%v", rw1, len(s.Messages()), err)
+	}
+	jumpOut, err := commands.Run(ctx, "rewind", head2)
+	if err != nil || !strings.Contains(jumpOut, head2) || len(s.Messages()) != 4 {
+		t.Fatalf("/rewind <head2>: out=%q msgs=%d err=%v", jumpOut, len(s.Messages()), err)
+	}
+	if _, err := commands.Run(ctx, "rewind", "10"); err != nil || len(s.Messages()) != 0 {
+		t.Fatalf("/rewind 10 to root: msgs=%d err=%v", len(s.Messages()), err)
+	}
+}

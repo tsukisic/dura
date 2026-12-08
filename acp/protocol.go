@@ -372,3 +372,21 @@ type UsageUpdateNotification struct {
 	Used          int64  `json:"used"`
 	Size          int64  `json:"size"`
 }
+
+// AvailableCommandInput describes an optional input hint for an ACP slash command.
+type AvailableCommandInput struct {
+	Hint string `json:"hint"`
+}
+
+// AvailableCommand describes one slash command advertised to ACP clients.
+type AvailableCommand struct {
+	Name        string                 `json:"name"`
+	Description string                 `json:"description"`
+	Input       *AvailableCommandInput `json:"input,omitempty"`
+}
+
+// AvailableCommandsUpdateNotification pushes the session's available slash commands.
+type AvailableCommandsUpdateNotification struct {
+	SessionUpdate     string             `json:"sessionUpdate"`
+	AvailableCommands []AvailableCommand `json:"availableCommands"`
+}

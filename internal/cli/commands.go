@@ -16,6 +16,7 @@ import (
 	"github.com/tsukisic/dura/internal/preferences"
 	"github.com/tsukisic/dura/provider"
 	"github.com/tsukisic/dura/resources"
+	"github.com/tsukisic/dura/transcript"
 	"github.com/tsukisic/dura/workspace"
 )
 
@@ -48,7 +49,7 @@ func (c *commandSet) StatusBadge() string {
 }
 
 func (c *commandSet) builtinCommandNames() []string {
-	return []string{"session", "export", "trust", "new", "clone", "effort", "name", "mode", "trace", "agents"}
+	return []string{"session", "export", "trust", "new", "clone", "effort", "name", "mode", "trace", "agents", "rewind"}
 }
 
 // CanRunWithoutArgs reports which commands offer a default action from the menu.
@@ -101,6 +102,8 @@ func (c *commandSet) Run(ctx context.Context, name, args string) (string, error)
 			return "", errors.New("agents inspection is unavailable")
 		}
 		return c.host.agentsCommand(ctx, args)
+	case "rewind":
+		return c.rewindCommand(ctx, args)
 	case "new", "clone":
 		var requestedMode string
 		var hasRequestedMode bool
@@ -217,6 +220,23 @@ func (c *commandSet) sessionName(name string) (string, error) {
 		return "", err
 	}
 	return name, os.Rename(tmp.Name(), path)
+}
+
+func (c *commandSet) rewindCommand(ctx context.Context, args string) (string, error) {
+	if c.session == nil {
+		return "", errors.New("rewind requires an active session")
+	}
+	plan, err := transcript.PlanRewind(c.session.Entries(), c.session.Head(), args)
+	if err != nil {
+		return "", err
+	}
+	if plan.ListOnly {
+		return transcript.FormatRewindList(plan.Turns, plan.PrevHead), nil
+	}
+	if err := c.session.Fork(ctx, plan.TargetEntryID); err != nil {
+		return "", err
+	}
+	return transcript.FormatRewindResult(plan, c.session.Head()), nil
 }
 
 func (c *commandSet) ForkAt(ctx context.Context, id string) (string, error) {

@@ -462,26 +462,21 @@ func (h *toolHost) currentEffectivePolicy(res *resources.Resources) (policy.Effe
 	return eff, nil
 }
 
-func (h *toolHost) buildCandidatePolicyTools(ctx context.Context, res *resources.Resources, eff policy.EffectivePolicy) (*toolruntime.Candidate, error) {
+func (h *toolHost) buildCandidatePolicyTools(ctx context.Context, res *resources.Resources, eff policy.EffectivePolicy, enableSubagents bool) (*toolruntime.Candidate, error) {
 	if h.options.noTools {
 		eff.ToolFilter.NoTools = true
 	}
 	var (
 		mcpTools    []agent.Tool
 		treeMgr     *orchestrate.TreeManager
-		subagents   bool
 		fallbackImg = resolveSetting(h.options.sandboxImage, res, "sandboxImage")
 	)
 	if h.runtime != nil {
 		mcpTools = h.runtime.mcpTools
 		treeMgr = h.runtime.treeMgr
-		subagents = h.runtime.subagents
 		if fallbackImg == "" {
 			fallbackImg = h.runtime.sandboxImage
 		}
-	}
-	if eff.AgentsEnabled {
-		subagents = true
 	}
 	sessionID := ""
 	if h.target != nil && h.target.Path() != "" {
@@ -496,7 +491,7 @@ func (h *toolHost) buildCandidatePolicyTools(ctx context.Context, res *resources
 		ProtectJournalDir:   true,
 		FallbackDockerImage: fallbackImg,
 		TreeManager:         treeMgr,
-		EnableSubagents:     subagents,
+		EnableSubagents:     enableSubagents,
 		MCPTools:            mcpTools,
 		OpenJournal:         h.openCandidateJournal,
 		SandboxRunner:       h.sandboxRunnerFactory,
@@ -545,7 +540,8 @@ func (h *toolHost) buildModeTools(ctx context.Context, res *resources.Resources,
 	if err != nil {
 		return nil, err
 	}
-	cand, err := h.buildCandidatePolicyTools(ctx, res, eff)
+	enableSubagents := eff.AgentsEnabled || (h.runtime != nil && h.runtime.subagents)
+	cand, err := h.buildCandidatePolicyTools(ctx, res, eff, enableSubagents)
 	if err != nil {
 		return nil, err
 	}
@@ -576,19 +572,60 @@ func (h *toolHost) currentSandboxMode() policy.SandboxMode {
 	return policy.SandboxWorkspaceWrite
 }
 
+func (h *toolHost) currentEffectivePolicySnapshot() policy.EffectivePolicy {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.runtime != nil && h.runtime.effPolicy != nil {
+		return *h.runtime.effPolicy
+	}
+	eff := policy.EffectivePolicy{
+		Version:        policy.PolicySnapshotVersion,
+		SandboxMode:    policy.SandboxWorkspaceWrite,
+		SandboxBackend: policy.BackendOS,
+		SandboxImage:   h.options.sandboxImage,
+		AgentsEnabled:  true,
+	}
+	if h.runtime != nil {
+		eff.AgentsEnabled = h.runtime.subagents
+	}
+	return eff
+}
+
 func (h *toolHost) statusBadge() string {
 	return "[" + string(h.currentSandboxMode()) + "]"
 }
 
 func (h *toolHost) modeCommand(ctx context.Context, args string) (string, error) {
-	fields := strings.Fields(args)
-	if len(fields) == 0 {
-		return fmt.Sprintf("mode=%s", h.currentSandboxMode()), nil
+	if strings.TrimSpace(args) == "" {
+		return h.currentEffectivePolicySnapshot().FormatSummary(), nil
 	}
-	return h.switchPolicyMode(ctx, fields[0])
+	patch, err := policy.ParseModePatch(args)
+	if err != nil {
+		return "", err
+	}
+	if patch.IsEmpty() {
+		return h.currentEffectivePolicySnapshot().FormatSummary(), nil
+	}
+	nextPol, err := h.applyPolicyPatch(ctx, patch)
+	if err != nil {
+		return "", err
+	}
+	return nextPol.FormatSummary(), nil
 }
 
 func (h *toolHost) switchPolicyMode(ctx context.Context, rawMode string) (string, error) {
+	sm, err := policy.ParseSandboxMode(rawMode)
+	if err != nil {
+		return "", err
+	}
+	nextPol, err := h.applyPolicyPatch(ctx, policy.PolicyPatch{SandboxMode: &sm})
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("mode=%s", nextPol.StoredModeString()), nil
+}
+
+func (h *toolHost) applyPolicyPatch(ctx context.Context, patch policy.PolicyPatch) (policy.EffectivePolicy, error) {
 	c := h.commands
 	var res *resources.Resources
 	if c != nil {
@@ -600,39 +637,22 @@ func (h *toolHost) switchPolicyMode(ctx context.Context, rawMode string) (string
 		res = &resources.Resources{CWD: h.cwd}
 	}
 
-	h.mu.Lock()
-	var basePol policy.EffectivePolicy
-	if h.runtime != nil && h.runtime.effPolicy != nil {
-		basePol = *h.runtime.effPolicy
-	} else {
-		basePol = policy.EffectivePolicy{
-			Version:        policy.PolicySnapshotVersion,
-			SandboxMode:    policy.SandboxWorkspaceWrite,
-			SandboxBackend: policy.BackendOS,
-			SandboxImage:   h.options.sandboxImage,
-			AgentsEnabled:  true,
-		}
-		if h.runtime != nil {
-			basePol.AgentsEnabled = h.runtime.subagents
-		}
-	}
-	h.mu.Unlock()
-
-	nextPol, err := basePol.WithModeSwitch(rawMode)
+	basePol := h.currentEffectivePolicySnapshot()
+	nextPol, err := basePol.WithPolicyPatch(patch)
 	if err != nil {
-		return "", err
+		return policy.EffectivePolicy{}, err
 	}
 	tf, err := h.options.buildToolFilter(res)
 	if err != nil {
-		return "", err
+		return policy.EffectivePolicy{}, err
 	}
 	nextPol.ToolFilter = tf
 
 	// Phase 1: Build and verify candidate backend/runner/tools OUTSIDE turnAdmissionMu.
 	// On failure, clean candidate only — never touch live runtime or old runner.
-	cand, err := h.buildCandidatePolicyTools(ctx, res, nextPol)
+	cand, err := h.buildCandidatePolicyTools(ctx, res, nextPol, nextPol.AgentsEnabled)
 	if err != nil {
-		return "", err
+		return policy.EffectivePolicy{}, err
 	}
 	defer cand.Cleanup()
 
@@ -666,6 +686,7 @@ func (h *toolHost) switchPolicyMode(ctx context.Context, rawMode string) (string
 			routes = c.routes
 		}
 		oldBackend := h.commitCandidateLocked(cand, res, routes)
+		h.runtime.subagents = nextPol.AgentsEnabled
 		h.mu.Unlock()
 
 		if drained != nil {
@@ -687,14 +708,14 @@ func (h *toolHost) switchPolicyMode(ctx context.Context, rawMode string) (string
 	// closing the previous runner.
 	if h.target != nil {
 		if err := h.target.WithTurnAdmissionLock(commitUnderLock); err != nil {
-			return "", err
+			return policy.EffectivePolicy{}, err
 		}
 	} else {
 		if err := commitUnderLock(false); err != nil {
-			return "", err
+			return policy.EffectivePolicy{}, err
 		}
 	}
-	return fmt.Sprintf("mode=%s", nextPol.StoredModeString()), nil
+	return nextPol, nil
 }
 
 func (h *toolHost) traceCommand(args string) (string, error) {
