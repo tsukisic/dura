@@ -10,7 +10,7 @@ import (
 	"github.com/tsukisic/dura/provider"
 )
 
-const connectUsage = "Usage: dura connect URL [--provider NAME] [--api API] [--api-key-env VAR]"
+const connectUsage = "usage: dura connect URL [--provider NAME] [--api API] [--api-key-env VAR]"
 
 func connectCommand(ctx context.Context, args []string, out, stderr io.Writer) error {
 	var profile provider.EndpointProfile
@@ -19,7 +19,7 @@ func connectCommand(ctx context.Context, args []string, out, stderr io.Writer) e
 	name := flags.String("provider", "gateway", "personal provider name")
 	api := flags.String("api", "", "fallback API for models without a native endpoint")
 	flags.StringVar(&profile.APIKeyEnv, "api-key-env", "", "environment variable bound to this endpoint")
-	flags.Usage = func() { fmt.Fprintln(stderr, connectUsage) }
+	flags.Usage = func() { _, _ = fmt.Fprintln(stderr, connectUsage) }
 	options, urls := splitArguments(flags, args)
 	if err := flags.Parse(options); err != nil {
 		return err

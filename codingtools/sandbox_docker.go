@@ -115,7 +115,7 @@ func NewDockerSandboxRunner(ctx context.Context, policy NormalizedSandboxPolicy,
 	execFn := opts.ExecCmd
 	if execFn == nil {
 		if _, err := exec.LookPath(dockerBin); err != nil {
-			return nil, fmt.Errorf("%w: %s not found on PATH: %v", ErrSandboxUnavailable, dockerBin, err)
+			return nil, fmt.Errorf("%w: %s not found on PATH: %w", ErrSandboxUnavailable, dockerBin, err)
 		}
 		execFn = exec.Command
 	}
@@ -139,7 +139,7 @@ func NewDockerSandboxRunner(ctx context.Context, policy NormalizedSandboxPolicy,
 	// Pin mutable image tag to immutable digest before creating any container.
 	digest, err := resolveDockerImageDigest(ctx, execFn, dockerBin, image)
 	if err != nil {
-		return nil, fmt.Errorf("%w: inspect docker image %q: %v", ErrSandboxUnavailable, image, err)
+		return nil, fmt.Errorf("%w: inspect docker image %q: %w", ErrSandboxUnavailable, image, err)
 	}
 	policy.DockerImageRef = digest
 
@@ -207,7 +207,7 @@ func runSimpleCmd(ctx context.Context, cmd *exec.Cmd) error {
 		return err
 	case <-ctx.Done():
 		killProcessGroup(cmd.Process)
-		<-done
+		<-done //nolint:errcheck // best-effort drain after killing process group on context cancellation
 		return ctx.Err()
 	}
 }
@@ -469,7 +469,7 @@ func (r *DockerSandboxRunner) ensureContainerLocked(ctx context.Context) (string
 	if err := runSimpleCmd(ctx, cmd); err != nil {
 		unmarkContainer(detName)
 		// Best-effort cleanup in case docker daemon created the container before failing/canceling.
-		r.forceStopContainer(detName)
+		_ = r.forceStopContainer(detName)
 		msg := strings.TrimSpace(stderr.String())
 		if msg != "" {
 			return "", "", fmt.Errorf("codingtools: docker run failed: %s: %w", msg, err)

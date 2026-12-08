@@ -44,13 +44,13 @@ type waitParkCheckpoint struct {
 }
 
 type subagentOutcomeItem struct {
-	SubagentID   string         `json:"subagent_id"`
-	TaskID       durable.TaskID `json:"task_id,omitempty"`
-	Turn         int            `json:"turn"`
-	Status       string         `json:"status"`
-	Summary      string         `json:"summary,omitempty"`
-	Error        string         `json:"error,omitempty"`
-	PendingIDs   []string       `json:"pending_ids,omitempty"`
+	SubagentID string         `json:"subagent_id"`
+	TaskID     durable.TaskID `json:"task_id,omitempty"`
+	Turn       int            `json:"turn"`
+	Status     string         `json:"status"`
+	Summary    string         `json:"summary,omitempty"`
+	Error      string         `json:"error,omitempty"`
+	PendingIDs []string       `json:"pending_ids,omitempty"`
 }
 
 func jsonToolResult(v any) (durabletool.ToolExecution, error) {
@@ -177,10 +177,6 @@ func effectiveWriteCallerMode(callerMode, rootParentMode string) string {
 		return callerMode
 	}
 	return rootParentMode
-}
-
-func checkWriteModeAllowed(callerMode string, poolCeiling codingtools.Mode, targetMode string) error {
-	return checkSubagentModeAllowed(callerMode, poolCeiling, targetMode, true)
 }
 
 func checkSubagentModeAllowed(callerMode string, poolCeiling codingtools.Mode, targetMode string, allowSandbox bool) error {
@@ -402,10 +398,13 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 	}
 
 	var (
-		assign  TurnAssignment
+		assign   TurnAssignment
 		admitted bool
+		matKeys  []string
 	)
-	if err := host.Transaction(ctx, func(tx durablesession.SubagentTx) error {
+	unlockLeases := m.lockHostLeases(host)
+	txErr := host.Transaction(ctx, func(tx durablesession.SubagentTx) error {
+		matKeys = nil
 		state, err := readTreeStateTx(tx)
 		if err != nil {
 			return err
@@ -444,9 +443,13 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 		now := host.Now()
 		if isWritableSubagentMode(mode) {
 			leasePath := writeLeasePathForSubagent(cfg, mode, workDir)
+			if err := m.checkMemoryLeaseConflict(host, id, leasePath); err != nil {
+				return err
+			}
 			if err := acquireWriteLeaseLocked(&state, id, id, leasePath, false, now); err != nil {
 				return err
 			}
+			matKeys = m.stageMemoryIntentLeases(host, &state)
 		}
 
 		turnKey := subagentTurnKey(id, 1)
@@ -492,8 +495,13 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 		state.OpDedup[opKey] = assign
 		admitted = true
 		return writeTreeStateTx(tx, state)
-	}); err != nil {
-		return durabletool.ToolExecution{}, err
+	})
+	if txErr == nil && len(matKeys) > 0 {
+		m.deleteMemoryLeases(host, matKeys...)
+	}
+	unlockLeases()
+	if txErr != nil {
+		return durabletool.ToolExecution{}, txErr
 	}
 
 	if admitted {
@@ -593,8 +601,11 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 	var (
 		assign   TurnAssignment
 		admitted bool
+		matKeys  []string
 	)
-	if err := host.Transaction(ctx, func(tx durablesession.SubagentTx) error {
+	unlockLeases := m.lockHostLeases(host)
+	txErr := host.Transaction(ctx, func(tx durablesession.SubagentTx) error {
+		matKeys = nil
 		state, err := readTreeStateTx(tx)
 		if err != nil {
 			return err
@@ -623,9 +634,13 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 		now := host.Now()
 		if isWritableSubagentMode(rec.Mode) {
 			leasePath := writeLeasePathForSubagent(cfg, rec.Mode, rec.WorkDir)
+			if err := m.checkMemoryLeaseConflict(host, rec.ID, leasePath); err != nil {
+				return err
+			}
 			if err := acquireWriteLeaseLocked(&state, rec.ID, rec.ID, leasePath, false, now); err != nil {
 				return err
 			}
+			matKeys = m.stageMemoryIntentLeases(host, &state)
 		}
 
 		nextTurn := max(rec.LastTurn, rec.ActiveTurn) + 1
@@ -663,8 +678,13 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 		state.OpDedup[opKey] = assign
 		admitted = true
 		return writeTreeStateTx(tx, state)
-	}); err != nil {
-		return durabletool.ToolExecution{}, err
+	})
+	if txErr == nil && len(matKeys) > 0 {
+		m.deleteMemoryLeases(host, matKeys...)
+	}
+	unlockLeases()
+	if txErr != nil {
+		return durabletool.ToolExecution{}, txErr
 	}
 
 	if admitted {

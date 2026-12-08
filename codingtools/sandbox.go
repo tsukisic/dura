@@ -406,7 +406,7 @@ func (p NormalizedSandboxPolicy) CheckRead(absPath string) error {
 	}
 	canon, err := canonicalizeWithAncestor(absPath, 0)
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrSandboxPolicyDenied, err)
+		return fmt.Errorf("%w: %w", ErrSandboxPolicyDenied, err)
 	}
 	if rule, hit := matchesAnyRule(p.ProtectedPaths, canon); hit {
 		return fmt.Errorf("%w: read blocked by protected path %q", ErrSandboxPolicyDenied, rule)
@@ -434,7 +434,7 @@ func (p NormalizedSandboxPolicy) CheckWrite(absPath string) error {
 	}
 	canon, err := canonicalizeWithAncestor(absPath, 0)
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrSandboxPolicyDenied, err)
+		return fmt.Errorf("%w: %w", ErrSandboxPolicyDenied, err)
 	}
 	if rule, hit := matchesAnyRule(p.ProtectedPaths, canon); hit {
 		return fmt.Errorf("%w: write blocked by protected path %q", ErrSandboxPolicyDenied, rule)

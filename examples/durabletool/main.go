@@ -69,7 +69,7 @@ func run(ctx context.Context, path, command string) (err error) {
 	out := json.NewEncoder(os.Stdout)
 	if command == "start" {
 		if err := s.Prompt(ctx, "Check approval."); !errors.Is(err, durabletool.ErrSessionParked) {
-			return fmt.Errorf("expected a parked tool, got %v", err)
+			return fmt.Errorf("expected a parked tool, got %w", err)
 		}
 		tasks, err := s.ToolTasks(ctx)
 		if err != nil {

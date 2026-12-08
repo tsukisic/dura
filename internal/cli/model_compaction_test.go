@@ -14,6 +14,7 @@ import (
 func TestSelectedModelContextWindowDrivesCompaction(t *testing.T) {
 	for _, engine := range []string{"durable"} {
 		t.Run(engine, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
 			home := t.TempDir()
 			t.Setenv("DURA_HOME", home)
 			for _, key := range []string{"DURA_API_KEY", "DURA_BASE_URL", "DURA_API", "DURA_MODEL"} {

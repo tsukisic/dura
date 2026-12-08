@@ -44,8 +44,8 @@ func newFakeSession(id, cwd string) *fakeSession {
 	}
 }
 
-func (s *fakeSession) ID() string              { return s.id }
-func (s *fakeSession) CWD() string             { return s.cwd }
+func (s *fakeSession) ID() string                { return s.id }
+func (s *fakeSession) CWD() string               { return s.cwd }
 func (s *fakeSession) Messages() []agent.Message { return append([]agent.Message(nil), s.messages...) }
 
 func (s *fakeSession) emit(ev agent.Event) {

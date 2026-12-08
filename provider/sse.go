@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -97,7 +98,7 @@ func (s *sseReader) next() (sseEvent, error) {
 }
 
 func streamReadError(err error) error {
-	if err == io.EOF || err == io.ErrUnexpectedEOF {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return fmt.Errorf("provider: stream ended before completion: %w", io.ErrUnexpectedEOF)
 	}
 	return fmt.Errorf("provider: read stream: %w", err)

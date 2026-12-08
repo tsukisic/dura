@@ -88,9 +88,9 @@ func (o options) sessionPath(home, cwd string, in *os.File, menu io.Writer) (str
 		if data, err := os.ReadFile(f.path + ".name"); err == nil {
 			label = fmt.Sprintf("%q  %s", strings.TrimSpace(string(data)), label)
 		}
-		fmt.Fprintf(menu, "%3d  %s  %s\n", i+1, f.modified.Format("2006-01-02 15:04"), label)
+		_, _ = fmt.Fprintf(menu, "%3d  %s  %s\n", i+1, f.modified.Format("2006-01-02 15:04"), label)
 	}
-	fmt.Fprint(menu, "Resume session number: ")
+	_, _ = fmt.Fprint(menu, "Resume session number: ")
 	line, err := bufio.NewReader(in).ReadString('\n')
 	if err != nil {
 		return "", err

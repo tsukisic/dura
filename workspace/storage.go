@@ -41,7 +41,7 @@ func DetectEngine(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	const sqliteHeader = "SQLite format 3\x00"
 	var header [len(sqliteHeader)]byte
 	n, err := io.ReadFull(file, header[:])
@@ -166,7 +166,7 @@ func writeTranscriptWithMetadata(ctx context.Context, path, engine string, metad
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(dir)
+	defer func() { _ = os.RemoveAll(dir) }()
 	staged := filepath.Join(dir, "transcript")
 	runtime, err := durable.Open(staged)
 	if err != nil {

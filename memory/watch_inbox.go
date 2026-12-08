@@ -106,7 +106,7 @@ func (e *MemoryEngine) ListWatchers(scope string) ([]Watcher, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	watchers := []Watcher{}
 	for rows.Next() {
 		var watcher Watcher
@@ -279,7 +279,7 @@ func (e *MemoryEngine) ListInbox(status string, limit int) ([]InboxItem, error) 
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	items := []InboxItem{}
 	for rows.Next() {
 		var item InboxItem

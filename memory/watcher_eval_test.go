@@ -30,10 +30,8 @@ type watcherFixture struct {
 }
 
 type watcherAnswer struct {
-	choice      string
-	certainty   float64
-	allChoices  []string
-	failRequest bool
+	choice    string
+	certainty float64
 }
 
 func newWatcherFixture(t *testing.T) *watcherFixture {

@@ -341,11 +341,11 @@ func (m *memoryAccess) socketCall(ctx context.Context, path string, body []byte)
 	resp, err := (&http.Client{Transport: transport, Timeout: timeout, CheckRedirect: denyRedirect}).Do(req)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) || os.IsTimeout(err) {
-			return nil, fmt.Errorf("Control 请求超时（%s，等待超过 %s）", path, timeout)
+			return nil, fmt.Errorf("control 请求超时（%s，等待超过 %s）", path, timeout)
 		}
-		return nil, errors.New("Control 后台已退出，请重试")
+		return nil, errors.New("control 后台已退出，请重试")
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if err != nil {
 		return nil, err

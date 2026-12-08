@@ -61,7 +61,7 @@ func (d terminalDiagnostics) write() (string, error) {
 	encoder := json.NewEncoder(file)
 	encoder.SetIndent("", "  ")
 	if err := errors.Join(encoder.Encode(d), file.Close()); err != nil {
-		os.Remove(file.Name())
+		_ = os.Remove(file.Name()) // best-effort cleanup of partial debug dump
 		return "", err
 	}
 	return file.Name(), nil

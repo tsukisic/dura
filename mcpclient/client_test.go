@@ -15,7 +15,7 @@ import (
 
 func TestClientHandshakePaginationCallsAndSafety(t *testing.T) {
 	var seenSession string
-	var seenHeaders map[string]http.Header = make(map[string]http.Header)
+	seenHeaders := make(map[string]http.Header)
 	initialized := false
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -38,7 +38,9 @@ func TestClientHandshakePaginationCallsAndSafety(t *testing.T) {
 			initialized = true
 			w.WriteHeader(http.StatusAccepted)
 		case "tools/list":
-			var p struct{ Cursor string `json:"cursor"` }
+			var p struct {
+				Cursor string `json:"cursor"`
+			}
 			_ = json.Unmarshal(req.Params, &p)
 			w.Header().Set("Content-Type", "application/json")
 			if p.Cursor == "" {

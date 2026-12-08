@@ -548,14 +548,14 @@ type thinManagedSession struct {
 	ds                              *durablesession.Session
 }
 
-func (s *thinManagedSession) ID() string                                                                             { return s.id }
-func (s *thinManagedSession) CWD() string                                                                            { return s.cwd }
-func (s *thinManagedSession) Path() string                                                                           { return s.path }
-func (s *thinManagedSession) JournalDir() string                                                                     { return s.journalDir }
-func (s *thinManagedSession) Model() string                                                                          { return s.ds.Model() }
-func (s *thinManagedSession) ExecMode() string                                                                       { return s.mode }
-func (s *thinManagedSession) SandboxPolicyJSON() string                                                              { return "" }
-func (s *thinManagedSession) SandboxImageRef() string                                                                { return "" }
+func (s *thinManagedSession) ID() string                { return s.id }
+func (s *thinManagedSession) CWD() string               { return s.cwd }
+func (s *thinManagedSession) Path() string              { return s.path }
+func (s *thinManagedSession) JournalDir() string        { return s.journalDir }
+func (s *thinManagedSession) Model() string             { return s.ds.Model() }
+func (s *thinManagedSession) ExecMode() string          { return s.mode }
+func (s *thinManagedSession) SandboxPolicyJSON() string { return "" }
+func (s *thinManagedSession) SandboxImageRef() string   { return "" }
 func (s *thinManagedSession) Messages() []agent.Message { return s.ds.Messages() }
 func (s *thinManagedSession) Snapshot() acp.SessionSnapshot {
 	return acp.SessionSnapshot{

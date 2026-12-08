@@ -95,6 +95,7 @@ func TestSessionRejectsJSONLPaths(t *testing.T) {
 		}
 	}
 
+	t.Setenv("HOME", t.TempDir())
 	t.Setenv("DURA_HOME", home)
 	t.Chdir(cwd)
 	ioFile, err := os.CreateTemp(t.TempDir(), "io-*")

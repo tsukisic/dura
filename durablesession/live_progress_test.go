@@ -192,6 +192,9 @@ func (t progressTestTool) Execute(ctx context.Context, _ json.RawMessage, progre
 const liveProgressCrashExit = 89
 
 func TestLiveProgressProcessRecovery(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping slow subprocess/e2e test in -short mode")
+	}
 	for _, mode := range []string{"assistant", "tool"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
@@ -289,7 +292,7 @@ func TestLiveProgressCrashProcess(t *testing.T) {
 		}
 		progress, err := s.Progress(ctx)
 		if err != nil || !progress.Deferred {
-			return fmt.Errorf("volatile suffix should be visible ahead of storage: %+v, %v", progress, err)
+			return fmt.Errorf("volatile suffix should be visible ahead of storage: %+v, %w", progress, err)
 		}
 		os.Exit(liveProgressCrashExit)
 		return nil

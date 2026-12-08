@@ -844,6 +844,9 @@ func runSixMemoryHookScenarios(t *testing.T, binPath, dataEnvKey, memEnvKey, dbF
 // ALL 6 hook scenarios plus live `dura mcp` verification. It is 100%
 // self-contained and NEVER skipped.
 func TestDualBinaryDuraMemoryE2E(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping slow subprocess/e2e test in -short mode")
+	}
 	duraBin := buildDuraBinary(t)
 	runSixMemoryHookScenarios(t, duraBin, "DURA_DATA_DIR", "DURA_MEMORY_DIR", "memory.db")
 

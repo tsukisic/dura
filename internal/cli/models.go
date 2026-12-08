@@ -44,7 +44,7 @@ func modelSetup(ctx context.Context, o options, cwd, home string, stderr io.Writ
 		var discoveryErr error
 		reg, discoveryErr, err = provider.LoadDiscoveredRegistry(ctx, paths...)
 		if discoveryErr != nil && ctx.Err() == nil {
-			fmt.Fprintln(stderr, discoveryErr)
+			_, _ = fmt.Fprintln(stderr, discoveryErr)
 		}
 	}
 	if err != nil {
@@ -69,7 +69,7 @@ func modelSetup(ctx context.Context, o options, cwd, home string, stderr io.Writ
 			return nil, "", redactAPIKeyError(err, key)
 		}
 		if discoveryErr != nil && ctx.Err() == nil {
-			fmt.Fprintf(stderr, "model discovery for %s: %v\n", o.providerName, discoveryErr)
+			_, _ = fmt.Fprintf(stderr, "model discovery for %s: %v\n", o.providerName, discoveryErr)
 		}
 	}
 	if err := ctx.Err(); err != nil {

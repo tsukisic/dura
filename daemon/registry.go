@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/tsukisic/dura/acp"
@@ -338,9 +339,6 @@ func (r *SessionRegistry) CreateSession(ctx context.Context, connID string, req 
 		return nil, err
 	}
 	dir := r.sessionDirForCWD(cwd)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, err
-	}
 	sessionID := time.Now().Format("20060102-150405") + "-" + rand.Text()
 	sessionDB := filepath.Join(dir, sessionID+".sqlite")
 	journalDir := r.journalDirForSession(sessionDB, cwd)
@@ -350,9 +348,23 @@ func (r *SessionRegistry) CreateSession(ctx context.Context, connID string, req 
 		return nil, fmt.Errorf("daemon: invalid additionalDirectories: %w", err)
 	}
 
-	owner, err := durable.AcquireOwnership(sessionDB)
-	if err != nil {
-		return nil, err
+	var owner *durable.OwnerHandle
+	const maxCreateAttempts = 4
+	for attempt := 0; attempt < maxCreateAttempts; attempt++ {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, err
+		}
+		owner, err = durable.AcquireOwnership(sessionDB)
+		if err == nil {
+			break
+		}
+		// Retry if a concurrent Delete removed the empty bucket directory
+		// between MkdirAll and AcquireOwnership. On macOS, open(O_CREATE)
+		// racing with rmdir on the parent directory can fail with EINVAL
+		// instead of ENOENT.
+		if (!errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.EINVAL)) || attempt == maxCreateAttempts-1 {
+			return nil, err
+		}
 	}
 
 	execMode := r.daemon.cfg.DefaultACPExecMode
@@ -397,7 +409,7 @@ func (r *SessionRegistry) CreateSession(ctx context.Context, connID string, req 
 	r.mu.Unlock()
 
 	snapVer, snapJSON := extractPolicySnapshot(sess)
-	_ = r.daemon.store.UpsertSupervisedRun(ctx, SupervisedRun{
+	if err := r.daemon.store.UpsertSupervisedRun(ctx, SupervisedRun{
 		SessionID:               sessionID,
 		SessionDB:               sessionDB,
 		JournalDir:              journalDir,
@@ -411,7 +423,9 @@ func (r *SessionRegistry) CreateSession(ctx context.Context, connID string, req 
 		PolicySnapshotVersion:   snapVer,
 		ActivePolicyJSON:        snapJSON,
 		EphemeralMCPBound:       ephemeralMCP,
-	})
+	}); err != nil {
+		r.daemon.recordPersistError(ctx, "acp", "UpsertSupervisedRun", sessionID, err, nil)
+	}
 	r.daemon.store.RecordEvent(ctx, "acp", "session_created", sessionID, "created ACP session", "", map[string]any{"cwd": cwd, "connId": connID})
 
 	return &connSessionHandle{
@@ -600,7 +614,7 @@ func (r *SessionRegistry) OpenSession(ctx context.Context, connID string, req ac
 		state = run.State
 	}
 	snapVer, snapJSON := extractPolicySnapshot(sess)
-	_ = r.daemon.store.UpsertSupervisedRun(ctx, SupervisedRun{
+	if err := r.daemon.store.UpsertSupervisedRun(ctx, SupervisedRun{
 		SessionID:               id,
 		SessionDB:               path,
 		JournalDir:              journalDir,
@@ -614,7 +628,9 @@ func (r *SessionRegistry) OpenSession(ctx context.Context, connID string, req ac
 		PolicySnapshotVersion:   snapVer,
 		ActivePolicyJSON:        snapJSON,
 		EphemeralMCPBound:       ephemeralMCP,
-	})
+	}); err != nil {
+		r.daemon.recordPersistError(ctx, "acp", "UpsertSupervisedRun", id, err, nil)
+	}
 	return &connSessionHandle{
 		registry: r,
 		entry:    entry,
@@ -758,6 +774,7 @@ func (r *SessionRegistry) Delete(ctx context.Context, connID, sessionID string) 
 		}
 		sessionDB := entry.sessionDB
 		journalDir := entry.journalDir
+		sessionCWD := entry.cwd
 		entry.mu.Unlock()
 
 		if cancel != nil {
@@ -780,6 +797,7 @@ func (r *SessionRegistry) Delete(ctx context.Context, connID, sessionID string) 
 		}
 		unlinkErr := unlinkSessionArtifacts(sessionDB, journalDir)
 		releaseErr := owner.Close()
+		r.removeEmptySessionDir(sessionDB, sessionCWD)
 
 		entry.mu.Lock()
 		entry.closed = true
@@ -791,7 +809,9 @@ func (r *SessionRegistry) Delete(ctx context.Context, connID, sessionID string) 
 		}
 		r.mu.Unlock()
 
-		_ = r.daemon.store.DeleteSupervisedRun(ctx, id)
+		if err := r.daemon.store.DeleteSupervisedRun(ctx, id); err != nil {
+			r.daemon.recordPersistError(ctx, "acp", "DeleteSupervisedRun", id, err, nil)
+		}
 		r.daemon.store.RecordEvent(ctx, "acp", "session_deleted", id, "deleted active session via CloseRetainingOwnership", "", map[string]any{"connId": connID})
 		return errors.Join(closeErr, unlinkErr, releaseErr)
 	}
@@ -802,9 +822,13 @@ func (r *SessionRegistry) Delete(ctx context.Context, connID, sessionID string) 
 	if err != nil {
 		return err
 	}
-	var journalDir string
+	var (
+		journalDir string
+		sessionCWD string
+	)
 	if run, ok, _ := r.daemon.store.GetSupervisedRun(ctx, id); ok {
 		journalDir = run.JournalDir
+		sessionCWD = run.CWD
 	}
 	owner, err := durable.AcquireOwnership(path)
 	if err != nil {
@@ -812,7 +836,10 @@ func (r *SessionRegistry) Delete(ctx context.Context, connID, sessionID string) 
 	}
 	unlinkErr := unlinkSessionArtifacts(path, journalDir)
 	releaseErr := owner.Close()
-	_ = r.daemon.store.DeleteSupervisedRun(ctx, id)
+	r.removeEmptySessionDir(path, sessionCWD)
+	if err := r.daemon.store.DeleteSupervisedRun(ctx, id); err != nil {
+		r.daemon.recordPersistError(ctx, "acp", "DeleteSupervisedRun", id, err, nil)
+	}
 	r.daemon.store.RecordEvent(ctx, "acp", "session_deleted", id, "deleted closed session under OwnerHandle", "", map[string]any{"connId": connID})
 	return errors.Join(unlinkErr, releaseErr)
 }
@@ -836,6 +863,56 @@ func unlinkSessionArtifacts(sessionDB, journalDir string) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// removeEmptySessionDir best-effort removes an empty per-CWD managed session
+// bucket directory after session artifacts and .dura-owner.lock have been
+// unlinked. Explicit SessionDir layouts, external directories, root aliases,
+// symlink buckets, and non-empty directories are never removed.
+func (r *SessionRegistry) removeEmptySessionDir(sessionDB, sessionCWD string) {
+	if strings.TrimSpace(sessionDB) == "" || strings.TrimSpace(r.daemon.cfg.SessionDir) != "" {
+		return
+	}
+	root := strings.TrimSpace(r.sessionsRootDir())
+	if root == "" {
+		return
+	}
+	rootAbs, err := filepath.Abs(root)
+	if err != nil {
+		return
+	}
+	rootReal, err := filepath.EvalSymlinks(rootAbs)
+	if err != nil {
+		return
+	}
+	rootReal = filepath.Clean(rootReal)
+
+	dirAbs, err := filepath.Abs(filepath.Dir(sessionDB))
+	if err != nil {
+		return
+	}
+	dirAbs = filepath.Clean(dirAbs)
+	if dirAbs == "" || dirAbs == "." || dirAbs == string(filepath.Separator) || dirAbs == rootReal {
+		return
+	}
+	// Require dirAbs to be a direct child of the real managed sessions root.
+	parentReal, err := filepath.EvalSymlinks(filepath.Dir(dirAbs))
+	if err != nil || filepath.Clean(parentReal) != rootReal {
+		return
+	}
+	if strings.TrimSpace(sessionCWD) != "" {
+		expectedBucket := SessionDirectory(r.daemon.cfg.HomeDir, sessionCWD)
+		if filepath.Base(dirAbs) != filepath.Base(expectedBucket) {
+			return
+		}
+	}
+	// Reject symlinks explicitly and use rmdir(2) so only an empty real
+	// directory can ever be removed.
+	fi, err := os.Lstat(dirAbs)
+	if err != nil || !fi.IsDir() {
+		return
+	}
+	_ = syscall.Rmdir(dirAbs)
 }
 
 // Cancel allows ONLY the current activeDriverConnID to cancel an active turn.
@@ -1013,8 +1090,8 @@ type connSessionHandle struct {
 	connID   string
 }
 
-func (h *connSessionHandle) ID() string              { return h.entry.sessionID }
-func (h *connSessionHandle) CWD() string             { return h.entry.cwd }
+func (h *connSessionHandle) ID() string                    { return h.entry.sessionID }
+func (h *connSessionHandle) CWD() string                   { return h.entry.cwd }
 func (h *connSessionHandle) Snapshot() acp.SessionSnapshot { return h.entry.session.Snapshot() }
 func (h *connSessionHandle) Messages() []agent.Message     { return h.entry.session.Messages() }
 func (h *connSessionHandle) Subscribe(fn func(agent.Event)) func() {
@@ -1052,7 +1129,9 @@ func (h *connSessionHandle) SetModel(ctx context.Context, modelID string) (acp.S
 	if err != nil {
 		return acp.SessionSnapshot{}, err
 	}
-	_ = h.registry.daemon.store.UpdateModelMirror(ctx, h.entry.sessionID, h.entry.session.Model(), "")
+	if err := h.registry.daemon.store.UpdateModelMirror(ctx, h.entry.sessionID, h.entry.session.Model(), ""); err != nil {
+		h.registry.daemon.recordPersistError(ctx, "acp", "UpdateModelMirror", h.entry.sessionID, err, nil)
+	}
 	return snap, nil
 }
 
@@ -1064,7 +1143,9 @@ func (h *connSessionHandle) SetThinking(ctx context.Context, level string) (acp.
 	if err != nil {
 		return acp.SessionSnapshot{}, err
 	}
-	_ = h.registry.daemon.store.UpdateModelMirror(ctx, h.entry.sessionID, h.entry.session.Model(), level)
+	if err := h.registry.daemon.store.UpdateModelMirror(ctx, h.entry.sessionID, h.entry.session.Model(), level); err != nil {
+		h.registry.daemon.recordPersistError(ctx, "acp", "UpdateModelMirror", h.entry.sessionID, err, map[string]any{"thinkingLevel": level})
+	}
 	return snap, nil
 }
 
@@ -1090,10 +1171,14 @@ func (h *connSessionHandle) SetMode(ctx context.Context, modeID string) (acp.Ses
 		},
 		func(setErr error) {
 			if setErr != nil {
-				_ = store.RollbackModeSwitchPending(context.Background(), sid)
+				if rbErr := store.RollbackModeSwitchPending(context.Background(), sid); rbErr != nil {
+					h.registry.daemon.recordPersistError(context.Background(), "acp", "RollbackModeSwitchPending", sid, rbErr, map[string]any{"mode": prep.Mode})
+				}
 				return
 			}
-			_ = store.CommitModeSwitchPending(context.Background(), sid)
+			if cmErr := store.CommitModeSwitchPending(context.Background(), sid); cmErr != nil {
+				h.registry.daemon.recordPersistError(context.Background(), "acp", "CommitModeSwitchPending", sid, cmErr, map[string]any{"mode": prep.Mode})
+			}
 		},
 	)
 }
@@ -1148,7 +1233,9 @@ func (h *connSessionHandle) Prompt(ctx context.Context, msg agent.Message) error
 	defer stopAbort()
 
 	turnKey := fmt.Sprintf("acp:%s:%d", h.entry.sessionID, h.registry.turnSeq.Add(1))
-	_ = h.registry.daemon.store.MarkTurnActive(context.Background(), h.entry.sessionID, turnKey, turnKey, ephMCP)
+	if err := h.registry.daemon.store.MarkTurnActive(context.Background(), h.entry.sessionID, turnKey, turnKey, ephMCP); err != nil {
+		h.registry.daemon.recordPersistError(context.Background(), "acp", "MarkTurnActive", h.entry.sessionID, err, map[string]any{"turnKey": turnKey})
+	}
 
 	promptErr := sess.PromptMessageWithKey(driveCtx, turnKey, msg)
 	h.registry.daemon.handleTurnResult(context.Background(), h.entry.sessionID, turnKey, promptErr)

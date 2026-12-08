@@ -142,7 +142,7 @@ func ConnectEndpoint(ctx context.Context, home, name string, profile EndpointPro
 	if err != nil {
 		return 0, err
 	}
-	defer lock.Close()
+	defer func() { _ = lock.Close() }()
 	fields, profiles, err := readPersonalModels(home)
 	if err != nil {
 		return 0, err
@@ -186,7 +186,7 @@ func lockEndpointConfig(home string) (*os.File, error) {
 		}
 	}
 	if err != nil {
-		lock.Close()
+		_ = lock.Close()
 		return nil, err
 	}
 	return lock, nil
@@ -257,7 +257,7 @@ func fetchEndpointModels(ctx context.Context, name string, profile EndpointProfi
 		}
 		return nil, errors.New("fetch model catalog: HTTP request failed")
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("model catalog returned HTTP %d", resp.StatusCode)
 	}
@@ -374,7 +374,7 @@ func writeEndpointJSON(ctx context.Context, path string, value any) error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(file.Name())
+	defer func() { _ = os.Remove(file.Name()) }()
 	encoder := json.NewEncoder(file)
 	encoder.SetIndent("", "  ")
 	err = encoder.Encode(value)

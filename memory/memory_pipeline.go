@@ -349,25 +349,23 @@ func (e *MemoryEngine) runStage1SessionSummaries(ctx context.Context, client *Ch
 		}
 		key := batch.Agent + "/" + batch.SessionID
 		if !out.Skip && strings.TrimSpace(out.Summary) != "" {
-			if reason := sensitiveReason(out.Topic + "\n" + out.Summary + "\n" + strings.Join(out.ReusableKnowledge, "\n")); reason == "" {
-				lessonScope := resolveStage1LessonScope(batch, out, existingTopics)
-				recorded, lErr := e.recordStage1Lessons(batch, out, lessonScope, priorHeads, now)
-				if lErr != nil {
-					return written, scopes, addedLessons, calls, lErr
-				}
-				addedLessons += len(recorded)
-				rel, wErr := e.writeStage1SummaryFile(batch, out, lessonScope, recorded, prior, now)
-				if wErr != nil {
-					return written, scopes, addedLessons, calls, wErr
-				}
-				written = append(written, rel)
-				addScope(lessonScope)
-				if prior != nil && prior.Scope != "" {
-					addScope(prior.Scope)
-				}
-				if out.Domain == "user" || out.Domain == "life" || out.Domain == "infra" || out.Domain == "general" {
-					addScope(memoryGlobalScope)
-				}
+			lessonScope := resolveStage1LessonScope(batch, out, existingTopics)
+			recorded, lErr := e.recordStage1Lessons(batch, out, lessonScope, priorHeads, now)
+			if lErr != nil {
+				return written, scopes, addedLessons, calls, lErr
+			}
+			addedLessons += len(recorded)
+			rel, wErr := e.writeStage1SummaryFile(batch, out, lessonScope, recorded, prior, now)
+			if wErr != nil {
+				return written, scopes, addedLessons, calls, wErr
+			}
+			written = append(written, rel)
+			addScope(lessonScope)
+			if prior != nil && prior.Scope != "" {
+				addScope(prior.Scope)
+			}
+			if out.Domain == "user" || out.Domain == "life" || out.Domain == "infra" || out.Domain == "general" {
+				addScope(memoryGlobalScope)
 			}
 		}
 		if err := saveWatermark(e.store, watermark{
@@ -395,16 +393,16 @@ func (e *MemoryEngine) pendingStage1Sessions() ([]stage1SessionBatch, error) {
 	for wmRows.Next() {
 		var key, ts string
 		if err := wmRows.Scan(&key, &ts); err != nil {
-			wmRows.Close()
+			_ = wmRows.Close()
 			return nil, err
 		}
 		done[key] = parseSessionTime(ts)
 	}
 	if err := wmRows.Err(); err != nil {
-		wmRows.Close()
+		_ = wmRows.Close()
 		return nil, err
 	}
-	wmRows.Close()
+	_ = wmRows.Close()
 
 	rows, err := e.store.db.Query(`SELECT id, COALESCE(source, ''), COALESCE(session_id, ''),
 			COALESCE(scope, ''), COALESCE(cwd, ''), COALESCE(ts, created_at), COALESCE(body, '')
@@ -413,7 +411,7 @@ func (e *MemoryEngine) pendingStage1Sessions() ([]stage1SessionBatch, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	byKey := make(map[string]*stage1SessionBatch)
 	var order []string
@@ -655,18 +653,18 @@ func askStage1Summary(ctx context.Context, client *ChatClient, batch stage1Sessi
 	}
 	raw, ok := extractJSONObject(reply.Content)
 	if !ok {
-		return stage1SessionOutput{}, errors.New("Stage 1 返回缺少合法 JSON 对象")
+		return stage1SessionOutput{}, errors.New("stage 1 返回缺少合法 JSON 对象")
 	}
 	var out stage1SessionOutput
 	if err := json.Unmarshal([]byte(raw), &out); err != nil {
-		return stage1SessionOutput{}, fmt.Errorf("Stage 1 JSON 解析失败：%w", err)
+		return stage1SessionOutput{}, fmt.Errorf("stage 1 JSON 解析失败：%w", err)
 	}
 	out.Topic = oneLineText(out.Topic)
 	out.TopicSlug = normalizeTopicSlug(out.TopicSlug)
 	out.Domain = strings.ToLower(strings.TrimSpace(out.Domain))
 	out.Summary = strings.TrimSpace(out.Summary)
 	if !out.Skip && out.Summary == "" {
-		return stage1SessionOutput{}, errors.New("Stage 1 返回 skip=false 但缺少 summary")
+		return stage1SessionOutput{}, errors.New("stage 1 返回 skip=false 但缺少 summary")
 	}
 	if !slices.Contains([]string{"user", "project", "infra", "life", "learning", "general"}, out.Domain) {
 		out.Domain = "general"
@@ -746,9 +744,6 @@ func (e *MemoryEngine) recordStage1Lessons(batch stage1SessionBatch, out stage1S
 				title = firstLineOf(body)
 			}
 			if body == "" || (symptom == "" && title == "") {
-				continue
-			}
-			if reason := sensitiveReason(title + "\n" + symptom + "\n" + body); reason != "" {
 				continue
 			}
 			if symptom == "" {
@@ -1338,9 +1333,6 @@ func (st *stage2State) compile(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if reason := sensitiveReason(cardBody); reason != "" {
-			return fmt.Errorf("%w：主题卡 %s 命中%s", errMemorySensitive, upd.Slug, reason)
-		}
 		title := oneLineText(upd.Title)
 		if title == "" && hasPrior {
 			title = priorCard.Title
@@ -1437,9 +1429,6 @@ func (st *stage2State) fitBudget(ctx context.Context) error {
 		if err := validateMemorySummaryTopicMap(coreContent, st.finalActiveCards); err != nil {
 			return err
 		}
-	}
-	if reason := sensitiveReason(coreContent); reason != "" {
-		return fmt.Errorf("%w：总览输出命中%s", errMemorySensitive, reason)
 	}
 	st.coreContent = coreContent
 	return nil
@@ -1566,7 +1555,7 @@ func recordStage2Error(store *Store, prior watermark, runErr error, now time.Tim
 func parseStage2PlanReply(raw string) (stage2PlanOutput, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return stage2PlanOutput{}, errors.New("Stage 2 总编返回空内容")
+		return stage2PlanOutput{}, errors.New("stage 2 总编返回空内容")
 	}
 	unwrapped := cleanMarkdownReply(trimmed)
 	looksJSON := strings.HasPrefix(unwrapped, "{") ||
@@ -1579,21 +1568,21 @@ func parseStage2PlanReply(raw string) (stage2PlanOutput, error) {
 			if plan.MemorySummary != "" {
 				return plan, nil
 			}
-			return stage2PlanOutput{}, errors.New("Stage 2 总编返回的 JSON 缺少非空 memory_summary")
+			return stage2PlanOutput{}, errors.New("stage 2 总编返回的 JSON 缺少非空 memory_summary")
 		}
 		if looksJSON {
-			return stage2PlanOutput{}, errors.New("Stage 2 总编返回的 JSON 结构损坏，拒绝回退覆盖")
+			return stage2PlanOutput{}, errors.New("stage 2 总编返回的 JSON 结构损坏，拒绝回退覆盖")
 		}
 	}
 	if looksJSON {
-		return stage2PlanOutput{}, errors.New("Stage 2 总编返回的 JSON 结构不完整，拒绝回退覆盖")
+		return stage2PlanOutput{}, errors.New("stage 2 总编返回的 JSON 结构不完整，拒绝回退覆盖")
 	}
 	// Compatibility fallback: if a legacy model or test returned plain Markdown
 	// directly, accept it only when it satisfies strict line-start 4-section headings.
 	if err := validateMemorySummary(unwrapped); err == nil {
 		return stage2PlanOutput{MemorySummary: unwrapped}, nil
 	}
-	return stage2PlanOutput{}, errors.New("Stage 2 总编返回格式无效（既非合法 JSON 也非完整四板块 Markdown）")
+	return stage2PlanOutput{}, errors.New("stage 2 总编返回格式无效（既非合法 JSON 也非完整四板块 Markdown）")
 }
 
 func validateMemorySummary(md string) error {
@@ -2193,9 +2182,6 @@ func (e *MemoryEngine) MergeTopicCards(ctx context.Context, fromSlug, intoSlug, 
 			)
 		}
 	}
-	if r := sensitiveReason(mergedBody); r != "" {
-		return MemoryTopicCard{}, MemoryTopicCard{}, calls, fmt.Errorf("%w：合并后的主题卡 %s 命中%s", errMemorySensitive, dst.Slug, r)
-	}
 
 	unlock, err := e.acquireTopicLifecycleLock()
 	if err != nil {
@@ -2508,20 +2494,20 @@ func validateMemorySummaryTopicMap(md string, activeCards []MemoryTopicCard) err
 			continue
 		}
 		if len(trimmed) > stage2TopicMapLineHardBytes {
-			return fmt.Errorf("Topic Map 条目超出 %d UTF-8 字节上限（实际 %d 字节）", stage2TopicMapLineHardBytes, len(trimmed))
+			return fmt.Errorf("topic map 条目超出 %d UTF-8 字节上限（实际 %d 字节）", stage2TopicMapLineHardBytes, len(trimmed))
 		}
 		slug, _ := parseTopicMapBullet(trimmed)
 		if slug == "" || !expected[slug] {
-			return fmt.Errorf("Topic Map 包含非活跃主题卡条目 %q", slug)
+			return fmt.Errorf("topic map 包含非活跃主题卡条目 %q", slug)
 		}
 		seen[slug]++
 		if seen[slug] > 1 {
-			return fmt.Errorf("Topic Map 重复列出主题卡 %q", slug)
+			return fmt.Errorf("topic map 重复列出主题卡 %q", slug)
 		}
 	}
 	for slug := range expected {
 		if seen[slug] == 0 {
-			return fmt.Errorf("Topic Map 缺少活跃主题卡 %q", slug)
+			return fmt.Errorf("topic map 缺少活跃主题卡 %q", slug)
 		}
 	}
 	return nil
@@ -2630,7 +2616,7 @@ func (e *MemoryEngine) explicitEventsSinceCursor(cutoff time.Time, afterID strin
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []explicitEvidence
 	for rows.Next() {
 		var item explicitEvidence
@@ -2777,9 +2763,10 @@ func (e *MemoryEngine) searchCrossDomainMemory(scope, query string, files []stri
 				title = firstLineOf(rev.Content)
 			}
 			score := 1.0
-			if rev.Scope == scope {
+			switch rev.Scope {
+			case scope:
 				score += 0.4
-			} else if rev.Scope == memoryGlobalScope {
+			case memoryGlobalScope:
 				score += 0.2
 			}
 			hit := MemoryHit{

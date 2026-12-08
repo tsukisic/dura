@@ -317,7 +317,7 @@ func TestPhaseCanDeferProgressButPersistsTransition(t *testing.T) {
 					}
 					doc, err := r.Snapshot(ctx, progressDocument)
 					if err != nil || !doc.Deferred {
-						return fmt.Errorf("phase progress %+v: %v", doc, err)
+						return fmt.Errorf("phase progress %+v: %w", doc, err)
 					}
 					return task.CommitWithOptions(ctx, opts, func(tx *durable.Tx) error {
 						progress, err := tx.Document(progressDocument)

@@ -125,10 +125,6 @@ func (m *modeRuntime) resetJournal() {
 	m.journal = nil
 }
 
-func (m *modeRuntime) close() error {
-	return m.closeWithDrain(nil)
-}
-
 func (m *modeRuntime) closeWithDrain(drained <-chan struct{}) error {
 	if m == nil {
 		return nil
@@ -359,7 +355,7 @@ func (h *toolHost) buildCandidateHookAdapter(res *resources.Resources) (*hooks.C
 func (h *toolHost) publishHooks(adapter *hooks.CommandAdapter, diags []hooks.Diagnostic) {
 	if h.stderr != nil {
 		for _, d := range diags {
-			fmt.Fprintln(h.stderr, d.Error())
+			_, _ = fmt.Fprintln(h.stderr, d.Error())
 		}
 	}
 	if h.runtime != nil {
@@ -427,7 +423,7 @@ func (h *toolHost) discoverMCPManager(ctx context.Context, res *resources.Resour
 					})
 					if probeErr != nil {
 						if h.options.verbose {
-							fmt.Fprintf(h.stderr, "mcp probe (%s): %v\n", model.BaseURL, probeErr)
+							_, _ = fmt.Fprintf(h.stderr, "mcp probe (%s): %v\n", model.BaseURL, probeErr)
 						}
 					} else if c != nil {
 						if err := mgr.AttachClient("same-origin", c, tools); err != nil {
@@ -441,7 +437,7 @@ func (h *toolHost) discoverMCPManager(ctx context.Context, res *resources.Resour
 
 	if h.stderr != nil {
 		for _, d := range mgr.Diagnostics() {
-			fmt.Fprintln(h.stderr, d.Error())
+			_, _ = fmt.Fprintln(h.stderr, d.Error())
 		}
 	}
 	return mgr, nil
@@ -461,13 +457,11 @@ func hasConfiguredEndpoint(configs map[string]mcpclient.Config, endpoint string)
 }
 
 func (h *toolHost) modeSystemPrompt(res *resources.Resources, tools []agent.Tool) string {
-	prompt := res.SystemPromptWithReader(defaultCodingPrompt(tools), skillReader(tools))
-	if h.runtime != nil && h.runtime.mcpManager != nil {
-		if instr := strings.TrimSpace(h.runtime.mcpManager.Instructions()); instr != "" {
-			prompt += "\n\n<mcp_instructions>\n" + instr + "\n</mcp_instructions>"
-		}
+	var mcpMgr *mcpclient.Manager
+	if h.runtime != nil {
+		mcpMgr = h.runtime.mcpManager
 	}
-	return prompt
+	return toolruntime.AssembleSystemPrompt(res, tools, mcpMgr)
 }
 
 func (h *toolHost) sessionProtectedPaths() []string {
@@ -552,9 +546,9 @@ func (h *toolHost) buildCandidatePolicyTools(ctx context.Context, res *resources
 		eff.ToolFilter.NoTools = true
 	}
 	var (
-		mcpTools  []agent.Tool
-		treeMgr   *orchestrate.TreeManager
-		subagents bool
+		mcpTools    []agent.Tool
+		treeMgr     *orchestrate.TreeManager
+		subagents   bool
 		fallbackImg = resolveSetting(h.options.sandboxImage, res, "sandboxImage")
 	)
 	if h.runtime != nil {
@@ -829,7 +823,7 @@ func (h *toolHost) traceCommand(args string) (string, error) {
 		if traceID == "" {
 			return "no active trace_id and no --trace-file configured", nil
 		}
-		out.WriteString("(no --trace-file configured; use this trace_id to query gateway /admin/traces/" + traceID + ")")
+		out.WriteString("(no --trace-file configured; use this trace_id to query CapGate /admin/traces/" + traceID + ")")
 		return out.String(), nil
 	}
 	events, err := trace.ReadFile(tracePath, trace.Filter{TraceID: traceID})
@@ -859,16 +853,4 @@ func stringSetting(res *resources.Resources, key string) string {
 		return strings.TrimSpace(s)
 	}
 	return ""
-}
-
-func boolSetting(res *resources.Resources, key string) bool {
-	if res == nil || res.Settings == nil {
-		return false
-	}
-	raw, ok := res.Settings[key]
-	if !ok {
-		return false
-	}
-	var b bool
-	return json.Unmarshal(raw, &b) == nil && b
 }

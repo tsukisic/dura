@@ -389,11 +389,11 @@ func TestBeforePromptRoutesAllQueueAllEntriesInOrder(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "queueall-hooks.sqlite")
 
 	var (
-		mu             sync.Mutex
-		routedPrompts  []string
-		secondReqSys   string
-		toolEntered    = make(chan struct{})
-		releaseTool    = make(chan struct{})
+		mu            sync.Mutex
+		routedPrompts []string
+		secondReqSys  string
+		toolEntered   = make(chan struct{})
+		releaseTool   = make(chan struct{})
 	)
 	waitTool := rfSimpleTool{
 		name: "hold",

@@ -60,7 +60,7 @@ func (r revisionRepo) queryRevisions(query string, args ...any) ([]MemoryRevisio
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []MemoryRevision
 	for rows.Next() {
 		rev, err := scanRevision(rows)
@@ -196,7 +196,7 @@ func (r revisionRepo) queryAnchors(query string, args ...any) ([]MemoryAnchor, e
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []MemoryAnchor
 	for rows.Next() {
 		anchor, err := scanAnchor(rows)

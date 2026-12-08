@@ -724,7 +724,7 @@ func SameOriginEndpoint(baseURL string) (string, error) {
 func ProbeSameOrigin(ctx context.Context, baseURL string, cfg Config) (*Client, []agent.Tool, error) {
 	endpoint, err := SameOriginEndpoint(baseURL)
 	if err != nil {
-		return nil, nil, nil
+		return nil, nil, nil //nolint:nilerr // ProbeSameOrigin treats non-derivable base URLs as absent MCP
 	}
 	cfg.Endpoint = endpoint
 	if cfg.HTTPClient == nil {
@@ -732,7 +732,7 @@ func ProbeSameOrigin(ctx context.Context, baseURL string, cfg Config) (*Client, 
 	}
 	c, err := New(cfg)
 	if err != nil {
-		return nil, nil, nil
+		return nil, nil, nil //nolint:nilerr // ProbeSameOrigin treats invalid derived endpoint config as absent MCP
 	}
 	if err := c.Initialize(ctx); err != nil {
 		var statusErr *httpStatusError

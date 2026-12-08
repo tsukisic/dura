@@ -182,6 +182,9 @@ func readFakeDockerCalls(t *testing.T, stateDir string) [][]string {
 }
 
 func TestDockerSandboxScenarioAAndFullLifecycle(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping slow subprocess/e2e test in -short mode")
+	}
 	ctx := context.Background()
 	root := t.TempDir()
 	canonRoot, err := filepath.EvalSymlinks(root)
@@ -385,6 +388,9 @@ func TestDockerSandboxScenarioAAndFullLifecycle(t *testing.T) {
 }
 
 func TestDockerInFlightOrphanCleanupProtection(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping slow subprocess/e2e test in -short mode")
+	}
 	ctx := context.Background()
 	root := t.TempDir()
 	canonRoot, err := filepath.EvalSymlinks(root)

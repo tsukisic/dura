@@ -53,7 +53,7 @@ func (m *model) userMessage(draft string) (agent.Message, error) {
 				var err error
 				path, err = strconv.Unquote(path)
 				if err != nil || path == "" {
-					return fmt.Errorf("Use @path or @\"path with spaces\"")
+					return fmt.Errorf("use @path or @\"path with spaces\"")
 				}
 			}
 			block, err := loader.LoadAttachment(path)

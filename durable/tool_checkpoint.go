@@ -79,7 +79,7 @@ func (t *TaskContext) writeSuccessfulTool(write func(*Tx, string) error) error {
 		return ErrPhaseEnded
 	}
 	return t.runtime.Transaction(t.shutdown, func(tx *Tx) error {
-		if cause := context.Cause(t.ctx); cause != nil && cause != ErrTaskCanceled {
+		if cause := context.Cause(t.ctx); cause != nil && !errors.Is(cause, ErrTaskCanceled) {
 			return cause
 		}
 		var status TaskStatus

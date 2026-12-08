@@ -165,7 +165,7 @@ func (s *Server) Serve(ctx context.Context) error {
 				if errors.Is(res.err, io.EOF) {
 					return nil
 				}
-				fmt.Fprintf(s.stderr, "acp read error: %v\n", res.err)
+				_, _ = fmt.Fprintf(s.stderr, "acp read error: %v\n", res.err)
 				return res.err
 			}
 			s.handleFrame(serveCtx, res.line)
@@ -189,12 +189,12 @@ func (s *Server) shutdownAll() {
 		}
 		if hasPreMutation {
 			if err := ctrl.CloseSessionForConn(context.Background(), ms.handle.ID()); err != nil {
-				fmt.Fprintf(s.stderr, "acp close session %s: %v\n", ms.handle.ID(), err)
+				_, _ = fmt.Fprintf(s.stderr, "acp close session %s: %v\n", ms.handle.ID(), err)
 			}
 			continue
 		}
 		if err := ms.handle.Close(); err != nil {
-			fmt.Fprintf(s.stderr, "acp close session %s: %v\n", ms.handle.ID(), err)
+			_, _ = fmt.Fprintf(s.stderr, "acp close session %s: %v\n", ms.handle.ID(), err)
 		}
 	}
 }
@@ -344,11 +344,7 @@ func (s *Server) handleNewSession(ctx context.Context, params json.RawMessage) (
 	if strings.TrimSpace(p.CWD) == "" {
 		return NewSessionResult{}, &RPCError{Code: ErrCodeInvalidParams, Message: "cwd is required"}
 	}
-	handle, err := s.backend.CreateSession(ctx, CreateSessionRequest{
-		CWD:                   p.CWD,
-		AdditionalDirectories: p.AdditionalDirectories,
-		MCPServers:            p.MCPServers,
-	})
+	handle, err := s.backend.CreateSession(ctx, CreateSessionRequest(p))
 	if err != nil {
 		return NewSessionResult{}, &RPCError{Code: ErrCodeInternalError, Message: err.Error()}
 	}
@@ -367,12 +363,7 @@ func (s *Server) handleLoadSession(ctx context.Context, params json.RawMessage) 
 	if err := json.Unmarshal(params, &p); err != nil {
 		return LoadSessionResult{}, &RPCError{Code: ErrCodeInvalidParams, Message: "invalid session/load params: " + err.Error()}
 	}
-	handle, rpcErr := s.openOrReuseSession(ctx, OpenSessionRequest{
-		SessionID:             p.SessionID,
-		CWD:                   p.CWD,
-		AdditionalDirectories: p.AdditionalDirectories,
-		MCPServers:            p.MCPServers,
-	})
+	handle, rpcErr := s.openOrReuseSession(ctx, OpenSessionRequest(p))
 	if rpcErr != nil {
 		return LoadSessionResult{}, rpcErr
 	}
@@ -390,12 +381,7 @@ func (s *Server) handleResumeSession(ctx context.Context, params json.RawMessage
 	if err := json.Unmarshal(params, &p); err != nil {
 		return ResumeSessionResult{}, &RPCError{Code: ErrCodeInvalidParams, Message: "invalid session/resume params: " + err.Error()}
 	}
-	handle, rpcErr := s.openOrReuseSession(ctx, OpenSessionRequest{
-		SessionID:             p.SessionID,
-		CWD:                   p.CWD,
-		AdditionalDirectories: p.AdditionalDirectories,
-		MCPServers:            p.MCPServers,
-	})
+	handle, rpcErr := s.openOrReuseSession(ctx, OpenSessionRequest(p))
 	if rpcErr != nil {
 		return ResumeSessionResult{}, rpcErr
 	}

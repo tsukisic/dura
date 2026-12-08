@@ -381,7 +381,7 @@ func (tx *Tx) ActiveToolSnapshots() ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var refs []string
 	for rows.Next() {
 		var ref string
@@ -391,6 +391,33 @@ func (tx *Tx) ActiveToolSnapshots() ([]string, error) {
 		refs = append(refs, ref)
 	}
 	return refs, rows.Err()
+}
+
+// ActiveToolIntents returns all unsettled ReplayContained tool intents that hold
+// a non-empty snapshot_ref.
+func (tx *Tx) ActiveToolIntents() ([]ToolIntent, error) {
+	if err := tx.check(); err != nil {
+		return nil, err
+	}
+	rows, err := tx.query(`SELECT task_id, key, intent_id, name, arguments, replay, snapshot_ref
+		FROM tools WHERE status = 'intent' AND snapshot_ref != ''`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var intents []ToolIntent
+	for rows.Next() {
+		var (
+			intent ToolIntent
+			args   []byte
+		)
+		if err := rows.Scan(&intent.TaskID, &intent.Key, &intent.ID, &intent.Name, &args, &intent.Replay, &intent.SnapshotRef); err != nil {
+			return nil, err
+		}
+		intent.Arguments = bytes.Clone(args)
+		intents = append(intents, intent)
+	}
+	return intents, rows.Err()
 }
 
 const unknownEffectOutcome = "external outcome unknown after interrupted execution"

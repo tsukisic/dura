@@ -10,6 +10,7 @@ import (
 )
 
 func TestLoadHooksConfigProjectTrustGate(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	home := t.TempDir()
 	projectDir := t.TempDir()
 

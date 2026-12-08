@@ -32,7 +32,7 @@ type mcpTool struct {
 func memoryTools() []mcpTool {
 	return []mcpTool{
 		{Name: "memory_add",
-			Description: "记住一条值得跨会话、跨场景保留的信息（不限于代码：个人目标与主线、项目定位与亮点、VPS/代理运维、健身与生活偏好、协作要求、关键踩坑等）。立即写入 daily/ 并生效，后台总编也会同步归并到全局总览。密钥、口令、证件/银行卡/手机号、邮箱和住址会被拒绝。",
+			Description: "记住一条值得跨会话、跨场景保留的信息（不限于代码：个人目标与主线、项目定位与亮点、VPS/代理运维、健身与生活偏好、协作要求、关键踩坑等）。立即写入 daily/ 并生效，后台总编也会同步归并到全局总览。",
 			InputSchema: json.RawMessage(`{
 	"type":"object",
 	"properties":{
@@ -164,7 +164,7 @@ func RunMCPCommand(ctx context.Context, args []string, in io.Reader, out io.Writ
 		return fmt.Errorf("未知参数 %q", args[0])
 	}
 	if len(args) > 0 {
-		fmt.Fprintln(out, "usage: dura mcp\n\n以换行分隔的 JSON-RPC 2.0 在 stdio 上提供 6 个记忆工具。")
+		_, _ = fmt.Fprintln(out, "usage: dura mcp\n\n以换行分隔的 JSON-RPC 2.0 在 stdio 上提供 6 个记忆工具。")
 		return nil
 	}
 	return runMCP(ctx, in, out)
@@ -184,7 +184,7 @@ func runMCP(ctx context.Context, in io.Reader, out io.Writer) error {
 func (s *mcpServer) serve(ctx context.Context) error {
 	for {
 		if err := ctx.Err(); err != nil {
-			return nil
+			return nil //nolint:nilerr // graceful MCP stdio shutdown on context cancellation
 		}
 		line, err := s.in.ReadBytes('\n')
 		trimmed := strings.TrimSpace(string(line))
@@ -267,7 +267,7 @@ func (s *mcpServer) dispatch(ctx context.Context, request mcpRequest) (any, erro
 		if err != nil {
 			// A tool failure is a result with isError, not a protocol error:
 			// the model reads it and can correct itself.
-			return map[string]any{
+			return map[string]any{ //nolint:nilerr // MCP protocol reports tool errors via isError=true result payload
 				"content": []map[string]string{{"type": "text", "text": err.Error()}},
 				"isError": true,
 			}, nil

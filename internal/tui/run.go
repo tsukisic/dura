@@ -1,4 +1,4 @@
-// Package tui runs the GoPi terminal frontend against an SDK conversation.
+// Package tui runs the Dura terminal frontend against an SDK conversation.
 package tui
 
 import (

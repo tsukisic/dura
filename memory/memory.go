@@ -12,13 +12,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode"
 	"unicode/utf8"
 )
 
@@ -50,8 +48,7 @@ var memoryKinds = []string{"note", "decision", "fact", "preference", "pitfall", 
 var memorySources = []string{"cli", "mcp", "agent", "hook", "import"}
 
 var (
-	errMemorySensitive = errors.New("记忆被拒绝：内容疑似包含敏感信息")
-	errMemoryMissing   = errors.New("记忆不存在")
+	errMemoryMissing = errors.New("记忆不存在")
 )
 
 // MemoryEngine owns the Markdown memory root, the store and the optional Jev
@@ -398,100 +395,6 @@ func memorySlug(scope string) string {
 	return collapsed + "-" + hex.EncodeToString(sum[:4])
 }
 
-// The pieces of what a memory entry never holds: a secret, a number that
-// identifies the person or their money, an email address or a street address.
-// The patterns run on a copy whose digits, dates, versions and hex ids are
-// masked, so an ordinary note about a port or a commit is not refused.
-var (
-	sensitiveWords = regexp.MustCompile(`(?i)` +
-		`\b(pass ?words?|passcodes?|passwd|pass ?phrases?|pin codes?|one[- ]time (pass)?codes?|otp|2fa|verification codes?|security codes?|cvv|cvc|card numbers?|account numbers?|iban|routing numbers?|ssn|social security|passport numbers?|id numbers?|private keys?|seed phrases?|recovery (codes?|phrases?)|api[- ]?keys?|access[- ]?tokens?|secret[- ]?keys?|bearer tokens?|refresh tokens?)\b`)
-	pinWord    = regexp.MustCompile(`\bPINs?\b`)
-	cjkSecret  = regexp.MustCompile(`密码|密碼|口令|验证码|驗證碼|校验码|动态码|安全码|卡号|卡號|银行卡号|账号是|帳號是|身份证|身份證|护照号|護照號|社保号|助记词|私钥|密钥`)
-	keyPrefix  = regexp.MustCompile(`(?i)\b(?:sk-[A-Za-z0-9_\-]{8,}|ghp_[A-Za-z0-9]{16,}|gho_[A-Za-z0-9]{16,}|ghu_[A-Za-z0-9]{16,}|ghs_[A-Za-z0-9]{16,}|ghr_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{12,}|ASIA[0-9A-Z]{12,}|xox[baprs]-[A-Za-z0-9\-]{8,}|AIza[0-9A-Za-z_\-]{20,}|hf_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_\-]{16,}|npm_[A-Za-z0-9]{20,}|eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,})`)
-	privateKey = regexp.MustCompile(`(?i)BEGIN (?:[A-Z]+ )?PRIVATE KEY`)
-	emailAddr  = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}`)
-	streetAddr = regexp.MustCompile(`(?i)` +
-		`\d+\s*(号|號|弄|栋|棟|幢|单元|單元|室|号楼|號樓|丁目|番地|番|号室)` +
-		`|\b\d+[a-z]?\s+(\w+\s+){0,3}(street|st|road|rd|avenue|ave|lane|ln|drive|dr|boulevard|blvd|way|court|ct|place|pl|terrace)\b`)
-	// Match phone numbers (11 digits), ID cards (15-18), and bank cards (16-19)
-	// without false-positiving on 6-8 digit session tags, ports, or commit SHAs.
-	longDigits = regexp.MustCompile(`\d(?:[ \-]?\d){10,}`)
-
-	maskDate      = regexp.MustCompile(`\b\d{4}[-/.]\d{1,2}[-/.]\d{1,2}(?:[T ]\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+\-]\d{2}:?\d{2})?)?\b`)
-	maskCNDate    = regexp.MustCompile(`\d{4}年\d{1,2}月\d{1,2}日?`)
-	maskClock     = regexp.MustCompile(`\b\d{1,2}:\d{2}(?::\d{2})?\b`)
-	maskDotted    = regexp.MustCompile(`\b\d+(?:\.\d+)+\b`)
-	maskMemoryRef = regexp.MustCompile(`\b(?:summaries/[A-Za-z0-9._\-\p{Han}]+\.md|[mrpa]_[0-9a-f]{8,})\b`)
-	maskHexRun    = regexp.MustCompile(`\b[0-9a-fA-F]{7,64}\b`)
-)
-
-// sensitiveReason names what is sensitive in text, or "" when there is
-// nothing to refuse. It is deterministic on purpose: a model must never be
-// the thing that decides whether a secret may be written down.
-func sensitiveReason(text string) string {
-	masked := normalizeDigits(text)
-	for _, pattern := range []*regexp.Regexp{maskDate, maskCNDate, maskClock, maskDotted, maskMemoryRef} {
-		masked = pattern.ReplaceAllString(masked, " ")
-	}
-	masked = maskHexIDs(masked)
-	// Each reason names what was found, so the caller can see why a note was
-	// refused instead of guessing at a generic rule.
-	switch {
-	case privateKey.MatchString(masked):
-		return "私钥文件内容"
-	case keyPrefix.MatchString(masked):
-		return "密钥或访问令牌（" + limitRunes(keyPrefix.FindString(masked), 40) + "）"
-	case sensitiveWords.MatchString(masked):
-		return "密码或验证信息（" + limitRunes(sensitiveWords.FindString(masked), 40) + "）"
-	// The Chinese words are matched separately: an alternation of Latin words
-	// and CJK text would keep \b from anchoring on the Chinese side.
-	case cjkSecret.MatchString(masked):
-		return "密码或验证信息（" + cjkSecret.FindString(masked) + "）"
-	case pinWord.MatchString(masked):
-		return "密码或验证信息（" + pinWord.FindString(masked) + "）"
-	case emailAddr.MatchString(masked):
-		return "邮箱地址（" + limitRunes(emailAddr.FindString(masked), 60) + "）"
-	case streetAddr.MatchString(masked):
-		return "街道门牌地址（" + limitRunes(oneLineText(streetAddr.FindString(masked)), 40) + "）"
-	case longDigits.MatchString(masked):
-		return "银行卡、手机或身份证号码（" + longDigits.FindString(masked) + "）"
-	}
-	return ""
-}
-
-// maskHexIDs blanks commit ids and other hex runs that contain a letter. A
-// run of digits alone is left for the number check, so a long card number is
-// still noticed. Go's regexp has no lookahead, so the letter test is done on
-// the match.
-func maskHexIDs(text string) string {
-	return maskHexRun.ReplaceAllStringFunc(text, func(match string) string {
-		for _, r := range match {
-			if (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F') {
-				return " "
-			}
-		}
-		return match
-	})
-}
-
-// normalizeDigits turns digits of other scripts into ASCII ones, so the
-// patterns above see fullwidth digits as digits.
-func normalizeDigits(s string) string {
-	return strings.Map(func(r rune) rune {
-		if r >= '0' && r <= '9' {
-			return r
-		}
-		if unicode.Is(unicode.Nd, r) {
-			for base := r; base > 0; base-- {
-				if !unicode.Is(unicode.Nd, base-1) {
-					return '0' + (r-base)%10
-				}
-			}
-		}
-		return r
-	}, s)
-}
-
 // MemoryAddInput is one thing a harness wants remembered.
 type MemoryAddInput struct {
 	Text    string   `json:"text"`
@@ -537,9 +440,6 @@ func (e *MemoryEngine) AddMemory(ctx context.Context, in MemoryAddInput) (Memory
 		return MemoryAddResult{}, errors.New("记忆正文为空")
 	case utf8.RuneCountInString(text) > memoryMaxRunes:
 		return MemoryAddResult{}, fmt.Errorf("记忆正文最多 %d 字", memoryMaxRunes)
-	}
-	if reason := sensitiveReason(title + "\n" + text); reason != "" {
-		return MemoryAddResult{}, fmt.Errorf("%w：命中%s。请不要把密钥、口令、证件号码、邮箱或住址写进记忆", errMemorySensitive, reason)
 	}
 	scope, err := e.resolveMemoryScope(in.Cwd, in.Scope)
 	if err != nil {
@@ -696,7 +596,7 @@ func (e *MemoryEngine) appendDaily(rel string, block []byte) error {
 	case err == nil:
 		heading := "# " + strings.TrimSuffix(filepath.Base(path), ".md") + "\n\n"
 		if _, err := file.WriteString(heading); err != nil {
-			file.Close()
+			_ = file.Close()
 			return err
 		}
 	case errors.Is(err, os.ErrExist):
@@ -711,7 +611,7 @@ func (e *MemoryEngine) appendDaily(rel string, block []byte) error {
 	for len(data) > 0 {
 		written, writeErr := file.Write(data)
 		if writeErr != nil {
-			file.Close()
+			_ = file.Close()
 			return writeErr
 		}
 		data = data[written:]

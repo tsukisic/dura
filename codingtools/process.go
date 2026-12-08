@@ -27,14 +27,14 @@ func runProcess(ctx context.Context, cmd *exec.Cmd, consume func(io.Reader) erro
 	if err != nil {
 		return processResult{}, err
 	}
-	defer reader.Close()
+	defer func() { _ = reader.Close() }()
 	cmd.Stdout = writer
 	if cmd.Stderr == nil {
 		cmd.Stderr = writer
 	}
 	setProcessGroup(cmd)
 	err = cmd.Start()
-	writer.Close()
+	_ = writer.Close() // best-effort close of parent write end after child inherits fd
 	if err != nil {
 		return processResult{}, err
 	}
@@ -42,7 +42,7 @@ func runProcess(ctx context.Context, cmd *exec.Cmd, consume func(io.Reader) erro
 	waited := make(chan error, 1)
 	defer func() {
 		if waited != nil {
-			<-waited
+			<-waited //nolint:errcheck // best-effort drain of exited child wait channel
 		}
 	}()
 	go func(ch chan<- error) { ch <- cmd.Wait() }(waited)

@@ -73,7 +73,7 @@ func openStore(path string) (*Store, error) {
 	db.SetMaxOpenConns(1)
 	store := &Store{db: db}
 	if err := store.migrate(); err != nil {
-		db.Close()
+		_ = db.Close()
 		return nil, err
 	}
 	return store, nil
@@ -227,7 +227,7 @@ func (s *Store) migrate() error {
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	// Use BEGIN IMMEDIATE so concurrent processes opening an older database
 	// honor busy_timeout instead of failing immediately on a DEFERRED->write
 	// lock upgrade with SQLITE_BUSY.
@@ -325,7 +325,7 @@ func tablePrimaryKeyColumnsConn(ctx context.Context, conn *sql.Conn, table strin
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	type pkCol struct {
 		pos  int
 		name string
@@ -379,7 +379,7 @@ func tableHasColumnConn(ctx context.Context, conn *sql.Conn, table, column strin
 	if err != nil {
 		return false, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	return scanTableHasColumn(rows, column)
 }
 
@@ -408,7 +408,7 @@ func (s *Store) RebuildAnchorsFTS() error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.Exec(`DELETE FROM anchors_fts`); err != nil {
 		return err
 	}
@@ -467,7 +467,7 @@ func (s *Store) searchAnchorsFTS(searchScope, callerScope, query string, limit i
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var hits []AnchorHit
 	for rows.Next() {
 		var hit AnchorHit
@@ -513,8 +513,8 @@ func liveAnchorSQLPredicate(alias, callerScope string, allowCrossScope bool) (st
 // message is data, not syntax.
 func ftsQuery(query string) string {
 	words := strings.FieldsFunc(query, func(r rune) bool {
-		return !(r == '_' || r >= '0' && r <= '9' ||
-			r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r > 0x7f)
+		return r != '_' && (r < '0' || r > '9') &&
+			(r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && r <= 0x7f
 	})
 	var quoted []string
 	for _, word := range words {
@@ -865,7 +865,7 @@ func openMemory(memRoot, dbPath string) (*Store, *SafeFS, error) {
 	}
 	files, err := newSafeFS(store, memRoot)
 	if err != nil {
-		store.close()
+		_ = store.close()
 		return nil, nil, err
 	}
 	return store, files, nil

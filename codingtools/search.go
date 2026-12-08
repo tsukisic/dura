@@ -38,7 +38,7 @@ func lsTool(ctx context.Context, cwd string, raw json.RawMessage, _ func(string)
 		return nil, searchPathError(path, err)
 	}
 	if !info.IsDir() {
-		return nil, fmt.Errorf("Not a directory: %s", path)
+		return nil, fmt.Errorf("not a directory: %s", path)
 	}
 	entries, err := os.ReadDir(path)
 	if err != nil {
@@ -194,7 +194,7 @@ func findWalkFallback(ctx context.Context, root, pattern string, limit int) ([]a
 		}
 		rel, err := filepath.Rel(root, p)
 		if err != nil || rel == "." {
-			return nil
+			return nil //nolint:nilerr // skip entries outside root instead of aborting find walk
 		}
 		if d.IsDir() && d.Name() == ".git" {
 			return filepath.SkipDir
@@ -493,7 +493,7 @@ func withinGit(path string) bool {
 
 func searchPathError(path string, err error) error {
 	if errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("Path not found: %s: %w", path, err)
+		return fmt.Errorf("path not found: %s: %w", path, err)
 	}
 	return err
 }
@@ -531,14 +531,14 @@ func walkSandboxReadable(
 		return err
 	}
 	if err := policy.CheckRead(dir); err != nil {
-		return nil
+		return nil //nolint:nilerr // policy-denied directories are skipped silently during sandbox walk
 	}
 	if openProbe != nil {
 		openProbe(dir)
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return nil
+		return nil //nolint:nilerr // skip unreadable subdirectories instead of aborting sandbox walk
 	}
 	sortDirEntries(entries)
 	for _, entry := range entries {
@@ -595,7 +595,7 @@ func sandboxFind(
 		return nil, searchPathError(searchRoot, err)
 	}
 	if !info.IsDir() {
-		return nil, fmt.Errorf("Not a directory: %s", searchRoot)
+		return nil, fmt.Errorf("not a directory: %s", searchRoot)
 	}
 
 	fullPath := strings.ContainsRune(pattern, '/')
@@ -610,7 +610,7 @@ func sandboxFind(
 	err = walkSandboxReadable(ctx, searchRoot, policy, openProbe, func(absPath string, entry fs.DirEntry, isDir bool) error {
 		rel, relErr := filepath.Rel(searchRoot, absPath)
 		if relErr != nil || rel == "." {
-			return nil
+			return nil //nolint:nilerr // skip entries outside searchRoot instead of aborting walk
 		}
 		if isDir && entry.Name() == "objects" && filepath.Base(filepath.Dir(absPath)) == ".git" {
 			return filepath.SkipDir
@@ -702,7 +702,7 @@ func sandboxGrep(
 		if err != nil {
 			return nil
 		}
-		defer f.Close()
+		defer func() { _ = f.Close() }()
 		data, err := io.ReadAll(f)
 		if err != nil {
 			return nil
@@ -794,7 +794,7 @@ func sandboxGrep(
 		if cleanGlob != "" {
 			rel, relErr := filepath.Rel(searchRoot, absPath)
 			if relErr != nil {
-				return nil
+				return nil //nolint:nilerr // skip entries outside searchRoot instead of aborting grep walk
 			}
 			slashRel := filepath.ToSlash(rel)
 			matched := globMatch(cleanGlob, entry.Name()) || globMatch(cleanGlob, slashRel)

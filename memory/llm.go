@@ -289,7 +289,7 @@ func (c *ChatClient) chat(ctx context.Context, messages []ChatMessage, tools []T
 		}
 		return ChatMessage{}, fmt.Errorf("无法连接模型接口（%s）", c.endpoint())
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, errorBodySize))
 		message := strings.TrimSpace(string(body))
@@ -431,9 +431,7 @@ func jevEndpointOf(baseURL string) string {
 	if base == "" {
 		base = defaultAPIBaseURL
 	}
-	if strings.HasSuffix(base, "/chat/completions") {
-		base = strings.TrimSuffix(base, "/chat/completions")
-	}
+	base = strings.TrimSuffix(base, "/chat/completions")
 	return base + jevPath
 }
 
@@ -520,9 +518,9 @@ func (j *JevClient) Decide(ctx context.Context, state map[string]string, questio
 	if err != nil {
 		return JevResult{}, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return JevResult{}, fmt.Errorf("Jev HTTP %d", resp.StatusCode)
+		return JevResult{}, fmt.Errorf("jev HTTP %d", resp.StatusCode)
 	}
 	var response struct {
 		Model   string                     `json:"model"`
@@ -532,13 +530,13 @@ func (j *JevClient) Decide(ctx context.Context, state map[string]string, questio
 		return JevResult{}, err
 	}
 	if response.Model == "" {
-		return JevResult{}, errors.New("Jev 响应缺少模型名称")
+		return JevResult{}, errors.New("jev 响应缺少模型名称")
 	}
 	result := JevResult{Model: response.Model, Answers: make(map[string]JevAnswer, len(response.Answers))}
 	for id, raw := range response.Answers {
 		var answer JevAnswer
 		if err := json.Unmarshal(raw, &answer); err != nil {
-			return JevResult{}, fmt.Errorf("Jev 判别结果 %s 无法解析", id)
+			return JevResult{}, fmt.Errorf("jev 判别结果 %s 无法解析", id)
 		}
 		var rawFields map[string]json.RawMessage
 		if err := json.Unmarshal(raw, &rawFields); err == nil {

@@ -16,7 +16,7 @@ func openChildRootNoFollow(parent *os.Root, seg string) (*os.Root, error) {
 	if err != nil {
 		return nil, fmt.Errorf("filejournal: open parent segment %q no-follow: %w", seg, err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	fInfo, err := f.Stat()
 	if err != nil {
 		return nil, err

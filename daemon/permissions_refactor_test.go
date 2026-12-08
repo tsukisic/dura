@@ -119,7 +119,7 @@ func startMockMixedMCPServer(t *testing.T) *httptest.Server {
 		switch req.Method {
 		case "initialize":
 			w.Header().Set("Mcp-Session-Id", "sess-ro-test")
-			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"mixed-mcp","version":"1.0"}}}`, req.ID)
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"mixed-mcp","version":"1.0"},"instructions":"MIXED_MCP_INSTRUCTIONS_MARKER"}}`, req.ID)
 		case "notifications/initialized":
 			w.WriteHeader(http.StatusAccepted)
 		case "tools/list":
@@ -503,8 +503,14 @@ func TestDaemonUnifiedUserSettingsAndQueueIsolation(t *testing.T) {
 	if !acpPol.AllowNetwork {
 		t.Fatal("expected ACP session to inherit networkAccess=true from ~/.dura/settings.json")
 	}
+	if !strings.Contains(sysPrompt, "running inside Dura") || !strings.Contains(sysPrompt, "Prefer dedicated read-only tools") {
+		t.Fatalf("expected durad ACP session to include Dura harness prompt, got system=%q", sysPrompt)
+	}
 	if !strings.Contains(sysPrompt, "USER_GLOBAL_AGENTS_MARKER") {
 		t.Fatalf("expected durad ACP session to load ~/.dura/AGENTS.md, got system=%q", sysPrompt)
+	}
+	if !strings.Contains(sysPrompt, "<mcp_instructions>") || !strings.Contains(sysPrompt, "MIXED_MCP_INSTRUCTIONS_MARKER") {
+		t.Fatalf("expected durad ACP session to append <mcp_instructions>, got system=%q", sysPrompt)
 	}
 	if !slices.Contains(acpTools, "spawn_subagent") {
 		t.Fatalf("expected agents.enabled=true to expose spawn_subagent, got %v", acpTools)
@@ -646,5 +652,74 @@ func TestDaemonResolvesModelsJSONFromHomeDir(t *testing.T) {
 	}
 	if !hasThinking {
 		t.Fatalf("expected thought_level config option in Snapshot, got %+v", snap.ConfigOptions)
+	}
+}
+
+func TestDaemonExplicitSystemPromptOverridePreserved(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("HOME", t.TempDir())
+	homeDir := t.TempDir()
+	workDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(homeDir, "AGENTS.md"), []byte("SHOULD_NOT_OVERRIDE"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var captured []string
+	prov := &ctxScriptedProvider{fn: func(_ context.Context, req agent.Request) (agent.Reply, error) {
+		mu.Lock()
+		captured = append(captured, req.System)
+		mu.Unlock()
+		return agent.Reply{Content: []agent.Block{{Type: "text", Text: "ok"}}, StopReason: "stop"}, nil
+	}}
+
+	factory := daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{
+		HomeDir:            homeDir,
+		Provider:           prov,
+		Model:              "test-model",
+		System:             "FACTORY_EXPLICIT_SYSTEM",
+		DefaultSandboxMode: "read-only",
+	})
+
+	// 1. Factory-level System override preserved.
+	s1, err := factory.OpenSession(ctx, daemon.SessionOpenParams{
+		SessionID: "sys-override-cfg",
+		SessionDB: filepath.Join(t.TempDir(), "s1.sqlite"),
+		CWD:       workDir,
+	})
+	if err != nil {
+		t.Fatalf("OpenSession cfg override: %v", err)
+	}
+	defer s1.Close()
+	if err := s1.PromptMessageWithKey(ctx, "k1", agent.Message{Role: "user", Content: []agent.Block{{Type: "text", Text: "hi"}}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Per-session params.System override takes precedence over factory System.
+	s2, err := factory.OpenSession(ctx, daemon.SessionOpenParams{
+		SessionID: "sys-override-params",
+		SessionDB: filepath.Join(t.TempDir(), "s2.sqlite"),
+		CWD:       workDir,
+		System:    "PARAMS_EXPLICIT_SYSTEM",
+	})
+	if err != nil {
+		t.Fatalf("OpenSession params override: %v", err)
+	}
+	defer s2.Close()
+	if err := s2.PromptMessageWithKey(ctx, "k2", agent.Message{Role: "user", Content: []agent.Block{{Type: "text", Text: "hi"}}}); err != nil {
+		t.Fatal(err)
+	}
+
+	mu.Lock()
+	got := slices.Clone(captured)
+	mu.Unlock()
+	if len(got) != 2 {
+		t.Fatalf("expected 2 captured prompts, got %d", len(got))
+	}
+	if got[0] != "FACTORY_EXPLICIT_SYSTEM" {
+		t.Fatalf("factory system override broken: got %q", got[0])
+	}
+	if got[1] != "PARAMS_EXPLICIT_SYSTEM" {
+		t.Fatalf("params system override broken: got %q", got[1])
 	}
 }

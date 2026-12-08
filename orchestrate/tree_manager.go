@@ -26,22 +26,22 @@ import (
 
 // TreeConfig configures a durable tree subagent manager attached to one root session.
 type TreeConfig struct {
-	Pool            *Pool
-	Provider        agent.Provider
-	Model           string
-	System          string
-	WorkDir         string
-	ParentMode               string   // "readonly" | "sandbox" | "container" | "host" (default "host")
-	ParentSandboxMode        string   // "" (legacy) | "read-only" | "workspace-write" | "danger-full-access"
-	ParentSandboxBackend     string   // "" | "os" | "docker"
+	Pool                     *Pool
+	Provider                 agent.Provider
+	Model                    string
+	System                   string
+	WorkDir                  string
+	ParentMode               string // "readonly" | "sandbox" | "container" | "host" (default "host")
+	ParentSandboxMode        string // "" (legacy) | "read-only" | "workspace-write" | "danger-full-access"
+	ParentSandboxBackend     string // "" | "os" | "docker"
 	ParentNetworkAccess      bool
 	ParentSandboxImage       string
 	ParentReadableRoots      []string
 	ParentAllowedTools       []string // nil = unrestricted; non-nil = exact built-in tool ceiling inherited from parent
 	ParentNoBuiltins         bool
-	MaxDepth                 int    // default 1
-	MaxTurns                 int    // default 16 per subagent turn
-	MaxOutputBytes           int    // default 16 KiB
+	MaxDepth                 int // default 1
+	MaxTurns                 int // default 16 per subagent turn
+	MaxOutputBytes           int // default 16 KiB
 	MCPTools                 []agent.Tool
 	ExtraChildTools          []agent.Tool
 	Trace                    *trace.Recorder
@@ -112,8 +112,14 @@ type TreeManager struct {
 	runnerMu sync.Mutex
 	runners  map[runnerKey]*activeRunner
 
+	leaseMu      sync.Mutex
+	hostLeaseMus map[*durablesession.SubagentHost]*sync.Mutex
+	memoryLeases map[*durablesession.SubagentHost]map[string]WriteLease
+
 	notifiedMu    sync.Mutex
 	notifiedStops map[string]bool
+
+	testAfterLeaseTxCallback func()
 }
 
 // NewTreeManager creates a TreeManager. Pass mgr.SessionOptions() to
@@ -149,6 +155,8 @@ func NewTreeManager(cfg TreeConfig) *TreeManager {
 		hostDetachers: make(map[*durablesession.SubagentHost]func()),
 		tempStateDirs: make(map[*durablesession.SubagentHost]string),
 		runners:       make(map[runnerKey]*activeRunner),
+		hostLeaseMus:  make(map[*durablesession.SubagentHost]*sync.Mutex),
+		memoryLeases:  make(map[*durablesession.SubagentHost]map[string]WriteLease),
 		notifiedStops: make(map[string]bool),
 	}
 }
@@ -187,6 +195,7 @@ func (m *TreeManager) AttachSession(s *durablesession.Session) error {
 		},
 		OnClose: func() {
 			m.drainRunnersForHost(host)
+			m.clearMemoryLeasesForHost(host)
 			m.cleanupTempStateDir(host)
 			m.mu.Lock()
 			if fn := m.hostDetachers[host]; fn != nil {

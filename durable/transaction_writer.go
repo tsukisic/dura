@@ -117,10 +117,10 @@ func (r *Runtime) writeCommits() {
 					request = next
 					continue
 				}
-				group.publish()
+				_ = group.publish() // errors are delivered to each job's result channel and recorded via failStorage
 				return
 			default:
-				group.publish()
+				_ = group.publish() // errors are delivered to each job's result channel and recorded via failStorage
 			}
 			break
 		}
@@ -293,7 +293,7 @@ func (g *commitGroup) publish() error {
 	r.mu.Unlock()
 	if g.raw != nil {
 		if err != nil {
-			g.raw.Rollback()
+			_ = g.raw.Rollback() // best-effort rollback when storage already failed
 		} else if commitErr := g.raw.Commit(); commitErr != nil {
 			err = r.failStorage(commitErr)
 		}

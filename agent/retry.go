@@ -27,7 +27,7 @@ func ModelRetryAdvice(err error) (time.Duration, bool) {
 		return advice.ModelRetryAdvice()
 	}
 	var networkErr net.Error
-	temporary := errors.As(err, &networkErr) && (networkErr.Timeout() || networkErr.Temporary())
+	temporary := errors.As(err, &networkErr) && networkErr.Timeout()
 	return 0, temporary || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
 		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE)
 }

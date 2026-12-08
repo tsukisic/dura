@@ -385,7 +385,7 @@ func TestMaxDepth2MaxConcurrency1NestedWaitAndSignalRecovery(t *testing.T) {
 	// Let grandchild commit its root outcome, then abruptly cancel & close before child finishes.
 	time.Sleep(30 * time.Millisecond)
 	cancelRun()
-	_ = <-promptDone
+	<-promptDone
 	if err := sessionRef.Close(); err != nil {
 		t.Fatalf("s1 Close: %v", err)
 	}
@@ -821,7 +821,7 @@ func TestCancelAbortCloseResumeAndLockFreeInspect(t *testing.T) {
 		return stopTextReply("aborted"), nil
 	})
 	mgr4 := NewTreeManager(TreeConfig{
-		Pool: NewPool(PoolConfig{MaxConcurrency: 2, AllowedMode: codingtools.ModeExecute}),
+		Pool:     NewPool(PoolConfig{MaxConcurrency: 2, AllowedMode: codingtools.ModeExecute}),
 		Provider: prov3, Model: "m", WorkDir: workDir, ParentMode: "host",
 	})
 	s4, err := durablesession.OpenWithOptions(ctx, dbPath3, sdk.Config{

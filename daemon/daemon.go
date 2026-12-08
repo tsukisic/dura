@@ -75,21 +75,21 @@ type Config struct {
 
 // StatusResponse is the JSON payload returned by GET /daemon/status.
 type StatusResponse struct {
-	PID                 int                   `json:"pid"`
-	StartedAt           string                `json:"startedAt"`
-	DataDir             string                `json:"dataDir"`
-	DaemonSocket        string                `json:"daemonSocket"`
-	ACPSocket           string                `json:"acpSocket"`
-	DaemonDB            string                `json:"daemonDb"`
-	WriterLockHeld      bool                  `json:"writerLockHeld"`
-	OpenACPSessions     int                   `json:"openAcpSessions"`
-	ActiveACPConns      int                   `json:"activeAcpConns"`
-	SupervisedRuns      []SupervisedRun       `json:"supervisedRuns"`
-	RunCounts           map[string]int        `json:"runCounts"`
-	ScheduledJobs       int                   `json:"scheduledJobs"`
-	QueueCounts         map[string]int        `json:"queueCounts"`
-	UndeliveredOutbox   int                   `json:"undeliveredOutbox"`
-	Memory              memory.StatusSnapshot `json:"memory"`
+	PID               int                   `json:"pid"`
+	StartedAt         string                `json:"startedAt"`
+	DataDir           string                `json:"dataDir"`
+	DaemonSocket      string                `json:"daemonSocket"`
+	ACPSocket         string                `json:"acpSocket"`
+	DaemonDB          string                `json:"daemonDb"`
+	WriterLockHeld    bool                  `json:"writerLockHeld"`
+	OpenACPSessions   int                   `json:"openAcpSessions"`
+	ActiveACPConns    int                   `json:"activeAcpConns"`
+	SupervisedRuns    []SupervisedRun       `json:"supervisedRuns"`
+	RunCounts         map[string]int        `json:"runCounts"`
+	ScheduledJobs     int                   `json:"scheduledJobs"`
+	QueueCounts       map[string]int        `json:"queueCounts"`
+	UndeliveredOutbox int                   `json:"undeliveredOutbox"`
+	Memory            memory.StatusSnapshot `json:"memory"`
 }
 
 // Daemon is the durad background supervisor, scheduler, outbox, memory host,
@@ -113,10 +113,11 @@ type Daemon struct {
 	loopCancel context.CancelFunc
 	wg         sync.WaitGroup
 
-	outboxMu        sync.Mutex
-	workerMu        sync.Mutex
-	activeWorkers   map[string]bool
-	activeQueueEvs  map[string]bool
+	outboxMu       sync.Mutex
+	stderrMu       sync.Mutex
+	workerMu       sync.Mutex
+	activeWorkers  map[string]bool
+	activeQueueEvs map[string]bool
 
 	acpConnMu sync.Mutex
 	acpConns  map[net.Conn]struct{}
@@ -294,7 +295,11 @@ func Start(ctx context.Context, cfg Config) (*Daemon, error) {
 	mux := http.NewServeMux()
 	memEngine.RegisterHTTPHandlers(mux)
 	d.registerDaemonHTTPHandlers(mux)
-	d.httpServer = &http.Server{Handler: mux}
+	d.httpServer = &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
 
 	d.store.RecordEvent(ctx, "daemon", "started", "", "durad started", "", map[string]any{
 		"pid":       os.Getpid(),
@@ -493,7 +498,7 @@ func (d *Daemon) serveACP(lis net.Listener) {
 		go func(c net.Conn) {
 			defer d.wg.Done()
 			defer d.untrackACPConn(c)
-			defer c.Close()
+			defer func() { _ = c.Close() }()
 			backend := d.registry.NewConnBackend()
 			srv := acp.NewServer(backend, c, c, d.cfg.Stderr)
 			_ = srv.Serve(d.loopCtx)
@@ -522,6 +527,29 @@ func (d *Daemon) closeActiveACPConns() {
 	d.acpConnMu.Unlock()
 	for _, c := range conns {
 		_ = c.Close()
+	}
+}
+
+func (d *Daemon) recordPersistError(ctx context.Context, component, op, sessionID string, err error, meta map[string]any) {
+	if err == nil || d == nil {
+		return
+	}
+	if d.cfg.Stderr != nil {
+		d.stderrMu.Lock()
+		_, _ = fmt.Fprintf(d.cfg.Stderr, "durad: %s %s failed (session=%s): %v\n", component, op, sessionID, err)
+		d.stderrMu.Unlock()
+	}
+	if d.store != nil {
+		evCtx := ctx
+		if evCtx == nil || evCtx.Err() != nil {
+			evCtx = context.Background()
+		}
+		evMeta := make(map[string]any, len(meta)+1)
+		for k, v := range meta {
+			evMeta[k] = v
+		}
+		evMeta["op"] = op
+		d.store.RecordEvent(evCtx, component, "persist_error", sessionID, op+" failed", err.Error(), evMeta)
 	}
 }
 
@@ -589,7 +617,7 @@ func acquireDaemonLock(path string) (*os.File, error) {
 		return nil, fmt.Errorf("daemon: flock %s: %w", path, err)
 	}
 	_ = f.Truncate(0)
-	_, _ = f.WriteString(fmt.Sprintf("%d\n", os.Getpid()))
+	_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
 	return f, nil
 }
 

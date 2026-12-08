@@ -7,7 +7,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 	"time"
 )
@@ -189,10 +188,10 @@ func runMemoryCommand(ctx context.Context, args []string, stdout, stderr io.Writ
 			return "/memory/read", map[string]string{"target": flagOrFirstArg(target, flags)}, false, nil
 		case "consolidate":
 			flags.Usage = func() {
-				fmt.Fprintln(stderr, "usage: Control memory consolidate [--scan-sessions] [--rebuild-summary] [--dry-run] [--scope <scope>]")
-				fmt.Fprintln(stderr)
-				fmt.Fprintln(stderr, "执行增量整理：静置会话归档到 summaries/，并更新全局常驻薄核 memory_summary.md、主题卡 core/topics/ 与避坑锚点。")
-				fmt.Fprintln(stderr)
+				_, _ = fmt.Fprintln(stderr, "usage: Control memory consolidate [--scan-sessions] [--rebuild-summary] [--dry-run] [--scope <scope>]")
+				_, _ = fmt.Fprintln(stderr)
+				_, _ = fmt.Fprintln(stderr, "执行增量整理：静置会话归档到 summaries/，并更新全局常驻薄核 memory_summary.md、主题卡 core/topics/ 与避坑锚点。")
+				_, _ = fmt.Fprintln(stderr)
 				flags.PrintDefaults()
 			}
 			var in ConsolidateInput
@@ -300,22 +299,22 @@ func runMemoryCommand(ctx context.Context, args []string, stdout, stderr io.Writ
 }
 
 func memoryUsage(w io.Writer) {
-	fmt.Fprintln(w, "usage: dura memory <add|context|recall|hook-check|route-topics|topic|trace|read|consolidate|proposals|invalidate|migrate-control-db> [flags]")
-	fmt.Fprintln(w)
-	fmt.Fprintln(w, "  add                追加一条记忆到 ~/.agents/memory/daily/，并立即生效")
-	fmt.Fprintln(w, "  context            切面 A：全局常驻薄核 + 按工作区匹配的主题卡 + 当前目录补充记录")
-	fmt.Fprintln(w, "  recall             切面 B：检索历史失败锚点，mode=all 时跨全库检索活跃修订、主题卡与会话档案")
-	fmt.Fprintln(w, "  hook-check         滑窗状态机：未满滑窗且无报错时极低开销返回")
-	fmt.Fprintln(w, "  route-topics       首轮 Jev 全文主题卡路由（调试或被 UserPromptSubmit/PreInvocation 调用）")
-	fmt.Fprintln(w, "  topic              主题卡生命周期管理：list、retire（归档不删盘）、merge、restore")
-	fmt.Fprintln(w, "  trace              查看某条记忆的完整修订链与锚点")
-	fmt.Fprintln(w, "  read               读取 summary、topics、topics/<slug>.md、topics/archive/<slug>.md、summaries/<文件>.md、profile、index、head 或 daily/YYYY-MM-DD.md")
-	fmt.Fprintln(w, "  consolidate        两阶段增量整理：归档会话 summaries/、更新全局薄核、主题卡与避坑锚点")
-	fmt.Fprintln(w, "  proposals          列出、查看、确认或拒绝显式记忆整理产生的删除/规则/跨 scope 提案")
-	fmt.Fprintln(w, "  invalidate         作废一条活跃记忆（从活跃修订移除，保留修订历史可溯源）")
-	fmt.Fprintln(w, "  migrate-control-db 用 SQLite VACUUM INTO 安全迁移旧 Control 数据库并可选导入 preferences.json")
-	fmt.Fprintln(w)
-	fmt.Fprintln(w, `Run "dura memory <subcommand> -h" for its flags.`)
+	_, _ = fmt.Fprintln(w, "usage: dura memory <add|context|recall|hook-check|route-topics|topic|trace|read|consolidate|proposals|invalidate|migrate-control-db> [flags]")
+	_, _ = fmt.Fprintln(w)
+	_, _ = fmt.Fprintln(w, "  add                追加一条记忆到 ~/.agents/memory/daily/，并立即生效")
+	_, _ = fmt.Fprintln(w, "  context            切面 A：全局常驻薄核 + 按工作区匹配的主题卡 + 当前目录补充记录")
+	_, _ = fmt.Fprintln(w, "  recall             切面 B：检索历史失败锚点，mode=all 时跨全库检索活跃修订、主题卡与会话档案")
+	_, _ = fmt.Fprintln(w, "  hook-check         滑窗状态机：未满滑窗且无报错时极低开销返回")
+	_, _ = fmt.Fprintln(w, "  route-topics       首轮 Jev 全文主题卡路由（调试或被 UserPromptSubmit/PreInvocation 调用）")
+	_, _ = fmt.Fprintln(w, "  topic              主题卡生命周期管理：list、retire（归档不删盘）、merge、restore")
+	_, _ = fmt.Fprintln(w, "  trace              查看某条记忆的完整修订链与锚点")
+	_, _ = fmt.Fprintln(w, "  read               读取 summary、topics、topics/<slug>.md、topics/archive/<slug>.md、summaries/<文件>.md、profile、index、head 或 daily/YYYY-MM-DD.md")
+	_, _ = fmt.Fprintln(w, "  consolidate        两阶段增量整理：归档会话 summaries/、更新全局薄核、主题卡与避坑锚点")
+	_, _ = fmt.Fprintln(w, "  proposals          列出、查看、确认或拒绝显式记忆整理产生的删除/规则/跨 scope 提案")
+	_, _ = fmt.Fprintln(w, "  invalidate         作废一条活跃记忆（从活跃修订移除，保留修订历史可溯源）")
+	_, _ = fmt.Fprintln(w, "  migrate-control-db 用 SQLite VACUUM INTO 安全迁移旧 Control 数据库并可选导入 preferences.json")
+	_, _ = fmt.Fprintln(w)
+	_, _ = fmt.Fprintln(w, `Run "dura memory <subcommand> -h" for its flags.`)
 }
 
 func runMigrateControlDBCommand(ctx context.Context, args []string, stdout, stderr io.Writer) error {
@@ -328,7 +327,7 @@ func runMigrateControlDBCommand(ctx context.Context, args []string, stdout, stde
 	flags.StringVar(&opts.ConfigOutPath, "config-out", "", "可选：导出 Dura config.json 路径（默认与 --to 同目录下的 config.json）")
 	flags.BoolVar(&opts.Force, "force", false, "目标数据库已存在时覆盖")
 	if helpRequested(args) {
-		fmt.Fprintln(stderr, "usage: dura memory migrate-control-db --from <db> --to <db> [--import-prefs <preferences.json>] [--config-out <config.json>] [--force]")
+		_, _ = fmt.Fprintln(stderr, "usage: dura memory migrate-control-db --from <db> --to <db> [--import-prefs <preferences.json>] [--config-out <config.json>] [--force]")
 		flags.PrintDefaults()
 		return nil
 	}
@@ -351,12 +350,12 @@ func runMigrateControlDBCommand(ctx context.Context, args []string, stdout, stde
 }
 
 func topicUsage(w io.Writer) {
-	fmt.Fprintln(w, "usage: Control memory topic <list|retire|merge|restore> [flags]")
-	fmt.Fprintln(w)
-	fmt.Fprintln(w, "  list     列出所有活跃主题卡与已归档主题卡")
-	fmt.Fprintln(w, "  retire   将活跃主题卡移入 core/topics/archive/ 腾出槽位（不删自增真源）")
-	fmt.Fprintln(w, "  merge    将 --from 融合进 --into 后归档 --from 到 core/topics/archive/")
-	fmt.Fprintln(w, "  restore  将已归档主题卡恢复回活跃槽位")
+	_, _ = fmt.Fprintln(w, "usage: Control memory topic <list|retire|merge|restore> [flags]")
+	_, _ = fmt.Fprintln(w)
+	_, _ = fmt.Fprintln(w, "  list     列出所有活跃主题卡与已归档主题卡")
+	_, _ = fmt.Fprintln(w, "  retire   将活跃主题卡移入 core/topics/archive/ 腾出槽位（不删自增真源）")
+	_, _ = fmt.Fprintln(w, "  merge    将 --from 融合进 --into 后归档 --from 到 core/topics/archive/")
+	_, _ = fmt.Fprintln(w, "  restore  将已归档主题卡恢复回活跃槽位")
 }
 
 func runWatchCommand(ctx context.Context, args []string, stdout, stderr io.Writer) error {
@@ -412,12 +411,12 @@ func runWatchCommand(ctx context.Context, args []string, stdout, stderr io.Write
 }
 
 func watchUsage(w io.Writer) {
-	fmt.Fprintln(w, "usage: Control watch <add|list|remove|check> [flags]")
-	fmt.Fprintln(w)
-	fmt.Fprintln(w, "  add     登记一条延迟语义哨兵，如 --condition \"项目一阶段完成后提醒复盘\"")
-	fmt.Fprintln(w, "  list    列出哨兵")
-	fmt.Fprintln(w, "  remove  删除哨兵")
-	fmt.Fprintln(w, "  check   用 Jev 批量判别活跃哨兵，命中的按类型写 inbox 或通知")
+	_, _ = fmt.Fprintln(w, "usage: Control watch <add|list|remove|check> [flags]")
+	_, _ = fmt.Fprintln(w)
+	_, _ = fmt.Fprintln(w, "  add     登记一条延迟语义哨兵，如 --condition \"项目一阶段完成后提醒复盘\"")
+	_, _ = fmt.Fprintln(w, "  list    列出哨兵")
+	_, _ = fmt.Fprintln(w, "  remove  删除哨兵")
+	_, _ = fmt.Fprintln(w, "  check   用 Jev 批量判别活跃哨兵，命中的按类型写 inbox 或通知")
 }
 
 func runInboxCommand(ctx context.Context, args []string, stdout, stderr io.Writer) error {
@@ -457,12 +456,12 @@ func runInboxCommand(ctx context.Context, args []string, stdout, stderr io.Write
 }
 
 func inboxUsage(w io.Writer) {
-	fmt.Fprintln(w, "usage: Control inbox <list|ack|dismiss|push> [flags]")
-	fmt.Fprintln(w)
-	fmt.Fprintln(w, "  list     拉取待办（默认 pending，新到旧）")
-	fmt.Fprintln(w, "  ack      标记已完成")
-	fmt.Fprintln(w, "  dismiss  丢弃")
-	fmt.Fprintln(w, "  push     写入一条供更重的 agent 执行")
+	_, _ = fmt.Fprintln(w, "usage: Control inbox <list|ack|dismiss|push> [flags]")
+	_, _ = fmt.Fprintln(w)
+	_, _ = fmt.Fprintln(w, "  list     拉取待办（默认 pending，新到旧）")
+	_, _ = fmt.Fprintln(w, "  ack      标记已完成")
+	_, _ = fmt.Fprintln(w, "  dismiss  丢弃")
+	_, _ = fmt.Fprintln(w, "  push     写入一条供更重的 agent 执行")
 }
 
 // helpRequested reports whether args ask for help, so a subcommand with a
@@ -477,12 +476,12 @@ func helpRequested(args []string) bool {
 }
 
 func proposalsUsage(w io.Writer) {
-	fmt.Fprintln(w, "usage: Control memory proposals <list|read|apply|reject> [-id <id>]")
-	fmt.Fprintln(w)
-	fmt.Fprintln(w, "  list    列出提案，--status pending|applied|rejected|all")
-	fmt.Fprintln(w, "  read    查看一个提案的正文")
-	fmt.Fprintln(w, "  apply   确认执行：删除提案把活跃修订标为归档，规则提案写成活跃修订")
-	fmt.Fprintln(w, "  reject  拒绝，记忆不受影响")
+	_, _ = fmt.Fprintln(w, "usage: Control memory proposals <list|read|apply|reject> [-id <id>]")
+	_, _ = fmt.Fprintln(w)
+	_, _ = fmt.Fprintln(w, "  list    列出提案，--status pending|applied|rejected|all")
+	_, _ = fmt.Fprintln(w, "  read    查看一个提案的正文")
+	_, _ = fmt.Fprintln(w, "  apply   确认执行：删除提案把活跃修订标为归档，规则提案写成活跃修订")
+	_, _ = fmt.Fprintln(w, "  reject  拒绝，记忆不受影响")
 }
 
 // parseFlags parses flags, keeping positional arguments for the command to
@@ -532,18 +531,4 @@ func callAndPrint(ctx context.Context, access *memoryAccess, path string, reques
 	buffer.WriteString("\n")
 	_, err := io.WriteString(stdout, buffer.String())
 	return err
-}
-
-// runMCPCommand serves MCP over stdio. Opening the access is deferred to
-// runMCP, so a broken database reports on stderr rather than by printing a
-// non-JSON line on the protocol channel.
-func runMCPCommand(ctx context.Context, args []string) error {
-	if len(args) > 0 && args[0] != "-h" && args[0] != "--help" {
-		return fmt.Errorf("未知参数 %q", args[0])
-	}
-	if len(args) > 0 {
-		fmt.Fprintln(os.Stdout, "usage: Control mcp\n\n以换行分隔的 JSON-RPC 2.0 在 stdio 上提供 6 个记忆工具。")
-		return nil
-	}
-	return runMCP(ctx, os.Stdin, os.Stdout)
 }

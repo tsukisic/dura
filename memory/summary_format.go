@@ -10,23 +10,6 @@ import (
 	"time"
 )
 
-func summaryFilename(s Summary) string {
-	level := summaryLevel(s)
-	return fmt.Sprintf("%s_to_%s_%s.md",
-		formatSummaryFileTime(s.From.Local()),
-		formatSummaryFileTime(s.To.Local()),
-		level,
-	)
-}
-
-func formatSummaryFileTime(t time.Time) string {
-	base := t.Format("2006-01-02_15-04-05")
-	if ns := t.Nanosecond(); ns != 0 {
-		return fmt.Sprintf("%s.%09d", base, ns)
-	}
-	return base
-}
-
 func yamlJSONQuote(s string) string {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)

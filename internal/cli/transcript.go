@@ -150,7 +150,7 @@ func writeExport(path string, render func(io.Writer) error) error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(tmp.Name())
+	defer func() { _ = os.Remove(tmp.Name()) }()
 	err = render(tmp)
 	if err = errors.Join(err, tmp.Close()); err != nil {
 		return err

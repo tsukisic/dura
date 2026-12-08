@@ -233,10 +233,10 @@ func TestCallTool404SnapshotsReplayEligibilityBeforeFirstSend(t *testing.T) {
 }
 
 // TestReconnectHandshakeGatingAndFailureRecovery verifies P1-MCP-3:
-// 1. Concurrent normal requests block while reconnect handshake (initialize + notifications/initialized)
-//    is in flight and never leak empty or half-initialized session IDs.
-// 2. If a reconnect attempt fails before obtaining a new SID, needsReconnect stays set so the
-//    next request cleanly reconnects instead of getting trapped with an empty SID.
+//  1. Concurrent normal requests block while reconnect handshake (initialize + notifications/initialized)
+//     is in flight and never leak empty or half-initialized session IDs.
+//  2. If a reconnect attempt fails before obtaining a new SID, needsReconnect stays set so the
+//     next request cleanly reconnects instead of getting trapped with an empty SID.
 func TestReconnectHandshakeGatingAndFailureRecovery(t *testing.T) {
 	var (
 		mu                  sync.Mutex

@@ -108,52 +108,71 @@ func (d *Daemon) maxRetryAttempts() int {
 
 func (d *Daemon) handleTurnResult(ctx context.Context, sessionID, attemptKey string, err error) {
 	if err == nil {
-		_ = d.store.TransitionTerminal(ctx, sessionID, RunStateCompleted, "", "")
+		if tErr := d.store.TransitionTerminal(ctx, sessionID, RunStateCompleted, "", ""); tErr != nil {
+			d.recordPersistError(ctx, "supervisor", "TransitionTerminal", sessionID, tErr, map[string]any{"state": RunStateCompleted, "attemptKey": attemptKey})
+		}
 		d.store.RecordEvent(ctx, "supervisor", "turn_completed", sessionID, "turn completed", "", map[string]any{"attemptKey": attemptKey})
 		return
 	}
 
-	run, ok, _ := d.store.GetSupervisedRun(ctx, sessionID)
+	run, ok, getErr := d.store.GetSupervisedRun(ctx, sessionID)
+	if getErr != nil {
+		d.recordPersistError(ctx, "supervisor", "GetSupervisedRun", sessionID, getErr, map[string]any{"attemptKey": attemptKey})
+	}
 	class := ClassifyError(err)
 	switch class {
 	case ErrClassCanceled:
-		_ = d.store.TransitionTerminal(ctx, sessionID, RunStateCanceled, "canceled", err.Error())
+		if tErr := d.store.TransitionTerminal(ctx, sessionID, RunStateCanceled, "canceled", err.Error()); tErr != nil {
+			d.recordPersistError(ctx, "supervisor", "TransitionTerminal", sessionID, tErr, map[string]any{"state": RunStateCanceled, "attemptKey": attemptKey})
+		}
 		d.store.RecordEvent(ctx, "supervisor", "turn_canceled", sessionID, "turn canceled", err.Error(), map[string]any{"attemptKey": attemptKey})
 	case ErrClassPermanent:
-		_, _, _ = d.store.TransitionNeedsAttentionWithOutbox(
+		if _, _, tErr := d.store.TransitionNeedsAttentionWithOutbox(
 			ctx, sessionID, "supervisor", "auth_or_config_error",
 			fmt.Sprintf("Session %s failed with auth/config error", sessionID),
 			err.Error(), "",
 			map[string]any{"sessionId": sessionID, "attemptKey": attemptKey, "reason": "auth_or_config_error"},
 			err.Error(),
-		)
+		); tErr != nil {
+			d.recordPersistError(ctx, "supervisor", "TransitionNeedsAttentionWithOutbox", sessionID, tErr, map[string]any{"reason": "auth_or_config_error", "attemptKey": attemptKey})
+		}
 		d.store.RecordEvent(ctx, "supervisor", "needs_attention", sessionID, "permanent auth/config error", err.Error(), map[string]any{"reason": "auth_or_config_error"})
-		_ = d.FlushOutbox(ctx)
+		if fErr := d.FlushOutbox(ctx); fErr != nil {
+			d.recordPersistError(ctx, "supervisor", "FlushOutbox", sessionID, fErr, map[string]any{"reason": "auth_or_config_error"})
+		}
 	case ErrClassTransient:
 		nextAttempt := 1
 		if ok {
 			nextAttempt = run.AttemptCount + 1
 		}
 		if nextAttempt > d.maxRetryAttempts() {
-			_, _, _ = d.store.TransitionNeedsAttentionWithOutbox(
+			if _, _, tErr := d.store.TransitionNeedsAttentionWithOutbox(
 				ctx, sessionID, "supervisor", "retry_exhausted",
 				fmt.Sprintf("Session %s exhausted transient retries", sessionID),
 				err.Error(), "",
 				map[string]any{"sessionId": sessionID, "attemptKey": attemptKey, "attempts": nextAttempt},
 				err.Error(),
-			)
+			); tErr != nil {
+				d.recordPersistError(ctx, "supervisor", "TransitionNeedsAttentionWithOutbox", sessionID, tErr, map[string]any{"reason": "retry_exhausted", "attempts": nextAttempt})
+			}
 			d.store.RecordEvent(ctx, "supervisor", "needs_attention", sessionID, "retry attempts exhausted", err.Error(), map[string]any{"attempts": nextAttempt})
-			_ = d.FlushOutbox(ctx)
+			if fErr := d.FlushOutbox(ctx); fErr != nil {
+				d.recordPersistError(ctx, "supervisor", "FlushOutbox", sessionID, fErr, map[string]any{"reason": "retry_exhausted"})
+			}
 			return
 		}
 		nextAt := time.Now().UTC().Add(d.retryDelay(nextAttempt))
-		_ = d.store.TransitionBackoff(ctx, sessionID, "transient_error", err.Error(), nextAttempt, nextAt)
+		if bErr := d.store.TransitionBackoff(ctx, sessionID, "transient_error", err.Error(), nextAttempt, nextAt); bErr != nil {
+			d.recordPersistError(ctx, "supervisor", "TransitionBackoff", sessionID, bErr, map[string]any{"attemptCount": nextAttempt})
+		}
 		d.store.RecordEvent(ctx, "supervisor", "turn_backoff", sessionID, "scheduled transient retry backoff", err.Error(), map[string]any{
 			"attemptCount": nextAttempt,
 			"nextRetryAt":  formatTS(nextAt),
 		})
 	default:
-		_ = d.store.TransitionTerminal(ctx, sessionID, RunStateFailed, "turn_failed", err.Error())
+		if tErr := d.store.TransitionTerminal(ctx, sessionID, RunStateFailed, "turn_failed", err.Error()); tErr != nil {
+			d.recordPersistError(ctx, "supervisor", "TransitionTerminal", sessionID, tErr, map[string]any{"state": RunStateFailed, "attemptKey": attemptKey})
+		}
 		d.store.RecordEvent(ctx, "supervisor", "turn_failed", sessionID, "turn failed", err.Error(), map[string]any{"attemptKey": attemptKey})
 	}
 }
@@ -213,7 +232,11 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 
 	// Re-read fresh row under worker claim.
 	fresh, ok, err := d.store.GetSupervisedRun(ctx, run.SessionID)
-	if err != nil || !ok || (fresh.State != RunStateActive && fresh.State != RunStateBackoff) {
+	if err != nil {
+		d.recordPersistError(ctx, "supervisor", "GetSupervisedRun", run.SessionID, err, nil)
+		return
+	}
+	if !ok || (fresh.State != RunStateActive && fresh.State != RunStateBackoff) {
 		return
 	}
 	run = fresh
@@ -224,7 +247,9 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 	if d.registry.HasOpenSession(run.SessionID) {
 		if run.State == RunStateBackoff && run.BaseTurnKey != "" {
 			nextAttemptKey := fmt.Sprintf("%s:retry:%d", run.BaseTurnKey, max(1, run.AttemptCount))
-			_ = d.store.MarkTurnActive(ctx, run.SessionID, run.BaseTurnKey, nextAttemptKey, run.EphemeralMCPBound)
+			if mErr := d.store.MarkTurnActive(ctx, run.SessionID, run.BaseTurnKey, nextAttemptKey, run.EphemeralMCPBound); mErr != nil {
+				d.recordPersistError(ctx, "supervisor", "MarkTurnActive", run.SessionID, mErr, map[string]any{"nextAttemptKey": nextAttemptKey})
+			}
 			handled, retryErr := d.registry.TryRunBackoffRetryOnOpenSession(ctx, run.SessionID, run.BaseTurnKey, nextAttemptKey)
 			if handled {
 				d.handleTurnResult(ctx, run.SessionID, nextAttemptKey, retryErr)
@@ -259,7 +284,9 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 
 	// Refresh model mirror from authoritative session SQLite DB.
 	if savedModel := durablesession.ReadSavedModelFromRaw(raw); savedModel != "" && savedModel != run.Model {
-		_ = d.store.UpdateModelMirror(ctx, run.SessionID, savedModel, run.ThinkingLevel)
+		if mErr := d.store.UpdateModelMirror(ctx, run.SessionID, savedModel, run.ThinkingLevel); mErr != nil {
+			d.recordPersistError(ctx, "supervisor", "UpdateModelMirror", run.SessionID, mErr, map[string]any{"model": savedModel})
+		}
 		run.Model = savedModel
 	}
 
@@ -339,7 +366,7 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 	})
 	if !verdict.Safe {
 		closeOwner()
-		_, _, _ = d.store.TransitionNeedsAttentionWithOutbox(
+		if _, _, tErr := d.store.TransitionNeedsAttentionWithOutbox(
 			ctx, run.SessionID, "supervisor", verdict.Reason,
 			fmt.Sprintf("Session %s needs attention (%s)", run.SessionID, verdict.Reason),
 			verdict.Details, "",
@@ -350,19 +377,25 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 				"blockingIntents": verdict.BlockingIntents,
 			},
 			verdict.Details,
-		)
+		); tErr != nil {
+			d.recordPersistError(ctx, "supervisor", "TransitionNeedsAttentionWithOutbox", run.SessionID, tErr, map[string]any{"reason": verdict.Reason})
+		}
 		d.store.RecordEvent(ctx, "supervisor", "needs_attention", run.SessionID, "blocked recovery", verdict.Details, map[string]any{
 			"reason":          verdict.Reason,
 			"blockingIntents": verdict.BlockingIntents,
 		})
-		_ = d.FlushOutbox(ctx)
+		if fErr := d.FlushOutbox(ctx); fErr != nil {
+			d.recordPersistError(ctx, "supervisor", "FlushOutbox", run.SessionID, fErr, map[string]any{"reason": verdict.Reason})
+		}
 		return
 	}
 
 	// Reconcile pending_* mode switch if present.
 	if hasPendingMode {
 		if verdict.MatchedCandidate == "pending" {
-			_ = d.store.CommitModeSwitchPending(ctx, run.SessionID)
+			if cErr := d.store.CommitModeSwitchPending(ctx, run.SessionID); cErr != nil {
+				d.recordPersistError(ctx, "supervisor", "CommitModeSwitchPending", run.SessionID, cErr, map[string]any{"pendingMode": run.PendingExecMode})
+			}
 			run.ActiveExecMode = run.PendingExecMode
 			run.ActiveSandboxPolicyJSON = run.PendingSandboxPolicyJSON
 			run.ActiveSandboxImageRef = run.PendingSandboxImageRef
@@ -372,7 +405,9 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 			}
 			activePol = pendingPol
 		} else {
-			_ = d.store.RollbackModeSwitchPending(ctx, run.SessionID)
+			if rErr := d.store.RollbackModeSwitchPending(ctx, run.SessionID); rErr != nil {
+				d.recordPersistError(ctx, "supervisor", "RollbackModeSwitchPending", run.SessionID, rErr, map[string]any{"pendingMode": run.PendingExecMode})
+			}
 		}
 		run.PendingExecMode = ""
 		run.PendingSandboxPolicyJSON = ""
@@ -418,11 +453,15 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 	if run.State == RunStateBackoff {
 		if run.BaseTurnKey == "" {
 			closeOwner()
-			_ = d.store.TransitionTerminal(ctx, run.SessionID, RunStateFailed, "missing_base_turn_key", "cannot retry backoff without base_turn_key")
+			if tErr := d.store.TransitionTerminal(ctx, run.SessionID, RunStateFailed, "missing_base_turn_key", "cannot retry backoff without base_turn_key"); tErr != nil {
+				d.recordPersistError(ctx, "supervisor", "TransitionTerminal", run.SessionID, tErr, map[string]any{"state": RunStateFailed, "reason": "missing_base_turn_key"})
+			}
 			return
 		}
 		nextAttemptKey := fmt.Sprintf("%s:retry:%d", run.BaseTurnKey, max(1, run.AttemptCount))
-		_ = d.store.MarkTurnActive(ctx, run.SessionID, run.BaseTurnKey, nextAttemptKey, run.EphemeralMCPBound)
+		if mErr := d.store.MarkTurnActive(ctx, run.SessionID, run.BaseTurnKey, nextAttemptKey, run.EphemeralMCPBound); mErr != nil {
+			d.recordPersistError(ctx, "supervisor", "MarkTurnActive", run.SessionID, mErr, map[string]any{"nextAttemptKey": nextAttemptKey})
+		}
 		sess, openErr := d.factory.OpenSession(ctx, SessionOpenParams{
 			SessionID:           run.SessionID,
 			SessionDB:           run.SessionDB,
@@ -498,9 +537,15 @@ func decodeRunPolicies(run SupervisedRun) (activePol, pendingPol *policy.Effecti
 }
 
 func (d *Daemon) classifySettledRun(ctx context.Context, run SupervisedRun, raw durable.RawInspection) {
+	transition := func(state, reason, lastErr string) {
+		if tErr := d.store.TransitionTerminal(ctx, run.SessionID, state, reason, lastErr); tErr != nil {
+			d.recordPersistError(ctx, "supervisor", "TransitionTerminal", run.SessionID, tErr, map[string]any{"state": state, "reason": reason})
+		}
+	}
+
 	conv, err := durablesession.ParseRawConversation(raw)
 	if err != nil {
-		_ = d.store.TransitionTerminal(ctx, run.SessionID, RunStateFailed, "corrupt_state", err.Error())
+		transition(RunStateFailed, "corrupt_state", err.Error())
 		return
 	}
 
@@ -527,11 +572,11 @@ func (d *Daemon) classifySettledRun(ctx context.Context, run SupervisedRun, raw 
 	if found {
 		switch rec.Status {
 		case "completed":
-			_ = d.store.TransitionTerminal(ctx, run.SessionID, RunStateCompleted, "", "")
+			transition(RunStateCompleted, "", "")
 			d.store.RecordEvent(ctx, "supervisor", "settled_completed", run.SessionID, "classified settled turn as completed", "", nil)
 			return
 		case "canceled":
-			_ = d.store.TransitionTerminal(ctx, run.SessionID, RunStateCanceled, "canceled", rec.Error)
+			transition(RunStateCanceled, "canceled", rec.Error)
 			d.store.RecordEvent(ctx, "supervisor", "settled_canceled", run.SessionID, "classified settled turn as canceled", rec.Error, nil)
 			return
 		case "failed":
@@ -542,7 +587,7 @@ func (d *Daemon) classifySettledRun(ctx context.Context, run SupervisedRun, raw 
 					return
 				}
 			}
-			_ = d.store.TransitionTerminal(ctx, run.SessionID, RunStateFailed, "turn_failed", rec.Error)
+			transition(RunStateFailed, "turn_failed", rec.Error)
 			d.store.RecordEvent(ctx, "supervisor", "settled_failed", run.SessionID, "classified settled turn as failed", rec.Error, nil)
 			return
 		}
@@ -562,25 +607,25 @@ func (d *Daemon) classifySettledRun(ctx context.Context, run SupervisedRun, raw 
 	if latestGen != nil {
 		switch latestGen.Status {
 		case durable.Completed:
-			_ = d.store.TransitionTerminal(ctx, run.SessionID, RunStateCompleted, "", "")
+			transition(RunStateCompleted, "", "")
 			return
 		case durable.Canceled:
-			_ = d.store.TransitionTerminal(ctx, run.SessionID, RunStateCanceled, "canceled", latestGen.Error)
+			transition(RunStateCanceled, "canceled", latestGen.Error)
 			return
 		case durable.Failed, durable.Faulted, durable.Orphaned:
-			_ = d.store.TransitionTerminal(ctx, run.SessionID, RunStateFailed, string(latestGen.Status), latestGen.Error)
+			transition(RunStateFailed, string(latestGen.Status), latestGen.Error)
 			return
 		}
 	}
 	if conv.Aborted {
-		_ = d.store.TransitionTerminal(ctx, run.SessionID, RunStateCanceled, "canceled", "")
+		transition(RunStateCanceled, "canceled", "")
 		return
 	}
 	// If source == "queue" and no turn was submitted yet, keep active so scheduler State ② submits it.
 	if run.Source == "queue" {
 		return
 	}
-	_ = d.store.TransitionTerminal(ctx, run.SessionID, RunStateIdle, "", "")
+	transition(RunStateIdle, "", "")
 }
 
 // ApproveRequest carries parameters for `durad approve`.

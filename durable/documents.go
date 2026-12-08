@@ -219,7 +219,7 @@ func (tx *Tx) GetOrCreateDocument(def DocumentDefinition, initial func() (any, e
 
 func (tx *Tx) getOrCreateDocument(owner TaskID, def DocumentDefinition, initial func() (any, error)) (Document, error) {
 	doc, err := tx.document(owner, def)
-	if err != ErrNotFound {
+	if !errors.Is(err, ErrNotFound) {
 		return doc, err
 	}
 	if initial == nil {
@@ -248,10 +248,10 @@ func (tx *Tx) putDocument(owner TaskID, def DocumentDefinition, value any) error
 		return err
 	}
 	doc, err := tx.document(owner, def)
-	switch err {
-	case ErrNotFound:
+	switch {
+	case errors.Is(err, ErrNotFound):
 		_, err = tx.createDocument(owner, def.Key, def.Version, data)
-	case nil:
+	case err == nil:
 		_, err = tx.writeDocument(doc, data)
 	}
 	return err
@@ -329,7 +329,7 @@ func (tx *Tx) retireTaskDocuments(owner TaskID) error {
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var records []DocumentRecord
 	for rows.Next() {
 		record := DocumentRecord{Owner: owner}

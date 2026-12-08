@@ -272,24 +272,6 @@ func (f *StandardSessionFactory) resolveProviderAndModel(ctx context.Context, re
 	return prov, model, nil, nil
 }
 
-func normalizeExecMode(raw, fallback string) (string, error) {
-	mode := strings.ToLower(strings.TrimSpace(raw))
-	if mode == "" {
-		mode = strings.ToLower(strings.TrimSpace(fallback))
-	}
-	if mode == "" {
-		mode = "host"
-	}
-	switch mode {
-	case "host", "readonly", "sandbox", "container":
-		return mode, nil
-	case "ro":
-		return "readonly", nil
-	default:
-		return "", fmt.Errorf("unknown exec mode %q (use host, readonly, sandbox, or container)", raw)
-	}
-}
-
 func defaultProtectedPaths(sessionDB, journalDir string) []string {
 	var paths []string
 	if strings.TrimSpace(sessionDB) != "" {
@@ -465,12 +447,12 @@ func (f *StandardSessionFactory) buildCandidate(
 			}
 			tmpDir, mkErr := os.MkdirTemp("", "durad-fp-journal-*")
 			if mkErr != nil {
-				return nil, "", false, nil
+				return nil, "", false, fmt.Errorf("daemon: create temp fingerprint journal dir: %w", mkErr)
 			}
 			j, jErr := filejournal.Open(dir, tmpDir)
 			if jErr != nil {
 				_ = os.RemoveAll(tmpDir)
-				return nil, "", false, nil
+				return nil, "", false, fmt.Errorf("daemon: open temp fingerprint journal: %w", jErr)
 			}
 			return j, tmpDir, true, nil
 		}
@@ -514,6 +496,7 @@ type preparedRuntime struct {
 	hookAdapter        *hooks.CommandAdapter
 	traceRec           *trace.Recorder
 	system             string
+	explicitSystem     bool
 }
 
 func (r *preparedRuntime) closeResources() error {
@@ -623,10 +606,9 @@ func (f *StandardSessionFactory) prepareRuntime(ctx context.Context, params Sess
 	if system == "" {
 		system = f.cfg.System
 	}
-	if createJournal && system == "" && strings.TrimSpace(f.cfg.HomeDir) != "" {
-		if res, rErr := resources.LoadWithOptions(cwd, f.cfg.HomeDir, resolved.ProjectTrusted, resources.LoadOptions{}); rErr == nil {
-			system = res.SystemPrompt("")
-		}
+	explicitSystem := system != ""
+	if createJournal && !explicitSystem {
+		system = f.assembleSystemPrompt(cwd, resolved.ProjectTrusted, cand.Tools, mcpMgr)
 	}
 
 	return &preparedRuntime{
@@ -644,7 +626,18 @@ func (f *StandardSessionFactory) prepareRuntime(ctx context.Context, params Sess
 		hookAdapter:        hookAdapter,
 		traceRec:           traceRec,
 		system:             system,
+		explicitSystem:     explicitSystem,
 	}, nil
+}
+
+func (f *StandardSessionFactory) assembleSystemPrompt(cwd string, projectTrusted bool, tools []agent.Tool, mcpMgr *mcpclient.Manager) string {
+	var res *resources.Resources
+	if strings.TrimSpace(f.cfg.HomeDir) != "" {
+		if loaded, err := resources.LoadWithOptions(cwd, f.cfg.HomeDir, projectTrusted, resources.LoadOptions{}); err == nil {
+			res = loaded
+		}
+	}
+	return toolruntime.AssembleSystemPrompt(res, tools, mcpMgr)
 }
 
 // BuildToolCatalog constructs a candidate live tool catalog for fingerprint
@@ -719,6 +712,8 @@ func (f *StandardSessionFactory) OpenSession(ctx context.Context, params Session
 		provider:           rt.prov,
 		registry:           rt.registry,
 		system:             rt.system,
+		explicitSystem:     rt.explicitSystem,
+		projectTrusted:     rt.resolved.ProjectTrusted,
 		ds:                 ds,
 		treeMgr:            rt.treeMgr,
 		mcpMgr:             rt.mcpMgr,
@@ -740,20 +735,22 @@ type policySnapshotProvider interface {
 }
 
 type standardManagedSession struct {
-	factory    *StandardSessionFactory
-	id         string
-	cwd        string
-	path       string
-	journalDir string
-	provider   agent.Provider
-	registry   *provider.Registry
-	system     string
-	ds         *durablesession.Session
-	treeMgr    *orchestrate.TreeManager
-	mcpMgr     *mcpclient.Manager
-	mcpTools   []agent.Tool
-	traceRec   *trace.Recorder
-	params     SessionOpenParams
+	factory        *StandardSessionFactory
+	id             string
+	cwd            string
+	path           string
+	journalDir     string
+	provider       agent.Provider
+	registry       *provider.Registry
+	system         string
+	explicitSystem bool
+	projectTrusted bool
+	ds             *durablesession.Session
+	treeMgr        *orchestrate.TreeManager
+	mcpMgr         *mcpclient.Manager
+	mcpTools       []agent.Tool
+	traceRec       *trace.Recorder
+	params         SessionOpenParams
 
 	mu                 sync.Mutex
 	mode               string
@@ -768,13 +765,13 @@ type standardManagedSession struct {
 	closeErr  error
 }
 
-func (s *standardManagedSession) ID() string          { return s.id }
-func (s *standardManagedSession) CWD() string         { return s.cwd }
-func (s *standardManagedSession) Path() string        { return s.path }
-func (s *standardManagedSession) JournalDir() string  { return s.journalDir }
-func (s *standardManagedSession) Model() string       { return s.ds.Model() }
+func (s *standardManagedSession) ID() string                { return s.id }
+func (s *standardManagedSession) CWD() string               { return s.cwd }
+func (s *standardManagedSession) Path() string              { return s.path }
+func (s *standardManagedSession) JournalDir() string        { return s.journalDir }
+func (s *standardManagedSession) Model() string             { return s.ds.Model() }
 func (s *standardManagedSession) Messages() []agent.Message { return s.ds.Messages() }
-func (s *standardManagedSession) Abort()              { s.ds.Abort() }
+func (s *standardManagedSession) Abort()                    { s.ds.Abort() }
 
 func (s *standardManagedSession) ExecMode() string {
 	s.mu.Lock()
@@ -855,6 +852,7 @@ func (s *standardManagedSession) SetThinking(_ context.Context, level string) (a
 func (s *standardManagedSession) PrepareModeSwitch(ctx context.Context, modeID string) (*PreparedModeSwitch, error) {
 	s.mu.Lock()
 	curPol := s.effPolicy
+	curSystem := s.system
 	s.mu.Unlock()
 	nextPol, err := curPol.WithModeSwitch(modeID)
 	if err != nil {
@@ -870,13 +868,17 @@ func (s *standardManagedSession) PrepareModeSwitch(ctx context.Context, modeID s
 	if err != nil {
 		return nil, err
 	}
+	nextSystem := curSystem
+	if !s.explicitSystem {
+		nextSystem = s.factory.assembleSystemPrompt(s.cwd, s.projectTrusted, cand.Tools, s.mcpMgr)
+	}
 	return &PreparedModeSwitch{
 		Mode:              nextPol.StoredModeString(),
 		SandboxPolicyJSON: cand.SandboxPolicyJSON,
 		SandboxImageRef:   cand.SandboxImageRef,
 		PolicyJSON:        nextPolJSON,
 		Tools:             cand.Tools,
-		System:            s.system,
+		System:            nextSystem,
 		effPolicy:         nextPol,
 		cand:              cand,
 	}, nil
@@ -916,6 +918,7 @@ func (s *standardManagedSession) CommitModeSwitch(
 		oldBackend = s.backend
 		s.backend = backend
 		s.journal = journal
+		s.system = prep.System
 		s.mode = prep.Mode
 		s.effPolicy = prep.effPolicy
 		s.policySnapshotJSON = prep.PolicyJSON

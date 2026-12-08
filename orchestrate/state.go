@@ -22,9 +22,12 @@ const (
 )
 
 // SubagentsDocument is the root SQLite durable document storing the subagent tree state.
+// HistorySnapshot prunes superseded revisions so subagent updates and leases do not
+// accumulate unbounded historical rows in SQLite.
 var SubagentsDocument = durable.DocumentDefinition{
 	Key:     subagentsDocKey,
 	Version: subagentsDocVersion,
+	History: durable.HistorySnapshot,
 }
 
 var validSubagentID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)

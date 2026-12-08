@@ -25,6 +25,7 @@ func TestExportRejectsJSONLInput(t *testing.T) {
 	if err := os.WriteFile(path, []byte(`{"type":"dura-session","id":"legacy"}`+"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("HOME", t.TempDir())
 	t.Setenv("DURA_HOME", t.TempDir())
 	ioFile, err := os.CreateTemp(t.TempDir(), "io-*")
 	if err != nil {
@@ -49,6 +50,7 @@ func (p exportTestProvider) Stream(ctx context.Context, request agent.Request, e
 }
 
 func TestExportSavedSQLiteLeavesPendingPromptSuspended(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	path := filepath.Join(t.TempDir(), "durable.data")
 	ctx := context.Background()
 	promptCtx, suspend := context.WithCancel(ctx)
@@ -110,6 +112,7 @@ func TestExportSavedSQLiteLeavesPendingPromptSuspended(t *testing.T) {
 
 func runSavedExport(t *testing.T, path, destination string) []byte {
 	t.Helper()
+	t.Setenv("HOME", t.TempDir())
 	t.Setenv("DURA_HOME", t.TempDir())
 	stdout, err := os.CreateTemp(t.TempDir(), "stdout-*")
 	if err != nil {
