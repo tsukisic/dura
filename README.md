@@ -13,7 +13,7 @@ Dura 是一个用 Go 编写的可恢复 Agent 运行时与本机常驻守护进�
 
 ## 安装与多入口软链
 
-在 macOS / Linux 上使用 Go 1.27.1 或更新版本构建。启用 `grep` / `find` 工具时需 `PATH` 中有 `rg` 与 `fd`（或 `fdfind`）。
+在 macOS / Linux 上使用 Go 1.27.4 或更新版本构建。启用 `grep` / `find` 工具时需 `PATH` 中有 `rg` 与 `fd`（或 `fdfind`）。
 
 ```sh
 bin="$HOME/.local/bin"
