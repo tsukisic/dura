@@ -427,13 +427,14 @@ func TestDockerInFlightOrphanCleanupProtection(t *testing.T) {
 			// Populate fake `docker ps -a` output containing:
 			// 1. detName (in-flight creating!) -> MUST NOT be reaped
 			// 2. stale-same-inst (same instance, not tracked) -> MUST be reaped
-			// 3. dead-other-pid (other instance, dead PID 999999) -> MUST be reaped
-			// 4. alive-other-pid (other instance, live PID 12345) -> MUST NOT be reaped
+			// 3. dead-other-pid (other instance, dead PID 999999, same host+pidns) -> MUST be reaped
+			// 4. alive-other-pid (other instance, live PID 12345, same host+pidns) -> MUST NOT be reaped
+			curHost, curPIDNS := currentProcessScope()
 			psLines := strings.Join([]string{
-				"cid-inflight\t" + detName + "\tinst-live\t" + strconv.Itoa(os.Getpid()),
-				"cid-stale\tstale-same-inst\tinst-live\t" + strconv.Itoa(os.Getpid()),
-				"cid-dead\tdead-other-pid\tinst-old\t999999",
-				"cid-alive\talive-other-pid\tinst-other\t12345",
+				strings.Repeat("1", 64) + "\t" + detName + "\tinst-live\t" + strconv.Itoa(os.Getpid()) + "\t" + curHost + "\t" + curPIDNS,
+				strings.Repeat("2", 64) + "\tstale-same-inst\tinst-live\t" + strconv.Itoa(os.Getpid()) + "\t" + curHost + "\t" + curPIDNS,
+				strings.Repeat("3", 64) + "\tdead-other-pid\tinst-old\t999999\t" + curHost + "\t" + curPIDNS,
+				strings.Repeat("4", 64) + "\talive-other-pid\tinst-other\t12345\t" + curHost + "\t" + curPIDNS,
 			}, "\n") + "\n"
 			_ = os.WriteFile(filepath.Join(stateDir, "ps.txt"), []byte(psLines), 0o600)
 
@@ -593,5 +594,138 @@ func TestCleanupOrphanContainersDaemonUnavailableAndCancel(t *testing.T) {
 	})
 	if err != nil || len(reaped) != 0 {
 		t.Fatalf("missing docker binary should return (nil, nil), got reaped=%v err=%v", reaped, err)
+	}
+}
+
+func TestCleanupOrphanContainersScopeFullIDValidationAndBlockingCancel(t *testing.T) {
+	fullID := func(ch string) string { return strings.Repeat(ch, 64) }
+
+	// 1. Scope guard, --no-trunc, full 64-hex ID check, and strict PID validation.
+	var (
+		sawNoTrunc  bool
+		removedIDs  []string
+		checkedPIDs []int
+	)
+	psOut := strings.Join([]string{
+		fullID("a") + "\treap-same-scope\tinst-old\t99991\thost-a\tpid:[100]",
+		fullID("b") + "\tskip-other-host\tinst-old\t99992\thost-b\tpid:[100]",
+		fullID("c") + "\tskip-other-pidns\tinst-old\t99993\thost-a\tpid:[200]",
+		fullID("d") + "\tskip-missing-scope\tinst-old\t99994\t\t",
+		"short1234567\tskip-short-id\tinst-old\t99995\thost-a\tpid:[100]",
+		fullID("e") + "\tskip-bad-pid\tinst-old\t999999999999\thost-a\tpid:[100]",
+		"malformed-line-only-two-cols\tfoo",
+	}, "\n") + "\n"
+
+	reaped, err := CleanupOrphanContainers(context.Background(), "", DockerCleanupOptions{
+		Host:  "host-a",
+		PIDNS: "pid:[100]",
+		IsPIDDead: func(pid int) bool {
+			checkedPIDs = append(checkedPIDs, pid)
+			return true
+		},
+		ExecCmd: func(_ string, args ...string) *exec.Cmd {
+			if len(args) > 0 && args[0] == "ps" {
+				if slices.Contains(args, "--no-trunc") {
+					sawNoTrunc = true
+				}
+				cmd := exec.Command("/bin/sh", "-c", `printf '%s' "$DURA_TEST_PS"`)
+				cmd.Env = append(os.Environ(), "DURA_TEST_PS="+psOut)
+				return cmd
+			}
+			if len(args) >= 3 && args[0] == "rm" {
+				removedIDs = append(removedIDs, args[2])
+			}
+			return exec.Command("/bin/sh", "-c", "exit 0")
+		},
+	})
+	if !sawNoTrunc {
+		t.Fatal("expected docker ps to include --no-trunc")
+	}
+	if !slices.Equal(reaped, []string{"reap-same-scope"}) {
+		t.Fatalf("expected ONLY same host+pidns full-ID dead orphan reaped, got %v", reaped)
+	}
+	if !slices.Equal(removedIDs, []string{fullID("a")}) {
+		t.Fatalf("expected docker rm -f invoked ONLY on full 64-hex ID %s, got %v", fullID("a"), removedIDs)
+	}
+	if !slices.Equal(checkedPIDs, []int{99991}) {
+		t.Fatalf("expected isPIDDead called ONLY for valid same-scope PID 99991, got %v", checkedPIDs)
+	}
+	if err == nil || !strings.Contains(err.Error(), "non-full container ID") || !strings.Contains(err.Error(), "invalid dura.pid") || !strings.Contains(err.Error(), "malformed docker ps line") {
+		t.Fatalf("expected diagnostic errors for short ID, bad PID, and malformed line, got %v", err)
+	}
+
+	// 2. Blocking `docker ps` hits context deadline and kills subprocess promptly.
+	psTimeoutCtx, psCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer psCancel()
+	start := time.Now()
+	_, err = CleanupOrphanContainers(psTimeoutCtx, "", DockerCleanupOptions{
+		ExecCmd: func(_ string, _ ...string) *exec.Cmd {
+			return exec.Command("/bin/sh", "-c", "sleep 30")
+		},
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded on hung docker ps, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("hung docker ps did not abort promptly: %v", elapsed)
+	}
+
+	// 3. Real `rm -f` error + stderr on container #1 is preserved when container #2 `rm -f` is canceled mid-flight.
+	rmCtx, rmCancel := context.WithCancel(context.Background())
+	defer rmCancel()
+	twoOrphans := strings.Join([]string{
+		fullID("1") + "\torphan-err\tinst-old\t99901\thost-a\tpid:[100]",
+		fullID("2") + "\torphan-block\tinst-old\t99902\thost-a\tpid:[100]",
+	}, "\n") + "\n"
+	rm2Started := make(chan struct{}, 1)
+	go func() {
+		<-rm2Started
+		rmCancel()
+	}()
+	_, err = CleanupOrphanContainers(rmCtx, "", DockerCleanupOptions{
+		Host:      "host-a",
+		PIDNS:     "pid:[100]",
+		IsPIDDead: func(int) bool { return true },
+		ExecCmd: func(_ string, args ...string) *exec.Cmd {
+			if len(args) > 0 && args[0] == "ps" {
+				cmd := exec.Command("/bin/sh", "-c", `printf '%s' "$DURA_TEST_PS"`)
+				cmd.Env = append(os.Environ(), "DURA_TEST_PS="+twoOrphans)
+				return cmd
+			}
+			if len(args) >= 3 && args[0] == "rm" && args[2] == fullID("1") {
+				return exec.Command("/bin/sh", "-c", `printf '%s\n' 'Error response from daemon: container busy' >&2; exit 1`)
+			}
+			if len(args) >= 3 && args[0] == "rm" && args[2] == fullID("2") {
+				select {
+				case rm2Started <- struct{}{}:
+				default:
+				}
+				return exec.Command("/bin/sh", "-c", "sleep 30")
+			}
+			return exec.Command("/bin/sh", "-c", "exit 0")
+		},
+	})
+	if err == nil || !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "container busy") {
+		t.Fatalf("expected BOTH container busy stderr and context.Canceled preserved, got %v", err)
+	}
+
+	// 4. exec.ErrDot from LookPath is surfaced rather than silently swallowed as missing docker.
+	dotDir := t.TempDir()
+	dotDocker := filepath.Join(dotDir, "docker")
+	if err := os.WriteFile(dotDocker, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dotDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+	t.Setenv("PATH", ".")
+	_, err = CleanupOrphanContainers(context.Background(), "", DockerCleanupOptions{DockerBin: "docker"})
+	if !errors.Is(err, exec.ErrDot) {
+		t.Fatalf("expected exec.ErrDot surfaced from LookPath, got %v", err)
 	}
 }

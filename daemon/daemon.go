@@ -348,13 +348,16 @@ func Start(ctx context.Context, cfg Config) (*Daemon, error) {
 		d.runSchedulerLoop(loopCtx)
 	}()
 
-	// Launch bounded-timeout orphan Docker container GC asynchronously so
-	// absent, stopped, or slow Docker daemons never block or fail durad startup.
-	d.wg.Add(1)
-	go func() {
-		defer d.wg.Done()
-		d.runStartupOrphanContainerCleanup()
-	}()
+	// Launch bounded-timeout orphan Docker container GC asynchronously when
+	// configured (production durad wires daemon.DefaultOrphanContainerCleanup in
+	// CLI startup; tests leave it nil to stay isolated from host Docker daemons).
+	if d.cfg.OrphanContainerCleanup != nil {
+		d.wg.Add(1)
+		go func() {
+			defer d.wg.Done()
+			d.runStartupOrphanContainerCleanup()
+		}()
+	}
 
 	return d, nil
 }
@@ -483,12 +486,16 @@ func (d *Daemon) Close() error {
 	return d.closeErr
 }
 
+// DefaultOrphanContainerCleanup runs the production Docker orphan container
+// cleanup pass wired by durad on startup.
+func DefaultOrphanContainerCleanup(ctx context.Context) ([]string, error) {
+	return codingtools.CleanupOrphanContainers(ctx, "", codingtools.DockerCleanupOptions{})
+}
+
 func (d *Daemon) runStartupOrphanContainerCleanup() {
 	cleanupFn := d.cfg.OrphanContainerCleanup
 	if cleanupFn == nil {
-		cleanupFn = func(ctx context.Context) ([]string, error) {
-			return codingtools.CleanupOrphanContainers(ctx, "", codingtools.DockerCleanupOptions{})
-		}
+		return
 	}
 	timeout := d.cfg.OrphanContainerCleanupTimeout
 	if timeout <= 0 {
@@ -515,9 +522,11 @@ func (d *Daemon) runStartupOrphanContainerCleanup() {
 	if err == nil {
 		return
 	}
-	if errors.Is(err, codingtools.ErrDockerDaemonUnavailable) ||
-		errors.Is(err, exec.ErrNotFound) ||
-		(d.loopCtx.Err() != nil && errors.Is(err, context.Canceled)) {
+	if errors.Is(err, codingtools.ErrDockerDaemonUnavailable) || errors.Is(err, exec.ErrNotFound) {
+		return
+	}
+	filteredErr := filterShutdownCancelError(err, d.loopCtx.Err() != nil)
+	if filteredErr == nil {
 		return
 	}
 	meta := map[string]any{
@@ -533,9 +542,34 @@ func (d *Daemon) runStartupOrphanContainerCleanup() {
 		"docker_gc_error",
 		"",
 		"startup orphan Docker container cleanup failed",
-		err.Error(),
+		filteredErr.Error(),
 		meta,
 	)
+}
+
+// filterShutdownCancelError drops pure shutdown-induced context.Canceled leaves
+// from joined errors while preserving real removal/list errors recorded before
+// daemon shutdown.
+func filterShutdownCancelError(err error, shuttingDown bool) error {
+	if err == nil || !shuttingDown {
+		return err
+	}
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		var kept []error
+		for _, sub := range multi.Unwrap() {
+			if sub == nil {
+				continue
+			}
+			if f := filterShutdownCancelError(sub, true); f != nil {
+				kept = append(kept, f)
+			}
+		}
+		return errors.Join(kept...)
+	}
+	if errors.Is(err, context.Canceled) {
+		return nil
+	}
+	return err
 }
 
 func (d *Daemon) serveACP(lis net.Listener) {

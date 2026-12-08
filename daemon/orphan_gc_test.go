@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -312,12 +313,32 @@ func TestStartupOrphanContainerCleanup_DefaultProductionWiring(t *testing.T) {
 		t.Fatalf("probe PID %d unexpectedly still exists: %v", deadPID, err)
 	}
 
+	host, err := os.Hostname()
+	if err != nil || strings.TrimSpace(host) == "" {
+		t.Fatalf("os.Hostname: %q err=%v", host, err)
+	}
+	pidNS := runtime.GOOS
+	if runtime.GOOS == "linux" {
+		ns, nsErr := os.Readlink("/proc/self/ns/pid")
+		if nsErr != nil {
+			t.Fatalf("readlink /proc/self/ns/pid: %v", nsErr)
+		}
+		pidNS = ns
+	}
+
 	fakeBinDir := filepath.Join(root, "bin")
 	if err := os.MkdirAll(fakeBinDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	logFile := filepath.Join(root, "docker.log")
-	psOutput := fmt.Sprintf("cid-dead\tdura-sbx-dead-0\tinst-old\t%d\ncid-live\tdura-sbx-live-0\tinst-live\t%d\n", deadPID, os.Getpid())
+	deadCID := strings.Repeat("d", 64)
+	liveCID := strings.Repeat("a", 64)
+	foreignCID := strings.Repeat("f", 64)
+	psOutput := strings.Join([]string{
+		fmt.Sprintf("%s\tdura-sbx-dead-0\tinst-old\t%d\t%s\t%s", deadCID, deadPID, host, pidNS),
+		fmt.Sprintf("%s\tdura-sbx-live-0\tinst-live\t%d\t%s\t%s", liveCID, os.Getpid(), host, pidNS),
+		fmt.Sprintf("%s\tdura-sbx-remote-0\tinst-remote\t%d\tother-host\t%s", foreignCID, deadPID, pidNS),
+	}, "\n") + "\n"
 	psFile := filepath.Join(root, "ps.txt")
 	if err := os.WriteFile(psFile, []byte(psOutput), 0o600); err != nil {
 		t.Fatal(err)
@@ -344,13 +365,31 @@ exit 1
 	}
 	t.Setenv("PATH", fakeBinDir)
 
-	// Leave OrphanContainerCleanup nil to verify default production wiring into
-	// codingtools.CleanupOrphanContainers.
-	d, err := daemon.Start(ctx, daemon.Config{
-		DataDir:            filepath.Join(root, "data"),
-		MemoryDir:          filepath.Join(root, "mem"),
-		HomeDir:            filepath.Join(root, "home"),
+	// 1. Leaving OrphanContainerCleanup nil (default for unit/E2E tests) must NOT invoke docker.
+	dNoop, err := daemon.Start(ctx, daemon.Config{
+		DataDir:            filepath.Join(root, "data-noop"),
+		MemoryDir:          filepath.Join(root, "mem-noop"),
+		HomeDir:            filepath.Join(root, "home-noop"),
 		DisableMemoryLoops: true,
+	})
+	if err != nil {
+		t.Fatalf("daemon.Start (noop): %v", err)
+	}
+	if err := dNoop.Close(); err != nil {
+		t.Fatalf("dNoop.Close: %v", err)
+	}
+	if _, statErr := os.Stat(logFile); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected nil OrphanContainerCleanup to never invoke docker, statErr=%v", statErr)
+	}
+
+	// 2. Wiring daemon.DefaultOrphanContainerCleanup (production CLI path) reaps
+	//    ONLY the dead-PID same-host/same-pidns container by full 64-hex ID.
+	d, err := daemon.Start(ctx, daemon.Config{
+		DataDir:                filepath.Join(root, "data"),
+		MemoryDir:              filepath.Join(root, "mem"),
+		HomeDir:                filepath.Join(root, "home"),
+		DisableMemoryLoops:     true,
+		OrphanContainerCleanup: daemon.DefaultOrphanContainerCleanup,
 	})
 	if err != nil {
 		t.Fatalf("daemon.Start: %v", err)
@@ -374,7 +413,7 @@ exit 1
 		t.Fatalf("unmarshal metaJson: %v", err)
 	}
 	if meta.Count != 1 || len(meta.Containers) != 1 || meta.Containers[0] != "dura-sbx-dead-0" {
-		t.Fatalf("expected only dead-PID orphan container reaped, got %+v", meta)
+		t.Fatalf("expected only dead-PID same-scope orphan container reaped, got %+v", meta)
 	}
 
 	rawLog, err := os.ReadFile(logFile)
@@ -382,10 +421,48 @@ exit 1
 		t.Fatalf("read fake docker log: %v", err)
 	}
 	logStr := string(rawLog)
-	if !strings.Contains(logStr, "rm -f cid-dead") {
-		t.Fatalf("expected fake docker rm -f cid-dead, got:\n%s", logStr)
+	if !strings.Contains(logStr, "--no-trunc") {
+		t.Fatalf("expected docker ps --no-trunc, got:\n%s", logStr)
 	}
-	if strings.Contains(logStr, "cid-live") {
-		t.Fatalf("live-PID container cid-live must not be touched, got:\n%s", logStr)
+	if !strings.Contains(logStr, "rm -f "+deadCID) {
+		t.Fatalf("expected fake docker rm -f %s, got:\n%s", deadCID, logStr)
+	}
+	if strings.Contains(logStr, liveCID) || strings.Contains(logStr, foreignCID) {
+		t.Fatalf("live-PID or foreign-host container must not be touched, got:\n%s", logStr)
+	}
+}
+
+func TestStartupOrphanContainerCleanup_PreservesRealErrorOnShutdownCancel(t *testing.T) {
+	ctx := context.Background()
+	root := shortTempDir(t)
+	started := make(chan struct{})
+
+	d, err := daemon.Start(ctx, daemon.Config{
+		DataDir:            filepath.Join(root, "data"),
+		MemoryDir:          filepath.Join(root, "mem"),
+		HomeDir:            filepath.Join(root, "home"),
+		DisableMemoryLoops: true,
+		OrphanContainerCleanup: func(gcCtx context.Context) ([]string, error) {
+			close(started)
+			<-gcCtx.Done()
+			return nil, errors.Join(errors.New("rm container failed: busy"), gcCtx.Err())
+		},
+	})
+	if err != nil {
+		t.Fatalf("daemon.Start: %v", err)
+	}
+	<-started
+	if err := d.Close(); err != nil {
+		t.Fatalf("d.Close: %v", err)
+	}
+
+	store, err := daemon.OpenStore(filepath.Join(root, "data", daemon.DaemonDBFilename))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+	ev, ok := findDaemonEvent(t, store, "docker_gc_error")
+	if !ok || !strings.Contains(ev.Error, "rm container failed: busy") {
+		t.Fatalf("expected real rm error preserved despite shutdown cancel, ok=%v ev=%+v", ok, ev)
 	}
 }

@@ -129,20 +129,21 @@ func daemonRunCommand(ctx context.Context, args []string, out, stderr io.Writer)
 	}
 	cwd, _ := os.Getwd()
 	dCfg := daemon.Config{
-		DataDir:               resolvedData,
-		MemoryDir:             memoryDir,
-		HomeDir:               homeDir,
-		SessionDir:            sessionDir,
-		DefaultCWD:            cwd,
-		DefaultSandboxMode:    sandboxMode,
-		DefaultSandboxBackend: sandboxBackend,
-		DefaultSandboxImage:   sandboxImage,
-		Model:                 model,
-		API:                   api,
-		BaseURL:               baseURL,
-		APIKey:                apiKey,
-		TickInterval:          tick,
-		Stderr:                stderr,
+		DataDir:                resolvedData,
+		MemoryDir:              memoryDir,
+		HomeDir:                homeDir,
+		SessionDir:             sessionDir,
+		DefaultCWD:             cwd,
+		DefaultSandboxMode:     sandboxMode,
+		DefaultSandboxBackend:  sandboxBackend,
+		DefaultSandboxImage:    sandboxImage,
+		Model:                  model,
+		API:                    api,
+		BaseURL:                baseURL,
+		APIKey:                 apiKey,
+		TickInterval:           tick,
+		Stderr:                 stderr,
+		OrphanContainerCleanup: daemon.DefaultOrphanContainerCleanup,
 	}
 	if networkAccessExplicit {
 		v := networkAccess
