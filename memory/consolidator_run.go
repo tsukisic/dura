@@ -20,6 +20,7 @@ const (
 	consolidateTick         = time.Minute
 	consolidateMinPeriod    = 5 * time.Minute
 	consolidateRetryBackoff = 10 * time.Minute
+	consolidateRunTimeout   = 30 * time.Minute
 
 	// watcherCheckTick is how often the fallback watcher loop checks its
 	// configured WatchCheckMinutes, and watcherCheckTimeout bounds one check.
@@ -271,7 +272,7 @@ func (e *MemoryEngine) runScheduledConsolidate(ctx context.Context, in Consolida
 	if consolidateInterval(cfg.ConsolidateHours) == 0 {
 		return false, nil
 	}
-	runCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	runCtx, cancel := context.WithTimeout(ctx, consolidateRunTimeout)
 	defer cancel()
 	report, err := e.runConsolidate(runCtx, in)
 	if err != nil {

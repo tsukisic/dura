@@ -30,7 +30,10 @@ const (
 	errorBodySize = 8 << 10
 )
 
-var errModelOutputTruncated = errors.New("模型输出达到长度上限被截断")
+var (
+	errModelOutputTruncated = errors.New("模型输出达到长度上限被截断")
+	errStreamPrematureEOF   = errors.New("模型流式回复提前中断（未收到结束标记）")
+)
 
 // ChatMessage is one turn of an OpenAI-compatible conversation. ToolCalls is
 // set on assistant turns that asked for tools, ToolCallID on the tool turns
@@ -153,24 +156,34 @@ func (c *ChatClient) Complete(ctx context.Context, messages []ChatMessage) (Chat
 
 // toolLoopOptions tunes RunToolLoop. OnText receives streamed text deltas and
 // OnTool each finished tool call, for live preview and the transcript.
+// StopWhen, when non-nil, is checked after every individual tool call and
+// short-circuits both any remaining tool calls in the same turn and future
+// turns once it returns true. OnStepStart is invoked before each turn with the
+// 1-based step index and maxStep. OnNoToolCall lets callers decide whether a
+// plain-text turn without tool calls should terminate, fail, or inject a
+// follow-up user message to keep steering the loop.
 type toolLoopOptions struct {
-	MaxStep int
-	OnText  func(string)
-	OnTool  func(call ToolCall, output string, err error)
+	MaxStep      int
+	OnText       func(string)
+	OnTool       func(call ToolCall, output string, err error)
+	OnStepStart  func(step, maxStep int)
+	StopWhen     func() bool
+	OnNoToolCall func(reply ChatMessage, step, maxStep int) (followUp string, stop bool, err error)
 }
 
 type toolLoopResult struct {
 	Messages []ChatMessage
 	// Text is the last text the model produced, which is its answer.
-	Text  string
-	Steps int
+	Text      string
+	Steps     int
+	Exhausted bool
 }
 
 // RunToolLoop streams one turn: ask, run the tools the model asked for one at
 // a time, feed their output back, and repeat until the model answers without
-// tools or MaxStep steps are used. There is no shell tool and no way for a
-// tool to be called out of turn, so a misbehaving model cannot widen its
-// reach.
+// tools, StopWhen fires, or MaxStep steps are used. There is no shell tool and
+// no way for a tool to be called out of turn, so a misbehaving model cannot
+// widen its reach.
 func (c *ChatClient) RunToolLoop(ctx context.Context, messages []ChatMessage, tools []Tool, options toolLoopOptions) (toolLoopResult, error) {
 	if options.MaxStep <= 0 {
 		options.MaxStep = 10
@@ -179,6 +192,9 @@ func (c *ChatClient) RunToolLoop(ctx context.Context, messages []ChatMessage, to
 	for step := range options.MaxStep {
 		if err := ctx.Err(); err != nil {
 			return result, err
+		}
+		if options.OnStepStart != nil {
+			options.OnStepStart(step+1, options.MaxStep)
 		}
 		reply, err := c.chat(ctx, result.Messages, tools, true, options.OnText)
 		if err != nil {
@@ -190,7 +206,20 @@ func (c *ChatClient) RunToolLoop(ctx context.Context, messages []ChatMessage, to
 			result.Text = text
 		}
 		if len(reply.ToolCalls) == 0 {
-			return result, nil
+			if options.OnNoToolCall == nil {
+				return result, nil
+			}
+			followUp, stop, hookErr := options.OnNoToolCall(reply, step+1, options.MaxStep)
+			if hookErr != nil {
+				return result, hookErr
+			}
+			if stop {
+				return result, nil
+			}
+			if strings.TrimSpace(followUp) != "" {
+				result.Messages = append(result.Messages, ChatMessage{Role: "user", Content: followUp})
+			}
+			continue
 		}
 		for _, call := range reply.ToolCalls {
 			output, runErr := runTool(ctx, tools, call)
@@ -201,8 +230,12 @@ func (c *ChatClient) RunToolLoop(ctx context.Context, messages []ChatMessage, to
 				return result, runErr
 			}
 			result.Messages = append(result.Messages, ChatMessage{Role: "tool", ToolCallID: call.ID, Content: output})
+			if options.StopWhen != nil && options.StopWhen() {
+				return result, nil
+			}
 		}
 	}
+	result.Exhausted = true
 	return result, nil
 }
 
@@ -343,6 +376,7 @@ func readChatStream(ctx context.Context, body io.Reader, onText func(string)) (C
 	var text strings.Builder
 	var calls []ToolCall
 	var finishReason string
+	var sawDone bool
 	for {
 		if err := ctx.Err(); err != nil {
 			return reply, err
@@ -352,6 +386,7 @@ func readChatStream(ctx context.Context, body io.Reader, onText func(string)) (C
 		if strings.HasPrefix(trimmed, "data:") {
 			payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
 			if payload == "[DONE]" {
+				sawDone = true
 				break
 			}
 			if payload != "" {
@@ -411,6 +446,9 @@ func readChatStream(ctx context.Context, body io.Reader, onText func(string)) (C
 	reply.ToolCalls = calls
 	if strings.EqualFold(strings.TrimSpace(finishReason), "length") {
 		return reply, errModelOutputTruncated
+	}
+	if !sawDone && strings.TrimSpace(finishReason) == "" {
+		return reply, errStreamPrematureEOF
 	}
 	return reply, nil
 }

@@ -156,7 +156,7 @@ func (e *MemoryEngine) ContextForSession(in ContextInput) (MemoryContextResult, 
 	}
 	result := MemoryContextResult{Scope: scope.Scope, Origin: scope.Origin, Cwd: scope.Cwd,
 		Branch: scope.Branch, Commit: scope.Commit}
-	result.MemorySummary = e.readCoreFile(memorySummaryFile, memorySummaryBytes)
+	result.MemorySummary = e.readCoreFile(memorySummaryFile, memorySummaryReadMaxBytes)
 	if topics, primaryCount, tErr := e.SelectContextTopicsWithMeta(scope.Scope, scope.Cwd, memoryContextMaxTopics); tErr == nil {
 		result.PrimaryTopicCount = primaryCount
 		if in.DeferAmbiguousTopics && (scope.Scope == memoryGlobalScope || primaryCount != 1) {

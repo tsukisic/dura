@@ -19,54 +19,6 @@ import (
 	"unicode/utf8"
 )
 
-func TestEnsureBudgetedMarkdownRunsSecondRoundUntilUnderSoftLimit(t *testing.T) {
-	round := 0
-	var seenPrompts []string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Messages []ChatMessage `json:"messages"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			t.Fatalf("decode compact request: %v", err)
-		}
-		if len(req.Messages) > 1 {
-			seenPrompts = append(seenPrompts, req.Messages[1].Content)
-		}
-		round++
-		var reply string
-		if round == 1 {
-			// Still > softBytes (10000) but <= hardBytes (14000): the old loop
-			// broke out early here and left the file stranded above softBytes.
-			reply = "# Memory Summary\n\n## User Profile\n- akane\n\n## User Preferences\n- 简洁\n\n## General Tips\n- 通用\n\n## Topic Map\n- **toolchain-ops**：" + strings.Repeat("版本细节参数记录", 440) + " [topics/toolchain-ops.md]\n"
-		} else {
-			reply = "# Memory Summary\n\n## User Profile\n- akane\n\n## User Preferences\n- 简洁\n\n## General Tips\n- 通用\n\n## Topic Map\n- **toolchain-ops**：本机工具链与代理运维基线 [topics/toolchain-ops.md]\n"
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"choices": []map[string]any{{"message": map[string]string{"content": reply}}},
-		})
-	}))
-	defer server.Close()
-
-	client := &ChatClient{BaseURL: server.URL, Model: "test", HTTPClient: server.Client()}
-	bloated := "# Memory Summary\n\n## User Profile\n- akane\n\n## User Preferences\n- 简洁\n\n## General Tips\n- 通用\n\n## Topic Map\n- **toolchain-ops**：" + strings.Repeat("超长工具链细节参数", 450) + " [topics/toolchain-ops.md]\n"
-	got, calls, err := ensureBudgetedMarkdown(
-		context.Background(), client, stage2CompactInstructions, "全局总览 memory_summary.md",
-		bloated, memorySummarySoftBytes, memorySummaryBytes, validateMemorySummary,
-	)
-	if err != nil {
-		t.Fatalf("ensureBudgetedMarkdown failed: %v", err)
-	}
-	if calls != 2 {
-		t.Fatalf("expected 2 compaction rounds to converge under softBytes, got %d", calls)
-	}
-	if len(got) > memorySummarySoftBytes {
-		t.Fatalf("expected compacted summary <= %d bytes, got %d", memorySummarySoftBytes, len(got))
-	}
-	if len(seenPrompts) < 2 || !strings.Contains(seenPrompts[0], "toolchain-ops") || !strings.Contains(seenPrompts[1], "上一轮压缩后仍高于软上限") {
-		t.Fatalf("expected oversized Topic Map hint and round-2 escalation in prompts, got: %#v", seenPrompts)
-	}
-}
-
 func TestTopicArchiveRestoreAndReadFallback(t *testing.T) {
 	engine, _, memRoot := sessionEngine(t)
 	now := mustTime(t, "2026-12-02T10:00:00Z")
@@ -195,12 +147,11 @@ func TestStage2LifecycleMergeAndRetireFreesSlotAtomically(t *testing.T) {
 	}
 
 	// First test failure atomicity: if Stage 2B fails for target card, llmexp must NOT be archived.
-	failCall := 0
+	var failCall atomic.Int32
 	failServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		failCall++
-		if failCall == 1 {
+		if failCall.Add(1) == 1 {
 			plan := `{
-  "memory_summary": "# Memory Summary\n\n## User Profile\n- akane\n\n## User Preferences\n- ok\n\n## General Tips\n- ok\n\n## Topic Map\n- **life-writing**：合并诗歌与写诗实验 [topics/life-writing.md]\n",
+  "update_summary": false,
   "merge_topics": [{"from": "llmexp", "into": "life-writing", "reason": "语义重合"}],
   "topic_updates": []
 }`
@@ -224,31 +175,47 @@ func TestStage2LifecycleMergeAndRetireFreesSlotAtomically(t *testing.T) {
 	}
 
 	// Now run a succeeding pass that merges llmexp -> life-writing AND creates new-tenth in the freed slot.
-	var sawMergeSource bool
-	okCall := 0
+	var sawMergeSource atomic.Bool
 	okServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Messages []ChatMessage `json:"messages"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
-		okCall++
-		var reply string
+		sys, user := req.Messages[0].Content, req.Messages[1].Content
 		switch {
-		case okCall == 1:
-			reply = `{
-  "memory_summary": "# Memory Summary\n\n## User Profile\n- akane\n\n## User Preferences\n- ok\n\n## General Tips\n- ok\n\n## Topic Map\n- **life-writing**：诗歌与写诗实验合卡 [topics/life-writing.md]\n- **new-tenth**：新项目主线 [topics/new-tenth.md]\n",
+		case strings.Contains(sys, "Stage 2A"):
+			reply := `{
+  "update_summary": true,
+  "summary_notes": "更新合卡与新主线",
   "merge_topics": [{"from": "llmexp", "into": "life-writing", "reason": "语义重合"}],
   "topic_updates": [{"slug": "new-tenth", "title": "新项目主线", "scopes": ["project:github.com/tsukisic/new-proj"], "source_files": ["summaries/2026-12-02-antigravity-smerge-new.md"]}]
 }`
-		case strings.Contains(req.Messages[1].Content, "主题 slug：life-writing"):
-			if strings.Contains(req.Messages[1].Content, "语料工程与作息相位审计") {
-				sawMergeSource = true
+			_ = json.NewEncoder(w).Encode(map[string]any{"choices": []map[string]any{{"message": map[string]string{"content": reply}}}})
+		case strings.Contains(sys, "Stage 2B") && strings.Contains(user, "主题 slug：life-writing"):
+			if strings.Contains(user, "语料工程与作息相位审计") {
+				sawMergeSource.Store(true)
 			}
-			reply = "# 诗歌与创作\n\n- 46 首诗歌审美 + 7810 条语料相位审计（并入自 llmexp）。"
+			writeBoardToolCallsSSE(w,
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "合卡进展", "body": "- 46 首诗歌审美 + 7810 条语料相位审计（并入自 llmexp）。"}},
+				testToolCallSpec{Name: "finish"},
+			)
+		case strings.Contains(sys, "Stage 2B") && strings.Contains(user, "主题 slug：new-tenth"):
+			writeBoardToolCallsSSE(w,
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "定位", "body": "- 占据腾出的第 10 卡槽。"}},
+				testToolCallSpec{Name: "finish"},
+			)
+		case strings.Contains(sys, "Stage 2C"):
+			writeBoardToolCallsSSE(w,
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Profile", "body": "- akane"}},
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Preferences", "body": "- ok"}},
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "General Tips", "body": "- ok"}},
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "Topic Map", "body": "- **life-writing**：诗歌与写诗实验合卡 [topics/life-writing.md]\n- **new-tenth**：新项目主线 [topics/new-tenth.md]"}},
+				testToolCallSpec{Name: "finish"},
+			)
 		default:
-			reply = "# 新项目主线\n\n- 占据腾出的第 10 卡槽。"
+			t.Errorf("unexpected prompt:\nsys=%s\nuser=%s", sys, user)
+			http.Error(w, "unexpected", http.StatusInternalServerError)
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"choices": []map[string]any{{"message": map[string]string{"content": reply}}}})
 	}))
 	defer okServer.Close()
 
@@ -257,7 +224,7 @@ func TestStage2LifecycleMergeAndRetireFreesSlotAtomically(t *testing.T) {
 	if err != nil || !updated {
 		t.Fatalf("Stage 2 merge+new pass failed: updated=%v err=%v", updated, err)
 	}
-	if !sawMergeSource {
+	if !sawMergeSource.Load() {
 		t.Fatal("expected Stage 2B compileTopicCard for life-writing to receive llmexp body")
 	}
 	active, err := engine.ListTopicCards()
@@ -631,23 +598,18 @@ func TestStage2MergeCarriesNewEvidenceRejectsConflictingRetireAndSyncsTopicMap(t
 		t.Fatal(err)
 	}
 
-	var lifeSawMergedEvidence bool
-	var retireSawExplicit bool
-	callNum := 0
+	var lifeSawMergedEvidence, retireSawExplicit atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Messages []ChatMessage `json:"messages"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
-		callNum++
-		var reply string
+		sys, user := req.Messages[0].Content, req.Messages[1].Content
 		switch {
-		case callNum == 1:
-			// Deliberately list only 1 bloated line in Topic Map, route new evidence to llmexp
-			// (being merged into life-writing) and retire-me (conflicting retire), and update sibling
-			// with related:["llmexp"].
-			reply = fmt.Sprintf(`{
-  "memory_summary": "# Memory Summary\n\n## User Profile\n- akane\n\n## User Preferences\n- 简洁\n\n## General Tips\n- 稳健\n\n## Topic Map\n- **life-writing**：%s [topics/life-writing.md]\n",
+		case strings.Contains(sys, "Stage 2A"):
+			reply := fmt.Sprintf(`{
+  "update_summary": true,
+  "summary_notes": "同步合并与目录",
   "merge_topics": [{"from": "llmexp", "into": "life-writing", "reason": "合并写诗与创作"}],
   "retire_topics": [{"slug": "retire-me", "reason": "误判不活跃"}],
   "topic_updates": [
@@ -655,22 +617,42 @@ func TestStage2MergeCarriesNewEvidenceRejectsConflictingRetireAndSyncsTopicMap(t
     {"slug": "retire-me", "explicit_ids": [%q], "notes": "新决策"},
     {"slug": "sibling", "related": ["llmexp"], "notes": "同轮更新兄弟卡"}
   ]
-}`, strings.Repeat("超长路标描述", 40), sumFile, expRes.ID)
-		case strings.Contains(req.Messages[1].Content, "主题 slug：life-writing"):
-			if strings.Contains(req.Messages[1].Content, "EVIDENCE_FROM_MERGED_SOURCE_CARD") &&
-				strings.Contains(req.Messages[1].Content, "本轮写诗新发现") {
-				lifeSawMergedEvidence = true
+}`, sumFile, expRes.ID)
+			_ = json.NewEncoder(w).Encode(map[string]any{"choices": []map[string]any{{"message": map[string]string{"content": reply}}}})
+		case strings.Contains(sys, "Stage 2B") && strings.Contains(user, "主题 slug：life-writing"):
+			if strings.Contains(user, "EVIDENCE_FROM_MERGED_SOURCE_CARD") &&
+				strings.Contains(user, "本轮写诗新发现") {
+				lifeSawMergedEvidence.Store(true)
 			}
-			reply = "# 诗歌与创作\n\n- 已吸收旧 llmexp 与本轮新证据。"
-		case strings.Contains(req.Messages[1].Content, "主题 slug：retire-me"):
-			if strings.Contains(req.Messages[1].Content, "EVIDENCE_FOR_RETIRE_CANDIDATE") {
-				retireSawExplicit = true
+			writeBoardToolCallsSSE(w,
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "合卡进展", "body": "- 已吸收旧 llmexp 与本轮新证据。"}},
+				testToolCallSpec{Name: "finish"},
+			)
+		case strings.Contains(sys, "Stage 2B") && strings.Contains(user, "主题 slug：retire-me"):
+			if strings.Contains(user, "EVIDENCE_FOR_RETIRE_CANDIDATE") {
+				retireSawExplicit.Store(true)
 			}
-			reply = "# 有新证据的卡\n\n- 吸收了本轮新显式记忆。"
+			writeBoardToolCallsSSE(w,
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "新决策", "body": "- 吸收了本轮新显式记忆。"}},
+				testToolCallSpec{Name: "finish"},
+			)
+		case strings.Contains(sys, "Stage 2B"):
+			writeBoardToolCallsSSE(w,
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "进展", "body": "- 同轮更新完成。"}},
+				testToolCallSpec{Name: "finish"},
+			)
+		case strings.Contains(sys, "Stage 2C"):
+			writeBoardToolCallsSSE(w,
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Profile", "body": "- akane"}},
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Preferences", "body": "- 简洁"}},
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "General Tips", "body": "- 稳健"}},
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "Topic Map", "body": fmt.Sprintf("- **life-writing**：%s [topics/life-writing.md]", strings.Repeat("超长路标描述", 40))}},
+				testToolCallSpec{Name: "finish"},
+			)
 		default:
-			reply = "# 兄弟主题卡\n\n- 同轮更新完成。"
+			t.Errorf("unexpected prompt:\nsys=%s\nuser=%s", sys, user)
+			http.Error(w, "unexpected", http.StatusInternalServerError)
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"choices": []map[string]any{{"message": map[string]string{"content": reply}}}})
 	}))
 	defer server.Close()
 
@@ -679,10 +661,10 @@ func TestStage2MergeCarriesNewEvidenceRejectsConflictingRetireAndSyncsTopicMap(t
 	if err != nil || !updated {
 		t.Fatalf("Stage 2 pass failed: updated=%v err=%v", updated, err)
 	}
-	if !lifeSawMergedEvidence {
+	if !lifeSawMergedEvidence.Load() {
 		t.Fatal("expected merge target life-writing to receive new evidence routed to merged source llmexp")
 	}
-	if !retireSawExplicit {
+	if !retireSawExplicit.Load() {
 		t.Fatal("expected conflicting retire-me to stay active and consume its new explicit evidence")
 	}
 	active, err := engine.ListTopicCards()
@@ -720,21 +702,21 @@ func TestStage2MergeCarriesNewEvidenceRejectsConflictingRetireAndSyncsTopicMap(t
 		t.Fatalf("retired slug slot-f still listed in memory_summary.md")
 	}
 
-	// CLI merge --no-llm must reject combining oversized cards (> 10,000 B) BEFORE writing or archiving.
+	// CLI merge --no-llm must reject combining oversized cards (> 12,000 B hard limit) BEFORE writing or archiving.
 	if _, err := engine.writeTopicCard(MemoryTopicCard{
-		Slug: "big-a", Title: "大卡A", Body: "# 大卡A\n\n" + strings.Repeat("甲", 2000),
+		Slug: "big-a", Title: "大卡A", Body: "# 大卡A\n\n" + strings.Repeat("甲", 2200),
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := engine.writeTopicCard(MemoryTopicCard{
-		Slug: "big-b", Title: "大卡B", Body: "# 大卡B\n\n" + strings.Repeat("乙", 2000),
+		Slug: "big-b", Title: "大卡B", Body: "# 大卡B\n\n" + strings.Repeat("乙", 2200),
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := engine.ManageTopic(context.Background(), TopicManageInput{
 		Action: "merge", From: "big-a", Into: "big-b", NoLLM: true,
 	}); err == nil {
-		t.Fatal("expected --no-llm merge exceeding 10,000 B hard limit to fail before writing")
+		t.Fatal("expected --no-llm merge exceeding 12,000 B hard limit to fail before writing")
 	}
 	activeAfterOversize, _ := engine.ListTopicCards()
 	if _, ok := topicCardsBySlug(activeAfterOversize)["big-a"]; !ok {
@@ -765,10 +747,16 @@ func TestConcurrentMergeDetectsStaleSnapshotWithoutOverwriting(t *testing.T) {
 		if strings.Contains(prompt, "A独有结论") {
 			close(aEntered)
 			<-releaseA
-			_ = json.NewEncoder(w).Encode(map[string]any{"choices": []map[string]any{{"message": map[string]string{"content": "# 目标\n\n- 仅含A（旧基线）。"}}}})
+			writeBoardToolCallsSSE(w,
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "并入", "body": "- 仅含A（旧基线）。"}},
+				testToolCallSpec{Name: "finish"},
+			)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"choices": []map[string]any{{"message": map[string]string{"content": "# 目标\n\n- 已并入B独有结论。"}}}})
+		writeBoardToolCallsSSE(w,
+			testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "并入", "body": "- 已并入B独有结论。"}},
+			testToolCallSpec{Name: "finish"},
+		)
 	}))
 	defer server.Close()
 
