@@ -11,6 +11,7 @@ import (
 )
 
 func TestBuildToolCatalogTempJournalErrorPropagates(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	workDir := t.TempDir()
 	badTmp := filepath.Join(t.TempDir(), "not-a-dir")
 	if err := os.WriteFile(badTmp, []byte("x"), 0o600); err != nil {

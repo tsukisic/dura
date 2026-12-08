@@ -154,6 +154,7 @@ func TestSessionDirectoryNormalizationAndRegistryLookup(t *testing.T) {
 
 func TestDeleteSessionRemovesEmptyBucketDirAndPreservesNonEmptyDir(t *testing.T) {
 	ctx := context.Background()
+	t.Setenv("HOME", t.TempDir())
 	root := shortTempDir(t)
 	home := filepath.Join(root, "home")
 	workSingle := filepath.Join(root, "work-single")
@@ -267,6 +268,7 @@ func TestDeleteSessionRemovesEmptyBucketDirAndPreservesNonEmptyDir(t *testing.T)
 
 func TestDeleteSessionDirSafetyAndConcurrentCreateDelete(t *testing.T) {
 	ctx := context.Background()
+	t.Setenv("HOME", t.TempDir())
 	root := shortTempDir(t)
 	home := filepath.Join(root, "home")
 	work := filepath.Join(root, "work")

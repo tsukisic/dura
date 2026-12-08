@@ -265,7 +265,7 @@ func Build(ctx context.Context, req BuildRequest) (*Candidate, error) {
 			cand.JournalOwned = owned
 		}
 
-		sbPolicy := buildWorkspaceWriteSandboxPolicy(cwd, eff, req.Source, req.ProtectedPaths, cand.Journal, req.ProtectJournalDir, req.FallbackDockerImage)
+		sbPolicy := buildWorkspaceWriteSandboxPolicy(cwd, eff, req.ProtectedPaths, cand.Journal, req.ProtectJournalDir, req.FallbackDockerImage)
 		norm, err := codingtools.NormalizeSandboxPolicy(sbPolicy)
 		if err != nil {
 			cand.Cleanup()
@@ -343,20 +343,12 @@ func Build(ctx context.Context, req BuildRequest) (*Candidate, error) {
 func buildWorkspaceWriteSandboxPolicy(
 	cwd string,
 	eff policy.EffectivePolicy,
-	source string,
 	protectedPaths []string,
 	journal *filejournal.Journal,
 	protectJournalDir bool,
 	fallbackDockerImage string,
 ) codingtools.SandboxPolicy {
-	var sbPolicy codingtools.SandboxPolicy
-	if eff.IsLegacy() && source != "queue" {
-		sbPolicy = codingtools.DefaultSandboxPolicy(cwd)
-		sbPolicy.AllowNetwork = eff.NetworkAccess
-		sbPolicy.ReadableRoots = slices.Clone(eff.ReadableRoots)
-	} else {
-		sbPolicy = codingtools.WorkspaceWriteSandboxPolicy(cwd, eff.NetworkAccess, eff.ReadableRoots)
-	}
+	sbPolicy := codingtools.WorkspaceWriteSandboxPolicy(cwd, eff.NetworkAccess, eff.ReadableRoots)
 	sbPolicy.ProtectedPaths = append(sbPolicy.ProtectedPaths, protectedPaths...)
 	if protectJournalDir && journal != nil {
 		if jDir := strings.TrimSpace(journal.StateDir()); jDir != "" && !slices.Contains(sbPolicy.ProtectedPaths, jDir) {

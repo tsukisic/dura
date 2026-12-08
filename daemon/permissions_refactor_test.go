@@ -657,6 +657,7 @@ func TestDaemonResolvesModelsJSONFromHomeDir(t *testing.T) {
 
 func TestDaemonExplicitSystemPromptOverridePreserved(t *testing.T) {
 	ctx := context.Background()
+	t.Setenv("HOME", t.TempDir())
 	homeDir := t.TempDir()
 	workDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(homeDir, "AGENTS.md"), []byte("SHOULD_NOT_OVERRIDE"), 0o600); err != nil {
