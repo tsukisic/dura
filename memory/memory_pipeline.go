@@ -1055,7 +1055,7 @@ func (e *MemoryEngine) runStage2MemorySummaryPass(ctx context.Context, client *C
 		rebuild:    rebuild,
 		onProgress: onProgress,
 	}
-	shouldRun, err := st.collect()
+	shouldRun, err := st.collect(ctx)
 	if err != nil || !shouldRun {
 		return false, nil, 0, err
 	}
@@ -1072,7 +1072,7 @@ func (e *MemoryEngine) runStage2MemorySummaryPass(ctx context.Context, client *C
 		recordStage2Error(e.store, st.cursor, err, now)
 		return false, nil, st.calls, err
 	}
-	if err := st.commitFiles(); err != nil {
+	if err := st.commitFiles(ctx); err != nil {
 		recordStage2Error(e.store, st.cursor, err, now)
 		return false, st.writtenTopics, st.calls, err
 	}
@@ -1082,7 +1082,10 @@ func (e *MemoryEngine) runStage2MemorySummaryPass(ctx context.Context, client *C
 	return true, st.writtenTopics, st.calls, nil
 }
 
-func (st *stage2State) collect() (bool, error) {
+func (st *stage2State) collect(ctx context.Context) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	e := st.engine
 	cursor, _, err := loadWatermark(e.store, stage2SummaryJob, stage2SummaryKey)
 	if err != nil {
@@ -1125,7 +1128,7 @@ func (st *stage2State) collect() (bool, error) {
 	}
 	// Sample summary text/hash and complete active topic card set/hashes under
 	// one short lifecycle lock to prevent TOCTOU drift before commit.
-	st.snapshot, err = e.snapshotStage2State()
+	st.snapshot, err = e.snapshotStage2State(ctx)
 	if err != nil {
 		return false, err
 	}
@@ -1133,7 +1136,7 @@ func (st *stage2State) collect() (bool, error) {
 	if st.rebuild && len(st.newSummaries) == 0 && len(st.newExplicit) == 0 && st.existing == "" {
 		return false, nil
 	}
-	st.newActivity = e.activityDigestsSinceCursor(actCur.TS, actCur.AfterKey, maxActivity, st.rebuild)
+	st.newActivity = e.activityDigestsSinceCursor(ctx, actCur.TS, actCur.AfterKey, maxActivity, st.rebuild)
 	if st.onProgress != nil {
 		st.onProgress(1, 1, "规划全局记忆总览与主题卡路由")
 	}
@@ -1584,14 +1587,14 @@ func (st *stage2State) compileSummary(ctx context.Context) error {
 	return nil
 }
 
-func (st *stage2State) commitFiles() error {
+func (st *stage2State) commitFiles(ctx context.Context) error {
 	e := st.engine
-	unlock, err := e.acquireTopicLifecycleLock()
+	unlock, err := e.acquireTopicLifecycleLock(ctx)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	if err := e.verifyStage2Snapshot(st.snapshot); err != nil {
+	if err := e.verifyStage2Snapshot(ctx, st.snapshot); err != nil {
 		return err
 	}
 	writeCards := func(cards []MemoryTopicCard) error {
@@ -2158,7 +2161,7 @@ func (e *MemoryEngine) ManageTopic(ctx context.Context, in TopicManageInput) (To
 		if slug == "" {
 			slug = in.From
 		}
-		unlock, err := e.acquireTopicLifecycleLock()
+		unlock, err := e.acquireTopicLifecycleLock(ctx)
 		if err != nil {
 			return TopicManageResult{}, err
 		}
@@ -2175,7 +2178,7 @@ func (e *MemoryEngine) ManageTopic(ctx context.Context, in TopicManageInput) (To
 		}
 		return TopicManageResult{Action: "retire", Card: &card}, nil
 	case "restore":
-		unlock, err := e.acquireTopicLifecycleLock()
+		unlock, err := e.acquireTopicLifecycleLock(ctx)
 		if err != nil {
 			return TopicManageResult{}, err
 		}
@@ -2213,11 +2216,11 @@ func (e *MemoryEngine) MergeTopicCards(ctx context.Context, fromSlug, intoSlug, 
 	if fromSlug == intoSlug {
 		return MemoryTopicCard{}, MemoryTopicCard{}, 0, errors.New("不能将主题卡合并到自身")
 	}
-	unlockRead, err := e.acquireTopicLifecycleLock()
+	unlockRead, err := e.acquireTopicLifecycleLock(ctx)
 	if err != nil {
 		return MemoryTopicCard{}, MemoryTopicCard{}, 0, err
 	}
-	active, hashes, listErr := e.listActiveTopicCardsWithHashes()
+	active, hashes, listErr := e.listActiveTopicCardsWithHashes(ctx)
 	unlockRead()
 	if listErr != nil {
 		return MemoryTopicCard{}, MemoryTopicCard{}, 0, listErr
@@ -2266,7 +2269,7 @@ func (e *MemoryEngine) MergeTopicCards(ctx context.Context, fromSlug, intoSlug, 
 		}
 	}
 
-	unlock, err := e.acquireTopicLifecycleLock()
+	unlock, err := e.acquireTopicLifecycleLock(ctx)
 	if err != nil {
 		return MemoryTopicCard{}, MemoryTopicCard{}, calls, err
 	}
@@ -2805,8 +2808,8 @@ func (e *MemoryEngine) explicitEventsSinceCursor(cutoff time.Time, afterID strin
 // activityDigestsSinceCursor selects saved period/day desktop activity digests
 // strictly after (cutoff, afterKey) in ascending (To, Key) order. Only high-
 // level digests are returned (30m intervals stay out of long-term memory).
-func (e *MemoryEngine) activityDigestsSinceCursor(cutoff time.Time, afterKey string, limit int, latestOnly bool) []stage2ActivityDigest {
-	saved, err := e.readActivitySummaries(context.Background())
+func (e *MemoryEngine) activityDigestsSinceCursor(ctx context.Context, cutoff time.Time, afterKey string, limit int, latestOnly bool) []stage2ActivityDigest {
+	saved, err := e.readActivitySummaries(ctx)
 	if err != nil || len(saved) == 0 {
 		return nil
 	}

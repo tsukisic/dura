@@ -689,12 +689,12 @@ func TestStage2ActivityDigestLightCouplingAndPagination(t *testing.T) {
 		})
 	}
 	engine.ActivityReader = paged
-	page1 := engine.activityDigestsSinceCursor(time.Time{}, "", stage2MaxActivity, false)
+	page1 := engine.activityDigestsSinceCursor(context.Background(), time.Time{}, "", stage2MaxActivity, false)
 	if len(page1) != stage2MaxActivity {
 		t.Fatalf("expected page1 len %d, got %d", stage2MaxActivity, len(page1))
 	}
 	last1 := page1[len(page1)-1]
-	page2 := engine.activityDigestsSinceCursor(parseSessionTime(last1.To), last1.Key, stage2MaxActivity, false)
+	page2 := engine.activityDigestsSinceCursor(context.Background(), parseSessionTime(last1.To), last1.Key, stage2MaxActivity, false)
 	if len(page2) != 2 {
 		t.Fatalf("expected remaining 2 digests in page2, got %d: %+v", len(page2), page2)
 	}

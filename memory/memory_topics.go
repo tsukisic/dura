@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -371,9 +372,24 @@ func (e *MemoryEngine) writeTopicCardAt(card MemoryTopicCard, relDir, fileName s
 }
 
 // acquireTopicLifecycleLock serializes topic card lifecycle commits both
-// in-process (topicMu) and across processes (flock on core/topics/.lifecycle.lock).
-func (e *MemoryEngine) acquireTopicLifecycleLock() (func(), error) {
-	e.topicMu.Lock()
+// in-process (topicMu) and across processes (flock on core/topics/.lifecycle.lock),
+// honoring ctx cancellation while waiting on either lock.
+func (e *MemoryEngine) acquireTopicLifecycleLock(ctx context.Context) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	for !e.topicMu.TryLock() {
+		timer := time.NewTimer(10 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
 	dir, err := resolveNoSymlinkDir(e.root, memoryTopicsDir)
 	if err != nil {
 		e.topicMu.Unlock()
@@ -399,10 +415,25 @@ func (e *MemoryEngine) acquireTopicLifecycleLock() (func(), error) {
 		e.topicMu.Unlock()
 		return nil, err
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
-		_ = f.Close()
-		e.topicMu.Unlock()
-		return nil, err
+	for {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) && !errors.Is(err, syscall.EINTR) {
+			_ = f.Close()
+			e.topicMu.Unlock()
+			return nil, err
+		}
+		timer := time.NewTimer(10 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			_ = f.Close()
+			e.topicMu.Unlock()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
 	}
 	return func() {
 		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
@@ -422,7 +453,10 @@ type stage2Snapshot struct {
 	TopicHashes    map[string]string
 }
 
-func (e *MemoryEngine) readSummaryRawAndHash() (string, string, error) {
+func (e *MemoryEngine) readSummaryRawAndHash(ctx context.Context) (string, string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", "", err
+	}
 	if e == nil || e.root == "" {
 		return "", "", nil
 	}
@@ -445,8 +479,11 @@ func (e *MemoryEngine) readSummaryRawAndHash() (string, string, error) {
 	return string(data), hashOf(data), nil
 }
 
-func (e *MemoryEngine) listActiveTopicCardsWithHashes() ([]MemoryTopicCard, map[string]string, error) {
+func (e *MemoryEngine) listActiveTopicCardsWithHashes(ctx context.Context) ([]MemoryTopicCard, map[string]string, error) {
 	hashes := make(map[string]string)
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	if e == nil || e.root == "" {
 		return nil, hashes, nil
 	}
@@ -467,6 +504,9 @@ func (e *MemoryEngine) listActiveTopicCardsWithHashes() ([]MemoryTopicCard, map[
 	}
 	var out []MemoryTopicCard
 	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
 			continue
 		}
@@ -491,18 +531,21 @@ func (e *MemoryEngine) listActiveTopicCardsWithHashes() ([]MemoryTopicCard, map[
 	return out, hashes, nil
 }
 
-func (e *MemoryEngine) snapshotStage2State() (stage2Snapshot, error) {
-	unlock, err := e.acquireTopicLifecycleLock()
+func (e *MemoryEngine) snapshotStage2State(ctx context.Context) (stage2Snapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return stage2Snapshot{}, err
+	}
+	unlock, err := e.acquireTopicLifecycleLock(ctx)
 	if err != nil {
 		return stage2Snapshot{}, err
 	}
 	defer unlock()
 
-	summaryRaw, summaryHash, err := e.readSummaryRawAndHash()
+	summaryRaw, summaryHash, err := e.readSummaryRawAndHash(ctx)
 	if err != nil {
 		return stage2Snapshot{}, err
 	}
-	cards, hashes, err := e.listActiveTopicCardsWithHashes()
+	cards, hashes, err := e.listActiveTopicCardsWithHashes(ctx)
 	if err != nil {
 		return stage2Snapshot{}, err
 	}
@@ -517,15 +560,18 @@ func (e *MemoryEngine) snapshotStage2State() (stage2Snapshot, error) {
 // verifyStage2Snapshot must be called while holding acquireTopicLifecycleLock.
 // It checks the summary hash, the complete active slug set (catching both
 // removals and concurrent new cards), and every active card's content hash.
-func (e *MemoryEngine) verifyStage2Snapshot(snap stage2Snapshot) error {
-	_, curSummaryHash, err := e.readSummaryRawAndHash()
+func (e *MemoryEngine) verifyStage2Snapshot(ctx context.Context, snap stage2Snapshot) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_, curSummaryHash, err := e.readSummaryRawAndHash(ctx)
 	if err != nil {
 		return err
 	}
 	if curSummaryHash != snap.SummaryHash {
 		return fmt.Errorf("%w：全局总览 %s", errTopicConcurrentConflict, memorySummaryFile)
 	}
-	_, curHashes, err := e.listActiveTopicCardsWithHashes()
+	_, curHashes, err := e.listActiveTopicCardsWithHashes(ctx)
 	if err != nil {
 		return err
 	}

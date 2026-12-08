@@ -3,10 +3,12 @@ package memory
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -358,5 +360,49 @@ func TestTruncateMarkdownByHeadingDoesNotLeaveOrphanHeading(t *testing.T) {
 	}
 	if strings.Contains(trimmed, "## 第二条标题很长") {
 		t.Fatalf("should not leave orphaned second heading without its body:\n%s", trimmed)
+	}
+}
+
+func TestSnapshotStage2StateCancelsWhileLockHeld(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	engine, _, memRoot := sessionEngine(t)
+
+	topicsDir := filepath.Join(memRoot, filepath.FromSlash(memoryTopicsDir))
+	if err := os.MkdirAll(topicsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := filepath.Join(topicsDir, ".lifecycle.lock")
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+		_ = lockFile.Close()
+	}()
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatalf("hold external flock: %v", err)
+	}
+
+	// 1. Cross-process / external flock held: snapshotStage2State must abort on deadline.
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err = engine.snapshotStage2State(ctx)
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded while flock held, got %v (elapsed=%s)", err, elapsed)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("snapshotStage2State took too long to cancel: %s", elapsed)
+	}
+
+	// 2. In-process topicMu held: acquireTopicLifecycleLock must also honor cancellation.
+	engine.topicMu.Lock()
+	defer engine.topicMu.Unlock()
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 60*time.Millisecond)
+	defer cancel2()
+	if _, err := engine.acquireTopicLifecycleLock(ctx2); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded while topicMu held, got %v", err)
 	}
 }
