@@ -206,15 +206,13 @@ func TestConsolidateEndToEndSupersedesAnchorAndProjects(t *testing.T) {
 	seedConsolidationState(t, engine, store, memRoot)
 	fixture := newConsolidateFixture(t, consolidateReply)
 
-	var signals [][]string
 	report, err := engine.Consolidate(context.Background(), ConsolidateOptions{
 		Now:          mustTime(t, "2026-11-27T12:00:00Z"),
 		Chat:         fixture.client(),
 		ScanSessions: true,
 		// An empty root set: the pass must not walk this machine's real
 		// sessions, and the evidence it folds is the fixture's.
-		SessionRoots:   fixtureRoots(filepath.Join(t.TempDir(), "nowhere")),
-		OnConsolidated: func(_ context.Context, scopes []string) { signals = append(signals, scopes) },
+		SessionRoots: fixtureRoots(filepath.Join(t.TempDir(), "nowhere")),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -387,9 +385,6 @@ func TestConsolidateEndToEndSupersedesAnchorAndProjects(t *testing.T) {
 	}
 
 	// The watermarks advanced, so a second pass reads nothing new.
-	if len(signals) != 1 || len(signals[0]) != 1 || signals[0][0] != consolidateScope {
-		t.Fatalf("OnConsolidated signal: %+v", signals)
-	}
 	second_report, err := engine.Consolidate(context.Background(), ConsolidateOptions{
 		Now: mustTime(t, "2026-11-27T13:00:00Z"), Chat: fixture.client()})
 	if err != nil {

@@ -72,16 +72,6 @@ func RunMemoryCLI(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	return runMemoryCommand(ctx, args, stdout, stderr)
 }
 
-// RunWatchCLI is the exported `dura watch <subcommand>` entry point.
-func RunWatchCLI(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	return runWatchCommand(ctx, args, stdout, stderr)
-}
-
-// RunInboxCLI is the exported `dura inbox <subcommand>` entry point.
-func RunInboxCLI(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	return runInboxCommand(ctx, args, stdout, stderr)
-}
-
 func runMemoryCommand(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	if len(args) > 0 && args[0] == "migrate-control-db" {
 		return runMigrateControlDBCommand(ctx, args[1:], stdout, stderr)
@@ -356,112 +346,6 @@ func topicUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "  retire   将活跃主题卡移入 core/topics/archive/ 腾出槽位（不删自增真源）")
 	_, _ = fmt.Fprintln(w, "  merge    将 --from 融合进 --into 后归档 --from 到 core/topics/archive/")
 	_, _ = fmt.Fprintln(w, "  restore  将已归档主题卡恢复回活跃槽位")
-}
-
-func runWatchCommand(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	return runSubcommand(ctx, "watch", args, watchUsage, stdout, stderr, func(action string, rest []string, flags *flag.FlagSet) (string, any, bool, error) {
-		switch action {
-		case "add":
-			var in WatcherInput
-			flags.StringVar(&in.Kind, "kind", "notify", "哨兵类型：remember、notify、inbox")
-			flags.StringVar(&in.Scope, "scope", "", "限定 scope")
-			flags.StringVar(&in.Name, "name", "", "短名称")
-			flags.StringVar(&in.Condition, "condition", "", "自然语言条件")
-			flags.BoolVar(&in.Once, "once", false, "命中一次后失效")
-			flags.IntVar(&in.Cooldown, "cooldown", 0, "冷却秒数")
-			if err := parseFlags(flags, rest); err != nil {
-				return "", nil, false, err
-			}
-			in.Condition = flagOrJoinArgs(in.Condition, flags)
-			return "/watch/add", in, false, nil
-		case "list":
-			var scope string
-			flags.StringVar(&scope, "scope", "", "只看某个 scope")
-			if err := parseFlags(flags, rest); err != nil {
-				return "", nil, false, err
-			}
-			return "/watch/list", map[string]string{"scope": scope}, false, nil
-		case "remove":
-			var id string
-			flags.StringVar(&id, "id", "", "哨兵 id")
-			if err := parseFlags(flags, rest); err != nil {
-				return "", nil, false, err
-			}
-			return "/watch/delete", map[string]string{"id": flagOrFirstArg(id, flags)}, false, nil
-		case "check":
-			var in WatcherCheckInput
-			var scopes string
-			flags.BoolVar(&in.DryRun, "dry-run", false, "只判别，不改库不发通知")
-			flags.Float64Var(&in.Threshold, "threshold", watcherDefaultThreshold, "命中所需置信度")
-			flags.StringVar(&scopes, "scope", "", "只检查指定 scope，逗号分隔；留空检查全部活跃 scope")
-			if helpRequested(rest) {
-				flags.Usage()
-				return "", nil, true, nil
-			}
-			if err := parseFlags(flags, rest); err != nil {
-				return "", nil, false, err
-			}
-			in.Scopes = splitList(scopes)
-			return "/watch/check", in, false, nil
-		default:
-			watchUsage(stderr)
-			return "", nil, false, fmt.Errorf("未知的 watch 子命令 %q", action)
-		}
-	})
-}
-
-func watchUsage(w io.Writer) {
-	_, _ = fmt.Fprintln(w, "usage: Control watch <add|list|remove|check> [flags]")
-	_, _ = fmt.Fprintln(w)
-	_, _ = fmt.Fprintln(w, "  add     登记一条延迟语义哨兵，如 --condition \"项目一阶段完成后提醒复盘\"")
-	_, _ = fmt.Fprintln(w, "  list    列出哨兵")
-	_, _ = fmt.Fprintln(w, "  remove  删除哨兵")
-	_, _ = fmt.Fprintln(w, "  check   用 Jev 批量判别活跃哨兵，命中的按类型写 inbox 或通知")
-}
-
-func runInboxCommand(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	return runSubcommand(ctx, "inbox", args, inboxUsage, stdout, stderr, func(action string, rest []string, flags *flag.FlagSet) (string, any, bool, error) {
-		switch action {
-		case "list":
-			var status string
-			var limit int
-			flags.StringVar(&status, "status", "pending", "状态：pending、acked、dismissed、all")
-			flags.IntVar(&limit, "limit", 50, "最多条数")
-			if err := parseFlags(flags, rest); err != nil {
-				return "", nil, false, err
-			}
-			return "/inbox/list", map[string]any{"status": status, "limit": limit}, false, nil
-		case "ack", "dismiss":
-			var id string
-			flags.StringVar(&id, "id", "", "条目 id")
-			if err := parseFlags(flags, rest); err != nil {
-				return "", nil, false, err
-			}
-			return "/inbox/" + action, map[string]string{"id": flagOrFirstArg(id, flags)}, false, nil
-		case "push":
-			var in InboxInput
-			flags.StringVar(&in.Title, "title", "", "标题（必填）")
-			flags.StringVar(&in.Body, "body", "", "正文")
-			flags.StringVar(&in.Source, "source", "", "来源标记")
-			flags.StringVar(&in.Scope, "scope", "", "scope")
-			if err := parseFlags(flags, rest); err != nil {
-				return "", nil, false, err
-			}
-			return "/inbox/push", in, false, nil
-		default:
-			inboxUsage(stderr)
-			return "", nil, false, fmt.Errorf("未知的 inbox 子命令 %q", action)
-		}
-	})
-}
-
-func inboxUsage(w io.Writer) {
-	_, _ = fmt.Fprintln(w, "usage: Control inbox <list|ack|dismiss|push> [flags]")
-	_, _ = fmt.Fprintln(w)
-	_, _ = fmt.Fprintln(w, "  list     拉取待办（默认 pending，新到旧）")
-	_, _ = fmt.Fprintln(w, "  ack      标记已完成")
-	_, _ = fmt.Fprintln(w, "  dismiss  丢弃")
-	_, _ = fmt.Fprintln(w, "  push     写入一条供更重的 agent 执行")
 }
 
 // helpRequested reports whether args ask for help, so a subcommand with a

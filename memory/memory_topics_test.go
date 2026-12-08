@@ -362,27 +362,6 @@ func TestNormalizeStage2TopicUpdatesEnforcesMaxTopicsCap(t *testing.T) {
 	}
 }
 
-func TestWatcherEvidenceIncludesMatchingPrimaryTopicCard(t *testing.T) {
-	engine, _, _ := sessionEngine(t)
-	if _, err := engine.writeTopicCard(MemoryTopicCard{
-		Slug:      "gateway",
-		Title:     "Gateway AI 网关",
-		Scopes:    []string{"project:github.com/tsukisic/gateway"},
-		UpdatedAt: "2026-11-28T10:00:00Z",
-		Body:      "# Gateway AI 网关\n\n- PR #88 已经转 ready，等待合并。",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	check := &watcherCheck{engine: engine}
-	head, _, err := check.evidence("project:github.com/tsukisic/gateway")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(head, "PR #88 已经转 ready") {
-		t.Fatalf("watcher evidence missing matching topic card:\n%s", head)
-	}
-}
-
 func TestStage2PaginationConsumesAllSameSecondSummariesAndExplicitEvents(t *testing.T) {
 	engine, store, memRoot := sessionEngine(t)
 	sumDir := filepath.Join(memRoot, memorySummariesDir)

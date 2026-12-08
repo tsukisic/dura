@@ -91,7 +91,7 @@ func daemonRunCommand(ctx context.Context, args []string, out, stderr io.Writer)
 	fs.StringVar(&api, "api", os.Getenv("DURA_API"), "provider API (openai-completions or openai-responses)")
 	fs.StringVar(&baseURL, "base-url", os.Getenv("DURA_BASE_URL"), "provider base URL")
 	fs.StringVar(&apiKey, "api-key", os.Getenv("DURA_API_KEY"), "provider API key")
-	fs.DurationVar(&tick, "tick", time.Second, "supervisor/scheduler/outbox tick interval")
+	fs.DurationVar(&tick, "tick", time.Second, "supervisor/scheduler tick interval")
 	fs.BoolVar(&version, "version", false, "print build version and exit")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -204,8 +204,8 @@ func daemonStatusCommand(ctx context.Context, args []string, out, stderr io.Writ
 	_, _ = fmt.Fprintf(out, "  writer_lock:  %v\n", status.WriterLockHeld)
 	_, _ = fmt.Fprintf(out, "  acp:          sessions=%d conns=%d\n", status.OpenACPSessions, status.ActiveACPConns)
 	_, _ = fmt.Fprintf(out, "  runs:         total=%d counts=%v\n", len(status.SupervisedRuns), status.RunCounts)
-	_, _ = fmt.Fprintf(out, "  scheduler:    jobs=%d queue=%v outbox_pending=%d\n", status.ScheduledJobs, status.QueueCounts, status.UndeliveredOutbox)
-	_, _ = fmt.Fprintf(out, "  memory:       revisions=%d watchers=%d inbox_pending=%d\n", status.Memory.ActiveRevisions, status.Memory.EnabledWatchers, status.Memory.PendingInbox)
+	_, _ = fmt.Fprintf(out, "  scheduler:    jobs=%d queue=%v\n", status.ScheduledJobs, status.QueueCounts)
+	_, _ = fmt.Fprintf(out, "  memory:       revisions=%d\n", status.Memory.ActiveRevisions)
 	return nil
 }
 
@@ -219,7 +219,7 @@ func daemonLogsCommand(ctx context.Context, args []string, out, stderr io.Writer
 		dataDir   string
 	)
 	fs.IntVar(&tail, "tail", 50, "maximum number of recent events")
-	fs.StringVar(&component, "component", "", "filter by component (daemon, acp, supervisor, scheduler, outbox, watcher, consolidator)")
+	fs.StringVar(&component, "component", "", "filter by component (daemon, acp, supervisor, scheduler, consolidator)")
 	fs.BoolVar(&asJSON, "json", false, "output JSON")
 	fs.StringVar(&dataDir, "data-dir", "", "Dura data directory override")
 	if err := fs.Parse(args); err != nil {

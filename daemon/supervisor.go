@@ -127,38 +127,20 @@ func (d *Daemon) handleTurnResult(ctx context.Context, sessionID, attemptKey str
 		}
 		d.store.RecordEvent(ctx, "supervisor", "turn_canceled", sessionID, "turn canceled", err.Error(), map[string]any{"attemptKey": attemptKey})
 	case ErrClassPermanent:
-		if _, _, tErr := d.store.TransitionNeedsAttentionWithOutbox(
-			ctx, sessionID, "supervisor", "auth_or_config_error",
-			fmt.Sprintf("Session %s failed with auth/config error", sessionID),
-			err.Error(), "",
-			map[string]any{"sessionId": sessionID, "attemptKey": attemptKey, "reason": "auth_or_config_error"},
-			err.Error(),
-		); tErr != nil {
-			d.recordPersistError(ctx, "supervisor", "TransitionNeedsAttentionWithOutbox", sessionID, tErr, map[string]any{"reason": "auth_or_config_error", "attemptKey": attemptKey})
+		if _, _, tErr := d.store.TransitionNeedsAttention(ctx, sessionID, "auth_or_config_error", err.Error()); tErr != nil {
+			d.recordPersistError(ctx, "supervisor", "TransitionNeedsAttention", sessionID, tErr, map[string]any{"reason": "auth_or_config_error", "attemptKey": attemptKey})
 		}
 		d.store.RecordEvent(ctx, "supervisor", "needs_attention", sessionID, "permanent auth/config error", err.Error(), map[string]any{"reason": "auth_or_config_error"})
-		if fErr := d.FlushOutbox(ctx); fErr != nil {
-			d.recordPersistError(ctx, "supervisor", "FlushOutbox", sessionID, fErr, map[string]any{"reason": "auth_or_config_error"})
-		}
 	case ErrClassTransient:
 		nextAttempt := 1
 		if ok {
 			nextAttempt = run.AttemptCount + 1
 		}
 		if nextAttempt > d.maxRetryAttempts() {
-			if _, _, tErr := d.store.TransitionNeedsAttentionWithOutbox(
-				ctx, sessionID, "supervisor", "retry_exhausted",
-				fmt.Sprintf("Session %s exhausted transient retries", sessionID),
-				err.Error(), "",
-				map[string]any{"sessionId": sessionID, "attemptKey": attemptKey, "attempts": nextAttempt},
-				err.Error(),
-			); tErr != nil {
-				d.recordPersistError(ctx, "supervisor", "TransitionNeedsAttentionWithOutbox", sessionID, tErr, map[string]any{"reason": "retry_exhausted", "attempts": nextAttempt})
+			if _, _, tErr := d.store.TransitionNeedsAttention(ctx, sessionID, "retry_exhausted", err.Error()); tErr != nil {
+				d.recordPersistError(ctx, "supervisor", "TransitionNeedsAttention", sessionID, tErr, map[string]any{"reason": "retry_exhausted", "attempts": nextAttempt})
 			}
 			d.store.RecordEvent(ctx, "supervisor", "needs_attention", sessionID, "retry attempts exhausted", err.Error(), map[string]any{"attempts": nextAttempt})
-			if fErr := d.FlushOutbox(ctx); fErr != nil {
-				d.recordPersistError(ctx, "supervisor", "FlushOutbox", sessionID, fErr, map[string]any{"reason": "retry_exhausted"})
-			}
 			return
 		}
 		nextAt := time.Now().UTC().Add(d.retryDelay(nextAttempt))
@@ -366,27 +348,13 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 	})
 	if !verdict.Safe {
 		closeOwner()
-		if _, _, tErr := d.store.TransitionNeedsAttentionWithOutbox(
-			ctx, run.SessionID, "supervisor", verdict.Reason,
-			fmt.Sprintf("Session %s needs attention (%s)", run.SessionID, verdict.Reason),
-			verdict.Details, "",
-			map[string]any{
-				"sessionId":       run.SessionID,
-				"sessionDb":       run.SessionDB,
-				"reason":          verdict.Reason,
-				"blockingIntents": verdict.BlockingIntents,
-			},
-			verdict.Details,
-		); tErr != nil {
-			d.recordPersistError(ctx, "supervisor", "TransitionNeedsAttentionWithOutbox", run.SessionID, tErr, map[string]any{"reason": verdict.Reason})
+		if _, _, tErr := d.store.TransitionNeedsAttention(ctx, run.SessionID, verdict.Reason, verdict.Details); tErr != nil {
+			d.recordPersistError(ctx, "supervisor", "TransitionNeedsAttention", run.SessionID, tErr, map[string]any{"reason": verdict.Reason})
 		}
 		d.store.RecordEvent(ctx, "supervisor", "needs_attention", run.SessionID, "blocked recovery", verdict.Details, map[string]any{
 			"reason":          verdict.Reason,
 			"blockingIntents": verdict.BlockingIntents,
 		})
-		if fErr := d.FlushOutbox(ctx); fErr != nil {
-			d.recordPersistError(ctx, "supervisor", "FlushOutbox", run.SessionID, fErr, map[string]any{"reason": verdict.Reason})
-		}
 		return
 	}
 

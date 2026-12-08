@@ -11,10 +11,11 @@ import (
 	"strings"
 )
 
-// The MCP server is deliberately six tools. Each harness gets the same six and
-// nothing else: an agent's context is expensive, and a memory facade that grows
-// to forty tools is the failure this design avoids. Everything an agent needs
-// to do exists as an action inside one of them.
+// The MCP server is deliberately four pure memory tools (`memory_add`,
+// `memory_context`, `memory_recall`, `memory_trace`). Each harness gets the
+// same four and nothing else: an agent's context is expensive, and a memory
+// facade that grows to forty tools is the failure this design avoids. Everything
+// an agent needs to do exists as an action inside one of them.
 
 const (
 	mcpProtocolVersion = "2024-11-05"
@@ -79,41 +80,6 @@ func memoryTools() []mcpTool {
 		"target":{"type":"string","description":"读取目标：summary、topics、topics/<slug>.md、summaries/<文件名>.md、profile、index、head、daily/YYYY-MM-DD.md 或某条记忆 id"}
 	}
 }`)},
-		{Name: "watch_manage",
-			Description: "管理延迟语义哨兵：action=add 用自然语言条件登记一条（如“项目一阶段完成后提醒复盘”），list 列出，remove 删除，check 立刻用 Jev 批量判别（可选 dryRun 只看结果）。",
-			InputSchema: json.RawMessage(`{
-	"type":"object",
-	"properties":{
-		"action":{"type":"string","enum":["add","list","remove","check"],"description":"要执行的动作"},
-		"condition":{"type":"string","description":"自然语言条件，add 必填"},
-		"name":{"type":"string","description":"短名称"},
-		"kind":{"type":"string","enum":["remember","notify","inbox"],"description":"哨兵类型，默认 notify"},
-		"scope":{"type":"string","description":"限定 scope"},
-		"once":{"type":"boolean","description":"命中一次后失效"},
-		"cooldownSec":{"type":"integer","description":"冷却秒数"},
-		"id":{"type":"string","description":"remove 时的哨兵 id"},
-		"dryRun":{"type":"boolean","description":"check 时只判别，不改库不发通知"},
-		"threshold":{"type":"number","description":"check 时命中所需置信度，默认 0.75"}
-	},
-	"required":["action"]
-}`)},
-		{Name: "inbox_manage",
-			Description: "操作下游收件箱：action=list 拉取待办（pending，按新到旧），ack 标记完成，dismiss 丢弃，push 写入一条供更重的 agent 执行。",
-			InputSchema: json.RawMessage(`{
-	"type":"object",
-	"properties":{
-		"action":{"type":"string","enum":["list","ack","dismiss","push"],"description":"要执行的动作"},
-		"id":{"type":"string","description":"ack/dismiss 的条目 id"},
-		"status":{"type":"string","enum":["pending","acked","dismissed","all"],"description":"list 的状态过滤，默认 pending"},
-		"limit":{"type":"integer","description":"list 的最多条数，默认 50"},
-		"title":{"type":"string","description":"push 的标题"},
-		"body":{"type":"string","description":"push 的正文"},
-		"source":{"type":"string","description":"push 的来源标记"},
-		"scope":{"type":"string","description":"push 的 scope"},
-		"payload":{"type":"object","description":"push 附带的 JSON 载荷"}
-	},
-	"required":["action"]
-}`)},
 	}
 }
 
@@ -153,7 +119,7 @@ const (
 	mcpInternalError  = -32603
 )
 
-// RunMCP serves the 6-tool memory MCP protocol over stdio until stdin closes.
+// RunMCP serves the 4-tool memory MCP protocol over stdio until stdin closes.
 func RunMCP(ctx context.Context, in io.Reader, out io.Writer) error {
 	return runMCP(ctx, in, out)
 }
@@ -164,7 +130,7 @@ func RunMCPCommand(ctx context.Context, args []string, in io.Reader, out io.Writ
 		return fmt.Errorf("未知参数 %q", args[0])
 	}
 	if len(args) > 0 {
-		_, _ = fmt.Fprintln(out, "usage: dura mcp\n\n以换行分隔的 JSON-RPC 2.0 在 stdio 上提供 6 个记忆工具。")
+		_, _ = fmt.Fprintln(out, "usage: dura mcp\n\n以换行分隔的 JSON-RPC 2.0 在 stdio 上提供 4 个记忆工具。")
 		return nil
 	}
 	return runMCP(ctx, in, out)
@@ -357,64 +323,6 @@ func (s *mcpServer) callTool(ctx context.Context, name string, arguments json.Ra
 			return callMCP[MemoryReadResult](ctx, s.access, "/memory/read", map[string]string{"target": target})
 		}
 		return nil, errors.New("memory_trace 需要 memory_id 或 target")
-	case "watch_manage":
-		in, err := decodeMCPArgs[struct {
-			Action      string  `json:"action"`
-			ID          string  `json:"id"`
-			Condition   string  `json:"condition"`
-			Name        string  `json:"name"`
-			Kind        string  `json:"kind"`
-			Scope       string  `json:"scope"`
-			Once        bool    `json:"once"`
-			CooldownSec int     `json:"cooldownSec"`
-			DryRun      bool    `json:"dryRun"`
-			Threshold   float64 `json:"threshold"`
-		}](arguments, name)
-		if err != nil {
-			return nil, err
-		}
-		switch strings.ToLower(strings.TrimSpace(in.Action)) {
-		case "add":
-			return callMCP[Watcher](ctx, s.access, "/watch/add", WatcherInput{
-				Kind: in.Kind, Scope: in.Scope, Name: in.Name, Condition: in.Condition,
-				Once: in.Once, Cooldown: in.CooldownSec})
-		case "list":
-			return callMCP[[]Watcher](ctx, s.access, "/watch/list", map[string]string{"scope": in.Scope})
-		case "remove":
-			return callMCP[map[string]bool](ctx, s.access, "/watch/delete", map[string]string{"id": in.ID})
-		case "check":
-			request := WatcherCheckInput{DryRun: in.DryRun, Threshold: in.Threshold}
-			if in.Scope != "" {
-				request.Scopes = []string{in.Scope}
-			}
-			return callMCP[WatcherCheckReport](ctx, s.access, "/watch/check", request)
-		}
-		return nil, fmt.Errorf("watch_manage 的 action 只能是 add、list、remove 或 check，收到 %q", in.Action)
-	case "inbox_manage":
-		in, err := decodeMCPArgs[struct {
-			Action  string          `json:"action"`
-			ID      string          `json:"id"`
-			Status  string          `json:"status"`
-			Limit   int             `json:"limit"`
-			Title   string          `json:"title"`
-			Body    string          `json:"body"`
-			Source  string          `json:"source"`
-			Scope   string          `json:"scope"`
-			Payload json.RawMessage `json:"payload"`
-		}](arguments, name)
-		if err != nil {
-			return nil, err
-		}
-		switch act := strings.ToLower(strings.TrimSpace(in.Action)); act {
-		case "list":
-			return callMCP[[]InboxItem](ctx, s.access, "/inbox/list", map[string]any{"status": in.Status, "limit": in.Limit})
-		case "ack", "dismiss":
-			return callMCP[map[string]bool](ctx, s.access, "/inbox/"+act, map[string]string{"id": in.ID})
-		case "push":
-			return callMCP[InboxItem](ctx, s.access, "/inbox/push", InboxInput{
-				Source: in.Source, Scope: in.Scope, Title: in.Title, Body: in.Body, Payload: in.Payload})
-		}
-		return nil, fmt.Errorf("inbox_manage 的 action 只能是 list、ack、dismiss 或 push，收到 %q", in.Action)
 	}
 	return nil, fmt.Errorf("没有名为 %s 的工具", name)
 }

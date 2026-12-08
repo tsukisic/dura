@@ -64,8 +64,6 @@ func TestHelperCLIMCPStdio(t *testing.T) {
 								{"name": "memory_recall", "description": "recall memories"},
 								{"name": "memory_trace", "description": "trace revision"},
 								{"name": "memory_add", "description": "write memory"},
-								{"name": "watch_manage", "description": "manage watches"},
-								{"name": "inbox_manage", "description": "manage inbox"},
 							},
 						},
 					}
@@ -160,8 +158,8 @@ func TestUntrustedProjectRejectsProjectStdioMCP(t *testing.T) {
 	if err := hostTrusted.initRuntimeFromSettings(ctx, resTrusted, nil); err != nil {
 		t.Fatalf("initRuntimeFromSettings trusted: %v", err)
 	}
-	if len(hostTrusted.runtime.mcpTools) != 6 {
-		t.Fatalf("trusted project expected 6 MCP tools, got %d", len(hostTrusted.runtime.mcpTools))
+	if len(hostTrusted.runtime.mcpTools) != 4 {
+		t.Fatalf("trusted project expected 4 MCP tools, got %d", len(hostTrusted.runtime.mcpTools))
 	}
 	if _, statErr := os.Stat(marker); statErr != nil {
 		t.Fatalf("trusted project stdio command did not start: %v", statErr)
@@ -274,14 +272,14 @@ func TestCLIMCPConfigReadOnlyAllowlistPromptAndClose(t *testing.T) {
 		t.Fatalf("modeSystemPrompt missing merged MCP instructions:\n%s", sysPrompt)
 	}
 
-	// Host mode exposes all 7 MCP tools (6 control + 1 parallel).
+	// Host mode exposes all 5 MCP tools (4 control + 1 parallel).
 	byName := map[string]agent.Tool{}
 	for _, tl := range hostTools {
 		byName[tl.Spec().Name] = tl
 	}
 	for _, expected := range []string{
 		"control__memory_context", "control__memory_recall", "control__memory_trace",
-		"control__memory_add", "control__watch_manage", "control__inbox_manage",
+		"control__memory_add",
 		"parallel__web_search",
 	} {
 		if _, ok := byName[expected]; !ok {
@@ -306,7 +304,7 @@ func TestCLIMCPConfigReadOnlyAllowlistPromptAndClose(t *testing.T) {
 			t.Fatalf("readonly mode missing trusted read-only MCP tool %q: %+v", want, roSet)
 		}
 	}
-	for _, forbid := range []string{"control__memory_add", "control__watch_manage", "control__inbox_manage"} {
+	for _, forbid := range []string{"control__memory_add"} {
 		if roSet[forbid] {
 			t.Fatalf("readonly mode leaked write MCP tool %q: %+v", forbid, roSet)
 		}

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -840,92 +839,10 @@ func TestReadOnlyServesWhitelistedMemoryFiles(t *testing.T) {
 	}
 }
 
-func TestWatchersAndInboxRoundTrip(t *testing.T) {
-	engine, _, _ := testEngine(t)
-	scope, err := engine.resolveMemoryScope("", "project:github.com/tsukisic/agents")
-	if err != nil {
-		t.Fatal(err)
-	}
-	watcher, err := engine.AddWatcher(WatcherInput{Kind: "inbox", Scope: scope.Scope,
-		Condition: "项目一阶段完成后提醒复盘", Cooldown: 600})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.HasPrefix(watcher.ID, "w_") || !watcher.Enabled || watcher.Scope != scope.Scope {
-		t.Fatalf("watcher: %+v", watcher)
-	}
-	if _, err := engine.AddWatcher(WatcherInput{Kind: "nonsense", Condition: "x"}); err == nil {
-		t.Fatal("accepted an unknown watcher kind")
-	}
-	if _, err := engine.AddWatcher(WatcherInput{}); err == nil {
-		t.Fatal("accepted a watcher without a condition")
-	}
-	listed, err := engine.ListWatchers(scope.Scope)
-	if err != nil || len(listed) != 1 || listed[0].ID != watcher.ID {
-		t.Fatalf("list: %+v %v", listed, err)
-	}
-	if specs := string(watcher.Spec); !strings.Contains(specs, "项目一阶段完成后提醒复盘") {
-		t.Fatalf("spec: %s", specs)
-	}
-	if other, err := engine.ListWatchers("project:github.com/other/repo"); err != nil || len(other) != 0 {
-		t.Fatalf("scope filter: %+v %v", other, err)
-	}
-	if ok, err := engine.DeleteWatcher(watcher.ID); err != nil || !ok {
-		t.Fatalf("delete: %v %v", ok, err)
-	}
-	if ok, err := engine.DeleteWatcher(watcher.ID); err != nil || ok {
-		t.Fatalf("delete twice: %v %v", ok, err)
-	}
-
-	item, err := engine.PushInbox(InboxInput{Title: "复盘记忆重构", Body: "看一下阶段 3 的验收",
-		Source: "watcher", Scope: scope.Scope, Payload: json.RawMessage(`{"memoryId":"m_1"}`)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.HasPrefix(item.ID, "i_") || item.Status != "pending" || item.Scope != scope.Scope {
-		t.Fatalf("inbox item: %+v", item)
-	}
-	if _, err := engine.PushInbox(InboxInput{}); err == nil {
-		t.Fatal("accepted an inbox item without a title")
-	}
-	pending, err := engine.ListInbox("", 0)
-	if err != nil || len(pending) != 1 || pending[0].ID != item.ID {
-		t.Fatalf("list pending: %+v %v", pending, err)
-	}
-	if _, err := engine.ListInbox("nonsense", 0); err == nil {
-		t.Fatal("accepted an unknown inbox status")
-	}
-	if ok, err := engine.AckInbox(item.ID); err != nil || !ok {
-		t.Fatalf("ack: %v %v", ok, err)
-	}
-	if pending, err := engine.ListInbox("pending", 0); err != nil || len(pending) != 0 {
-		t.Fatalf("acked item still pending: %+v %v", pending, err)
-	}
-	if acked, err := engine.ListInbox("acked", 0); err != nil || len(acked) != 1 || acked[0].AckedAt == "" {
-		t.Fatalf("acked list: %+v %v", acked, err)
-	}
-	if ok, err := engine.AckInbox(item.ID); err != nil || ok {
-		t.Fatalf("ack twice: %v %v", ok, err)
-	}
-	if _, err := engine.AckInbox("i_missing"); err == nil {
-		t.Fatal("acked an unknown item")
-	}
-	second, err := engine.PushInbox(InboxInput{Title: "第二条"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ok, err := engine.DismissInbox(second.ID); err != nil || !ok {
-		t.Fatalf("dismiss: %v %v", ok, err)
-	}
-	if all, err := engine.ListInbox("all", 0); err != nil || len(all) != 2 {
-		t.Fatalf("all list: %+v %v", all, err)
-	}
-}
-
 // The CLI must work with no menu bar app: the offline path opens the same
 // database itself, and closes it.
 func TestMemoryAccessFallsBackOfflineAndSharesState(t *testing.T) {
-	_, store, memRoot := testEngine(t)
+	engine, _, memRoot := testEngine(t)
 	root, err := dataRoot()
 	if err != nil {
 		t.Fatal(err)
@@ -938,8 +855,12 @@ func TestMemoryAccessFallsBackOfflineAndSharesState(t *testing.T) {
 	}
 	// The engine above already wrote through its own handle; the CLI path must
 	// see the same rows and write through the same file.
-	if _, err := store.db.Exec(`INSERT INTO inbox (id, title, status, created_at)
-		VALUES ('i_shared', '共享条目', 'pending', '2026-11-27T02:00:00Z')`); err != nil {
+	seeded, err := engine.AddMemory(context.Background(), MemoryAddInput{
+		Text:  "共享记忆条目",
+		Scope: "global",
+		Kind:  "fact",
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
 	access, err := openMemoryAccess()
@@ -950,12 +871,12 @@ func TestMemoryAccessFallsBackOfflineAndSharesState(t *testing.T) {
 	if access.socket != "" || access.engine == nil {
 		t.Fatalf("offline access: %+v", access)
 	}
-	var items []InboxItem
-	if err := access.call(context.Background(), "/inbox/list", map[string]any{"status": "pending", "limit": 10}, &items); err != nil {
+	var traced MemoryTraceResult
+	if err := access.call(context.Background(), "/memory/trace", map[string]string{"memoryId": seeded.ID}, &traced); err != nil {
 		t.Fatal(err)
 	}
-	if len(items) != 1 || items[0].ID != "i_shared" {
-		t.Fatalf("offline list: %+v", items)
+	if traced.MemoryID != seeded.ID || len(traced.Revisions) != 1 {
+		t.Fatalf("offline trace: %+v", traced)
 	}
 	var added MemoryAddResult
 	if err := access.call(context.Background(), "/memory/add",
@@ -1072,54 +993,6 @@ func TestMemoryCLIAddContextRecallTraceAndRead(t *testing.T) {
 	}
 	if err := runMemoryCommand(context.Background(), []string{"nope"}, &stdout, &stderr); err == nil {
 		t.Fatal("unknown memory subcommand was accepted")
-	}
-}
-
-func TestMemoryCLIWatchAndInboxCommands(t *testing.T) {
-	_, _, _ = testEngine(t)
-	var stdout, stderr strings.Builder
-	run := func(command func(context.Context, []string, io.Writer, io.Writer) error, args ...string) string {
-		t.Helper()
-		stdout.Reset()
-		stderr.Reset()
-		if err := command(context.Background(), args, &stdout, &stderr); err != nil {
-			t.Fatalf("%v: %v (%s)", args, err, stderr.String())
-		}
-		return stdout.String()
-	}
-
-	addReply := run(runWatchCommand, "add", "--condition", "阶段三完成后提醒复盘",
-		"--kind", "inbox", "--scope", "project:github.com/tsukisic/agents", "--cooldown", "600")
-	var watcher Watcher
-	if err := json.Unmarshal([]byte(addReply), &watcher); err != nil || watcher.ID == "" {
-		t.Fatalf("watch add: %q %v", addReply, err)
-	}
-	var watchers []Watcher
-	if err := json.Unmarshal([]byte(run(runWatchCommand, "list")), &watchers); err != nil || len(watchers) != 1 {
-		t.Fatalf("watch list: %v %v", watchers, err)
-	}
-	run(runWatchCommand, "remove", watcher.ID)
-
-	// A check with no watcher is a zero-call pass: nothing to judge, nothing
-	// written, and the report says so.
-	checkReply := run(runWatchCommand, "check")
-	var check WatcherCheckReport
-	if err := json.Unmarshal([]byte(checkReply), &check); err != nil || check.Candidates != 0 || check.Triggered != 0 {
-		t.Fatalf("watch check: %q %v", checkReply, err)
-	}
-
-	pushReply := run(runInboxCommand, "push", "--title", "复盘", "--body", "看验收标准", "--source", "cli")
-	var item InboxItem
-	if err := json.Unmarshal([]byte(pushReply), &item); err != nil || item.ID == "" {
-		t.Fatalf("inbox push: %q %v", pushReply, err)
-	}
-	var items []InboxItem
-	if err := json.Unmarshal([]byte(run(runInboxCommand, "list")), &items); err != nil || len(items) != 1 {
-		t.Fatalf("inbox list: %v %v", items, err)
-	}
-	run(runInboxCommand, "ack", item.ID)
-	if err := json.Unmarshal([]byte(run(runInboxCommand, "list")), &items); err != nil || len(items) != 0 {
-		t.Fatalf("inbox after ack: %v %v", items, err)
 	}
 }
 

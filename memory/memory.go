@@ -64,9 +64,8 @@ type MemoryEngine struct {
 	ActivityReader ActivitySummaryReader
 	OnEvent        func(EventRecord)
 
-	// Optional test overrides for background loop tick intervals.
+	// Optional test override for background consolidation loop tick interval.
 	consolidateTickOverride time.Duration
-	watchCheckTickOverride  time.Duration
 
 	// The Jev endpoint is optional: an unset endpoint turns the semantic re-rank
 	// off and recall keeps its keyword ranking.
@@ -75,12 +74,7 @@ type MemoryEngine struct {
 	JevAPIKey     string
 	JevHTTPClient *http.Client
 
-	// Notifier sends a watcher hit's notification. A test or host daemon injects
-	// a notifier; nil logs/emits without desktop GUI dependencies.
-	Notifier func(ctx context.Context, title, body string) error
-
-	// watchRunning and consolidating guard overlapping background/manual passes.
-	watchRunning  atomic.Bool
+	// consolidating guards overlapping background/manual passes.
 	consolidating atomic.Bool
 
 	// mu serializes appends inside one process. Another process is serialized by
@@ -105,7 +99,6 @@ func newMemoryEngine(store *Store, files *SafeFS, root string, cfg Config) *Memo
 		cfg:            cfg,
 		JevEndpoint:    cfg.JevEndpoint,
 		JevAPIKey:      cfg.APIKey,
-		Notifier:       cfg.Notifier,
 		OnEvent:        cfg.OnEvent,
 		ActivityReader: cfg.ActivityReader,
 	}
@@ -113,6 +106,12 @@ func newMemoryEngine(store *Store, files *SafeFS, root string, cfg Config) *Memo
 		e.ActivityReader = FileActivitySummaryReader{Dir: cfg.ActivitySummaryDir}
 	}
 	return e
+}
+
+// jevClient is the decision client for this engine, honouring a test's
+// endpoint override.
+func (e *MemoryEngine) jevClient() *JevClient {
+	return &JevClient{Endpoint: e.JevEndpoint, Model: e.JevModel, APIKey: e.JevAPIKey, HTTPClient: e.JevHTTPClient}
 }
 
 // MemoryScope is what a memory entry is filed under, plus the checkout

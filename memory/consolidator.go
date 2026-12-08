@@ -66,9 +66,6 @@ type ConsolidateOptions struct {
 
 	// OnProgress reports live scope progress to a UI caller before each model pass.
 	OnProgress func(done, total int, scope string)
-	// OnConsolidated runs after a successful run, per scope batch, so the
-	// semantic watchers of a later stage can hang off the same signal.
-	OnConsolidated func(ctx context.Context, scopes []string)
 }
 
 // ConsolidateReport says what one run did, without the model's prose.
@@ -207,11 +204,8 @@ func (e *MemoryEngine) Consolidate(ctx context.Context, opts ConsolidateOptions)
 	if opts.DryRun {
 		return report, nil
 	}
-	var pipelineScopes []string
 	if opts.TwoStage && len(opts.Scopes) == 0 {
-		var pErr error
-		pipelineScopes, pErr = e.runTwoStagePipeline(ctx, opts.Chat, now, opts.RebuildSummary, opts.OnProgress, &report)
-		if pErr != nil {
+		if pErr := e.runTwoStagePipeline(ctx, opts.Chat, now, opts.RebuildSummary, opts.OnProgress, &report); pErr != nil {
 			report.LastError = pErr.Error()
 			return report, pErr
 		}
@@ -242,18 +236,6 @@ func (e *MemoryEngine) Consolidate(ctx context.Context, opts ConsolidateOptions)
 		return report, err
 	}
 	report.Projections = append(report.Projections, projections...)
-	if opts.OnConsolidated != nil && (len(report.Scopes) > 0 || len(pipelineScopes) > 0 || report.SummaryUpdated) {
-		scopes := slices.Clone(report.Scopes)
-		for _, s := range pipelineScopes {
-			if !slices.Contains(scopes, s) {
-				scopes = append(scopes, s)
-			}
-		}
-		if len(scopes) == 0 {
-			scopes = []string{memoryGlobalScope}
-		}
-		opts.OnConsolidated(ctx, scopes)
-	}
 	return report, nil
 }
 

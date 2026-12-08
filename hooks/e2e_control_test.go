@@ -850,7 +850,7 @@ func TestDualBinaryDuraMemoryE2E(t *testing.T) {
 	duraBin := buildDuraBinary(t)
 	runSixMemoryHookScenarios(t, duraBin, "DURA_DATA_DIR", "DURA_MEMORY_DIR", "memory.db")
 
-	t.Run("7_Dura_MCP_stdio_6_tools_roundtrip", func(t *testing.T) {
+	t.Run("7_Dura_MCP_stdio_4_tools_roundtrip", func(t *testing.T) {
 		env := newMemoryE2EEnv(t, duraBin, "DURA_DATA_DIR", "DURA_MEMORY_DIR", "memory.db")
 		requests := strings.Join([]string{
 			`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
@@ -858,7 +858,6 @@ func TestDualBinaryDuraMemoryE2E(t *testing.T) {
 			fmt.Sprintf(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"memory_add","arguments":{"text":"Dura MCP E2E 结论","title":"E2E_MCP_FACT","kind":"fact","cwd":%q}}}`, env.workDir),
 			fmt.Sprintf(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"memory_context","arguments":{"cwd":%q}}}`, env.workDir),
 			fmt.Sprintf(`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"memory_recall","arguments":{"query":"e2e_old_wal_lock_symptom","cwd":%q,"mode":"all"}}}`, env.workDir),
-			`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"inbox_manage","arguments":{"action":"push","title":"MCP Inbox E2E","body":"verify","scope":"global"}}}`,
 		}, "\n") + "\n"
 
 		cmd := exec.Command(duraBin, "mcp")
@@ -875,11 +874,10 @@ func TestDualBinaryDuraMemoryE2E(t *testing.T) {
 		}
 		out := stdout.String()
 		for _, want := range []string{
-			`"memory_add"`, `"memory_context"`, `"memory_recall"`, `"memory_trace"`, `"watch_manage"`, `"inbox_manage"`,
+			`"memory_add"`, `"memory_context"`, `"memory_recall"`, `"memory_trace"`,
 			`payloadRef`,
 			"E2E_MCP_FACT",
 			"现行新做法：单写锁序列化 checkpoint 并配置 busy_timeout",
-			"MCP Inbox E2E",
 		} {
 			if !strings.Contains(out, want) {
 				t.Fatalf("dura mcp output missing %q:\n%s", want, out)

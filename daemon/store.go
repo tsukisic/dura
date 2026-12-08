@@ -86,21 +86,6 @@ CREATE TABLE IF NOT EXISTS event_queue (
 );
 CREATE INDEX IF NOT EXISTS idx_event_queue_status_cwd ON event_queue (status, cwd, created_at);
 
-CREATE TABLE IF NOT EXISTS outbox_notifications (
-	stable_inbox_id TEXT PRIMARY KEY,
-	kind TEXT NOT NULL,
-	session_id TEXT NOT NULL,
-	reason TEXT NOT NULL,
-	incident_seq INTEGER NOT NULL,
-	scope TEXT NOT NULL DEFAULT '',
-	title TEXT NOT NULL,
-	body TEXT NOT NULL,
-	payload_json TEXT NOT NULL DEFAULT '{}',
-	created_at TEXT NOT NULL,
-	delivered_at TEXT NOT NULL DEFAULT ''
-);
-CREATE INDEX IF NOT EXISTS idx_outbox_undelivered ON outbox_notifications (delivered_at) WHERE delivered_at = '';
-
 CREATE TABLE IF NOT EXISTS daemon_events (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	at TEXT NOT NULL,
@@ -232,21 +217,6 @@ type QueueEvent struct {
 	SettledAt        string `json:"settledAt,omitempty"`
 }
 
-// OutboxNotification mirrors one row in daemon.db's outbox_notifications table.
-type OutboxNotification struct {
-	StableInboxID string `json:"stableInboxId"`
-	Kind          string `json:"kind"`
-	SessionID     string `json:"sessionId"`
-	Reason        string `json:"reason"`
-	IncidentSeq   int    `json:"incidentSeq"`
-	Scope         string `json:"scope,omitempty"`
-	Title         string `json:"title"`
-	Body          string `json:"body"`
-	PayloadJSON   string `json:"payloadJson,omitempty"`
-	CreatedAt     string `json:"createdAt"`
-	DeliveredAt   string `json:"deliveredAt,omitempty"`
-}
-
 // DaemonEvent mirrors one row in daemon.db's daemon_events table.
 type DaemonEvent struct {
 	ID        int64  `json:"id"`
@@ -257,11 +227,6 @@ type DaemonEvent struct {
 	Message   string `json:"message"`
 	Error     string `json:"error,omitempty"`
 	MetaJSON  string `json:"metaJson,omitempty"`
-}
-
-// StableInboxID builds the deterministic outbox/inbox idempotency key.
-func StableInboxID(kind, sessionID, reason string, incidentSeq int) string {
-	return fmt.Sprintf("daemon:%s:%s:%s:%d", kind, sessionID, reason, incidentSeq)
 }
 
 // Store owns the SQLite WAL daemon.db state for durad.
@@ -668,72 +633,49 @@ func (s *Store) TransitionTerminal(ctx context.Context, sessionID, state, reason
 	return err
 }
 
-// TransitionNeedsAttentionWithOutbox atomically increments incident_seq, sets
-// state = 'needs_attention', and inserts the corresponding outbox notification
-// in the SAME SQLite transaction. If the run is already in needs_attention with
-// the same reason, it is idempotent and does not bump incident_seq again.
-func (s *Store) TransitionNeedsAttentionWithOutbox(
+// TransitionNeedsAttention atomically increments incident_seq and sets
+// state = 'needs_attention' on supervised_runs in a single SQLite transaction.
+// If the run is already in needs_attention with the same reason, it is
+// idempotent and updates last_error/updated_at without bumping incident_seq again.
+func (s *Store) TransitionNeedsAttention(
 	ctx context.Context,
-	sessionID, kind, reason, title, body, scope string,
-	payload map[string]any,
-	lastErr string,
-) (stableID string, created bool, err error) {
+	sessionID, reason, lastErr string,
+) (incidentSeq int, transitioned bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return "", false, err
+		return 0, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	var curState, curReason string
-	var incidentSeq int
 	if err := tx.QueryRowContext(ctx,
 		`SELECT state, reason, incident_seq FROM supervised_runs WHERE session_id = ?`, sessionID,
 	).Scan(&curState, &curReason, &incidentSeq); err != nil {
-		return "", false, err
+		return 0, false, err
 	}
 	now := formatTS(time.Now())
 	if curState == RunStateNeedsAttention && curReason == reason && incidentSeq > 0 {
-		stableID = StableInboxID(kind, sessionID, reason, incidentSeq)
 		if _, err := tx.ExecContext(ctx, `UPDATE supervised_runs SET last_error = ?, updated_at = ? WHERE session_id = ?`, lastErr, now, sessionID); err != nil {
-			return "", false, err
+			return 0, false, err
 		}
-		return stableID, false, tx.Commit()
+		return incidentSeq, false, tx.Commit()
 	}
 
 	nextSeq := incidentSeq + 1
-	stableID = StableInboxID(kind, sessionID, reason, nextSeq)
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE supervised_runs
 		SET state = ?, reason = ?, incident_seq = ?, next_retry_at = '', last_error = ?, updated_at = ?
 		WHERE session_id = ?`,
 		RunStateNeedsAttention, reason, nextSeq, lastErr, now, sessionID,
 	); err != nil {
-		return "", false, err
+		return 0, false, err
 	}
-
-	payloadBytes, _ := json.Marshal(payload)
-	if len(payloadBytes) == 0 {
-		payloadBytes = []byte("{}")
-	}
-	if strings.TrimSpace(title) == "" {
-		title = fmt.Sprintf("Dura session %s needs attention (%s)", sessionID, reason)
-	}
-	res, err := tx.ExecContext(ctx, `
-		INSERT OR IGNORE INTO outbox_notifications (
-			stable_inbox_id, kind, session_id, reason, incident_seq, scope, title, body, payload_json, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		stableID, kind, sessionID, reason, nextSeq, scope, title, body, string(payloadBytes), now,
-	)
-	if err != nil {
-		return "", false, err
-	}
-	affected, _ := res.RowsAffected()
 	if err := tx.Commit(); err != nil {
-		return "", false, err
+		return 0, false, err
 	}
-	return stableID, affected > 0, nil
+	return nextSeq, true, nil
 }
 
 // ApproveRun updates acknowledged_intents_json and transitions a needs_attention
@@ -773,9 +715,7 @@ func (s *Store) ApproveRun(ctx context.Context, sessionID, action string, intent
 	attemptCount := run.AttemptCount
 	if action == "retry" {
 		nextState = RunStateBackoff
-		if attemptCount == 0 {
-			attemptCount = 1
-		}
+		attemptCount++
 		nextRetry = now
 	}
 	if _, err := tx.ExecContext(ctx, `
@@ -1099,50 +1039,6 @@ func (s *Store) SettleQueueEvent(ctx context.Context, id, finalStatus, summary, 
 	}
 	n, _ := res.RowsAffected()
 	return n > 0, nil
-}
-
-// ListUndeliveredOutbox returns all pending outbox notifications oldest first.
-func (s *Store) ListUndeliveredOutbox(ctx context.Context) ([]OutboxNotification, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT stable_inbox_id, kind, session_id, reason, incident_seq, scope, title, body, payload_json, created_at, delivered_at
-		FROM outbox_notifications
-		WHERE delivered_at = ''
-		ORDER BY created_at ASC, stable_inbox_id ASC`)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var out []OutboxNotification
-	for rows.Next() {
-		var n OutboxNotification
-		if err := rows.Scan(&n.StableInboxID, &n.Kind, &n.SessionID, &n.Reason, &n.IncidentSeq, &n.Scope, &n.Title, &n.Body, &n.PayloadJSON, &n.CreatedAt, &n.DeliveredAt); err != nil {
-			return nil, err
-		}
-		out = append(out, n)
-	}
-	return out, rows.Err()
-}
-
-// MarkOutboxDelivered backfills delivered_at for an outbox notification.
-func (s *Store) MarkOutboxDelivered(ctx context.Context, stableInboxID string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	_, err := s.db.ExecContext(ctx, `
-		UPDATE outbox_notifications SET delivered_at = ? WHERE stable_inbox_id = ? AND delivered_at = ''`,
-		formatTS(time.Now()), stableInboxID,
-	)
-	return err
-}
-
-// CountUndeliveredOutbox returns the number of pending outbox notifications.
-func (s *Store) CountUndeliveredOutbox(ctx context.Context) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var n int
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM outbox_notifications WHERE delivered_at = ''`).Scan(&n)
-	return n, err
 }
 
 // RecordEvent appends a structured operational event into daemon_events.

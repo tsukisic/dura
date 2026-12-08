@@ -19,7 +19,7 @@ import (
 // therefore sees identical behaviour whether or not the menu bar app is up.
 
 // memoryPathPrefixes are the surfaces the local service exposes.
-var memoryPathPrefixes = []string{"/memory/", "/watch/", "/inbox/"}
+var memoryPathPrefixes = []string{"/memory/"}
 
 func dispatchJSON[In, Out any](body []byte, fn func(In) (Out, error)) (any, error) {
 	var in In
@@ -45,10 +45,6 @@ func dispatchStrictJSON[In, Out any](body []byte, badParamMsg string, fn func(In
 
 type memoryIDRequest struct {
 	MemoryID string `json:"memoryId"`
-}
-
-type idRequest struct {
-	ID string `json:"id"`
 }
 
 // memoryDispatch runs one request against an engine.
@@ -88,50 +84,6 @@ func (e *MemoryEngine) memoryDispatch(ctx context.Context, path string, body []b
 				return nil, err
 			}
 			return map[string]any{"invalidated": true, "memoryId": in.MemoryID}, nil
-		})
-	case "/watch/add":
-		return dispatchJSON(body, e.AddWatcher)
-	case "/watch/list":
-		return dispatchJSON(body, func(in struct {
-			Scope string `json:"scope"`
-		}) ([]Watcher, error) {
-			return e.ListWatchers(in.Scope)
-		})
-	case "/watch/delete":
-		return dispatchJSON(body, func(in idRequest) (map[string]bool, error) {
-			ok, err := e.DeleteWatcher(in.ID)
-			if err != nil {
-				return nil, err
-			}
-			if !ok {
-				return nil, fmt.Errorf("%w：%s", errMemoryMissing, in.ID)
-			}
-			return map[string]bool{"deleted": true}, nil
-		})
-	case "/watch/check":
-		return dispatchJSON(body, func(in WatcherCheckInput) (WatcherCheckReport, error) { return e.CheckWatchers(ctx, in) })
-	case "/inbox/push":
-		return dispatchJSON(body, e.PushInbox)
-	case "/inbox/list":
-		return dispatchJSON(body, func(in struct {
-			Status string `json:"status"`
-			Limit  int    `json:"limit"`
-		}) ([]InboxItem, error) {
-			return e.ListInbox(in.Status, in.Limit)
-		})
-	case "/inbox/ack", "/inbox/dismiss":
-		return dispatchJSON(body, func(in idRequest) (map[string]bool, error) {
-			var ok bool
-			var err error
-			if path == "/inbox/ack" {
-				ok, err = e.AckInbox(in.ID)
-			} else {
-				ok, err = e.DismissInbox(in.ID)
-			}
-			if err != nil {
-				return nil, err
-			}
-			return map[string]bool{"updated": ok}, nil
 		})
 	}
 	return nil, fmt.Errorf("未知的记忆接口 %s", path)
@@ -327,17 +279,7 @@ func (m *memoryAccess) socketCall(ctx context.Context, path string, body []byte)
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	// Consolidation, topic LLM merge, and watcher checks wait on a model and can
-	// take minutes; every other call is a fast local read/write and fails fast.
-	timeout := 30 * time.Second
-	switch path {
-	case "/memory/consolidate":
-		timeout = 15 * time.Minute
-	case "/memory/topic":
-		timeout = 5 * time.Minute
-	case "/watch/check":
-		timeout = 3 * time.Minute
-	}
+	timeout := socketCallTimeout(path)
 	resp, err := (&http.Client{Transport: transport, Timeout: timeout, CheckRedirect: denyRedirect}).Do(req)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) || os.IsTimeout(err) {
@@ -358,4 +300,18 @@ func (m *memoryAccess) socketCall(ctx context.Context, path string, body []byte)
 		return nil, errors.New(message)
 	}
 	return data, nil
+}
+
+// socketCallTimeout chooses the HTTP-over-Unix-socket client timeout per route.
+// Consolidation (35m > consolidateRunTimeout=30m) and topic LLM merge wait on a
+// model and can take minutes; every other call is a fast local read/write.
+func socketCallTimeout(path string) time.Duration {
+	switch path {
+	case "/memory/consolidate":
+		return 35 * time.Minute
+	case "/memory/topic":
+		return 5 * time.Minute
+	default:
+		return 30 * time.Second
+	}
 }

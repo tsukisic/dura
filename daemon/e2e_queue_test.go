@@ -2,6 +2,7 @@ package daemon_test
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"net/http"
 	"os"
@@ -13,16 +14,16 @@ import (
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/daemon"
 	"github.com/tsukisic/dura/durablesession"
+	_ "modernc.org/sqlite"
 )
 
-// E2E-4A: Queue + Outbox all 3 crash points:
+// E2E-4A: Queue crash points ① & ② plus single-source-of-truth needs_attention
+// and `durad approve` recovery (without Outbox/Inbox):
 //
 //	① Claimed before DB create
 //	② After PromptMessageWithKey before queue update
-//	③ After memory.db inbox insert before delivered_at backfill
-//
-// Plus subsequent new incident on same session creates a 2nd inbox item!
-func TestE2E4_QueueAndOutboxAllThreeCrashPoints(t *testing.T) {
+//	③ supervised_runs.state = 'needs_attention' (idempotent incident_seq) + approve recovery
+func TestE2E4_QueueCrashPointsAndNeedsAttentionRecovery(t *testing.T) {
 	ctx := context.Background()
 
 	// --- Crash Point ①: Claimed before DB create ---
@@ -156,8 +157,8 @@ func TestE2E4_QueueAndOutboxAllThreeCrashPoints(t *testing.T) {
 		assertSingleUserTurn(t, ctx, ev.SessionDB)
 	})
 
-	// --- Crash Point ③: After memory.db inbox insert before delivered_at backfill + 2nd incident ---
-	t.Run("crash_point_3_after_inbox_push_before_backfill_and_second_incident", func(t *testing.T) {
+	// --- Single-source-of-truth needs_attention + incident_seq + approve recovery ---
+	t.Run("needs_attention_single_source_and_approve_recovery", func(t *testing.T) {
 		root := shortTempDir(t)
 		dataDir := filepath.Join(root, "data")
 		memDir := filepath.Join(root, "mem")
@@ -166,11 +167,14 @@ func TestE2E4_QueueAndOutboxAllThreeCrashPoints(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		var allowOK atomic.Bool
 		srv, _ := newFakeOpenAIHTTPServer(t, func(n int32) (int, string) {
+			if allowOK.Load() {
+				return http.StatusOK, "recovered-after-approve"
+			}
 			return http.StatusUnauthorized, "invalid key"
 		})
-		hitCP3 := make(chan daemon.OutboxNotification, 1)
-		baseCfg := daemon.Config{
+		d, err := daemon.Start(ctx, daemon.Config{
 			DataDir:            dataDir,
 			MemoryDir:          memDir,
 			HomeDir:            filepath.Join(root, "home"),
@@ -181,64 +185,78 @@ func TestE2E4_QueueAndOutboxAllThreeCrashPoints(t *testing.T) {
 			Model:              "fake-model",
 			DisableMemoryLoops: true,
 			TickInterval:       25 * time.Millisecond,
-		}
-		cfg1 := baseCfg
-		cfg1.TestHooks.AfterInboxPushBeforeBackfill = func(n daemon.OutboxNotification) error {
-			select {
-			case hitCP3 <- n:
-			default:
-			}
-			return errors.New("simulated crash after inbox push before delivered_at backfill")
-		}
-		d1, err := daemon.Start(ctx, cfg1)
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := d1.Store().EnqueueEvent(ctx, daemon.QueueEvent{
-			ID: "ev-cp3", CWD: workDir, Prompt: "cp3 auth fail", ExecMode: "host",
+		defer d.Close()
+
+		if _, err := d.Store().EnqueueEvent(ctx, daemon.QueueEvent{
+			ID: "ev-na", CWD: workDir, Prompt: "auth fail then approve", ExecMode: "host",
 		}); err != nil {
 			t.Fatal(err)
 		}
-		notif := <-hitCP3
-		// Verify inbox item was committed to memory.db while outbox still undelivered!
-		undeliv, _ := d1.Store().CountUndeliveredOutbox(ctx)
-		if undeliv != 1 {
-			t.Fatalf("expected 1 undelivered outbox row before restart, got %d", undeliv)
-		}
-		inbox1, _ := d1.MemoryEngine().ListInbox("", 20)
-		if len(inbox1) != 1 || inbox1[0].ID != notif.StableInboxID {
-			t.Fatalf("expected 1 inbox item %s before restart, got %+v", notif.StableInboxID, inbox1)
-		}
-		_ = d1.Close()
 
-		// Restart daemon #2 without fault hook -> Outbox replays same stable_inbox_id -> strictly 1 inbox item + backfilled!
-		d2, err := daemon.Start(ctx, baseCfg)
+		var ev daemon.QueueEvent
+		waitForCondition(t, 5*time.Second, "ev-na settled needs_attention", func() bool {
+			got, ok, _ := d.Store().GetQueueEvent(ctx, "ev-na")
+			if ok && got.Status == daemon.QueueStatusNeedsAttention {
+				ev = got
+				return true
+			}
+			return false
+		})
+
+		// Verify supervised_runs is the single source of truth via durad status.
+		status, err := daemon.FetchStatus(ctx, dataDir)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("FetchStatus: %v", err)
 		}
-		defer d2.Close()
+		if status.RunCounts[daemon.RunStateNeedsAttention] != 1 {
+			t.Fatalf("expected 1 needs_attention run in status, got %+v", status.RunCounts)
+		}
+		run1, ok, err := d.Store().GetSupervisedRun(ctx, ev.SessionID)
+		if err != nil || !ok {
+			t.Fatalf("GetSupervisedRun: ok=%v err=%v", ok, err)
+		}
+		if run1.State != daemon.RunStateNeedsAttention || run1.Reason != "auth_or_config_error" || run1.IncidentSeq != 1 || run1.LastError == "" {
+			t.Fatalf("unexpected needs_attention run: %+v", run1)
+		}
 
-		waitForCondition(t, 5*time.Second, "outbox delivered_at backfilled", func() bool {
-			n, err := d2.Store().CountUndeliveredOutbox(ctx)
-			return err == nil && n == 0
-		})
-		inbox2, err := d2.MemoryEngine().ListInbox("", 20)
-		if err != nil || len(inbox2) != 1 {
-			t.Fatalf("expected strictly 1 inbox item after outbox replay, got %d (%v)", len(inbox2), err)
+		// Idempotency: re-entering TransitionNeedsAttention with same reason does not bump incident_seq.
+		seq, transitioned, err := d.Store().TransitionNeedsAttention(ctx, ev.SessionID, "auth_or_config_error", "still unauthorized")
+		if err != nil || transitioned || seq != 1 {
+			t.Fatalf("expected idempotent needs_attention (seq=1, transitioned=false), got seq=%d transitioned=%v err=%v", seq, transitioned, err)
 		}
 
-		// Subsequent NEW incident on the SAME session -> incident_seq increments 1 -> 2 -> creates 2nd inbox item!
-		if _, err := d2.Store().ApproveRun(ctx, notif.SessionID, "retry", nil); err != nil {
-			t.Fatalf("ApproveRun for 2nd incident: %v", err)
+		// First approve retry while still 401 -> incident_seq increments 1 -> 2.
+		if _, err := daemon.SendApprove(ctx, dataDir, daemon.ApproveRequest{
+			SessionDB: ev.SessionDB,
+			Action:    "retry",
+		}); err != nil {
+			t.Fatalf("SendApprove (1st): %v", err)
 		}
-		waitForCondition(t, 5*time.Second, "2nd inbox item created for new incident", func() bool {
-			items, err := d2.MemoryEngine().ListInbox("", 20)
-			return err == nil && len(items) == 2
+		waitForCondition(t, 5*time.Second, "2nd incident recorded on supervised_runs", func() bool {
+			r, ok, _ := d.Store().GetSupervisedRun(ctx, ev.SessionID)
+			return ok && r.State == daemon.RunStateNeedsAttention && r.IncidentSeq == 2
 		})
-		inbox3, _ := d2.MemoryEngine().ListInbox("", 20)
-		if inbox3[0].ID == inbox3[1].ID {
-			t.Fatalf("expected two distinct stable_inbox_ids, got %+v", inbox3)
+
+		// Fix auth upstream and approve retry -> clears needs_attention and completes!
+		allowOK.Store(true)
+		updated, err := daemon.SendApprove(ctx, dataDir, daemon.ApproveRequest{
+			SessionDB: ev.SessionDB,
+			Action:    "retry",
+		})
+		if err != nil {
+			t.Fatalf("SendApprove (2nd): %v", err)
 		}
+		if updated.State == daemon.RunStateNeedsAttention || updated.Reason != "" {
+			t.Fatalf("approve did not clear needs_attention in place: %+v", updated)
+		}
+		waitForCondition(t, 5*time.Second, "run completed after approve", func() bool {
+			r, ok, _ := d.Store().GetSupervisedRun(ctx, ev.SessionID)
+			return ok && r.State == daemon.RunStateCompleted
+		})
 	})
 }
 
@@ -319,6 +337,66 @@ func TestE2E4_SameCWDSerializedAndDefaultSandboxMode(t *testing.T) {
 		if !ok || run.ActiveExecMode != "sandbox" {
 			t.Fatalf("supervised_run for %s active_exec_mode = %q (ok=%v), want 'sandbox'", id, run.ActiveExecMode, ok)
 		}
+	}
+}
+
+// TestOpenLegacyDaemonDBWithOutboxTable verifies that opening an existing
+// daemon.db containing the retired outbox_notifications table succeeds cleanly.
+func TestOpenLegacyDaemonDBWithOutboxTable(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), daemon.DaemonDBFilename)
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyDDL := `
+CREATE TABLE outbox_notifications (
+	stable_inbox_id TEXT PRIMARY KEY,
+	kind TEXT NOT NULL,
+	session_id TEXT NOT NULL,
+	reason TEXT NOT NULL,
+	incident_seq INTEGER NOT NULL,
+	scope TEXT NOT NULL DEFAULT '',
+	title TEXT NOT NULL,
+	body TEXT NOT NULL,
+	payload_json TEXT NOT NULL DEFAULT '{}',
+	created_at TEXT NOT NULL,
+	delivered_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX idx_outbox_undelivered ON outbox_notifications (delivered_at) WHERE delivered_at = '';
+INSERT INTO outbox_notifications (
+	stable_inbox_id, kind, session_id, reason, incident_seq, scope, title, body, payload_json, created_at
+) VALUES ('daemon:supervisor:s-legacy:auth_or_config_error:1', 'supervisor', 's-legacy', 'auth_or_config_error', 1, '', 'legacy', 'legacy body', '{}', '2026-12-01T00:00:00Z');
+`
+	if _, err := rawDB.ExecContext(ctx, legacyDDL); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed legacy outbox table: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := daemon.OpenStore(dbPath)
+	if err != nil {
+		t.Fatalf("OpenStore on legacy daemon.db failed: %v", err)
+	}
+	defer store.Close()
+
+	if err := store.UpsertSupervisedRun(ctx, daemon.SupervisedRun{
+		SessionID: "s-legacy",
+		SessionDB: filepath.Join(t.TempDir(), "s-legacy.sqlite"),
+		State:     daemon.RunStateActive,
+	}); err != nil {
+		t.Fatalf("UpsertSupervisedRun on legacy db: %v", err)
+	}
+	seq, transitioned, err := store.TransitionNeedsAttention(ctx, "s-legacy", "auth_or_config_error", "401")
+	if err != nil || !transitioned || seq != 1 {
+		t.Fatalf("TransitionNeedsAttention: seq=%d transitioned=%v err=%v", seq, transitioned, err)
+	}
+	approved, err := store.ApproveRun(ctx, "s-legacy", "retry", nil)
+	if err != nil || approved.State != daemon.RunStateBackoff {
+		t.Fatalf("ApproveRun: %+v err=%v", approved, err)
 	}
 }
 
