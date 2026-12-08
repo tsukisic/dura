@@ -40,10 +40,11 @@ type BuildRequest struct {
 	ProtectJournalDir   bool
 	FallbackDockerImage string
 
-	TreeManager     *orchestrate.TreeManager
-	EnableSubagents bool
-	MCPTools        []agent.Tool
-	ExtraTools      []agent.Tool
+	TreeManager        *orchestrate.TreeManager
+	EnableSubagents    bool
+	MCPTools           []agent.Tool
+	DeferredMCPOptions mcpclient.DeferredOptions
+	ExtraTools         []agent.Tool
 
 	OpenJournal   JournalOpener
 	SandboxRunner SandboxRunnerFunc
@@ -107,11 +108,12 @@ func (c *Candidate) Cleanup() {
 	})
 }
 
-// ReservedBuiltinToolNames lists built-in coding and subagent tool names that
-// MCP servers may not shadow.
+// ReservedBuiltinToolNames lists built-in coding, subagent, and deferred MCP
+// proxy tool names that external MCP servers may not shadow.
 func ReservedBuiltinToolNames() []string {
 	names, _ := codingtools.ToolNames(codingtools.ModeExecute)
-	return append(names, orchestrate.ReservedSubagentToolNames()...)
+	names = append(names, orchestrate.ReservedSubagentToolNames()...)
+	return append(names, mcpclient.DeferredToolNames()...)
 }
 
 // TreeRuntimePolicy maps an EffectivePolicy and its computed allowed built-in
@@ -187,10 +189,7 @@ func Build(ctx context.Context, req BuildRequest) (*Candidate, error) {
 		return cand, nil
 	}
 
-	var (
-		tools        []agent.Tool
-		effectiveMCP = req.MCPTools
-	)
+	var tools []agent.Tool
 
 	switch eff.SandboxMode {
 	case policy.SandboxReadOnly:
@@ -214,7 +213,6 @@ func Build(ctx context.Context, req BuildRequest) (*Candidate, error) {
 			}
 			tools = append(tools, base...)
 		}
-		effectiveMCP = mcpclient.FilterReadOnlyTools(req.MCPTools)
 
 	case policy.SandboxDangerFullAccess:
 		allExec, err := codingtools.ToolNames(codingtools.ModeExecute)
@@ -329,6 +327,11 @@ func Build(ctx context.Context, req BuildRequest) (*Candidate, error) {
 		return nil, fmt.Errorf("toolruntime: unsupported sandbox mode %q", eff.SandboxMode)
 	}
 
+	effectiveMCP := mcpclient.ApplyDeferredProxy(
+		req.MCPTools,
+		eff.SandboxMode == policy.SandboxReadOnly,
+		req.DeferredMCPOptions,
+	)
 	tools = append(tools, effectiveMCP...)
 	if len(req.ExtraTools) > 0 {
 		tools = append(tools, req.ExtraTools...)

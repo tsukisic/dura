@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -352,4 +353,171 @@ func TestCandidateLifecycleCleanupAndTakeResources(t *testing.T) {
 		t.Fatalf("Cleanup deleted committed temp dir %s: %v", committedTmp, statErr)
 	}
 	_ = backend.Close()
+}
+
+type fakeNamedMCPTool struct {
+	server   string
+	remote   string
+	readOnly bool
+}
+
+func (f *fakeNamedMCPTool) Spec() agent.ToolSpec {
+	return agent.ToolSpec{
+		Name:        f.server + "__" + f.remote,
+		Description: "named MCP tool " + f.remote,
+		Parameters:  json.RawMessage(`{"type":"object"}`),
+	}
+}
+
+func (f *fakeNamedMCPTool) Execute(context.Context, json.RawMessage, func(string)) ([]agent.Block, error) {
+	return []agent.Block{{Type: "text", Text: f.server + "/" + f.remote}}, nil
+}
+
+func (f *fakeNamedMCPTool) IsReadOnly() bool   { return f.readOnly }
+func (f *fakeNamedMCPTool) RemoteName() string { return f.remote }
+func (f *fakeNamedMCPTool) ServerName() string { return f.server }
+
+func TestReservedBuiltinToolNamesIncludesDeferredProxy(t *testing.T) {
+	reserved := ReservedBuiltinToolNames()
+	for _, want := range []string{mcpclient.DeferredToolSearchName, mcpclient.DeferredToolCallName} {
+		if !slices.Contains(reserved, want) {
+			t.Fatalf("ReservedBuiltinToolNames missing %q: %v", want, reserved)
+		}
+	}
+}
+
+func TestBuildDeferredMCPProxyAcrossModeSwitches(t *testing.T) {
+	ctx := context.Background()
+	cwd := t.TempDir()
+
+	// Build a raw MCP catalog containing:
+	// - small server (3 tools: 2 RO, 1 RW) -> stays Eager
+	// - large server (10 tools: 2 RO, 8 RW) -> folds into deferred proxy
+	var rawMCP []agent.Tool
+	rawMCP = append(rawMCP,
+		&fakeNamedMCPTool{server: "small", remote: "ro_a", readOnly: true},
+		&fakeNamedMCPTool{server: "small", remote: "rw_a", readOnly: false},
+		&fakeNamedMCPTool{server: "small", remote: "ro_b", readOnly: true},
+	)
+	for i := 1; i <= 10; i++ {
+		rawMCP = append(rawMCP, &fakeNamedMCPTool{
+			server:   "large",
+			remote:   fmt.Sprintf("op_%02d", i),
+			readOnly: i <= 2,
+		})
+	}
+
+	type versioned interface{ DurableToolVersion() string }
+
+	// 1. workspace-write: small stays eager (3 tools), large folds into writable proxy.
+	candWW, err := Build(ctx, BuildRequest{
+		CWD: cwd,
+		Policy: policy.EffectivePolicy{
+			Version:        policy.PolicySnapshotVersion,
+			SandboxMode:    policy.SandboxWorkspaceWrite,
+			SandboxBackend: policy.BackendOS,
+		},
+		MCPTools: rawMCP,
+		SandboxRunner: func(policy.EffectivePolicy, codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
+			return &fakeRunner{kind: "os"}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Build workspace-write: %v", err)
+	}
+	defer candWW.Cleanup()
+
+	wwNames := toolNames(candWW.Tools)
+	for _, want := range []string{"small__ro_a", "small__rw_a", "small__ro_b", "mcp_tool_search", "mcp_tool_call"} {
+		if !slices.Contains(wwNames, want) {
+			t.Fatalf("workspace-write missing %q: %v", want, wwNames)
+		}
+	}
+	if slices.Contains(wwNames, "large__op_01") {
+		t.Fatalf("workspace-write should fold large server tools, got %v", wwNames)
+	}
+	var wwCall agent.Tool
+	for _, tl := range candWW.Tools {
+		if tl.Spec().Name == mcpclient.DeferredToolCallName {
+			wwCall = tl
+		}
+	}
+	if wwCall.(mcpclient.ReadOnlyTool).IsReadOnly() {
+		t.Fatal("workspace-write mcp_tool_call must not be read-only")
+	}
+	if ver := wwCall.(versioned).DurableToolVersion(); ver != "1/mcp/tool_call" {
+		t.Fatalf("workspace-write mcp_tool_call version = %q, want 1/mcp/tool_call", ver)
+	}
+
+	// 2. read-only rebuilt from same raw MCPTools: small keeps only RO tools, large folds into RO proxy.
+	candRO, err := Build(ctx, BuildRequest{
+		CWD: cwd,
+		Policy: policy.EffectivePolicy{
+			Version:        policy.PolicySnapshotVersion,
+			SandboxMode:    policy.SandboxReadOnly,
+			SandboxBackend: policy.BackendOS,
+		},
+		MCPTools: rawMCP,
+	})
+	if err != nil {
+		t.Fatalf("Build read-only: %v", err)
+	}
+	defer candRO.Cleanup()
+
+	roNames := toolNames(candRO.Tools)
+	for _, want := range []string{"small__ro_a", "small__ro_b", "mcp_tool_search", "mcp_tool_call"} {
+		if !slices.Contains(roNames, want) {
+			t.Fatalf("read-only missing %q: %v", want, roNames)
+		}
+	}
+	if slices.Contains(roNames, "small__rw_a") {
+		t.Fatalf("read-only leaked writable eager tool: %v", roNames)
+	}
+	var roCall agent.Tool
+	for _, tl := range candRO.Tools {
+		if tl.Spec().Name == mcpclient.DeferredToolCallName {
+			roCall = tl
+		}
+	}
+	if !roCall.(mcpclient.ReadOnlyTool).IsReadOnly() {
+		t.Fatal("read-only mcp_tool_call must report IsReadOnly() == true")
+	}
+	if ver := roCall.(versioned).DurableToolVersion(); ver != "1/mcp/tool_call/ro" {
+		t.Fatalf("read-only mcp_tool_call version = %q, want 1/mcp/tool_call/ro", ver)
+	}
+	// Attempting to call a writable deferred tool in read-only mode fails.
+	if _, err := roCall.Execute(ctx, json.RawMessage(`{"server":"large","tool":"op_05"}`), nil); err == nil {
+		t.Fatal("read-only mcp_tool_call executed writable deferred tool")
+	}
+	// Calling a read-only deferred tool succeeds.
+	if blocks, err := roCall.Execute(ctx, json.RawMessage(`{"server":"large","tool":"op_01"}`), nil); err != nil || blocks[0].Text != "large/op_01" {
+		t.Fatalf("read-only mcp_tool_call failed on read-only tool: blocks=%+v err=%v", blocks, err)
+	}
+
+	// 3. read-only with a large server that has 0 read-only tools exposes NEITHER meta-tool.
+	var rwOnlyLarge []agent.Tool
+	for i := 1; i <= 10; i++ {
+		rwOnlyLarge = append(rwOnlyLarge, &fakeNamedMCPTool{
+			server:   "mutonly",
+			remote:   fmt.Sprintf("w_%02d", i),
+			readOnly: false,
+		})
+	}
+	candRONone, err := Build(ctx, BuildRequest{
+		CWD: cwd,
+		Policy: policy.EffectivePolicy{
+			Version:        policy.PolicySnapshotVersion,
+			SandboxMode:    policy.SandboxReadOnly,
+			SandboxBackend: policy.BackendOS,
+		},
+		MCPTools: rwOnlyLarge,
+	})
+	if err != nil {
+		t.Fatalf("Build read-only zero RO deferred: %v", err)
+	}
+	defer candRONone.Cleanup()
+	roNoneNames := toolNames(candRONone.Tools)
+	if slices.Contains(roNoneNames, "mcp_tool_search") || slices.Contains(roNoneNames, "mcp_tool_call") {
+		t.Fatalf("read-only with 0 RO deferred tools must omit both meta-tools: %v", roNoneNames)
+	}
 }
