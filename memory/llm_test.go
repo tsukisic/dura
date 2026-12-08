@@ -166,6 +166,7 @@ func TestRunToolLoopStopsAtMaxStepAndRejectsUnknownTools(t *testing.T) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		fmtSSE(w, `{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_x","type":"function","function":{"name":"missing","arguments":"{}"}}]}}]}`)
 		fmtSSE(w, `{"choices":[{"index":0,"delta":{"content":"再试"}}]}`)
+		fmtSSE(w, `{"choices":[{"index":0,"finish_reason":"tool_calls"}]}`)
 	}))
 	defer server.Close()
 	client := newChatClient(server.URL+"/v1", "", "test/chat")
@@ -178,11 +179,25 @@ func TestRunToolLoopStopsAtMaxStepAndRejectsUnknownTools(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The loop stops after MaxStep asks, not when the model runs out of tools.
-	if result.Steps != 3 || step != 3 || len(outputs) != 3 {
-		t.Fatalf("steps=%d requests=%d outputs=%d", result.Steps, step, len(outputs))
+	if result.Steps != 3 || step != 3 || len(outputs) != 3 || !result.Exhausted {
+		t.Fatalf("steps=%d requests=%d outputs=%d exhausted=%v", result.Steps, step, len(outputs), result.Exhausted)
 	}
 	if !strings.Contains(outputs[0], "没有名为 missing 的工具") {
 		t.Fatalf("unknown tool answer: %q", outputs[0])
+	}
+}
+
+func TestReadChatStreamRejectsPrematureEOF(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		// Stream drops mid-response without finish_reason or [DONE].
+		fmtSSE(w, `{"choices":[{"index":0,"delta":{"content":"半截内容"}}]}`)
+	}))
+	defer server.Close()
+	client := newChatClient(server.URL+"/v1", "", "test/chat")
+	_, err := client.RunToolLoop(context.Background(), []ChatMessage{{Role: "user", Content: "go"}}, nil, toolLoopOptions{})
+	if !errors.Is(err, errStreamPrematureEOF) {
+		t.Fatalf("expected errStreamPrematureEOF on truncated SSE stream, got %v", err)
 	}
 }
 

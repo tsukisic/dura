@@ -633,14 +633,34 @@ func TestWatcherReadsTwoStageSummaryAndOverviewEvidence(t *testing.T) {
 			Messages []ChatMessage `json:"messages"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
-		reply := "# Memory Summary\n\n## User Profile\n- ok\n\n## User Preferences\n- ok\n\n## General Tips\n- ok\n\n## What's in Memory\n\n### Gateway\n- 压测已定稿，P99 18ms。\n"
-		if len(req.Messages) > 0 && strings.Contains(req.Messages[0].Content, "Stage 1") {
-			reply = `{"skip":false,"topic":"Gateway 压测定稿","domain":"project","summary":"gateway 压测全部完成，P99 延迟 18ms，已定稿。","reusable_knowledge":["P99 延迟 18ms"],"failures_and_lessons":[],"user_signals":[]}`
+		sys := ""
+		if len(req.Messages) > 0 {
+			sys = req.Messages[0].Content
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": reply}}},
-		})
+		switch {
+		case strings.Contains(sys, "Stage 1"):
+			reply := `{"skip":false,"topic":"Gateway 压测定稿","domain":"project","summary":"gateway 压测全部完成，P99 延迟 18ms，已定稿。","reusable_knowledge":["P99 延迟 18ms"],"failures_and_lessons":[],"user_signals":[]}`
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": reply}}},
+			})
+		case strings.Contains(sys, "Stage 2A"):
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": `{"update_summary":true,"summary_notes":"记录压测定稿","topic_updates":[]}`}}},
+			})
+		case strings.Contains(sys, "Stage 2C"):
+			writeBoardToolCallsSSE(w,
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Profile", "body": "- ok"}},
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Preferences", "body": "- ok"}},
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "General Tips", "body": "- ok"}},
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "What's in Memory", "body": "### Gateway\n- 压测已定稿，P99 18ms。"}},
+				testToolCallSpec{Name: "finish"},
+			)
+		default:
+			t.Errorf("unexpected prompt sys=%q", sys)
+			http.Error(w, "unexpected", http.StatusInternalServerError)
+		}
 	}))
 	defer llm.Close()
 

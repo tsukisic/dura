@@ -57,8 +57,21 @@ func TestTwoStagePipelineEndToEndSummaryRecallAndSessionStart(t *testing.T) {
   "failures_and_lessons": [{"title":"UFW 拦截 8443","symptom":"sing-box 代理连接 timeout 8443","lesson":"检查并 ufw allow 8443/tcp","files":[]}],
   "user_signals": ["正在准备 2026 年底找实习"]
 }`
+		case strings.Contains(sys, "Stage 2A"):
+			reply = `{"update_summary":true,"summary_notes":"建立初始总览","topic_updates":[]}`
+		case strings.Contains(sys, "Stage 2C"):
+			writeBoardToolCallsSSE(w,
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Profile", "body": "- 正在准备 2026 年底找实习，核心简历项目为 gateway 与 control-2。"}},
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Preferences", "body": "- 追求简单优雅的工程实现。"}},
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "General Tips", "body": "- 排查代理连接超时先核对防火墙端口。"}},
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "What's in Memory", "body": "### VPS 与代理运维\n- Sing-box 8443 端口需放行 UFW（见 summaries/ 对应档案）。"}},
+				testToolCallSpec{Name: "finish"},
+			)
+			return
 		default:
-			reply = "# Memory Summary\n\n## User Profile\n\n- 正在准备 2026 年底找实习，核心简历项目为 gateway 与 control-2。\n\n## User Preferences\n\n- 追求简单优雅的工程实现。\n\n## General Tips\n\n- 排查代理连接超时先核对防火墙端口。\n\n## What's in Memory\n\n### VPS 与代理运维\n- Sing-box 8443 端口需放行 UFW（见 summaries/ 对应档案）。\n"
+			t.Errorf("unexpected prompt sys=%q", sys)
+			http.Error(w, "unexpected", http.StatusInternalServerError)
+			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -251,16 +264,37 @@ func TestStage2CompactsWhenOverBudget(t *testing.T) {
 	}
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		n := calls.Add(1)
-		reply := "# Memory Summary\n\n## User Profile\n- ok\n\n## User Preferences\n- ok\n\n## General Tips\n- ok\n\n## What's in Memory\n- compacted\n"
-		if n == 1 {
-			// First reply exceeds soft budget to trigger compaction pass.
-			reply = "# Memory Summary\n\n## User Profile\n- ok\n\n## User Preferences\n- ok\n\n## General Tips\n- ok\n\n## Topic Map\n" + strings.Repeat("- 冗余历史条目内容需要被压缩合并。\n", 320)
+		var req struct {
+			Messages []ChatMessage `json:"messages"`
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": reply}}},
-		})
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		n := calls.Add(1)
+		if strings.Contains(req.Messages[0].Content, "Stage 2A") {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{
+					"role":    "assistant",
+					"content": `{"update_summary":true,"summary_notes":"建立初始总览","topic_updates":[]}`,
+				}}},
+			})
+			return
+		}
+		if n == 2 {
+			// Step 1 on summary board writes an oversized section (>10KB trigger) and tries to finish.
+			writeBoardToolCallsSSE(w,
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Profile", "body": "- ok"}},
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Preferences", "body": "- ok"}},
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "General Tips", "body": strings.Repeat("- 冗余历史条目内容需要被压缩合并。\n", 240)}},
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "Topic Map", "body": "- compacted"}},
+				testToolCallSpec{Name: "finish"},
+			)
+			return
+		}
+		// Step 2 compacts General Tips under hysteresis target (<=7.5KB) and finishes.
+		writeBoardToolCallsSSE(w,
+			testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "General Tips", "body": "- compacted"}},
+			testToolCallSpec{Name: "finish"},
+		)
 	}))
 	defer server.Close()
 	client := newChatClient(server.URL, "", "group/ds-flash")
@@ -268,15 +302,15 @@ func TestStage2CompactsWhenOverBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !updated || usedCalls != 2 || calls.Load() != 2 {
-		t.Fatalf("expected compaction second call: updated=%v usedCalls=%d calls=%d", updated, usedCalls, calls.Load())
+	if !updated || usedCalls != 3 || calls.Load() != 3 {
+		t.Fatalf("expected 1 plan + 2 board steps: updated=%v usedCalls=%d calls=%d", updated, usedCalls, calls.Load())
 	}
 	data, err := os.ReadFile(filepath.Join(memRoot, memorySummaryFile))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(data), "compacted") || len(data) > memorySummarySoftBytes {
-		t.Fatalf("expected compacted summary under 10KB, len=%d", len(data))
+	if !strings.Contains(string(data), "compacted") || len(data) > memorySummaryTargetBytes {
+		t.Fatalf("expected compacted summary <= %d bytes, len=%d", memorySummaryTargetBytes, len(data))
 	}
 }
 
@@ -501,8 +535,21 @@ func TestStage1FollowUpMergesInPlaceWithoutDuplicatingPitfalls(t *testing.T) {
   "user_signals": ["准备求职，把小红书面经沉淀到 Obsidian"]
 }`
 			}
+		} else if strings.Contains(sys, "Stage 2A") {
+			reply = `{"update_summary":true,"summary_notes":"记录 MediaCrawler 进展","topic_updates":[]}`
+		} else if strings.Contains(sys, "Stage 2C") {
+			writeBoardToolCallsSSE(w,
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Profile", "body": "- akane"}},
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Preferences", "body": "- 极简"}},
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "General Tips", "body": "- 核对主键"}},
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "What's in Memory", "body": "- MediaCrawler"}},
+				testToolCallSpec{Name: "finish"},
+			)
+			return
 		} else {
-			reply = "# Memory Summary\n\n## User Profile\n- akane\n\n## User Preferences\n- 极简\n\n## General Tips\n- 核对主键\n\n## What's in Memory\n- MediaCrawler\n"
+			t.Errorf("unexpected prompt sys=%q", sys)
+			http.Error(w, "unexpected", http.StatusInternalServerError)
+			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{

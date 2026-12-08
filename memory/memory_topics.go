@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -15,12 +16,13 @@ import (
 var errTopicConcurrentConflict = errors.New("主题卡在编译期间已被并发修改，请重试")
 
 const (
-	memoryTopicsDir        = "core/topics"
-	memoryTopicsArchiveDir = "core/topics/archive"
-	memoryMaxTopics        = 10
-	memoryTopicSoftBytes   = 8000
-	memoryTopicHardBytes   = 10000
-	memoryContextMaxTopics = 3
+	memoryTopicsDir         = "core/topics"
+	memoryTopicsArchiveDir  = "core/topics/archive"
+	memoryMaxTopics         = 10
+	memoryTopicTargetBytes  = 7000
+	memoryTopicTriggerBytes = 10000
+	memoryTopicHardBytes    = 12000
+	memoryContextMaxTopics  = 3
 )
 
 // MemoryTopicCard is one coarse-grained, cross-session domain/project card
@@ -115,22 +117,27 @@ func (e *MemoryEngine) readTopicCardFile(path string) (MemoryTopicCard, error) {
 }
 
 func (e *MemoryEngine) readTopicCardFileAt(path, relDir, readPrefix string) (MemoryTopicCard, error) {
+	card, _, err := e.readTopicCardWithHashAt(path, relDir, readPrefix)
+	return card, err
+}
+
+func (e *MemoryEngine) readTopicCardWithHashAt(path, relDir, readPrefix string) (MemoryTopicCard, string, error) {
 	if e.files != nil {
 		resolved, err := e.files.resolve(path, false)
 		if err != nil {
-			return MemoryTopicCard{}, err
+			return MemoryTopicCard{}, "", err
 		}
 		path = resolved
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return MemoryTopicCard{}, err
+		return MemoryTopicCard{}, "", err
 	}
 	name := filepath.Base(path)
 	fallbackSlug := normalizeTopicSlug(strings.TrimSuffix(name, ".md"))
 	card := parseTopicCardMarkdown(string(data), fallbackSlug)
 	if card.Slug == "" {
-		return MemoryTopicCard{}, fmt.Errorf("无效主题卡文件名 %q", name)
+		return MemoryTopicCard{}, "", fmt.Errorf("无效主题卡文件名 %q", name)
 	}
 	card.Path = filepath.ToSlash(filepath.Join(relDir, name))
 	card.ReadKey = readPrefix + name
@@ -139,7 +146,7 @@ func (e *MemoryEngine) readTopicCardFileAt(path, relDir, readPrefix string) (Mem
 			card.UpdatedAt = info.ModTime().UTC().Format(time.RFC3339)
 		}
 	}
-	return card, nil
+	return card, hashOf(data), nil
 }
 
 // ListArchivedTopicCards reads retired or merged topic cards under
@@ -365,9 +372,24 @@ func (e *MemoryEngine) writeTopicCardAt(card MemoryTopicCard, relDir, fileName s
 }
 
 // acquireTopicLifecycleLock serializes topic card lifecycle commits both
-// in-process (topicMu) and across processes (flock on core/topics/.lifecycle.lock).
-func (e *MemoryEngine) acquireTopicLifecycleLock() (func(), error) {
-	e.topicMu.Lock()
+// in-process (topicMu) and across processes (flock on core/topics/.lifecycle.lock),
+// honoring ctx cancellation while waiting on either lock.
+func (e *MemoryEngine) acquireTopicLifecycleLock(ctx context.Context) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	for !e.topicMu.TryLock() {
+		timer := time.NewTimer(10 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
 	dir, err := resolveNoSymlinkDir(e.root, memoryTopicsDir)
 	if err != nil {
 		e.topicMu.Unlock()
@@ -393,10 +415,25 @@ func (e *MemoryEngine) acquireTopicLifecycleLock() (func(), error) {
 		e.topicMu.Unlock()
 		return nil, err
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
-		_ = f.Close()
-		e.topicMu.Unlock()
-		return nil, err
+	for {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) && !errors.Is(err, syscall.EINTR) {
+			_ = f.Close()
+			e.topicMu.Unlock()
+			return nil, err
+		}
+		timer := time.NewTimer(10 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			_ = f.Close()
+			e.topicMu.Unlock()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
 	}
 	return func() {
 		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
@@ -405,38 +442,154 @@ func (e *MemoryEngine) acquireTopicLifecycleLock() (func(), error) {
 	}, nil
 }
 
-// snapshotActiveTopicHashes captures the SHA-256 of each named active topic
-// file (or "" when absent) so a later commit under lock can detect concurrent
-// edits before writing.
-func (e *MemoryEngine) snapshotActiveTopicHashes(slugs []string) (map[string]string, error) {
-	snaps := make(map[string]string, len(slugs))
-	for _, raw := range slugs {
-		slug := normalizeTopicSlug(raw)
-		if slug == "" {
-			continue
-		}
-		if _, seen := snaps[slug]; seen {
-			continue
-		}
-		path, err := e.files.VerifyScopedRegularFile(e.root, memoryTopicsDir, slug+".md")
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				snaps[slug] = ""
-				continue
-			}
-			return nil, err
-		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				snaps[slug] = ""
-				continue
-			}
-			return nil, err
-		}
-		snaps[slug] = hashOf(data)
+// stage2Snapshot holds the summary text/hash and complete active topic card
+// set/hashes sampled under a single short topic-lifecycle lock so Stage 2
+// commits can verify neither the summary nor any active card (including newly
+// created cards) changed concurrently during LLM compilation.
+type stage2Snapshot struct {
+	SummaryContent string
+	SummaryHash    string
+	ActiveCards    []MemoryTopicCard
+	TopicHashes    map[string]string
+}
+
+func (e *MemoryEngine) readSummaryRawAndHash(ctx context.Context) (string, string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", "", err
 	}
-	return snaps, nil
+	if e == nil || e.root == "" {
+		return "", "", nil
+	}
+	abs := filepath.Join(e.root, filepath.FromSlash(memorySummaryFile))
+	readPath := abs
+	if e.files != nil {
+		resolved, err := e.files.resolve(abs, false)
+		if err != nil {
+			return "", "", err
+		}
+		readPath = resolved
+	}
+	data, err := os.ReadFile(readPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", "", nil
+		}
+		return "", "", err
+	}
+	return string(data), hashOf(data), nil
+}
+
+func (e *MemoryEngine) listActiveTopicCardsWithHashes(ctx context.Context) ([]MemoryTopicCard, map[string]string, error) {
+	hashes := make(map[string]string)
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	if e == nil || e.root == "" {
+		return nil, hashes, nil
+	}
+	dir := filepath.Join(e.root, filepath.FromSlash(memoryTopicsDir))
+	if e.files != nil {
+		resolved, err := e.files.resolve(dir, false)
+		if err != nil {
+			return nil, nil, err
+		}
+		dir = resolved
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return []MemoryTopicCard{}, hashes, nil
+		}
+		return nil, nil, err
+	}
+	var out []MemoryTopicCard
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
+			continue
+		}
+		path, err := e.files.VerifyScopedRegularFile(e.root, memoryTopicsDir, entry.Name())
+		if err != nil {
+			return nil, nil, err
+		}
+		card, sum, err := e.readTopicCardWithHashAt(path, memoryTopicsDir, "topics/")
+		if err != nil {
+			return nil, nil, err
+		}
+		fileSlug := normalizeTopicSlug(strings.TrimSuffix(entry.Name(), ".md"))
+		if fileSlug == "" {
+			fileSlug = card.Slug
+		}
+		hashes[fileSlug] = sum
+		out = append(out, card)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Slug < out[j].Slug
+	})
+	return out, hashes, nil
+}
+
+func (e *MemoryEngine) snapshotStage2State(ctx context.Context) (stage2Snapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return stage2Snapshot{}, err
+	}
+	unlock, err := e.acquireTopicLifecycleLock(ctx)
+	if err != nil {
+		return stage2Snapshot{}, err
+	}
+	defer unlock()
+
+	summaryRaw, summaryHash, err := e.readSummaryRawAndHash(ctx)
+	if err != nil {
+		return stage2Snapshot{}, err
+	}
+	cards, hashes, err := e.listActiveTopicCardsWithHashes(ctx)
+	if err != nil {
+		return stage2Snapshot{}, err
+	}
+	return stage2Snapshot{
+		SummaryContent: strings.TrimSpace(truncateBytes(strings.TrimSpace(summaryRaw), memorySummaryReadMaxBytes*2)),
+		SummaryHash:    summaryHash,
+		ActiveCards:    cards,
+		TopicHashes:    hashes,
+	}, nil
+}
+
+// verifyStage2Snapshot must be called while holding acquireTopicLifecycleLock.
+// It checks the summary hash, the complete active slug set (catching both
+// removals and concurrent new cards), and every active card's content hash.
+func (e *MemoryEngine) verifyStage2Snapshot(ctx context.Context, snap stage2Snapshot) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_, curSummaryHash, err := e.readSummaryRawAndHash(ctx)
+	if err != nil {
+		return err
+	}
+	if curSummaryHash != snap.SummaryHash {
+		return fmt.Errorf("%w：全局总览 %s", errTopicConcurrentConflict, memorySummaryFile)
+	}
+	_, curHashes, err := e.listActiveTopicCardsWithHashes(ctx)
+	if err != nil {
+		return err
+	}
+	for slug, want := range snap.TopicHashes {
+		got, ok := curHashes[slug]
+		if !ok {
+			return fmt.Errorf("%w：主题卡 %s 已被移除", errTopicConcurrentConflict, slug)
+		}
+		if got != want {
+			return fmt.Errorf("%w：主题卡 %s", errTopicConcurrentConflict, slug)
+		}
+	}
+	for slug := range curHashes {
+		if _, existed := snap.TopicHashes[slug]; !existed {
+			return fmt.Errorf("%w：检测到并发新建主题卡 %s", errTopicConcurrentConflict, slug)
+		}
+	}
+	return nil
 }
 
 func (e *MemoryEngine) verifyActiveTopicSnapshots(snaps map[string]string) error {
@@ -845,9 +998,9 @@ func (e *MemoryEngine) SelectContextTopicsWithMeta(scope, cwd string, limit int)
 	}
 
 	// Related cards only expand from project/workspace primaries, never from
-	// generic global sessions. Collect in declared priority order up to the
-	// remaining slot budget first, then sort the chosen cards by slug for
-	// cache-stable prefix ordering.
+	// generic global sessions. Keep the declared priority order from primary
+	// cards so tight SessionStart budgets admit the highest-priority sibling
+	// first while remaining deterministic for prompt prefix caching.
 	if scope != memoryGlobalScope && len(selected) < limit {
 		remaining := limit - len(selected)
 		var related []MemoryTopicCard
@@ -871,7 +1024,6 @@ func (e *MemoryEngine) SelectContextTopicsWithMeta(scope, cwd string, limit int)
 				break
 			}
 		}
-		sort.Slice(related, func(i, j int) bool { return related[i].Slug < related[j].Slug })
 		selected = append(selected, related...)
 	}
 

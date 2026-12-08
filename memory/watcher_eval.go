@@ -36,7 +36,7 @@ const (
 	watcherEvidenceSummaries = 3
 	watcherEvidenceRunes     = 400
 	watcherSummaryBytes      = 500
-	watcherOverviewBytes     = 2400
+	watcherOverviewBytes     = memorySummaryHardBytes
 	watcherMessageRunes      = 1200
 	watcherHeadRunes         = 200
 
@@ -482,7 +482,7 @@ func (check *watcherCheck) evidence(scope string) (head, events string, err erro
 			if card.Relation != "primary" || strings.TrimSpace(card.Body) == "" {
 				continue
 			}
-			parts = append(parts, fmt.Sprintf("### %s (%s)\n%s", card.Title, card.ReadKey, truncateBytes(card.Body, memoryTopicSoftBytes)))
+			parts = append(parts, fmt.Sprintf("### %s (%s)\n%s", card.Title, card.ReadKey, truncateBytes(card.Body, memoryTopicTriggerBytes)))
 		}
 		if len(parts) > 0 {
 			headSections = append(headSections, "[匹配主题卡]\n"+strings.Join(parts, "\n\n"))

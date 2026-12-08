@@ -137,6 +137,39 @@ func (s *sessionScanner) scanDuraSession(ctx context.Context, source sessionSour
 	}
 
 	prevState, prevOK := decodeDuraWatermark(previous.PrefixFingerprint)
+	if found && previous.Status == sessionStatusDelegated && prevOK && !s.force {
+		if prevState.SchemaVersion == snap.SchemaVersion &&
+			prevState.WatermarkSeq == snap.WatermarkSeq &&
+			prevState.LastEntryID == snap.HeadEntryID &&
+			prevState.ActiveBranchID == snap.ActiveBranchID {
+			item.Status = sessionStatusDelegated
+			return item
+		}
+		wmState := duraWatermarkState{
+			SchemaVersion:  snap.SchemaVersion,
+			WatermarkSeq:   snap.WatermarkSeq,
+			LastEntryID:    snap.HeadEntryID,
+			ActiveBranchID: snap.ActiveBranchID,
+		}
+		lastTurnAt := duraLastTurnTime(snap)
+		cursorTS := s.now.UTC().Format(time.RFC3339)
+		if !lastTurnAt.IsZero() {
+			cursorTS = lastTurnAt.UTC().Format(time.RFC3339)
+		}
+		if err := saveWatermark(s.engine.store, watermark{
+			JobID:             sessionScanJob,
+			Key:               key,
+			CursorOffset:      snap.WatermarkSeq,
+			CursorTS:          cursorTS,
+			PrefixFingerprint: encodeDuraWatermark(wmState),
+			Status:            sessionStatusDelegated,
+			UpdatedAt:         s.now.UTC().Format(time.RFC3339),
+		}); err != nil {
+			return failItem(err, false)
+		}
+		item.Status = sessionStatusDelegated
+		return item
+	}
 	if found && previous.Status == sessionStatusOK && prevOK && !s.force &&
 		prevState.SchemaVersion == snap.SchemaVersion &&
 		prevState.WatermarkSeq == snap.WatermarkSeq &&
@@ -197,8 +230,19 @@ func (s *sessionScanner) scanDuraSession(ctx context.Context, source sessionSour
 		UpdatedAt:         s.now.UTC().Format(time.RFC3339),
 	}
 
+	if isDelegatedDuraBranch(activeBranch) {
+		nextWM.Status = sessionStatusDelegated
+		if err := saveWatermark(s.engine.store, nextWM); err != nil {
+			return failItem(err, false)
+		}
+		item.Status = sessionStatusDelegated
+		return item
+	}
+
 	if s.filterTransient && isTransientSessionPath(cwd, scope) {
-		_ = saveWatermark(s.engine.store, nextWM)
+		if err := saveWatermark(s.engine.store, nextWM); err != nil {
+			return failItem(err, false)
+		}
 		item.Status = sessionStatusTransient
 		return item
 	}
@@ -219,6 +263,20 @@ func (s *sessionScanner) scanDuraSession(ctx context.Context, source sessionSour
 	}
 	item.Status = sessionStatusScanned
 	return item
+}
+
+func isDelegatedDuraBranch(activeBranch []transcript.Entry) bool {
+	for i, entry := range activeBranch {
+		if entry.Type != transcript.EntryMessage || entry.Message == nil {
+			continue
+		}
+		turn, ok := duraEntryToTurn(entry, i+1)
+		if !ok || turn.Role != "user" || strings.TrimSpace(turn.Text) == "" {
+			continue
+		}
+		return isDelegatedSubagentMessage(turn.Text)
+	}
+	return false
 }
 
 func duraLastTurnTime(snap durablesession.TranscriptSnapshot) time.Time {

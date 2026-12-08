@@ -42,19 +42,19 @@ func TestStage2ThinCoreTopicCardsAndSelectiveWorkspaceLoading(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var planCalls, topicCalls atomic.Int32
+	var planCalls, topicCalls, summaryCalls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Messages []ChatMessage `json:"messages"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		sys, user := req.Messages[0].Content, req.Messages[1].Content
-		var reply string
 		switch {
 		case strings.Contains(sys, "Stage 2A"):
 			planCalls.Add(1)
-			reply = `{
-  "memory_summary": "# Memory Summary\n\n## User Profile\n- akane，28 届求职者。\n\n## User Preferences\n- 要求一手证据。\n\n## General Tips\n- 排查问题先看真实运行二进制。\n\n## Topic Map\n- **gateway**（Gateway AI 网关）：v1.3.0 冻结 [topics/gateway.md]\n- **gopi**（gopi 执行引擎）：单机瘦 Harness [topics/gopi.md]\n- **research-triaxis**（TriAxis 科研）：SEVIR 消融推进中 [topics/research-triaxis.md]",
+			reply := `{
+  "update_summary": true,
+  "summary_notes": "建立全局总览并更新两张主题卡",
   "topic_updates": [
     {
       "slug": "gopi",
@@ -74,19 +74,35 @@ func TestStage2ThinCoreTopicCardsAndSelectiveWorkspaceLoading(t *testing.T) {
     }
   ]
 }`
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": reply}}},
+			})
 		case strings.Contains(sys, "Stage 2B") && strings.Contains(user, "主题 slug：gopi"):
 			topicCalls.Add(1)
-			reply = "# gopi 执行引擎\n\n- 定位单机 durable agent harness，文件写走 file-journal 原子回滚。\n- 指针：summaries/2026-11-28-antigravity-sgopi-gopi.md"
+			writeBoardToolCallsSSE(w,
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "定位", "body": "- 定位单机 durable agent harness，文件写走 file-journal 原子回滚。\n- 指针：summaries/2026-11-28-antigravity-sgopi-gopi.md"}},
+				testToolCallSpec{Name: "finish"},
+			)
 		case strings.Contains(sys, "Stage 2B") && strings.Contains(user, "主题 slug：research-triaxis"):
 			topicCalls.Add(1)
-			reply = "# TriAxis 气象外推科研\n\n- SEVIR 雷达外推三条机制消融 + MeteoNet SE 泛化。\n- 指针：summaries/2026-11-28-antigravity-sstl-triaxis.md"
+			writeBoardToolCallsSSE(w,
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "主线", "body": "- SEVIR 雷达外推三条机制消融 + MeteoNet SE 泛化。\n- 指针：summaries/2026-11-28-antigravity-sstl-triaxis.md"}},
+				testToolCallSpec{Name: "finish"},
+			)
+		case strings.Contains(sys, "Stage 2C"):
+			summaryCalls.Add(1)
+			writeBoardToolCallsSSE(w,
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Profile", "body": "- akane，28 届求职者。"}},
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Preferences", "body": "- 要求一手证据。"}},
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "General Tips", "body": "- 排查问题先看真实运行二进制。"}},
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "Topic Map", "body": "- **gateway**（Gateway AI 网关）：v1.3.0 冻结 [topics/gateway.md]\n- **gopi**（gopi 执行引擎）：单机瘦 Harness [topics/gopi.md]\n- **research-triaxis**（TriAxis 科研）：SEVIR 消融推进中 [topics/research-triaxis.md]"}},
+				testToolCallSpec{Name: "finish"},
+			)
 		default:
-			t.Fatalf("unexpected prompt:\nsys=%s\nuser=%s", sys, user)
+			t.Errorf("unexpected prompt:\nsys=%s\nuser=%s", sys, user)
+			http.Error(w, "unexpected", http.StatusInternalServerError)
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": reply}}},
-		})
 	}))
 	defer server.Close()
 	client := newChatClient(server.URL, "", "group/ds-flash")
@@ -95,8 +111,9 @@ func TestStage2ThinCoreTopicCardsAndSelectiveWorkspaceLoading(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !updated || len(topicsWritten) != 2 || calls != 3 || planCalls.Load() != 1 || topicCalls.Load() != 2 {
-		t.Fatalf("unexpected stage2 run: updated=%v topics=%v calls=%d", updated, topicsWritten, calls)
+	if !updated || len(topicsWritten) != 2 || calls != 4 || planCalls.Load() != 1 || topicCalls.Load() != 2 || summaryCalls.Load() != 1 {
+		t.Fatalf("unexpected stage2 run: updated=%v topics=%v calls=%d plan=%d topic=%d summary=%d",
+			updated, topicsWritten, calls, planCalls.Load(), topicCalls.Load(), summaryCalls.Load())
 	}
 
 	// Verify nonexistent related slug was stripped when writing gopi.md.
@@ -194,14 +211,28 @@ func TestStage2NeverSilentlyTruncatesOverHardBudget(t *testing.T) {
 	}
 
 	var calls atomic.Int32
-	oversized := "# Memory Summary\n\n## User Profile\n- ok\n\n## User Preferences\n- ok\n\n## General Tips\n- ok\n\n## Topic Map\n" +
-		strings.Repeat("- 这是一条非常长且模型拒绝压缩掉的历史条目用来测试硬上限拦截。\n", 260)
+	oversizedBody := strings.Repeat("- 这是一条非常长且模型拒绝压缩掉的历史条目用来测试硬上限拦截。\n", 260)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Messages []ChatMessage `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
 		calls.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": oversized}}},
-		})
+		if strings.Contains(req.Messages[0].Content, "Stage 2A") {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{
+					"role":    "assistant",
+					"content": `{"update_summary":true,"summary_notes":"写入超限内容","topic_updates":[]}`,
+				}}},
+			})
+			return
+		}
+		// Keep writing an oversized (>12KB) section and trying to finish without shrinking.
+		writeBoardToolCallsSSE(w,
+			testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "General Tips", "body": oversizedBody}},
+			testToolCallSpec{Name: "finish"},
+		)
 	}))
 	defer server.Close()
 	client := newChatClient(server.URL, "", "group/ds-flash")
@@ -210,8 +241,8 @@ func TestStage2NeverSilentlyTruncatesOverHardBudget(t *testing.T) {
 	if err == nil || updated {
 		t.Fatalf("expected hard-budget error instead of silent truncation, got updated=%v err=%v", updated, err)
 	}
-	if calls.Load() != 3 { // 1 initial + 2 compaction rounds
-		t.Fatalf("expected 3 calls (1 initial + 2 compaction rounds), got %d", calls.Load())
+	if calls.Load() != 1+boardDefaultMaxSteps { // 1 plan + MaxSteps board rejections
+		t.Fatalf("expected %d calls (1 plan + %d board steps), got %d", 1+boardDefaultMaxSteps, boardDefaultMaxSteps, calls.Load())
 	}
 	data, err := os.ReadFile(existingPath)
 	if err != nil {
@@ -381,14 +412,26 @@ func TestStage2PaginationConsumesAllSameSecondSummariesAndExplicitEvents(t *test
 			Messages []ChatMessage `json:"messages"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
-		if len(req.Messages) >= 2 {
-			seenPrompts = append(seenPrompts, req.Messages[1].Content)
+		if strings.Contains(req.Messages[0].Content, "Stage 2A") {
+			if len(req.Messages) >= 2 {
+				seenPrompts = append(seenPrompts, req.Messages[1].Content)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{
+					"role":    "assistant",
+					"content": `{"update_summary":true,"summary_notes":"增量吸收","topic_updates":[]}`,
+				}}},
+			})
+			return
 		}
-		reply := `{"memory_summary":"# Memory Summary\n\n## User Profile\n- ok\n\n## User Preferences\n- ok\n\n## General Tips\n- ok\n\n## Topic Map\n- ok\n","topic_updates":[]}`
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": reply}}},
-		})
+		writeBoardToolCallsSSE(w,
+			testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Profile", "body": "- ok"}},
+			testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Preferences", "body": "- ok"}},
+			testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "General Tips", "body": "- ok"}},
+			testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "Topic Map", "body": ""}},
+			testToolCallSpec{Name: "finish"},
+		)
 	}))
 	defer server.Close()
 	client := newChatClient(server.URL, "", "group/ds-flash")
@@ -560,18 +603,33 @@ func TestStage2ActivityDigestLightCouplingAndPagination(t *testing.T) {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		calls++
-		userPrompt := ""
+		sysPrompt, userPrompt := "", ""
+		if len(req.Messages) > 0 {
+			sysPrompt = req.Messages[0].Content
+		}
 		if len(req.Messages) > 1 {
 			userPrompt = req.Messages[1].Content
 		}
-		var reply string
-		if strings.Contains(userPrompt, "请输出更新后的完整主题卡") {
+		switch {
+		case strings.Contains(sysPrompt, "Stage 2B"):
 			stage2BPrompts = append(stage2BPrompts, userPrompt)
-			reply = "# 求职与刷题\n\n- 浏览器复习力扣第 98 题 [activity]\n"
-		} else {
+			writeBoardToolCallsSSE(w,
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "刷题进展", "body": "- 浏览器复习力扣第 98 题 [activity]"}},
+				testToolCallSpec{Name: "finish"},
+			)
+		case strings.Contains(sysPrompt, "Stage 2C"):
+			writeBoardToolCallsSSE(w,
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Profile", "body": "- akane"}},
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Preferences", "body": "- 简洁"}},
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "General Tips", "body": "- 通用原则"}},
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "Topic Map", "body": "- **job-dsa**（求职与刷题）：持续刷题 [topics/job-dsa.md]"}},
+				testToolCallSpec{Name: "finish"},
+			)
+		default:
 			stage2APrompts = append(stage2APrompts, userPrompt)
-			reply = `{
-  "memory_summary": "# Memory Summary\n\n## User Profile\n- akane\n\n## User Preferences\n- 简洁\n\n## General Tips\n- 通用原则\n\n## Topic Map\n- **job-dsa**（求职与刷题）：持续刷题 [topics/job-dsa.md]\n",
+			reply := `{
+  "update_summary": true,
+  "summary_notes": "补充网页刷题主线",
   "topic_updates": [
     {
       "slug": "job-dsa",
@@ -582,11 +640,11 @@ func TestStage2ActivityDigestLightCouplingAndPagination(t *testing.T) {
     }
   ]
 }`
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": reply}}},
+			})
 		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": reply}}},
-		})
 	}))
 	defer server.Close()
 	client := newChatClient(server.URL, "", "group/ds-flash")
@@ -631,12 +689,12 @@ func TestStage2ActivityDigestLightCouplingAndPagination(t *testing.T) {
 		})
 	}
 	engine.ActivityReader = paged
-	page1 := engine.activityDigestsSinceCursor(time.Time{}, "", stage2MaxActivity, false)
+	page1 := engine.activityDigestsSinceCursor(context.Background(), time.Time{}, "", stage2MaxActivity, false)
 	if len(page1) != stage2MaxActivity {
 		t.Fatalf("expected page1 len %d, got %d", stage2MaxActivity, len(page1))
 	}
 	last1 := page1[len(page1)-1]
-	page2 := engine.activityDigestsSinceCursor(parseSessionTime(last1.To), last1.Key, stage2MaxActivity, false)
+	page2 := engine.activityDigestsSinceCursor(context.Background(), parseSessionTime(last1.To), last1.Key, stage2MaxActivity, false)
 	if len(page2) != 2 {
 		t.Fatalf("expected remaining 2 digests in page2, got %d: %+v", len(page2), page2)
 	}

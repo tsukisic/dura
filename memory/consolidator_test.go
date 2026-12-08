@@ -852,7 +852,16 @@ func TestConsolidateOnceRespectsSchedule(t *testing.T) {
 			case strings.Contains(req.Messages[0].Content, "Stage 1"):
 				reply = `{"skip":true}`
 			case strings.Contains(req.Messages[0].Content, "Stage 2A"):
-				reply = `{"memory_summary":"# Memory Summary\n\n## User Profile\n- ok\n\n## User Preferences\n- ok\n\n## General Tips\n- ok\n\n## Topic Map\n- ok\n","topic_updates":[]}`
+				reply = `{"update_summary":true,"summary_notes":"初始化总览","topic_updates":[]}`
+			case strings.Contains(req.Messages[0].Content, "Stage 2C"):
+				writeBoardToolCallsSSE(w,
+					testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Profile", "body": "- ok"}},
+					testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Preferences", "body": "- ok"}},
+					testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "General Tips", "body": "- ok"}},
+					testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "Topic Map", "body": ""}},
+					testToolCallSpec{Name: "finish"},
+				)
+				return
 			}
 		}
 		if !req.Stream {

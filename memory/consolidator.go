@@ -347,7 +347,10 @@ func (e *MemoryEngine) foldScopedEvidence(
 
 // consolidateClient is the model the consolidator talks to: the same
 // OpenAI-compatible endpoint Config configures, defaulting to the local
-// gateway and `group/ds-flash`.
+// gateway and `group/ds-flash`. MaxTokens is explicitly zeroed so the
+// payload omits max_tokens (avoiding artificial truncation when reasoning
+// tokens and output share the cap), and ReasoningEffort is left unset so
+// the model uses its native default reasoning level.
 func (e *MemoryEngine) consolidateClient() *ChatClient {
 	cfg := e.Config()
 	base, key, model := cfg.APIBaseURL, cfg.APIKey, cfg.AgentModel
@@ -355,10 +358,8 @@ func (e *MemoryEngine) consolidateClient() *ChatClient {
 	if strings.TrimSpace(model) == "" {
 		client.Model = defaultAgentModel
 	}
-	client.MaxTokens = 16384
-	if strings.EqualFold(strings.TrimSpace(client.Model), defaultAgentModel) {
-		client.ReasoningEffort = "low"
-	}
+	client.MaxTokens = 0
+	client.ReasoningEffort = ""
 	return client
 }
 
