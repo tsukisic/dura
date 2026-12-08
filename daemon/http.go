@@ -67,6 +67,8 @@ func (d *Daemon) registerDaemonHTTPHandlers(mux *http.ServeMux) {
 			Schedule     string `json:"schedule"`
 			CWD          string `json:"cwd"`
 			Prompt       string `json:"prompt"`
+			Mode         string `json:"mode"`
+			SandboxMode  string `json:"sandboxMode"`
 			ExecMode     string `json:"execMode"`
 			SandboxImage string `json:"sandboxImage"`
 			Model        string `json:"model"`
@@ -98,9 +100,16 @@ func (d *Daemon) registerDaemonHTTPHandlers(mux *http.ServeMux) {
 		if id == "" {
 			id = "job-" + rand.Text()[:8]
 		}
-		mode := strings.TrimSpace(in.ExecMode)
+		mode := firstNonEmpty(in.SandboxMode, in.Mode, in.ExecMode)
 		if mode == "" {
 			mode = string(policy.SandboxWorkspaceWrite)
+		} else {
+			parsedMode, err := policy.ParseSandboxMode(mode)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			mode = string(parsedMode)
 		}
 		job, err := d.store.AddScheduledJob(r.Context(), ScheduledJob{
 			ID:           id,
@@ -154,6 +163,8 @@ func (d *Daemon) registerDaemonHTTPHandlers(mux *http.ServeMux) {
 			ID           string `json:"id"`
 			CWD          string `json:"cwd"`
 			Prompt       string `json:"prompt"`
+			Mode         string `json:"mode"`
+			SandboxMode  string `json:"sandboxMode"`
 			ExecMode     string `json:"execMode"`
 			SandboxImage string `json:"sandboxImage"`
 			Model        string `json:"model"`
@@ -170,9 +181,16 @@ func (d *Daemon) registerDaemonHTTPHandlers(mux *http.ServeMux) {
 		if id == "" {
 			id = "ev-" + rand.Text()[:10]
 		}
-		mode := strings.TrimSpace(in.ExecMode)
+		mode := firstNonEmpty(in.SandboxMode, in.Mode, in.ExecMode)
 		if mode == "" {
 			mode = string(policy.SandboxWorkspaceWrite)
+		} else {
+			parsedMode, err := policy.ParseSandboxMode(mode)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			mode = string(parsedMode)
 		}
 		created, err := d.store.EnqueueEvent(r.Context(), QueueEvent{
 			ID:           id,

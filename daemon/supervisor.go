@@ -489,10 +489,15 @@ func applyStoredModeOverride(p policy.EffectivePolicy, storedMode string) (polic
 	}
 	p.Version = policy.PolicySnapshotVersion
 	p.SandboxMode = sm
-	if sb != "" {
-		p.SandboxBackend = sb
-	} else if p.SandboxBackend == "" {
-		p.SandboxBackend = policy.BackendOS
+	// Preserve an explicit backend already persisted in the snapshot (e.g. a
+	// legacy "sandbox" row whose snapshot recorded sandboxBackend="docker");
+	// only fill from the legacy alias when the snapshot has no backend set.
+	if p.SandboxBackend == "" {
+		if sb != "" {
+			p.SandboxBackend = sb
+		} else {
+			p.SandboxBackend = policy.BackendOS
+		}
 	}
 	return p, true
 }
@@ -503,9 +508,11 @@ func decodeRunPolicies(run SupervisedRun) (activePol, pendingPol *policy.Effecti
 	}
 	if strings.TrimSpace(run.ActivePolicyJSON) != "" {
 		if p, err := policy.UnmarshalSnapshot(run.ActivePolicyJSON); err == nil {
-			if strings.TrimSpace(run.ActiveExecMode) != "" && p.StoredModeString() != run.ActiveExecMode {
-				if adjusted, ok := applyStoredModeOverride(p, run.ActiveExecMode); ok {
-					p = adjusted
+			if strings.TrimSpace(run.ActiveExecMode) != "" {
+				if sm, _, decErr := policy.DecodeStoredMode(run.ActiveExecMode); decErr == nil && (p.SandboxMode != sm || p.SandboxBackend == "") {
+					if adjusted, ok := applyStoredModeOverride(p, run.ActiveExecMode); ok {
+						p = adjusted
+					}
 				}
 			}
 			activePol = &p
@@ -514,7 +521,7 @@ func decodeRunPolicies(run SupervisedRun) (activePol, pendingPol *policy.Effecti
 	if strings.TrimSpace(run.PendingExecMode) != "" {
 		if strings.TrimSpace(run.PendingPolicyJSON) != "" {
 			if p, err := policy.UnmarshalSnapshot(run.PendingPolicyJSON); err == nil {
-				if p.StoredModeString() != run.PendingExecMode {
+				if sm, _, decErr := policy.DecodeStoredMode(run.PendingExecMode); decErr == nil && (p.SandboxMode != sm || p.SandboxBackend == "") {
 					if adjusted, ok := applyStoredModeOverride(p, run.PendingExecMode); ok {
 						p = adjusted
 					}

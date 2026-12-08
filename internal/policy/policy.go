@@ -309,6 +309,17 @@ func Resolve(in ResolveInput) (ResolvedConfig, error) {
 		}
 	}
 
+	// Reject retired legacy "execMode" settings loudly so previously narrow
+	// configurations (e.g. execMode="readonly") cannot silently widen on upgrade.
+	if rawEM := rawStringSetting(userSettings, "execMode"); rawEM != "" {
+		return ResolvedConfig{}, fmt.Errorf("user settings execMode (%q) has been retired; migrate to sandboxMode (read-only, workspace-write, danger-full-access) and sandboxBackend (os, docker)", rawEM)
+	}
+	if len(projectSettings) > 0 {
+		if rawEM := rawStringSetting(projectSettings, "execMode"); rawEM != "" {
+			return ResolvedConfig{}, fmt.Errorf("project settings execMode (%q) has been retired; migrate to sandboxMode (read-only, workspace-write, danger-full-access) and sandboxBackend (os, docker)", rawEM)
+		}
+	}
+
 	// 4. Resolve sandboxMode and sandboxBackend (user defines ceiling).
 	var (
 		sandboxMode    SandboxMode
@@ -335,7 +346,6 @@ func Resolve(in ResolveInput) (ResolvedConfig, error) {
 			sandboxMode = sm
 		} else {
 			sandboxMode = SandboxWorkspaceWrite
-			sandboxBackend = BackendOS
 		}
 	}
 

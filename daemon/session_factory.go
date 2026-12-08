@@ -356,7 +356,10 @@ func (f *StandardSessionFactory) resolveSessionPolicy(params SessionOpenParams, 
 			return policy.ResolvedConfig{}, err
 		}
 		resolveIn.FlagSandboxMode = string(sm)
-		if sb != "" {
+		// Only apply legacy-inferred backend (e.g. "container" -> docker) when
+		// daemon/caller has not explicitly configured SandboxBackend, and do not
+		// let legacy "sandbox" override an explicit docker backend setting.
+		if sb == policy.BackendDocker && resolveIn.FlagSandboxBackend == "" {
 			resolveIn.FlagSandboxBackend = string(sb)
 		}
 	} else if strings.TrimSpace(f.cfg.DefaultSandboxMode) != "" {

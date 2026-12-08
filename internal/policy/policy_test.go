@@ -238,3 +238,42 @@ func TestDecodeStoredModeAndLegacySnapshotCompatibility(t *testing.T) {
 		t.Fatalf("StoredModeString() = %q, want workspace-write", snap.StoredModeString())
 	}
 }
+
+func TestResolveRejectsRetiredExecModeAndHonorsDockerBackendWithoutSandboxMode(t *testing.T) {
+	home := t.TempDir()
+	cwd := t.TempDir()
+
+	// 1. User settings with sandboxBackend="docker" and omitted sandboxMode must honor docker.
+	writeJSONFile(t, filepath.Join(home, "settings.json"), map[string]any{
+		"sandboxBackend": "docker",
+	})
+	res, err := Resolve(ResolveInput{HomeDir: home, CWD: cwd, Source: "cli"})
+	if err != nil {
+		t.Fatalf("Resolve(docker backend without sandboxMode): %v", err)
+	}
+	if res.Policy.SandboxMode != SandboxWorkspaceWrite || res.Policy.SandboxBackend != BackendDocker {
+		t.Fatalf("got %+v, want workspace-write + docker", res.Policy)
+	}
+
+	// 2. User settings with retired execMode="readonly" must fail closed instead of widening.
+	writeJSONFile(t, filepath.Join(home, "settings.json"), map[string]any{
+		"execMode": "readonly",
+	})
+	if _, err := Resolve(ResolveInput{HomeDir: home, CWD: cwd, Source: "cli"}); err == nil {
+		t.Fatal("expected error for retired user settings execMode, got nil")
+	}
+
+	// 3. Trusted project settings with retired execMode="readonly" must also fail closed instead of silently widening.
+	writeJSONFile(t, filepath.Join(home, "settings.json"), map[string]any{
+		"sandboxMode": "danger-full-access",
+	})
+	writeJSONFile(t, filepath.Join(cwd, ".dura", "settings.json"), map[string]any{
+		"execMode": "readonly",
+	})
+	if err := resources.SetTrust(cwd, home, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Resolve(ResolveInput{HomeDir: home, CWD: cwd, Source: "cli"}); err == nil {
+		t.Fatal("expected error for retired project settings execMode, got nil")
+	}
+}

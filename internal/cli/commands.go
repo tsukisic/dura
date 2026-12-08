@@ -110,6 +110,8 @@ func (c *commandSet) Run(ctx context.Context, name, args string) (string, error)
 				requestedMode = fields[0]
 				hasRequestedMode = true
 				args = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(args), fields[0]))
+			} else if isRetiredLegacyModeArg(fields[0]) {
+				return "", fmt.Errorf("legacy exec mode %q has been retired; use read-only, workspace-write, or danger-full-access", fields[0])
 			}
 		}
 		if name == "new" && args == "" && c.session.Path() == "" {

@@ -1327,6 +1327,10 @@ func (m *TreeManager) buildChildToolsWithCloser(host *durablesession.SubagentHos
 		policy := buildSubagentSandboxPolicy(host, rec)
 		policy.AllowNetwork = cfg.ParentNetworkAccess
 		policy.ReadableRoots = slices.Clone(cfg.ParentReadableRoots)
+		sbxBackend := effectiveParentSandboxBackend(cfg)
+		if sbxBackend == "docker" {
+			policy.DockerImageRef = strings.TrimSpace(cfg.ParentSandboxImage)
+		}
 		norm, err := codingtools.NormalizeSandboxPolicy(policy)
 		if err != nil {
 			return nil, nil, err
@@ -1334,6 +1338,11 @@ func (m *TreeManager) buildChildToolsWithCloser(host *durablesession.SubagentHos
 		var runner codingtools.CommandRunner
 		if cfg.SandboxRunnerFactory != nil {
 			runner, err = cfg.SandboxRunnerFactory(norm)
+		} else if sbxBackend == "docker" {
+			runner, err = codingtools.NewDockerSandboxRunner(context.Background(), norm, codingtools.DockerRunnerOptions{
+				Image:     norm.DockerImageRef,
+				SessionID: rec.ID,
+			})
 		} else {
 			runner, err = codingtools.NewOSSandboxRunner(norm)
 		}

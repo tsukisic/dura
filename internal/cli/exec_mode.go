@@ -32,6 +32,15 @@ func isSandboxModeArg(token string) bool {
 	return err == nil
 }
 
+func isRetiredLegacyModeArg(token string) bool {
+	switch strings.ToLower(strings.TrimSpace(token)) {
+	case "host", "readonly", "ro", "sandbox", "container":
+		return true
+	default:
+		return false
+	}
+}
+
 type modeRuntime struct {
 	effPolicy       *policy.EffectivePolicy
 	sandboxImage    string
