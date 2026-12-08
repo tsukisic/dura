@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/tsukisic/dura/acp"
+	"github.com/tsukisic/dura/codingtools"
 	"github.com/tsukisic/dura/memory"
 )
 
@@ -23,6 +25,8 @@ const (
 	DaemonSockFilename = "durad.sock"
 	ACPSockFilename    = "acp.sock"
 	DaemonDBFilename   = "daemon.db"
+
+	defaultOrphanContainerCleanupTimeout = 10 * time.Second
 )
 
 // ErrDaemonAlreadyRunning indicates another durad instance holds durad.lock.
@@ -46,29 +50,31 @@ type TestHooks struct {
 
 // Config configures a durad Daemon instance.
 type Config struct {
-	DataDir               string
-	MemoryDir             string
-	HomeDir               string
-	SessionDir            string
-	DefaultCWD            string
-	DefaultSandboxMode    string // --sandbox override (empty = use settings.json or workspace-write)
-	DefaultSandboxBackend string // --sandbox-backend override (empty = use settings.json or os)
-	DefaultNetworkAccess  *bool  // --network-access override (nil = use settings.json or false)
-	DefaultSubagents      *bool  // --subagents override (nil = use settings.json or default)
-	DefaultSandboxImage   string
-	Model                 string
-	API                   string
-	BaseURL               string
-	APIKey                string
-	MemoryConfig          *memory.Config
-	SessionFactory        SessionFactory
-	DisableMemoryLoops    bool
-	RetryBaseDelay        time.Duration
-	RetryMaxDelay         time.Duration
-	MaxRetryAttempts      int
-	TickInterval          time.Duration
-	Stderr                io.Writer
-	TestHooks             TestHooks
+	DataDir                       string
+	MemoryDir                     string
+	HomeDir                       string
+	SessionDir                    string
+	DefaultCWD                    string
+	DefaultSandboxMode            string // --sandbox override (empty = use settings.json or workspace-write)
+	DefaultSandboxBackend         string // --sandbox-backend override (empty = use settings.json or os)
+	DefaultNetworkAccess          *bool  // --network-access override (nil = use settings.json or false)
+	DefaultSubagents              *bool  // --subagents override (nil = use settings.json or default)
+	DefaultSandboxImage           string
+	Model                         string
+	API                           string
+	BaseURL                       string
+	APIKey                        string
+	MemoryConfig                  *memory.Config
+	SessionFactory                SessionFactory
+	DisableMemoryLoops            bool
+	RetryBaseDelay                time.Duration
+	RetryMaxDelay                 time.Duration
+	MaxRetryAttempts              int
+	TickInterval                  time.Duration
+	Stderr                        io.Writer
+	OrphanContainerCleanup        func(ctx context.Context) ([]string, error)
+	OrphanContainerCleanupTimeout time.Duration
+	TestHooks                     TestHooks
 }
 
 // StatusResponse is the JSON payload returned by GET /daemon/status.
@@ -164,6 +170,9 @@ func Start(ctx context.Context, cfg Config) (*Daemon, error) {
 	}
 	if cfg.MaxRetryAttempts <= 0 {
 		cfg.MaxRetryAttempts = 5
+	}
+	if cfg.OrphanContainerCleanupTimeout <= 0 {
+		cfg.OrphanContainerCleanupTimeout = defaultOrphanContainerCleanupTimeout
 	}
 
 	// Step 1: Acquire single-instance <dataDir>/durad.lock.
@@ -339,6 +348,14 @@ func Start(ctx context.Context, cfg Config) (*Daemon, error) {
 		d.runSchedulerLoop(loopCtx)
 	}()
 
+	// Launch bounded-timeout orphan Docker container GC asynchronously so
+	// absent, stopped, or slow Docker daemons never block or fail durad startup.
+	d.wg.Add(1)
+	go func() {
+		defer d.wg.Done()
+		d.runStartupOrphanContainerCleanup()
+	}()
+
 	return d, nil
 }
 
@@ -464,6 +481,61 @@ func (d *Daemon) Close() error {
 		d.closeErr = errors.Join(errs...)
 	})
 	return d.closeErr
+}
+
+func (d *Daemon) runStartupOrphanContainerCleanup() {
+	cleanupFn := d.cfg.OrphanContainerCleanup
+	if cleanupFn == nil {
+		cleanupFn = func(ctx context.Context) ([]string, error) {
+			return codingtools.CleanupOrphanContainers(ctx, "", codingtools.DockerCleanupOptions{})
+		}
+	}
+	timeout := d.cfg.OrphanContainerCleanupTimeout
+	if timeout <= 0 {
+		timeout = defaultOrphanContainerCleanupTimeout
+	}
+	cleanupCtx, cancel := context.WithTimeout(d.loopCtx, timeout)
+	defer cancel()
+
+	reaped, err := cleanupFn(cleanupCtx)
+	if len(reaped) > 0 {
+		d.store.RecordEvent(
+			context.Background(),
+			"daemon",
+			"docker_orphans_reaped",
+			"",
+			fmt.Sprintf("reaped %d orphan Docker container(s)", len(reaped)),
+			"",
+			map[string]any{
+				"count":      len(reaped),
+				"containers": reaped,
+			},
+		)
+	}
+	if err == nil {
+		return
+	}
+	if errors.Is(err, codingtools.ErrDockerDaemonUnavailable) ||
+		errors.Is(err, exec.ErrNotFound) ||
+		(d.loopCtx.Err() != nil && errors.Is(err, context.Canceled)) {
+		return
+	}
+	meta := map[string]any{
+		"timeoutMs": timeout.Milliseconds(),
+	}
+	if len(reaped) > 0 {
+		meta["reapedCount"] = len(reaped)
+		meta["containers"] = reaped
+	}
+	d.store.RecordEvent(
+		context.Background(),
+		"daemon",
+		"docker_gc_error",
+		"",
+		"startup orphan Docker container cleanup failed",
+		err.Error(),
+		meta,
+	)
 }
 
 func (d *Daemon) serveACP(lis net.Listener) {

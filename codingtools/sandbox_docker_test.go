@@ -543,3 +543,55 @@ func TestDockerWorkspaceWriteEmptyRepoAndReadableRoots(t *testing.T) {
 		t.Fatalf("missing ProtectedPaths in Docker must fail closed, got %v", err)
 	}
 }
+
+func TestCleanupOrphanContainersDaemonUnavailableAndCancel(t *testing.T) {
+	// 1. Stopped Docker daemon stderr is classified as ErrDockerDaemonUnavailable.
+	unavailableExec := func(_ string, _ ...string) *exec.Cmd {
+		return exec.Command("/bin/sh", "-c", `printf '%s\n' 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?' >&2; exit 1`)
+	}
+	reaped, err := CleanupOrphanContainers(context.Background(), "", DockerCleanupOptions{
+		ExecCmd: unavailableExec,
+	})
+	if len(reaped) != 0 {
+		t.Fatalf("expected 0 reaped containers, got %v", reaped)
+	}
+	if !errors.Is(err, ErrDockerDaemonUnavailable) {
+		t.Fatalf("expected ErrDockerDaemonUnavailable, got %v", err)
+	}
+
+	// 2. Unexpected error (e.g. permission denied) is NOT swallowed as ErrDockerDaemonUnavailable.
+	permExec := func(_ string, _ ...string) *exec.Cmd {
+		return exec.Command("/bin/sh", "-c", `printf '%s\n' 'permission denied while trying to connect to the Docker daemon socket' >&2; exit 1`)
+	}
+	_, err = CleanupOrphanContainers(context.Background(), "", DockerCleanupOptions{
+		ExecCmd: permExec,
+	})
+	if err == nil || errors.Is(err, ErrDockerDaemonUnavailable) {
+		t.Fatalf("expected unexpected non-unavailable error, got %v", err)
+	}
+
+	// 3. Pre-canceled context returns context.Canceled without invoking docker.
+	called := false
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = CleanupOrphanContainers(cancelCtx, "", DockerCleanupOptions{
+		ExecCmd: func(name string, args ...string) *exec.Cmd {
+			called = true
+			return exec.Command(name, args...)
+		},
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if called {
+		t.Fatal("ExecCmd should not be called when ctx is already canceled")
+	}
+
+	// 4. Missing docker binary on PATH returns (nil, nil).
+	reaped, err = CleanupOrphanContainers(context.Background(), "", DockerCleanupOptions{
+		DockerBin: "dura-nonexistent-docker-binary-xyz",
+	})
+	if err != nil || len(reaped) != 0 {
+		t.Fatalf("missing docker binary should return (nil, nil), got reaped=%v err=%v", reaped, err)
+	}
+}

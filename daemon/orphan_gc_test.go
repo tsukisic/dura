@@ -1,0 +1,391 @@
+package daemon_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/tsukisic/dura/codingtools"
+	"github.com/tsukisic/dura/daemon"
+)
+
+func findDaemonEvent(t *testing.T, store *daemon.Store, kind string) (daemon.DaemonEvent, bool) {
+	t.Helper()
+	evs, err := store.ListDaemonEvents(context.Background(), 100, "daemon")
+	if err != nil {
+		t.Fatalf("ListDaemonEvents: %v", err)
+	}
+	for _, ev := range evs {
+		if ev.Kind == kind {
+			return ev, true
+		}
+	}
+	return daemon.DaemonEvent{}, false
+}
+
+func TestStartupOrphanContainerCleanup_HookBoundedDeadlineAndRecordsEvent(t *testing.T) {
+	ctx := context.Background()
+	root := shortTempDir(t)
+
+	var calls atomic.Int32
+	deadlineCh := make(chan time.Duration, 1)
+
+	d, err := daemon.Start(ctx, daemon.Config{
+		DataDir:            filepath.Join(root, "data"),
+		MemoryDir:          filepath.Join(root, "mem"),
+		HomeDir:            filepath.Join(root, "home"),
+		DisableMemoryLoops: true,
+		OrphanContainerCleanup: func(gcCtx context.Context) ([]string, error) {
+			calls.Add(1)
+			deadline, ok := gcCtx.Deadline()
+			if !ok {
+				deadlineCh <- -1
+			} else {
+				deadlineCh <- time.Until(deadline)
+			}
+			return []string{"dura-sbx-orphan-1", "dura-sbx-orphan-2"}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("daemon.Start: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	select {
+	case rem := <-deadlineCh:
+		if rem <= 0 || rem > 10*time.Second {
+			t.Fatalf("expected bounded cleanup deadline in (0, 10s], got %v", rem)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for startup orphan container cleanup hook")
+	}
+
+	var reapedEv daemon.DaemonEvent
+	waitForCondition(t, 3*time.Second, "docker_orphans_reaped event", func() bool {
+		ev, ok := findDaemonEvent(t, d.Store(), "docker_orphans_reaped")
+		if ok {
+			reapedEv = ev
+		}
+		return ok
+	})
+
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("cleanup hook called %d times, want 1", got)
+	}
+	if reapedEv.Error != "" {
+		t.Fatalf("unexpected error on docker_orphans_reaped event: %q", reapedEv.Error)
+	}
+	var meta struct {
+		Count      int      `json:"count"`
+		Containers []string `json:"containers"`
+	}
+	if err := json.Unmarshal([]byte(reapedEv.MetaJSON), &meta); err != nil {
+		t.Fatalf("unmarshal metaJson %q: %v", reapedEv.MetaJSON, err)
+	}
+	if meta.Count != 2 || len(meta.Containers) != 2 || meta.Containers[0] != "dura-sbx-orphan-1" || meta.Containers[1] != "dura-sbx-orphan-2" {
+		t.Fatalf("unexpected reaped meta: %+v", meta)
+	}
+	if _, hasErr := findDaemonEvent(t, d.Store(), "docker_gc_error"); hasErr {
+		t.Fatal("unexpected docker_gc_error event on successful cleanup")
+	}
+}
+
+func TestStartupOrphanContainerCleanup_GracefulNoOpAndErrorDegradation(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("daemon_unavailable_is_noop", func(t *testing.T) {
+		root := shortTempDir(t)
+		done := make(chan struct{})
+		d, err := daemon.Start(ctx, daemon.Config{
+			DataDir:            filepath.Join(root, "data"),
+			MemoryDir:          filepath.Join(root, "mem"),
+			HomeDir:            filepath.Join(root, "home"),
+			DisableMemoryLoops: true,
+			OrphanContainerCleanup: func(_ context.Context) ([]string, error) {
+				defer close(done)
+				return nil, fmt.Errorf("%w: Cannot connect to the Docker daemon", codingtools.ErrDockerDaemonUnavailable)
+			},
+		})
+		if err != nil {
+			t.Fatalf("daemon.Start should succeed when Docker daemon is unavailable: %v", err)
+		}
+		<-done
+		if err := d.Close(); err != nil {
+			t.Fatalf("daemon.Close: %v", err)
+		}
+
+		store, err := daemon.OpenStore(filepath.Join(root, "data", daemon.DaemonDBFilename))
+		if err != nil {
+			t.Fatalf("OpenStore: %v", err)
+		}
+		defer func() { _ = store.Close() }()
+		if ev, ok := findDaemonEvent(t, store, "docker_gc_error"); ok {
+			t.Fatalf("expected no docker_gc_error for unavailable Docker daemon, got %+v", ev)
+		}
+		if ev, ok := findDaemonEvent(t, store, "docker_orphans_reaped"); ok {
+			t.Fatalf("expected no docker_orphans_reaped for 0 containers, got %+v", ev)
+		}
+	})
+
+	t.Run("missing_docker_binary_err_is_noop", func(t *testing.T) {
+		root := shortTempDir(t)
+		done := make(chan struct{})
+		d, err := daemon.Start(ctx, daemon.Config{
+			DataDir:            filepath.Join(root, "data"),
+			MemoryDir:          filepath.Join(root, "mem"),
+			HomeDir:            filepath.Join(root, "home"),
+			DisableMemoryLoops: true,
+			OrphanContainerCleanup: func(_ context.Context) ([]string, error) {
+				defer close(done)
+				return nil, fmt.Errorf("docker: %w", exec.ErrNotFound)
+			},
+		})
+		if err != nil {
+			t.Fatalf("daemon.Start should succeed when docker binary is missing: %v", err)
+		}
+		<-done
+		if err := d.Close(); err != nil {
+			t.Fatalf("daemon.Close: %v", err)
+		}
+
+		store, err := daemon.OpenStore(filepath.Join(root, "data", daemon.DaemonDBFilename))
+		if err != nil {
+			t.Fatalf("OpenStore: %v", err)
+		}
+		defer func() { _ = store.Close() }()
+		if ev, ok := findDaemonEvent(t, store, "docker_gc_error"); ok {
+			t.Fatalf("expected no docker_gc_error for exec.ErrNotFound, got %+v", ev)
+		}
+	})
+
+	t.Run("unexpected_error_records_event_without_failing_start", func(t *testing.T) {
+		root := shortTempDir(t)
+		d, err := daemon.Start(ctx, daemon.Config{
+			DataDir:            filepath.Join(root, "data"),
+			MemoryDir:          filepath.Join(root, "mem"),
+			HomeDir:            filepath.Join(root, "home"),
+			DisableMemoryLoops: true,
+			OrphanContainerCleanup: func(_ context.Context) ([]string, error) {
+				return []string{"dura-sbx-partial-0"}, errors.New("permission denied on docker socket")
+			},
+		})
+		if err != nil {
+			t.Fatalf("daemon.Start must not fail on unexpected cleanup error: %v", err)
+		}
+		defer func() { _ = d.Close() }()
+
+		var errEv daemon.DaemonEvent
+		waitForCondition(t, 3*time.Second, "docker_gc_error event", func() bool {
+			ev, ok := findDaemonEvent(t, d.Store(), "docker_gc_error")
+			if ok {
+				errEv = ev
+			}
+			return ok
+		})
+		if !strings.Contains(errEv.Error, "permission denied on docker socket") {
+			t.Fatalf("unexpected docker_gc_error error field: %q", errEv.Error)
+		}
+		if _, ok := findDaemonEvent(t, d.Store(), "docker_orphans_reaped"); !ok {
+			t.Fatal("expected docker_orphans_reaped event for partially reaped container")
+		}
+	})
+
+	t.Run("hung_cleanup_hits_bounded_timeout", func(t *testing.T) {
+		root := shortTempDir(t)
+		d, err := daemon.Start(ctx, daemon.Config{
+			DataDir:                       filepath.Join(root, "data"),
+			MemoryDir:                     filepath.Join(root, "mem"),
+			HomeDir:                       filepath.Join(root, "home"),
+			DisableMemoryLoops:            true,
+			OrphanContainerCleanupTimeout: 80 * time.Millisecond,
+			OrphanContainerCleanup: func(gcCtx context.Context) ([]string, error) {
+				<-gcCtx.Done()
+				return nil, gcCtx.Err()
+			},
+		})
+		if err != nil {
+			t.Fatalf("daemon.Start must not block or fail on hung cleanup: %v", err)
+		}
+		defer func() { _ = d.Close() }()
+
+		var errEv daemon.DaemonEvent
+		waitForCondition(t, 3*time.Second, "docker_gc_error deadline event", func() bool {
+			ev, ok := findDaemonEvent(t, d.Store(), "docker_gc_error")
+			if ok {
+				errEv = ev
+			}
+			return ok
+		})
+		if !strings.Contains(errEv.Error, context.DeadlineExceeded.Error()) {
+			t.Fatalf("expected deadline exceeded error in event, got %q", errEv.Error)
+		}
+	})
+}
+
+func TestStartupOrphanContainerCleanup_SlowCleanupCancelsOnCloseWithoutHang(t *testing.T) {
+	ctx := context.Background()
+	root := shortTempDir(t)
+
+	started := make(chan struct{})
+	exited := make(chan struct{})
+
+	startTime := time.Now()
+	d, err := daemon.Start(ctx, daemon.Config{
+		DataDir:                       filepath.Join(root, "data"),
+		MemoryDir:                     filepath.Join(root, "mem"),
+		HomeDir:                       filepath.Join(root, "home"),
+		DisableMemoryLoops:            true,
+		OrphanContainerCleanupTimeout: 30 * time.Second,
+		OrphanContainerCleanup: func(gcCtx context.Context) ([]string, error) {
+			close(started)
+			<-gcCtx.Done()
+			close(exited)
+			return nil, gcCtx.Err()
+		},
+	})
+	if err != nil {
+		t.Fatalf("daemon.Start: %v", err)
+	}
+	if elapsed := time.Since(startTime); elapsed > 2*time.Second {
+		t.Fatalf("daemon.Start blocked on slow cleanup (%v)", elapsed)
+	}
+
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("cleanup goroutine did not start")
+	}
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- d.Close()
+	}()
+
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("daemon.Close: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("daemon.Close hung waiting on slow orphan container cleanup")
+	}
+
+	// d.wg.Wait() inside Close must have waited for the cleanup goroutine to exit.
+	select {
+	case <-exited:
+	default:
+		t.Fatal("cleanup goroutine was still running after daemon.Close returned")
+	}
+
+	// Clean shutdown cancellation must not record a spurious docker_gc_error.
+	store, err := daemon.OpenStore(filepath.Join(root, "data", daemon.DaemonDBFilename))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+	if ev, ok := findDaemonEvent(t, store, "docker_gc_error"); ok {
+		t.Fatalf("unexpected docker_gc_error on clean shutdown cancel: %+v", ev)
+	}
+}
+
+func TestStartupOrphanContainerCleanup_DefaultProductionWiring(t *testing.T) {
+	ctx := context.Background()
+	root := shortTempDir(t)
+
+	// Obtain a guaranteed-dead PID by running a short-lived child process to completion.
+	deadCmd := exec.Command("/bin/sh", "-c", "exit 0")
+	if err := deadCmd.Run(); err != nil {
+		t.Fatalf("spawn probe process: %v", err)
+	}
+	deadPID := deadCmd.Process.Pid
+	if err := syscall.Kill(deadPID, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("probe PID %d unexpectedly still exists: %v", deadPID, err)
+	}
+
+	fakeBinDir := filepath.Join(root, "bin")
+	if err := os.MkdirAll(fakeBinDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	logFile := filepath.Join(root, "docker.log")
+	psOutput := fmt.Sprintf("cid-dead\tdura-sbx-dead-0\tinst-old\t%d\ncid-live\tdura-sbx-live-0\tinst-live\t%d\n", deadPID, os.Getpid())
+	psFile := filepath.Join(root, "ps.txt")
+	if err := os.WriteFile(psFile, []byte(psOutput), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	script := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> %s
+case "$1" in
+  ps)
+    while IFS= read -r line; do
+      printf '%%s\n' "$line"
+    done < %s
+    exit 0
+    ;;
+  kill|wait|rm)
+    exit 0
+    ;;
+esac
+exit 1
+`, strconv.Quote(logFile), strconv.Quote(psFile))
+	fakeDocker := filepath.Join(fakeBinDir, "docker")
+	if err := os.WriteFile(fakeDocker, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBinDir)
+
+	// Leave OrphanContainerCleanup nil to verify default production wiring into
+	// codingtools.CleanupOrphanContainers.
+	d, err := daemon.Start(ctx, daemon.Config{
+		DataDir:            filepath.Join(root, "data"),
+		MemoryDir:          filepath.Join(root, "mem"),
+		HomeDir:            filepath.Join(root, "home"),
+		DisableMemoryLoops: true,
+	})
+	if err != nil {
+		t.Fatalf("daemon.Start: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	var reapedEv daemon.DaemonEvent
+	waitForCondition(t, 5*time.Second, "default wiring docker_orphans_reaped event", func() bool {
+		ev, ok := findDaemonEvent(t, d.Store(), "docker_orphans_reaped")
+		if ok {
+			reapedEv = ev
+		}
+		return ok
+	})
+
+	var meta struct {
+		Count      int      `json:"count"`
+		Containers []string `json:"containers"`
+	}
+	if err := json.Unmarshal([]byte(reapedEv.MetaJSON), &meta); err != nil {
+		t.Fatalf("unmarshal metaJson: %v", err)
+	}
+	if meta.Count != 1 || len(meta.Containers) != 1 || meta.Containers[0] != "dura-sbx-dead-0" {
+		t.Fatalf("expected only dead-PID orphan container reaped, got %+v", meta)
+	}
+
+	rawLog, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatalf("read fake docker log: %v", err)
+	}
+	logStr := string(rawLog)
+	if !strings.Contains(logStr, "rm -f cid-dead") {
+		t.Fatalf("expected fake docker rm -f cid-dead, got:\n%s", logStr)
+	}
+	if strings.Contains(logStr, "cid-live") {
+		t.Fatalf("live-PID container cid-live must not be touched, got:\n%s", logStr)
+	}
+}

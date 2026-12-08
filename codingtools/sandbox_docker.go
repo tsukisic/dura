@@ -607,6 +607,10 @@ func (r *DockerSandboxRunner) Close() error {
 	return r.destroyActiveLocked()
 }
 
+// ErrDockerDaemonUnavailable indicates the Docker CLI is present on PATH but
+// the Docker daemon is stopped or unreachable.
+var ErrDockerDaemonUnavailable = errors.New("codingtools: docker daemon unavailable")
+
 // DockerCleanupOptions configures CleanupOrphanContainers.
 type DockerCleanupOptions struct {
 	DockerBin string
@@ -623,10 +627,30 @@ func defaultIsPIDDead(pid int) bool {
 	return errors.Is(err, syscall.ESRCH)
 }
 
+func isDockerDaemonUnavailable(stderr string) bool {
+	lower := strings.ToLower(strings.TrimSpace(stderr))
+	if lower == "" {
+		return false
+	}
+	return strings.Contains(lower, "cannot connect to the docker daemon") ||
+		strings.Contains(lower, "is the docker daemon running") ||
+		strings.Contains(lower, "failed to connect to the docker api") ||
+		strings.Contains(lower, "docker daemon is not running") ||
+		(strings.Contains(lower, "error during connect") &&
+			(strings.Contains(lower, "no such file or directory") ||
+				strings.Contains(lower, "connection refused")))
+}
+
 // CleanupOrphanContainers lists managed containers (`dura.managed=true`) and
 // removes only containers that are NOT in-flight/active AND either belong to
 // instanceID or were owned by a dead PID (ESRCH).
 func CleanupOrphanContainers(ctx context.Context, instanceID string, opts DockerCleanupOptions) ([]string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	dockerBin := strings.TrimSpace(opts.DockerBin)
 	if dockerBin == "" {
 		dockerBin = "docker"
@@ -653,12 +677,31 @@ func CleanupOrphanContainers(ctx context.Context, instanceID string, opts Docker
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := runSimpleCmd(psCtx, cmd); err != nil {
-		return nil, fmt.Errorf("codingtools: list managed containers: %s: %w", strings.TrimSpace(stderr.String()), err)
+		msg := strings.TrimSpace(stderr.String())
+		if psCtx.Err() != nil {
+			if msg != "" {
+				return nil, fmt.Errorf("codingtools: list managed containers: %s: %w", msg, err)
+			}
+			return nil, fmt.Errorf("codingtools: list managed containers: %w", err)
+		}
+		if isDockerDaemonUnavailable(msg) {
+			return nil, fmt.Errorf("%w: %s: %w", ErrDockerDaemonUnavailable, msg, err)
+		}
+		if msg != "" {
+			return nil, fmt.Errorf("codingtools: list managed containers: %s: %w", msg, err)
+		}
+		return nil, fmt.Errorf("codingtools: list managed containers: %w", err)
 	}
 
 	var reaped []string
 	var errs []error
 	for _, line := range strings.Split(stdout.String(), "\n") {
+		if err := ctx.Err(); err != nil {
+			if !errors.Is(errors.Join(errs...), err) {
+				errs = append(errs, err)
+			}
+			break
+		}
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue

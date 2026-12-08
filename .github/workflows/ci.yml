@@ -24,3 +24,16 @@ jobs:
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v2.4.0
       - run: mise run check:full
+
+  macos-seatbelt:
+    name: macos-seatbelt
+    runs-on: macos-latest
+    timeout-minutes: 10
+    env:
+      GOFLAGS: -mod=readonly
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jdx/mise-action@v2.4.0
+        with:
+          install_args: go
+      - run: go test -race -count=1 -v ./codingtools -run 'TestMacOSSeatbelt|TestBashGuard|TestCheckDestructiveBashCommand|TestDestructiveBashGuard'
