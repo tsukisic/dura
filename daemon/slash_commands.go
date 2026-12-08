@@ -15,6 +15,7 @@ import (
 
 	"github.com/tsukisic/dura/acp"
 	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/durablesession"
 	"github.com/tsukisic/dura/internal/policy"
 	"github.com/tsukisic/dura/mcpclient"
 	"github.com/tsukisic/dura/memory"
@@ -31,7 +32,7 @@ const (
 
 const btwSystemPrompt = "You are answering a brief side question (/btw) from the user based on the recent conversation context. Answer directly and concisely without invoking tools or modifying session state."
 
-const recallSystemPrompt = "You are Dura's read-only memory recall assistant. Use ONLY the provided read-only memory tools (memory_recall, memory_trace, memory_context) to find concise, high-signal facts, decisions, and pitfalls relevant to the user's query. When finished, output ONLY the concise synthesized recall summary body (no <dura-memory> tags) in plain Markdown under 4000 bytes."
+const recallSystemPrompt = "You are Dura's read-only memory recall assistant. Use ONLY the provided read-only memory tools (memory_recall, memory_trace, memory_context) to find concise, high-signal facts, decisions, and pitfalls relevant to the user's query. Cite sources inline for each recalled item (e.g., memory IDs like m_..., topic card paths, or summary filenames returned by the tools). When finished, output ONLY the concise synthesized recall summary body (no <dura-memory> tags) in plain Markdown under 4000 bytes."
 
 // AvailableCommands returns the minimal 7 built-in ACP slash commands exposed
 // by durad sessions.
@@ -206,9 +207,15 @@ func (h *connSessionHandle) cmdLoop(ctx context.Context, args string) (string, e
 	if err != nil {
 		return "", err
 	}
-	execMode := h.sessionPolicy().StoredModeString()
+	eff := h.sessionPolicy()
+	execMode := eff.StoredModeString()
 	if _, parseErr := policy.ParseSandboxMode(execMode); parseErr != nil {
 		execMode = string(policy.SandboxWorkspaceWrite)
+		eff.SandboxMode = policy.SandboxWorkspaceWrite
+	}
+	policyJSON, err := eff.MarshalSnapshot()
+	if err != nil {
+		return "", fmt.Errorf("marshal job policy snapshot: %w", err)
 	}
 	job := ScheduledJob{
 		ID:           "job-" + rand.Text()[:8],
@@ -218,6 +225,7 @@ func (h *connSessionHandle) cmdLoop(ctx context.Context, args string) (string, e
 		ExecMode:     execMode,
 		SandboxImage: h.entry.session.SandboxImageRef(),
 		Model:        h.entry.session.Model(),
+		PolicyJSON:   policyJSON,
 		Enabled:      true,
 		NextRunAt:    formatTS(nextAt),
 	}
@@ -230,8 +238,8 @@ func (h *connSessionHandle) cmdLoop(ctx context.Context, args string) (string, e
 		"schedule": created.Schedule,
 		"cwd":      created.CWD,
 	})
-	return fmt.Sprintf("Scheduled job %s (%s)\nnextRunAt: %s\ncwd: %s\nmode: %s  model: %s\nprompt: %s",
-		created.ID, created.Schedule, created.NextRunAt, created.CWD, created.ExecMode, created.Model, created.Prompt), nil
+	return fmt.Sprintf("Scheduled job %s (%s)\nnextRunAt: %s\ncwd: %s\nmode: %s  policy: %s  model: %s\nprompt: %s",
+		created.ID, created.Schedule, created.NextRunAt, created.CWD, created.ExecMode, eff.FormatSummary(), created.Model, created.Prompt), nil
 }
 
 func parseLoopAddArgs(raw string, now time.Time) (schedule, prompt string, nextAt time.Time, err error) {
@@ -411,6 +419,9 @@ func (h *connSessionHandle) cmdDaemon(ctx context.Context, args string) (string,
 		if !ok {
 			return "", fmt.Errorf("supervised run %q not found", targetSessionID)
 		}
+		if run.State != RunStateNeedsAttention {
+			return "", fmt.Errorf("supervised run %q is in state %q (approval requires %s)", run.SessionID, run.State, RunStateNeedsAttention)
+		}
 		rawAction := "retry"
 		if len(fields) == 3 {
 			rawAction = strings.ToLower(strings.TrimSpace(fields[2]))
@@ -428,8 +439,9 @@ func (h *connSessionHandle) cmdDaemon(ctx context.Context, args string) (string,
 			return "", fmt.Errorf("unknown approve action %q (use retry or resume)", rawAction)
 		}
 		updated, err := d.Approve(ctx, ApproveRequest{
-			SessionDB: run.SessionDB,
-			Action:    approveAction,
+			SessionDB:           run.SessionDB,
+			Action:              approveAction,
+			ExpectedIncidentSeq: run.IncidentSeq,
 		})
 		if err != nil {
 			return "", err
@@ -459,30 +471,40 @@ func formatCountMap(m map[string]int) string {
 }
 
 func (h *connSessionHandle) cmdBtw(ctx context.Context, args string) (string, error) {
-	if err := h.requireAttached(); err != nil {
-		return "", err
-	}
 	question := strings.TrimSpace(args)
 	if question == "" {
+		if err := h.requireAttached(); err != nil {
+			return "", err
+		}
 		return "", errors.New("usage: /btw <question>")
 	}
 	ext, ok := h.entry.session.(slashCommandSession)
 	if !ok || ext.Provider() == nil {
+		if err := h.requireAttached(); err != nil {
+			return "", err
+		}
 		return "", errors.New("/btw is unavailable for this session")
 	}
 
-	reqMsgs := buildBtwMessages(h.entry.session.Messages(), question, maxBtwContextMessages)
-	req := agent.Request{
-		Model:    h.entry.session.Model(),
-		System:   btwSystemPrompt,
-		Messages: reqMsgs,
-		Tools:    nil, // zero tools
-	}
-	reply, err := ext.Provider().Stream(ctx, req, func(agent.Block) error { return nil })
+	var text string
+	err := h.withSideTurn(ctx, func(sideCtx context.Context) error {
+		reqMsgs := buildBtwMessages(h.entry.session.Messages(), question, maxBtwContextMessages)
+		req := agent.Request{
+			Model:    h.entry.session.Model(),
+			System:   btwSystemPrompt,
+			Messages: reqMsgs,
+			Tools:    nil, // zero tools
+		}
+		reply, err := ext.Provider().Stream(sideCtx, req, func(agent.Block) error { return nil })
+		if err != nil {
+			return err
+		}
+		text = extractReplyText(reply.Content)
+		return nil
+	})
 	if err != nil {
 		return "", err
 	}
-	text := extractReplyText(reply.Content)
 	if text == "" {
 		return "(no response)", nil
 	}
@@ -552,6 +574,20 @@ func flattenMessageForBtw(m agent.Message) string {
 	return text
 }
 
+func (h *connSessionHandle) transcriptSnapshot() durablesession.TranscriptStateSnapshot {
+	if ext, ok := h.entry.session.(slashCommandSession); ok {
+		return ext.TranscriptStateSnapshot()
+	}
+	entries := h.entry.session.Entries()
+	head := h.entry.session.Head()
+	return durablesession.TranscriptStateSnapshot{
+		Entries:        entries,
+		Head:           head,
+		ActiveBranchID: transcript.ActiveBranchID(entries, head),
+		Messages:       h.entry.session.Messages(),
+	}
+}
+
 func (h *connSessionHandle) cmdContext(_ context.Context, args string) (string, error) {
 	if err := h.requireAttached(); err != nil {
 		return "", err
@@ -560,12 +596,15 @@ func (h *connSessionHandle) cmdContext(_ context.Context, args string) (string, 
 		return "", errors.New("usage: /context")
 	}
 	eff := h.sessionPolicy()
-	entries := h.entry.session.Entries()
-	head := h.entry.session.Head()
+	ts := h.transcriptSnapshot()
+	head := ts.Head
 	if head == "" {
 		head = "(root)"
 	}
-	msgs := h.entry.session.Messages()
+	branchID := ts.ActiveBranchID
+	if branchID == "" {
+		branchID = "(root)"
+	}
 	snap := h.entry.session.Snapshot()
 
 	var builtinCount, eagerMCPCount, deferredMCPCount int
@@ -590,7 +629,7 @@ func (h *connSessionHandle) cmdContext(_ context.Context, args string) (string, 
 		}
 	}
 
-	totalChars := estimateMessagesChars(msgs)
+	totalChars := estimateMessagesChars(ts.Messages)
 	estTokens := (totalChars + 3) / 4
 
 	var out strings.Builder
@@ -598,7 +637,7 @@ func (h *connSessionHandle) cmdContext(_ context.Context, args string) (string, 
 	fmt.Fprintf(&out, "CWD: %s\n", h.entry.cwd)
 	fmt.Fprintf(&out, "Model: %s\n", h.entry.session.Model())
 	fmt.Fprintf(&out, "Policy: %s\n", eff.FormatSummary())
-	fmt.Fprintf(&out, "Transcript: entries=%d  activeMessages=%d  head=%s\n", len(entries), len(msgs), head)
+	fmt.Fprintf(&out, "Transcript: entries=%d  activeMessages=%d  branch=%s  head=%s\n", len(ts.Entries), len(ts.Messages), branchID, head)
 	fmt.Fprintf(&out, "Tools: builtins=%d  eager_mcp=%d  deferred_mcp=%d\n", builtinCount, eagerMCPCount, deferredMCPCount)
 	if snap.ContextWindow > 0 {
 		pct := float64(estTokens) * 100.0 / float64(snap.ContextWindow)
@@ -642,11 +681,11 @@ func (h *connSessionHandle) cmdRecall(ctx context.Context, args string) (string,
 		if runErr != nil {
 			return runErr
 		}
-		body = stripDuraMemoryWrapper(body)
-		body = truncateUTF8Bytes(strings.TrimSpace(body), maxRecallSummaryBytes)
+		body = strings.TrimSpace(stripDuraMemoryWrapper(body))
 		if body == "" {
 			body = "No relevant memories found for: " + query
 		}
+		body = truncateUTF8Bytes(body, maxRecallSummaryBytes)
 		wrapped = "<dura-memory>\n" + body + "\n</dura-memory>"
 
 		return ext.AppendRecalledContext(turnCtx, query, wrapped)
@@ -765,11 +804,17 @@ type readOnlyMemoryTool struct {
 func (t *readOnlyMemoryTool) Spec() agent.ToolSpec { return t.spec }
 
 func (t *readOnlyMemoryTool) Execute(ctx context.Context, args json.RawMessage, _ func(string)) ([]agent.Block, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if trimmed := bytes.TrimSpace(args); len(trimmed) == 0 || string(trimmed) == "null" {
 		args = json.RawMessage(`{}`)
 	}
 	res, err := t.run(ctx, args)
 	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	data, err := json.MarshalIndent(res, "", "  ")
@@ -845,7 +890,7 @@ func buildReadOnlyMemoryTools(eng *memory.Engine, defaultCWD string) []agent.Too
 				case memID != "":
 					return eng.Trace(ctx, memID)
 				case target != "":
-					return eng.Read(target)
+					return eng.ReadWithContext(ctx, target)
 				default:
 					return nil, errors.New("memory_trace requires memory_id or target")
 				}
@@ -863,7 +908,7 @@ func buildReadOnlyMemoryTools(eng *memory.Engine, defaultCWD string) []agent.Too
 					}
 				}`),
 			},
-			run: func(_ context.Context, raw json.RawMessage) (any, error) {
+			run: func(ctx context.Context, raw json.RawMessage) (any, error) {
 				var in struct {
 					Cwd   string `json:"cwd"`
 					Scope string `json:"scope"`
@@ -874,27 +919,51 @@ func buildReadOnlyMemoryTools(eng *memory.Engine, defaultCWD string) []agent.Too
 				if strings.TrimSpace(in.Cwd) == "" {
 					in.Cwd = defaultCWD
 				}
-				return eng.Context(in.Cwd, in.Scope)
+				return eng.ContextWithContext(ctx, in.Cwd, in.Scope)
 			},
 		},
 	}
 }
 
 func (h *connSessionHandle) cmdRewind(ctx context.Context, args string) (string, error) {
-	if err := h.requireAttached(); err != nil {
-		return "", err
+	fields := strings.Fields(args)
+	if len(fields) == 1 && strings.EqualFold(fields[0], "list") {
+		if err := h.requireAttached(); err != nil {
+			return "", err
+		}
+		ts := h.transcriptSnapshot()
+		plan, err := transcript.PlanRewind(ts.Entries, ts.Head, args)
+		if err != nil {
+			return "", err
+		}
+		return transcript.FormatRewindList(plan.Turns, plan.PrevHead), nil
 	}
-	plan, err := transcript.PlanRewind(h.entry.session.Entries(), h.entry.session.Head(), args)
+
+	var resultText string
+	err := h.withDriverTurn(ctx, func(turnCtx context.Context) error {
+		ts := h.transcriptSnapshot()
+		plan, err := transcript.PlanRewind(ts.Entries, ts.Head, args)
+		if err != nil {
+			return err
+		}
+		if plan.ListOnly {
+			resultText = transcript.FormatRewindList(plan.Turns, plan.PrevHead)
+			return nil
+		}
+		if ext, ok := h.entry.session.(slashCommandSession); ok {
+			if err := ext.ForkFrom(turnCtx, plan.PrevHead, plan.TargetEntryID); err != nil {
+				return err
+			}
+		} else if err := h.entry.session.Fork(turnCtx, plan.TargetEntryID); err != nil {
+			return err
+		}
+		resultText = transcript.FormatRewindResult(plan, h.entry.session.Head())
+		return nil
+	})
 	if err != nil {
 		return "", err
 	}
-	if plan.ListOnly {
-		return transcript.FormatRewindList(plan.Turns, plan.PrevHead), nil
-	}
-	if err := h.Fork(ctx, plan.TargetEntryID); err != nil {
-		return "", err
-	}
-	return transcript.FormatRewindResult(plan, h.entry.session.Head()), nil
+	return resultText, nil
 }
 
 func extractReplyText(blocks []agent.Block) string {

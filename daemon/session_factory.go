@@ -52,17 +52,23 @@ type SessionOpenParams struct {
 	ExtraTools            []agent.Tool
 }
 
+// errPolicyVersionConflict is returned when a prepared policy switch loses a
+// race against another committed policy switch on the same session.
+var errPolicyVersionConflict = errors.New("daemon: concurrent policy update conflict")
+
 // PreparedModeSwitch holds a pre-built candidate execution runtime constructed
 // outside turnAdmissionMu so build failures leave live state and daemon.db untouched.
 type PreparedModeSwitch struct {
-	Mode              string
-	SandboxPolicyJSON string
-	SandboxImageRef   string
-	PolicyJSON        string
-	Tools             []agent.Tool
-	System            string
-	effPolicy         policy.EffectivePolicy
-	cand              *toolruntime.Candidate
+	Mode                 string
+	SandboxPolicyJSON    string
+	SandboxImageRef      string
+	PolicyJSON           string
+	Tools                []agent.Tool
+	System               string
+	effPolicy            policy.EffectivePolicy
+	cand                 *toolruntime.Candidate
+	basePolicyVersion    uint64
+	hasBasePolicyVersion bool
 }
 
 // Cleanup releases candidate resources if the switch was not committed.
@@ -92,7 +98,7 @@ type ManagedSession interface {
 	SetThinking(ctx context.Context, level string) (acp.SessionSnapshot, error)
 	PrepareModeSwitch(ctx context.Context, modeID string) (*PreparedModeSwitch, error)
 	PreparePolicySwitch(ctx context.Context, patch policy.PolicyPatch) (*PreparedModeSwitch, error)
-	CommitModeSwitch(ctx context.Context, prep *PreparedModeSwitch, beforeSetExec func() error, afterSetExec func(error)) (acp.SessionSnapshot, error)
+	CommitModeSwitch(ctx context.Context, prep *PreparedModeSwitch, beforeSetExec func() error, afterSetExec func(error) error) (acp.SessionSnapshot, error)
 	PromptMessageWithKey(ctx context.Context, turnKey string, msg agent.Message) error
 	RetryFailedTurn(ctx context.Context, baseTurnKey, nextAttemptKey string) error
 	Resume(ctx context.Context) error
@@ -343,9 +349,6 @@ func (f *StandardSessionFactory) resolveSessionPolicy(params SessionOpenParams, 
 				eff.ReadableRoots = norm
 			}
 		}
-		if params.EnableSubagents {
-			eff.AgentsEnabled = true
-		}
 		if eff.Version <= 0 {
 			eff.Version = policy.PolicySnapshotVersion
 		}
@@ -474,7 +477,7 @@ func (f *StandardSessionFactory) buildCandidate(
 		ProtectedPaths:      defaultProtectedPaths(params.SessionDB, params.JournalDir),
 		FallbackDockerImage: firstNonEmpty(params.SandboxImage, f.cfg.SandboxImage),
 		TreeManager:         treeMgr,
-		EnableSubagents:     eff.AgentsEnabled || params.EnableSubagents,
+		EnableSubagents:     eff.AgentsEnabled,
 		MCPTools:            mcpTools,
 		ExtraTools:          extraTools,
 		OpenJournal:         openJournal,
@@ -745,6 +748,8 @@ type slashCommandSession interface {
 	Provider() agent.Provider
 	Tools() []agent.Tool
 	AppendRecalledContext(ctx context.Context, query, summary string) error
+	TranscriptStateSnapshot() durablesession.TranscriptStateSnapshot
+	ForkFrom(ctx context.Context, expectedHead, entryID string) error
 }
 
 type standardManagedSession struct {
@@ -766,6 +771,7 @@ type standardManagedSession struct {
 	params         SessionOpenParams
 
 	mu                 sync.Mutex
+	policyVersion      uint64
 	mode               string
 	effPolicy          policy.EffectivePolicy
 	policySnapshotJSON string
@@ -787,8 +793,14 @@ func (s *standardManagedSession) Model() string               { return s.ds.Mode
 func (s *standardManagedSession) Messages() []agent.Message   { return s.ds.Messages() }
 func (s *standardManagedSession) Entries() []transcript.Entry { return s.ds.Entries() }
 func (s *standardManagedSession) Head() string                { return s.ds.Head() }
+func (s *standardManagedSession) TranscriptStateSnapshot() durablesession.TranscriptStateSnapshot {
+	return s.ds.TranscriptStateSnapshot()
+}
 func (s *standardManagedSession) Fork(ctx context.Context, entryID string) error {
 	return s.ds.Fork(ctx, entryID)
+}
+func (s *standardManagedSession) ForkFrom(ctx context.Context, expectedHead, entryID string) error {
+	return s.ds.ForkFrom(ctx, expectedHead, entryID)
 }
 func (s *standardManagedSession) AppendRecalledContext(ctx context.Context, query, summary string) error {
 	return s.ds.AppendRecalledContext(ctx, query, summary)
@@ -902,26 +914,28 @@ func (s *standardManagedSession) SetThinking(_ context.Context, level string) (a
 func (s *standardManagedSession) PrepareModeSwitch(ctx context.Context, modeID string) (*PreparedModeSwitch, error) {
 	s.mu.Lock()
 	curPol := s.effPolicy
+	baseVer := s.policyVersion
 	s.mu.Unlock()
 	nextPol, err := curPol.WithModeSwitch(modeID)
 	if err != nil {
 		return nil, err
 	}
-	return s.preparePolicyCandidate(ctx, nextPol)
+	return s.preparePolicyCandidate(ctx, nextPol, baseVer)
 }
 
 func (s *standardManagedSession) PreparePolicySwitch(ctx context.Context, patch policy.PolicyPatch) (*PreparedModeSwitch, error) {
 	s.mu.Lock()
 	curPol := s.effPolicy
+	baseVer := s.policyVersion
 	s.mu.Unlock()
 	nextPol, err := curPol.WithPolicyPatch(patch)
 	if err != nil {
 		return nil, err
 	}
-	return s.preparePolicyCandidate(ctx, nextPol)
+	return s.preparePolicyCandidate(ctx, nextPol, baseVer)
 }
 
-func (s *standardManagedSession) preparePolicyCandidate(ctx context.Context, nextPol policy.EffectivePolicy) (*PreparedModeSwitch, error) {
+func (s *standardManagedSession) preparePolicyCandidate(ctx context.Context, nextPol policy.EffectivePolicy, baseVer uint64) (*PreparedModeSwitch, error) {
 	nextPolJSON, err := nextPol.MarshalSnapshot()
 	if err != nil {
 		return nil, err
@@ -947,14 +961,16 @@ func (s *standardManagedSession) preparePolicyCandidate(ctx context.Context, nex
 		}
 	}
 	return &PreparedModeSwitch{
-		Mode:              nextPol.StoredModeString(),
-		SandboxPolicyJSON: cand.SandboxPolicyJSON,
-		SandboxImageRef:   cand.SandboxImageRef,
-		PolicyJSON:        nextPolJSON,
-		Tools:             cand.Tools,
-		System:            nextSystem,
-		effPolicy:         nextPol,
-		cand:              cand,
+		Mode:                 nextPol.StoredModeString(),
+		SandboxPolicyJSON:    cand.SandboxPolicyJSON,
+		SandboxImageRef:      cand.SandboxImageRef,
+		PolicyJSON:           nextPolJSON,
+		Tools:                cand.Tools,
+		System:               nextSystem,
+		effPolicy:            nextPol,
+		cand:                 cand,
+		basePolicyVersion:    baseVer,
+		hasBasePolicyVersion: true,
 	}, nil
 }
 
@@ -962,7 +978,7 @@ func (s *standardManagedSession) CommitModeSwitch(
 	_ context.Context,
 	prep *PreparedModeSwitch,
 	beforeSetExec func() error,
-	afterSetExec func(error),
+	afterSetExec func(error) error,
 ) (acp.SessionSnapshot, error) {
 	if prep == nil {
 		return acp.SessionSnapshot{}, errors.New("daemon: nil prepared mode switch")
@@ -974,6 +990,14 @@ func (s *standardManagedSession) CommitModeSwitch(
 		if activeOrParked {
 			return fmt.Errorf("%w: cannot switch execution mode while a turn is active or parked", sdk.ErrBusy)
 		}
+		s.mu.Lock()
+		curVer := s.policyVersion
+		prevSystem := s.system
+		prevTools := slices.Clone(s.tools)
+		s.mu.Unlock()
+		if prep.hasBasePolicyVersion && prep.basePolicyVersion != curVer {
+			return errPolicyVersionConflict
+		}
 		if beforeSetExec != nil {
 			if err := beforeSetExec(); err != nil {
 				return err
@@ -981,11 +1005,19 @@ func (s *standardManagedSession) CommitModeSwitch(
 		}
 		var setErr error
 		drained, setErr = s.ds.SetExecution(s.provider, prep.System, prep.Tools)
+		var postErr error
 		if afterSetExec != nil {
-			afterSetExec(setErr)
+			postErr = afterSetExec(setErr)
 		}
 		if setErr != nil {
 			return setErr
+		}
+		if postErr != nil {
+			// Revert live durablesession catalog so memory stays consistent with
+			// daemon.db when durable promotion fails; caller's defer prep.Cleanup()
+			// releases the uncommitted candidate resources.
+			_, _ = s.ds.SetExecution(s.provider, prevSystem, prevTools)
+			return postErr
 		}
 		backend, journal, _, _ := prep.cand.TakeResources()
 		s.mu.Lock()
@@ -999,6 +1031,7 @@ func (s *standardManagedSession) CommitModeSwitch(
 		s.policyJSON = prep.SandboxPolicyJSON
 		s.imageRef = prep.SandboxImageRef
 		s.tools = slices.Clone(prep.Tools)
+		s.policyVersion++
 		s.mu.Unlock()
 
 		toolruntime.SyncTreeManager(s.treeMgr, s.provider, s.ds.Model(), s.cwd, prep.effPolicy, prep.cand.AllowedBuiltins, s.mcpTools)

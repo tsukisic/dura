@@ -192,19 +192,7 @@ func ReadTranscriptSnapshot(ctx context.Context, path string) (TranscriptSnapsho
 }
 
 func activeBranchID(entries []transcript.Entry, head string) string {
-	if head == "" || len(entries) == 0 {
-		return ""
-	}
-	branch, err := transcript.Branch(entries, head)
-	if err != nil || len(branch) == 0 {
-		return ""
-	}
-	for i := len(branch) - 1; i >= 0; i-- {
-		if branch[i].Type == transcript.EntryBranch || branch[i].Type == transcript.EntryBranchSummary {
-			return branch[i].ID
-		}
-	}
-	return branch[0].ID
+	return transcript.ActiveBranchID(entries, head)
 }
 
 // ReadTranscript reads the last committed history from a saved session,

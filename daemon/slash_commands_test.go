@@ -18,9 +18,11 @@ import (
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/codingtools"
 	"github.com/tsukisic/dura/daemon"
+	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/durablesession"
 	"github.com/tsukisic/dura/internal/policy"
 	"github.com/tsukisic/dura/memory"
+	"github.com/tsukisic/dura/orchestrate"
 )
 
 type slashACPClient struct {
@@ -468,7 +470,7 @@ func TestACPSlashCommandsBtwAndContext(t *testing.T) {
 	if calls.Load() != callsBeforeCtx {
 		t.Fatalf("/context must make zero LLM calls, made %d", calls.Load()-callsBeforeCtx)
 	}
-	for _, want := range []string{sessionID, workDir, "test-model", "mode=workspace-write", "activeMessages=2", "builtins=", "eager_mcp=", "deferred_mcp=", "/ 100000 tokens"} {
+	for _, want := range []string{sessionID, workDir, "test-model", "mode=workspace-write", "activeMessages=2", "branch=", "builtins=", "eager_mcp=", "deferred_mcp=", "/ 100000 tokens"} {
 		if !strings.Contains(ctxText, want) {
 			t.Fatalf("/context missing %q:\n%s", want, ctxText)
 		}
@@ -767,5 +769,418 @@ func TestACPSlashCommandsRewindNonDestructiveProjectionTree(t *testing.T) {
 	data, err := os.ReadFile(keepFile)
 	if err != nil || string(data) != "untouched" {
 		t.Fatalf("workspace file must remain untouched by projection-tree rewind: %q, err=%v", string(data), err)
+	}
+}
+
+func TestACPSlashCommandsConcurrentModeAndPendingReconcile(t *testing.T) {
+	prov := &cwScriptedProvider{
+		cw: 64000,
+		fn: func(_ context.Context, _ agent.Request) (agent.Reply, error) {
+			return agent.Reply{Content: []agent.Block{{Type: "text", Text: "ok"}}, StopReason: "stop"}, nil
+		},
+	}
+	d, workDir := startSlashTestDaemon(t, prov, "workspace-write")
+
+	cA := dialSlashACPClient(t, d.ACPSocketPath())
+	defer cA.close()
+	cB := dialSlashACPClient(t, d.ACPSocketPath())
+	defer cB.close()
+
+	_, _ = cA.call("initialize", map[string]any{"protocolVersion": 1})
+	_, _ = cB.call("initialize", map[string]any{"protocolVersion": 1})
+	newResp, _ := cA.call("session/new", map[string]any{"cwd": workDir, "mcpServers": []any{}})
+	sessionID := newResp["result"].(map[string]any)["sessionId"].(string)
+	_ = cA.readNextNotification()
+
+	loadResp, _ := cB.call("session/load", map[string]any{"sessionId": sessionID, "cwd": workDir, "mcpServers": []any{}})
+	if loadResp["error"] != nil {
+		t.Fatalf("cB session/load: %v", loadResp["error"])
+	}
+	_ = cB.readNextNotification()
+
+	// Concurrent 4D /mode patches on disjoint dimensions must BOTH survive (no lost update).
+	var wg sync.WaitGroup
+	var errA, errB any
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		r, _, _ := cA.promptText(sessionID, "/mode net=on")
+		errA = r["error"]
+	}()
+	go func() {
+		defer wg.Done()
+		r, _, _ := cB.promptText(sessionID, "/mode agents=off")
+		errB = r["error"]
+	}()
+	wg.Wait()
+	if errA != nil || errB != nil {
+		t.Fatalf("concurrent /mode patches failed: errA=%v errB=%v", errA, errB)
+	}
+
+	_, modeText, _ := cA.promptText(sessionID, "/mode")
+	if !strings.Contains(modeText, "net=on") || !strings.Contains(modeText, "agents=off") {
+		t.Fatalf("lost update after concurrent /mode patches: %q", modeText)
+	}
+
+	// Close both clients so session is closed in registry (state=idle), then
+	// inject an unreconciled pending_* policy switch to simulate a crash mid-switch.
+	_, _ = cA.call("session/close", map[string]any{"sessionId": sessionID})
+	_, _ = cB.call("session/close", map[string]any{"sessionId": sessionID})
+
+	pendingSnap, err := (policy.EffectivePolicy{
+		Version:        policy.PolicySnapshotVersion,
+		SandboxMode:    policy.SandboxReadOnly,
+		SandboxBackend: policy.BackendOS,
+		NetworkAccess:  false,
+		AgentsEnabled:  false,
+	}).MarshalSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := d.Store().BeginModeSwitchPendingWithPolicy(ctx, sessionID, "read-only", "", "", pendingSnap); err != nil {
+		t.Fatalf("BeginModeSwitchPendingWithPolicy: %v", err)
+	}
+
+	// 1. Supervisor ReconcileSupervisedRuns must pick up and reconcile pending_* even on an idle run.
+	d.ReconcileSupervisedRuns(ctx)
+	runAfterSup, ok, err := d.Store().GetSupervisedRun(ctx, sessionID)
+	if err != nil || !ok {
+		t.Fatalf("GetSupervisedRun: ok=%v err=%v", ok, err)
+	}
+	if runAfterSup.PendingExecMode != "" || runAfterSup.PendingPolicyJSON != "" {
+		t.Fatalf("supervisor failed to reconcile pending_* on idle run: %+v", runAfterSup)
+	}
+	if runAfterSup.State != daemon.RunStateIdle {
+		t.Fatalf("idle run state mutated by pending reconcile: %q", runAfterSup.State)
+	}
+
+	// 2. Re-inject pending_* and immediately open via session/load: OpenSession must reconcile pending_*.
+	if err := d.Store().BeginModeSwitchPendingWithPolicy(ctx, sessionID, "read-only", "", "", pendingSnap); err != nil {
+		t.Fatal(err)
+	}
+	reopenResp, _ := cA.call("session/load", map[string]any{"sessionId": sessionID, "cwd": workDir, "mcpServers": []any{}})
+	if reopenResp["error"] != nil {
+		t.Fatalf("session/load with pending_* failed: %v", reopenResp["error"])
+	}
+	_ = cA.readNextNotification()
+	runAfterOpen, _, err := d.Store().GetSupervisedRun(ctx, sessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runAfterOpen.PendingExecMode != "" || runAfterOpen.PendingPolicyJSON != "" {
+		t.Fatalf("OpenSession left unreconciled pending_*: %+v", runAfterOpen)
+	}
+}
+
+func TestACPSlashCommandsLoopPolicyInheritanceOnExecution(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		queueToolNames []string
+		queueRan       atomic.Bool
+	)
+	prov := &cwScriptedProvider{
+		cw: 64000,
+		fn: func(_ context.Context, req agent.Request) (agent.Reply, error) {
+			if len(req.Messages) > 0 && strings.Contains(req.Messages[0].Content[0].Text, "scheduled policy audit") {
+				names := make([]string, 0, len(req.Tools))
+				for _, tl := range req.Tools {
+					names = append(names, tl.Name)
+				}
+				mu.Lock()
+				queueToolNames = names
+				mu.Unlock()
+				queueRan.Store(true)
+			}
+			return agent.Reply{Content: []agent.Block{{Type: "text", Text: "audit-ok"}}, StopReason: "stop"}, nil
+		},
+	}
+
+	d, workDir := startSlashTestDaemon(t, prov, "workspace-write")
+	c := dialSlashACPClient(t, d.ACPSocketPath())
+	defer c.close()
+
+	_, _ = c.call("initialize", map[string]any{"protocolVersion": 1})
+	newResp, _ := c.call("session/new", map[string]any{"cwd": workDir, "mcpServers": []any{}})
+	sessionID := newResp["result"].(map[string]any)["sessionId"].(string)
+	_ = c.readNextNotification()
+
+	// Switch session to read-only + net=on + agents=off, then schedule a /loop job.
+	swResp, _, _ := c.promptText(sessionID, "/mode read-only net=on agents=off")
+	if swResp["error"] != nil {
+		t.Fatalf("/mode switch: %v", swResp["error"])
+	}
+	addResp, _, _ := c.promptText(sessionID, "/loop @every 1h scheduled policy audit")
+	if addResp["error"] != nil {
+		t.Fatalf("/loop add: %v", addResp["error"])
+	}
+
+	ctx := context.Background()
+	jobs, err := d.Store().ListScheduledJobs(ctx)
+	if err != nil || len(jobs) != 1 {
+		t.Fatalf("ListScheduledJobs: len=%d err=%v", len(jobs), err)
+	}
+	if jobs[0].PolicyJSON == "" {
+		t.Fatalf("expected scheduled job to persist full 4D PolicyJSON, got %+v", jobs[0])
+	}
+
+	// Force job due immediately so scheduler dequeues & executes it end-to-end.
+	dueJob := jobs[0]
+	dueJob.NextRunAt = time.Now().UTC().Add(-time.Minute).Format(time.RFC3339Nano)
+	if _, err := d.Store().AddScheduledJob(ctx, dueJob); err != nil {
+		t.Fatal(err)
+	}
+
+	waitForCondition(t, 5*time.Second, "scheduled job executed", func() bool {
+		if !queueRan.Load() {
+			return false
+		}
+		evs, err := d.Store().ListQueueEvents(ctx, daemon.QueueStatusCompleted)
+		return err == nil && len(evs) == 1
+	})
+
+	mu.Lock()
+	gotTools := slices.Clone(queueToolNames)
+	mu.Unlock()
+	if slices.Contains(gotTools, "spawn_agent") {
+		t.Fatalf("scheduled job re-enabled agents=on despite session agents=off: tools=%v", gotTools)
+	}
+	if slices.Contains(gotTools, "write") || slices.Contains(gotTools, "edit") {
+		t.Fatalf("scheduled job lost read-only mode: tools=%v", gotTools)
+	}
+
+	evs, err := d.Store().ListQueueEvents(ctx, daemon.QueueStatusCompleted)
+	if err != nil || len(evs) != 1 {
+		t.Fatalf("ListQueueEvents: %+v err=%v", evs, err)
+	}
+	qRun, ok, err := d.Store().GetSupervisedRun(ctx, evs[0].SessionID)
+	if err != nil || !ok {
+		t.Fatalf("GetSupervisedRun(%s): ok=%v err=%v", evs[0].SessionID, ok, err)
+	}
+	qPol, err := policy.UnmarshalSnapshot(qRun.ActivePolicyJSON)
+	if err != nil {
+		t.Fatalf("UnmarshalSnapshot(%q): %v", qRun.ActivePolicyJSON, err)
+	}
+	if qPol.SandboxMode != policy.SandboxReadOnly || !qPol.NetworkAccess || qPol.AgentsEnabled {
+		t.Fatalf("queued run lost 4D policy dimensions: %+v", qPol)
+	}
+}
+
+func TestACPSlashCommandsDaemonApproveGuardsAndChildJournalUnfreeze(t *testing.T) {
+	prov := &cwScriptedProvider{
+		cw: 64000,
+		fn: func(_ context.Context, _ agent.Request) (agent.Reply, error) {
+			return agent.Reply{Content: []agent.Block{{Type: "text", Text: "ok"}}, StopReason: "stop"}, nil
+		},
+	}
+	d, workDir := startSlashTestDaemon(t, prov, "workspace-write")
+	c := dialSlashACPClient(t, d.ACPSocketPath())
+	defer c.close()
+
+	_, _ = c.call("initialize", map[string]any{"protocolVersion": 1})
+	newResp, _ := c.call("session/new", map[string]any{"cwd": workDir, "mcpServers": []any{}})
+	sessionID := newResp["result"].(map[string]any)["sessionId"].(string)
+	_ = c.readNextNotification()
+
+	ctx := context.Background()
+	// 1. Approving a non-needs_attention run (idle/completed/active) must be rejected without mutating state.
+	if err := d.Store().UpsertSupervisedRun(ctx, daemon.SupervisedRun{
+		SessionID: "sess-completed",
+		SessionDB: filepath.Join(workDir, "completed.sqlite"),
+		CWD:       workDir,
+		Source:    "acp",
+		State:     daemon.RunStateCompleted,
+		LastError: "keep-me",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	badResp, _, _ := c.promptText(sessionID, "/daemon approve sess-completed retry")
+	if badResp["error"] == nil {
+		t.Fatalf("expected /daemon approve on completed run to be rejected, got %v", badResp)
+	}
+	stillCompleted, _, _ := d.Store().GetSupervisedRun(ctx, "sess-completed")
+	if stillCompleted.State != daemon.RunStateCompleted || stillCompleted.LastError != "keep-me" {
+		t.Fatalf("rejected approve mutated non-needs_attention run: %+v", stillCompleted)
+	}
+
+	// 2. child_journal_frozen must unfreeze the child subagent's journal directory (not only parent).
+	parentDB := filepath.Join(workDir, "parent-child-frozen.sqlite")
+	parentJDir := filepath.Join(workDir, "parent-j")
+	childJDir := filepath.Join(workDir, "child-j")
+	for _, dir := range []string{parentJDir, childJDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	childFrozen := filepath.Join(childJDir, "frozen")
+	if err := os.WriteFile(childFrozen, []byte("child checksum mismatch"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Write a real durable session DB containing dura.subagents pointing to childJDir.
+	rt, err := durable.Open(parentDB)
+	if err != nil {
+		t.Fatalf("durable.Open: %v", err)
+	}
+	treeState := orchestrate.SubagentTreeState{
+		Agents: map[string]orchestrate.SubagentRecord{
+			"child-1": {
+				ID:         "child-1",
+				Mode:       "workspace-write",
+				DBPath:     filepath.Join(workDir, "child-1.sqlite"),
+				JournalDir: childJDir,
+			},
+		},
+	}
+	if err := rt.Transaction(ctx, func(tx *durable.Tx) error {
+		return tx.PutDocument(orchestrate.SubagentsDocument, treeState)
+	}); err != nil {
+		_ = rt.Close()
+		t.Fatalf("PutDocument(SubagentsDocument): %v", err)
+	}
+	_ = rt.Close()
+
+	if err := d.Store().UpsertSupervisedRun(ctx, daemon.SupervisedRun{
+		SessionID:  "sess-child-frozen",
+		SessionDB:  parentDB,
+		JournalDir: parentJDir,
+		CWD:        workDir,
+		Source:     "acp",
+		State:      daemon.RunStateActive,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := d.Store().TransitionNeedsAttention(ctx, "sess-child-frozen", "child_journal_frozen", "child checksum mismatch"); err != nil {
+		t.Fatal(err)
+	}
+
+	apResp, apText, _ := c.promptText(sessionID, "/daemon approve sess-child-frozen resume")
+	if apResp["error"] != nil || !strings.Contains(apText, "action=unfreeze") {
+		t.Fatalf("/daemon approve child_journal_frozen resume failed: resp=%v text=%q", apResp, apText)
+	}
+	if _, statErr := os.Stat(childFrozen); !os.IsNotExist(statErr) {
+		t.Fatalf("expected child frozen marker %s removed, statErr=%v", childFrozen, statErr)
+	}
+}
+
+func TestACPSlashCommandsBtwCancelDuringPeerTurnAndRecallFallbackCap(t *testing.T) {
+	mainStarted := make(chan struct{}, 1)
+	releaseMain := make(chan struct{})
+	btwStarted := make(chan struct{}, 1)
+
+	prov := &cwScriptedProvider{
+		cw: 64000,
+		fn: func(ctx context.Context, req agent.Request) (agent.Reply, error) {
+			switch {
+			case strings.Contains(req.System, "/btw"):
+				select {
+				case btwStarted <- struct{}{}:
+				default:
+				}
+				<-ctx.Done()
+				return agent.Reply{}, ctx.Err()
+			case strings.Contains(req.System, "read-only memory recall assistant"):
+				// Return empty text so /recall exercises fallback with huge query.
+				return agent.Reply{Content: nil, StopReason: "stop"}, nil
+			default:
+				select {
+				case mainStarted <- struct{}{}:
+				default:
+				}
+				select {
+				case <-releaseMain:
+					return agent.Reply{Content: []agent.Block{{Type: "text", Text: "main-finished"}}, StopReason: "stop"}, nil
+				case <-ctx.Done():
+					return agent.Reply{}, ctx.Err()
+				}
+			}
+		},
+	}
+
+	d, workDir := startSlashTestDaemon(t, prov, "workspace-write")
+	cA := dialSlashACPClient(t, d.ACPSocketPath())
+	defer cA.close()
+	cB := dialSlashACPClient(t, d.ACPSocketPath())
+	defer cB.close()
+
+	_, _ = cA.call("initialize", map[string]any{"protocolVersion": 1})
+	_, _ = cB.call("initialize", map[string]any{"protocolVersion": 1})
+	newResp, _ := cA.call("session/new", map[string]any{"cwd": workDir, "mcpServers": []any{}})
+	sessionID := newResp["result"].(map[string]any)["sessionId"].(string)
+	_ = cA.readNextNotification()
+	_, _ = cB.call("session/load", map[string]any{"sessionId": sessionID, "cwd": workDir, "mcpServers": []any{}})
+	_ = cB.readNextNotification()
+
+	// 1. Conn A starts main turn; Conn B runs /btw and cancels ONLY its own /btw.
+	mainDone := make(chan map[string]any, 1)
+	go func() {
+		r, _, _ := cA.promptText(sessionID, "slow main turn")
+		mainDone <- r
+	}()
+	select {
+	case <-mainStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for main turn to start")
+	}
+
+	btwDone := make(chan map[string]any, 1)
+	go func() {
+		r, _, _ := cB.promptText(sessionID, "/btw side question")
+		btwDone <- r
+	}()
+	select {
+	case <-btwStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for /btw to start")
+	}
+
+	// Send session/cancel notification from Conn B.
+	cancelNotif, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "session/cancel",
+		"params":  map[string]any{"sessionId": sessionID},
+	})
+	if _, err := cB.conn.Write(append(cancelNotif, '\n')); err != nil {
+		t.Fatalf("write B session/cancel: %v", err)
+	}
+
+	select {
+	case btwResp := <-btwDone:
+		if btwResp["error"] != nil {
+			t.Fatalf("expected cancelled stopReason for /btw, got error %v", btwResp["error"])
+		}
+		if btwResp["result"].(map[string]any)["stopReason"] != "cancelled" {
+			t.Fatalf("expected /btw stopReason=cancelled, got %v", btwResp["result"])
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Conn B /btw cancellation")
+	}
+
+	// Main turn on Conn A must still be alive; releasing it must succeed with end_turn.
+	close(releaseMain)
+	select {
+	case mainResp := <-mainDone:
+		if mainResp["error"] != nil || mainResp["result"].(map[string]any)["stopReason"] != "end_turn" {
+			t.Fatalf("Conn A main turn was unexpectedly disrupted by Conn B /btw cancel: %v", mainResp)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Conn A main turn to finish")
+	}
+
+	// 2. Empty recall text + >4000-byte query must still respect 4000-byte UTF-8-safe cap.
+	hugeQuery := strings.Repeat("超长查询参数", 400) // > 7200 bytes
+	recResp, recText, _ := cA.promptText(sessionID, "/recall "+hugeQuery)
+	if recResp["error"] != nil {
+		t.Fatalf("/recall fallback failed: %v", recResp["error"])
+	}
+	body := strings.TrimSuffix(strings.TrimPrefix(recText, "<dura-memory>\n"), "\n</dura-memory>")
+	if len(body) > 4000 {
+		t.Fatalf("/recall fallback body exceeded 4000 bytes: got %d", len(body))
+	}
+	if !utf8.ValidString(body) {
+		t.Fatal("/recall fallback body invalid UTF-8")
+	}
+	if !strings.HasPrefix(body, "No relevant memories found for:") {
+		t.Fatalf("unexpected fallback body prefix: %q", body[:min(len(body), 60)])
 	}
 }

@@ -53,6 +53,9 @@ func (e *MemoryEngine) Trace(ctx context.Context, memoryID string) (MemoryTraceR
 	if len(revisions) == 0 {
 		return MemoryTraceResult{}, fmt.Errorf("%w：%s", errMemoryMissing, memoryID)
 	}
+	if err := ctx.Err(); err != nil {
+		return MemoryTraceResult{}, err
+	}
 	anchors, err := e.revisions().anchorsByMemory(memoryID)
 	if err != nil {
 		return MemoryTraceResult{}, err
@@ -60,23 +63,29 @@ func (e *MemoryEngine) Trace(ctx context.Context, memoryID string) (MemoryTraceR
 	if anchors == nil {
 		anchors = []MemoryAnchor{}
 	}
+	if err := ctx.Err(); err != nil {
+		return MemoryTraceResult{}, err
+	}
 	result := MemoryTraceResult{
 		MemoryID:  memoryID,
 		Scope:     revisions[len(revisions)-1].Scope,
 		Revisions: revisions,
 		Anchors:   anchors,
-		Summaries: e.traceSummaries(revisions),
+		Summaries: e.traceSummaries(ctx, revisions),
+	}
+	if err := ctx.Err(); err != nil {
+		return MemoryTraceResult{}, err
 	}
 	return result, nil
 }
 
 // traceSummaries finds the saved activity summaries that overlap the chain's
 // time span, widened a little on both sides.
-func (e *MemoryEngine) traceSummaries(revisions []MemoryRevision) []TraceSummary {
-	if e == nil || len(revisions) == 0 {
+func (e *MemoryEngine) traceSummaries(ctx context.Context, revisions []MemoryRevision) []TraceSummary {
+	if e == nil || len(revisions) == 0 || ctx.Err() != nil {
 		return []TraceSummary{}
 	}
-	saved, err := e.readActivitySummaries(context.Background())
+	saved, err := e.readActivitySummaries(ctx)
 	if err != nil || len(saved) == 0 {
 		return []TraceSummary{}
 	}
@@ -124,6 +133,22 @@ type MemoryReadResult struct {
 	Path      string `json:"path"`
 	Content   string `json:"content"`
 	Truncated bool   `json:"truncated"`
+}
+
+// ReadWithContext respects ctx cancellation before opening a whitelisted memory
+// file.
+func (e *MemoryEngine) ReadWithContext(ctx context.Context, target string) (MemoryReadResult, error) {
+	if err := ctx.Err(); err != nil {
+		return MemoryReadResult{}, err
+	}
+	res, err := e.Read(target)
+	if err != nil {
+		return MemoryReadResult{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return MemoryReadResult{}, err
+	}
+	return res, nil
 }
 
 // Read returns a memory file by name, never by arbitrary path: the target is

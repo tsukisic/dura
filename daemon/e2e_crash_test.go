@@ -586,15 +586,19 @@ func (s *thinManagedSession) PreparePolicySwitch(_ context.Context, patch policy
 	}
 	return &daemon.PreparedModeSwitch{Mode: mode}, nil
 }
-func (s *thinManagedSession) CommitModeSwitch(_ context.Context, p *daemon.PreparedModeSwitch, before func() error, after func(error)) (acp.SessionSnapshot, error) {
+func (s *thinManagedSession) CommitModeSwitch(_ context.Context, p *daemon.PreparedModeSwitch, before func() error, after func(error) error) (acp.SessionSnapshot, error) {
 	if before != nil {
 		if err := before(); err != nil {
 			return acp.SessionSnapshot{}, err
 		}
 	}
+	prev := s.mode
 	s.mode = p.Mode
 	if after != nil {
-		after(nil)
+		if err := after(nil); err != nil {
+			s.mode = prev
+			return acp.SessionSnapshot{}, err
+		}
 	}
 	return s.Snapshot(), nil
 }

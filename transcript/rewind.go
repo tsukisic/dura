@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/tsukisic/dura/agent"
 )
 
 const (
@@ -96,11 +98,63 @@ func PlanRewind(entries []Entry, head, args string) (RewindPlan, error) {
 	if err != nil {
 		return RewindPlan{}, err
 	}
+	targetBranch, err := Branch(entries, targetID)
+	if err != nil {
+		return RewindPlan{}, err
+	}
+	if pending := pendingToolCallsOnBranch(targetBranch); len(pending) > 0 {
+		return RewindPlan{}, fmt.Errorf(
+			"cannot rewind to entry %s: target ends inside an incomplete tool-call batch (%d pending tool call(s)); target an entry before the tool call or after all tool results",
+			targetID, len(pending),
+		)
+	}
 	return RewindPlan{
 		PrevHead:      head,
 		TargetEntryID: targetID,
 		MatchedByID:   true,
 	}, nil
+}
+
+// ActiveBranchID returns the canonical branch identifier for head: the ID of
+// the most recent EntryBranch or EntryBranchSummary on the active branch, or
+// the root entry ID if no fork has occurred ("" when head is empty).
+func ActiveBranchID(entries []Entry, head string) string {
+	if head == "" || len(entries) == 0 {
+		return ""
+	}
+	branch, err := Branch(entries, head)
+	if err != nil || len(branch) == 0 {
+		return ""
+	}
+	for i := len(branch) - 1; i >= 0; i-- {
+		if branch[i].Type == EntryBranch || branch[i].Type == EntryBranchSummary {
+			return branch[i].ID
+		}
+	}
+	return branch[0].ID
+}
+
+func pendingToolCallsOnBranch(branch []Entry) []agent.Block {
+	var msgs []agent.Message
+	for _, entry := range branch {
+		switch entry.Type {
+		case EntryMessage:
+			if entry.Message != nil {
+				if projected, ok := ProjectMessage(*entry.Message); ok {
+					msgs = append(msgs, projected)
+				}
+			}
+		case EntryBranchSummary:
+			if entry.BranchSummary != nil {
+				msgs = append(msgs, entry.BranchSummary.Message())
+			}
+		case EntryCompaction:
+			if entry.Compaction != nil {
+				msgs = append(msgs, entry.Compaction.Message())
+			}
+		}
+	}
+	return PendingToolCalls(msgs)
 }
 
 func planRewindByCount(userEntries []Entry, head string, n int) (RewindPlan, error) {

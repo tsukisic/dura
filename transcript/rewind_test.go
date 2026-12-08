@@ -90,3 +90,52 @@ func TestPlanRewindListCountPrefixAndRoot(t *testing.T) {
 		t.Fatal("expected error for extra args")
 	}
 }
+
+func TestPlanRewindRejectsIncompleteToolBatchAndActiveBranchID(t *testing.T) {
+	t0 := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	entries := []Entry{
+		{ID: "u-100001", ParentID: "", Type: EntryMessage, Time: t0, Message: &agent.Message{Role: "user", Content: []agent.Block{{Type: "text", Text: "run two tools"}}}},
+		{ID: "a-call01", ParentID: "u-100001", Type: EntryMessage, Time: t0.Add(time.Second), Message: &agent.Message{
+			Role: "assistant",
+			Content: []agent.Block{
+				{Type: "tool_call", ID: "tc1", Name: "read"},
+				{Type: "tool_call", ID: "tc2", Name: "read"},
+			},
+		}},
+		{ID: "t-res001", ParentID: "a-call01", Type: EntryMessage, Time: t0.Add(2 * time.Second), Message: &agent.Message{
+			Role: "tool", ToolCallID: "tc1", Content: []agent.Block{{Type: "text", Text: "ok1"}},
+		}},
+		{ID: "t-res002", ParentID: "t-res001", Type: EntryMessage, Time: t0.Add(3 * time.Second), Message: &agent.Message{
+			Role: "tool", ToolCallID: "tc2", Content: []agent.Block{{Type: "text", Text: "ok2"}},
+		}},
+		{ID: "a-done01", ParentID: "t-res002", Type: EntryMessage, Time: t0.Add(4 * time.Second), Message: &agent.Message{
+			Role: "assistant", Content: []agent.Block{{Type: "text", Text: "all done"}},
+		}},
+	}
+	head := "a-done01"
+
+	// Rewinding to assistant tool-call node or partial tool result must be rejected.
+	if _, err := PlanRewind(entries, head, "a-call01"); err == nil || !strings.Contains(err.Error(), "incomplete tool-call batch") {
+		t.Fatalf("expected incomplete tool-call batch error for a-call01, got %v", err)
+	}
+	if _, err := PlanRewind(entries, head, "t-res001"); err == nil || !strings.Contains(err.Error(), "incomplete tool-call batch") {
+		t.Fatalf("expected incomplete tool-call batch error for t-res001, got %v", err)
+	}
+
+	// Rewinding to the user entry before the batch or to the final tool result succeeds.
+	if p, err := PlanRewind(entries, head, "u-100001"); err != nil || p.TargetEntryID != "u-100001" {
+		t.Fatalf("expected u-100001 allowed, got %+v err=%v", p, err)
+	}
+	if p, err := PlanRewind(entries, head, "t-res002"); err != nil || p.TargetEntryID != "t-res002" {
+		t.Fatalf("expected t-res002 (complete batch) allowed, got %+v err=%v", p, err)
+	}
+
+	// ActiveBranchID returns root entry before any fork, and the branch entry after fork.
+	if got := ActiveBranchID(entries, head); got != "u-100001" {
+		t.Fatalf("ActiveBranchID before fork = %q, want u-100001", got)
+	}
+	entriesWithBranch := append(entries, Entry{ID: "br-00001", ParentID: "u-100001", Type: EntryBranch, Time: t0.Add(5 * time.Second)})
+	if got := ActiveBranchID(entriesWithBranch, "br-00001"); got != "br-00001" {
+		t.Fatalf("ActiveBranchID after fork = %q, want br-00001", got)
+	}
+}

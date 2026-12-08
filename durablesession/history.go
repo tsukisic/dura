@@ -43,8 +43,48 @@ func (s *Session) branchModel() string {
 	return s.baseModel
 }
 
+// TranscriptStateSnapshot holds a point-in-time consistent view of a session's
+// transcript entries, active branch head, active branch ID, and projected
+// messages captured under a single lock.
+type TranscriptStateSnapshot struct {
+	Entries        []transcript.Entry
+	Head           string
+	ActiveBranchID string
+	Messages       []agent.Message
+}
+
+// TranscriptStateSnapshot atomically captures Entries, Head, ActiveBranchID,
+// and Messages under s.mu so readers never mix two points in time.
+func (s *Session) TranscriptStateSnapshot() TranscriptStateSnapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entries := transcript.CloneEntries(s.entries)
+	head := s.head()
+	msgs := make([]agent.Message, len(s.messages))
+	for i, m := range s.messages {
+		msgs[i] = transcript.CloneMessage(m)
+	}
+	return TranscriptStateSnapshot{
+		Entries:        entries,
+		Head:           head,
+		ActiveBranchID: transcript.ActiveBranchID(entries, head),
+		Messages:       msgs,
+	}
+}
+
 // Fork creates a new active branch at entryID. An empty ID selects the root.
-func (s *Session) Fork(ctx context.Context, entryID string) (err error) {
+func (s *Session) Fork(ctx context.Context, entryID string) error {
+	return s.fork(ctx, false, "", entryID)
+}
+
+// ForkFrom creates a new active branch at entryID only if the current active
+// branch head matches expectedHead, returning transcript.ErrStoreConflict
+// otherwise.
+func (s *Session) ForkFrom(ctx context.Context, expectedHead, entryID string) error {
+	return s.fork(ctx, true, expectedHead, entryID)
+}
+
+func (s *Session) fork(ctx context.Context, checkExpected bool, expectedHead, entryID string) (err error) {
 	op, _, err := s.begin(ctx, true)
 	if err != nil {
 		return err
@@ -55,6 +95,9 @@ func (s *Session) Fork(ctx context.Context, entryID string) (err error) {
 	tree, err := s.historyTree(op.ctx)
 	if err != nil {
 		return err
+	}
+	if checkExpected && tree.Head() != expectedHead {
+		return transcript.ErrStoreConflict
 	}
 	entry := transcript.ForkEntry(entryID)
 	end.EntryID, err = s.appendHistoryEntry(op.ctx, tree, entry)
@@ -85,11 +128,19 @@ func (s *Session) AppendRecalledContext(ctx context.Context, query, summary stri
 		return err
 	}
 	previousID := tree.Head()
-	batch := incompleteToolResults(tree.Messages())
-	batch = append(batch,
-		transcript.MessageEntry(textMessage("user", "/recall "+query)),
-		transcript.MessageEntry(textMessage("assistant", summary)),
-	)
+	activeMsgs := tree.Messages()
+	batch := incompleteToolResults(activeMsgs)
+	if len(batch) == 0 && len(activeMsgs) > 0 && activeMsgs[len(activeMsgs)-1].Role == "user" {
+		// Active leaf is already an unanswered user message (for example right
+		// after rewinding onto a user entry): append only the assistant recall
+		// entry so we never create two consecutive user messages.
+		batch = append(batch, transcript.MessageEntry(textMessage("assistant", summary)))
+	} else {
+		batch = append(batch,
+			transcript.MessageEntry(textMessage("user", "/recall "+query)),
+			transcript.MessageEntry(textMessage("assistant", summary)),
+		)
+	}
 
 	now := time.Now().UTC()
 	parentID := previousID

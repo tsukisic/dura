@@ -72,6 +72,7 @@ func (d *Daemon) registerDaemonHTTPHandlers(mux *http.ServeMux) {
 			ExecMode     string `json:"execMode"`
 			SandboxImage string `json:"sandboxImage"`
 			Model        string `json:"model"`
+			PolicyJSON   string `json:"policyJson"`
 			NextRunAt    string `json:"nextRunAt"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in); err != nil {
@@ -111,6 +112,14 @@ func (d *Daemon) registerDaemonHTTPHandlers(mux *http.ServeMux) {
 			}
 			mode = string(parsedMode)
 		}
+		var policyJSON string
+		if rawPol := strings.TrimSpace(in.PolicyJSON); rawPol != "" {
+			if _, err := policy.UnmarshalSnapshot(rawPol); err != nil {
+				http.Error(w, "invalid policyJson: "+err.Error(), http.StatusBadRequest)
+				return
+			}
+			policyJSON = rawPol
+		}
 		job, err := d.store.AddScheduledJob(r.Context(), ScheduledJob{
 			ID:           id,
 			Name:         in.Name,
@@ -120,6 +129,7 @@ func (d *Daemon) registerDaemonHTTPHandlers(mux *http.ServeMux) {
 			ExecMode:     mode,
 			SandboxImage: in.SandboxImage,
 			Model:        in.Model,
+			PolicyJSON:   policyJSON,
 			Enabled:      true,
 			NextRunAt:    nextAt,
 		})
@@ -168,6 +178,7 @@ func (d *Daemon) registerDaemonHTTPHandlers(mux *http.ServeMux) {
 			ExecMode     string `json:"execMode"`
 			SandboxImage string `json:"sandboxImage"`
 			Model        string `json:"model"`
+			PolicyJSON   string `json:"policyJson"`
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in); err != nil {
 			http.Error(w, "invalid queue event JSON: "+err.Error(), http.StatusBadRequest)
@@ -192,6 +203,14 @@ func (d *Daemon) registerDaemonHTTPHandlers(mux *http.ServeMux) {
 			}
 			mode = string(parsedMode)
 		}
+		var policyJSON string
+		if rawPol := strings.TrimSpace(in.PolicyJSON); rawPol != "" {
+			if _, err := policy.UnmarshalSnapshot(rawPol); err != nil {
+				http.Error(w, "invalid policyJson: "+err.Error(), http.StatusBadRequest)
+				return
+			}
+			policyJSON = rawPol
+		}
 		created, err := d.store.EnqueueEvent(r.Context(), QueueEvent{
 			ID:           id,
 			CWD:          in.CWD,
@@ -199,6 +218,7 @@ func (d *Daemon) registerDaemonHTTPHandlers(mux *http.ServeMux) {
 			ExecMode:     mode,
 			SandboxImage: in.SandboxImage,
 			Model:        in.Model,
+			PolicyJSON:   policyJSON,
 		})
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
