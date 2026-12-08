@@ -300,10 +300,12 @@ func (d *Daemon) executeQueueEvent(ctx context.Context, ev QueueEvent) {
 					ActiveAttemptKey: ev.ID,
 				}); uErr != nil {
 					d.recordPersistError(ctx, "scheduler", "UpsertSupervisedRun", ev.SessionID, uErr, map[string]any{"eventId": ev.ID})
+					return
 				}
 			}
 			if _, _, tErr := d.store.TransitionNeedsAttention(ctx, ev.SessionID, verdict.Reason, verdict.Details); tErr != nil {
 				d.recordPersistError(ctx, "scheduler", "TransitionNeedsAttention", ev.SessionID, tErr, map[string]any{"eventId": ev.ID, "reason": verdict.Reason})
+				return
 			}
 			d.store.RecordEvent(ctx, "scheduler", "needs_attention", ev.SessionID, "queued task blocked recovery", verdict.Details, map[string]any{
 				"eventId":         ev.ID,

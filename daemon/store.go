@@ -594,15 +594,18 @@ func (s *Store) UpdateModelMirror(ctx context.Context, sessionID, model, thinkin
 }
 
 // MarkTurnActive updates a supervised run when a turn or retry attempt starts.
+// When baseTurnKey changes to a new turn, attempt_count resets to 0 so prior
+// retries or approvals cannot exhaust the next turn's automatic retry budget.
 func (s *Store) MarkTurnActive(ctx context.Context, sessionID, baseTurnKey, activeAttemptKey string, ephemeralMCP bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE supervised_runs
 		SET state = ?, reason = '', base_turn_key = ?, active_attempt_key = ?,
+		    attempt_count = CASE WHEN base_turn_key <> ? THEN 0 ELSE attempt_count END,
 		    next_retry_at = '', last_error = '', ephemeral_mcp_bound = ?, updated_at = ?
 		WHERE session_id = ?`,
-		RunStateActive, baseTurnKey, activeAttemptKey, boolToInt(ephemeralMCP), formatTS(time.Now()), sessionID,
+		RunStateActive, baseTurnKey, activeAttemptKey, baseTurnKey, boolToInt(ephemeralMCP), formatTS(time.Now()), sessionID,
 	)
 	return err
 }
@@ -715,7 +718,11 @@ func (s *Store) ApproveRun(ctx context.Context, sessionID, action string, intent
 	attemptCount := run.AttemptCount
 	if action == "retry" {
 		nextState = RunStateBackoff
-		attemptCount++
+		// Reset automatic retry budget for the human-approved retry cycle; the
+		// supervisor keys the approved attempt on incident_seq so repeated
+		// approvals always produce fresh idempotent attempt keys without burning
+		// automatic transient-retry attempts.
+		attemptCount = 0
 		nextRetry = now
 	}
 	if _, err := tx.ExecContext(ctx, `
@@ -936,8 +943,12 @@ func (s *Store) ClaimNextQueuedEvent(
 		  AND NOT EXISTS (
 			SELECT 1 FROM event_queue r WHERE r.status = ? AND r.cwd = q.cwd
 		  )
+		  AND NOT EXISTS (
+			SELECT 1 FROM supervised_runs sr
+			WHERE sr.source = 'queue' AND sr.cwd = q.cwd AND sr.state IN (?, ?)
+		  )
 		ORDER BY q.created_at ASC, q.id ASC
-		LIMIT 1`, QueueStatusQueued, QueueStatusRunning)
+		LIMIT 1`, QueueStatusQueued, QueueStatusRunning, RunStateActive, RunStateBackoff)
 	ev, err := scanQueueEvent(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return QueueEvent{}, false, nil

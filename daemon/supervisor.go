@@ -228,7 +228,7 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 	// - backoff (due): attempt in-process retry through registry if idle.
 	if d.registry.HasOpenSession(run.SessionID) {
 		if run.State == RunStateBackoff && run.BaseTurnKey != "" {
-			nextAttemptKey := fmt.Sprintf("%s:retry:%d", run.BaseTurnKey, max(1, run.AttemptCount))
+			nextAttemptKey := nextRetryAttemptKey(run)
 			if mErr := d.store.MarkTurnActive(ctx, run.SessionID, run.BaseTurnKey, nextAttemptKey, run.EphemeralMCPBound); mErr != nil {
 				d.recordPersistError(ctx, "supervisor", "MarkTurnActive", run.SessionID, mErr, map[string]any{"nextAttemptKey": nextAttemptKey})
 			}
@@ -426,7 +426,7 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 			}
 			return
 		}
-		nextAttemptKey := fmt.Sprintf("%s:retry:%d", run.BaseTurnKey, max(1, run.AttemptCount))
+		nextAttemptKey := nextRetryAttemptKey(run)
 		if mErr := d.store.MarkTurnActive(ctx, run.SessionID, run.BaseTurnKey, nextAttemptKey, run.EphemeralMCPBound); mErr != nil {
 			d.recordPersistError(ctx, "supervisor", "MarkTurnActive", run.SessionID, mErr, map[string]any{"nextAttemptKey": nextAttemptKey})
 		}
@@ -464,6 +464,17 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 	// (NEVER misclassify failed/canceled as completed!).
 	closeOwner()
 	d.classifySettledRun(ctx, run, raw)
+}
+
+func nextRetryAttemptKey(run SupervisedRun) string {
+	switch {
+	case run.IncidentSeq > 0 && run.AttemptCount == 0:
+		return fmt.Sprintf("%s:approve:%d", run.BaseTurnKey, run.IncidentSeq)
+	case run.IncidentSeq > 0:
+		return fmt.Sprintf("%s:inc:%d:retry:%d", run.BaseTurnKey, run.IncidentSeq, run.AttemptCount)
+	default:
+		return fmt.Sprintf("%s:retry:%d", run.BaseTurnKey, max(1, run.AttemptCount))
+	}
 }
 
 func hasSubagentDocument(raw durable.RawInspection) bool {

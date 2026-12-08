@@ -179,12 +179,41 @@ func TestMigrateControlDB_WALActiveAndImportPrefsFirstBoot(t *testing.T) {
 	srcDBPath := filepath.Join(srcDir, "control.db")
 	dstDBPath := filepath.Join(dstDir, "memory.db")
 
-	// Seed a realistic Control 2.0 DB in WAL mode with rows in all 8 memory tables.
+	// Seed a realistic legacy Control 2.0 DB in WAL mode with all 10 tables
+	// (including retired watchers/inbox tables to confirm VACUUM INTO preserves them).
 	srcStore, err := openStore(srcDBPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer srcStore.close()
+
+	legacyTablesSQL := `
+CREATE TABLE IF NOT EXISTS watchers (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL DEFAULT '',
+	condition TEXT NOT NULL,
+	kind TEXT NOT NULL,
+	scope TEXT NOT NULL DEFAULT '',
+	once INTEGER NOT NULL DEFAULT 0,
+	cooldown_sec INTEGER NOT NULL DEFAULT 0,
+	enabled INTEGER NOT NULL DEFAULT 1,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS inbox (
+	id TEXT PRIMARY KEY,
+	source TEXT NOT NULL,
+	scope TEXT NOT NULL DEFAULT '',
+	title TEXT NOT NULL,
+	body TEXT NOT NULL,
+	payload_json TEXT NOT NULL DEFAULT '{}',
+	status TEXT NOT NULL DEFAULT 'pending',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);`
+	if _, err := srcStore.db.Exec(legacyTablesSQL); err != nil {
+		t.Fatalf("seed legacy tables DDL: %v", err)
+	}
 
 	// Disable autocheckpoint so newly inserted rows remain live in -wal during VACUUM INTO!
 	if _, err := srcStore.db.Exec(`PRAGMA wal_autocheckpoint = 0`); err != nil {
@@ -196,6 +225,8 @@ func TestMigrateControlDB_WALActiveAndImportPrefsFirstBoot(t *testing.T) {
 		`INSERT INTO anchors (id, revision_id, memory_id, scope, anchor_type, signature, files_json, weight, created_at) VALUES ('a1', 'r1', 'm1', 'global', 'error_symptom', 'wal_busy_sig', '["db.go"]', 1.5, '2026-12-01T00:00:00Z')`,
 		`INSERT INTO anchors_fts (anchor_id, memory_id, scope, signature, files_json) VALUES ('a1', 'm1', 'global', 'wal_busy_sig', '["db.go"]')`,
 		`INSERT INTO watermarks (job_id, key, cursor_ts, cursor_offset, status, updated_at) VALUES ('consolidate', 'explicit', '2026-12-01T00:00:00Z', 0, 'ok', '2026-12-01T00:00:00Z')`,
+		`INSERT INTO watchers (id, name, condition, kind, scope, once, cooldown_sec, enabled, created_at, updated_at) VALUES ('w1', 'legacy', 'done', 'notify', 'global', 0, 60, 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')`,
+		`INSERT INTO inbox (id, source, scope, title, body, payload_json, status, created_at, updated_at) VALUES ('in1', 'control', 'global', 'legacy-inbox', 'body', '{}', 'pending', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')`,
 		`INSERT INTO file_ownership (path, sha256, created_by, created_at, updated_at) VALUES ('/tmp/x.md', 'abc', 'control', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')`,
 		`INSERT INTO hook_windows (session_id, scope, tool_count, error_count, updated_at) VALUES ('sess1', 'global', 7, 1, '2026-12-01T00:00:00Z')`,
 		`INSERT INTO hook_event_cache (session_id, event_kind, event_id, response_json, created_at) VALUES ('sess1', 'post-tool', 'ev1', '{}', '2026-12-01T00:00:00Z')`,
@@ -256,6 +287,12 @@ func TestMigrateControlDB_WALActiveAndImportPrefsFirstBoot(t *testing.T) {
 	var integrity string
 	if err := verifyDB.QueryRow(`PRAGMA integrity_check`).Scan(&integrity); err != nil || integrity != "ok" {
 		t.Fatalf("dest integrity_check=%q err=%v", integrity, err)
+	}
+	for _, legacyTbl := range []string{"watchers", "inbox"} {
+		var legacyCount int
+		if err := verifyDB.QueryRow(`SELECT COUNT(*) FROM ` + legacyTbl).Scan(&legacyCount); err != nil || legacyCount != 1 {
+			t.Fatalf("expected legacy table %s preserved with 1 row, got count=%d err=%v", legacyTbl, legacyCount, err)
+		}
 	}
 	_ = verifyDB.Close()
 

@@ -395,8 +395,88 @@ INSERT INTO outbox_notifications (
 		t.Fatalf("TransitionNeedsAttention: seq=%d transitioned=%v err=%v", seq, transitioned, err)
 	}
 	approved, err := store.ApproveRun(ctx, "s-legacy", "retry", nil)
-	if err != nil || approved.State != daemon.RunStateBackoff {
+	if err != nil || approved.State != daemon.RunStateBackoff || approved.AttemptCount != 0 {
 		t.Fatalf("ApproveRun: %+v err=%v", approved, err)
+	}
+}
+
+// TestApproveRetryBudgetAndSameCWDQueueSerialization verifies:
+//  1. MarkTurnActive resets attempt_count when base_turn_key advances to a new turn.
+//  2. ApproveRun(action="retry") resets automatic retry budget instead of exhausting
+//     subsequent transient retries, while generating fresh incident-scoped keys.
+//  3. ClaimNextQueuedEvent does not claim another task in the same CWD while a
+//     source="queue" supervised run is active or in backoff.
+func TestApproveRetryBudgetAndSameCWDQueueSerialization(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), daemon.DaemonDBFilename)
+	store, err := daemon.OpenStore(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	cwd := filepath.Join(t.TempDir(), "ws")
+	if err := store.UpsertSupervisedRun(ctx, daemon.SupervisedRun{
+		SessionID:        "q-sess-1",
+		SessionDB:        filepath.Join(t.TempDir(), "q-sess-1.sqlite"),
+		CWD:              cwd,
+		Source:           "queue",
+		State:            daemon.RunStateBackoff,
+		BaseTurnKey:      "turn-1",
+		ActiveAttemptKey: "turn-1:retry:2",
+		AttemptCount:     2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Enqueue a second task in the SAME cwd: must be held back while q-sess-1 is backoff.
+	if _, err := store.EnqueueEvent(ctx, daemon.QueueEvent{
+		ID: "ev-next", CWD: cwd, Prompt: "second",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	derive := func(id, dir string) (string, string, string) {
+		return "s-" + id, filepath.Join(dir, id+".sqlite"), filepath.Join(dir, id+"-j")
+	}
+	if _, ok, err := store.ClaimNextQueuedEvent(ctx, derive); err != nil || ok {
+		t.Fatalf("expected same-cwd queued event held back during backoff, got ok=%v err=%v", ok, err)
+	}
+
+	// Transition to needs_attention (retry_exhausted) and approve retry -> attempt_count resets to 0.
+	if _, _, err := store.TransitionNeedsAttention(ctx, "q-sess-1", "retry_exhausted", "503"); err != nil {
+		t.Fatal(err)
+	}
+	approved, err := store.ApproveRun(ctx, "q-sess-1", "retry", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if approved.State != daemon.RunStateBackoff || approved.AttemptCount != 0 {
+		t.Fatalf("expected backoff with reset attempt_count=0 after approve, got %+v", approved)
+	}
+	// Still held back while approved retry is pending backoff.
+	if _, ok, err := store.ClaimNextQueuedEvent(ctx, derive); err != nil || ok {
+		t.Fatalf("expected same-cwd queued event held back during approved retry backoff, got ok=%v err=%v", ok, err)
+	}
+
+	// Transition to completed -> same-cwd queued event can now be claimed.
+	if err := store.TransitionTerminal(ctx, "q-sess-1", daemon.RunStateCompleted, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	claimed, ok, err := store.ClaimNextQueuedEvent(ctx, derive)
+	if err != nil || !ok || claimed.ID != "ev-next" {
+		t.Fatalf("expected ev-next claimed after q-sess-1 completed, got ev=%+v ok=%v err=%v", claimed, ok, err)
+	}
+
+	// MarkTurnActive with a new base_turn_key resets attempt_count to 0.
+	if err := store.TransitionBackoff(ctx, "q-sess-1", "transient_error", "429", 3, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkTurnActive(ctx, "q-sess-1", "turn-2", "turn-2", false); err != nil {
+		t.Fatal(err)
+	}
+	after, ok, err := store.GetSupervisedRun(ctx, "q-sess-1")
+	if err != nil || !ok || after.AttemptCount != 0 {
+		t.Fatalf("expected attempt_count reset to 0 on new base_turn_key, got %+v ok=%v err=%v", after, ok, err)
 	}
 }
 
