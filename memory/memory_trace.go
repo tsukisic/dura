@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-// Trace and Read answer "why does Control believe this?": Trace returns the
+// Trace and Read answer "why does Dura believe this?": Trace returns the
 // whole chain of revisions, the anchors that record what went wrong on the way
 // and the activity summaries from the same window, so a conclusion can be
 // checked against what actually happened on the machine. Read opens one
@@ -132,7 +132,7 @@ func (e *MemoryEngine) Read(target string) (MemoryReadResult, error) {
 	value := strings.TrimSpace(target)
 	if value == "" {
 		// A bare read shows the entries of the day: the file a person is most
-		// likely to want after `Control memory read`.
+		// likely to want after `dura memory read`.
 		value = "today"
 	}
 	if cleaned := filepath.ToSlash(filepath.Clean(strings.TrimPrefix(value, "./"))); cleaned == "topics" || cleaned == memoryTopicsDir {

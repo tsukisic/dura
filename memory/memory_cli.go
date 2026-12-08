@@ -39,7 +39,7 @@ func runSubcommand(
 	}
 	defer access.close()
 
-	flags := flag.NewFlagSet("Control "+group+" "+action, flag.ContinueOnError)
+	flags := flag.NewFlagSet("dura "+group+" "+action, flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	path, req, handled, err := build(action, rest, flags)
 	if err != nil || handled {
@@ -77,7 +77,7 @@ func runMemoryCommand(ctx context.Context, args []string, stdout, stderr io.Writ
 		return runMigrateControlDBCommand(ctx, args[1:], stdout, stderr)
 	}
 	return runSubcommand(ctx, "memory", args, memoryUsage, stdout, stderr, func(action string, rest []string, flags *flag.FlagSet) (string, any, bool, error) {
-		// A leading bare word is the entry text, so `Control memory add "..." --cwd
+		// A leading bare word is the entry text, so `dura memory add "..." --cwd
 		// <dir>` reads the way it is typed. Flags after it still parse: the word is
 		// taken out before the flag set sees it.
 		positionalText := ""
@@ -178,7 +178,7 @@ func runMemoryCommand(ctx context.Context, args []string, stdout, stderr io.Writ
 			return "/memory/read", map[string]string{"target": flagOrFirstArg(target, flags)}, false, nil
 		case "consolidate":
 			flags.Usage = func() {
-				_, _ = fmt.Fprintln(stderr, "usage: Control memory consolidate [--scan-sessions] [--rebuild-summary] [--dry-run] [--scope <scope>]")
+				_, _ = fmt.Fprintln(stderr, "usage: dura memory consolidate [--scan-sessions] [--rebuild-summary] [--dry-run] [--scope <scope>]")
 				_, _ = fmt.Fprintln(stderr)
 				_, _ = fmt.Fprintln(stderr, "执行增量整理：静置会话归档到 summaries/，并更新全局常驻薄核 memory_summary.md、主题卡 core/topics/ 与避坑锚点。")
 				_, _ = fmt.Fprintln(stderr)
@@ -340,7 +340,7 @@ func runMigrateControlDBCommand(ctx context.Context, args []string, stdout, stde
 }
 
 func topicUsage(w io.Writer) {
-	_, _ = fmt.Fprintln(w, "usage: Control memory topic <list|retire|merge|restore> [flags]")
+	_, _ = fmt.Fprintln(w, "usage: dura memory topic <list|retire|merge|restore> [flags]")
 	_, _ = fmt.Fprintln(w)
 	_, _ = fmt.Fprintln(w, "  list     列出所有活跃主题卡与已归档主题卡")
 	_, _ = fmt.Fprintln(w, "  retire   将活跃主题卡移入 core/topics/archive/ 腾出槽位（不删自增真源）")
@@ -360,7 +360,7 @@ func helpRequested(args []string) bool {
 }
 
 func proposalsUsage(w io.Writer) {
-	_, _ = fmt.Fprintln(w, "usage: Control memory proposals <list|read|apply|reject> [-id <id>]")
+	_, _ = fmt.Fprintln(w, "usage: dura memory proposals <list|read|apply|reject> [-id <id>]")
 	_, _ = fmt.Fprintln(w)
 	_, _ = fmt.Fprintln(w, "  list    列出提案，--status pending|applied|rejected|all")
 	_, _ = fmt.Fprintln(w, "  read    查看一个提案的正文")

@@ -142,7 +142,7 @@ func TestStorePragmasAndTransactions(t *testing.T) {
 func TestSafeFSWritesRecordOwnershipAndRefusesForeignDeletes(t *testing.T) {
 	_, files, root := testStore(t)
 	daily := filepath.Join(root, "daily", "2026-11-27.md")
-	if err := files.WriteMarkdown(daily, "# 2026-11-27\n\n- 一条记忆\n", "control"); err != nil {
+	if err := files.WriteMarkdown(daily, "# 2026-11-27\n\n- 一条记忆\n", "dura"); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(daily)
@@ -159,10 +159,10 @@ func TestSafeFSWritesRecordOwnershipAndRefusesForeignDeletes(t *testing.T) {
 		recordedPath != filepath.Join(resolvedDaily, filepath.Base(daily)) {
 		t.Fatalf("recorded path %q, wrote %q (%v)", recordedPath, daily, err)
 	}
-	if sha != hashOf(data) || owner != "control" {
+	if sha != hashOf(data) || owner != "dura" {
 		t.Fatalf("ownership sha=%q owner=%q", sha, owner)
 	}
-	// A file the user edits is no longer the file Control wrote, and the
+	// A file the user edits is no longer the file Dura wrote, and the
 	// refusal says so rather than reporting a missing record.
 	if err := os.WriteFile(daily, []byte("手工修改\n"), 0600); err != nil {
 		t.Fatal(err)
@@ -171,13 +171,13 @@ func TestSafeFSWritesRecordOwnershipAndRefusesForeignDeletes(t *testing.T) {
 		t.Fatalf("edited file: %v", err)
 	}
 	// Rewriting it brings the record back in line with the disk.
-	if err := files.WriteMarkdown(daily, "Control 重写\n", "control"); err != nil {
+	if err := files.WriteMarkdown(daily, "Dura 重写\n", "dura"); err != nil {
 		t.Fatal(err)
 	}
 	if err := files.DeleteFile(daily); err != nil {
 		t.Fatalf("refused to delete its own file: %v", err)
 	}
-	// A file Control never wrote, even empty, is not its to remove…
+	// A file Dura never wrote, even empty, is not its to remove…
 	foreign := filepath.Join(root, "core", "profile.md")
 	if err := os.WriteFile(foreign, []byte("用户手写\n"), 0600); err != nil {
 		t.Fatal(err)
@@ -195,16 +195,66 @@ func TestSafeFSWritesRecordOwnershipAndRefusesForeignDeletes(t *testing.T) {
 	}
 }
 
+func TestSafeFSLegacyControlOwnershipRowRemainsOwned(t *testing.T) {
+	_, files, root := testStore(t)
+	legacyFile := filepath.Join(root, "core", "projects", "legacy.md")
+	if err := os.MkdirAll(filepath.Dir(legacyFile), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	legacyBody := []byte("# legacy projection\n")
+	if err := os.WriteFile(legacyFile, legacyBody, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resolvedPath, err := files.resolve(legacyFile, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := files.store.db.Exec(`INSERT INTO file_ownership (path, sha256, created_by, created_at, updated_at)
+		VALUES (?, ?, 'control', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')`,
+		resolvedPath, hashOf(legacyBody)); err != nil {
+		t.Fatal(err)
+	}
+	sha, owned, err := files.ownedHash(legacyFile)
+	if err != nil || !owned || sha != hashOf(legacyBody) {
+		t.Fatalf("ownedHash for legacy control row: sha=%q owned=%v err=%v", sha, owned, err)
+	}
+	// Dura can cleanly update a legacy control-owned file and later delete it.
+	if err := files.WriteMarkdown(legacyFile, "# updated by dura\n", "dura"); err != nil {
+		t.Fatalf("update legacy control-owned file: %v", err)
+	}
+	if err := files.DeleteFile(legacyFile); err != nil {
+		t.Fatalf("delete updated legacy control-owned file: %v", err)
+	}
+
+	// Direct delete of an unmodified legacy control-owned file also succeeds.
+	legacyDeleteOnly := filepath.Join(root, "core", "projects", "legacy-delete.md")
+	if err := os.WriteFile(legacyDeleteOnly, legacyBody, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resolvedDeleteOnly, err := files.resolve(legacyDeleteOnly, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := files.store.db.Exec(`INSERT INTO file_ownership (path, sha256, created_by, created_at, updated_at)
+		VALUES (?, ?, 'control', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')`,
+		resolvedDeleteOnly, hashOf(legacyBody)); err != nil {
+		t.Fatal(err)
+	}
+	if err := files.DeleteFile(legacyDeleteOnly); err != nil {
+		t.Fatalf("delete unmodified legacy control-owned file: %v", err)
+	}
+}
+
 func TestSafeFSRefusesEscapeByDotDotAndSymlink(t *testing.T) {
 	_, files, root := testStore(t)
 	outside := filepath.Join(filepath.Dir(root), "outside.md")
-	if err := files.WriteMarkdown(filepath.Join(root, "..", filepath.Base(filepath.Dir(root)), "outside.md"), "x", "control"); err == nil {
+	if err := files.WriteMarkdown(filepath.Join(root, "..", filepath.Base(filepath.Dir(root)), "outside.md"), "x", "dura"); err == nil {
 		t.Fatalf("wrote outside the root: %s", outside)
 	}
 	if _, err := os.Stat(outside); !os.IsNotExist(err) {
 		t.Fatal("escape file was created")
 	}
-	if err := files.WriteMarkdown(filepath.Join(root, "daily", "..", "..", "escape.md"), "x", "control"); err == nil {
+	if err := files.WriteMarkdown(filepath.Join(root, "daily", "..", "..", "escape.md"), "x", "dura"); err == nil {
 		t.Fatal("dot-dot escaped the root")
 	}
 	// A symlink inside the root pointing out of it must not be followed.
@@ -212,14 +262,14 @@ func TestSafeFSRefusesEscapeByDotDotAndSymlink(t *testing.T) {
 	if err := os.Symlink(filepath.Dir(root), link); err != nil {
 		t.Fatal(err)
 	}
-	if err := files.WriteMarkdown(filepath.Join(link, "escape.md"), "x", "control"); err == nil {
+	if err := files.WriteMarkdown(filepath.Join(link, "escape.md"), "x", "dura"); err == nil {
 		t.Fatal("symlink escaped the root")
 	}
 	if _, err := os.Stat(filepath.Join(filepath.Dir(root), "escape.md")); !os.IsNotExist(err) {
 		t.Fatal("symlink target was written")
 	}
 	// A blank path is refused rather than resolving to the root itself.
-	if err := files.WriteMarkdown("  ", "x", "control"); err == nil {
+	if err := files.WriteMarkdown("  ", "x", "dura"); err == nil {
 		t.Fatal("blank path accepted")
 	}
 }
@@ -239,7 +289,7 @@ func TestOpenMemoryPathFromRoot(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(root, "data", "memory.db")); err != nil {
 		t.Fatalf("database file: %v", err)
 	}
-	if err := files.WriteMarkdown(filepath.Join(memRoot, "core", "index.md"), "- 索引\n", "control"); err != nil {
+	if err := files.WriteMarkdown(filepath.Join(memRoot, "core", "index.md"), "- 索引\n", "dura"); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -283,7 +333,7 @@ func TestOpenStoreHandlesSpaceInPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(memRoot, "daily", "2026-11-27.md")
-	if err := files.WriteMarkdown(path, "- 记录\n", "control"); err != nil {
+	if err := files.WriteMarkdown(path, "- 记录\n", "dura"); err != nil {
 		t.Fatal(err)
 	}
 	if err := files.DeleteFile(path); err != nil {

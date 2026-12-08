@@ -39,7 +39,7 @@ func parseSummaryScalar(raw string) string {
 }
 
 // formatSummaryMarkdown serializes an activity summary as YAML frontmatter +
-// raw Markdown body so both Control's UI and downstream Agents/humans can read
+// raw Markdown body so both Dura's UI and downstream Agents/humans can read
 // the same file without JSON newline escaping.
 func formatSummaryMarkdown(s Summary) []byte {
 	s.Level = summaryLevel(s)

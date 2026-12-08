@@ -1,4 +1,4 @@
-// Package codingtools provides Pi-style filesystem and shell tools for GoPi agents.
+// Package codingtools provides Pi-style filesystem and shell tools for Dura agents.
 package codingtools
 
 import (
@@ -197,7 +197,7 @@ func requireString(value *string, field string) (string, error) {
 	return *value, nil
 }
 
-// ResolvePath resolves path relative to cwd using GoPi's standard host path rules
+// ResolvePath resolves path relative to cwd using Dura's standard host path rules
 // (stripping leading @, normalizing Unicode spaces, and expanding ~/ home paths).
 func ResolvePath(cwd, path string) string {
 	path = strings.TrimPrefix(path, "@")

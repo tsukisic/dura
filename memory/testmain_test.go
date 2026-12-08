@@ -17,7 +17,7 @@ func (s sliceSummaryReader) ReadSummaries(context.Context) ([]Summary, error) {
 // TestMain isolates all memory package tests away from any real user data
 // directories (~/.agents/memory, ~/Library/Application Support/dura, Control).
 func TestMain(m *testing.M) {
-	tmp, err := os.MkdirTemp("", "gopi-memory-test-*")
+	tmp, err := os.MkdirTemp("", "dura-memory-test-*")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "create temp root: %v\n", err)
 		os.Exit(1)

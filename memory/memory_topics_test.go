@@ -334,7 +334,7 @@ func TestHookSessionContextAdmitsWholeBlocksWithoutMidCardTruncation(t *testing.
 	if len(out) > hookContextBytes {
 		t.Fatalf("hookSessionContext exceeded hookContextBytes: %d > %d", len(out), hookContextBytes)
 	}
-	if !strings.HasSuffix(out, "</control-memory>") {
+	if !strings.HasSuffix(out, "</dura-memory>") {
 		t.Fatalf("hookSessionContext truncated closing tag")
 	}
 	if !strings.Contains(out, "topics/gopi.md") {

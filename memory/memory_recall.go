@@ -39,7 +39,7 @@ const (
 	hookEventKindPreInvocation   = "pre-invocation"
 	hookEventKindRouteTopics     = "route-topics"
 
-	memoryHookNudgeContext = "<control-memory>\n已连续执行较多工具步骤；若当前排查遇到卡点或需要历史上下文，可主动调用 memory_recall 或 memory_trace 检索。\n</control-memory>"
+	memoryHookNudgeContext = "<dura-memory>\n已连续执行较多工具步骤；若当前排查遇到卡点或需要历史上下文，可主动调用 memory_recall 或 memory_trace 检索。\n</dura-memory>"
 )
 
 // anchorTypeWeight is how much a match of each kind is worth. A crawled
@@ -304,7 +304,7 @@ func (e *MemoryEngine) renderHeadFromStore(scope string) (string, error) {
 	for _, rev := range revs {
 		if written == 0 {
 			b.WriteString("# " + scope + "\n\n")
-			b.WriteString("<!-- 由 Control 从活跃修订渲染，可用 memory_trace 溯源 -->\n\n")
+			b.WriteString("<!-- 由 Dura 从活跃修订渲染，可用 memory_trace 溯源 -->\n\n")
 		}
 		if written >= 12 || b.Len() > memoryHeadBytes {
 			break
@@ -1815,12 +1815,12 @@ func hookQuery(in HookCheckInput, state hookWindowState) string {
 // hookContext is what the harness injects: the hints, nothing else.
 func hookContext(hits []MemoryHit) string {
 	var b strings.Builder
-	b.WriteString("<control-memory>\n")
+	b.WriteString("<dura-memory>\n")
 	for _, hit := range hits {
 		b.WriteString(hit.PromptHint)
 		b.WriteString("\n\n")
 	}
-	b.WriteString("以上是 Control 记住的同一处旧坑与现在的做法。请先核对是否确实同一处，再决定是否沿用。\n</control-memory>")
+	b.WriteString("以上是 Dura 记住的同一处旧坑与现在的做法。请先核对是否确实同一处，再决定是否沿用。\n</dura-memory>")
 	return b.String()
 }
 

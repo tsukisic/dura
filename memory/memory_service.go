@@ -274,7 +274,7 @@ func (m *memoryAccess) socketCall(ctx context.Context, path string, body []byte)
 		},
 	}
 	defer transport.CloseIdleConnections()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://control"+path, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://dura"+path, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -283,9 +283,9 @@ func (m *memoryAccess) socketCall(ctx context.Context, path string, body []byte)
 	resp, err := (&http.Client{Transport: transport, Timeout: timeout, CheckRedirect: denyRedirect}).Do(req)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) || os.IsTimeout(err) {
-			return nil, fmt.Errorf("control 请求超时（%s，等待超过 %s）", path, timeout)
+			return nil, fmt.Errorf("dura 请求超时（%s，等待超过 %s）", path, timeout)
 		}
-		return nil, errors.New("control 后台已退出，请重试")
+		return nil, errors.New("dura 后台已退出，请重试")
 	}
 	defer func() { _ = resp.Body.Close() }()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
@@ -295,7 +295,7 @@ func (m *memoryAccess) socketCall(ctx context.Context, path string, body []byte)
 	if resp.StatusCode != http.StatusOK {
 		message := strings.TrimSpace(string(data))
 		if message == "" {
-			message = fmt.Sprintf("Control 返回 HTTP %d", resp.StatusCode)
+			message = fmt.Sprintf("Dura 返回 HTTP %d", resp.StatusCode)
 		}
 		return nil, errors.New(message)
 	}

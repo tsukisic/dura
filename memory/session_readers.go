@@ -23,7 +23,7 @@ import (
 )
 
 // The session readers are the read-only half of the memory补漏: every harness
-// writes its own transcript under its own schema, and Control reads those files
+// writes its own transcript under its own schema, and Dura reads those files
 // as they are, never writes them and never asks the harness for a hook. A file
 // is only ingested once it has been quiet for a while, because a session that
 // is still open keeps appending, and a half-read turn is worse than a late one.
@@ -1543,7 +1543,7 @@ func parseContentBlocks(raw json.RawMessage) (string, []contentBlock) {
 	return "", blocks
 }
 
-// extractMessageContent splits a Pi / GoPi / Claude Code message content union
+// extractMessageContent splits a Pi / Dura / Claude Code message content union
 // into prose, tool names, touched paths and Claude tool_result blocks.
 func extractMessageContent(raw json.RawMessage) parsedContent {
 	text, blocks := parseContentBlocks(raw)

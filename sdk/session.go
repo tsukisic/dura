@@ -1,4 +1,4 @@
-// Package sdk exposes the session operations used by GoPi's clients.
+// Package sdk exposes the session operations used by Dura's clients.
 // Applications can implement the same contract with a different execution engine.
 package sdk
 

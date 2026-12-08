@@ -19,7 +19,7 @@ import (
 
 const (
 	mcpProtocolVersion = "2024-11-05"
-	mcpServerName      = "control-memory"
+	mcpServerName      = "dura-memory"
 	mcpServerVersion   = "2.0.0"
 )
 
@@ -212,7 +212,7 @@ func (s *mcpServer) dispatch(ctx context.Context, request mcpRequest) (any, erro
 				"tools": map[string]any{"listChanged": false},
 			},
 			"serverInfo": map[string]string{"name": mcpServerName, "version": mcpServerVersion},
-			"instructions": "Control 记忆门面。开局用 memory_context，卡住或报错时用 memory_recall，" +
+			"instructions": "Dura 记忆门面。开局用 memory_context，卡住或报错时用 memory_recall，" +
 				"值得长期保留的结论用 memory_add，溯源用 memory_trace。",
 		}, nil
 	case "notifications/initialized", "initialized":

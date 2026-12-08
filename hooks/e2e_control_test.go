@@ -840,7 +840,7 @@ func runSixMemoryHookScenarios(t *testing.T, binPath, dataEnvKey, memEnvKey, dbF
 	})
 }
 
-// TestDualBinaryDuraMemoryE2E builds gopi's own binary (`./cmd/dura`) and runs
+// TestDualBinaryDuraMemoryE2E builds dura's own binary (`./cmd/dura`) and runs
 // ALL 6 hook scenarios plus live `dura mcp` verification. It is 100%
 // self-contained and NEVER skipped.
 func TestDualBinaryDuraMemoryE2E(t *testing.T) {
@@ -874,6 +874,7 @@ func TestDualBinaryDuraMemoryE2E(t *testing.T) {
 		}
 		out := stdout.String()
 		for _, want := range []string{
+			`"dura-memory"`,
 			`"memory_add"`, `"memory_context"`, `"memory_recall"`, `"memory_trace"`,
 			`payloadRef`,
 			"E2E_MCP_FACT",

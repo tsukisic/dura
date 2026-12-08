@@ -307,7 +307,7 @@ func (c *Client) doHandshake(ctx context.Context) (handshakeResult, error) {
 	params := map[string]any{
 		"protocolVersion": c.cfg.ProtocolVersion,
 		"capabilities":    map[string]any{},
-		"clientInfo":      map[string]string{"name": "gopi", "version": "1"},
+		"clientInfo":      map[string]string{"name": "dura", "version": "1"},
 	}
 	initCtx := withHandshakeSession(ctx, c.cfg.ProtocolVersion, "")
 	raw, headers, err := c.rpc(initCtx, "initialize", params, false)

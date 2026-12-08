@@ -594,7 +594,7 @@ func TestContextReturnsProfileHeadAndIndex(t *testing.T) {
 	engine, store, memRoot := testEngine(t)
 	scope := "project:github.com/tsukisic/agents"
 	if err := engine.files.WriteMarkdown(filepath.Join(memRoot, memoryProfileFile),
-		"# 画像\n\n- 用简体中文，称呼 akane\n", "control"); err != nil {
+		"# 画像\n\n- 用简体中文，称呼 akane\n", "dura"); err != nil {
 		t.Fatal(err)
 	}
 	seedMemory(t, store, "m_head", []seedRevision{
@@ -619,7 +619,7 @@ func TestContextReturnsProfileHeadAndIndex(t *testing.T) {
 
 	// A generated core file wins over the assembled one.
 	rel := filepath.Join(memoryProjectDir, memorySlug(scope)+".md")
-	if err := engine.files.WriteMarkdown(filepath.Join(memRoot, rel), "# 生成的项目 Head\n", "control"); err != nil {
+	if err := engine.files.WriteMarkdown(filepath.Join(memRoot, rel), "# 生成的项目 Head\n", "dura"); err != nil {
 		t.Fatal(err)
 	}
 	result, err = engine.Context("", scope)
@@ -630,7 +630,7 @@ func TestContextReturnsProfileHeadAndIndex(t *testing.T) {
 		t.Fatalf("head from file: %+v", result)
 	}
 	// The index file also wins.
-	if err := engine.files.WriteMarkdown(filepath.Join(memRoot, memoryIndexFile), "# 索引\n\n- 手写一行\n", "control"); err != nil {
+	if err := engine.files.WriteMarkdown(filepath.Join(memRoot, memoryIndexFile), "# 索引\n\n- 手写一行\n", "dura"); err != nil {
 		t.Fatal(err)
 	}
 	result, err = engine.Context("", scope)
@@ -681,7 +681,8 @@ func TestHookCheckTriggersAtWindowAndCoolsDownOnErrors(t *testing.T) {
 		t.Fatalf("call 50 hits: %+v", result.Hits)
 	}
 	if !strings.Contains(result.AdditionalContext, "清了 build cache") ||
-		!strings.Contains(result.AdditionalContext, "control-memory") {
+		!strings.Contains(result.AdditionalContext, "<dura-memory>") ||
+		!strings.Contains(result.AdditionalContext, "</dura-memory>") {
 		t.Fatalf("injected context: %q", result.AdditionalContext)
 	}
 
@@ -804,7 +805,7 @@ func mustTime(t *testing.T, value string) time.Time {
 func TestReadOnlyServesWhitelistedMemoryFiles(t *testing.T) {
 	engine, _, memRoot := testEngine(t)
 	engine.now = func() time.Time { return mustTime(t, "2026-11-27T02:45:00Z") }
-	if err := engine.files.WriteMarkdown(filepath.Join(memRoot, memoryProfileFile), "# 画像\n", "control"); err != nil {
+	if err := engine.files.WriteMarkdown(filepath.Join(memRoot, memoryProfileFile), "# 画像\n", "dura"); err != nil {
 		t.Fatal(err)
 	}
 	result, err := engine.AddMemory(context.Background(), MemoryAddInput{Text: "一条记忆", Cwd: memRoot})
@@ -918,7 +919,7 @@ func TestMemoryCLIAddContextRecallTraceAndRead(t *testing.T) {
 		stdout.Reset()
 		stderr.Reset()
 		if err := runMemoryCommand(context.Background(), args, &stdout, &stderr); err != nil {
-			t.Fatalf("Control memory %v: %v (%s)", args, err, stderr.String())
+			t.Fatalf("dura memory %v: %v (%s)", args, err, stderr.String())
 		}
 		return stdout.String()
 	}
@@ -1001,8 +1002,8 @@ func TestMemoryCLIAddContextRecallTraceAndRead(t *testing.T) {
 func TestMemoryAccessUsesTheRunningSocket(t *testing.T) {
 	engine, store, _ := testEngine(t)
 	// A unix socket path is capped near 104 bytes, so this test needs a short
-	// data root; the real one (~/Library/Application Support/Control) is short.
-	short, err := os.MkdirTemp("/tmp", "control-")
+	// data root; the real one (~/Library/Application Support/dura) is short.
+	short, err := os.MkdirTemp("/tmp", "dura-")
 	if err != nil {
 		t.Fatal(err)
 	}

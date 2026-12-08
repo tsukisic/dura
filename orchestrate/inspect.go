@@ -156,7 +156,7 @@ func inspectState(ctx context.Context, state SubagentTreeState, filterID string)
 	return out, nil
 }
 
-// FormatTree renders a human-readable summary of the subagent tree for CLI /agents and `gopi agents`.
+// FormatTree renders a human-readable summary of the subagent tree for CLI /agents and `dura agents`.
 func FormatTree(w io.Writer, agents []AgentInspection) error {
 	if len(agents) == 0 {
 		_, err := fmt.Fprintln(w, "no subagents recorded in this session")
