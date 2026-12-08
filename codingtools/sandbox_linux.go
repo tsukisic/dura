@@ -21,7 +21,7 @@ func NewOSSandboxRunner(policy NormalizedSandboxPolicy) (CommandRunner, error) {
 	bwrapPath, err := exec.LookPath("bwrap")
 	if err != nil {
 		if !policy.AllowFallback {
-			return nil, fmt.Errorf("%w: bwrap not found on PATH: %v", ErrSandboxUnavailable, err)
+			return nil, fmt.Errorf("%w: bwrap not found on PATH: %w", ErrSandboxUnavailable, err)
 		}
 		bwrapPath = ""
 	}
