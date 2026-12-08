@@ -24,7 +24,7 @@ func TestCLIStandardSandboxFlagsAndCrossModeToolFiltering(t *testing.T) {
 	cwd := t.TempDir()
 	home := t.TempDir()
 
-	// 1. Parse --sandbox, --sandbox-backend, --network-access and reject conflict with --exec-mode.
+	// 1. Parse --sandbox, --sandbox-backend, --network-access and reject retired --exec-mode.
 	opts, err := parseOptions([]string{"--sandbox", "workspace-write", "--sandbox-backend", "os", "--network-access"}, io.Discard)
 	if err != nil {
 		t.Fatalf("parseOptions standard flags: %v", err)
@@ -32,8 +32,8 @@ func TestCLIStandardSandboxFlagsAndCrossModeToolFiltering(t *testing.T) {
 	if opts.sandboxMode != "workspace-write" || opts.sandboxBackend != "os" || !opts.networkAccess || !opts.networkAccessExplicit {
 		t.Fatalf("unexpected parsed options: %+v", opts)
 	}
-	if _, err := parseOptions([]string{"--sandbox", "workspace-write", "--exec-mode", "host"}, io.Discard); err == nil {
-		t.Fatal("expected combining --sandbox and --exec-mode to fail")
+	if _, err := parseOptions([]string{"--exec-mode", "host"}, io.Discard); err == nil {
+		t.Fatal("expected retired --exec-mode flag to be rejected")
 	}
 
 	// 2. --tools / --exclude-tools / --no-builtin-tools apply consistently across read-only and workspace-write.
@@ -77,7 +77,7 @@ func TestCLIStandardSandboxFlagsAndCrossModeToolFiltering(t *testing.T) {
 		home:    home,
 		options: wwOpts,
 		stderr:  io.Discard,
-		sandboxRunnerFactory: func(_ execMode, p codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
+		sandboxRunnerFactory: func(_ policy.EffectivePolicy, p codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
 			capturedNet = p.AllowNetwork
 			return &cliTestRunner{kind: "fake-os"}, nil
 		},
@@ -109,7 +109,7 @@ func TestCLIStandardSandboxFlagsAndCrossModeToolFiltering(t *testing.T) {
 		home:    home,
 		options: nbOpts,
 		stderr:  io.Discard,
-		sandboxRunnerFactory: func(_ execMode, _ codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
+		sandboxRunnerFactory: func(_ policy.EffectivePolicy, _ codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
 			return &cliTestRunner{kind: "fake-os"}, nil
 		},
 	}
@@ -239,20 +239,23 @@ func TestCLIACPAdditionalDirectoriesAndModeAliases(t *testing.T) {
 		t.Fatalf("initial CurrentModeID = %+v, want workspace-write", snap.Modes)
 	}
 
-	// SetMode accepts standard modes AND legacy aliases (readonly -> read-only, host -> danger-full-access).
-	snapRO, err := handle.SetMode(ctx, "readonly")
+	// SetMode accepts canonical modes and rejects retired legacy aliases.
+	if _, err := handle.SetMode(ctx, "readonly"); err == nil {
+		t.Fatal("expected retired legacy alias 'readonly' to be rejected by SetMode")
+	}
+	snapRO, err := handle.SetMode(ctx, "read-only")
 	if err != nil {
-		t.Fatalf("SetMode(readonly): %v", err)
+		t.Fatalf("SetMode(read-only): %v", err)
 	}
 	if snapRO.Modes.CurrentModeID != "read-only" {
-		t.Fatalf("CurrentModeID after SetMode(readonly) = %q, want read-only", snapRO.Modes.CurrentModeID)
+		t.Fatalf("CurrentModeID after SetMode(read-only) = %q, want read-only", snapRO.Modes.CurrentModeID)
 	}
-	snapDFA, err := handle.SetMode(ctx, "host")
+	snapDFA, err := handle.SetMode(ctx, "danger-full-access")
 	if err != nil {
-		t.Fatalf("SetMode(host): %v", err)
+		t.Fatalf("SetMode(danger-full-access): %v", err)
 	}
 	if snapDFA.Modes.CurrentModeID != "danger-full-access" {
-		t.Fatalf("CurrentModeID after SetMode(host) = %q, want danger-full-access", snapDFA.Modes.CurrentModeID)
+		t.Fatalf("CurrentModeID after SetMode(danger-full-access) = %q, want danger-full-access", snapDFA.Modes.CurrentModeID)
 	}
 	snapWW, err := handle.SetMode(ctx, "workspace-write")
 	if err != nil {

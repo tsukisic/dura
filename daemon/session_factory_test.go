@@ -20,10 +20,10 @@ func TestBuildToolCatalogTempJournalErrorPropagates(t *testing.T) {
 	t.Setenv("TMPDIR", badTmp)
 
 	factory := daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{
-		Provider:        dirTestProvider{},
-		Model:           "test-model",
-		HomeDir:         t.TempDir(),
-		DefaultExecMode: "danger-full-access",
+		Provider:           dirTestProvider{},
+		Model:              "test-model",
+		HomeDir:            t.TempDir(),
+		DefaultSandboxMode: "danger-full-access",
 	})
 	_, closer, err := factory.BuildToolCatalog(context.Background(), daemon.SessionOpenParams{
 		SessionID:  "s-fp-err",

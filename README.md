@@ -134,7 +134,6 @@ return tui.Run(ctx, sess, os.Stdin, os.Stdout, nil)
 - `durable.Open(path)` 落盘到 SQLite，`durable.OpenMemory()` 创建独立内存库用于测试。
 
 ```sh
-go run ./examples/durable -db /tmp/dura-orders.sqlite
 go test -race -count=1 ./...
 ```
 

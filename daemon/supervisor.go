@@ -482,6 +482,21 @@ func hasSubagentDocument(raw durable.RawInspection) bool {
 	return ok && len(doc.Value) > 0
 }
 
+func applyStoredModeOverride(p policy.EffectivePolicy, storedMode string) (policy.EffectivePolicy, bool) {
+	sm, sb, err := policy.DecodeStoredMode(storedMode)
+	if err != nil {
+		return p, false
+	}
+	p.Version = policy.PolicySnapshotVersion
+	p.SandboxMode = sm
+	if sb != "" {
+		p.SandboxBackend = sb
+	} else if p.SandboxBackend == "" {
+		p.SandboxBackend = policy.BackendOS
+	}
+	return p, true
+}
+
 func decodeRunPolicies(run SupervisedRun) (activePol, pendingPol *policy.EffectivePolicy) {
 	if run.PolicySnapshotVersion <= 0 {
 		return nil, nil
@@ -489,7 +504,7 @@ func decodeRunPolicies(run SupervisedRun) (activePol, pendingPol *policy.Effecti
 	if strings.TrimSpace(run.ActivePolicyJSON) != "" {
 		if p, err := policy.UnmarshalSnapshot(run.ActivePolicyJSON); err == nil {
 			if strings.TrimSpace(run.ActiveExecMode) != "" && p.StoredModeString() != run.ActiveExecMode {
-				if adjusted, adjErr := p.WithModeSwitch(run.ActiveExecMode); adjErr == nil {
+				if adjusted, ok := applyStoredModeOverride(p, run.ActiveExecMode); ok {
 					p = adjusted
 				}
 			}
@@ -500,14 +515,14 @@ func decodeRunPolicies(run SupervisedRun) (activePol, pendingPol *policy.Effecti
 		if strings.TrimSpace(run.PendingPolicyJSON) != "" {
 			if p, err := policy.UnmarshalSnapshot(run.PendingPolicyJSON); err == nil {
 				if p.StoredModeString() != run.PendingExecMode {
-					if adjusted, adjErr := p.WithModeSwitch(run.PendingExecMode); adjErr == nil {
+					if adjusted, ok := applyStoredModeOverride(p, run.PendingExecMode); ok {
 						p = adjusted
 					}
 				}
 				pendingPol = &p
 			}
 		} else if activePol != nil {
-			if adjusted, err := activePol.WithModeSwitch(run.PendingExecMode); err == nil {
+			if adjusted, ok := applyStoredModeOverride(*activePol, run.PendingExecMode); ok {
 				pendingPol = &adjusted
 			}
 		}

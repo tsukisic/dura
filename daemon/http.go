@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/tsukisic/dura/internal/policy"
 )
 
 func (d *Daemon) registerDaemonHTTPHandlers(mux *http.ServeMux) {
@@ -98,7 +100,7 @@ func (d *Daemon) registerDaemonHTTPHandlers(mux *http.ServeMux) {
 		}
 		mode := strings.TrimSpace(in.ExecMode)
 		if mode == "" {
-			mode = "sandbox"
+			mode = string(policy.SandboxWorkspaceWrite)
 		}
 		job, err := d.store.AddScheduledJob(r.Context(), ScheduledJob{
 			ID:           id,
@@ -170,7 +172,7 @@ func (d *Daemon) registerDaemonHTTPHandlers(mux *http.ServeMux) {
 		}
 		mode := strings.TrimSpace(in.ExecMode)
 		if mode == "" {
-			mode = "sandbox"
+			mode = string(policy.SandboxWorkspaceWrite)
 		}
 		created, err := d.store.EnqueueEvent(r.Context(), QueueEvent{
 			ID:           id,

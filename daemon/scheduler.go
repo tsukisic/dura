@@ -15,6 +15,7 @@ import (
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/durablesession"
+	"github.com/tsukisic/dura/internal/policy"
 )
 
 // ParseSchedule validates and computes the next run time strictly after from
@@ -321,7 +322,7 @@ func (d *Daemon) executeQueueEvent(ctx context.Context, ev QueueEvent) {
 
 	execMode := strings.TrimSpace(ev.ExecMode)
 	if execMode == "" {
-		execMode = "sandbox"
+		execMode = string(policy.SandboxWorkspaceWrite)
 	}
 	model := strings.TrimSpace(ev.Model)
 	if model == "" {

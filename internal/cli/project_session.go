@@ -13,6 +13,7 @@ import (
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/codingtools"
 	"github.com/tsukisic/dura/hooks"
+	"github.com/tsukisic/dura/internal/toolruntime"
 	"github.com/tsukisic/dura/mcpclient"
 	"github.com/tsukisic/dura/orchestrate"
 	"github.com/tsukisic/dura/resources"
@@ -113,7 +114,7 @@ type toolHost struct {
 	treeMgr              *orchestrate.TreeManager
 	runtime              *modeRuntime
 	runtimeInitialized   bool
-	sandboxRunnerFactory func(mode execMode, policy codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error)
+	sandboxRunnerFactory toolruntime.SandboxRunnerFunc
 }
 
 func (h *toolHost) close() error {
@@ -189,7 +190,7 @@ func (h *toolHost) installExecution(ctx context.Context, res *resources.Resource
 			return err
 		}
 	}
-	cand, err := h.buildCandidateModeTools(ctx, res, h.runtime.mode)
+	cand, err := h.buildCandidatePolicyTools(ctx, res, *h.runtime.effPolicy)
 	if err != nil {
 		restorePrevMCP()
 		return err

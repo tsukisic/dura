@@ -85,10 +85,10 @@ func TestModeHotSwitchHostContainedJournalReadOnlyAndTrace(t *testing.T) {
 
 	commands := &commandSet{session: s, routes: routes, dir: filepath.Join(home, "sessions"), launchCWD: cwd}
 	opts := options{
-		execMode:  "host",
-		traceFile: tracePath,
-		subagents: true,
-		tools:     "read,write,edit,bash",
+		sandboxMode: "danger-full-access",
+		traceFile:   tracePath,
+		subagents:   true,
+		tools:       "read,write,edit,bash",
 	}
 	host := &toolHost{cwd: cwd, home: home, options: opts, stderr: io.Discard, target: s, commands: commands}
 	defer host.close()
@@ -99,9 +99,9 @@ func TestModeHotSwitchHostContainedJournalReadOnlyAndTrace(t *testing.T) {
 		t.Fatalf("installExecution: %v", err)
 	}
 
-	// Default mode must be host + status badge [host].
-	if got := commands.StatusBadge(); got != "[host]" {
-		t.Fatalf("expected [host] badge, got %q", got)
+	// Configured mode must be danger-full-access + status badge [danger-full-access].
+	if got := commands.StatusBadge(); got != "[danger-full-access]" {
+		t.Fatalf("expected [danger-full-access] badge, got %q", got)
 	}
 	if len(host.runtime.mcpTools) != 2 {
 		t.Fatalf("expected 2 auto-discovered same-origin MCP tools, got %d", len(host.runtime.mcpTools))
@@ -137,10 +137,10 @@ func TestModeHotSwitchHostContainedJournalReadOnlyAndTrace(t *testing.T) {
 		t.Fatalf("host edit did not update file: %q", string(realBytes))
 	}
 
-	// Hot-switch host -> readonly: write/edit/bash and write MCP tool must disappear.
-	out, err := commands.Run(ctx, "mode", "readonly")
-	if err != nil || !strings.Contains(out, "mode=readonly") || commands.StatusBadge() != "[readonly]" {
-		t.Fatalf("/mode readonly: out=%q badge=%q err=%v", out, commands.StatusBadge(), err)
+	// Hot-switch danger-full-access -> read-only: write/edit/bash and write MCP tool must disappear.
+	out, err := commands.Run(ctx, "mode", "read-only")
+	if err != nil || !strings.Contains(out, "mode=read-only") || commands.StatusBadge() != "[read-only]" {
+		t.Fatalf("/mode read-only: out=%q badge=%q err=%v", out, commands.StatusBadge(), err)
 	}
 	roTools, err := host.buildModeTools(ctx, res, routes)
 	if err != nil {
@@ -151,33 +151,35 @@ func TestModeHotSwitchHostContainedJournalReadOnlyAndTrace(t *testing.T) {
 		roSet[tl.Spec().Name] = true
 	}
 	if roSet["bash"] || roSet["write"] || roSet["edit"] || roSet["save_knowledge"] {
-		t.Fatalf("readonly mode leaked write tools: %+v", roSet)
+		t.Fatalf("read-only mode leaked write tools: %+v", roSet)
 	}
 	if !roSet["read"] || !roSet["search_knowledge"] || !roSet["spawn_subagent"] || !roSet["wait_subagents"] || !roSet["inspect_subagent"] || !roSet["cancel_subagent"] || !roSet["send_subagent"] {
-		t.Fatalf("readonly mode missing expected read/subagent tools: %+v", roSet)
+		t.Fatalf("read-only mode missing expected read/subagent tools: %+v", roSet)
 	}
 
-	// Switching to sandbox mode succeeds and updates status badge.
-	out, err = commands.Run(ctx, "mode", "sandbox")
-	if err != nil || !strings.Contains(out, "mode=sandbox") || commands.StatusBadge() != "[sandbox]" {
-		t.Fatalf("/mode sandbox: out=%q badge=%q err=%v", out, commands.StatusBadge(), err)
+	// Switching to workspace-write mode succeeds and updates status badge.
+	out, err = commands.Run(ctx, "mode", "workspace-write")
+	if err != nil || !strings.Contains(out, "mode=workspace-write") || commands.StatusBadge() != "[workspace-write]" {
+		t.Fatalf("/mode workspace-write: out=%q badge=%q err=%v", out, commands.StatusBadge(), err)
 	}
 
-	// Unknown mode must be rejected cleanly.
-	if _, err := commands.Run(ctx, "mode", "nonexistent"); err == nil {
-		t.Fatal("expected /mode nonexistent to fail")
+	// Unknown or retired legacy modes must be rejected cleanly.
+	for _, bad := range []string{"nonexistent", "host", "readonly", "sandbox", "container"} {
+		if _, err := commands.Run(ctx, "mode", bad); err == nil {
+			t.Fatalf("expected /mode %s to fail", bad)
+		}
 	}
 
-	// Switching back to host succeeds cleanly.
-	out, err = commands.Run(ctx, "mode", "host")
-	if err != nil || commands.StatusBadge() != "[host]" {
-		t.Fatalf("/mode host: out=%q badge=%q err=%v", out, commands.StatusBadge(), err)
+	// Switching back to danger-full-access succeeds cleanly.
+	out, err = commands.Run(ctx, "mode", "danger-full-access")
+	if err != nil || commands.StatusBadge() != "[danger-full-access]" {
+		t.Fatalf("/mode danger-full-access: out=%q badge=%q err=%v", out, commands.StatusBadge(), err)
 	}
 
-	// /new readonly starts a clean session directly in readonly mode.
-	out, err = commands.Run(ctx, "new", "readonly")
-	if err != nil || commands.StatusBadge() != "[readonly]" {
-		t.Fatalf("/new readonly: out=%q badge=%q err=%v", out, commands.StatusBadge(), err)
+	// /new read-only starts a clean session directly in read-only mode.
+	out, err = commands.Run(ctx, "new", "read-only")
+	if err != nil || commands.StatusBadge() != "[read-only]" {
+		t.Fatalf("/new read-only: out=%q badge=%q err=%v", out, commands.StatusBadge(), err)
 	}
 
 	// /trace reads trace events cleanly.

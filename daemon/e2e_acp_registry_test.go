@@ -62,10 +62,10 @@ func TestE2E5_DualClientPreMutationSingleDriverAndEOF(t *testing.T) {
 	}}
 
 	factory := daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{
-		Provider:        prov,
-		Model:           "test-model",
-		DefaultExecMode: "host",
-		AutoRetry:       false,
+		Provider:           prov,
+		Model:              "test-model",
+		DefaultSandboxMode: "danger-full-access",
+		AutoRetry:          false,
 	})
 	d, err := daemon.Start(ctx, daemon.Config{
 		DataDir:            dataDir,
@@ -246,7 +246,7 @@ func TestE2E5_SoleConnectionActiveSessionDeleteViaCloseRetainingOwnership(t *tes
 		HomeDir:            filepath.Join(root, "home"),
 		DefaultCWD:         workDir,
 		Model:              "test-model",
-		SessionFactory:     daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{Provider: prov, Model: "test-model", DefaultExecMode: "host"}),
+		SessionFactory:     daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{Provider: prov, Model: "test-model", DefaultSandboxMode: "danger-full-access"}),
 		DisableMemoryLoops: true,
 		TickInterval:       25 * time.Millisecond,
 	})
@@ -313,7 +313,7 @@ func TestE2E5_StandaloneLockedDeleteRefusedAndConcurrentDeleteLoadNoEmptyDB(t *t
 		HomeDir:            filepath.Join(root, "home"),
 		DefaultCWD:         workDir,
 		Model:              "test-model",
-		SessionFactory:     daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{Provider: prov, Model: "test-model", DefaultExecMode: "host"}),
+		SessionFactory:     daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{Provider: prov, Model: "test-model", DefaultSandboxMode: "danger-full-access"}),
 		DisableMemoryLoops: true,
 		TickInterval:       25 * time.Millisecond,
 	})

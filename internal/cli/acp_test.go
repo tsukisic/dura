@@ -205,10 +205,10 @@ func TestACPCommandEndToEndDurableSession(t *testing.T) {
 		}
 	}
 
-	// session/set_config_option mode -> readonly (alias for read-only)
+	// session/set_config_option mode -> read-only
 	send(map[string]any{
 		"jsonrpc": "2.0", "id": 3, "method": "session/set_config_option",
-		"params": map[string]any{"sessionId": sessionID, "configId": "mode", "value": "readonly"},
+		"params": map[string]any{"sessionId": sessionID, "configId": "mode", "value": "read-only"},
 	})
 	for {
 		f := readFrame()

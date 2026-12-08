@@ -72,7 +72,7 @@ func TestSessionDirectoryNormalizationAndRegistryLookup(t *testing.T) {
 		HomeDir:            home,
 		DefaultCWD:         dirA,
 		Model:              "test-model",
-		SessionFactory:     daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{Provider: dirTestProvider{}, Model: "test-model", DefaultExecMode: "host"}),
+		SessionFactory:     daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{Provider: dirTestProvider{}, Model: "test-model", DefaultSandboxMode: "danger-full-access"}),
 		DisableMemoryLoops: true,
 		TickInterval:       25 * time.Millisecond,
 	})
@@ -132,7 +132,7 @@ func TestSessionDirectoryNormalizationAndRegistryLookup(t *testing.T) {
 		SessionDir:         flatDir,
 		DefaultCWD:         dirA,
 		Model:              "test-model",
-		SessionFactory:     daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{Provider: dirTestProvider{}, Model: "test-model", DefaultExecMode: "host"}),
+		SessionFactory:     daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{Provider: dirTestProvider{}, Model: "test-model", DefaultSandboxMode: "danger-full-access"}),
 		DisableMemoryLoops: true,
 		TickInterval:       25 * time.Millisecond,
 	})
@@ -171,7 +171,7 @@ func TestDeleteSessionRemovesEmptyBucketDirAndPreservesNonEmptyDir(t *testing.T)
 		HomeDir:            home,
 		DefaultCWD:         workSingle,
 		Model:              "test-model",
-		SessionFactory:     daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{Provider: dirTestProvider{}, Model: "test-model", DefaultExecMode: "host"}),
+		SessionFactory:     daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{Provider: dirTestProvider{}, Model: "test-model", DefaultSandboxMode: "danger-full-access"}),
 		DisableMemoryLoops: true,
 		TickInterval:       25 * time.Millisecond,
 	})
@@ -244,7 +244,7 @@ func TestDeleteSessionRemovesEmptyBucketDirAndPreservesNonEmptyDir(t *testing.T)
 		SessionDir:         flatDir,
 		DefaultCWD:         workSingle,
 		Model:              "test-model",
-		SessionFactory:     daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{Provider: dirTestProvider{}, Model: "test-model", DefaultExecMode: "host"}),
+		SessionFactory:     daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{Provider: dirTestProvider{}, Model: "test-model", DefaultSandboxMode: "danger-full-access"}),
 		DisableMemoryLoops: true,
 		TickInterval:       25 * time.Millisecond,
 	})
@@ -282,7 +282,7 @@ func TestDeleteSessionDirSafetyAndConcurrentCreateDelete(t *testing.T) {
 		HomeDir:            home,
 		DefaultCWD:         work,
 		Model:              "test-model",
-		SessionFactory:     daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{Provider: dirTestProvider{}, Model: "test-model", DefaultExecMode: "host"}),
+		SessionFactory:     daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{Provider: dirTestProvider{}, Model: "test-model", DefaultSandboxMode: "danger-full-access"}),
 		DisableMemoryLoops: true,
 		TickInterval:       25 * time.Millisecond,
 	})

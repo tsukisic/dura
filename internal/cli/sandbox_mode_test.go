@@ -18,6 +18,7 @@ import (
 	"github.com/tsukisic/dura/codingtools"
 	"github.com/tsukisic/dura/daemon"
 	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/internal/policy"
 	"github.com/tsukisic/dura/provider"
 	"github.com/tsukisic/dura/resources"
 	"github.com/tsukisic/dura/sdk"
@@ -47,49 +48,45 @@ func (p blockingTestProvider) Stream(ctx context.Context, req agent.Request, _ f
 	return p.fn(ctx, req)
 }
 
-func TestExecModeFlagsSettingsAndACPFourModes(t *testing.T) {
-	// parseExecMode("") stays host; all 4 modes accepted.
-	m, err := parseExecMode("")
-	if err != nil || m != execModeHost {
-		t.Fatalf("parseExecMode(\"\") = %q, %v; want host", m, err)
-	}
+func TestSandboxModeFlagsSettingsAndACPModes(t *testing.T) {
 	for _, tc := range []struct {
 		raw  string
-		want execMode
+		want policy.SandboxMode
 	}{
-		{"host", execModeHost},
-		{"readonly", execModeReadOnly},
-		{"sandbox", execModeSandbox},
-		{"container", execModeContainer},
+		{"workspace-write", policy.SandboxWorkspaceWrite},
+		{"read-only", policy.SandboxReadOnly},
+		{"danger-full-access", policy.SandboxDangerFullAccess},
 	} {
-		got, err := parseExecMode(tc.raw)
+		got, err := policy.ParseSandboxMode(tc.raw)
 		if err != nil || got != tc.want {
-			t.Fatalf("parseExecMode(%q) = %q, %v; want %q", tc.raw, got, err, tc.want)
+			t.Fatalf("ParseSandboxMode(%q) = %q, %v; want %q", tc.raw, got, err, tc.want)
 		}
-		if !isExecModeArg(tc.raw) {
-			t.Fatalf("isExecModeArg(%q) = false, want true", tc.raw)
+		if !isSandboxModeArg(tc.raw) {
+			t.Fatalf("isSandboxModeArg(%q) = false, want true", tc.raw)
+		}
+	}
+	for _, retired := range []string{"host", "readonly", "ro", "sandbox", "container"} {
+		if isSandboxModeArg(retired) {
+			t.Fatalf("isSandboxModeArg(%q) = true, want false for retired legacy alias", retired)
 		}
 	}
 
-	// CLI flags --exec-mode and --sandbox-image parse cleanly without touching --mode.
-	opts, err := parseOptions([]string{"--mode", "text", "--exec-mode", "container", "--sandbox-image", "golang:1.27"}, io.Discard)
+	// CLI flags --sandbox, --sandbox-backend, and --sandbox-image parse cleanly without touching --mode.
+	opts, err := parseOptions([]string{"--mode", "text", "--sandbox", "workspace-write", "--sandbox-backend", "docker", "--sandbox-image", "golang:1.27"}, io.Discard)
 	if err != nil {
 		t.Fatalf("parseOptions: %v", err)
 	}
-	if opts.mode != "text" || opts.execMode != "container" || opts.sandboxImage != "golang:1.27" {
-		t.Fatalf("unexpected opts: mode=%q execMode=%q sandboxImage=%q", opts.mode, opts.execMode, opts.sandboxImage)
+	if opts.mode != "text" || opts.sandboxMode != "workspace-write" || opts.sandboxBackend != "docker" || opts.sandboxImage != "golang:1.27" {
+		t.Fatalf("unexpected opts: mode=%q sandboxMode=%q sandboxBackend=%q sandboxImage=%q", opts.mode, opts.sandboxMode, opts.sandboxBackend, opts.sandboxImage)
 	}
 
-	// settings.json execMode and sandboxImage resolution.
+	// settings.json sandboxMode and sandboxImage resolution.
 	res := &resources.Resources{
 		CWD: t.TempDir(),
 		Settings: map[string]json.RawMessage{
-			"execMode":     json.RawMessage(`"sandbox"`),
+			"sandboxMode":  json.RawMessage(`"workspace-write"`),
 			"sandboxImage": json.RawMessage(`"alpine:3.21"`),
 		},
-	}
-	if got, err := resolveExecMode("", res); err != nil || got != execModeSandbox {
-		t.Fatalf("resolveExecMode from settings = %q, %v", got, err)
 	}
 	if got := resolveSetting("", res, "sandboxImage"); got != "alpine:3.21" {
 		t.Fatalf("sandboxImage from settings = %q, want alpine:3.21", got)
@@ -229,31 +226,32 @@ func TestSwitchExecModeTurnAdmissionMutexActiveParkedCandidateFailAndIdle(t *tes
 	defer ws.Close()
 
 	sandboxRunner := &cliTestRunner{kind: "sbx-1"}
-	containerRunner := &cliTestRunner{kind: "ctr-1"}
+	candidate1 := &cliTestRunner{kind: "sbx-cand-1"}
 	var failCandidate atomic.Bool
+	var runnerCalls atomic.Int32
 
 	commands := &commandSet{session: ws, routes: routes, dir: filepath.Dir(dbPath), launchCWD: canonCWD}
 	host := &toolHost{
 		cwd:      canonCWD,
 		home:     home,
-		options:  options{offline: true, execMode: "sandbox", sandboxImage: "alpine:3"},
+		options:  options{offline: true, sandboxMode: "workspace-write", sandboxImage: "alpine:3"},
 		stderr:   io.Discard,
 		target:   ws,
 		commands: commands,
-		sandboxRunnerFactory: func(mode execMode, policy codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
+		sandboxRunnerFactory: func(_ policy.EffectivePolicy, sbPolicy codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
 			// Verify session storage DB is in ProtectedPaths!
 			canonDB, _ := filepath.EvalSymlinks(filepath.Dir(dbPath))
 			wantDB := filepath.Join(canonDB, filepath.Base(dbPath))
-			if !slices.Contains(policy.ProtectedPaths, wantDB) {
-				t.Errorf("ProtectedPaths missing session DB %q: %v", wantDB, policy.ProtectedPaths)
+			if !slices.Contains(sbPolicy.ProtectedPaths, wantDB) {
+				t.Errorf("ProtectedPaths missing session DB %q: %v", wantDB, sbPolicy.ProtectedPaths)
 			}
 			if failCandidate.Load() {
 				return nil, errors.New("candidate image unavailable")
 			}
-			if mode == execModeContainer {
-				return containerRunner, nil
+			if runnerCalls.Add(1) == 1 {
+				return sandboxRunner, nil
 			}
-			return sandboxRunner, nil
+			return candidate1, nil
 		},
 	}
 	defer host.close()
@@ -262,8 +260,8 @@ func TestSwitchExecModeTurnAdmissionMutexActiveParkedCandidateFailAndIdle(t *tes
 	if err := host.installExecution(ctx, res, routes, trustAllowed, "", nil); err != nil {
 		t.Fatalf("installExecution: %v", err)
 	}
-	if host.currentMode() != execModeSandbox {
-		t.Fatalf("initial mode = %q, want sandbox", host.currentMode())
+	if host.currentSandboxMode() != policy.SandboxWorkspaceWrite {
+		t.Fatalf("initial mode = %q, want workspace-write", host.currentSandboxMode())
 	}
 
 	// Re-install our custom provider + parkTool on ws for deterministic turn control,
@@ -272,13 +270,13 @@ func TestSwitchExecModeTurnAdmissionMutexActiveParkedCandidateFailAndIdle(t *tes
 		t.Fatal(err)
 	}
 
-	// 1. Candidate build failure has ZERO side effects (old runner NOT closed, mode stays sandbox).
+	// 1. Candidate build failure has ZERO side effects (old runner NOT closed, mode stays workspace-write).
 	failCandidate.Store(true)
-	if _, err := host.switchExecMode(ctx, execModeContainer); err == nil {
+	if _, err := host.switchPolicyMode(ctx, string(policy.SandboxWorkspaceWrite)); err == nil {
 		t.Fatal("expected candidate build failure to return error")
 	}
-	if host.currentMode() != execModeSandbox {
-		t.Fatalf("mode changed after candidate failure: %q", host.currentMode())
+	if host.currentSandboxMode() != policy.SandboxWorkspaceWrite {
+		t.Fatalf("mode changed after candidate failure: %q", host.currentSandboxMode())
 	}
 	if sandboxRunner.closed.Load() != 0 {
 		t.Fatalf("old sandbox runner was closed on candidate failure!")
@@ -288,7 +286,7 @@ func TestSwitchExecModeTurnAdmissionMutexActiveParkedCandidateFailAndIdle(t *tes
 	}
 	failCandidate.Store(false)
 
-	// 2. Active turn running: switchExecMode MUST reject immediately without blocking on drained!
+	// 2. Active turn running: switchPolicyMode MUST reject immediately without blocking on drained!
 	turnDone := make(chan error, 1)
 	go func() {
 		turnDone <- ws.Prompt(ctx, "blocking turn")
@@ -296,19 +294,19 @@ func TestSwitchExecModeTurnAdmissionMutexActiveParkedCandidateFailAndIdle(t *tes
 	<-inFlightCh
 
 	start := time.Now()
-	_, activeErr := host.switchExecMode(ctx, execModeContainer)
+	_, activeErr := host.switchPolicyMode(ctx, string(policy.SandboxWorkspaceWrite))
 	elapsed := time.Since(start)
 	if !errors.Is(activeErr, sdk.ErrBusy) {
-		t.Fatalf("active turn switchExecMode = %v, want sdk.ErrBusy", activeErr)
+		t.Fatalf("active turn switchPolicyMode = %v, want sdk.ErrBusy", activeErr)
 	}
 	if elapsed > 1*time.Second {
-		t.Fatalf("switchExecMode blocked during active turn (%v), must reject immediately!", elapsed)
+		t.Fatalf("switchPolicyMode blocked during active turn (%v), must reject immediately!", elapsed)
 	}
-	if host.currentMode() != execModeSandbox || sandboxRunner.closed.Load() != 0 {
-		t.Fatalf("active turn rejection mutated runtime: mode=%q closed=%d", host.currentMode(), sandboxRunner.closed.Load())
+	if host.currentSandboxMode() != policy.SandboxWorkspaceWrite || sandboxRunner.closed.Load() != 0 {
+		t.Fatalf("active turn rejection mutated runtime: mode=%q closed=%d", host.currentSandboxMode(), sandboxRunner.closed.Load())
 	}
-	if containerRunner.closed.Load() != 1 {
-		t.Fatalf("rejected candidate containerRunner was not cleaned up: closed=%d", containerRunner.closed.Load())
+	if candidate1.closed.Load() != 1 {
+		t.Fatalf("rejected candidate runner was not cleaned up: closed=%d", candidate1.closed.Load())
 	}
 
 	close(releaseTurnCh)
@@ -316,23 +314,23 @@ func TestSwitchExecModeTurnAdmissionMutexActiveParkedCandidateFailAndIdle(t *tes
 		t.Fatalf("active turn finished with err: %v", err)
 	}
 
-	// 3. Parked turn: start turn 2 which parks on park_me -> switchExecMode MUST reject immediately!
+	// 3. Parked turn: start turn 2 which parks on park_me -> switchPolicyMode MUST reject immediately!
 	parkErr := ws.Prompt(ctx, "park turn")
 	if !errors.Is(parkErr, durabletool.ErrSessionParked) {
 		t.Fatalf("expected ErrSessionParked, got %v", parkErr)
 	}
-	candidate2 := &cliTestRunner{kind: "ctr-2"}
-	host.sandboxRunnerFactory = func(mode execMode, _ codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
+	candidate2 := &cliTestRunner{kind: "sbx-cand-2"}
+	host.sandboxRunnerFactory = func(_ policy.EffectivePolicy, _ codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
 		return candidate2, nil
 	}
 	start = time.Now()
-	_, parkedSwitchErr := host.switchExecMode(ctx, execModeContainer)
+	_, parkedSwitchErr := host.switchPolicyMode(ctx, string(policy.SandboxWorkspaceWrite))
 	elapsed = time.Since(start)
 	if !errors.Is(parkedSwitchErr, sdk.ErrBusy) {
-		t.Fatalf("parked turn switchExecMode = %v, want sdk.ErrBusy", parkedSwitchErr)
+		t.Fatalf("parked turn switchPolicyMode = %v, want sdk.ErrBusy", parkedSwitchErr)
 	}
 	if elapsed > 1*time.Second {
-		t.Fatalf("switchExecMode blocked on parked generation (%v), must reject immediately!", elapsed)
+		t.Fatalf("switchPolicyMode blocked on parked generation (%v), must reject immediately!", elapsed)
 	}
 	if candidate2.closed.Load() != 1 {
 		t.Fatalf("rejected parked-turn candidate was not cleaned up: closed=%d", candidate2.closed.Load())
@@ -347,20 +345,28 @@ func TestSwitchExecModeTurnAdmissionMutexActiveParkedCandidateFailAndIdle(t *tes
 		t.Fatalf("AbortPending: %v", err)
 	}
 
-	// 4. Idle switch sandbox -> container succeeds and closes old sandboxRunner cleanly!
-	candidate3 := &cliTestRunner{kind: "ctr-3"}
-	host.sandboxRunnerFactory = func(mode execMode, _ codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
-		return candidate3, nil
+	// 4. Idle switch workspace-write -> read-only closes old sandboxRunner cleanly, then -> workspace-write activates candidate3!
+	out, err := host.switchPolicyMode(ctx, string(policy.SandboxReadOnly))
+	if err != nil || out != "mode=read-only" {
+		t.Fatalf("idle switchPolicyMode(read-only) = %q, %v", out, err)
 	}
-	out, err := host.switchExecMode(ctx, execModeContainer)
-	if err != nil || out != "mode=container" {
-		t.Fatalf("idle switchExecMode(container) = %q, %v", out, err)
-	}
-	if host.currentMode() != execModeContainer {
-		t.Fatalf("mode = %q, want container", host.currentMode())
+	if host.currentSandboxMode() != policy.SandboxReadOnly {
+		t.Fatalf("mode = %q, want read-only", host.currentSandboxMode())
 	}
 	if sandboxRunner.closed.Load() != 1 {
 		t.Fatalf("old sandboxRunner was not closed on idle mode switch: closed=%d", sandboxRunner.closed.Load())
+	}
+
+	candidate3 := &cliTestRunner{kind: "sbx-cand-3"}
+	host.sandboxRunnerFactory = func(_ policy.EffectivePolicy, _ codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
+		return candidate3, nil
+	}
+	out, err = host.switchPolicyMode(ctx, string(policy.SandboxWorkspaceWrite))
+	if err != nil || out != "mode=workspace-write" {
+		t.Fatalf("idle switchPolicyMode(workspace-write) = %q, %v", out, err)
+	}
+	if host.currentSandboxMode() != policy.SandboxWorkspaceWrite {
+		t.Fatalf("mode = %q, want workspace-write", host.currentSandboxMode())
 	}
 	if candidate3.closed.Load() != 0 {
 		t.Fatalf("active candidate3 should stay open: closed=%d", candidate3.closed.Load())

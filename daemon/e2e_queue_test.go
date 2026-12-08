@@ -318,7 +318,7 @@ func TestE2E4_SameCWDSerializedAndDefaultSandboxMode(t *testing.T) {
 	}
 	defer d.Close()
 
-	// Enqueue 2 events for the SAME cwd WITHOUT setting ExecMode -> must default to "sandbox"!
+	// Enqueue 2 events for the SAME cwd WITHOUT setting ExecMode -> must default to "workspace-write"!
 	for _, id := range []string{"ev-ser-1", "ev-ser-2"} {
 		if _, err := d.Store().EnqueueEvent(ctx, daemon.QueueEvent{
 			ID: id, CWD: workDir, Prompt: "work " + id,
@@ -338,12 +338,12 @@ func TestE2E4_SameCWDSerializedAndDefaultSandboxMode(t *testing.T) {
 	}
 	for _, id := range []string{"ev-ser-1", "ev-ser-2"} {
 		ev, _, _ := d.Store().GetQueueEvent(ctx, id)
-		if ev.ExecMode != "sandbox" {
-			t.Fatalf("event %s exec_mode = %q, want default 'sandbox'", id, ev.ExecMode)
+		if ev.ExecMode != "workspace-write" {
+			t.Fatalf("event %s exec_mode = %q, want default 'workspace-write'", id, ev.ExecMode)
 		}
 		run, ok, _ := d.Store().GetSupervisedRun(ctx, ev.SessionID)
-		if !ok || run.ActiveExecMode != "sandbox" {
-			t.Fatalf("supervised_run for %s active_exec_mode = %q (ok=%v), want 'sandbox'", id, run.ActiveExecMode, ok)
+		if !ok || run.ActiveExecMode != "workspace-write" {
+			t.Fatalf("supervised_run for %s active_exec_mode = %q (ok=%v), want 'workspace-write'", id, run.ActiveExecMode, ok)
 		}
 	}
 }
