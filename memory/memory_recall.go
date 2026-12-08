@@ -219,7 +219,7 @@ func (e *MemoryEngine) readCoreFile(rel string, limit int) string {
 func (e *MemoryEngine) projectHead(scope string) (head, source, id string, err error) {
 	if scope != memoryGlobalScope && scope != "" {
 		rel := filepath.Join(memoryProjectDir, memorySlug(scope)+".md")
-		if content := e.readCoreFile(rel, memoryHeadBytes); content != "" {
+		if content := e.readCoreFileHead(rel, memoryHeadBytes); content != "" {
 			return content, "file", memorySlug(scope), nil
 		}
 	}
@@ -230,7 +230,63 @@ func (e *MemoryEngine) projectHead(scope string) (head, source, id string, err e
 	if head == "" {
 		return "", "empty", "", nil
 	}
-	return head, "db", "", nil
+	return truncateMarkdownByHeading(head, memoryHeadBytes), "db", "", nil
+}
+
+func (e *MemoryEngine) readCoreFileHead(rel string, limit int) string {
+	path := filepath.Join(e.root, rel)
+	if e.files != nil {
+		resolved, err := e.files.resolve(path, false)
+		if err != nil {
+			return ""
+		}
+		path = resolved
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return truncateMarkdownByHeading(strings.TrimSpace(string(data)), limit)
+}
+
+// truncateMarkdownByHeading trims a Markdown document at "## " entry boundaries
+// so truncation never leaves an orphaned heading without its body.
+func truncateMarkdownByHeading(text string, limit int) string {
+	text = strings.TrimSpace(text)
+	if limit <= 0 || len(text) <= limit {
+		return text
+	}
+	lines := strings.Split(text, "\n")
+	var chunks []string
+	var cur []string
+	for _, line := range lines {
+		if strings.HasPrefix(line, "## ") && len(cur) > 0 {
+			chunks = append(chunks, strings.Join(cur, "\n"))
+			cur = []string{line}
+			continue
+		}
+		cur = append(cur, line)
+	}
+	if len(cur) > 0 {
+		chunks = append(chunks, strings.Join(cur, "\n"))
+	}
+	var b strings.Builder
+	for _, chunk := range chunks {
+		chunk = strings.TrimRight(chunk, "\n")
+		sep := ""
+		if b.Len() > 0 {
+			sep = "\n\n"
+		}
+		if b.Len()+len(sep)+len(chunk) > limit {
+			break
+		}
+		b.WriteString(sep)
+		b.WriteString(chunk)
+	}
+	if b.Len() > 0 {
+		return strings.TrimSpace(b.String())
+	}
+	return truncateBytes(text, limit)
 }
 
 // renderHeadFromStore renders the scoped head of one scope: the newest active
@@ -310,35 +366,91 @@ func (e *MemoryEngine) Recall(ctx context.Context, in MemoryRecallInput) (Memory
 	}
 	result := MemoryRecallResult{Scope: scope.Scope, Mode: mode, Hits: []MemoryHit{}}
 
-	resolved, rawCount, err := e.resolveRecallCandidates(scope.Scope, in, mode, limit, allowCrossScopeFollow)
-	if err != nil {
-		return MemoryRecallResult{}, err
-	}
-	result.Candidates = len(resolved)
-	if len(resolved) == 0 {
-		result.Candidates = rawCount
-	}
-	resolved = e.applyRecallJev(ctx, in, resolved, &result)
-	appendUniqueHits(&result.Hits, resolved, limit)
-
-	// In "all" mode, break down the cwd wall: also search every active revision
-	// across all scopes and every Stage 1 session summary file so personal,
-	// infra, life, and cross-project memories are always reachable.
-	if mode == "all" && len(result.Hits) < limit {
-		extra, err := e.searchCrossDomainMemory(scope.Scope, in.Query, in.Files, limit-len(result.Hits))
+	if mode == "anchor" {
+		resolved, rawCount, err := e.resolveRecallCandidates(scope.Scope, in, mode, limit, allowCrossScopeFollow)
 		if err != nil {
 			return MemoryRecallResult{}, err
 		}
-		for _, hit := range extra {
-			if slices.ContainsFunc(result.Hits, func(h MemoryHit) bool { return h.MemoryID == hit.MemoryID }) {
-				continue
-			}
-			result.Hits = append(result.Hits, hit)
-			if len(result.Hits) >= limit {
-				break
-			}
+		result.Candidates = len(resolved)
+		if len(resolved) == 0 {
+			result.Candidates = rawCount
 		}
+		resolved = e.applyRecallJev(ctx, in, resolved, &result)
+		appendUniqueHits(&result.Hits, resolved, limit)
+		return result, nil
 	}
+
+	// In "all" mode, break down the cwd wall and unify scoring across anchors,
+	// active revisions (decisions/facts/pitfalls), topic cards, and recent
+	// Stage 1 summaries so weak single-term cwd anchors never crowd out exact
+	// multi-term decisions or core topic cards.
+	anchorLimit := max(limit*3, 15)
+	resolved, rawCount, err := e.resolveRecallCandidates(scope.Scope, in, mode, anchorLimit, allowCrossScopeFollow)
+	if err != nil {
+		return MemoryRecallResult{}, err
+	}
+	resolved = e.applyRecallJev(ctx, in, resolved, &result)
+
+	terms := extractRecallTerms(in.Query, in.Files)
+	files := memoryFiles(in.Files)
+	crossLimit := max(limit*3, 15)
+	extra, err := e.searchCrossDomainMemory(scope.Scope, in.Query, in.Files, crossLimit)
+	if err != nil {
+		return MemoryRecallResult{}, err
+	}
+
+	mergedByID := make(map[string]MemoryHit, len(resolved)+len(extra))
+	addMerged := func(hit MemoryHit) {
+		if existing, ok := mergedByID[hit.MemoryID]; ok {
+			if hit.Score > existing.Score {
+				if hit.MatchedAnchor.ID == "" && existing.MatchedAnchor.ID != "" {
+					hit.MatchedAnchor = existing.MatchedAnchor
+				}
+				if hit.MatchedRevisionID == "" && existing.MatchedRevisionID != "" {
+					hit.MatchedRevisionID = existing.MatchedRevisionID
+				}
+				mergedByID[hit.MemoryID] = hit
+			} else {
+				if existing.MatchedAnchor.ID == "" && hit.MatchedAnchor.ID != "" {
+					existing.MatchedAnchor = hit.MatchedAnchor
+				}
+				if existing.MatchedRevisionID == "" && hit.MatchedRevisionID != "" {
+					existing.MatchedRevisionID = hit.MatchedRevisionID
+				}
+				mergedByID[hit.MemoryID] = existing
+			}
+			return
+		}
+		mergedByID[hit.MemoryID] = hit
+	}
+
+	for _, item := range resolved {
+		hit := item.hit
+		hit.Score = roundScore(scoreAllModeAnchorHit(item.candidate, hit, scope.Scope, files, terms, result.JevUsed))
+		addMerged(hit)
+	}
+	for _, hit := range extra {
+		addMerged(hit)
+	}
+
+	merged := make([]MemoryHit, 0, len(mergedByID))
+	for _, hit := range mergedByID {
+		merged = append(merged, hit)
+	}
+	sort.SliceStable(merged, func(i, j int) bool {
+		if merged[i].Score != merged[j].Score {
+			return merged[i].Score > merged[j].Score
+		}
+		if merged[i].UpdatedAt != merged[j].UpdatedAt {
+			return merged[i].UpdatedAt > merged[j].UpdatedAt
+		}
+		return merged[i].MemoryID < merged[j].MemoryID
+	})
+	result.Candidates = max(len(merged), rawCount)
+	if len(merged) > limit {
+		merged = merged[:limit]
+	}
+	result.Hits = merged
 	return result, nil
 }
 
@@ -601,6 +713,135 @@ func anchorScore(anchor MemoryAnchor, scope string, files []string, mode string,
 	return score
 }
 
+func scoreAllModeAnchorHit(candidate recallCandidate, hit MemoryHit, scope string, files, terms []string, jevUsed bool) float64 {
+	titleText := strings.TrimSpace(hit.Title + " " + candidate.anchor.Signature)
+	matched, textScore := scoreRecallText(titleText, hit.HeadContent, terms)
+	overlap := 0
+	for _, file := range files {
+		for _, anchorFile := range candidate.anchor.Files {
+			if fileOverlap(file, anchorFile) {
+				overlap++
+				break
+			}
+		}
+	}
+	score := textScore
+	if matched == 0 && overlap == 0 {
+		if jevUsed {
+			score = 0.65
+		} else {
+			score = 0.25
+		}
+	}
+	switch hit.Scope {
+	case scope:
+		score += 0.20
+	case memoryGlobalScope:
+		score += 0.10
+	}
+	if overlap > 0 {
+		score += 0.25 * float64(min(overlap, 3))
+	}
+	if jevUsed {
+		score += 0.35
+	}
+	return score
+}
+
+// scoreRecallText scores how well (title, body) covers a multi-term query.
+// Longer specific terms outweigh short generic words (e.g. "部署"/"定时"),
+// full-term hits outrank Chinese 2-gram partial hits, and multi-term coverage
+// receives a strong bonus so single-word coincidences do not crowd out exact
+// decisions or topic cards.
+func scoreRecallText(title, body string, terms []string) (int, float64) {
+	if len(terms) == 0 {
+		return 0, 0
+	}
+	lowerTitle := strings.ToLower(title)
+	lowerBody := strings.ToLower(body)
+	matched := 0
+	weightedMatch := 0.0
+	totalWeight := 0.0
+	for _, term := range terms {
+		w := recallTermWeight(term)
+		totalWeight += w
+		tHit := matchRecallTerm(lowerTitle, term)
+		bHit := matchRecallTerm(lowerBody, term)
+		if tHit > 0 || bHit > 0 {
+			matched++
+			weightedMatch += w * (0.75*tHit + 0.55*bHit)
+		}
+	}
+	if matched == 0 || totalWeight <= 0 {
+		return 0, 0
+	}
+	coverage := weightedMatch / totalWeight
+	multiBonus := 0.0
+	if len(terms) >= 2 && matched >= 2 {
+		multiBonus = 0.45 * float64(matched) / float64(len(terms))
+	}
+	return matched, coverage*1.6 + multiBonus
+}
+
+func recallTermWeight(term string) float64 {
+	n := utf8.RuneCountInString(term)
+	switch {
+	case n >= 4:
+		return 1.0
+	case n == 3:
+		return 0.85
+	default:
+		return 0.55
+	}
+}
+
+func matchRecallTerm(lowerText, term string) float64 {
+	if term == "" || lowerText == "" {
+		return 0
+	}
+	if strings.Contains(lowerText, term) {
+		return 1.0
+	}
+	// Support compound Chinese phrases like "内存画板" matching "内存分节画板"
+	// by checking non-overlapping / sliding 2-char Han pairs when the full
+	// phrase has at least 4 Han runes.
+	runes := []rune(term)
+	if len(runes) < 4 {
+		return 0
+	}
+	for _, r := range runes {
+		if !unicode.Is(unicode.Han, r) {
+			return 0
+		}
+	}
+	var pairs []string
+	for i := 0; i+1 < len(runes); i += 2 {
+		pairs = append(pairs, string(runes[i:i+2]))
+	}
+	if len(runes)%2 == 1 {
+		tail := string(runes[len(runes)-2:])
+		if !slices.Contains(pairs, tail) {
+			pairs = append(pairs, tail)
+		}
+	}
+	if len(pairs) < 2 {
+		return 0
+	}
+	hits := 0
+	for _, pair := range pairs {
+		if strings.Contains(lowerText, pair) {
+			hits++
+		}
+	}
+	if hits == len(pairs) {
+		return 0.75
+	}
+	if hits >= 2 && float64(hits)/float64(len(pairs)) >= 0.5 {
+		return 0.45
+	}
+	return 0
+}
+
 // fileOverlap compares a query path with an anchor path by suffix, so
 // "internal/api/handler.go" matches both "handler.go" and the absolute path a
 // different checkout recorded.
@@ -692,6 +933,28 @@ func likePatterns(query string) []string {
 			break
 		}
 		raw = append(raw, word)
+	}
+	// When the query consists of a single compound Han phrase (e.g. "内存画板"),
+	// include its leading and trailing 2-char stems so LIKE can retrieve rows
+	// phrased as "内存分节画板" before Go-side scoring grades them.
+	if len(raw) <= 2 {
+		for _, candidate := range append([]string(nil), raw...) {
+			runes := []rune(candidate)
+			if len(runes) < 4 {
+				continue
+			}
+			allHan := true
+			for _, r := range runes {
+				if !unicode.Is(unicode.Han, r) {
+					allHan = false
+					break
+				}
+			}
+			if !allHan {
+				continue
+			}
+			raw = append(raw, string(runes[:2]), string(runes[len(runes)-2:]))
+		}
 	}
 	replacer := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 	var patterns []string

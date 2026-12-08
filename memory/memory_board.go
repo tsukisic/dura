@@ -499,11 +499,12 @@ func (b *sectionBoard) runUpsertSection(_ context.Context, rawArgs string) (stri
 			if afterIdx := b.doc.findSection(after, b.cfg.TopicMapAliases); afterIdx >= 0 {
 				insertAt = afterIdx + 1
 			}
-		} else if len(b.doc.Sections) > 0 {
-			// Keep trailing pointer / Topic Map sections anchored at the bottom by default.
-			lastKey := normalizeSectionKey(b.doc.Sections[len(b.doc.Sections)-1].Heading)
-			if lastKey == "指针" || lastKey == "topic map" || lastKey == "what's in memory" {
-				insertAt = len(b.doc.Sections) - 1
+		} else if len(b.doc.Sections) > 0 && !isTrailingSectionHeading(heading) {
+			// Keep trailing open-items / pointer / Topic Map sections anchored at
+			// the bottom by default so newly inserted content sections never get
+			// appended after "## 未收口" or "## 指针".
+			for insertAt > 0 && isTrailingSectionHeading(b.doc.Sections[insertAt-1].Heading) {
+				insertAt--
 			}
 		}
 		b.doc.Sections = slices.Insert(b.doc.Sections, insertAt, newSec)
@@ -665,6 +666,16 @@ func (b *sectionBoard) runFinish(_ context.Context, rawArgs string) (string, err
 		"accepted": true,
 		"budget":   rep,
 	})
+}
+
+func isTrailingSectionHeading(heading string) bool {
+	key := normalizeSectionKey(heading)
+	switch key {
+	case "指针", "topic map", "what's in memory",
+		"未收口", "尚未收口", "尚未处理完", "待收口", "待处理", "待确认", "未完事项", "open items":
+		return true
+	}
+	return strings.HasPrefix(key, "未收口") || strings.HasPrefix(key, "尚未处理")
 }
 
 func marshalBoardResponse(v any) (string, error) {

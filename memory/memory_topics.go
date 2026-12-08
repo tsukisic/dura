@@ -952,9 +952,9 @@ func (e *MemoryEngine) SelectContextTopicsWithMeta(scope, cwd string, limit int)
 	}
 
 	// Related cards only expand from project/workspace primaries, never from
-	// generic global sessions. Collect in declared priority order up to the
-	// remaining slot budget first, then sort the chosen cards by slug for
-	// cache-stable prefix ordering.
+	// generic global sessions. Keep the declared priority order from primary
+	// cards so tight SessionStart budgets admit the highest-priority sibling
+	// first while remaining deterministic for prompt prefix caching.
 	if scope != memoryGlobalScope && len(selected) < limit {
 		remaining := limit - len(selected)
 		var related []MemoryTopicCard
@@ -978,7 +978,6 @@ func (e *MemoryEngine) SelectContextTopicsWithMeta(scope, cwd string, limit int)
 				break
 			}
 		}
-		sort.Slice(related, func(i, j int) bool { return related[i].Slug < related[j].Slug })
 		selected = append(selected, related...)
 	}
 

@@ -154,6 +154,8 @@ func (e *MemoryEngine) resolveMemoryScope(cwd, explicitScope string) (MemoryScop
 		}
 		if info.RepoRoot == "" && isOpenBotAgentDir(dir) {
 			info.Scope, info.Origin = memoryGlobalScope, "agent-home"
+		} else if info.RepoRoot == "" && isUserHomeRoot(dir) {
+			info.Scope, info.Origin = memoryGlobalScope, "user-home"
 		} else {
 			info.Scope, info.Origin = "project:dir:"+root, "dir"
 		}
@@ -168,6 +170,21 @@ func (e *MemoryEngine) resolveMemoryScope(cwd, explicitScope string) (MemoryScop
 func isOpenBotAgentDir(dir string) bool {
 	clean := filepath.ToSlash(filepath.Clean(dir))
 	return strings.Contains(clean, "/OpenBot/Agents/") || strings.HasSuffix(clean, "/OpenBot/Agents")
+}
+
+// isUserHomeRoot identifies the bare user home directory (~) when it is not a
+// git repository so sessions started at ~ route to global instead of an
+// unreachable project:dir:<HOME> scope.
+func isUserHomeRoot(dir string) bool {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return false
+	}
+	resolvedHome, err := resolveCwd(home)
+	if err != nil {
+		resolvedHome = filepath.Clean(home)
+	}
+	return filepath.Clean(dir) == resolvedHome
 }
 
 func resolveCwd(cwd string) (string, error) {

@@ -56,6 +56,7 @@ const (
 	sessionStatusSame      = "skipped_unchanged"
 	sessionStatusBaseline  = "skipped_baseline"
 	sessionStatusTransient = "skipped_transient"
+	sessionStatusDelegated = "skipped_delegated"
 	sessionStatusGaveUp    = "gave_up"
 
 	sessionBaselineKey = "_baseline"
@@ -173,6 +174,7 @@ type SessionScanReport struct {
 	SkippedUnchanged int               `json:"skippedUnchanged"`
 	SkippedBaseline  int               `json:"skippedBaseline,omitempty"`
 	SkippedTransient int               `json:"skippedTransient,omitempty"`
+	SkippedDelegated int               `json:"skippedDelegated,omitempty"`
 	GaveUp           int               `json:"gaveUp"`
 	Retryable        int               `json:"retryable"`
 	Events           int               `json:"events"`
@@ -420,6 +422,8 @@ func (s *sessionScanner) scan(ctx context.Context) (SessionScanReport, error) {
 			report.SkippedBaseline++
 		case sessionStatusTransient:
 			report.SkippedTransient++
+		case sessionStatusDelegated:
+			report.SkippedDelegated++
 		case sessionStatusGaveUp:
 			report.GaveUp++
 		case sessionStatusRetry:
@@ -490,6 +494,35 @@ func (s *sessionScanner) establishBaseline(ctx context.Context, sources []sessio
 	return report, nil
 }
 
+// isDelegatedSubagentMessage identifies prompts dispatched by an orchestrator
+// (such as T3 Code delegate_task) to a worker/review subagent rather than a
+// human user. Subagent sessions duplicate the parent session's work and often
+// record intermediate snapshots before the parent completes, so Stage 1 skips
+// them instead of ingesting them as standalone user sessions.
+func isDelegatedSubagentMessage(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return false
+	}
+	return strings.Contains(trimmed, "[T3 Code: the agent in T3 thread ") &&
+		strings.Contains(trimmed, "sent this message, not the user.]")
+}
+
+// isDelegatedSubagentTranscript reports whether the session's first non-empty
+// user turn carries an orchestrator delegation header.
+func isDelegatedSubagentTranscript(turns []SessionTurn) bool {
+	for _, turn := range turns {
+		if turn.Role != "user" {
+			continue
+		}
+		if strings.TrimSpace(turn.Text) == "" {
+			continue
+		}
+		return isDelegatedSubagentMessage(turn.Text)
+	}
+	return false
+}
+
 // isTransientSessionPath reports scratch and temp workspaces that should never
 // become long-term project scopes when scanning real machine transcripts.
 func isTransientSessionPath(cwd, scope string) bool {
@@ -551,6 +584,26 @@ func (s *sessionScanner) scanFile(ctx context.Context, source sessionSource) Ses
 		item.Error = previous.LastError
 		return item
 	}
+	if found && previous.Status == sessionStatusDelegated && previous.PrefixFingerprint == fingerprint && !s.force {
+		if previous.CursorOffset >= size && !info.ModTime().Truncate(time.Second).After(parseSessionTime(previous.CursorTS)) {
+			item.Status = sessionStatusDelegated
+			return item
+		}
+		next := watermark{
+			JobID:             sessionScanJob,
+			Key:               key,
+			CursorOffset:      size,
+			CursorTS:          info.ModTime().UTC().Format(time.RFC3339),
+			PrefixFingerprint: fingerprint,
+			Status:            sessionStatusDelegated,
+			UpdatedAt:         s.now.UTC().Format(time.RFC3339),
+		}
+		if err := saveWatermark(s.engine.store, next); err != nil {
+			return failItem(err, false)
+		}
+		item.Status = sessionStatusDelegated
+		return item
+	}
 	startAt := previous.CursorOffset
 	if !found || previous.PrefixFingerprint != fingerprint || previous.Status == sessionStatusRetry || s.force {
 		// A new file, a rewritten file or a file that failed before is read from
@@ -565,6 +618,26 @@ func (s *sessionScanner) scanFile(ctx context.Context, source sessionSource) Ses
 	transcript, err := readSessionWithMeta(source.Agent, source.Path, source.Meta, startAt)
 	if err != nil {
 		return failItem(err, true)
+	}
+	if startAt == 0 && isDelegatedSubagentTranscript(transcript.Turns) {
+		lastTurnAt := transcript.LastTurnAt
+		if lastTurnAt.IsZero() {
+			lastTurnAt = info.ModTime()
+		}
+		next := watermark{
+			JobID:             sessionScanJob,
+			Key:               key,
+			CursorOffset:      transcript.FileSize,
+			CursorTS:          lastTurnAt.UTC().Format(time.RFC3339),
+			PrefixFingerprint: fingerprint,
+			Status:            sessionStatusDelegated,
+			UpdatedAt:         s.now.UTC().Format(time.RFC3339),
+		}
+		if err := saveWatermark(s.engine.store, next); err != nil {
+			return failItem(err, false)
+		}
+		item.Status = sessionStatusDelegated
+		return item
 	}
 	if transcript.Scope == "" && s.engine != nil && s.engine.store != nil {
 		// Hooks already resolved the exact repository scope when the session ran;
@@ -594,7 +667,9 @@ func (s *sessionScanner) scanFile(ctx context.Context, source sessionSource) Ses
 		CursorTS: lastTurnAt.UTC().Format(time.RFC3339), PrefixFingerprint: fingerprint,
 		Status: sessionStatusOK, UpdatedAt: s.now.UTC().Format(time.RFC3339)}
 	if s.filterTransient && isTransientSessionPath(transcript.Cwd, transcript.Scope) {
-		_ = saveWatermark(s.engine.store, next)
+		if err := saveWatermark(s.engine.store, next); err != nil {
+			return failItem(err, false)
+		}
 		item.Status = sessionStatusTransient
 		return item
 	}

@@ -36,7 +36,7 @@ const (
 	watcherEvidenceSummaries = 3
 	watcherEvidenceRunes     = 400
 	watcherSummaryBytes      = 500
-	watcherOverviewBytes     = 2400
+	watcherOverviewBytes     = memorySummaryHardBytes
 	watcherMessageRunes      = 1200
 	watcherHeadRunes         = 200
 

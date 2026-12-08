@@ -621,6 +621,24 @@ func renderSessionContext(result MemoryContextResult, maxBytes, maxRunes int) (s
 				resBytes, resRunes = headReservedBytes, headReservedRunes
 			}
 			if !fitsBudget(len(secText), secRunes, resBytes, resRunes) {
+				if card.Relation == "primary" {
+					prefix := ""
+					if !wroteHeader {
+						prefix = "\n## 当前工作区主题档案\n"
+					}
+					prefix += fmt.Sprintf("\n### %s（%s · %s）\n\n", card.Title, card.ReadKey, relLabel)
+					availBytes := byteBudget - b.Len()
+					availRunes := 0
+					if maxRunes > 0 {
+						availRunes = runeBudget - curRunes
+					}
+					if fitted, ok := fitPrimaryTopicSection(prefix, body, card.ReadKey, availBytes, availRunes, maxRunes > 0); ok {
+						writePart(fitted)
+						injectedSlugs = append(injectedSlugs, card.Slug)
+						wroteHeader = true
+						continue
+					}
+				}
 				omittedTopics = append(omittedTopics, card.ReadKey)
 				continue
 			}
@@ -630,7 +648,7 @@ func renderSessionContext(result MemoryContextResult, maxBytes, maxRunes int) (s
 		}
 		if len(omittedTopics) > 0 {
 			note := "\n（其余关联主题卡按需用 memory_trace 读取：" + strings.Join(omittedTopics, "、") + "）\n"
-			if fitsBudget(len(note), utf8.RuneCountInString(note), headReservedBytes, headReservedRunes) {
+			if fitsBudget(len(note), utf8.RuneCountInString(note), 0, 0) {
 				writePart(note)
 			}
 		}
@@ -665,6 +683,80 @@ func renderSessionContext(result MemoryContextResult, maxBytes, maxRunes int) (s
 		out = limitRunes(out, maxRunes)
 	}
 	return out, injectedSlugs
+}
+
+// fitPrimaryTopicSection trims a primary workspace topic card at "## " section
+// boundaries when a tight host cap (such as Claude Code's 9500-rune limit)
+// cannot hold the whole card, ensuring the workspace still receives its core
+// sections plus an explicit trace pointer instead of dropping to zero cards.
+func fitPrimaryTopicSection(prefix, body, readKey string, availBytes, availRunes int, hasRuneCap bool) (string, bool) {
+	suffix := fmt.Sprintf("\n\n（主主题卡已按宿主预算截断，其余章节可用 memory_trace(target=%q) 查看）\n", readKey)
+	minBodyBytes := 400
+	minBodyRunes := 150
+	prefixRunes := utf8.RuneCountInString(prefix)
+	suffixRunes := utf8.RuneCountInString(suffix)
+	bodyByteBudget := availBytes - len(prefix) - len(suffix)
+	bodyRuneBudget := availRunes - prefixRunes - suffixRunes
+	if bodyByteBudget < minBodyBytes || (hasRuneCap && bodyRuneBudget < minBodyRunes) {
+		return "", false
+	}
+
+	lines := strings.Split(strings.TrimSpace(body), "\n")
+	var chunks []string
+	var cur []string
+	for _, line := range lines {
+		if strings.HasPrefix(line, "## ") && len(cur) > 0 {
+			chunks = append(chunks, strings.Join(cur, "\n"))
+			cur = []string{line}
+			continue
+		}
+		cur = append(cur, line)
+	}
+	if len(cur) > 0 {
+		chunks = append(chunks, strings.Join(cur, "\n"))
+	}
+
+	var out strings.Builder
+	outRunes := 0
+	for _, chunk := range chunks {
+		chunk = strings.TrimRight(chunk, "\n")
+		sep := ""
+		if out.Len() > 0 {
+			sep = "\n\n"
+		}
+		addBytes := len(sep) + len(chunk)
+		addRunes := utf8.RuneCountInString(sep) + utf8.RuneCountInString(chunk)
+		if out.Len()+addBytes > bodyByteBudget || (hasRuneCap && outRunes+addRunes > bodyRuneBudget) {
+			break
+		}
+		out.WriteString(sep)
+		out.WriteString(chunk)
+		outRunes += addRunes
+	}
+	trimmed := strings.TrimSpace(out.String())
+	if len(trimmed) < minBodyBytes || (hasRuneCap && utf8.RuneCountInString(trimmed) < minBodyRunes) {
+		var lineOut strings.Builder
+		lineRunes := 0
+		for _, line := range lines {
+			sep := ""
+			if lineOut.Len() > 0 {
+				sep = "\n"
+			}
+			addBytes := len(sep) + len(line)
+			addRunes := len(sep) + utf8.RuneCountInString(line)
+			if lineOut.Len()+addBytes > bodyByteBudget || (hasRuneCap && lineRunes+addRunes > bodyRuneBudget) {
+				break
+			}
+			lineOut.WriteString(sep)
+			lineOut.WriteString(line)
+			lineRunes += addRunes
+		}
+		trimmed = strings.TrimSpace(lineOut.String())
+	}
+	if len(trimmed) < minBodyBytes || (hasRuneCap && utf8.RuneCountInString(trimmed) < minBodyRunes) {
+		return "", false
+	}
+	return prefix + trimmed + suffix, true
 }
 
 // workingDir is where the host's turn runs: agy reports workspacePaths, the
