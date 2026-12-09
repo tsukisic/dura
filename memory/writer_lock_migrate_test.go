@@ -171,7 +171,8 @@ func TestFileActivitySummaryReader(t *testing.T) {
 }
 
 func TestMigrateControlDB_WALActiveAndImportPrefsFirstBoot(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
+	t.Setenv("HOME", t.TempDir())
 	srcDir := t.TempDir()
 	dstDir := t.TempDir()
 	memDir := filepath.Join(t.TempDir(), "memory")
@@ -211,12 +212,12 @@ CREATE TABLE IF NOT EXISTS inbox (
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
 );`
-	if _, err := srcStore.db.Exec(legacyTablesSQL); err != nil {
+	if _, err := srcStore.db.ExecContext(ctx, legacyTablesSQL); err != nil {
 		t.Fatalf("seed legacy tables DDL: %v", err)
 	}
 
 	// Disable autocheckpoint so newly inserted rows remain live in -wal during VACUUM INTO!
-	if _, err := srcStore.db.Exec(`PRAGMA wal_autocheckpoint = 0`); err != nil {
+	if _, err := srcStore.db.ExecContext(ctx, `PRAGMA wal_autocheckpoint = 0`); err != nil {
 		t.Fatal(err)
 	}
 	seedSQL := []string{
@@ -232,7 +233,7 @@ CREATE TABLE IF NOT EXISTS inbox (
 		`INSERT INTO hook_event_cache (session_id, event_kind, event_id, response_json, created_at) VALUES ('sess1', 'post-tool', 'ev1', '{}', '2026-12-01T00:00:00Z')`,
 	}
 	for _, stmt := range seedSQL {
-		if _, err := srcStore.db.Exec(stmt); err != nil {
+		if _, err := srcStore.db.ExecContext(ctx, stmt); err != nil {
 			t.Fatalf("seed %q: %v", stmt, err)
 		}
 	}
@@ -285,12 +286,12 @@ CREATE TABLE IF NOT EXISTS inbox (
 		t.Fatal(err)
 	}
 	var integrity string
-	if err := verifyDB.QueryRow(`PRAGMA integrity_check`).Scan(&integrity); err != nil || integrity != "ok" {
+	if err := verifyDB.QueryRowContext(ctx, `PRAGMA integrity_check`).Scan(&integrity); err != nil || integrity != "ok" {
 		t.Fatalf("dest integrity_check=%q err=%v", integrity, err)
 	}
 	for _, legacyTbl := range []string{"watchers", "inbox"} {
 		var legacyCount int
-		if err := verifyDB.QueryRow(`SELECT COUNT(*) FROM ` + legacyTbl).Scan(&legacyCount); err != nil || legacyCount != 1 {
+		if err := verifyDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+legacyTbl).Scan(&legacyCount); err != nil || legacyCount != 1 {
 			t.Fatalf("expected legacy table %s preserved with 1 row, got count=%d err=%v", legacyTbl, legacyCount, err)
 		}
 	}

@@ -24,11 +24,12 @@ import (
 //	② After PromptMessageWithKey before queue update
 //	③ supervised_runs.state = 'needs_attention' (idempotent incident_seq) + approve recovery
 func TestE2E4_QueueCrashPointsAndNeedsAttentionRecovery(t *testing.T) {
-	ctx := context.Background()
-
 	// --- Crash Point ①: Claimed before DB create ---
 	t.Run("crash_point_1_claimed_before_db_create", func(t *testing.T) {
+		ctx := t.Context()
 		root := shortTempDir(t)
+		homeDir := filepath.Join(root, "home")
+		t.Setenv("HOME", homeDir)
 		dataDir := filepath.Join(root, "data")
 		memDir := filepath.Join(root, "mem")
 		workDir := filepath.Join(root, "work")
@@ -96,7 +97,10 @@ func TestE2E4_QueueCrashPointsAndNeedsAttentionRecovery(t *testing.T) {
 
 	// --- Crash Point ②: After PromptMessageWithKey before queue update ---
 	t.Run("crash_point_2_after_prompt_before_queue_update", func(t *testing.T) {
+		ctx := t.Context()
 		root := shortTempDir(t)
+		homeDir := filepath.Join(root, "home")
+		t.Setenv("HOME", homeDir)
 		dataDir := filepath.Join(root, "data")
 		memDir := filepath.Join(root, "mem")
 		workDir := filepath.Join(root, "work")
@@ -159,7 +163,10 @@ func TestE2E4_QueueCrashPointsAndNeedsAttentionRecovery(t *testing.T) {
 
 	// --- Single-source-of-truth needs_attention + incident_seq + approve recovery ---
 	t.Run("needs_attention_single_source_and_approve_recovery", func(t *testing.T) {
+		ctx := t.Context()
 		root := shortTempDir(t)
+		homeDir := filepath.Join(root, "home")
+		t.Setenv("HOME", homeDir)
 		dataDir := filepath.Join(root, "data")
 		memDir := filepath.Join(root, "mem")
 		workDir := filepath.Join(root, "work")
@@ -263,8 +270,9 @@ func TestE2E4_QueueCrashPointsAndNeedsAttentionRecovery(t *testing.T) {
 // E2E-4B: Same-cwd events are strictly serialized (max concurrency == 1) and
 // default exec_mode is "sandbox"!
 func TestE2E4_SameCWDSerializedAndDefaultSandboxMode(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	root := shortTempDir(t)
+	t.Setenv("HOME", filepath.Join(root, "home"))
 	dataDir := filepath.Join(root, "data")
 	memDir := filepath.Join(root, "mem")
 	workDir := filepath.Join(root, "work")
@@ -343,7 +351,8 @@ func TestE2E4_SameCWDSerializedAndDefaultSandboxMode(t *testing.T) {
 // TestOpenLegacyDaemonDBWithOutboxTable verifies that opening an existing
 // daemon.db containing the retired outbox_notifications table succeeds cleanly.
 func TestOpenLegacyDaemonDBWithOutboxTable(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
+	t.Setenv("HOME", t.TempDir())
 	dbPath := filepath.Join(t.TempDir(), daemon.DaemonDBFilename)
 
 	rawDB, err := sql.Open("sqlite", dbPath)
@@ -407,7 +416,8 @@ INSERT INTO outbox_notifications (
 //  3. ClaimNextQueuedEvent does not claim another task in the same CWD while a
 //     source="queue" supervised run is active or in backoff.
 func TestApproveRetryBudgetAndSameCWDQueueSerialization(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
+	t.Setenv("HOME", t.TempDir())
 	dbPath := filepath.Join(t.TempDir(), daemon.DaemonDBFilename)
 	store, err := daemon.OpenStore(dbPath)
 	if err != nil {

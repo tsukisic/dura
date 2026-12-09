@@ -1,7 +1,6 @@
 package memory
 
 import (
-	"context"
 	"database/sql"
 	"errors"
 	"os"
@@ -296,9 +295,14 @@ func TestOpenStoreHandlesSpaceInPath(t *testing.T) {
 // existing memory.db containing retired watchers and inbox tables succeeds
 // cleanly without error.
 func TestOpenLegacyMemoryDBWithWatchersAndInboxTables(t *testing.T) {
+	ctx := t.Context()
 	root := t.TempDir()
+	homeDir := filepath.Join(root, "home")
 	dataDir := filepath.Join(root, "data")
 	memDir := filepath.Join(root, "memory")
+	t.Setenv("HOME", homeDir)
+	t.Setenv(dataDirEnv, dataDir)
+	t.Setenv(duraMemoryEnv, memDir)
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -336,7 +340,7 @@ CREATE INDEX inbox_status_created ON inbox(status, created_at);
 INSERT INTO watchers (id, kind, scope, name, spec_json, enabled, created_at) VALUES ('w_old', 'notify', 'global', 'old', '{"condition":"done"}', 1, '2026-12-01T00:00:00Z');
 INSERT INTO inbox (id, source, scope, title, body, payload_json, status, created_at) VALUES ('i_old', 'control', 'global', 'old item', 'body', '{}', 'pending', '2026-12-01T00:00:00Z');
 `
-	if _, err := rawDB.Exec(legacyDDL); err != nil {
+	if _, err := rawDB.ExecContext(ctx, legacyDDL); err != nil {
 		_ = rawDB.Close()
 		t.Fatalf("seed legacy tables: %v", err)
 	}
@@ -350,7 +354,7 @@ INSERT INTO inbox (id, source, scope, title, body, payload_json, status, created
 	}
 	defer eng.Close()
 
-	res, err := eng.AddMemory(context.Background(), MemoryAddInput{
+	res, err := eng.AddMemory(ctx, MemoryAddInput{
 		Text:  "legacy db still writable",
 		Scope: "global",
 		Kind:  "fact",
