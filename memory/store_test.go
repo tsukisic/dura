@@ -16,6 +16,8 @@ import (
 func testStore(t *testing.T) (*Store, *SafeFS, string) {
 	t.Helper()
 	root := t.TempDir()
+	t.Setenv("HOME", filepath.Join(root, "home"))
+	t.Setenv(dataDirEnv, filepath.Join(root, "data"))
 	t.Setenv(duraMemoryEnv, filepath.Join(root, "memory"))
 	memRoot, err := memoryRoot()
 	if err != nil {
@@ -196,6 +198,8 @@ func TestSafeFSWritesRecordOwnershipAndRefusesForeignDeletes(t *testing.T) {
 }
 
 func TestSafeFSLegacyControlOwnershipRowRemainsOwned(t *testing.T) {
+	ctx := t.Context()
+	t.Setenv("HOME", t.TempDir())
 	_, files, root := testStore(t)
 	legacyFile := filepath.Join(root, "core", "projects", "legacy.md")
 	if err := os.MkdirAll(filepath.Dir(legacyFile), 0o700); err != nil {
@@ -209,7 +213,7 @@ func TestSafeFSLegacyControlOwnershipRowRemainsOwned(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := files.store.db.Exec(`INSERT INTO file_ownership (path, sha256, created_by, created_at, updated_at)
+	if _, err := files.store.db.ExecContext(ctx, `INSERT INTO file_ownership (path, sha256, created_by, created_at, updated_at)
 		VALUES (?, ?, 'control', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')`,
 		resolvedPath, hashOf(legacyBody)); err != nil {
 		t.Fatal(err)
@@ -235,7 +239,7 @@ func TestSafeFSLegacyControlOwnershipRowRemainsOwned(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := files.store.db.Exec(`INSERT INTO file_ownership (path, sha256, created_by, created_at, updated_at)
+	if _, err := files.store.db.ExecContext(ctx, `INSERT INTO file_ownership (path, sha256, created_by, created_at, updated_at)
 		VALUES (?, ?, 'control', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')`,
 		resolvedDeleteOnly, hashOf(legacyBody)); err != nil {
 		t.Fatal(err)
