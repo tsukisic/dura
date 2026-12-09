@@ -858,7 +858,23 @@ func (d *Daemon) Approve(ctx context.Context, req ApproveRequest) (SupervisedRun
 	return updated, nil
 }
 
+type journalInspectOwner interface {
+	InspectRaw(ctx context.Context) (durable.RawInspection, error)
+	Close() error
+}
+
 func unfreezeRunJournals(ctx context.Context, run SupervisedRun, unfrozenDirs *[]string) error {
+	return unfreezeRunJournalsWithAcquire(ctx, run, unfrozenDirs, func(dbPath string) (journalInspectOwner, error) {
+		return durable.AcquireOwnership(dbPath)
+	})
+}
+
+func unfreezeRunJournalsWithAcquire(
+	ctx context.Context,
+	run SupervisedRun,
+	unfrozenDirs *[]string,
+	acquire func(string) (journalInspectOwner, error),
+) (retErr error) {
 	if jDir := strings.TrimSpace(run.JournalDir); jDir != "" {
 		frozenPath := filepath.Join(jDir, "frozen")
 		if err := os.Remove(frozenPath); err == nil {
@@ -875,14 +891,18 @@ func unfreezeRunJournals(ctx context.Context, run SupervisedRun, unfrozenDirs *[
 		}
 		return nil
 	}
-	owner, lockErr := durable.AcquireOwnership(run.SessionDB)
+	owner, lockErr := acquire(run.SessionDB)
 	if lockErr != nil {
 		if run.Reason == "child_journal_frozen" {
 			return fmt.Errorf("acquire session ownership to unfreeze child journal: %w", lockErr)
 		}
 		return nil
 	}
-	defer func() { _ = owner.Close() }()
+	defer func() {
+		if closeErr := owner.Close(); closeErr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("release session ownership after unfreezing journals for %q: %w", run.SessionID, closeErr))
+		}
+	}()
 
 	raw, inspErr := owner.InspectRaw(ctx)
 	if inspErr != nil {

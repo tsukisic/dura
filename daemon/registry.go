@@ -1314,7 +1314,7 @@ func (h *connSessionHandle) commitPreparedPolicySwitch(ctx context.Context, prep
 	// -> SetExecution -> promote/rollback (failing RPC if durable promotion fails).
 	store := h.registry.daemon.store
 	sid := h.entry.sessionID
-	return h.entry.session.CommitModeSwitch(
+	snap, err := h.entry.session.CommitModeSwitch(
 		ctx,
 		prep,
 		func() error {
@@ -1340,6 +1340,10 @@ func (h *connSessionHandle) commitPreparedPolicySwitch(ctx context.Context, prep
 			return nil
 		},
 	)
+	if err != nil && errors.Is(err, ErrExecutionCatalogInconsistent) {
+		h.registry.daemon.recordPersistError(context.Background(), "acp", "RollbackExecutionCatalog", sid, err, map[string]any{"mode": prep.Mode})
+	}
+	return snap, err
 }
 
 func (h *connSessionHandle) Prompt(ctx context.Context, msg agent.Message) error {

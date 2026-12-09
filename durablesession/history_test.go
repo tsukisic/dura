@@ -255,6 +255,7 @@ func seedLinearHistory(t *testing.T, ctx context.Context, path string, messages 
 
 func openHistoryTest(t *testing.T, path string, config sdk.Config) *Session {
 	t.Helper()
+	t.Setenv("HOME", t.TempDir())
 	s, err := Open(t.Context(), path, config)
 	if err != nil {
 		t.Fatal(err)
@@ -450,6 +451,7 @@ func TestReadSavedModelRecoversGenerationBeforeFirstTranscriptEntry(t *testing.T
 }
 
 func TestAppendRecalledContextPersistsAndParticipatesInNextTurnAndFork(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "session.sqlite")
 	var seen []agent.Request
@@ -496,6 +498,7 @@ func TestAppendRecalledContextPersistsAndParticipatesInNextTurnAndFork(t *testin
 }
 
 func TestAppendRecalledContextOnUserLeafAndForkFromConflict(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "session.sqlite")
 	config := sdk.Config{Model: "test", Provider: historyProvider(func(_ context.Context, _ agent.Request, _ func(agent.Block) error) (agent.Reply, error) {

@@ -56,6 +56,11 @@ type SessionOpenParams struct {
 // race against another committed policy switch on the same session.
 var errPolicyVersionConflict = errors.New("daemon: concurrent policy update conflict")
 
+// ErrExecutionCatalogInconsistent is returned when rolling back a live
+// execution catalog after a durable policy persistence failure also fails,
+// leaving the in-memory session tainted and closed to prevent further use.
+var ErrExecutionCatalogInconsistent = errors.New("daemon: execution catalog rollback failed; session tainted and closed")
+
 // PreparedModeSwitch holds a pre-built candidate execution runtime constructed
 // outside turnAdmissionMu so build failures leave live state and daemon.db untouched.
 type PreparedModeSwitch struct {
@@ -764,6 +769,7 @@ type standardManagedSession struct {
 	explicitSystem bool
 	projectTrusted bool
 	ds             *durablesession.Session
+	setExecutionFn func(agent.Provider, string, []agent.Tool) (<-chan struct{}, error)
 	treeMgr        *orchestrate.TreeManager
 	mcpMgr         *mcpclient.Manager
 	mcpTools       []agent.Tool
@@ -779,7 +785,9 @@ type standardManagedSession struct {
 	imageRef           string
 	tools              []agent.Tool
 	backend            *codingtools.RestrictedHostBackend
+	extraBackends      []*codingtools.RestrictedHostBackend
 	journal            *filejournal.Journal
+	taintedErr         error
 
 	closeOnce sync.Once
 	closeErr  error
@@ -855,15 +863,37 @@ func (s *standardManagedSession) Subscribe(fn func(agent.Event)) func() {
 	return s.ds.Subscribe(fn)
 }
 
+func (s *standardManagedSession) checkTainted() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.taintedErr
+}
+
+func (s *standardManagedSession) setExecution(provider agent.Provider, system string, tools []agent.Tool) (<-chan struct{}, error) {
+	if s.setExecutionFn != nil {
+		return s.setExecutionFn(provider, system, tools)
+	}
+	return s.ds.SetExecution(provider, system, tools)
+}
+
 func (s *standardManagedSession) PromptMessageWithKey(ctx context.Context, turnKey string, msg agent.Message) error {
+	if err := s.checkTainted(); err != nil {
+		return err
+	}
 	return s.ds.PromptMessageWithKey(ctx, turnKey, msg)
 }
 
 func (s *standardManagedSession) RetryFailedTurn(ctx context.Context, baseTurnKey, nextAttemptKey string) error {
+	if err := s.checkTainted(); err != nil {
+		return err
+	}
 	return s.ds.RetryFailedTurn(ctx, baseTurnKey, nextAttemptKey)
 }
 
 func (s *standardManagedSession) Resume(ctx context.Context) error {
+	if err := s.checkTainted(); err != nil {
+		return err
+	}
 	return s.ds.Resume(ctx)
 }
 
@@ -883,6 +913,9 @@ func (s *standardManagedSession) syncTreeConfigLocked() {
 }
 
 func (s *standardManagedSession) SetModel(_ context.Context, modelID string) (acp.SessionSnapshot, error) {
+	if err := s.checkTainted(); err != nil {
+		return acp.SessionSnapshot{}, err
+	}
 	if err := s.ds.SetModel(modelID); err != nil {
 		return acp.SessionSnapshot{}, err
 	}
@@ -893,6 +926,9 @@ func (s *standardManagedSession) SetModel(_ context.Context, modelID string) (ac
 }
 
 func (s *standardManagedSession) SetThinking(_ context.Context, level string) (acp.SessionSnapshot, error) {
+	if err := s.checkTainted(); err != nil {
+		return acp.SessionSnapshot{}, err
+	}
 	base := s.ds.Model()
 	if i := strings.LastIndex(base, ":"); i > 0 {
 		base = base[:i]
@@ -912,6 +948,9 @@ func (s *standardManagedSession) SetThinking(_ context.Context, level string) (a
 }
 
 func (s *standardManagedSession) PrepareModeSwitch(ctx context.Context, modeID string) (*PreparedModeSwitch, error) {
+	if err := s.checkTainted(); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	curPol := s.effPolicy
 	baseVer := s.policyVersion
@@ -924,6 +963,9 @@ func (s *standardManagedSession) PrepareModeSwitch(ctx context.Context, modeID s
 }
 
 func (s *standardManagedSession) PreparePolicySwitch(ctx context.Context, patch policy.PolicyPatch) (*PreparedModeSwitch, error) {
+	if err := s.checkTainted(); err != nil {
+		return nil, err
+	}
 	s.mu.Lock()
 	curPol := s.effPolicy
 	baseVer := s.policyVersion
@@ -985,8 +1027,12 @@ func (s *standardManagedSession) CommitModeSwitch(
 	}
 	var oldBackend *codingtools.RestrictedHostBackend
 	var drained <-chan struct{}
+	var rollbackFailed bool
 
 	err := s.ds.WithTurnAdmissionLock(func(activeOrParked bool) error {
+		if taint := s.checkTainted(); taint != nil {
+			return taint
+		}
 		if activeOrParked {
 			return fmt.Errorf("%w: cannot switch execution mode while a turn is active or parked", sdk.ErrBusy)
 		}
@@ -1004,7 +1050,7 @@ func (s *standardManagedSession) CommitModeSwitch(
 			}
 		}
 		var setErr error
-		drained, setErr = s.ds.SetExecution(s.provider, prep.System, prep.Tools)
+		drained, setErr = s.setExecution(s.provider, prep.System, prep.Tools)
 		var postErr error
 		if afterSetExec != nil {
 			postErr = afterSetExec(setErr)
@@ -1016,7 +1062,22 @@ func (s *standardManagedSession) CommitModeSwitch(
 			// Revert live durablesession catalog so memory stays consistent with
 			// daemon.db when durable promotion fails; caller's defer prep.Cleanup()
 			// releases the uncommitted candidate resources.
-			_, _ = s.ds.SetExecution(s.provider, prevSystem, prevTools)
+			if _, rbErr := s.setExecution(s.provider, prevSystem, prevTools); rbErr != nil {
+				// Rollback also failed: the live session may still reference prep's
+				// candidate tools/backend while daemon.db rejected the switch. Take
+				// ownership of candidate resources so prep.Cleanup() cannot close them
+				// prematurely, taint the session, and close it after releasing the lock.
+				candBackend, _, _, _ := prep.cand.TakeResources()
+				taint := fmt.Errorf("%w: persist error: %w; rollback error: %w", ErrExecutionCatalogInconsistent, postErr, rbErr)
+				s.mu.Lock()
+				s.taintedErr = taint
+				if candBackend != nil {
+					s.extraBackends = append(s.extraBackends, candBackend)
+				}
+				s.mu.Unlock()
+				rollbackFailed = true
+				return taint
+			}
 			return postErr
 		}
 		backend, journal, _, _ := prep.cand.TakeResources()
@@ -1049,7 +1110,13 @@ func (s *standardManagedSession) CommitModeSwitch(
 		return nil
 	})
 	if err != nil {
-		prep.Cleanup()
+		if rollbackFailed {
+			if closeErr := s.Close(); closeErr != nil {
+				err = errors.Join(err, fmt.Errorf("close tainted session: %w", closeErr))
+			}
+		} else {
+			prep.Cleanup()
+		}
 		return acp.SessionSnapshot{}, err
 	}
 	return s.Snapshot(), nil
@@ -1161,9 +1228,16 @@ func (s *standardManagedSession) Close() error {
 		s.mu.Lock()
 		b := s.backend
 		s.backend = nil
+		extras := s.extraBackends
+		s.extraBackends = nil
 		s.mu.Unlock()
 		if b != nil {
 			errs = append(errs, b.Close())
+		}
+		for _, eb := range extras {
+			if eb != nil {
+				errs = append(errs, eb.Close())
+			}
 		}
 		if s.mcpMgr != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -1192,9 +1266,16 @@ func (s *standardManagedSession) CloseRetainingOwnership() (*durable.OwnerHandle
 		s.mu.Lock()
 		b := s.backend
 		s.backend = nil
+		extras := s.extraBackends
+		s.extraBackends = nil
 		s.mu.Unlock()
 		if b != nil {
 			errs = append(errs, b.Close())
+		}
+		for _, eb := range extras {
+			if eb != nil {
+				errs = append(errs, eb.Close())
+			}
 		}
 		if s.mcpMgr != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

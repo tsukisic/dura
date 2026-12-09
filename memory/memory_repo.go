@@ -53,10 +53,14 @@ func (e *MemoryEngine) revisions() revisionRepo {
 }
 
 func (r revisionRepo) queryRevisions(query string, args ...any) ([]MemoryRevision, error) {
+	return r.queryRevisionsContext(context.Background(), query, args...)
+}
+
+func (r revisionRepo) queryRevisionsContext(ctx context.Context, query string, args ...any) ([]MemoryRevision, error) {
 	if r.store == nil {
 		return nil, nil
 	}
-	rows, err := r.store.db.Query(query, args...)
+	rows, err := r.store.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -83,8 +87,8 @@ func queryRevisionRow(q rowQuerier, query string, args ...any) (MemoryRevision, 
 	return rev, true, nil
 }
 
-func (r revisionRepo) loadChain(memoryID string) ([]MemoryRevision, error) {
-	return r.queryRevisions(`SELECT `+revisionSelectCols+`
+func (r revisionRepo) loadChainContext(ctx context.Context, memoryID string) ([]MemoryRevision, error) {
+	return r.queryRevisionsContext(ctx, `SELECT `+revisionSelectCols+`
 		FROM revisions WHERE memory_id = ?
 		ORDER BY COALESCE(valid_from, created_at) ASC, rowid ASC`, memoryID)
 }
@@ -118,8 +122,8 @@ func (r revisionRepo) listScopeActive(scope string, limit int) ([]MemoryRevision
 		ORDER BY COALESCE(valid_from, created_at) DESC LIMIT ?`, scope, limit)
 }
 
-func (r revisionRepo) listLatestScopeActive(scope string) ([]MemoryRevision, error) {
-	return r.queryRevisions(`SELECT `+revisionSelectColsR+`
+func (r revisionRepo) listLatestScopeActiveContext(ctx context.Context, scope string) ([]MemoryRevision, error) {
+	return r.queryRevisionsContext(ctx, `SELECT `+revisionSelectColsR+`
 		FROM revisions r `+latestActiveJoinSQL+`
 		WHERE r.scope = ? AND r.status = 'active'
 		ORDER BY COALESCE(r.valid_from, r.created_at) DESC`, scope, scope)
@@ -189,10 +193,14 @@ func supersedeMemoryTx(tx *sql.Tx, memoryID, stamp string) error {
 }
 
 func (r revisionRepo) queryAnchors(query string, args ...any) ([]MemoryAnchor, error) {
+	return r.queryAnchorsContext(context.Background(), query, args...)
+}
+
+func (r revisionRepo) queryAnchorsContext(ctx context.Context, query string, args ...any) ([]MemoryAnchor, error) {
 	if r.store == nil {
 		return nil, nil
 	}
-	rows, err := r.store.db.Query(query, args...)
+	rows, err := r.store.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -208,8 +216,8 @@ func (r revisionRepo) queryAnchors(query string, args ...any) ([]MemoryAnchor, e
 	return out, rows.Err()
 }
 
-func (r revisionRepo) anchorsByMemory(memoryID string) ([]MemoryAnchor, error) {
-	return r.queryAnchors(`SELECT `+anchorSelectCols+`
+func (r revisionRepo) anchorsByMemoryContext(ctx context.Context, memoryID string) ([]MemoryAnchor, error) {
+	return r.queryAnchorsContext(ctx, `SELECT `+anchorSelectCols+`
 		FROM anchors WHERE memory_id = ? ORDER BY COALESCE(created_at, '') ASC, rowid ASC`, memoryID)
 }
 

@@ -46,7 +46,7 @@ func (e *MemoryEngine) Trace(ctx context.Context, memoryID string) (MemoryTraceR
 	if err := ctx.Err(); err != nil {
 		return MemoryTraceResult{}, err
 	}
-	revisions, err := e.revisions().loadChain(memoryID)
+	revisions, err := e.revisions().loadChainContext(ctx, memoryID)
 	if err != nil {
 		return MemoryTraceResult{}, err
 	}
@@ -56,7 +56,7 @@ func (e *MemoryEngine) Trace(ctx context.Context, memoryID string) (MemoryTraceR
 	if err := ctx.Err(); err != nil {
 		return MemoryTraceResult{}, err
 	}
-	anchors, err := e.revisions().anchorsByMemory(memoryID)
+	anchors, err := e.revisions().anchorsByMemoryContext(ctx, memoryID)
 	if err != nil {
 		return MemoryTraceResult{}, err
 	}
@@ -135,13 +135,12 @@ type MemoryReadResult struct {
 	Truncated bool   `json:"truncated"`
 }
 
-// ReadWithContext respects ctx cancellation before opening a whitelisted memory
-// file.
+// ReadWithContext respects ctx cancellation across underlying database and file reads.
 func (e *MemoryEngine) ReadWithContext(ctx context.Context, target string) (MemoryReadResult, error) {
 	if err := ctx.Err(); err != nil {
 		return MemoryReadResult{}, err
 	}
-	res, err := e.Read(target)
+	res, err := e.readWithContext(ctx, target)
 	if err != nil {
 		return MemoryReadResult{}, err
 	}
@@ -154,6 +153,10 @@ func (e *MemoryEngine) ReadWithContext(ctx context.Context, target string) (Memo
 // Read returns a memory file by name, never by arbitrary path: the target is
 // one of profile, index, head, daily or a memory id.
 func (e *MemoryEngine) Read(target string) (MemoryReadResult, error) {
+	return e.readWithContext(context.Background(), target)
+}
+
+func (e *MemoryEngine) readWithContext(ctx context.Context, target string) (MemoryReadResult, error) {
 	value := strings.TrimSpace(target)
 	if value == "" {
 		// A bare read shows the entries of the day: the file a person is most
@@ -169,7 +172,7 @@ func (e *MemoryEngine) Read(target string) (MemoryReadResult, error) {
 		return MemoryReadResult{Target: value, Path: memoryTopicsDir, Content: formatTopicsIndexWithArchive(cards, archived)}, nil
 	}
 	if scopeTarget, ok := explicitScopeReadTarget(value); ok {
-		head, _, _, err := e.projectHead(scopeTarget)
+		head, _, _, err := e.projectHead(ctx, scopeTarget)
 		if err != nil {
 			return MemoryReadResult{}, err
 		}

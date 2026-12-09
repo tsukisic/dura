@@ -194,7 +194,7 @@ func (e *MemoryEngine) ContextForSessionWithContext(ctx context.Context, in Cont
 		return MemoryContextResult{}, err
 	}
 	result.Profile = e.readCoreFile(memoryProfileFile, memoryProfileBytes)
-	head, source, id, err := e.projectHead(scope.Scope)
+	head, source, id, err := e.projectHead(ctx, scope.Scope)
 	if err != nil {
 		return MemoryContextResult{}, err
 	}
@@ -202,7 +202,7 @@ func (e *MemoryEngine) ContextForSessionWithContext(ctx context.Context, in Cont
 		return MemoryContextResult{}, err
 	}
 	result.ProjectHead, result.ProjectHeadSource, result.ProjectHeadID = head, source, id
-	index, err := e.memoryIndex()
+	index, err := e.memoryIndex(ctx)
 	if err != nil {
 		return MemoryContextResult{}, err
 	}
@@ -244,14 +244,17 @@ func (e *MemoryEngine) readCoreFile(rel string, limit int) string {
 // projectHead prefers the generated Markdown projection, then assembles the
 // same view from the active revisions so a scope that was only ever written by
 // `memory add` still has a head.
-func (e *MemoryEngine) projectHead(scope string) (head, source, id string, err error) {
+func (e *MemoryEngine) projectHead(ctx context.Context, scope string) (head, source, id string, err error) {
+	if err := ctx.Err(); err != nil {
+		return "", "", "", err
+	}
 	if scope != memoryGlobalScope && scope != "" {
 		rel := filepath.Join(memoryProjectDir, memorySlug(scope)+".md")
 		if content := e.readCoreFileHead(rel, memoryHeadBytes); content != "" {
 			return content, "file", memorySlug(scope), nil
 		}
 	}
-	head, err = e.renderHeadFromStore(scope)
+	head, err = e.renderHeadFromStore(ctx, scope)
 	if err != nil {
 		return "", "", "", err
 	}
@@ -319,11 +322,11 @@ func truncateMarkdownByHeading(text string, limit int) string {
 
 // renderHeadFromStore renders the scoped head of one scope: the newest active
 // revision of every memory in it.
-func (e *MemoryEngine) renderHeadFromStore(scope string) (string, error) {
+func (e *MemoryEngine) renderHeadFromStore(ctx context.Context, scope string) (string, error) {
 	if e.store == nil || scope == "" {
 		return "", nil
 	}
-	revs, err := e.revisions().listLatestScopeActive(scope)
+	revs, err := e.revisions().listLatestScopeActiveContext(ctx, scope)
 	if err != nil {
 		return "", err
 	}
@@ -349,14 +352,17 @@ func (e *MemoryEngine) renderHeadFromStore(scope string) (string, error) {
 }
 
 // memoryIndex is the thin index: one line per scope with an active head.
-func (e *MemoryEngine) memoryIndex() (string, error) {
+func (e *MemoryEngine) memoryIndex(ctx context.Context) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if content := e.readCoreFile(memoryIndexFile, memoryIndexBytes); content != "" {
 		return content, nil
 	}
 	if e.store == nil {
 		return "", nil
 	}
-	rows, err := e.store.db.Query(`SELECT scope, COUNT(DISTINCT memory_id) FROM revisions
+	rows, err := e.store.db.QueryContext(ctx, `SELECT scope, COUNT(DISTINCT memory_id) FROM revisions
 		WHERE status = 'active' GROUP BY scope ORDER BY COUNT(DISTINCT memory_id) DESC, scope LIMIT 40`)
 	if err != nil {
 		return "", err
