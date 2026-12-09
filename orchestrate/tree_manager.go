@@ -720,9 +720,12 @@ func (m *TreeManager) runDriver(ctx context.Context, task *durable.TaskContext) 
 	}
 
 	// Step 3: ONLY AFTER passing the guard, build child tools (and journal dir).
-	childTools, closer, err := m.buildChildToolsWithCloser(host, rec, cfg)
+	childTools, closer, err := m.buildChildToolsWithCloser(runCtx, host, rec, cfg)
 	if err != nil {
 		closeUnconsumedOwner()
+		if runCtx.Err() != nil {
+			return runCtx.Err()
+		}
 		return settleUnrecoverable(err.Error())
 	}
 	childSessionMu.Lock()
@@ -1208,8 +1211,8 @@ func lastAssistantText(messages []agent.Message, limit int) (string, bool) {
 	return "", false
 }
 
-func (m *TreeManager) buildChildTools(host *durablesession.SubagentHost, rec SubagentRecord, cfg TreeConfig) ([]agent.Tool, error) {
-	tools, _, err := m.buildChildToolsWithCloser(host, rec, cfg)
+func (m *TreeManager) buildChildTools(ctx context.Context, host *durablesession.SubagentHost, rec SubagentRecord, cfg TreeConfig) ([]agent.Tool, error) {
+	tools, _, err := m.buildChildToolsWithCloser(ctx, host, rec, cfg)
 	return tools, err
 }
 
@@ -1264,7 +1267,7 @@ func filterChildBuiltinNames(desired []string, cfg TreeConfig) []string {
 	return out
 }
 
-func (m *TreeManager) buildChildToolsWithCloser(host *durablesession.SubagentHost, rec SubagentRecord, cfg TreeConfig) ([]agent.Tool, func() error, error) {
+func (m *TreeManager) buildChildToolsWithCloser(ctx context.Context, host *durablesession.SubagentHost, rec SubagentRecord, cfg TreeConfig) ([]agent.Tool, func() error, error) {
 	var (
 		tools  []agent.Tool
 		closer func() error
@@ -1327,6 +1330,10 @@ func (m *TreeManager) buildChildToolsWithCloser(host *durablesession.SubagentHos
 		policy := buildSubagentSandboxPolicy(host, rec)
 		policy.AllowNetwork = cfg.ParentNetworkAccess
 		policy.ReadableRoots = slices.Clone(cfg.ParentReadableRoots)
+		sbxBackend := effectiveParentSandboxBackend(cfg)
+		if sbxBackend == "docker" {
+			policy.DockerImageRef = strings.TrimSpace(cfg.ParentSandboxImage)
+		}
 		norm, err := codingtools.NormalizeSandboxPolicy(policy)
 		if err != nil {
 			return nil, nil, err
@@ -1334,6 +1341,11 @@ func (m *TreeManager) buildChildToolsWithCloser(host *durablesession.SubagentHos
 		var runner codingtools.CommandRunner
 		if cfg.SandboxRunnerFactory != nil {
 			runner, err = cfg.SandboxRunnerFactory(norm)
+		} else if sbxBackend == "docker" {
+			runner, err = codingtools.NewDockerSandboxRunner(ctx, norm, codingtools.DockerRunnerOptions{
+				Image:     norm.DockerImageRef,
+				SessionID: rec.ID,
+			})
 		} else {
 			runner, err = codingtools.NewOSSandboxRunner(norm)
 		}
@@ -1394,7 +1406,7 @@ func (m *TreeManager) buildChildToolsWithCloser(host *durablesession.SubagentHos
 			if cfg.SandboxRunnerFactory != nil {
 				runner, err = cfg.SandboxRunnerFactory(norm)
 			} else if sbxBackend == "docker" {
-				runner, err = codingtools.NewDockerSandboxRunner(context.Background(), norm, codingtools.DockerRunnerOptions{
+				runner, err = codingtools.NewDockerSandboxRunner(ctx, norm, codingtools.DockerRunnerOptions{
 					Image:     norm.DockerImageRef,
 					SessionID: rec.ID,
 				})

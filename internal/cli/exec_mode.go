@@ -27,76 +27,21 @@ import (
 	"github.com/tsukisic/dura/trace"
 )
 
-type execMode string
-
-const (
-	execModeHost      execMode = "host"
-	execModeReadOnly  execMode = "readonly"
-	execModeSandbox   execMode = "sandbox"
-	execModeContainer execMode = "container"
-)
-
-func parseExecMode(raw string) (execMode, error) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "", "host":
-		return execModeHost, nil
-	case "readonly", "ro":
-		return execModeReadOnly, nil
-	case "sandbox":
-		return execModeSandbox, nil
-	case "container":
-		return execModeContainer, nil
-	default:
-		return "", fmt.Errorf("unknown exec mode %q (use host, readonly, sandbox, or container)", raw)
-	}
+func isSandboxModeArg(token string) bool {
+	_, err := policy.ParseSandboxMode(token)
+	return err == nil
 }
 
-func isExecModeArg(token string) bool {
+func isRetiredLegacyModeArg(token string) bool {
 	switch strings.ToLower(strings.TrimSpace(token)) {
-	case "host", "readonly", "ro", "sandbox", "container",
-		"read-only", "workspace-write", "danger-full-access":
+	case "host", "readonly", "ro", "sandbox", "container":
 		return true
 	default:
 		return false
 	}
 }
 
-func execModeFromPolicy(p policy.EffectivePolicy) execMode {
-	switch p.SandboxMode {
-	case policy.SandboxReadOnly:
-		return execModeReadOnly
-	case policy.SandboxDangerFullAccess:
-		return execModeHost
-	case policy.SandboxWorkspaceWrite:
-		if p.SandboxBackend == policy.BackendDocker {
-			return execModeContainer
-		}
-		return execModeSandbox
-	default:
-		return execModeSandbox
-	}
-}
-
-func legacyPolicyFromExecMode(m execMode, sandboxImage string, agentsEnabled bool) policy.EffectivePolicy {
-	leg := string(m)
-	if leg == "" {
-		leg = string(execModeHost)
-	}
-	p, err := policy.LegacyFromExecMode(leg, sandboxImage, agentsEnabled)
-	if err != nil {
-		return policy.EffectivePolicy{
-			Version:        policy.PolicySnapshotVersion,
-			LegacyExecMode: "host",
-			SandboxMode:    policy.SandboxDangerFullAccess,
-			SandboxBackend: policy.BackendOS,
-			AgentsEnabled:  agentsEnabled,
-		}
-	}
-	return p
-}
-
 type modeRuntime struct {
-	mode            execMode
 	effPolicy       *policy.EffectivePolicy
 	sandboxImage    string
 	sandboxBackend  *codingtools.RestrictedHostBackend
@@ -165,10 +110,6 @@ func resolveSetting(flagVal string, res *resources.Resources, key string) string
 	return stringSetting(res, key)
 }
 
-func resolveExecMode(flagVal string, res *resources.Resources) (execMode, error) {
-	return parseExecMode(resolveSetting(flagVal, res, "execMode"))
-}
-
 func newSubagentTreeManagerForPolicy(prov agent.Provider, model, workDir string, eff policy.EffectivePolicy, rec *trace.Recorder) *orchestrate.TreeManager {
 	pool := orchestrate.NewPool(orchestrate.PoolConfig{
 		MaxConcurrency: 4,
@@ -226,7 +167,6 @@ func resolvePolicyFromCLI(o options, res *resources.Resources, home string, addi
 		Resources:             res,
 		FlagSandboxMode:       o.sandboxMode,
 		FlagSandboxBackend:    o.sandboxBackend,
-		FlagExecMode:          o.execMode,
 		FlagSandboxImage:      o.sandboxImage,
 		FlagTraceFile:         o.traceFile,
 		FlagMCPURL:            o.mcpURL,
@@ -260,16 +200,8 @@ func (h *toolHost) initRuntimeFromSettings(ctx context.Context, res *resources.R
 	}
 	eff := resolved.Policy
 	if !h.runtimeInitialized || h.runtime.effPolicy == nil {
-		// Preserve pre-set test runtime.mode when caller explicitly initialized runtime.mode without effPolicy.
-		if h.runtime.mode != "" && h.options.sandboxMode == "" && h.options.execMode == "" && len(resolved.UserSettings) == 0 {
-			leg := legacyPolicyFromExecMode(h.runtime.mode, h.runtime.sandboxImage, h.runtime.subagents || h.options.subagents)
-			leg.ToolFilter = eff.ToolFilter
-			leg.ReadableRoots = eff.ReadableRoots
-			eff = leg
-		}
 		effCopy := eff
 		h.runtime.effPolicy = &effCopy
-		h.runtime.mode = execModeFromPolicy(eff)
 		h.runtime.sandboxImage = eff.SandboxImage
 		h.runtime.subagents = eff.AgentsEnabled
 	} else {
@@ -503,42 +435,31 @@ func (h *toolHost) openCandidateJournal(cwd string) (*filejournal.Journal, strin
 	return j, tempDir, ephemeral, nil
 }
 
-func (h *toolHost) effectivePolicyForMode(res *resources.Resources, target execMode) (policy.EffectivePolicy, error) {
+func (h *toolHost) currentEffectivePolicy(res *resources.Resources) (policy.EffectivePolicy, error) {
 	tf, err := h.options.buildToolFilter(res)
 	if err != nil {
 		return policy.EffectivePolicy{}, err
 	}
 	if h.runtime != nil && h.runtime.effPolicy != nil {
 		eff := *h.runtime.effPolicy
-		if execModeFromPolicy(eff) != target {
-			switched, swErr := eff.WithModeSwitch(string(target))
-			if swErr != nil {
-				return policy.EffectivePolicy{}, swErr
-			}
-			eff = switched
-		}
 		eff.ToolFilter = tf
 		return eff, nil
 	}
-	sandboxImage := resolveSetting(h.options.sandboxImage, res, "sandboxImage")
-	if sandboxImage == "" && h.runtime != nil {
-		sandboxImage = h.runtime.sandboxImage
+	eff := policy.EffectivePolicy{
+		Version:        policy.PolicySnapshotVersion,
+		SandboxMode:    policy.SandboxWorkspaceWrite,
+		SandboxBackend: policy.BackendOS,
+		SandboxImage:   resolveSetting(h.options.sandboxImage, res, "sandboxImage"),
+		AgentsEnabled:  true,
+		ToolFilter:     tf,
 	}
-	subagents := h.options.subagents
-	if h.runtime != nil && h.runtime.subagents {
-		subagents = true
+	if h.runtime != nil {
+		if eff.SandboxImage == "" {
+			eff.SandboxImage = h.runtime.sandboxImage
+		}
+		eff.AgentsEnabled = h.runtime.subagents
 	}
-	eff := legacyPolicyFromExecMode(target, sandboxImage, subagents)
-	eff.ToolFilter = tf
 	return eff, nil
-}
-
-func (h *toolHost) buildCandidateModeTools(ctx context.Context, res *resources.Resources, target execMode) (*toolruntime.Candidate, error) {
-	eff, err := h.effectivePolicyForMode(res, target)
-	if err != nil {
-		return nil, err
-	}
-	return h.buildCandidatePolicyTools(ctx, res, eff)
 }
 
 func (h *toolHost) buildCandidatePolicyTools(ctx context.Context, res *resources.Resources, eff policy.EffectivePolicy) (*toolruntime.Candidate, error) {
@@ -566,12 +487,6 @@ func (h *toolHost) buildCandidatePolicyTools(ctx context.Context, res *resources
 	if h.target != nil && h.target.Path() != "" {
 		sessionID = strings.TrimSuffix(filepath.Base(h.target.Path()), ".sqlite")
 	}
-	var runnerFn toolruntime.SandboxRunnerFunc
-	if h.sandboxRunnerFactory != nil {
-		runnerFn = func(e policy.EffectivePolicy, norm codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
-			return h.sandboxRunnerFactory(execModeFromPolicy(e), norm)
-		}
-	}
 	return toolruntime.Build(ctx, toolruntime.BuildRequest{
 		CWD:                 res.CWD,
 		Policy:              eff,
@@ -584,17 +499,16 @@ func (h *toolHost) buildCandidatePolicyTools(ctx context.Context, res *resources
 		EnableSubagents:     subagents,
 		MCPTools:            mcpTools,
 		OpenJournal:         h.openCandidateJournal,
-		SandboxRunner:       runnerFn,
+		SandboxRunner:       h.sandboxRunnerFactory,
 	})
 }
 
 func (h *toolHost) commitCandidateLocked(cand *toolruntime.Candidate, res *resources.Resources, routes *modelRoutes) *codingtools.RestrictedHostBackend {
 	if h.runtime == nil {
-		h.runtime = &modeRuntime{mode: execModeHost}
+		h.runtime = &modeRuntime{}
 	}
 	oldBackend := h.runtime.sandboxBackend
 	effCopy := cand.Policy
-	h.runtime.mode = execModeFromPolicy(effCopy)
 	h.runtime.effPolicy = &effCopy
 	backend, journal, journalTempDir, journalOwned := cand.TakeResources()
 	h.runtime.sandboxBackend = backend
@@ -627,11 +541,11 @@ func (h *toolHost) buildModeTools(ctx context.Context, res *resources.Resources,
 	if h.options.noTools {
 		return nil, nil
 	}
-	mode := execModeHost
-	if h.runtime != nil && h.runtime.mode != "" {
-		mode = h.runtime.mode
+	eff, err := h.currentEffectivePolicy(res)
+	if err != nil {
+		return nil, err
 	}
-	cand, err := h.buildCandidateModeTools(ctx, res, mode)
+	cand, err := h.buildCandidatePolicyTools(ctx, res, eff)
 	if err != nil {
 		return nil, err
 	}
@@ -653,46 +567,25 @@ func (h *toolHost) journalStateDir(cwd string) (dir string, ephemeral bool) {
 	return filepath.Join(h.home, "journals", "mem-"+hex.EncodeToString(sum[:4])+"-"+rand.Text()[:8]), true
 }
 
-func (h *toolHost) currentMode() execMode {
+func (h *toolHost) currentSandboxMode() policy.SandboxMode {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.runtime == nil || h.runtime.mode == "" {
-		return execModeHost
+	if h.runtime != nil && h.runtime.effPolicy != nil && h.runtime.effPolicy.SandboxMode != "" {
+		return h.runtime.effPolicy.SandboxMode
 	}
-	return h.runtime.mode
+	return policy.SandboxWorkspaceWrite
 }
 
 func (h *toolHost) statusBadge() string {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.runtime != nil && h.runtime.effPolicy != nil {
-		return "[" + h.runtime.effPolicy.StoredModeString() + "]"
-	}
-	if h.runtime != nil && h.runtime.mode != "" {
-		return "[" + string(h.runtime.mode) + "]"
-	}
-	return "[" + string(policy.SandboxWorkspaceWrite) + "]"
+	return "[" + string(h.currentSandboxMode()) + "]"
 }
 
 func (h *toolHost) modeCommand(ctx context.Context, args string) (string, error) {
 	fields := strings.Fields(args)
 	if len(fields) == 0 {
-		h.mu.Lock()
-		rt := h.runtime
-		h.mu.Unlock()
-		if rt == nil {
-			return "mode=workspace-write", nil
-		}
-		if rt.effPolicy != nil {
-			return fmt.Sprintf("mode=%s", rt.effPolicy.StoredModeString()), nil
-		}
-		return fmt.Sprintf("mode=%s", rt.mode), nil
+		return fmt.Sprintf("mode=%s", h.currentSandboxMode()), nil
 	}
 	return h.switchPolicyMode(ctx, fields[0])
-}
-
-func (h *toolHost) switchExecMode(ctx context.Context, target execMode) (string, error) {
-	return h.switchPolicyMode(ctx, string(target))
 }
 
 func (h *toolHost) switchPolicyMode(ctx context.Context, rawMode string) (string, error) {
@@ -712,15 +605,16 @@ func (h *toolHost) switchPolicyMode(ctx context.Context, rawMode string) (string
 	if h.runtime != nil && h.runtime.effPolicy != nil {
 		basePol = *h.runtime.effPolicy
 	} else {
-		cur := execModeHost
-		if h.runtime != nil && h.runtime.mode != "" {
-			cur = h.runtime.mode
+		basePol = policy.EffectivePolicy{
+			Version:        policy.PolicySnapshotVersion,
+			SandboxMode:    policy.SandboxWorkspaceWrite,
+			SandboxBackend: policy.BackendOS,
+			SandboxImage:   h.options.sandboxImage,
+			AgentsEnabled:  true,
 		}
-		sub := h.options.subagents
-		if h.runtime != nil && h.runtime.subagents {
-			sub = true
+		if h.runtime != nil {
+			basePol.AgentsEnabled = h.runtime.subagents
 		}
-		basePol = legacyPolicyFromExecMode(cur, h.options.sandboxImage, sub)
 	}
 	h.mu.Unlock()
 
@@ -748,7 +642,7 @@ func (h *toolHost) switchPolicyMode(ctx context.Context, rawMode string) (string
 		}
 		h.mu.Lock()
 		if h.runtime == nil {
-			h.runtime = &modeRuntime{mode: execModeHost}
+			h.runtime = &modeRuntime{}
 		}
 		var (
 			drained <-chan struct{}

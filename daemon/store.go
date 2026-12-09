@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/tsukisic/dura/internal/policy"
 	_ "modernc.org/sqlite"
 )
 
@@ -30,7 +31,7 @@ CREATE TABLE IF NOT EXISTS supervised_runs (
 	acknowledged_intents_json TEXT NOT NULL DEFAULT '[]',
 	model TEXT NOT NULL DEFAULT '',
 	thinking_level TEXT NOT NULL DEFAULT '',
-	active_exec_mode TEXT NOT NULL DEFAULT 'host',
+	active_exec_mode TEXT NOT NULL DEFAULT 'workspace-write',
 	active_sandbox_policy_json TEXT NOT NULL DEFAULT '',
 	active_sandbox_image_ref TEXT NOT NULL DEFAULT '',
 	pending_exec_mode TEXT NOT NULL DEFAULT '',
@@ -55,7 +56,7 @@ CREATE TABLE IF NOT EXISTS scheduled_jobs (
 	schedule TEXT NOT NULL,
 	cwd TEXT NOT NULL,
 	prompt TEXT NOT NULL,
-	exec_mode TEXT NOT NULL DEFAULT 'sandbox',
+	exec_mode TEXT NOT NULL DEFAULT 'workspace-write',
 	sandbox_image TEXT NOT NULL DEFAULT '',
 	model TEXT NOT NULL DEFAULT '',
 	enabled INTEGER NOT NULL DEFAULT 1,
@@ -70,7 +71,7 @@ CREATE TABLE IF NOT EXISTS event_queue (
 	job_id TEXT NOT NULL DEFAULT '',
 	cwd TEXT NOT NULL,
 	prompt TEXT NOT NULL,
-	exec_mode TEXT NOT NULL DEFAULT 'sandbox',
+	exec_mode TEXT NOT NULL DEFAULT 'workspace-write',
 	sandbox_image TEXT NOT NULL DEFAULT '',
 	model TEXT NOT NULL DEFAULT '',
 	status TEXT NOT NULL DEFAULT 'queued',
@@ -403,7 +404,7 @@ func (s *Store) UpsertSupervisedRun(ctx context.Context, r SupervisedRun) error 
 		r.AcknowledgedIntentsJSON = "[]"
 	}
 	if r.ActiveExecMode == "" {
-		r.ActiveExecMode = "host"
+		r.ActiveExecMode = string(policy.SandboxWorkspaceWrite)
 	}
 	if r.Source == "" {
 		r.Source = "acp"
@@ -749,7 +750,7 @@ func (s *Store) AddScheduledJob(ctx context.Context, job ScheduledJob) (Schedule
 	defer s.mu.Unlock()
 	now := time.Now().UTC()
 	if job.ExecMode == "" {
-		job.ExecMode = "sandbox"
+		job.ExecMode = string(policy.SandboxWorkspaceWrite)
 	}
 	if job.CreatedAt == "" {
 		job.CreatedAt = formatTS(now)
@@ -852,7 +853,7 @@ func (s *Store) AdvanceDueJobs(ctx context.Context, now time.Time, computeNext f
 	for _, j := range due {
 		execMode := strings.TrimSpace(j.execMode)
 		if execMode == "" {
-			execMode = "sandbox"
+			execMode = string(policy.SandboxWorkspaceWrite)
 		}
 		eventID := fmt.Sprintf("job:%s:%s", j.id, j.nextRunAt)
 		res, err := tx.ExecContext(ctx, `
@@ -881,13 +882,13 @@ func (s *Store) AdvanceDueJobs(ctx context.Context, now time.Time, computeNext f
 	return inserted, tx.Commit()
 }
 
-// EnqueueEvent idempotently inserts one event into event_queue (default exec_mode = sandbox).
+// EnqueueEvent idempotently inserts one event into event_queue (default exec_mode = workspace-write).
 func (s *Store) EnqueueEvent(ctx context.Context, ev QueueEvent) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := formatTS(time.Now())
 	if strings.TrimSpace(ev.ExecMode) == "" {
-		ev.ExecMode = "sandbox"
+		ev.ExecMode = string(policy.SandboxWorkspaceWrite)
 	}
 	if ev.CreatedAt == "" {
 		ev.CreatedAt = now
@@ -959,7 +960,7 @@ func (s *Store) ClaimNextQueuedEvent(
 	sessionID, sessionDB, journalDir := derivePaths(ev.ID, ev.CWD)
 	execMode := strings.TrimSpace(ev.ExecMode)
 	if execMode == "" {
-		execMode = "sandbox"
+		execMode = string(policy.SandboxWorkspaceWrite)
 	}
 	now := formatTS(time.Now())
 	res, err := tx.ExecContext(ctx, `

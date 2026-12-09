@@ -288,8 +288,8 @@ func TestCLIMCPConfigReadOnlyAllowlistPromptAndClose(t *testing.T) {
 	}
 
 	// Readonly mode exposes ONLY allowlisted Control read-only tools + readOnlyHint parallel__web_search.
-	if _, err := host.switchExecMode(ctx, execModeReadOnly); err != nil {
-		t.Fatalf("switchExecMode readonly: %v", err)
+	if _, err := host.switchPolicyMode(ctx, "read-only"); err != nil {
+		t.Fatalf("switchPolicyMode read-only: %v", err)
 	}
 	roTools, err := host.buildModeTools(ctx, res, routes)
 	if err != nil {

@@ -140,7 +140,7 @@ func TestE2E3_Transient429RetryAcrossRestart_ACPPath(t *testing.T) {
 		MemoryDir:          memDir,
 		HomeDir:            homeDir,
 		DefaultCWD:         workDir,
-		DefaultACPExecMode: "host",
+		DefaultSandboxMode: "danger-full-access",
 		API:                "openai-completions",
 		BaseURL:            srv.URL + "/v1",
 		APIKey:             "test-key",
@@ -274,7 +274,7 @@ func TestE2E3_Transient503RetryAcrossRestart_QueuePath(t *testing.T) {
 		Schedule:  "@every 1h",
 		CWD:       workDir,
 		Prompt:    "run scheduled 503 test",
-		ExecMode:  "host",
+		ExecMode:  "danger-full-access",
 		Enabled:   true,
 		NextRunAt: dueAt,
 	}); err != nil {
@@ -367,7 +367,7 @@ func TestE2E3_Permanent401ImmediateNeedsAttention(t *testing.T) {
 		ID:       "ev-401",
 		CWD:      workDir,
 		Prompt:   "trigger 401",
-		ExecMode: "host",
+		ExecMode: "danger-full-access",
 	}); err != nil {
 		t.Fatal(err)
 	}

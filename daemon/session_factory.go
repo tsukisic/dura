@@ -114,7 +114,6 @@ type StandardFactoryConfig struct {
 	BaseURL               string
 	APIKey                string
 	System                string
-	DefaultExecMode       string
 	DefaultSandboxMode    string
 	DefaultSandboxBackend string
 	DefaultNetworkAccess  *bool
@@ -352,21 +351,19 @@ func (f *StandardSessionFactory) resolveSessionPolicy(params SessionOpenParams, 
 
 	modeRaw := strings.TrimSpace(params.ExecMode)
 	if modeRaw != "" {
-		if _, err := policy.ParseSandboxMode(modeRaw); err == nil {
-			resolveIn.FlagSandboxMode = modeRaw
-		} else {
-			resolveIn.FlagExecMode = modeRaw
+		sm, sb, err := policy.DecodeStoredMode(modeRaw)
+		if err != nil {
+			return policy.ResolvedConfig{}, err
 		}
-	} else {
-		if strings.TrimSpace(f.cfg.DefaultSandboxMode) != "" {
-			resolveIn.FlagSandboxMode = f.cfg.DefaultSandboxMode
-		} else if strings.TrimSpace(f.cfg.DefaultExecMode) != "" {
-			if _, err := policy.ParseSandboxMode(f.cfg.DefaultExecMode); err == nil {
-				resolveIn.FlagSandboxMode = f.cfg.DefaultSandboxMode
-			} else {
-				resolveIn.FlagExecMode = f.cfg.DefaultExecMode
-			}
+		resolveIn.FlagSandboxMode = string(sm)
+		// Only apply legacy-inferred backend (e.g. "container" -> docker) when
+		// daemon/caller has not explicitly configured SandboxBackend, and do not
+		// let legacy "sandbox" override an explicit docker backend setting.
+		if sb == policy.BackendDocker && resolveIn.FlagSandboxBackend == "" {
+			resolveIn.FlagSandboxBackend = string(sb)
 		}
+	} else if strings.TrimSpace(f.cfg.DefaultSandboxMode) != "" {
+		resolveIn.FlagSandboxMode = f.cfg.DefaultSandboxMode
 	}
 	return policy.Resolve(resolveIn)
 }

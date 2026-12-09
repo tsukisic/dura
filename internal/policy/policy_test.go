@@ -95,17 +95,17 @@ func TestResolveDefaultsAndQueueIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Resolve default: %v", err)
 	}
-	if def.Policy.SandboxMode != SandboxWorkspaceWrite || def.Policy.SandboxBackend != BackendOS || def.Policy.NetworkAccess || !def.Policy.AgentsEnabled || def.Policy.IsLegacy() {
+	if def.Policy.SandboxMode != SandboxWorkspaceWrite || def.Policy.SandboxBackend != BackendOS || def.Policy.NetworkAccess || !def.Policy.AgentsEnabled {
 		t.Fatalf("unexpected new defaults: %+v", def.Policy)
 	}
 
-	// Legacy --exec-mode host preserves legacy semantics (agents.enabled=false by default).
-	leg, err := Resolve(ResolveInput{HomeDir: home, CWD: work, Source: "cli", FlagExecMode: "host"})
+	// Explicit danger-full-access preserves agents.enabled=true by default.
+	dfa, err := Resolve(ResolveInput{HomeDir: home, CWD: work, Source: "cli", FlagSandboxMode: "danger-full-access"})
 	if err != nil {
-		t.Fatalf("Resolve legacy host: %v", err)
+		t.Fatalf("Resolve danger-full-access: %v", err)
 	}
-	if !leg.Policy.IsLegacy() || leg.Policy.LegacyExecMode != "host" || leg.Policy.SandboxMode != SandboxDangerFullAccess || leg.Policy.AgentsEnabled {
-		t.Fatalf("unexpected legacy host policy: %+v", leg.Policy)
+	if dfa.Policy.SandboxMode != SandboxDangerFullAccess || dfa.Policy.SandboxBackend != BackendOS || !dfa.Policy.AgentsEnabled {
+		t.Fatalf("unexpected danger-full-access policy: %+v", dfa.Policy)
 	}
 
 	// Queue source ignores user interactive networkAccess=true and disables trusted project hooks/MCP!
@@ -175,5 +175,105 @@ func TestFilterBuiltinToolNamesAcrossAllModes(t *testing.T) {
 	got, err = FilterBuiltinToolNames(allExec, allExec, ToolFilter{NoBuiltins: true})
 	if err != nil || len(got) != 0 {
 		t.Fatalf("no-builtin-tools = %v, %v; want empty", got, err)
+	}
+}
+
+func TestDecodeStoredModeAndLegacySnapshotCompatibility(t *testing.T) {
+	cases := []struct {
+		raw         string
+		wantMode    SandboxMode
+		wantBackend SandboxBackend
+	}{
+		{"host", SandboxDangerFullAccess, BackendOS},
+		{"readonly", SandboxReadOnly, BackendOS},
+		{"ro", SandboxReadOnly, BackendOS},
+		{"sandbox", SandboxWorkspaceWrite, BackendOS},
+		{"container", SandboxWorkspaceWrite, BackendDocker},
+		{"workspace-write", SandboxWorkspaceWrite, ""},
+		{"read-only", SandboxReadOnly, ""},
+		{"danger-full-access", SandboxDangerFullAccess, ""},
+	}
+	for _, tc := range cases {
+		sm, sb, err := DecodeStoredMode(tc.raw)
+		if err != nil {
+			t.Fatalf("DecodeStoredMode(%q) unexpected error: %v", tc.raw, err)
+		}
+		if sm != tc.wantMode || sb != tc.wantBackend {
+			t.Fatalf("DecodeStoredMode(%q) = (%q, %q), want (%q, %q)", tc.raw, sm, sb, tc.wantMode, tc.wantBackend)
+		}
+	}
+	if _, _, err := DecodeStoredMode("invalid-mode"); err == nil {
+		t.Fatal("expected invalid stored mode to fail")
+	}
+
+	// WithModeSwitch only accepts canonical SandboxMode names (legacy names retired).
+	base := EffectivePolicy{
+		Version:        PolicySnapshotVersion,
+		SandboxMode:    SandboxWorkspaceWrite,
+		SandboxBackend: BackendDocker,
+		AgentsEnabled:  true,
+	}
+	for _, retired := range []string{"host", "readonly", "ro", "sandbox", "container"} {
+		if _, err := base.WithModeSwitch(retired); err == nil {
+			t.Fatalf("WithModeSwitch(%q) should reject retired legacy alias", retired)
+		}
+	}
+	switched, err := base.WithModeSwitch("read-only")
+	if err != nil {
+		t.Fatalf("WithModeSwitch(read-only): %v", err)
+	}
+	if switched.SandboxMode != SandboxReadOnly || switched.SandboxBackend != BackendDocker || !switched.AgentsEnabled {
+		t.Fatalf("WithModeSwitch(read-only) = %+v, want read-only preserving docker & agentsEnabled", switched)
+	}
+
+	// UnmarshalSnapshot decodes old persisted snapshots containing legacyExecMode into orthogonal fields.
+	snap, err := UnmarshalSnapshot(`{"version":1,"legacyExecMode":"container","agentsEnabled":true}`)
+	if err != nil {
+		t.Fatalf("UnmarshalSnapshot legacy container: %v", err)
+	}
+	if snap.SandboxMode != SandboxWorkspaceWrite || snap.SandboxBackend != BackendDocker || !snap.AgentsEnabled {
+		t.Fatalf("UnmarshalSnapshot legacy container = %+v", snap)
+	}
+	if snap.StoredModeString() != string(SandboxWorkspaceWrite) {
+		t.Fatalf("StoredModeString() = %q, want workspace-write", snap.StoredModeString())
+	}
+}
+
+func TestResolveRejectsRetiredExecModeAndHonorsDockerBackendWithoutSandboxMode(t *testing.T) {
+	home := t.TempDir()
+	cwd := t.TempDir()
+
+	// 1. User settings with sandboxBackend="docker" and omitted sandboxMode must honor docker.
+	writeJSONFile(t, filepath.Join(home, "settings.json"), map[string]any{
+		"sandboxBackend": "docker",
+	})
+	res, err := Resolve(ResolveInput{HomeDir: home, CWD: cwd, Source: "cli"})
+	if err != nil {
+		t.Fatalf("Resolve(docker backend without sandboxMode): %v", err)
+	}
+	if res.Policy.SandboxMode != SandboxWorkspaceWrite || res.Policy.SandboxBackend != BackendDocker {
+		t.Fatalf("got %+v, want workspace-write + docker", res.Policy)
+	}
+
+	// 2. User settings with retired execMode="readonly" must fail closed instead of widening.
+	writeJSONFile(t, filepath.Join(home, "settings.json"), map[string]any{
+		"execMode": "readonly",
+	})
+	if _, err := Resolve(ResolveInput{HomeDir: home, CWD: cwd, Source: "cli"}); err == nil {
+		t.Fatal("expected error for retired user settings execMode, got nil")
+	}
+
+	// 3. Trusted project settings with retired execMode="readonly" must also fail closed instead of silently widening.
+	writeJSONFile(t, filepath.Join(home, "settings.json"), map[string]any{
+		"sandboxMode": "danger-full-access",
+	})
+	writeJSONFile(t, filepath.Join(cwd, ".dura", "settings.json"), map[string]any{
+		"execMode": "readonly",
+	})
+	if err := resources.SetTrust(cwd, home, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Resolve(ResolveInput{HomeDir: home, CWD: cwd, Source: "cli"}); err == nil {
+		t.Fatal("expected error for retired project settings execMode, got nil")
 	}
 }

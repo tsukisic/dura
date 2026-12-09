@@ -367,10 +367,7 @@ func (r *SessionRegistry) CreateSession(ctx context.Context, connID string, req 
 		}
 	}
 
-	execMode := r.daemon.cfg.DefaultACPExecMode
-	if execMode == "" && r.daemon.cfg.DefaultSandboxMode != "" {
-		execMode = r.daemon.cfg.DefaultSandboxMode
-	}
+	execMode := r.daemon.cfg.DefaultSandboxMode
 	sess, err := r.factory.OpenSession(ctx, SessionOpenParams{
 		SessionID:             sessionID,
 		SessionDB:             sessionDB,
@@ -550,10 +547,7 @@ func (r *SessionRegistry) OpenSession(ctx context.Context, connID string, req ac
 		return nil, fmt.Errorf("daemon: invalid additionalDirectories: %w", err)
 	}
 
-	execMode := r.daemon.cfg.DefaultACPExecMode
-	if execMode == "" && r.daemon.cfg.DefaultSandboxMode != "" {
-		execMode = r.daemon.cfg.DefaultSandboxMode
-	}
+	execMode := r.daemon.cfg.DefaultSandboxMode
 	sandboxImage := r.daemon.cfg.DefaultSandboxImage
 	var activePol *policy.EffectivePolicy
 	if hasRun {

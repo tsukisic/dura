@@ -530,10 +530,10 @@ func TestE2E2_PendingModeSwitchAndRecoveryPromotion(t *testing.T) {
 		return agent.Reply{Content: []agent.Block{{Type: "text", Text: "ok"}}, StopReason: "stop"}, nil
 	}}
 	factory := daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{
-		Provider:        prov,
-		Model:           "test-model",
-		DefaultExecMode: "host",
-		AutoRetry:       false,
+		Provider:           prov,
+		Model:              "test-model",
+		DefaultSandboxMode: "danger-full-access",
+		AutoRetry:          false,
 	})
 	d, err := daemon.Start(ctx, daemon.Config{
 		DataDir:            dataDir,
@@ -556,41 +556,41 @@ func TestE2E2_PendingModeSwitchAndRecoveryPromotion(t *testing.T) {
 	newRes := c.call("session/new", map[string]any{"cwd": workDir})
 	sid := newRes["result"].(map[string]any)["sessionId"].(string)
 
-	// 1. Candidate build failure (invalid mode) must leave active_exec_mode='host' and pending_exec_mode=''!
+	// 1. Candidate build failure (invalid mode) must leave active_exec_mode='danger-full-access' and pending_exec_mode=''!
 	badMode := c.call("session/set_mode", map[string]any{"sessionId": sid, "modeId": "nonexistent_mode"})
 	if badMode["error"] == nil {
 		t.Fatalf("expected invalid mode rejected, got %+v", badMode)
 	}
 	run, _, _ := d.Store().GetSupervisedRun(ctx, sid)
-	if run.ActiveExecMode != "host" || run.PendingExecMode != "" {
+	if run.ActiveExecMode != "danger-full-access" || run.PendingExecMode != "" {
 		t.Fatalf("candidate failure mutated daemon.db: active=%q pending=%q", run.ActiveExecMode, run.PendingExecMode)
 	}
 
-	// 2. Valid switch host -> readonly commits pending_* -> active_* and clears pending_*.
-	okMode := c.call("session/set_mode", map[string]any{"sessionId": sid, "modeId": "readonly"})
+	// 2. Valid switch danger-full-access -> read-only commits pending_* -> active_* and clears pending_*.
+	okMode := c.call("session/set_mode", map[string]any{"sessionId": sid, "modeId": "read-only"})
 	if okMode["error"] != nil {
-		t.Fatalf("set_mode readonly failed: %v", okMode["error"])
+		t.Fatalf("set_mode read-only failed: %v", okMode["error"])
 	}
 	run, _, _ = d.Store().GetSupervisedRun(ctx, sid)
-	if run.ActiveExecMode != "readonly" || run.PendingExecMode != "" {
-		t.Fatalf("after valid switch: active=%q pending=%q, want active=readonly pending=''", run.ActiveExecMode, run.PendingExecMode)
+	if run.ActiveExecMode != "read-only" || run.PendingExecMode != "" {
+		t.Fatalf("after valid switch: active=%q pending=%q, want active=read-only pending=''", run.ActiveExecMode, run.PendingExecMode)
 	}
 
-	// 3. Run a turn in readonly mode (pins readonly tool fingerprints), close ACP client,
-	// simulate crash mid-switch (active=host, pending=readonly, state=active) -> Supervisor
-	// matches pending_exec_mode=readonly via VerifyRecoveredToolFingerprints and promotes it!
+	// 3. Run a turn in read-only mode (pins read-only tool fingerprints), close ACP client,
+	// simulate crash mid-switch (active=danger-full-access, pending=read-only, state=active) -> Supervisor
+	// matches pending_exec_mode=read-only via VerifyRecoveredToolFingerprints and promotes it!
 	pRes := c.call("session/prompt", map[string]any{
 		"sessionId": sid,
-		"prompt":    []any{map[string]any{"type": "text", "text": "readonly turn"}},
+		"prompt":    []any{map[string]any{"type": "text", "text": "read-only turn"}},
 	})
 	if pRes["error"] != nil {
-		t.Fatalf("prompt in readonly: %v", pRes["error"])
+		t.Fatalf("prompt in read-only: %v", pRes["error"])
 	}
 	_ = c.call("session/close", map[string]any{"sessionId": sid})
 
 	run, _, _ = d.Store().GetSupervisedRun(ctx, sid)
-	run.ActiveExecMode = "host"
-	run.PendingExecMode = "readonly"
+	run.ActiveExecMode = "danger-full-access"
+	run.PendingExecMode = "read-only"
 	run.State = daemon.RunStateActive
 	if err := d.Store().UpsertSupervisedRun(ctx, run); err != nil {
 		t.Fatal(err)
@@ -598,7 +598,7 @@ func TestE2E2_PendingModeSwitchAndRecoveryPromotion(t *testing.T) {
 
 	waitForCondition(t, 5*time.Second, "pending_exec_mode promoted on recovery", func() bool {
 		r, ok, _ := d.Store().GetSupervisedRun(ctx, sid)
-		return ok && r.State == daemon.RunStateCompleted && r.ActiveExecMode == "readonly" && r.PendingExecMode == ""
+		return ok && r.State == daemon.RunStateCompleted && r.ActiveExecMode == "read-only" && r.PendingExecMode == ""
 	})
 }
 

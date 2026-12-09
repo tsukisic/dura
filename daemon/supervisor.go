@@ -482,15 +482,37 @@ func hasSubagentDocument(raw durable.RawInspection) bool {
 	return ok && len(doc.Value) > 0
 }
 
+func applyStoredModeOverride(p policy.EffectivePolicy, storedMode string) (policy.EffectivePolicy, bool) {
+	sm, sb, err := policy.DecodeStoredMode(storedMode)
+	if err != nil {
+		return p, false
+	}
+	p.Version = policy.PolicySnapshotVersion
+	p.SandboxMode = sm
+	// Preserve an explicit backend already persisted in the snapshot (e.g. a
+	// legacy "sandbox" row whose snapshot recorded sandboxBackend="docker");
+	// only fill from the legacy alias when the snapshot has no backend set.
+	if p.SandboxBackend == "" {
+		if sb != "" {
+			p.SandboxBackend = sb
+		} else {
+			p.SandboxBackend = policy.BackendOS
+		}
+	}
+	return p, true
+}
+
 func decodeRunPolicies(run SupervisedRun) (activePol, pendingPol *policy.EffectivePolicy) {
 	if run.PolicySnapshotVersion <= 0 {
 		return nil, nil
 	}
 	if strings.TrimSpace(run.ActivePolicyJSON) != "" {
 		if p, err := policy.UnmarshalSnapshot(run.ActivePolicyJSON); err == nil {
-			if strings.TrimSpace(run.ActiveExecMode) != "" && p.StoredModeString() != run.ActiveExecMode {
-				if adjusted, adjErr := p.WithModeSwitch(run.ActiveExecMode); adjErr == nil {
-					p = adjusted
+			if strings.TrimSpace(run.ActiveExecMode) != "" {
+				if sm, _, decErr := policy.DecodeStoredMode(run.ActiveExecMode); decErr == nil && (p.SandboxMode != sm || p.SandboxBackend == "") {
+					if adjusted, ok := applyStoredModeOverride(p, run.ActiveExecMode); ok {
+						p = adjusted
+					}
 				}
 			}
 			activePol = &p
@@ -499,15 +521,15 @@ func decodeRunPolicies(run SupervisedRun) (activePol, pendingPol *policy.Effecti
 	if strings.TrimSpace(run.PendingExecMode) != "" {
 		if strings.TrimSpace(run.PendingPolicyJSON) != "" {
 			if p, err := policy.UnmarshalSnapshot(run.PendingPolicyJSON); err == nil {
-				if p.StoredModeString() != run.PendingExecMode {
-					if adjusted, adjErr := p.WithModeSwitch(run.PendingExecMode); adjErr == nil {
+				if sm, _, decErr := policy.DecodeStoredMode(run.PendingExecMode); decErr == nil && (p.SandboxMode != sm || p.SandboxBackend == "") {
+					if adjusted, ok := applyStoredModeOverride(p, run.PendingExecMode); ok {
 						p = adjusted
 					}
 				}
 				pendingPol = &p
 			}
 		} else if activePol != nil {
-			if adjusted, err := activePol.WithModeSwitch(run.PendingExecMode); err == nil {
+			if adjusted, ok := applyStoredModeOverride(*activePol, run.PendingExecMode); ok {
 				pendingPol = &adjusted
 			}
 		}

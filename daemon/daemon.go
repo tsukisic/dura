@@ -51,7 +51,6 @@ type Config struct {
 	HomeDir               string
 	SessionDir            string
 	DefaultCWD            string
-	DefaultACPExecMode    string // legacy --exec-mode override (empty = unset)
 	DefaultSandboxMode    string // --sandbox override (empty = use settings.json or workspace-write)
 	DefaultSandboxBackend string // --sandbox-backend override (empty = use settings.json or os)
 	DefaultNetworkAccess  *bool  // --network-access override (nil = use settings.json or false)
@@ -225,7 +224,6 @@ func Start(ctx context.Context, cfg Config) (*Daemon, error) {
 			API:                   cfg.API,
 			BaseURL:               cfg.BaseURL,
 			APIKey:                cfg.APIKey,
-			DefaultExecMode:       cfg.DefaultACPExecMode,
 			DefaultSandboxMode:    cfg.DefaultSandboxMode,
 			DefaultSandboxBackend: cfg.DefaultSandboxBackend,
 			DefaultNetworkAccess:  cfg.DefaultNetworkAccess,

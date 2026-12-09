@@ -64,7 +64,7 @@ func TestE2E5_DuraACPProxyFallbackErrorSemanticsAndDuradCLI(t *testing.T) {
 			HomeDir:            filepath.Join(root, "home"),
 			DefaultCWD:         workDir,
 			Model:              "test-model",
-			SessionFactory:     daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{Provider: simpleTestProvider{}, Model: "test-model", DefaultExecMode: "host"}),
+			SessionFactory:     daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{Provider: simpleTestProvider{}, Model: "test-model", DefaultSandboxMode: "danger-full-access"}),
 			DisableMemoryLoops: true,
 			TickInterval:       25 * time.Millisecond,
 		})

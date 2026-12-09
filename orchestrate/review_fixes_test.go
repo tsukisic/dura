@@ -258,7 +258,7 @@ func TestP0_2_DowngradeToReadOnlyBlocksSendSubagentToHostChild(t *testing.T) {
 	}
 
 	// Also verify buildChildTools refuses host tools when downgraded to readonly.
-	if _, err := mgr.buildChildTools(s.SubagentHost(), SubagentRecord{
+	if _, err := mgr.buildChildTools(t.Context(), s.SubagentHost(), SubagentRecord{
 		ID: "worker-w", Mode: "host", WorkDir: workDir, JournalDir: filepath.Join(t.TempDir(), "j"),
 	}, mgr.config()); err == nil {
 		t.Fatal("buildChildTools must refuse host tools when parent is downgraded to readonly")

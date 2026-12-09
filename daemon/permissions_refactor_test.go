@@ -22,6 +22,7 @@ import (
 	"github.com/tsukisic/dura/codingtools"
 	"github.com/tsukisic/dura/daemon"
 	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/durablesession"
 	"github.com/tsukisic/dura/internal/policy"
 	"github.com/tsukisic/dura/resources"
 	_ "modernc.org/sqlite"
@@ -205,7 +206,7 @@ func TestDaemonReadOnlyFiltersNonReadOnlyMCPTools(t *testing.T) {
 		SessionDB: filepath.Join(root, "ro-live.sqlite"),
 		CWD:       workDir,
 		Source:    "acp",
-		ExecMode:  "readonly",
+		ExecMode:  "read-only",
 		MCPServers: []acp.MCPServerConfig{{
 			Type: "http",
 			Name: "host_mixed",
@@ -721,5 +722,165 @@ func TestDaemonExplicitSystemPromptOverridePreserved(t *testing.T) {
 	}
 	if got[1] != "PARAMS_EXPLICIT_SYSTEM" {
 		t.Fatalf("params system override broken: got %q", got[1])
+	}
+}
+
+type noopSandboxRunner struct{}
+
+func (noopSandboxRunner) Kind() string { return "noop" }
+func (noopSandboxRunner) Run(_ context.Context, _, _ string, _ time.Duration, _ func(string)) (codingtools.CommandResult, error) {
+	return codingtools.CommandResult{}, nil
+}
+func (noopSandboxRunner) Close() error { return nil }
+
+func TestLegacyDaemonDBRowsDecodeToOrthogonalPolicyWithV3Roles(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("HOME", t.TempDir())
+	root := shortTempDir(t)
+	homeDir := filepath.Join(root, "home")
+	workDir := filepath.Join(root, "work")
+	for _, dir := range []string{homeDir, workDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	store, err := daemon.OpenStore(filepath.Join(root, daemon.DaemonDBFilename))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	// Verify empty defaults converge to workspace-write across Store methods.
+	if err := store.UpsertSupervisedRun(ctx, daemon.SupervisedRun{
+		SessionID: "default-run",
+		SessionDB: filepath.Join(root, "default-run.sqlite"),
+		CWD:       workDir,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defRun, ok, err := store.GetSupervisedRun(ctx, "default-run")
+	if err != nil || !ok || defRun.ActiveExecMode != string(policy.SandboxWorkspaceWrite) {
+		t.Fatalf("UpsertSupervisedRun default ActiveExecMode = %q (ok=%v err=%v), want workspace-write", defRun.ActiveExecMode, ok, err)
+	}
+	defJob, err := store.AddScheduledJob(ctx, daemon.ScheduledJob{
+		ID:        "default-job",
+		Schedule:  "@every 1h",
+		CWD:       workDir,
+		Prompt:    "check",
+		Enabled:   true,
+		NextRunAt: time.Now().UTC().Add(time.Hour).Format(time.RFC3339Nano),
+	})
+	if err != nil || defJob.ExecMode != string(policy.SandboxWorkspaceWrite) {
+		t.Fatalf("AddScheduledJob default ExecMode = %q (err=%v), want workspace-write", defJob.ExecMode, err)
+	}
+
+	// Verify legacy daemon.db rows ("host", "readonly", "sandbox", "container") with
+	// policy_snapshot_version=0 and empty active_policy_json decode cleanly into
+	// orthogonal (SandboxMode, SandboxBackend) while keeping v3 subagent roles active.
+	prov := &ctxScriptedProvider{fn: func(_ context.Context, _ agent.Request) (agent.Reply, error) {
+		return agent.Reply{Content: []agent.Block{{Type: "text", Text: "ok"}}, StopReason: "stop"}, nil
+	}}
+	factory := daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{
+		HomeDir:  homeDir,
+		Provider: prov,
+		Model:    "test-model",
+		SandboxRunnerFactory: func(_ codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
+			return noopSandboxRunner{}, nil
+		},
+	})
+
+	cases := []struct {
+		legacyMode  string
+		wantMode    policy.SandboxMode
+		wantBackend policy.SandboxBackend
+	}{
+		{"host", policy.SandboxDangerFullAccess, policy.BackendOS},
+		{"readonly", policy.SandboxReadOnly, policy.BackendOS},
+		{"sandbox", policy.SandboxWorkspaceWrite, policy.BackendOS},
+		{"container", policy.SandboxWorkspaceWrite, policy.BackendDocker},
+	}
+
+	type snapshotGetter interface {
+		ActivePolicySnapshot() (int, string)
+	}
+
+	for _, tc := range cases {
+		sid := "legacy-" + tc.legacyMode
+		sessDB := filepath.Join(root, sid+".sqlite")
+		if err := store.UpsertSupervisedRun(ctx, daemon.SupervisedRun{
+			SessionID:             sid,
+			SessionDB:             sessDB,
+			CWD:                   workDir,
+			Source:                "acp",
+			State:                 daemon.RunStateIdle,
+			ActiveExecMode:        tc.legacyMode,
+			ActiveSandboxImageRef: "alpine:3.21",
+			PolicySnapshotVersion: 0,
+			ActivePolicyJSON:      "",
+		}); err != nil {
+			t.Fatalf("UpsertSupervisedRun(%s): %v", tc.legacyMode, err)
+		}
+		run, ok, err := store.GetSupervisedRun(ctx, sid)
+		if err != nil || !ok {
+			t.Fatalf("GetSupervisedRun(%s): ok=%v err=%v", sid, ok, err)
+		}
+
+		params := daemon.SessionOpenParams{
+			SessionID:    run.SessionID,
+			SessionDB:    run.SessionDB,
+			CWD:          run.CWD,
+			Source:       run.Source,
+			ExecMode:     run.ActiveExecMode,
+			SandboxImage: run.ActiveSandboxImageRef,
+			Model:        "test-model",
+		}
+		sess, err := factory.OpenSession(ctx, params)
+		if err != nil {
+			t.Fatalf("OpenSession(%s): %v", tc.legacyMode, err)
+		}
+		if sess.ExecMode() != string(tc.wantMode) {
+			_ = sess.Close()
+			t.Fatalf("legacy %q: ExecMode() = %q, want %q", tc.legacyMode, sess.ExecMode(), tc.wantMode)
+		}
+		sg, ok := sess.(snapshotGetter)
+		if !ok {
+			_ = sess.Close()
+			t.Fatalf("legacy %q: session does not implement ActivePolicySnapshot", tc.legacyMode)
+		}
+		ver, snapJSON := sg.ActivePolicySnapshot()
+		if ver != policy.PolicySnapshotVersion || snapJSON == "" {
+			_ = sess.Close()
+			t.Fatalf("legacy %q: unexpected snapshot ver=%d json=%q", tc.legacyMode, ver, snapJSON)
+		}
+		eff, err := policy.UnmarshalSnapshot(snapJSON)
+		if err != nil {
+			_ = sess.Close()
+			t.Fatalf("legacy %q: UnmarshalSnapshot: %v", tc.legacyMode, err)
+		}
+		if eff.SandboxMode != tc.wantMode || eff.SandboxBackend != tc.wantBackend || !eff.AgentsEnabled {
+			_ = sess.Close()
+			t.Fatalf("legacy %q: decoded policy = %+v, want mode=%q backend=%q agentsEnabled=true", tc.legacyMode, eff, tc.wantMode, tc.wantBackend)
+		}
+		_ = sess.Close()
+
+		tools, closer, err := factory.BuildToolCatalog(ctx, params)
+		if err != nil {
+			t.Fatalf("BuildToolCatalog(%s): %v", tc.legacyMode, err)
+		}
+		foundV3 := false
+		for _, tl := range tools {
+			if tl.Spec().Name == "spawn_subagent" {
+				if v, ok := tl.(durablesession.ToolVersion); ok && v.DurableToolVersion() == "3/tree/spawn_subagent" {
+					foundV3 = true
+				}
+			}
+		}
+		if closer != nil {
+			_ = closer()
+		}
+		if !foundV3 {
+			t.Fatalf("legacy %q: expected v3 spawn_subagent (3/tree/spawn_subagent) to stay enabled", tc.legacyMode)
+		}
 	}
 }

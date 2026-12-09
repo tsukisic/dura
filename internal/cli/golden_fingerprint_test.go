@@ -15,6 +15,7 @@ import (
 	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/durablesession"
 	"github.com/tsukisic/dura/filejournal"
+	"github.com/tsukisic/dura/internal/policy"
 	"github.com/tsukisic/dura/orchestrate"
 	"github.com/tsukisic/dura/resources"
 	"github.com/tsukisic/dura/sdk/durabletool"
@@ -160,7 +161,7 @@ func TestGoldenToolFingerprintsRunAndExec(t *testing.T) {
 	treeMgr := orchestrate.NewTreeManager(orchestrate.TreeConfig{
 		Pool:       pool,
 		WorkDir:    canonCWD,
-		ParentMode: string(execModeHost),
+		ParentMode: string(policy.SandboxDangerFullAccess),
 		MaxDepth:   1,
 	})
 	host := &toolHost{
@@ -169,7 +170,11 @@ func TestGoldenToolFingerprintsRunAndExec(t *testing.T) {
 		options: options{offline: true, subagents: true},
 		treeMgr: treeMgr,
 		runtime: &modeRuntime{
-			mode:      execModeHost,
+			effPolicy: &policy.EffectivePolicy{
+				Version:        policy.PolicySnapshotVersion,
+				SandboxMode:    policy.SandboxDangerFullAccess,
+				SandboxBackend: policy.BackendOS,
+			},
 			subagents: true,
 			pool:      pool,
 			treeMgr:   treeMgr,
@@ -210,7 +215,7 @@ func TestGoldenToolFingerprintsRunAndExec(t *testing.T) {
 	})
 
 	// 4. Exec readonly mode (RestrictedHostBackend + ModeReadOnly + treeMgr.Tools)
-	host.runtime.mode = execModeReadOnly
+	host.runtime.effPolicy.SandboxMode = policy.SandboxReadOnly
 	roTools, err := host.buildModeTools(ctx, res, nil)
 	if err != nil {
 		t.Fatal(err)

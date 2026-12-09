@@ -31,8 +31,7 @@ type options struct {
 	toolsExplicit                                      bool
 	excludeTools                                       string
 	mode, api, endpoint, model, session, system, tools string
-	execMode, sandboxImage                             string
-	execModeExplicit                                   bool
+	sandboxImage                                       string
 	sandboxMode, sandboxBackend                        string
 	networkAccess, networkAccessExplicit               bool
 	mcpURL, mcpTokenEnv, mcpConfig, traceFile          string
@@ -71,8 +70,7 @@ func newOptionsFlagSet(o *options, stderr io.Writer) *flag.FlagSet {
 	f.StringVar(&o.sandboxMode, "sandbox", "", "sandbox mode: workspace-write (default), read-only, or danger-full-access")
 	f.StringVar(&o.sandboxBackend, "sandbox-backend", "", "sandbox backend for workspace-write: os (default) or docker")
 	f.BoolVar(&o.networkAccess, "network-access", false, "allow network access inside workspace-write sandbox")
-	f.StringVar(&o.execMode, "exec-mode", "", "legacy execution mode: host, readonly, sandbox, or container")
-	f.StringVar(&o.sandboxImage, "sandbox-image", os.Getenv("DURA_SANDBOX_IMAGE"), "Docker image reference for docker/container sandbox")
+	f.StringVar(&o.sandboxImage, "sandbox-image", os.Getenv("DURA_SANDBOX_IMAGE"), "Docker image reference for docker sandbox")
 	f.StringVar(&o.mcpURL, "mcp-url", os.Getenv("DURA_MCP_URL"), "external Streamable HTTP MCP endpoint URL")
 	f.StringVar(&o.mcpTokenEnv, "mcp-token-env", os.Getenv("DURA_MCP_TOKEN_ENV"), "environment variable holding bearer token for --mcp-url")
 	f.StringVar(&o.mcpConfig, "mcp-config", os.Getenv("DURA_MCP_CONFIG"), "path to JSON file defining mcpServers")
@@ -127,9 +125,6 @@ func parseOptions(args []string, stderr io.Writer) (options, error) {
 		if opt.Name == "tools" || opt.Name == "t" {
 			o.toolsExplicit = true
 		}
-		if opt.Name == "exec-mode" {
-			o.execModeExplicit = true
-		}
 		if opt.Name == "network-access" {
 			o.networkAccessExplicit = true
 		}
@@ -158,9 +153,6 @@ func parseOptions(args []string, stderr io.Writer) (options, error) {
 	if err := agent.ToolExecutionMode(o.toolExecution).Validate(); err != nil {
 		return o, err
 	}
-	if strings.TrimSpace(o.sandboxMode) != "" && strings.TrimSpace(o.execMode) != "" {
-		return o, errors.New("cannot combine --sandbox and --exec-mode")
-	}
 	if strings.TrimSpace(o.sandboxMode) != "" {
 		if _, err := policy.ParseSandboxMode(o.sandboxMode); err != nil {
 			return o, err
@@ -170,9 +162,6 @@ func parseOptions(args []string, stderr io.Writer) (options, error) {
 		if _, err := policy.ParseSandboxBackend(o.sandboxBackend); err != nil {
 			return o, err
 		}
-	}
-	if _, err := parseExecMode(o.execMode); err != nil {
-		return o, err
 	}
 	selectors := 0
 	for _, flag := range []bool{o.ephemeral, o.latest, o.resume, o.session != "", o.sessionID != ""} {

@@ -68,7 +68,6 @@ func daemonRunCommand(ctx context.Context, args []string, out, stderr io.Writer)
 		sandboxBackend string
 		networkAccess  bool
 		subagents      bool
-		execMode       string
 		sandboxImage   string
 		model          string
 		api            string
@@ -85,8 +84,7 @@ func daemonRunCommand(ctx context.Context, args []string, out, stderr io.Writer)
 	fs.StringVar(&sandboxBackend, "sandbox-backend", "", "default sandbox backend (os, docker)")
 	fs.BoolVar(&networkAccess, "network-access", false, "allow network access inside workspace-write sandbox")
 	fs.BoolVar(&subagents, "subagents", false, "override default subagents enabled state")
-	fs.StringVar(&execMode, "exec-mode", "", "legacy ACP execution mode (host, readonly, sandbox, container)")
-	fs.StringVar(&sandboxImage, "sandbox-image", os.Getenv("DURA_SANDBOX_IMAGE"), "Docker image for docker/container sandbox")
+	fs.StringVar(&sandboxImage, "sandbox-image", os.Getenv("DURA_SANDBOX_IMAGE"), "Docker image for docker sandbox")
 	fs.StringVar(&model, "model", os.Getenv("DURA_MODEL"), "default model selector")
 	fs.StringVar(&api, "api", os.Getenv("DURA_API"), "provider API (openai-completions or openai-responses)")
 	fs.StringVar(&baseURL, "base-url", os.Getenv("DURA_BASE_URL"), "provider base URL")
@@ -112,9 +110,6 @@ func daemonRunCommand(ctx context.Context, args []string, out, stderr io.Writer)
 		_, err := fmt.Fprintln(out, "durad", duraBuildVersion())
 		return err
 	}
-	if strings.TrimSpace(sandboxMode) != "" && strings.TrimSpace(execMode) != "" {
-		return errors.New("cannot combine --sandbox and --exec-mode")
-	}
 	if strings.TrimSpace(sandboxMode) != "" {
 		if _, err := policy.ParseSandboxMode(sandboxMode); err != nil {
 			return err
@@ -122,11 +117,6 @@ func daemonRunCommand(ctx context.Context, args []string, out, stderr io.Writer)
 	}
 	if strings.TrimSpace(sandboxBackend) != "" {
 		if _, err := policy.ParseSandboxBackend(sandboxBackend); err != nil {
-			return err
-		}
-	}
-	if strings.TrimSpace(execMode) != "" {
-		if _, err := parseExecMode(execMode); err != nil {
 			return err
 		}
 	}
@@ -144,7 +134,6 @@ func daemonRunCommand(ctx context.Context, args []string, out, stderr io.Writer)
 		HomeDir:               homeDir,
 		SessionDir:            sessionDir,
 		DefaultCWD:            cwd,
-		DefaultACPExecMode:    execMode,
 		DefaultSandboxMode:    sandboxMode,
 		DefaultSandboxBackend: sandboxBackend,
 		DefaultSandboxImage:   sandboxImage,

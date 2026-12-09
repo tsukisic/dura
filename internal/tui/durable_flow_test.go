@@ -28,7 +28,7 @@ func (f approvalProvider) Stream(ctx context.Context, req agent.Request, emit fu
 	return f(ctx, req, emit)
 }
 
-// Use the checkpoint, signal, and structured receipt from examples/durabletool.
+// Use a durable checkpoint, signal, and structured receipt tool fixture.
 // Gates let the test retry a signal while the resumed tool owns admission.
 func approvalConfig(calls int, gate <-chan struct{}, cleanups chan<- string) sdk.Config {
 	config := sdk.Config{Model: "fixture", ToolExecution: agent.ToolExecutionParallel}

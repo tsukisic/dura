@@ -76,33 +76,28 @@ func ParseSandboxBackend(raw string) (SandboxBackend, error) {
 	}
 }
 
-// ParseLegacyExecMode parses a legacy --exec-mode value.
-func ParseLegacyExecMode(raw string) (string, SandboxMode, SandboxBackend, error) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "host":
-		return "host", SandboxDangerFullAccess, BackendOS, nil
-	case "readonly", "ro":
-		return "readonly", SandboxReadOnly, BackendOS, nil
-	case "sandbox":
-		return "sandbox", SandboxWorkspaceWrite, BackendOS, nil
-	case "container":
-		return "container", SandboxWorkspaceWrite, BackendDocker, nil
-	default:
-		return "", "", "", fmt.Errorf("unknown exec mode %q (use host, readonly, sandbox, or container)", raw)
-	}
-}
-
-// ParseModeOrLegacy accepts either standard sandboxMode names or legacy execMode aliases.
-func ParseModeOrLegacy(raw string) (mode SandboxMode, backend SandboxBackend, legacy string, isLegacy bool, err error) {
+// DecodeStoredMode decodes a canonical SandboxMode or a retired legacy
+// daemon.db exec_mode label ("host", "readonly", "ro", "sandbox", "container")
+// into orthogonal (SandboxMode, SandboxBackend) for backward-compatible
+// recovery of persisted daemon.db rows. For canonical SandboxMode values,
+// backend is empty so the caller/settings backend is preserved.
+func DecodeStoredMode(raw string) (SandboxMode, SandboxBackend, error) {
 	trimmed := strings.ToLower(strings.TrimSpace(raw))
-	if m, okErr := ParseSandboxMode(trimmed); okErr == nil {
-		return m, BackendOS, "", false, nil
+	if m, err := ParseSandboxMode(trimmed); err == nil {
+		return m, "", nil
 	}
-	leg, m, b, legErr := ParseLegacyExecMode(trimmed)
-	if legErr == nil {
-		return m, b, leg, true, nil
+	switch trimmed {
+	case "host":
+		return SandboxDangerFullAccess, BackendOS, nil
+	case "readonly", "ro":
+		return SandboxReadOnly, BackendOS, nil
+	case "sandbox":
+		return SandboxWorkspaceWrite, BackendOS, nil
+	case "container":
+		return SandboxWorkspaceWrite, BackendDocker, nil
+	default:
+		return "", "", fmt.Errorf("unknown stored mode %q (use read-only, workspace-write, or danger-full-access)", raw)
 	}
-	return "", "", "", false, fmt.Errorf("unknown mode %q (use workspace-write, read-only, danger-full-access, or legacy host/readonly/sandbox/container)", raw)
 }
 
 // SandboxModeRank returns the monotonic privilege rank: read-only < workspace-write < danger-full-access.
@@ -132,7 +127,6 @@ type ToolFilter struct {
 // across CLI, dura-acp, durad, and crash recovery.
 type EffectivePolicy struct {
 	Version        int            `json:"version"`
-	LegacyExecMode string         `json:"legacyExecMode,omitempty"`
 	SandboxMode    SandboxMode    `json:"sandboxMode"`
 	SandboxBackend SandboxBackend `json:"sandboxBackend"`
 	NetworkAccess  bool           `json:"networkAccess"`
@@ -145,16 +139,8 @@ type EffectivePolicy struct {
 	MCPTokenEnv    string         `json:"mcpTokenEnv,omitempty"`
 }
 
-// IsLegacy reports whether this policy was resolved via a legacy execMode.
-func (p EffectivePolicy) IsLegacy() bool {
-	return strings.TrimSpace(p.LegacyExecMode) != ""
-}
-
-// StoredModeString returns the mode label persisted in active_exec_mode.
+// StoredModeString returns the canonical SandboxMode persisted in active_exec_mode.
 func (p EffectivePolicy) StoredModeString() string {
-	if p.IsLegacy() {
-		return p.LegacyExecMode
-	}
 	if p.SandboxMode != "" {
 		return string(p.SandboxMode)
 	}
@@ -169,55 +155,17 @@ func (p EffectivePolicy) ACPModeID() string {
 	return string(SandboxWorkspaceWrite)
 }
 
-// LegacyFromExecMode constructs an EffectivePolicy preserving exact legacy
-// execMode semantics (used for legacy daemon.db rows where policy_snapshot_version == 0
-// or explicit legacy --exec-mode invocations).
-func LegacyFromExecMode(execMode, sandboxImage string, agentsEnabled bool) (EffectivePolicy, error) {
-	if strings.TrimSpace(execMode) == "" {
-		execMode = "host"
-	}
-	leg, sm, sb, err := ParseLegacyExecMode(execMode)
-	if err != nil {
-		// Also accept standard sandboxMode strings in case a row stored one.
-		if std, stdErr := ParseSandboxMode(execMode); stdErr == nil {
-			return EffectivePolicy{
-				Version:        PolicySnapshotVersion,
-				SandboxMode:    std,
-				SandboxBackend: BackendOS,
-				SandboxImage:   strings.TrimSpace(sandboxImage),
-				AgentsEnabled:  agentsEnabled,
-			}, nil
-		}
-		return EffectivePolicy{}, err
-	}
-	return EffectivePolicy{
-		Version:        PolicySnapshotVersion,
-		LegacyExecMode: leg,
-		SandboxMode:    sm,
-		SandboxBackend: sb,
-		NetworkAccess:  false,
-		SandboxImage:   strings.TrimSpace(sandboxImage),
-		AgentsEnabled:  agentsEnabled,
-	}, nil
-}
-
 // WithModeSwitch produces a new EffectivePolicy for an interactive/ACP mode switch.
 func (p EffectivePolicy) WithModeSwitch(targetMode string) (EffectivePolicy, error) {
-	sm, sb, leg, isLegacy, err := ParseModeOrLegacy(targetMode)
+	sm, err := ParseSandboxMode(targetMode)
 	if err != nil {
 		return EffectivePolicy{}, err
 	}
 	next := p
 	next.Version = PolicySnapshotVersion
 	next.SandboxMode = sm
-	if isLegacy {
-		next.LegacyExecMode = leg
-		next.SandboxBackend = sb
-	} else {
-		next.LegacyExecMode = ""
-		if next.SandboxBackend == "" {
-			next.SandboxBackend = BackendOS
-		}
+	if next.SandboxBackend == "" {
+		next.SandboxBackend = BackendOS
 	}
 	return next, nil
 }
@@ -236,22 +184,26 @@ func (p EffectivePolicy) MarshalSnapshot() (string, error) {
 
 // UnmarshalSnapshot decodes a persisted EffectivePolicy snapshot.
 func UnmarshalSnapshot(raw string) (EffectivePolicy, error) {
-	var p EffectivePolicy
-	if err := json.Unmarshal([]byte(raw), &p); err != nil {
+	var envelope struct {
+		EffectivePolicy
+		DeprecatedMode string `json:"legacyExecMode,omitempty"`
+	}
+	if err := json.Unmarshal([]byte(raw), &envelope); err != nil {
 		return EffectivePolicy{}, err
 	}
-	if p.SandboxBackend == "" {
-		p.SandboxBackend = BackendOS
-	}
+	p := envelope.EffectivePolicy
 	if p.SandboxMode == "" {
-		if p.LegacyExecMode != "" {
-			if _, sm, sb, err := ParseLegacyExecMode(p.LegacyExecMode); err == nil {
-				p.SandboxMode = sm
+		if sm, sb, err := DecodeStoredMode(envelope.DeprecatedMode); err == nil {
+			p.SandboxMode = sm
+			if sb != "" && p.SandboxBackend == "" {
 				p.SandboxBackend = sb
 			}
 		} else {
 			p.SandboxMode = SandboxWorkspaceWrite
 		}
+	}
+	if p.SandboxBackend == "" {
+		p.SandboxBackend = BackendOS
 	}
 	return p, nil
 }
@@ -267,7 +219,6 @@ type ResolveInput struct {
 	FlagSandboxMode       string
 	FlagSandboxBackend    string
 	FlagNetworkAccess     *bool
-	FlagExecMode          string
 	FlagSandboxImage      string
 	FlagSubagents         *bool
 	FlagTraceFile         string
@@ -294,10 +245,6 @@ type ResolvedConfig struct {
 // Resolve loads user and (if trusted and not queue) project settings separately
 // BEFORE merging, enforcing that user/daemon settings define the security ceiling.
 func Resolve(in ResolveInput) (ResolvedConfig, error) {
-	if strings.TrimSpace(in.FlagSandboxMode) != "" && strings.TrimSpace(in.FlagExecMode) != "" {
-		return ResolvedConfig{}, errors.New("cannot combine --sandbox and --exec-mode")
-	}
-
 	source := strings.ToLower(strings.TrimSpace(in.Source))
 	if source == "" {
 		source = "cli"
@@ -362,23 +309,25 @@ func Resolve(in ResolveInput) (ResolvedConfig, error) {
 		}
 	}
 
-	// 4. Resolve sandboxMode, sandboxBackend, and legacyExecMode (user defines ceiling).
+	// Reject retired legacy "execMode" settings loudly so previously narrow
+	// configurations (e.g. execMode="readonly") cannot silently widen on upgrade.
+	if rawEM := rawStringSetting(userSettings, "execMode"); rawEM != "" {
+		return ResolvedConfig{}, fmt.Errorf("user settings execMode (%q) has been retired; migrate to sandboxMode (read-only, workspace-write, danger-full-access) and sandboxBackend (os, docker)", rawEM)
+	}
+	if len(projectSettings) > 0 {
+		if rawEM := rawStringSetting(projectSettings, "execMode"); rawEM != "" {
+			return ResolvedConfig{}, fmt.Errorf("project settings execMode (%q) has been retired; migrate to sandboxMode (read-only, workspace-write, danger-full-access) and sandboxBackend (os, docker)", rawEM)
+		}
+	}
+
+	// 4. Resolve sandboxMode and sandboxBackend (user defines ceiling).
 	var (
 		sandboxMode    SandboxMode
 		sandboxBackend SandboxBackend
-		legacyExecMode string
 	)
-	hasExplicitModeFlag := strings.TrimSpace(in.FlagSandboxMode) != "" || strings.TrimSpace(in.FlagExecMode) != ""
+	hasExplicitModeFlag := strings.TrimSpace(in.FlagSandboxMode) != ""
 	switch {
-	case strings.TrimSpace(in.FlagExecMode) != "":
-		leg, sm, sb, err := ParseLegacyExecMode(in.FlagExecMode)
-		if err != nil {
-			return ResolvedConfig{}, err
-		}
-		legacyExecMode = leg
-		sandboxMode = sm
-		sandboxBackend = sb
-	case strings.TrimSpace(in.FlagSandboxMode) != "":
+	case hasExplicitModeFlag:
 		sm, err := ParseSandboxMode(in.FlagSandboxMode)
 		if err != nil {
 			return ResolvedConfig{}, err
@@ -395,18 +344,8 @@ func Resolve(in ResolveInput) (ResolvedConfig, error) {
 				return ResolvedConfig{}, fmt.Errorf("settings sandboxMode: %w", err)
 			}
 			sandboxMode = sm
-		} else if rawEM := rawStringSetting(userSettings, "execMode"); rawEM != "" {
-			leg, sm, sb, err := ParseLegacyExecMode(rawEM)
-			if err != nil {
-				return ResolvedConfig{}, fmt.Errorf("settings execMode: %w", err)
-			}
-			legacyExecMode = leg
-			sandboxMode = sm
-			sandboxBackend = sb
 		} else {
-			// New default when neither sandboxMode nor legacy execMode is set.
 			sandboxMode = SandboxWorkspaceWrite
-			sandboxBackend = BackendOS
 		}
 	}
 
@@ -415,15 +354,6 @@ func Resolve(in ResolveInput) (ResolvedConfig, error) {
 		if rawSM := rawStringSetting(projectSettings, "sandboxMode"); rawSM != "" {
 			if projSM, err := ParseSandboxMode(rawSM); err == nil && SandboxModeRank(projSM) < SandboxModeRank(sandboxMode) {
 				sandboxMode = projSM
-				legacyExecMode = ""
-			}
-		} else if rawEM := rawStringSetting(projectSettings, "execMode"); rawEM != "" {
-			if leg, projSM, projSB, err := ParseLegacyExecMode(rawEM); err == nil && SandboxModeRank(projSM) < SandboxModeRank(sandboxMode) {
-				sandboxMode = projSM
-				sandboxBackend = projSB
-				if legacyExecMode != "" {
-					legacyExecMode = leg
-				}
 			}
 		}
 	}
@@ -475,8 +405,8 @@ func Resolve(in ResolveInput) (ResolvedConfig, error) {
 		}
 	}
 
-	// 6. Resolve agents.enabled (default true for new sandboxMode sessions; false for legacy execMode unless opted in).
-	agentsEnabled := legacyExecMode == ""
+	// 6. Resolve agents.enabled (default true; project settings may narrow to false).
+	agentsEnabled := true
 	if v, ok := parseAgentsEnabled(userSettings); ok {
 		agentsEnabled = v
 	}
@@ -547,7 +477,6 @@ func Resolve(in ResolveInput) (ResolvedConfig, error) {
 
 	eff := EffectivePolicy{
 		Version:        PolicySnapshotVersion,
-		LegacyExecMode: legacyExecMode,
 		SandboxMode:    sandboxMode,
 		SandboxBackend: sandboxBackend,
 		NetworkAccess:  networkAccess,

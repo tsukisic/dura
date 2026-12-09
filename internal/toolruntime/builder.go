@@ -119,7 +119,7 @@ func ReservedBuiltinToolNames() []string {
 // between nil (unrestricted) and non-nil empty []string{} (empty whitelist).
 func TreeRuntimePolicy(eff policy.EffectivePolicy, allowedBuiltins []string) orchestrate.TreeRuntimePolicy {
 	schemaVer := 1
-	if !eff.IsLegacy() {
+	if eff.AgentsEnabled {
 		schemaVer = 3
 	}
 	var allowed []string
@@ -135,7 +135,7 @@ func TreeRuntimePolicy(eff policy.EffectivePolicy, allowedBuiltins []string) orc
 		ParentReadableRoots:  slices.Clone(eff.ReadableRoots),
 		ParentAllowedTools:   allowed,
 		ParentNoBuiltins:     eff.ToolFilter.NoBuiltins || eff.ToolFilter.NoTools,
-		EnableV3Roles:        !eff.IsLegacy(),
+		EnableV3Roles:        eff.AgentsEnabled,
 		SchemaVersion:        schemaVer,
 	}
 }
