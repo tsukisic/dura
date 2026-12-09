@@ -81,7 +81,7 @@ func TestV3RolesWorkerInheritsWorkspaceWriteNetworkBackendAndToolCeiling(t *test
 
 	// 2. explorer gets read-only + search + trusted read-only MCP only.
 	cfg := mgr.config()
-	expTools, expCloser, err := mgr.buildChildToolsWithCloser(nil, SubagentRecord{
+	expTools, expCloser, err := mgr.buildChildToolsWithCloser(t.Context(), nil, SubagentRecord{
 		ID:      "exp-1",
 		Depth:   1,
 		Mode:    "explorer",
@@ -109,7 +109,7 @@ func TestV3RolesWorkerInheritsWorkspaceWriteNetworkBackendAndToolCeiling(t *test
 	}
 
 	// 3. worker under workspace-write inherits networkAccess=true, docker image, readableRoots, and OptionalDenyWrite.
-	workerTools, workerCloser, err := mgr.buildChildToolsWithCloser(nil, SubagentRecord{
+	workerTools, workerCloser, err := mgr.buildChildToolsWithCloser(t.Context(), nil, SubagentRecord{
 		ID:         "wrk-1",
 		Depth:      1,
 		Mode:       "worker",
@@ -154,7 +154,7 @@ func TestV3RolesWorkerInheritsWorkspaceWriteNetworkBackendAndToolCeiling(t *test
 		EnableV3Roles:        true,
 		SchemaVersion:        3,
 	})
-	filteredTools, filteredCloser, err := mgr.buildChildToolsWithCloser(nil, SubagentRecord{
+	filteredTools, filteredCloser, err := mgr.buildChildToolsWithCloser(t.Context(), nil, SubagentRecord{
 		ID:         "wrk-nobash",
 		Depth:      1,
 		Mode:       "worker",
@@ -193,7 +193,7 @@ func TestV3RolesWorkerInheritsWorkspaceWriteNetworkBackendAndToolCeiling(t *test
 		EnableV3Roles:      true,
 		SchemaVersion:      3,
 	})
-	dfaExplorerTools, err := mgr.buildChildTools(nil, SubagentRecord{
+	dfaExplorerTools, err := mgr.buildChildTools(t.Context(), nil, SubagentRecord{
 		ID:      "exp-dfa",
 		Depth:   1,
 		Mode:    "explorer",
@@ -211,7 +211,7 @@ func TestV3RolesWorkerInheritsWorkspaceWriteNetworkBackendAndToolCeiling(t *test
 			t.Fatalf("danger-full-access explorer missing %q: %v", want, dfaExpNames)
 		}
 	}
-	hostChildTools, err := mgr.buildChildTools(nil, SubagentRecord{
+	hostChildTools, err := mgr.buildChildTools(t.Context(), nil, SubagentRecord{
 		ID:         "host-nobash",
 		Depth:      1,
 		Mode:       "host",
@@ -252,7 +252,7 @@ func TestV3WorkerDangerFullAccessHostBashReplayUnsafeAndRootLease(t *testing.T) 
 		ParentSandboxMode: "danger-full-access",
 		EnableV3Roles:     true,
 	})
-	tools, closer, err := mgrInspect.buildChildToolsWithCloser(nil, SubagentRecord{
+	tools, closer, err := mgrInspect.buildChildToolsWithCloser(t.Context(), nil, SubagentRecord{
 		ID:         "dfa-1",
 		Depth:      1,
 		Mode:       "worker",
