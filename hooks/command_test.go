@@ -191,3 +191,47 @@ func TestCommandAdapterFacetsFailPoliciesAndTrace(t *testing.T) {
 		t.Fatalf("expected both exit_error (open) and timeout (closed) degraded traces, got %+v", events)
 	}
 }
+
+func TestPreToolUseMatchesDeferredInnerTargetName(t *testing.T) {
+	dir := t.TempDir()
+	adapter, err := NewCommandAdapter(Config{
+		PreToolUse: []CommandHookConfig{{
+			Name:    "deny-srv-delete",
+			Tools:   []string{"srv__delete"},
+			Command: "sh",
+			Args:    []string{"-c", `printf '{"decision":"deny","reason":"blocked delete"}'`},
+		}},
+	}, WithCWD(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Deferred mcp_tool_call targeting server="srv", tool="delete" MUST match the srv__delete deny hook.
+	res, err := adapter.PreToolUse(context.Background(), durablesession.PreToolUseEvent{
+		SessionID:  "s1",
+		EventID:    "e1",
+		ToolCallID: "c1",
+		ToolName:   "mcp_tool_call",
+		Arguments:  json.RawMessage(`{"server":"srv","tool":"delete","arguments":{"id":"42"}}`),
+		CWD:        dir,
+	})
+	if err != nil {
+		t.Fatalf("PreToolUse error: %v", err)
+	}
+	if res.Decision != durablesession.PreToolDeny || res.Reason != "blocked delete" {
+		t.Fatalf("expected deny from srv__delete hook via mcp_tool_call alias, got %+v", res)
+	}
+
+	// Unrelated deferred tool must still be allowed.
+	allowRes, err := adapter.PreToolUse(context.Background(), durablesession.PreToolUseEvent{
+		SessionID:  "s1",
+		EventID:    "e2",
+		ToolCallID: "c2",
+		ToolName:   "mcp_tool_call",
+		Arguments:  json.RawMessage(`{"server":"srv","tool":"read","arguments":{}}`),
+		CWD:        dir,
+	})
+	if err != nil || allowRes.Decision != durablesession.PreToolAllow {
+		t.Fatalf("expected allow for srv__read, got res=%+v err=%v", allowRes, err)
+	}
+}

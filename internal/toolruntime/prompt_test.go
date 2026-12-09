@@ -8,6 +8,7 @@ import (
 
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/codingtools"
+	"github.com/tsukisic/dura/mcpclient"
 	"github.com/tsukisic/dura/resources"
 )
 
@@ -108,5 +109,100 @@ func TestAssembleSystemPromptRespectsResourcesSystemOverride(t *testing.T) {
 	gotNil := AssembleSystemPrompt(nil, tools, nil)
 	if !strings.Contains(gotNil, "running inside Dura") {
 		t.Fatalf("expected fallback to DefaultHarnessPrompt, got:\n%s", gotNil)
+	}
+}
+
+type stubDeferredPromptMCPTool struct {
+	server string
+	remote string
+	desc   string
+	schema json.RawMessage
+}
+
+func (s stubDeferredPromptMCPTool) Spec() agent.ToolSpec {
+	return agent.ToolSpec{
+		Name:        s.server + "__" + s.remote,
+		Description: s.desc,
+		Parameters:  s.schema,
+	}
+}
+
+func (s stubDeferredPromptMCPTool) Execute(context.Context, json.RawMessage, func(string)) ([]agent.Block, error) {
+	return nil, nil
+}
+func (s stubDeferredPromptMCPTool) IsReadOnly() bool   { return true }
+func (s stubDeferredPromptMCPTool) RemoteName() string { return s.remote }
+func (s stubDeferredPromptMCPTool) ServerName() string { return s.server }
+
+func TestDefaultHarnessPromptDeferredMCPCatalog(t *testing.T) {
+	baseTools, err := codingtools.New(t.TempDir(), []string{"read", "grep"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Without deferred tools, prompt is unchanged and contains no <deferred_mcp_tools> block.
+	plainPrompt := DefaultHarnessPrompt(baseTools)
+	if strings.Contains(plainPrompt, "<deferred_mcp_tools>") || strings.Contains(plainPrompt, "mcp_tool_search") {
+		t.Fatalf("prompt without deferred tools should not mention deferred catalog:\n%s", plainPrompt)
+	}
+
+	// With deferred MCP proxy tools, emits deterministic sorted bare-name block with zero schemas/descriptions.
+	rawMCP := []agent.Tool{
+		stubDeferredPromptMCPTool{
+			server: "zeta",
+			remote: "z_op",
+			desc:   "VERBOSE_DESC_MUST_NOT_LEAK",
+			schema: json.RawMessage(`{"type":"object","properties":{"secret_field":{"type":"string"}}}`),
+		},
+		stubDeferredPromptMCPTool{
+			server: "zeta",
+			remote: "y_op",
+			desc:   "desc y",
+			schema: json.RawMessage(`{"type":"object"}`),
+		},
+		stubDeferredPromptMCPTool{
+			server: "alpha",
+			remote: "b_op",
+			desc:   "desc b",
+			schema: json.RawMessage(`{"type":"object"}`),
+		},
+		stubDeferredPromptMCPTool{
+			server: "alpha",
+			remote: "a_op",
+			desc:   "desc a",
+			schema: json.RawMessage(`{"type":"object"}`),
+		},
+	}
+	proxied := mcpclient.ApplyDeferredProxy(rawMCP, false, mcpclient.DeferredOptions{MaxEagerTools: 1})
+	toolsWithDeferred := append(append([]agent.Tool{}, baseTools...), proxied...)
+
+	got := DefaultHarnessPrompt(toolsWithDeferred)
+	wantBlock := "<deferred_mcp_tools>\n- alpha: a_op, b_op\n- zeta: y_op, z_op\n</deferred_mcp_tools>"
+	if !strings.Contains(got, wantBlock) {
+		t.Fatalf("prompt missing deterministic deferred block:\ngot:\n%s\nwant substring:\n%s", got, wantBlock)
+	}
+	for _, want := range []string{
+		"call mcp_tool_search first",
+		"mcp_tool_call",
+		"Use configured MCP tools according to their schemas and server instructions.",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("prompt missing rule %q:\n%s", want, got)
+		}
+	}
+	for _, forbid := range []string{"VERBOSE_DESC_MUST_NOT_LEAK", "secret_field"} {
+		if strings.Contains(got, forbid) {
+			t.Fatalf("prompt leaked deferred description/schema %q:\n%s", forbid, got)
+		}
+	}
+
+	// AssembleSystemPrompt still attaches <deferred_mcp_tools> when SYSTEM.md overrides base prompt.
+	resOverride := &resources.Resources{
+		CWD:    "/work",
+		System: "CUSTOM_SYSTEM_MD",
+	}
+	gotOverride := AssembleSystemPrompt(resOverride, toolsWithDeferred, nil)
+	if !strings.Contains(gotOverride, "CUSTOM_SYSTEM_MD") || !strings.Contains(gotOverride, wantBlock) {
+		t.Fatalf("expected SYSTEM.md override + deferred catalog block, got:\n%s", gotOverride)
 	}
 }

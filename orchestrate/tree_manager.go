@@ -732,10 +732,18 @@ func (m *TreeManager) runDriver(ctx context.Context, task *durable.TaskContext) 
 	childCloser = closer
 	childSessionMu.Unlock()
 
+	childSystem := cfg.System
+	if deferredBlock := mcpclient.FormatDeferredCatalogBlock(childTools); deferredBlock != "" && !strings.Contains(childSystem, "<deferred_mcp_tools>") {
+		if childSystem != "" {
+			childSystem += "\n\n"
+		}
+		childSystem += deferredBlock + "\nUse mcp_tool_search to inspect input schemas and mcp_tool_call to execute tools listed in <deferred_mcp_tools>."
+	}
+
 	childCfg := sdk.Config{
 		Provider: cfg.Provider,
 		Model:    cfg.Model,
-		System:   cfg.System,
+		System:   childSystem,
 		Tools:    childTools,
 		CWD:      rec.WorkDir,
 	}
@@ -1294,7 +1302,7 @@ func (m *TreeManager) buildChildToolsWithCloser(ctx context.Context, host *durab
 			}
 			tools = append(tools, built...)
 		}
-		tools = append(tools, mcpclient.FilterReadOnlyTools(cfg.MCPTools)...)
+		tools = append(tools, mcpclient.ApplyDeferredProxy(cfg.MCPTools, true, mcpclient.DeferredOptions{})...)
 	case "host":
 		if err := checkSubagentModeAllowedWithConfig(callerCheckMode, cfg, rec.Mode, true, true); err != nil {
 			return nil, nil, err
@@ -1470,7 +1478,7 @@ func (m *TreeManager) buildChildToolsWithCloser(ctx context.Context, host *durab
 		default:
 			return nil, nil, fmt.Errorf("orchestrate: %s parent cannot run worker subagent", parentSbxMode)
 		}
-		tools = append(tools, cfg.MCPTools...)
+		tools = append(tools, mcpclient.ApplyDeferredProxy(cfg.MCPTools, false, mcpclient.DeferredOptions{})...)
 	default:
 		return nil, nil, fmt.Errorf("orchestrate: unsupported subagent mode %q", rec.Mode)
 	}

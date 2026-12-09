@@ -422,10 +422,15 @@ func (s *Session) runTool(ctx context.Context, task *durable.TaskContext) error 
 			if len(effArgs) == 0 {
 				effArgs = toolArguments(call)
 			}
+			var aliases []string
+			if binding, ok := pin.bindings[call.Block.Name]; ok {
+				aliases, _ = resolveHookTargetAliases(binding.tool, effArgs)
+			}
 			postItems = append(postItems, postToolItem{
 				EventID:       entries[i].ID,
 				CallID:        call.Block.ID,
 				ToolName:      call.Block.Name,
+				ToolAliases:   aliases,
 				EffectiveArgs: effArgs,
 				Message:       *entries[i].Message,
 				Skip:          metas[i].Skipped || metas[i].PreToolDenied,

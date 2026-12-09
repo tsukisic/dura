@@ -3,6 +3,7 @@ package orchestrate
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -15,6 +16,7 @@ import (
 	"github.com/tsukisic/dura/codingtools"
 	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/durablesession"
+	"github.com/tsukisic/dura/mcpclient"
 	"github.com/tsukisic/dura/sdk"
 )
 
@@ -382,5 +384,147 @@ func TestV3WorkerDangerFullAccessHostBashReplayUnsafeAndRootLease(t *testing.T) 
 	// and once on send(w1) while w2 held root lease!
 	if len(errsCopy) < 2 {
 		t.Fatalf("expected >= 2 root write lease conflict errors (spawn + send across sibling subdirs), got %d: %v", len(errsCopy), errsCopy)
+	}
+}
+
+type v3NamedMCPTool struct {
+	server   string
+	remote   string
+	readOnly bool
+}
+
+func (f v3NamedMCPTool) Spec() agent.ToolSpec {
+	return agent.ToolSpec{
+		Name:       f.server + "__" + f.remote,
+		Parameters: json.RawMessage(`{"type":"object"}`),
+	}
+}
+
+func (f v3NamedMCPTool) Execute(context.Context, json.RawMessage, func(string)) ([]agent.Block, error) {
+	return []agent.Block{{Type: "text", Text: f.server + "/" + f.remote}}, nil
+}
+
+func (f v3NamedMCPTool) IsReadOnly() bool   { return f.readOnly }
+func (f v3NamedMCPTool) RemoteName() string { return f.remote }
+func (f v3NamedMCPTool) ServerName() string { return f.server }
+
+func TestChildSubagentsApplyDeferredMCPProxy(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	workDir := t.TempDir()
+	canonWork, err := filepath.EvalSymlinks(workDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var largeMCP []agent.Tool
+	for i := 1; i <= 10; i++ {
+		largeMCP = append(largeMCP, v3NamedMCPTool{
+			server:   "mega",
+			remote:   fmt.Sprintf("op_%02d", i),
+			readOnly: i <= 2,
+		})
+	}
+
+	mgr := NewTreeManager(TreeConfig{
+		WorkDir:              canonWork,
+		ParentMode:           "workspace-write",
+		ParentSandboxMode:    "workspace-write",
+		ParentSandboxBackend: "os",
+		EnableV3Roles:        true,
+		MCPTools:             largeMCP,
+		SandboxRunnerFactory: func(codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
+			return &fakeChildSandboxRunner{}, nil
+		},
+	})
+	cfg := mgr.config()
+
+	// 1. explorer receives read-only deferred proxy exposing ONLY the 2 read-only tools.
+	expTools, expCloser, err := mgr.buildChildToolsWithCloser(t.Context(), nil, SubagentRecord{
+		ID:      "exp-defer",
+		Depth:   1,
+		Mode:    "explorer",
+		WorkDir: canonWork,
+	}, cfg)
+	if err != nil {
+		t.Fatalf("buildChildTools explorer: %v", err)
+	}
+	if expCloser != nil {
+		defer expCloser()
+	}
+	var expCall agent.Tool
+	for _, tl := range expTools {
+		if tl.Spec().Name == "mega__op_01" {
+			t.Fatal("explorer should fold large MCP server into deferred proxy")
+		}
+		if tl.Spec().Name == mcpclient.DeferredToolCallName {
+			expCall = tl
+		}
+	}
+	if expCall == nil {
+		t.Fatal("explorer missing mcp_tool_call")
+	}
+	if !expCall.(mcpclient.ReadOnlyTool).IsReadOnly() {
+		t.Fatal("explorer mcp_tool_call must be read-only")
+	}
+	if _, err := expCall.Execute(t.Context(), json.RawMessage(`{"server":"mega","tool":"op_05"}`), nil); err == nil {
+		t.Fatal("explorer mcp_tool_call allowed writable deferred tool")
+	}
+	if block := mcpclient.FormatDeferredCatalogBlock(expTools); strings.Contains(block, "op_05") || !strings.Contains(block, "op_01") {
+		t.Fatalf("explorer deferred catalog leaked writable tools or missed read-only tool:\n%s", block)
+	}
+
+	// 2. worker receives writable deferred proxy exposing all 10 tools.
+	wrkTools, wrkCloser, err := mgr.buildChildToolsWithCloser(t.Context(), nil, SubagentRecord{
+		ID:         "wrk-defer",
+		Depth:      1,
+		Mode:       "worker",
+		WorkDir:    canonWork,
+		JournalDir: t.TempDir(),
+	}, cfg)
+	if err != nil {
+		t.Fatalf("buildChildTools worker: %v", err)
+	}
+	if wrkCloser != nil {
+		defer wrkCloser()
+	}
+	var wrkCall agent.Tool
+	for _, tl := range wrkTools {
+		if tl.Spec().Name == mcpclient.DeferredToolCallName {
+			wrkCall = tl
+		}
+	}
+	if wrkCall == nil {
+		t.Fatal("worker missing mcp_tool_call")
+	}
+	if wrkCall.(mcpclient.ReadOnlyTool).IsReadOnly() {
+		t.Fatal("worker mcp_tool_call must not be read-only")
+	}
+	if blocks, err := wrkCall.Execute(t.Context(), json.RawMessage(`{"server":"mega","tool":"op_05"}`), nil); err != nil || blocks[0].Text != "mega/op_05" {
+		t.Fatalf("worker mcp_tool_call failed on writable tool: blocks=%+v err=%v", blocks, err)
+	}
+
+	// 3. explorer with a large server that has 0 read-only tools omits BOTH meta-tools.
+	var rwOnly []agent.Tool
+	for i := 1; i <= 10; i++ {
+		rwOnly = append(rwOnly, v3NamedMCPTool{server: "mut", remote: fmt.Sprintf("w_%02d", i), readOnly: false})
+	}
+	cfgRWOnly := cfg
+	cfgRWOnly.MCPTools = rwOnly
+	expNoneTools, expNoneCloser, err := mgr.buildChildToolsWithCloser(t.Context(), nil, SubagentRecord{
+		ID:      "exp-none",
+		Depth:   1,
+		Mode:    "explorer",
+		WorkDir: canonWork,
+	}, cfgRWOnly)
+	if err != nil {
+		t.Fatalf("buildChildTools explorer (0 RO): %v", err)
+	}
+	if expNoneCloser != nil {
+		defer expNoneCloser()
+	}
+	for _, tl := range expNoneTools {
+		if tl.Spec().Name == mcpclient.DeferredToolSearchName || tl.Spec().Name == mcpclient.DeferredToolCallName {
+			t.Fatalf("explorer with 0 RO deferred tools leaked meta-tool %q", tl.Spec().Name)
+		}
 	}
 }

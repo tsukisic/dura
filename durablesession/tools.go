@@ -362,7 +362,7 @@ func (s *Session) executeTool(
 	binding := pin.bindings[block.Name]
 	effectiveArgs := rawArgs
 	if ctx.Err() == nil {
-		rec, err := s.evalPreToolUse(ctx, toolEntryID(turn.Request, progressIndex), block.ID, block.Name, rawArgs, declared.Spec.Parameters, binding.arguments)
+		rec, err := s.evalPreToolUse(ctx, toolEntryID(turn.Request, progressIndex), block.ID, block.Name, binding.tool, rawArgs, declared.Spec.Parameters, binding.arguments)
 		if err != nil {
 			return agent.Message{}, meta, err
 		}
