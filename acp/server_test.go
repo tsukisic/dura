@@ -523,3 +523,250 @@ func TestACPSessionCancelReturnsCancelledStopReason(t *testing.T) {
 		t.Fatalf("expected stopReason=cancelled, got %v", resp["result"])
 	}
 }
+
+type slashFakeSession struct {
+	*fakeSession
+	cmds      []acp.AvailableCommand
+	onCommand func(ctx context.Context, cmdLine string) (acp.SlashCommandResult, bool, error)
+}
+
+func (s *slashFakeSession) AvailableCommands() []acp.AvailableCommand {
+	return s.cmds
+}
+
+func (s *slashFakeSession) ExecuteSlashCommand(ctx context.Context, cmdLine string) (acp.SlashCommandResult, bool, error) {
+	if s.onCommand != nil {
+		return s.onCommand(ctx, cmdLine)
+	}
+	return acp.SlashCommandResult{}, false, nil
+}
+
+type slashFakeBackend struct {
+	*fakeBackend
+	cmds      []acp.AvailableCommand
+	onCommand func(ctx context.Context, s *slashFakeSession, cmdLine string) (acp.SlashCommandResult, bool, error)
+}
+
+func (b *slashFakeBackend) wrap(fs *fakeSession) *slashFakeSession {
+	ss := &slashFakeSession{fakeSession: fs, cmds: b.cmds}
+	ss.onCommand = func(ctx context.Context, cmdLine string) (acp.SlashCommandResult, bool, error) {
+		return b.onCommand(ctx, ss, cmdLine)
+	}
+	return ss
+}
+
+func (b *slashFakeBackend) CreateSession(ctx context.Context, req acp.CreateSessionRequest) (acp.SessionHandle, error) {
+	h, err := b.fakeBackend.CreateSession(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return b.wrap(h.(*fakeSession)), nil
+}
+
+func (b *slashFakeBackend) OpenSession(ctx context.Context, req acp.OpenSessionRequest) (acp.SessionHandle, error) {
+	h, err := b.fakeBackend.OpenSession(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return b.wrap(h.(*fakeSession)), nil
+}
+
+func TestACPSlashCommandsAdvertiseInterceptAndFallthrough(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		promptCalls []string
+	)
+	cmds := []acp.AvailableCommand{
+		{Name: "mode", Description: "Switch policy", Input: &acp.AvailableCommandInput{Hint: "[read-only]"}},
+		{Name: "context", Description: "Show context"},
+	}
+	base := newFakeBackend(func(_ context.Context, s *fakeSession, msg agent.Message) error {
+		mu.Lock()
+		promptCalls = append(promptCalls, msg.Content[0].Text)
+		mu.Unlock()
+		s.emit(agent.Event{Type: agent.EventMessageStart})
+		s.emit(agent.Event{Type: agent.EventMessageDelta, Block: &agent.Block{Type: "text", Text: "model:" + msg.Content[0].Text}})
+		s.emit(agent.Event{Type: agent.EventMessageEnd, Message: &agent.Message{
+			Role:    "assistant",
+			Content: []agent.Block{{Type: "text", Text: "model:" + msg.Content[0].Text}},
+		}, StopReason: "stop"})
+		return nil
+	})
+	backend := &slashFakeBackend{
+		fakeBackend: base,
+		cmds:        cmds,
+		onCommand: func(_ context.Context, s *slashFakeSession, cmdLine string) (acp.SlashCommandResult, bool, error) {
+			switch cmdLine {
+			case "/mode read-only":
+				s.mode = "read-only"
+				snap := s.Snapshot()
+				return acp.SlashCommandResult{Text: "mode switched", Snapshot: &snap}, true, nil
+			case "/context":
+				return acp.SlashCommandResult{Text: "ctx ok"}, true, nil
+			default:
+				return acp.SlashCommandResult{}, false, nil
+			}
+		},
+	}
+
+	h := startHarness(t, backend)
+
+	assertCommandsUpdate := func(wantSessionID string) {
+		t.Helper()
+		notif := h.readFrame()
+		if notif["method"] != "session/update" {
+			t.Fatalf("expected session/update notification after response, got %v", notif)
+		}
+		params := notif["params"].(map[string]any)
+		if params["sessionId"] != wantSessionID {
+			t.Fatalf("available_commands_update sessionId = %v, want %q", params["sessionId"], wantSessionID)
+		}
+		upd := params["update"].(map[string]any)
+		if upd["sessionUpdate"] != "available_commands_update" {
+			t.Fatalf("expected available_commands_update, got %v", upd["sessionUpdate"])
+		}
+		gotCmds := upd["availableCommands"].([]any)
+		if len(gotCmds) != 2 {
+			t.Fatalf("expected 2 advertised commands, got %v", gotCmds)
+		}
+	}
+
+	// 1. session/new -> RPC response FIRST, then available_commands_update!
+	h.send(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": map[string]any{"cwd": "/tmp", "mcpServers": []any{}}})
+	newResp := h.readFrame()
+	if newResp["id"] == nil || newResp["error"] != nil {
+		t.Fatalf("session/new response must arrive first without error, got %v", newResp)
+	}
+	sessionID := newResp["result"].(map[string]any)["sessionId"].(string)
+	assertCommandsUpdate(sessionID)
+
+	// 2. Intercept /mode read-only -> streams agent_message_chunk, current_mode_update, config_option_update, stopReason=end_turn, NO Prompt call.
+	h.send(map[string]any{
+		"jsonrpc": "2.0", "id": 2, "method": "session/prompt",
+		"params": map[string]any{
+			"sessionId": sessionID,
+			"prompt":    []any{map[string]any{"type": "text", "text": "  /mode read-only  "}},
+		},
+	})
+	var sawChunk, sawModeUpd, sawCfgUpd bool
+	var cmdResp map[string]any
+	for {
+		f := h.readFrame()
+		if f["id"] != nil {
+			cmdResp = f
+			break
+		}
+		upd := f["params"].(map[string]any)["update"].(map[string]any)
+		switch upd["sessionUpdate"] {
+		case "agent_message_chunk":
+			if upd["content"].(map[string]any)["text"] == "mode switched" {
+				sawChunk = true
+			}
+		case "current_mode_update":
+			if upd["currentModeId"] == "read-only" {
+				sawModeUpd = true
+			}
+		case "config_option_update":
+			sawCfgUpd = true
+		}
+	}
+	if cmdResp["error"] != nil || cmdResp["result"].(map[string]any)["stopReason"] != "end_turn" {
+		t.Fatalf("unexpected /mode response: %v", cmdResp)
+	}
+	if !sawChunk || !sawModeUpd || !sawCfgUpd {
+		t.Fatalf("missing updates: chunk=%v mode=%v cfg=%v", sawChunk, sawModeUpd, sawCfgUpd)
+	}
+	mu.Lock()
+	if len(promptCalls) != 0 {
+		t.Fatalf("intercepted slash command must not invoke Prompt, got %v", promptCalls)
+	}
+	mu.Unlock()
+
+	// 3. Unrecognized leading '/' path falls through to Prompt!
+	h.send(map[string]any{
+		"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+		"params": map[string]any{
+			"sessionId": sessionID,
+			"prompt":    []any{map[string]any{"type": "text", "text": "/Users/demo/main.go"}},
+		},
+	})
+	for {
+		f := h.readFrame()
+		if f["id"] != nil {
+			if f["error"] != nil {
+				t.Fatalf("fallthrough prompt error: %v", f["error"])
+			}
+			break
+		}
+	}
+	mu.Lock()
+	if len(promptCalls) != 1 || promptCalls[0] != "/Users/demo/main.go" {
+		t.Fatalf("expected fallthrough Prompt call for /Users/demo/main.go, got %v", promptCalls)
+	}
+	mu.Unlock()
+
+	// 4. Close and verify session/load & session/resume both emit available_commands_update AFTER their responses.
+	h.send(map[string]any{"jsonrpc": "2.0", "id": 4, "method": "session/close", "params": map[string]any{"sessionId": sessionID}})
+	_ = h.readFrame()
+
+	h.send(map[string]any{"jsonrpc": "2.0", "id": 5, "method": "session/load", "params": map[string]any{"sessionId": sessionID, "cwd": "/tmp", "mcpServers": []any{}}})
+	loadResp := h.readFrame()
+	if loadResp["id"] == nil || loadResp["error"] != nil {
+		t.Fatalf("session/load response failed: %v", loadResp)
+	}
+	assertCommandsUpdate(sessionID)
+
+	h.send(map[string]any{"jsonrpc": "2.0", "id": 6, "method": "session/close", "params": map[string]any{"sessionId": sessionID}})
+	_ = h.readFrame()
+
+	h.send(map[string]any{"jsonrpc": "2.0", "id": 7, "method": "session/resume", "params": map[string]any{"sessionId": sessionID, "cwd": "/tmp"}})
+	resResp := h.readFrame()
+	if resResp["id"] == nil || resResp["error"] != nil {
+		t.Fatalf("session/resume response failed: %v", resResp)
+	}
+	assertCommandsUpdate(sessionID)
+}
+
+func TestACPSlashCommandCancelReturnsCancelledStopReason(t *testing.T) {
+	started := make(chan struct{})
+	base := newFakeBackend(nil)
+	backend := &slashFakeBackend{
+		fakeBackend: base,
+		cmds:        []acp.AvailableCommand{{Name: "recall", Description: "Recall memory"}},
+		onCommand: func(ctx context.Context, _ *slashFakeSession, _ string) (acp.SlashCommandResult, bool, error) {
+			close(started)
+			<-ctx.Done()
+			return acp.SlashCommandResult{}, true, ctx.Err()
+		},
+	}
+	h := startHarness(t, backend)
+
+	h.send(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": map[string]any{"cwd": "/tmp", "mcpServers": []any{}}})
+	sessionID := h.readFrame()["result"].(map[string]any)["sessionId"].(string)
+	_ = h.readFrame() // available_commands_update
+
+	h.send(map[string]any{
+		"jsonrpc": "2.0", "id": 2, "method": "session/prompt",
+		"params": map[string]any{
+			"sessionId": sessionID,
+			"prompt":    []any{map[string]any{"type": "text", "text": "/recall slow query"}},
+		},
+	})
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("slash command did not start")
+	}
+
+	h.send(map[string]any{
+		"jsonrpc": "2.0", "method": "session/cancel",
+		"params": map[string]any{"sessionId": sessionID},
+	})
+	resp := h.readFrame()
+	if resp["error"] != nil {
+		t.Fatalf("cancelled slash command must return stopReason=cancelled, got %v", resp)
+	}
+	if resp["result"].(map[string]any)["stopReason"] != "cancelled" {
+		t.Fatalf("expected stopReason=cancelled, got %v", resp["result"])
+	}
+}

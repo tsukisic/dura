@@ -255,6 +255,7 @@ func seedLinearHistory(t *testing.T, ctx context.Context, path string, messages 
 
 func openHistoryTest(t *testing.T, path string, config sdk.Config) *Session {
 	t.Helper()
+	t.Setenv("HOME", t.TempDir())
 	s, err := Open(t.Context(), path, config)
 	if err != nil {
 		t.Fatal(err)
@@ -446,5 +447,96 @@ func TestReadSavedModelRecoversGenerationBeforeFirstTranscriptEntry(t *testing.T
 	s = openHistoryTest(t, path, config)
 	if err := s.Resume(ctx); err != nil || s.HasPending() || !called {
 		t.Fatalf("resume: called=%v pending=%v err=%v", called, s.HasPending(), err)
+	}
+}
+
+func TestAppendRecalledContextPersistsAndParticipatesInNextTurnAndFork(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "session.sqlite")
+	var seen []agent.Request
+	config := sdk.Config{Model: "test", Provider: historyProvider(func(_ context.Context, r agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
+		seen = append(seen, r)
+		return historyReply("ack"), nil
+	})}
+	s := openHistoryTest(t, path, config)
+	if err := s.Prompt(ctx, "hello"); err != nil {
+		t.Fatal(err)
+	}
+	beforeRecallHead := s.Head()
+	const memSummary = "<dura-memory>\nRemember port 8080.\n</dura-memory>"
+	if err := s.AppendRecalledContext(ctx, "gateway port", memSummary); err != nil {
+		t.Fatalf("AppendRecalledContext: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen from SQLite and verify the recalled pair persisted and is passed to the next turn.
+	s = openHistoryTest(t, path, config)
+	got := historyTexts(s.Messages())
+	want := []string{"user:hello", "assistant:ack", "user:/recall gateway port", "assistant:" + memSummary}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("messages after reopen = %v, want %v", got, want)
+	}
+	if err := s.Prompt(ctx, "what port?"); err != nil {
+		t.Fatal(err)
+	}
+	lastReq := seen[len(seen)-1]
+	wantReq := append(want, "user:what port?")
+	if gotReq := historyTexts(lastReq.Messages); !reflect.DeepEqual(gotReq, wantReq) {
+		t.Fatalf("next turn messages = %v, want %v", gotReq, wantReq)
+	}
+
+	// Forking back to beforeRecallHead cleanly removes the recalled pair from active branch.
+	if err := s.Fork(ctx, beforeRecallHead); err != nil {
+		t.Fatal(err)
+	}
+	if gotAfterFork := historyTexts(s.Messages()); !reflect.DeepEqual(gotAfterFork, []string{"user:hello", "assistant:ack"}) {
+		t.Fatalf("messages after fork = %v", gotAfterFork)
+	}
+}
+
+func TestAppendRecalledContextOnUserLeafAndForkFromConflict(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "session.sqlite")
+	config := sdk.Config{Model: "test", Provider: historyProvider(func(_ context.Context, _ agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
+		return historyReply("ack"), nil
+	})}
+	s := openHistoryTest(t, path, config)
+	if err := s.Prompt(ctx, "hello"); err != nil {
+		t.Fatal(err)
+	}
+
+	snap := s.TranscriptStateSnapshot()
+	if snap.Head == "" || snap.ActiveBranchID == "" || len(snap.Messages) != 2 {
+		t.Fatalf("unexpected initial snapshot: head=%q branch=%q msgs=%d", snap.Head, snap.ActiveBranchID, len(snap.Messages))
+	}
+	userEntryID := snap.Entries[0].ID
+
+	// ForkFrom rejects stale expectedHead.
+	if err := s.ForkFrom(ctx, "stale-head", userEntryID); !errors.Is(err, transcript.ErrStoreConflict) {
+		t.Fatalf("expected ErrStoreConflict for stale expectedHead, got %v", err)
+	}
+	// ForkFrom succeeds with exact expectedHead.
+	if err := s.ForkFrom(ctx, snap.Head, userEntryID); err != nil {
+		t.Fatalf("ForkFrom(exact): %v", err)
+	}
+
+	// Running AppendRecalledContext on a user leaf must append ONLY assistant
+	// (never two consecutive user messages).
+	const memSummary = "<dura-memory>\nUse port 8080 [m_1].\n</dura-memory>"
+	if err := s.AppendRecalledContext(ctx, "port", memSummary); err != nil {
+		t.Fatalf("AppendRecalledContext on user leaf: %v", err)
+	}
+	got := historyTexts(s.Messages())
+	want := []string{"user:hello", "assistant:" + memSummary}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("messages after recall on user leaf = %v, want %v", got, want)
+	}
+	afterSnap := s.TranscriptStateSnapshot()
+	if afterSnap.ActiveBranchID == snap.ActiveBranchID {
+		t.Fatalf("expected ActiveBranchID to change after ForkFrom, still %q", afterSnap.ActiveBranchID)
 	}
 }

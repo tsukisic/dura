@@ -279,6 +279,20 @@ func (d *Daemon) executeQueueEvent(ctx context.Context, ev QueueEvent) {
 	if hasRun {
 		ackIntents = run.AcknowledgedIntentSet()
 	}
+	var evPolicy *policy.EffectivePolicy
+	if rawPol := strings.TrimSpace(ev.PolicyJSON); rawPol != "" {
+		pol, polErr := policy.UnmarshalSnapshot(rawPol)
+		if polErr != nil {
+			closeOwner()
+			d.store.RecordEvent(ctx, "scheduler", "open_error", ev.SessionID, "invalid queue event policy snapshot", polErr.Error(), map[string]any{"eventId": ev.ID})
+			if _, sErr := d.store.SettleQueueEvent(ctx, ev.ID, QueueStatusFailed, "", fmt.Sprintf("invalid policy snapshot: %v", polErr)); sErr != nil {
+				d.recordPersistError(ctx, "scheduler", "SettleQueueEvent", ev.SessionID, sErr, map[string]any{"eventId": ev.ID, "status": QueueStatusFailed})
+			}
+			return
+		}
+		evPolicy = &pol
+	}
+
 	if raw.Exists && !raw.Uninitialized {
 		verdict := CheckRecoverySafety(ctx, SafetyCheckInput{
 			SessionDB:           ev.SessionDB,
@@ -289,16 +303,22 @@ func (d *Daemon) executeQueueEvent(ctx context.Context, ev QueueEvent) {
 		if !verdict.Safe {
 			closeOwner()
 			if !hasRun {
+				var snapVer int
+				if evPolicy != nil {
+					snapVer = policy.PolicySnapshotVersion
+				}
 				if uErr := d.store.UpsertSupervisedRun(ctx, SupervisedRun{
-					SessionID:        ev.SessionID,
-					SessionDB:        ev.SessionDB,
-					JournalDir:       ev.JournalDir,
-					CWD:              ev.CWD,
-					Source:           "queue",
-					State:            RunStateActive,
-					ActiveExecMode:   ev.ExecMode,
-					BaseTurnKey:      ev.ID,
-					ActiveAttemptKey: ev.ID,
+					SessionID:             ev.SessionID,
+					SessionDB:             ev.SessionDB,
+					JournalDir:            ev.JournalDir,
+					CWD:                   ev.CWD,
+					Source:                "queue",
+					State:                 RunStateActive,
+					ActiveExecMode:        ev.ExecMode,
+					PolicySnapshotVersion: snapVer,
+					ActivePolicyJSON:      ev.PolicyJSON,
+					BaseTurnKey:           ev.ID,
+					ActiveAttemptKey:      ev.ID,
 				}); uErr != nil {
 					d.recordPersistError(ctx, "scheduler", "UpsertSupervisedRun", ev.SessionID, uErr, map[string]any{"eventId": ev.ID})
 					return
@@ -338,6 +358,7 @@ func (d *Daemon) executeQueueEvent(ctx context.Context, ev QueueEvent) {
 		ExecMode:            execMode,
 		SandboxImage:        ev.SandboxImage,
 		Model:               model,
+		Policy:              evPolicy,
 		Owner:               owner,
 		AcknowledgedIntents: ackIntents,
 	})

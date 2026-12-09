@@ -42,11 +42,12 @@ type SafetyCheckInput struct {
 
 // SafetyCheckResult is the deterministic triage verdict from CheckRecoverySafety.
 type SafetyCheckResult struct {
-	Safe             bool     `json:"safe"`
-	Reason           string   `json:"reason,omitempty"`
-	Details          string   `json:"details,omitempty"`
-	BlockingIntents  []string `json:"blockingIntents,omitempty"`
-	MatchedCandidate string   `json:"matchedCandidate,omitempty"`
+	Safe              bool     `json:"safe"`
+	Reason            string   `json:"reason,omitempty"`
+	Details           string   `json:"details,omitempty"`
+	BlockingIntents   []string `json:"blockingIntents,omitempty"`
+	FrozenJournalDirs []string `json:"frozenJournalDirs,omitempty"`
+	MatchedCandidate  string   `json:"matchedCandidate,omitempty"`
 }
 
 func (r SafetyCheckResult) Err() error {
@@ -71,9 +72,10 @@ func CheckRecoverySafety(ctx context.Context, in SafetyCheckInput) SafetyCheckRe
 				reason = "child_journal_frozen"
 			}
 			return SafetyCheckResult{
-				Safe:    false,
-				Reason:  reason,
-				Details: strings.TrimSpace(string(data)),
+				Safe:              false,
+				Reason:            reason,
+				Details:           strings.TrimSpace(string(data)),
+				FrozenJournalDirs: []string{jDir},
 			}
 		}
 	}

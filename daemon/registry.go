@@ -22,6 +22,7 @@ import (
 	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/durablesession"
 	"github.com/tsukisic/dura/internal/policy"
+	"github.com/tsukisic/dura/transcript"
 	"github.com/tsukisic/dura/workspace"
 )
 
@@ -38,6 +39,7 @@ type connAttachment struct {
 	mcpHash    string
 	mcpServers []acp.MCPServerConfig
 	onCleanup  func()
+	sideCancel context.CancelFunc
 }
 
 type sessionEntry struct {
@@ -154,6 +156,10 @@ func (r *SessionRegistry) CloseAll() {
 		done := e.turnDone
 		sess := e.session
 		for _, att := range e.attachedConns {
+			if att.sideCancel != nil {
+				att.sideCancel()
+				att.sideCancel = nil
+			}
 			if att.onCleanup != nil {
 				att.onCleanup()
 			}
@@ -530,15 +536,38 @@ func (r *SessionRegistry) OpenSession(ctx context.Context, connID string, req ac
 	if hasRun {
 		ackIntents = run.AcknowledgedIntentSet()
 	}
-	verdict := CheckRecoverySafety(ctx, SafetyCheckInput{
-		SessionDB:           path,
-		JournalDir:          journalDir,
-		Raw:                 raw,
-		AcknowledgedIntents: ackIntents,
-	})
-	if !verdict.Safe {
-		_ = owner.Close()
-		return nil, verdict.Err()
+	model := r.daemon.cfg.Model
+	if savedModel := durablesession.ReadSavedModelFromRaw(raw); savedModel != "" {
+		model = savedModel
+	}
+
+	var activePol *policy.EffectivePolicy
+	if hasRun && hasPendingPolicySwitch(run) {
+		var verdict SafetyCheckResult
+		var recErr error
+		run, activePol, verdict, recErr = r.daemon.reconcilePendingPolicyForOpen(ctx, run, raw, resolvedCWD, journalDir, model)
+		if recErr != nil {
+			_ = owner.Close()
+			return nil, recErr
+		}
+		if !verdict.Safe {
+			_ = owner.Close()
+			return nil, verdict.Err()
+		}
+	} else {
+		verdict := CheckRecoverySafety(ctx, SafetyCheckInput{
+			SessionDB:           path,
+			JournalDir:          journalDir,
+			Raw:                 raw,
+			AcknowledgedIntents: ackIntents,
+		})
+		if !verdict.Safe {
+			_ = owner.Close()
+			return nil, verdict.Err()
+		}
+		if hasRun {
+			activePol, _ = decodeRunPolicies(run)
+		}
 	}
 
 	additionalDirs, err := policy.NormalizeReadableRoots(resolvedCWD, req.AdditionalDirectories)
@@ -549,7 +578,6 @@ func (r *SessionRegistry) OpenSession(ctx context.Context, connID string, req ac
 
 	execMode := r.daemon.cfg.DefaultSandboxMode
 	sandboxImage := r.daemon.cfg.DefaultSandboxImage
-	var activePol *policy.EffectivePolicy
 	if hasRun {
 		if run.ActiveExecMode != "" {
 			execMode = run.ActiveExecMode
@@ -557,11 +585,6 @@ func (r *SessionRegistry) OpenSession(ctx context.Context, connID string, req ac
 		if run.ActiveSandboxImageRef != "" {
 			sandboxImage = run.ActiveSandboxImageRef
 		}
-		activePol, _ = decodeRunPolicies(run)
-	}
-	model := r.daemon.cfg.Model
-	if savedModel := durablesession.ReadSavedModelFromRaw(raw); savedModel != "" {
-		model = savedModel
 	}
 
 	sess, err := r.factory.OpenSession(ctx, SessionOpenParams{
@@ -658,8 +681,13 @@ func (r *SessionRegistry) Close(ctx context.Context, connID, sessionID string) e
 		return nil
 	}
 	var cancel context.CancelFunc
+	var sideCancel context.CancelFunc
 	var done chan struct{}
 	var sess ManagedSession
+	if att.sideCancel != nil {
+		sideCancel = att.sideCancel
+		att.sideCancel = nil
+	}
 	if entry.activeDriverConnID == connID {
 		cancel = entry.turnCancel
 		done = entry.turnDone
@@ -668,6 +696,9 @@ func (r *SessionRegistry) Close(ctx context.Context, connID, sessionID string) e
 	entry.mu.Unlock()
 
 	// Cancel and wait ONLY for this connection's active turn (never a peer's turn!).
+	if sideCancel != nil {
+		sideCancel()
+	}
 	if cancel != nil {
 		cancel()
 	}
@@ -922,6 +953,15 @@ func (r *SessionRegistry) Cancel(_ context.Context, connID, sessionID string) er
 		return acp.ErrSessionNotFound
 	}
 	entry.mu.Lock()
+	// If this connection has an in-flight connection-local side request (e.g. /btw),
+	// cancel ONLY that side request without interfering with a peer's active turn.
+	if att, ok := entry.attachedConns[connID]; ok && att.sideCancel != nil {
+		sideCancel := att.sideCancel
+		att.sideCancel = nil
+		entry.mu.Unlock()
+		sideCancel()
+		return nil
+	}
 	if entry.activeDriverConnID == "" {
 		entry.mu.Unlock()
 		return nil
@@ -1084,10 +1124,19 @@ type connSessionHandle struct {
 	connID   string
 }
 
+var _ acp.SlashCommandHandler = (*connSessionHandle)(nil)
+
 func (h *connSessionHandle) ID() string                    { return h.entry.sessionID }
 func (h *connSessionHandle) CWD() string                   { return h.entry.cwd }
 func (h *connSessionHandle) Snapshot() acp.SessionSnapshot { return h.entry.session.Snapshot() }
 func (h *connSessionHandle) Messages() []agent.Message     { return h.entry.session.Messages() }
+func (h *connSessionHandle) Entries() []transcript.Entry   { return h.entry.session.Entries() }
+func (h *connSessionHandle) Head() string                  { return h.entry.session.Head() }
+func (h *connSessionHandle) Fork(ctx context.Context, entryID string) error {
+	return h.withDriverTurn(ctx, func(turnCtx context.Context) error {
+		return h.entry.session.Fork(turnCtx, entryID)
+	})
+}
 func (h *connSessionHandle) Subscribe(fn func(agent.Event)) func() {
 	return h.entry.session.Subscribe(fn)
 }
@@ -1098,6 +1147,18 @@ func (h *connSessionHandle) Abort() {
 
 func (h *connSessionHandle) Close() error {
 	return h.registry.Close(context.Background(), h.connID, h.entry.sessionID)
+}
+
+func (h *connSessionHandle) requireAttached() error {
+	h.entry.mu.Lock()
+	defer h.entry.mu.Unlock()
+	if h.entry.closed || h.entry.deleting {
+		return durable.ErrClosed
+	}
+	if _, ok := h.entry.attachedConns[h.connID]; !ok {
+		return errors.New("daemon: connection is not attached to session")
+	}
+	return nil
 }
 
 func (h *connSessionHandle) requireDriverForControl() error {
@@ -1113,6 +1174,70 @@ func (h *connSessionHandle) requireDriverForControl() error {
 		return fmt.Errorf("%w: session %s is driven by %s", ErrNotActiveDriver, h.entry.sessionID, h.entry.activeDriverConnID)
 	}
 	return nil
+}
+
+func (h *connSessionHandle) withDriverTurn(ctx context.Context, fn func(context.Context) error) error {
+	h.entry.mu.Lock()
+	if h.entry.closed || h.entry.deleting {
+		h.entry.mu.Unlock()
+		return durable.ErrClosed
+	}
+	if _, ok := h.entry.attachedConns[h.connID]; !ok {
+		h.entry.mu.Unlock()
+		return errors.New("daemon: connection is not attached to session")
+	}
+	if h.entry.activeDriverConnID != "" {
+		driver := h.entry.activeDriverConnID
+		h.entry.mu.Unlock()
+		return fmt.Errorf("%w: session %s is currently driven by %s", ErrNotActiveDriver, h.entry.sessionID, driver)
+	}
+	turnCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	h.entry.activeDriverConnID = h.connID
+	h.entry.turnCancel = cancel
+	h.entry.turnDone = done
+	h.entry.mu.Unlock()
+
+	defer func() {
+		cancel()
+		h.entry.mu.Lock()
+		if h.entry.activeDriverConnID == h.connID {
+			h.entry.activeDriverConnID = ""
+			h.entry.turnCancel = nil
+			h.entry.turnDone = nil
+		}
+		h.entry.mu.Unlock()
+		close(done)
+	}()
+
+	return fn(turnCtx)
+}
+
+func (h *connSessionHandle) withSideTurn(ctx context.Context, fn func(context.Context) error) error {
+	h.entry.mu.Lock()
+	if h.entry.closed || h.entry.deleting {
+		h.entry.mu.Unlock()
+		return durable.ErrClosed
+	}
+	att, ok := h.entry.attachedConns[h.connID]
+	if !ok {
+		h.entry.mu.Unlock()
+		return errors.New("daemon: connection is not attached to session")
+	}
+	sideCtx, cancel := context.WithCancel(ctx)
+	att.sideCancel = cancel
+	h.entry.mu.Unlock()
+
+	defer func() {
+		cancel()
+		h.entry.mu.Lock()
+		if cur, exists := h.entry.attachedConns[h.connID]; exists && cur == att {
+			cur.sideCancel = nil
+		}
+		h.entry.mu.Unlock()
+	}()
+
+	return fn(sideCtx)
 }
 
 func (h *connSessionHandle) SetModel(ctx context.Context, modelID string) (acp.SessionSnapshot, error) {
@@ -1143,38 +1268,82 @@ func (h *connSessionHandle) SetThinking(ctx context.Context, level string) (acp.
 	return snap, nil
 }
 
-func (h *connSessionHandle) SetMode(ctx context.Context, modeID string) (acp.SessionSnapshot, error) {
-	if err := h.requireDriverForControl(); err != nil {
-		return acp.SessionSnapshot{}, err
-	}
-	// Phase 1: Build candidate runner/tools OUTSIDE turnAdmissionMu & WITHOUT touching daemon.db.
-	prep, err := h.entry.session.PrepareModeSwitch(ctx, modeID)
-	if err != nil {
-		return acp.SessionSnapshot{}, err
-	}
-	defer prep.Cleanup()
+const maxPolicySwitchCASRetries = 4
 
-	// Phase 2: Under turnAdmissionMu, write pending_* -> SetExecution -> promote/rollback.
+func (h *connSessionHandle) SetMode(ctx context.Context, modeID string) (acp.SessionSnapshot, error) {
+	return h.runPolicySwitchWithRetry(ctx, func() (*PreparedModeSwitch, error) {
+		return h.entry.session.PrepareModeSwitch(ctx, modeID)
+	})
+}
+
+// UpdatePolicy hot-switches any combination of the 4 execution policy dimensions
+// using the same 2-phase durability pipeline (WriteModeSwitchPending ->
+// CommitModeSwitch -> CommitModeSwitchPending / RollbackModeSwitchPending).
+func (h *connSessionHandle) UpdatePolicy(ctx context.Context, patch policy.PolicyPatch) (acp.SessionSnapshot, error) {
+	return h.runPolicySwitchWithRetry(ctx, func() (*PreparedModeSwitch, error) {
+		return h.entry.session.PreparePolicySwitch(ctx, patch)
+	})
+}
+
+func (h *connSessionHandle) runPolicySwitchWithRetry(ctx context.Context, prepare func() (*PreparedModeSwitch, error)) (acp.SessionSnapshot, error) {
+	var lastErr error
+	for attempt := 0; attempt < maxPolicySwitchCASRetries; attempt++ {
+		if err := h.requireDriverForControl(); err != nil {
+			return acp.SessionSnapshot{}, err
+		}
+		// Phase 1: Build candidate runner/tools OUTSIDE turnAdmissionMu & WITHOUT touching daemon.db.
+		prep, err := prepare()
+		if err != nil {
+			return acp.SessionSnapshot{}, err
+		}
+		snap, commitErr := h.commitPreparedPolicySwitch(ctx, prep)
+		prep.Cleanup()
+		if commitErr == nil {
+			return snap, nil
+		}
+		if !errors.Is(commitErr, errPolicyVersionConflict) {
+			return acp.SessionSnapshot{}, commitErr
+		}
+		lastErr = commitErr
+	}
+	return acp.SessionSnapshot{}, lastErr
+}
+
+func (h *connSessionHandle) commitPreparedPolicySwitch(ctx context.Context, prep *PreparedModeSwitch) (acp.SessionSnapshot, error) {
+	// Phase 2: Under turnAdmissionMu, re-verify driver control -> write pending_*
+	// -> SetExecution -> promote/rollback (failing RPC if durable promotion fails).
 	store := h.registry.daemon.store
 	sid := h.entry.sessionID
-	return h.entry.session.CommitModeSwitch(
+	snap, err := h.entry.session.CommitModeSwitch(
 		ctx,
 		prep,
 		func() error {
+			if err := h.requireDriverForControl(); err != nil {
+				return err
+			}
 			return store.BeginModeSwitchPendingWithPolicy(ctx, sid, prep.Mode, prep.SandboxPolicyJSON, prep.SandboxImageRef, prep.PolicyJSON)
 		},
-		func(setErr error) {
+		func(setErr error) error {
 			if setErr != nil {
 				if rbErr := store.RollbackModeSwitchPending(context.Background(), sid); rbErr != nil {
 					h.registry.daemon.recordPersistError(context.Background(), "acp", "RollbackModeSwitchPending", sid, rbErr, map[string]any{"mode": prep.Mode})
 				}
-				return
+				return nil
 			}
 			if cmErr := store.CommitModeSwitchPending(context.Background(), sid); cmErr != nil {
 				h.registry.daemon.recordPersistError(context.Background(), "acp", "CommitModeSwitchPending", sid, cmErr, map[string]any{"mode": prep.Mode})
+				if rbErr := store.RollbackModeSwitchPending(context.Background(), sid); rbErr != nil {
+					h.registry.daemon.recordPersistError(context.Background(), "acp", "RollbackModeSwitchPending", sid, rbErr, map[string]any{"mode": prep.Mode})
+				}
+				return fmt.Errorf("persist policy switch: %w", cmErr)
 			}
+			return nil
 		},
 	)
+	if err != nil && errors.Is(err, ErrExecutionCatalogInconsistent) {
+		h.registry.daemon.recordPersistError(context.Background(), "acp", "RollbackExecutionCatalog", sid, err, map[string]any{"mode": prep.Mode})
+	}
+	return snap, err
 }
 
 func (h *connSessionHandle) Prompt(ctx context.Context, msg agent.Message) error {

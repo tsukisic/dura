@@ -22,9 +22,11 @@ import (
 	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/durablesession"
 	"github.com/tsukisic/dura/filejournal"
+	"github.com/tsukisic/dura/internal/policy"
 	"github.com/tsukisic/dura/memory"
 	"github.com/tsukisic/dura/orchestrate"
 	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/transcript"
 )
 
 // shortTempDir creates a short temp directory under /tmp so macOS Unix domain
@@ -548,15 +550,20 @@ type thinManagedSession struct {
 	ds                              *durablesession.Session
 }
 
-func (s *thinManagedSession) ID() string                { return s.id }
-func (s *thinManagedSession) CWD() string               { return s.cwd }
-func (s *thinManagedSession) Path() string              { return s.path }
-func (s *thinManagedSession) JournalDir() string        { return s.journalDir }
-func (s *thinManagedSession) Model() string             { return s.ds.Model() }
-func (s *thinManagedSession) ExecMode() string          { return s.mode }
-func (s *thinManagedSession) SandboxPolicyJSON() string { return "" }
-func (s *thinManagedSession) SandboxImageRef() string   { return "" }
-func (s *thinManagedSession) Messages() []agent.Message { return s.ds.Messages() }
+func (s *thinManagedSession) ID() string                  { return s.id }
+func (s *thinManagedSession) CWD() string                 { return s.cwd }
+func (s *thinManagedSession) Path() string                { return s.path }
+func (s *thinManagedSession) JournalDir() string          { return s.journalDir }
+func (s *thinManagedSession) Model() string               { return s.ds.Model() }
+func (s *thinManagedSession) ExecMode() string            { return s.mode }
+func (s *thinManagedSession) SandboxPolicyJSON() string   { return "" }
+func (s *thinManagedSession) SandboxImageRef() string     { return "" }
+func (s *thinManagedSession) Messages() []agent.Message   { return s.ds.Messages() }
+func (s *thinManagedSession) Entries() []transcript.Entry { return s.ds.Entries() }
+func (s *thinManagedSession) Head() string                { return s.ds.Head() }
+func (s *thinManagedSession) Fork(ctx context.Context, entryID string) error {
+	return s.ds.Fork(ctx, entryID)
+}
 func (s *thinManagedSession) Snapshot() acp.SessionSnapshot {
 	return acp.SessionSnapshot{
 		Modes:  &acp.SessionModeState{CurrentModeID: s.mode},
@@ -572,15 +579,26 @@ func (s *thinManagedSession) SetThinking(_ context.Context, _ string) (acp.Sessi
 func (s *thinManagedSession) PrepareModeSwitch(_ context.Context, mode string) (*daemon.PreparedModeSwitch, error) {
 	return &daemon.PreparedModeSwitch{Mode: mode}, nil
 }
-func (s *thinManagedSession) CommitModeSwitch(_ context.Context, p *daemon.PreparedModeSwitch, before func() error, after func(error)) (acp.SessionSnapshot, error) {
+func (s *thinManagedSession) PreparePolicySwitch(_ context.Context, patch policy.PolicyPatch) (*daemon.PreparedModeSwitch, error) {
+	mode := s.mode
+	if patch.SandboxMode != nil {
+		mode = string(*patch.SandboxMode)
+	}
+	return &daemon.PreparedModeSwitch{Mode: mode}, nil
+}
+func (s *thinManagedSession) CommitModeSwitch(_ context.Context, p *daemon.PreparedModeSwitch, before func() error, after func(error) error) (acp.SessionSnapshot, error) {
 	if before != nil {
 		if err := before(); err != nil {
 			return acp.SessionSnapshot{}, err
 		}
 	}
+	prev := s.mode
 	s.mode = p.Mode
 	if after != nil {
-		after(nil)
+		if err := after(nil); err != nil {
+			s.mode = prev
+			return acp.SessionSnapshot{}, err
+		}
 	}
 	return s.Snapshot(), nil
 }

@@ -34,4 +34,12 @@ func TestCommandDescriptionAndSkillAutocompleteFallback(t *testing.T) {
 	if items[0].Value != "/skill:demo" || items[0].Description != "Run skill demo" {
 		t.Fatalf("unexpected skill autocomplete item: %+v", items[0])
 	}
+
+	if got := CommandDescription("rewind"); got == "" {
+		t.Fatal("expected description for built-in command rewind")
+	}
+	rewItems := Builtin(Input{Draft: "/rew"}, nil, []sdk.Commands{stubHostCommands{names: []string{"rewind", "mode"}}})
+	if len(rewItems) != 1 || rewItems[0].Value != "/rewind" || rewItems[0].Description == "" {
+		t.Fatalf("unexpected rewind autocomplete items: %+v", rewItems)
+	}
 }

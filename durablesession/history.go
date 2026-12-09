@@ -3,8 +3,10 @@ package durablesession
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/tsukisic/dura/agent"
@@ -41,8 +43,48 @@ func (s *Session) branchModel() string {
 	return s.baseModel
 }
 
+// TranscriptStateSnapshot holds a point-in-time consistent view of a session's
+// transcript entries, active branch head, active branch ID, and projected
+// messages captured under a single lock.
+type TranscriptStateSnapshot struct {
+	Entries        []transcript.Entry
+	Head           string
+	ActiveBranchID string
+	Messages       []agent.Message
+}
+
+// TranscriptStateSnapshot atomically captures Entries, Head, ActiveBranchID,
+// and Messages under s.mu so readers never mix two points in time.
+func (s *Session) TranscriptStateSnapshot() TranscriptStateSnapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entries := transcript.CloneEntries(s.entries)
+	head := s.head()
+	msgs := make([]agent.Message, len(s.messages))
+	for i, m := range s.messages {
+		msgs[i] = transcript.CloneMessage(m)
+	}
+	return TranscriptStateSnapshot{
+		Entries:        entries,
+		Head:           head,
+		ActiveBranchID: transcript.ActiveBranchID(entries, head),
+		Messages:       msgs,
+	}
+}
+
 // Fork creates a new active branch at entryID. An empty ID selects the root.
-func (s *Session) Fork(ctx context.Context, entryID string) (err error) {
+func (s *Session) Fork(ctx context.Context, entryID string) error {
+	return s.fork(ctx, false, "", entryID)
+}
+
+// ForkFrom creates a new active branch at entryID only if the current active
+// branch head matches expectedHead, returning transcript.ErrStoreConflict
+// otherwise.
+func (s *Session) ForkFrom(ctx context.Context, expectedHead, entryID string) error {
+	return s.fork(ctx, true, expectedHead, entryID)
+}
+
+func (s *Session) fork(ctx context.Context, checkExpected bool, expectedHead, entryID string) (err error) {
 	op, _, err := s.begin(ctx, true)
 	if err != nil {
 		return err
@@ -54,9 +96,106 @@ func (s *Session) Fork(ctx context.Context, entryID string) (err error) {
 	if err != nil {
 		return err
 	}
+	if checkExpected && tree.Head() != expectedHead {
+		return transcript.ErrStoreConflict
+	}
 	entry := transcript.ForkEntry(entryID)
 	end.EntryID, err = s.appendHistoryEntry(op.ctx, tree, entry)
 	return err
+}
+
+// AppendRecalledContext atomically appends a clean user/assistant transcript pair
+// ("/recall <query>" + synthesized <dura-memory> summary) on the active branch
+// while the session is idle, preserving strict role alternation across providers
+// and allowing subsequent turns and /rewind to see the injected memory context.
+func (s *Session) AppendRecalledContext(ctx context.Context, query, summary string) (err error) {
+	query = strings.TrimSpace(query)
+	summary = strings.TrimSpace(summary)
+	if query == "" {
+		return errors.New("recall query is empty")
+	}
+	if summary == "" {
+		return errors.New("recall summary is empty")
+	}
+	op, _, err := s.begin(ctx, true)
+	if err != nil {
+		return err
+	}
+	defer func() { err = s.endOperation(op, agent.Event{}, err) }()
+
+	tree, err := s.historyTree(op.ctx)
+	if err != nil {
+		return err
+	}
+	previousID := tree.Head()
+	activeMsgs := tree.Messages()
+	batch := incompleteToolResults(activeMsgs)
+	if len(batch) == 0 && len(activeMsgs) > 0 && activeMsgs[len(activeMsgs)-1].Role == "user" {
+		// Active leaf is already an unanswered user message (for example right
+		// after rewinding onto a user entry): append only the assistant recall
+		// entry so we never create two consecutive user messages.
+		batch = append(batch, transcript.MessageEntry(textMessage("assistant", summary)))
+	} else {
+		batch = append(batch,
+			transcript.MessageEntry(textMessage("user", "/recall "+query)),
+			transcript.MessageEntry(textMessage("assistant", summary)),
+		)
+	}
+
+	now := time.Now().UTC()
+	parentID := previousID
+	for i := range batch {
+		batch[i].ID = rand.Text()
+		batch[i].Time = now
+		batch[i].ParentID = parentID
+		parentID = batch[i].ID
+	}
+
+	checkTree, err := transcript.NewTree(op.ctx, tree.Entries())
+	if err != nil {
+		return err
+	}
+	for _, entry := range batch {
+		if err := checkTree.ValidateAppend(entry); err != nil {
+			return err
+		}
+		checkTree.AppendValidated(entry)
+	}
+
+	s.transcriptMu.Lock()
+	defer s.transcriptMu.Unlock()
+	if err := s.rt.Transaction(op.ctx, func(tx *durable.Tx) error {
+		state, err := readState(tx)
+		if err != nil {
+			return err
+		}
+		if state.Active != 0 {
+			return sdk.ErrBusy
+		}
+		if state.head() != previousID {
+			return transcript.ErrStoreConflict
+		}
+		state.NextModel = ""
+		for i := range batch {
+			if err := appendEntry(tx, &state, &batch[i]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("append recalled context: %w", err)
+	}
+
+	for _, entry := range batch {
+		tree.AppendValidated(entry)
+	}
+	messages := tree.Messages()
+	s.mu.Lock()
+	s.entries = append(s.entries, batch...)
+	s.messages = messages
+	s.model = s.branchModel()
+	s.mu.Unlock()
+	return nil
 }
 
 // Compact summarizes older context with the current model and retains at least

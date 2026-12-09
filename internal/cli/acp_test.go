@@ -285,7 +285,15 @@ func TestACPCommandEndToEndDurableSession(t *testing.T) {
 	// Close session, then simulate an external process holding the SQLite owner lock:
 	// session/delete MUST refuse while the lock is held.
 	send(map[string]any{"jsonrpc": "2.0", "id": 8, "method": "session/close", "params": map[string]any{"sessionId": sessionID}})
-	_ = readFrame()
+	for {
+		f := readFrame()
+		if f["id"] != nil {
+			if f["error"] != nil {
+				t.Fatalf("session/close error: %v", f["error"])
+			}
+			break
+		}
+	}
 
 	sqlitePath := filepath.Join(sessionDirectory(homeDir, workDir), sessionID+".sqlite")
 	if _, err := os.Stat(sqlitePath); err != nil {

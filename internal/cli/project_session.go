@@ -190,7 +190,7 @@ func (h *toolHost) installExecution(ctx context.Context, res *resources.Resource
 			return err
 		}
 	}
-	cand, err := h.buildCandidatePolicyTools(ctx, res, *h.runtime.effPolicy)
+	cand, err := h.buildCandidatePolicyTools(ctx, res, *h.runtime.effPolicy, h.runtime.effPolicy.AgentsEnabled || h.runtime.subagents)
 	if err != nil {
 		restorePrevMCP()
 		return err

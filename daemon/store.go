@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS scheduled_jobs (
 	exec_mode TEXT NOT NULL DEFAULT 'workspace-write',
 	sandbox_image TEXT NOT NULL DEFAULT '',
 	model TEXT NOT NULL DEFAULT '',
+	policy_json TEXT NOT NULL DEFAULT '',
 	enabled INTEGER NOT NULL DEFAULT 1,
 	next_run_at TEXT NOT NULL,
 	last_run_at TEXT NOT NULL DEFAULT '',
@@ -74,6 +75,7 @@ CREATE TABLE IF NOT EXISTS event_queue (
 	exec_mode TEXT NOT NULL DEFAULT 'workspace-write',
 	sandbox_image TEXT NOT NULL DEFAULT '',
 	model TEXT NOT NULL DEFAULT '',
+	policy_json TEXT NOT NULL DEFAULT '',
 	status TEXT NOT NULL DEFAULT 'queued',
 	session_id TEXT NOT NULL DEFAULT '',
 	session_db TEXT NOT NULL DEFAULT '',
@@ -190,6 +192,7 @@ type ScheduledJob struct {
 	ExecMode     string `json:"execMode"`
 	SandboxImage string `json:"sandboxImage,omitempty"`
 	Model        string `json:"model,omitempty"`
+	PolicyJSON   string `json:"policyJson,omitempty"`
 	Enabled      bool   `json:"enabled"`
 	NextRunAt    string `json:"nextRunAt"`
 	LastRunAt    string `json:"lastRunAt,omitempty"`
@@ -206,6 +209,7 @@ type QueueEvent struct {
 	ExecMode         string `json:"execMode"`
 	SandboxImage     string `json:"sandboxImage,omitempty"`
 	Model            string `json:"model,omitempty"`
+	PolicyJSON       string `json:"policyJson,omitempty"`
 	Status           string `json:"status"`
 	SessionID        string `json:"sessionId,omitempty"`
 	SessionDB        string `json:"sessionDb,omitempty"`
@@ -280,15 +284,20 @@ func OpenStore(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("daemon: initialize schema: %w", err)
 	}
-	if err := migrateSupervisedRunsPolicyColumns(db); err != nil {
+	if err := migrateDaemonPolicyColumns(db); err != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("daemon: migrate supervised_runs policy columns: %w", err)
+		return nil, fmt.Errorf("daemon: migrate policy columns: %w", err)
 	}
 	return &Store{path: abs, db: db}, nil
 }
 
-func migrateSupervisedRunsPolicyColumns(db *sql.DB) error {
-	rows, err := db.Query(`PRAGMA table_info(supervised_runs)`)
+type columnMigration struct {
+	col string
+	ddl string
+}
+
+func migrateTableColumns(db *sql.DB, table string, alters []columnMigration) error {
+	rows, err := db.Query(`PRAGMA table_info(` + table + `)`)
 	if err != nil {
 		return err
 	}
@@ -310,14 +319,6 @@ func migrateSupervisedRunsPolicyColumns(db *sql.DB) error {
 	if err := rows.Close(); err != nil {
 		return err
 	}
-	alters := []struct {
-		col string
-		ddl string
-	}{
-		{"policy_snapshot_version", `ALTER TABLE supervised_runs ADD COLUMN policy_snapshot_version INTEGER NOT NULL DEFAULT 0`},
-		{"active_policy_json", `ALTER TABLE supervised_runs ADD COLUMN active_policy_json TEXT NOT NULL DEFAULT ''`},
-		{"pending_policy_json", `ALTER TABLE supervised_runs ADD COLUMN pending_policy_json TEXT NOT NULL DEFAULT ''`},
-	}
 	for _, a := range alters {
 		if existing[a.col] {
 			continue
@@ -327,6 +328,24 @@ func migrateSupervisedRunsPolicyColumns(db *sql.DB) error {
 		}
 	}
 	return nil
+}
+
+func migrateDaemonPolicyColumns(db *sql.DB) error {
+	if err := migrateTableColumns(db, "supervised_runs", []columnMigration{
+		{"policy_snapshot_version", `ALTER TABLE supervised_runs ADD COLUMN policy_snapshot_version INTEGER NOT NULL DEFAULT 0`},
+		{"active_policy_json", `ALTER TABLE supervised_runs ADD COLUMN active_policy_json TEXT NOT NULL DEFAULT ''`},
+		{"pending_policy_json", `ALTER TABLE supervised_runs ADD COLUMN pending_policy_json TEXT NOT NULL DEFAULT ''`},
+	}); err != nil {
+		return err
+	}
+	if err := migrateTableColumns(db, "scheduled_jobs", []columnMigration{
+		{"policy_json", `ALTER TABLE scheduled_jobs ADD COLUMN policy_json TEXT NOT NULL DEFAULT ''`},
+	}); err != nil {
+		return err
+	}
+	return migrateTableColumns(db, "event_queue", []columnMigration{
+		{"policy_json", `ALTER TABLE event_queue ADD COLUMN policy_json TEXT NOT NULL DEFAULT ''`},
+	})
 }
 
 // Close closes the underlying SQLite handle.
@@ -521,6 +540,34 @@ func (s *Store) ListSupervisedRuns(ctx context.Context, states ...string) ([]Sup
 	return out, rows.Err()
 }
 
+// ListSupervisedRunsForReconcile returns all runs in active/backoff state as
+// well as any run (including idle or terminal) that still has an unreconciled
+// two-phase pending mode/policy switch.
+func (s *Store) ListSupervisedRunsForReconcile(ctx context.Context) ([]SupervisedRun, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT `+supervisedRunCols+`
+		FROM supervised_runs
+		WHERE state IN (?, ?) OR pending_exec_mode <> '' OR pending_policy_json <> ''
+		ORDER BY updated_at DESC`,
+		RunStateActive, RunStateBackoff,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []SupervisedRun
+	for rows.Next() {
+		r, err := scanSupervisedRun(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 // DeleteSupervisedRun removes a supervised_runs record (used when deleting a session).
 func (s *Store) DeleteSupervisedRun(ctx context.Context, sessionID string) error {
 	s.mu.Lock()
@@ -685,6 +732,13 @@ func (s *Store) TransitionNeedsAttention(
 // ApproveRun updates acknowledged_intents_json and transitions a needs_attention
 // run back into active/backoff for recovery.
 func (s *Store) ApproveRun(ctx context.Context, sessionID, action string, intentIDs []string) (SupervisedRun, error) {
+	return s.ApproveRunForIncident(ctx, sessionID, action, intentIDs, 0)
+}
+
+// ApproveRunForIncident atomically validates that the run is currently in
+// needs_attention (and matches expectedIncidentSeq when > 0) before recording
+// acknowledged intents and transitioning back to active or backoff.
+func (s *Store) ApproveRunForIncident(ctx context.Context, sessionID, action string, intentIDs []string, expectedIncidentSeq int) (SupervisedRun, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -696,6 +750,12 @@ func (s *Store) ApproveRun(ctx context.Context, sessionID, action string, intent
 	run, err := scanSupervisedRun(tx.QueryRowContext(ctx, `SELECT `+supervisedRunCols+` FROM supervised_runs WHERE session_id = ?`, sessionID))
 	if err != nil {
 		return SupervisedRun{}, err
+	}
+	if run.State != RunStateNeedsAttention {
+		return SupervisedRun{}, fmt.Errorf("supervised run %q is in state %q (approval requires %s)", sessionID, run.State, RunStateNeedsAttention)
+	}
+	if expectedIncidentSeq > 0 && run.IncidentSeq != expectedIncidentSeq {
+		return SupervisedRun{}, fmt.Errorf("supervised run %q incident_seq mismatch: current=%d expected=%d", sessionID, run.IncidentSeq, expectedIncidentSeq)
 	}
 	ack := run.AcknowledgedIntentSet()
 	for _, id := range intentIDs {
@@ -758,8 +818,8 @@ func (s *Store) AddScheduledJob(ctx context.Context, job ScheduledJob) (Schedule
 	job.UpdatedAt = formatTS(now)
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO scheduled_jobs (
-			id, name, schedule, cwd, prompt, exec_mode, sandbox_image, model, enabled, next_run_at, last_run_at, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			id, name, schedule, cwd, prompt, exec_mode, sandbox_image, model, policy_json, enabled, next_run_at, last_run_at, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
 			schedule = excluded.schedule,
@@ -768,11 +828,12 @@ func (s *Store) AddScheduledJob(ctx context.Context, job ScheduledJob) (Schedule
 			exec_mode = excluded.exec_mode,
 			sandbox_image = excluded.sandbox_image,
 			model = excluded.model,
+			policy_json = excluded.policy_json,
 			enabled = excluded.enabled,
 			next_run_at = excluded.next_run_at,
 			updated_at = excluded.updated_at`,
 		job.ID, job.Name, job.Schedule, job.CWD, job.Prompt, job.ExecMode, job.SandboxImage,
-		job.Model, boolToInt(job.Enabled), job.NextRunAt, job.LastRunAt, job.CreatedAt, job.UpdatedAt,
+		job.Model, job.PolicyJSON, boolToInt(job.Enabled), job.NextRunAt, job.LastRunAt, job.CreatedAt, job.UpdatedAt,
 	)
 	return job, err
 }
@@ -782,7 +843,7 @@ func (s *Store) ListScheduledJobs(ctx context.Context) ([]ScheduledJob, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, name, schedule, cwd, prompt, exec_mode, sandbox_image, model, enabled, next_run_at, last_run_at, created_at, updated_at
+		SELECT id, name, schedule, cwd, prompt, exec_mode, sandbox_image, model, policy_json, enabled, next_run_at, last_run_at, created_at, updated_at
 		FROM scheduled_jobs ORDER BY created_at ASC`)
 	if err != nil {
 		return nil, err
@@ -792,7 +853,7 @@ func (s *Store) ListScheduledJobs(ctx context.Context) ([]ScheduledJob, error) {
 	for rows.Next() {
 		var j ScheduledJob
 		var en int
-		if err := rows.Scan(&j.ID, &j.Name, &j.Schedule, &j.CWD, &j.Prompt, &j.ExecMode, &j.SandboxImage, &j.Model, &en, &j.NextRunAt, &j.LastRunAt, &j.CreatedAt, &j.UpdatedAt); err != nil {
+		if err := rows.Scan(&j.ID, &j.Name, &j.Schedule, &j.CWD, &j.Prompt, &j.ExecMode, &j.SandboxImage, &j.Model, &j.PolicyJSON, &en, &j.NextRunAt, &j.LastRunAt, &j.CreatedAt, &j.UpdatedAt); err != nil {
 			return nil, err
 		}
 		j.Enabled = en != 0
@@ -826,7 +887,7 @@ func (s *Store) AdvanceDueJobs(ctx context.Context, now time.Time, computeNext f
 
 	nowStr := formatTS(now)
 	rows, err := tx.QueryContext(ctx, `
-		SELECT id, name, schedule, cwd, prompt, exec_mode, sandbox_image, model, next_run_at
+		SELECT id, name, schedule, cwd, prompt, exec_mode, sandbox_image, model, policy_json, next_run_at
 		FROM scheduled_jobs
 		WHERE enabled != 0 AND next_run_at <= ?
 		ORDER BY next_run_at ASC`, nowStr)
@@ -834,12 +895,12 @@ func (s *Store) AdvanceDueJobs(ctx context.Context, now time.Time, computeNext f
 		return 0, err
 	}
 	type dueJob struct {
-		id, name, schedule, cwd, prompt, execMode, sandboxImage, model, nextRunAt string
+		id, name, schedule, cwd, prompt, execMode, sandboxImage, model, policyJSON, nextRunAt string
 	}
 	var due []dueJob
 	for rows.Next() {
 		var d dueJob
-		if err := rows.Scan(&d.id, &d.name, &d.schedule, &d.cwd, &d.prompt, &d.execMode, &d.sandboxImage, &d.model, &d.nextRunAt); err != nil {
+		if err := rows.Scan(&d.id, &d.name, &d.schedule, &d.cwd, &d.prompt, &d.execMode, &d.sandboxImage, &d.model, &d.policyJSON, &d.nextRunAt); err != nil {
 			_ = rows.Close()
 			return 0, err
 		}
@@ -858,9 +919,9 @@ func (s *Store) AdvanceDueJobs(ctx context.Context, now time.Time, computeNext f
 		eventID := fmt.Sprintf("job:%s:%s", j.id, j.nextRunAt)
 		res, err := tx.ExecContext(ctx, `
 			INSERT OR IGNORE INTO event_queue (
-				id, job_id, cwd, prompt, exec_mode, sandbox_image, model, status, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			eventID, j.id, j.cwd, j.prompt, execMode, j.sandboxImage, j.model, QueueStatusQueued, nowStr, nowStr,
+				id, job_id, cwd, prompt, exec_mode, sandbox_image, model, policy_json, status, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			eventID, j.id, j.cwd, j.prompt, execMode, j.sandboxImage, j.model, j.policyJSON, QueueStatusQueued, nowStr, nowStr,
 		)
 		if err != nil {
 			return 0, err
@@ -896,9 +957,9 @@ func (s *Store) EnqueueEvent(ctx context.Context, ev QueueEvent) (bool, error) {
 	ev.UpdatedAt = now
 	res, err := s.db.ExecContext(ctx, `
 		INSERT OR IGNORE INTO event_queue (
-			id, job_id, cwd, prompt, exec_mode, sandbox_image, model, status, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		ev.ID, ev.JobID, ev.CWD, ev.Prompt, ev.ExecMode, ev.SandboxImage, ev.Model, QueueStatusQueued, ev.CreatedAt, ev.UpdatedAt,
+			id, job_id, cwd, prompt, exec_mode, sandbox_image, model, policy_json, status, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		ev.ID, ev.JobID, ev.CWD, ev.Prompt, ev.ExecMode, ev.SandboxImage, ev.Model, ev.PolicyJSON, QueueStatusQueued, ev.CreatedAt, ev.UpdatedAt,
 	)
 	if err != nil {
 		return false, err
@@ -908,14 +969,14 @@ func (s *Store) EnqueueEvent(ctx context.Context, ev QueueEvent) (bool, error) {
 }
 
 const queueEventCols = `
-	id, job_id, cwd, prompt, exec_mode, sandbox_image, model, status,
+	id, job_id, cwd, prompt, exec_mode, sandbox_image, model, policy_json, status,
 	session_id, session_db, journal_dir, active_attempt_key, result_summary, error,
 	created_at, updated_at, settled_at`
 
 func scanQueueEvent(row interface{ Scan(...any) error }) (QueueEvent, error) {
 	var e QueueEvent
 	err := row.Scan(
-		&e.ID, &e.JobID, &e.CWD, &e.Prompt, &e.ExecMode, &e.SandboxImage, &e.Model, &e.Status,
+		&e.ID, &e.JobID, &e.CWD, &e.Prompt, &e.ExecMode, &e.SandboxImage, &e.Model, &e.PolicyJSON, &e.Status,
 		&e.SessionID, &e.SessionDB, &e.JournalDir, &e.ActiveAttemptKey, &e.ResultSummary, &e.Error,
 		&e.CreatedAt, &e.UpdatedAt, &e.SettledAt,
 	)

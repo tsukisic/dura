@@ -46,37 +46,46 @@ func (e *MemoryEngine) Trace(ctx context.Context, memoryID string) (MemoryTraceR
 	if err := ctx.Err(); err != nil {
 		return MemoryTraceResult{}, err
 	}
-	revisions, err := e.revisions().loadChain(memoryID)
+	revisions, err := e.revisions().loadChainContext(ctx, memoryID)
 	if err != nil {
 		return MemoryTraceResult{}, err
 	}
 	if len(revisions) == 0 {
 		return MemoryTraceResult{}, fmt.Errorf("%w：%s", errMemoryMissing, memoryID)
 	}
-	anchors, err := e.revisions().anchorsByMemory(memoryID)
+	if err := ctx.Err(); err != nil {
+		return MemoryTraceResult{}, err
+	}
+	anchors, err := e.revisions().anchorsByMemoryContext(ctx, memoryID)
 	if err != nil {
 		return MemoryTraceResult{}, err
 	}
 	if anchors == nil {
 		anchors = []MemoryAnchor{}
 	}
+	if err := ctx.Err(); err != nil {
+		return MemoryTraceResult{}, err
+	}
 	result := MemoryTraceResult{
 		MemoryID:  memoryID,
 		Scope:     revisions[len(revisions)-1].Scope,
 		Revisions: revisions,
 		Anchors:   anchors,
-		Summaries: e.traceSummaries(revisions),
+		Summaries: e.traceSummaries(ctx, revisions),
+	}
+	if err := ctx.Err(); err != nil {
+		return MemoryTraceResult{}, err
 	}
 	return result, nil
 }
 
 // traceSummaries finds the saved activity summaries that overlap the chain's
 // time span, widened a little on both sides.
-func (e *MemoryEngine) traceSummaries(revisions []MemoryRevision) []TraceSummary {
-	if e == nil || len(revisions) == 0 {
+func (e *MemoryEngine) traceSummaries(ctx context.Context, revisions []MemoryRevision) []TraceSummary {
+	if e == nil || len(revisions) == 0 || ctx.Err() != nil {
 		return []TraceSummary{}
 	}
-	saved, err := e.readActivitySummaries(context.Background())
+	saved, err := e.readActivitySummaries(ctx)
 	if err != nil || len(saved) == 0 {
 		return []TraceSummary{}
 	}
@@ -126,9 +135,28 @@ type MemoryReadResult struct {
 	Truncated bool   `json:"truncated"`
 }
 
+// ReadWithContext respects ctx cancellation across underlying database and file reads.
+func (e *MemoryEngine) ReadWithContext(ctx context.Context, target string) (MemoryReadResult, error) {
+	if err := ctx.Err(); err != nil {
+		return MemoryReadResult{}, err
+	}
+	res, err := e.readWithContext(ctx, target)
+	if err != nil {
+		return MemoryReadResult{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return MemoryReadResult{}, err
+	}
+	return res, nil
+}
+
 // Read returns a memory file by name, never by arbitrary path: the target is
 // one of profile, index, head, daily or a memory id.
 func (e *MemoryEngine) Read(target string) (MemoryReadResult, error) {
+	return e.readWithContext(context.Background(), target)
+}
+
+func (e *MemoryEngine) readWithContext(ctx context.Context, target string) (MemoryReadResult, error) {
 	value := strings.TrimSpace(target)
 	if value == "" {
 		// A bare read shows the entries of the day: the file a person is most
@@ -144,7 +172,7 @@ func (e *MemoryEngine) Read(target string) (MemoryReadResult, error) {
 		return MemoryReadResult{Target: value, Path: memoryTopicsDir, Content: formatTopicsIndexWithArchive(cards, archived)}, nil
 	}
 	if scopeTarget, ok := explicitScopeReadTarget(value); ok {
-		head, _, _, err := e.projectHead(scopeTarget)
+		head, _, _, err := e.projectHead(ctx, scopeTarget)
 		if err != nil {
 			return MemoryReadResult{}, err
 		}

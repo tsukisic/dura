@@ -49,7 +49,7 @@ dura --session review --fork review-branch
 dura --export history.sqlite history.html
 ```
 
-常用 TUI 命令：`/model` 切模型、`Ctrl+T` 调思考档位、`/effort` 查看档位、`/mode` 切换执行模式、`/trust` 管理项目信任、`/compact` 压缩上下文、`/session` 查用量与费用、`/resume` 跨项目切会话、`/hotkeys` 看完整快捷键。
+常用 TUI 命令：`/model` 切模型、`Ctrl+T` 调思考档位、`/effort` 查看档位、`/mode` 查看或按四维热切执行策略（`read-only|workspace-write|danger-full-access`、`backend=os|docker`、`net=on|off`、`agents=on|off`）、`/rewind [n|list|<entry_id>]` 无损回退 SQLite 投影树分支、`/trust` 管理项目信任、`/compact` 压缩上下文、`/session` 查用量与费用、`/resume` 跨项目切会话、`/hotkeys` 看完整快捷键。
 
 ### 2. 配置执行沙箱与正交权限
 
@@ -87,6 +87,16 @@ durad approve <session.db> --action ack-interrupted|unfreeze|retry
 ```
 
 `durad` 在数据目录维护 `durad.lock`、`memory-writer.lock`、`durad.sock`、`acp.sock`、`daemon.db`、`memory.db` 与 `config.json`。在 T3 Code 等支持本地 ACP Provider 的客户端中将命令路径指向 `~/.local/bin/dura-acp` 即可自动连接 `durad`，共享模型目录（`~/.dura/models.json`）、`thought_level` 与 `workspace-write` / `read-only` / `danger-full-access` 模式切换。
+
+`dura-acp` 在 `session/new`、`session/load`、`session/resume` 后通过标准 `available_commands_update` 宣告并在 `session/prompt` 内拦截 7 个内置斜杠命令（未识别的 `/` 前缀如文件路径自动回落到常规模型对话）：
+
+- `/mode [read-only|workspace-write|danger-full-access] [backend=os|docker] [net=on|off] [agents=on|off]`：查看当前四维策略或走两阶段持久化流水线热切换并推送模式/配置更新。
+- `/loop <@every <dur>|@daily [HH:MM]> <prompt>` | `/loop list` | `/loop delete <id>`：增删查 `durad` 周期调度任务（自动继承当前会话 `cwd`、模式与模型）。
+- `/daemon [status|jobs|approve <session_id> [retry|resume]]`：查看守护进程运行态与待审批任务，或直接解冻/重试 `needs_attention` 会话。
+- `/btw <question>`：基于近期对话只读快照发起单轮无工具旁路问答，不落盘、不修改会话历史。
+- `/context`：零模型调用输出会话元数据、四维策略、投影树条目、工具目录（内建 / Eager MCP / Deferred MCP）与上下文估算。
+- `/recall <query>`：以最小只读权限（仅 `memory_recall` / `memory_trace` / `memory_context`，最多 5 步、45s 超时、4,000 字节 UTF-8 上限）召回长期记忆并以 `<dura-memory>` 注入当前上下文。
+- `/rewind [n|list|<entry_id>]`：纯 SQLite 投影树非破坏性分支回退/跳转，保留历史分支且不回滚工作区文件。
 
 ### 4. 跨会话记忆、Hook 与 MCP 服务端
 

@@ -277,3 +277,88 @@ func TestResolveRejectsRetiredExecModeAndHonorsDockerBackendWithoutSandboxMode(t
 		t.Fatal("expected error for retired project settings execMode, got nil")
 	}
 }
+
+func TestParseModePatchAndWithPolicyPatch(t *testing.T) {
+	// Empty args -> empty patch.
+	empty, err := ParseModePatch("   ")
+	if err != nil {
+		t.Fatalf("ParseModePatch empty: %v", err)
+	}
+	if !empty.IsEmpty() {
+		t.Fatalf("expected empty patch, got %+v", empty)
+	}
+
+	base := EffectivePolicy{
+		Version:        PolicySnapshotVersion,
+		SandboxMode:    SandboxWorkspaceWrite,
+		SandboxBackend: BackendOS,
+		NetworkAccess:  false,
+		AgentsEnabled:  true,
+	}
+
+	// Combine all 4 dimensions in various syntaxes.
+	patch, err := ParseModePatch("read-only backend=docker net=on agents=off")
+	if err != nil {
+		t.Fatalf("ParseModePatch 4D: %v", err)
+	}
+	got, err := base.WithPolicyPatch(patch)
+	if err != nil {
+		t.Fatalf("WithPolicyPatch 4D: %v", err)
+	}
+	if got.SandboxMode != SandboxReadOnly || got.SandboxBackend != BackendDocker || !got.NetworkAccess || got.AgentsEnabled {
+		t.Fatalf("got %+v, want read-only/docker/net=true/agents=false", got)
+	}
+	if summary := got.FormatSummary(); summary != "mode=read-only backend=docker net=on agents=off" {
+		t.Fatalf("FormatSummary = %q", summary)
+	}
+
+	// Alternate key=value and bare backend syntaxes.
+	patch2, err := ParseModePatch("sandbox=danger-full-access os network=false agents=true")
+	if err != nil {
+		t.Fatalf("ParseModePatch alt: %v", err)
+	}
+	got2, err := got.WithPolicyPatch(patch2)
+	if err != nil {
+		t.Fatalf("WithPolicyPatch alt: %v", err)
+	}
+	if got2.SandboxMode != SandboxDangerFullAccess || got2.SandboxBackend != BackendOS || got2.NetworkAccess || !got2.AgentsEnabled {
+		t.Fatalf("got2 %+v, want danger-full-access/os/net=false/agents=true", got2)
+	}
+
+	// Partial patch preserves untouched dimensions.
+	patch3, err := ParseModePatch("mode=workspace-write docker net=true")
+	if err != nil {
+		t.Fatalf("ParseModePatch partial: %v", err)
+	}
+	got3, err := got2.WithPolicyPatch(patch3)
+	if err != nil {
+		t.Fatalf("WithPolicyPatch partial: %v", err)
+	}
+	if got3.SandboxMode != SandboxWorkspaceWrite || got3.SandboxBackend != BackendDocker || !got3.NetworkAccess || !got3.AgentsEnabled {
+		t.Fatalf("got3 %+v, want workspace-write/docker/net=true/agents=true", got3)
+	}
+
+	// Reject retired legacy names and invalid tokens.
+	invalidCases := []string{
+		"host",
+		"readonly",
+		"ro",
+		"sandbox",
+		"container",
+		"mode=host",
+		"sandbox=readonly",
+		"sandbox=container",
+		"backend=",
+		"backend=vm",
+		"net=maybe",
+		"network=1",
+		"agents=yes",
+		"unknown=val",
+		"bogus-token",
+	}
+	for _, raw := range invalidCases {
+		if _, err := ParseModePatch(raw); err == nil {
+			t.Fatalf("ParseModePatch(%q) expected error, got nil", raw)
+		}
+	}
+}
