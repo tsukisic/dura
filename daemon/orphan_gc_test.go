@@ -22,7 +22,7 @@ import (
 
 func findDaemonEvent(t *testing.T, store *daemon.Store, kind string) (daemon.DaemonEvent, bool) {
 	t.Helper()
-	evs, err := store.ListDaemonEvents(context.Background(), 100, "daemon")
+	evs, err := store.ListDaemonEvents(t.Context(), 100, "daemon")
 	if err != nil {
 		t.Fatalf("ListDaemonEvents: %v", err)
 	}
@@ -35,8 +35,10 @@ func findDaemonEvent(t *testing.T, store *daemon.Store, kind string) (daemon.Dae
 }
 
 func TestStartupOrphanContainerCleanup_HookBoundedDeadlineAndRecordsEvent(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	root := shortTempDir(t)
+	homeDir := filepath.Join(root, "home")
+	t.Setenv("HOME", homeDir)
 
 	var calls atomic.Int32
 	deadlineCh := make(chan time.Duration, 1)
@@ -102,10 +104,10 @@ func TestStartupOrphanContainerCleanup_HookBoundedDeadlineAndRecordsEvent(t *tes
 }
 
 func TestStartupOrphanContainerCleanup_GracefulNoOpAndErrorDegradation(t *testing.T) {
-	ctx := context.Background()
-
 	t.Run("daemon_unavailable_is_noop", func(t *testing.T) {
+		ctx := t.Context()
 		root := shortTempDir(t)
+		t.Setenv("HOME", filepath.Join(root, "home"))
 		done := make(chan struct{})
 		d, err := daemon.Start(ctx, daemon.Config{
 			DataDir:            filepath.Join(root, "data"),
@@ -139,7 +141,9 @@ func TestStartupOrphanContainerCleanup_GracefulNoOpAndErrorDegradation(t *testin
 	})
 
 	t.Run("missing_docker_binary_err_is_noop", func(t *testing.T) {
+		ctx := t.Context()
 		root := shortTempDir(t)
+		t.Setenv("HOME", filepath.Join(root, "home"))
 		done := make(chan struct{})
 		d, err := daemon.Start(ctx, daemon.Config{
 			DataDir:            filepath.Join(root, "data"),
@@ -170,7 +174,9 @@ func TestStartupOrphanContainerCleanup_GracefulNoOpAndErrorDegradation(t *testin
 	})
 
 	t.Run("unexpected_error_records_event_without_failing_start", func(t *testing.T) {
+		ctx := t.Context()
 		root := shortTempDir(t)
+		t.Setenv("HOME", filepath.Join(root, "home"))
 		d, err := daemon.Start(ctx, daemon.Config{
 			DataDir:            filepath.Join(root, "data"),
 			MemoryDir:          filepath.Join(root, "mem"),
@@ -202,7 +208,9 @@ func TestStartupOrphanContainerCleanup_GracefulNoOpAndErrorDegradation(t *testin
 	})
 
 	t.Run("hung_cleanup_hits_bounded_timeout", func(t *testing.T) {
+		ctx := t.Context()
 		root := shortTempDir(t)
+		t.Setenv("HOME", filepath.Join(root, "home"))
 		d, err := daemon.Start(ctx, daemon.Config{
 			DataDir:                       filepath.Join(root, "data"),
 			MemoryDir:                     filepath.Join(root, "mem"),
@@ -234,8 +242,9 @@ func TestStartupOrphanContainerCleanup_GracefulNoOpAndErrorDegradation(t *testin
 }
 
 func TestStartupOrphanContainerCleanup_SlowCleanupCancelsOnCloseWithoutHang(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	root := shortTempDir(t)
+	t.Setenv("HOME", filepath.Join(root, "home"))
 
 	started := make(chan struct{})
 	exited := make(chan struct{})
@@ -300,8 +309,9 @@ func TestStartupOrphanContainerCleanup_SlowCleanupCancelsOnCloseWithoutHang(t *t
 }
 
 func TestStartupOrphanContainerCleanup_DefaultProductionWiring(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	root := shortTempDir(t)
+	t.Setenv("HOME", filepath.Join(root, "home"))
 
 	// Obtain a guaranteed-dead PID by running a short-lived child process to completion.
 	deadCmd := exec.Command("/bin/sh", "-c", "exit 0")
@@ -433,8 +443,9 @@ exit 1
 }
 
 func TestStartupOrphanContainerCleanup_PreservesRealErrorOnShutdownCancel(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	root := shortTempDir(t)
+	t.Setenv("HOME", filepath.Join(root, "home"))
 	started := make(chan struct{})
 
 	d, err := daemon.Start(ctx, daemon.Config{

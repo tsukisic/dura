@@ -546,11 +546,14 @@ func TestDockerWorkspaceWriteEmptyRepoAndReadableRoots(t *testing.T) {
 }
 
 func TestCleanupOrphanContainersDaemonUnavailableAndCancel(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx := t.Context()
+
 	// 1. Stopped Docker daemon stderr is classified as ErrDockerDaemonUnavailable.
 	unavailableExec := func(_ string, _ ...string) *exec.Cmd {
 		return exec.Command("/bin/sh", "-c", `printf '%s\n' 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?' >&2; exit 1`)
 	}
-	reaped, err := CleanupOrphanContainers(context.Background(), "", DockerCleanupOptions{
+	reaped, err := CleanupOrphanContainers(ctx, "", DockerCleanupOptions{
 		ExecCmd: unavailableExec,
 	})
 	if len(reaped) != 0 {
@@ -564,7 +567,7 @@ func TestCleanupOrphanContainersDaemonUnavailableAndCancel(t *testing.T) {
 	permExec := func(_ string, _ ...string) *exec.Cmd {
 		return exec.Command("/bin/sh", "-c", `printf '%s\n' 'permission denied while trying to connect to the Docker daemon socket' >&2; exit 1`)
 	}
-	_, err = CleanupOrphanContainers(context.Background(), "", DockerCleanupOptions{
+	_, err = CleanupOrphanContainers(ctx, "", DockerCleanupOptions{
 		ExecCmd: permExec,
 	})
 	if err == nil || errors.Is(err, ErrDockerDaemonUnavailable) {
@@ -573,7 +576,7 @@ func TestCleanupOrphanContainersDaemonUnavailableAndCancel(t *testing.T) {
 
 	// 3. Pre-canceled context returns context.Canceled without invoking docker.
 	called := false
-	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancelCtx, cancel := context.WithCancel(ctx)
 	cancel()
 	_, err = CleanupOrphanContainers(cancelCtx, "", DockerCleanupOptions{
 		ExecCmd: func(name string, args ...string) *exec.Cmd {
@@ -589,7 +592,7 @@ func TestCleanupOrphanContainersDaemonUnavailableAndCancel(t *testing.T) {
 	}
 
 	// 4. Missing docker binary on PATH returns (nil, nil).
-	reaped, err = CleanupOrphanContainers(context.Background(), "", DockerCleanupOptions{
+	reaped, err = CleanupOrphanContainers(ctx, "", DockerCleanupOptions{
 		DockerBin: "dura-nonexistent-docker-binary-xyz",
 	})
 	if err != nil || len(reaped) != 0 {
@@ -598,6 +601,8 @@ func TestCleanupOrphanContainersDaemonUnavailableAndCancel(t *testing.T) {
 }
 
 func TestCleanupOrphanContainersScopeFullIDValidationAndBlockingCancel(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx := t.Context()
 	fullID := func(ch string) string { return strings.Repeat(ch, 64) }
 
 	// 1. Scope guard, --no-trunc, full 64-hex ID check, and strict PID validation.
@@ -616,7 +621,7 @@ func TestCleanupOrphanContainersScopeFullIDValidationAndBlockingCancel(t *testin
 		"malformed-line-only-two-cols\tfoo",
 	}, "\n") + "\n"
 
-	reaped, err := CleanupOrphanContainers(context.Background(), "", DockerCleanupOptions{
+	reaped, err := CleanupOrphanContainers(ctx, "", DockerCleanupOptions{
 		Host:  "host-a",
 		PIDNS: "pid:[100]",
 		IsPIDDead: func(pid int) bool {
@@ -655,7 +660,7 @@ func TestCleanupOrphanContainersScopeFullIDValidationAndBlockingCancel(t *testin
 	}
 
 	// 2. Blocking `docker ps` hits context deadline and kills subprocess promptly.
-	psTimeoutCtx, psCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	psTimeoutCtx, psCancel := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer psCancel()
 	start := time.Now()
 	_, err = CleanupOrphanContainers(psTimeoutCtx, "", DockerCleanupOptions{
@@ -671,7 +676,7 @@ func TestCleanupOrphanContainersScopeFullIDValidationAndBlockingCancel(t *testin
 	}
 
 	// 3. Real `rm -f` error + stderr on container #1 is preserved when container #2 `rm -f` is canceled mid-flight.
-	rmCtx, rmCancel := context.WithCancel(context.Background())
+	rmCtx, rmCancel := context.WithCancel(ctx)
 	defer rmCancel()
 	twoOrphans := strings.Join([]string{
 		fullID("1") + "\torphan-err\tinst-old\t99901\thost-a\tpid:[100]",
@@ -724,7 +729,7 @@ func TestCleanupOrphanContainersScopeFullIDValidationAndBlockingCancel(t *testin
 	}
 	t.Cleanup(func() { _ = os.Chdir(origWD) })
 	t.Setenv("PATH", ".")
-	_, err = CleanupOrphanContainers(context.Background(), "", DockerCleanupOptions{DockerBin: "docker"})
+	_, err = CleanupOrphanContainers(ctx, "", DockerCleanupOptions{DockerBin: "docker"})
 	if !errors.Is(err, exec.ErrDot) {
 		t.Fatalf("expected exec.ErrDot surfaced from LookPath, got %v", err)
 	}
