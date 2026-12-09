@@ -293,28 +293,25 @@ type stage2ActivityDigest struct {
 // runTwoStagePipeline runs Stage 1 (per-session summaries + failure anchors)
 // and Stage 2 (living core/memory_summary.md compilation). Both stages are
 // incremental via watermarks and spend zero model calls when nothing is new.
-// It returns the scopes touched by Stage 1 / Stage 2 so watchers registered on
-// those project scopes (or global) are evaluated right after consolidation.
-func (e *MemoryEngine) runTwoStagePipeline(ctx context.Context, client *ChatClient, now time.Time, rebuildSummary bool, onProgress func(done, total int, scope string), report *ConsolidateReport) ([]string, error) {
+func (e *MemoryEngine) runTwoStagePipeline(ctx context.Context, client *ChatClient, now time.Time, rebuildSummary bool, onProgress func(done, total int, scope string), report *ConsolidateReport) error {
 	if client == nil {
 		client = e.consolidateClient()
 	}
 	if client == nil {
-		return nil, nil
+		return nil
 	}
-	stage1Summaries, stage1Scopes, stage1Added, stage1Calls, err := e.runStage1SessionSummaries(ctx, client, now, onProgress)
+	stage1Summaries, _, stage1Added, stage1Calls, err := e.runStage1SessionSummaries(ctx, client, now, onProgress)
 	report.ModelCalls += stage1Calls
 	report.Added += stage1Added
 	report.SummaryFiles = append(report.SummaryFiles, stage1Summaries...)
 	if err != nil {
-		return stage1Scopes, err
+		return err
 	}
 	updated, topicFiles, stage2Calls, err := e.runStage2MemorySummaryPass(ctx, client, now, rebuildSummary, onProgress)
 	report.ModelCalls += stage2Calls
 	if err != nil {
-		return stage1Scopes, err
+		return err
 	}
-	touched := slices.Clone(stage1Scopes)
 	if updated {
 		report.SummaryUpdated = true
 		report.Projections = append(report.Projections, memorySummaryFile)
@@ -322,11 +319,8 @@ func (e *MemoryEngine) runTwoStagePipeline(ctx context.Context, client *ChatClie
 			report.TopicFiles = append(report.TopicFiles, topicFiles...)
 			report.Projections = append(report.Projections, topicFiles...)
 		}
-		if !slices.Contains(touched, memoryGlobalScope) {
-			touched = append(touched, memoryGlobalScope)
-		}
 	}
-	return touched, nil
+	return nil
 }
 
 // runStage1SessionSummaries turns each unsummarized session in events into one

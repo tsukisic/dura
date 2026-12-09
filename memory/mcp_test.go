@@ -100,28 +100,7 @@ func (s *mcpSession) call(name string, arguments any) map[string]any {
 	return value
 }
 
-// callList is call for the tools that answer with an array.
-func (s *mcpSession) callList(name string, arguments any) []any {
-	s.t.Helper()
-	reply := s.rpc("tools/call", map[string]any{"name": name, "arguments": arguments}, false)
-	result, ok := reply["result"].(map[string]any)
-	if !ok {
-		s.t.Fatalf("%s: result %+v", name, reply)
-	}
-	content, _ := result["content"].([]any)
-	if len(content) != 1 {
-		s.t.Fatalf("%s: content %+v", name, result)
-	}
-	block, _ := content[0].(map[string]any)
-	text, _ := block["text"].(string)
-	var value []any
-	if err := json.Unmarshal([]byte(text), &value); err != nil {
-		s.t.Fatalf("%s: text %q: %v", name, text, err)
-	}
-	return value
-}
-
-func TestMCPListsExactlySixTools(t *testing.T) {
+func TestMCPListsExactlyFourTools(t *testing.T) {
 	session := newMCPSession(t)
 	reply := session.rpc("tools/list", nil, false)
 	result, ok := reply["result"].(map[string]any)
@@ -129,7 +108,7 @@ func TestMCPListsExactlySixTools(t *testing.T) {
 		t.Fatalf("tools/list: %+v", reply)
 	}
 	tools, _ := result["tools"].([]any)
-	want := []string{"memory_add", "memory_context", "memory_recall", "memory_trace", "watch_manage", "inbox_manage"}
+	want := []string{"memory_add", "memory_context", "memory_recall", "memory_trace"}
 	if len(tools) != len(want) {
 		t.Fatalf("tool count %d, want %d: %+v", len(tools), len(want), tools)
 	}
@@ -261,55 +240,6 @@ func TestMCPWriteAndReadPathEndToEnd(t *testing.T) {
 	// A bare target that is a memory id is read as one and reports the chain.
 	if chain := session.call("memory_trace", map[string]any{"target": "m_mcp"}); len(chain["revisions"].([]any)) != 2 {
 		t.Fatalf("memory_trace by target: %+v", chain)
-	}
-
-	watch := session.call("watch_manage", map[string]any{"action": "add",
-		"condition": "阶段三验收完成后提醒复盘", "kind": "notify", "scope": added["scope"].(string)})
-	if watch["id"] == nil || watch["enabled"] != true {
-		t.Fatalf("watch_manage add: %+v", watch)
-	}
-	watchers := session.callList("watch_manage", map[string]any{"action": "list"})
-	if len(watchers) != 1 {
-		t.Fatalf("watch_manage list: %+v", watchers)
-	}
-	// A check goes through the same engine. With no Jev endpoint configured in
-	// this test it is a tool error, never a made-up verdict.
-	reply := session.rpc("tools/call", map[string]any{"name": "watch_manage",
-		"arguments": map[string]any{"action": "check", "dryRun": true}}, false)
-	result, _ := reply["result"].(map[string]any)
-	if isErr, _ := result["isError"].(bool); !isErr {
-		t.Fatalf("watch_manage check without a Jev endpoint answered: %+v", reply)
-	}
-	if removed := session.call("watch_manage", map[string]any{"action": "remove", "id": watch["id"]}); removed["deleted"] != true {
-		t.Fatalf("watch_manage remove: %+v", removed)
-	}
-
-	pushed := session.call("inbox_manage", map[string]any{"action": "push",
-		"title": "复盘阶段三", "body": "看一下验收标准", "source": "mcp"})
-	if pushed["id"] == nil || pushed["status"] != "pending" {
-		t.Fatalf("inbox_manage push: %+v", pushed)
-	}
-	inbox := session.callList("inbox_manage", map[string]any{"action": "list"})
-	if len(inbox) != 1 {
-		t.Fatalf("inbox_manage list: %+v", inbox)
-	}
-	if acked := session.call("inbox_manage", map[string]any{"action": "ack", "id": pushed["id"]}); acked["updated"] != true {
-		t.Fatalf("inbox_manage ack: %+v", acked)
-	}
-	if left := session.callList("inbox_manage", map[string]any{"action": "list"}); len(left) != 0 {
-		t.Fatalf("acked item still listed: %+v", left)
-	}
-
-	// An unknown action is reported, not silently ignored.
-	for _, bad := range []map[string]any{
-		{"action": "nonsense"},
-		{"action": ""},
-	} {
-		reply := session.rpc("tools/call", map[string]any{"name": "inbox_manage", "arguments": bad}, false)
-		result, _ := reply["result"].(map[string]any)
-		if isErr, _ := result["isError"].(bool); !isErr {
-			t.Fatalf("bad action accepted: %+v", reply)
-		}
 	}
 }
 

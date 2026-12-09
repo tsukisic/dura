@@ -159,33 +159,6 @@ CREATE TABLE IF NOT EXISTS watermarks (
 	PRIMARY KEY(job_id, key)
 );
 
-CREATE TABLE IF NOT EXISTS watchers (
-	id TEXT PRIMARY KEY,
-	kind TEXT NOT NULL,
-	scope TEXT,
-	name TEXT,
-	spec_json TEXT NOT NULL,
-	state_json TEXT,
-	enabled INTEGER DEFAULT 1,
-	once INTEGER DEFAULT 0,
-	cooldown_sec INTEGER DEFAULT 0,
-	last_fired_at TEXT,
-	created_at TEXT
-);
-
-CREATE TABLE IF NOT EXISTS inbox (
-	id TEXT PRIMARY KEY,
-	source TEXT,
-	scope TEXT,
-	title TEXT NOT NULL,
-	body TEXT,
-	payload_json TEXT,
-	status TEXT NOT NULL,
-	created_at TEXT,
-	acked_at TEXT
-);
-CREATE INDEX IF NOT EXISTS inbox_status_created ON inbox(status, created_at);
-
 CREATE TABLE IF NOT EXISTS file_ownership (
 	path TEXT PRIMARY KEY,
 	sha256 TEXT NOT NULL,

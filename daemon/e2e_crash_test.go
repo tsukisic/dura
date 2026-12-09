@@ -355,9 +355,9 @@ func TestE2E1_SIGKILLReplayContainedAutoResume(t *testing.T) {
 	if err != nil || string(finalBytes) != "FINAL_CLEAN" {
 		t.Fatalf("note.txt after auto-resume = %q (%v), want FINAL_CLEAN", finalBytes, err)
 	}
-	inbox, err := d.MemoryEngine().ListInbox("", 20)
-	if err != nil || len(inbox) != 0 {
-		t.Fatalf("expected 0 inbox alerts for clean ReplayContained recovery, got %d (%v)", len(inbox), err)
+	run, ok, err := d.Store().GetSupervisedRun(ctx, "s-contained")
+	if err != nil || !ok || run.IncidentSeq != 0 {
+		t.Fatalf("expected 0 incidents for clean ReplayContained recovery, got ok=%v run=%+v err=%v", ok, run, err)
 	}
 }
 
@@ -454,13 +454,13 @@ func TestE2E1_SIGKILLWindow1FirstSubagentDispatch(t *testing.T) {
 		return ok && r.State == daemon.RunStateCompleted
 	})
 
-	// Child DB must now exist and root must have zero needs_attention alerts.
+	// Child DB must now exist and root must have zero needs_attention incidents.
 	if _, statErr := os.Stat(childDB); statErr != nil {
 		t.Fatalf("expected child DB created on recovery, got %v", statErr)
 	}
-	inbox, _ := d.MemoryEngine().ListInbox("", 20)
-	if len(inbox) != 0 {
-		t.Fatalf("expected 0 inbox alerts for Window-1 recovery, got %d", len(inbox))
+	run, ok, err := d.Store().GetSupervisedRun(ctx, "s-window1")
+	if err != nil || !ok || run.IncidentSeq != 0 {
+		t.Fatalf("expected 0 incidents for Window-1 recovery, got ok=%v run=%+v err=%v", ok, run, err)
 	}
 }
 

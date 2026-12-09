@@ -329,7 +329,7 @@ func TestE2E3_Transient503RetryAcrossRestart_QueuePath(t *testing.T) {
 	}
 }
 
-// E2E-3C: Permanent 401 -> immediate needs_attention + strictly 1 inbox item (zero retries!).
+// E2E-3C: Permanent 401 -> immediate needs_attention on supervised_runs (zero retries!).
 func TestE2E3_Permanent401ImmediateNeedsAttention(t *testing.T) {
 	ctx := context.Background()
 	root := shortTempDir(t)
@@ -380,8 +380,12 @@ func TestE2E3_Permanent401ImmediateNeedsAttention(t *testing.T) {
 	if got := attempts.Load(); got != 1 {
 		t.Fatalf("expected strictly 1 HTTP call (no retry on 401), got %d", got)
 	}
-	waitForCondition(t, 5*time.Second, "1 inbox item for 401", func() bool {
-		items, err := d.MemoryEngine().ListInbox("", 20)
-		return err == nil && len(items) == 1
-	})
+	ev, ok, err := d.Store().GetQueueEvent(ctx, "ev-401")
+	if err != nil || !ok {
+		t.Fatalf("GetQueueEvent(ev-401): ok=%v err=%v", ok, err)
+	}
+	run, ok, err := d.Store().GetSupervisedRun(ctx, ev.SessionID)
+	if err != nil || !ok || run.State != daemon.RunStateNeedsAttention || run.Reason != "auth_or_config_error" || run.IncidentSeq != 1 {
+		t.Fatalf("expected needs_attention incident_seq=1 for 401, got ok=%v run=%+v err=%v", ok, run, err)
+	}
 }

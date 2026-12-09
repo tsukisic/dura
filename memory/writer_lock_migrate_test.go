@@ -103,47 +103,6 @@ func TestWriterLockContentionPreventsOfflineSplitBrain(t *testing.T) {
 	_ = reacquired.Release()
 }
 
-func TestPushInboxIdempotent(t *testing.T) {
-	engine, _, _ := testEngine(t)
-	ctx := context.Background()
-
-	stableID := "daemon:unsafe:sess-42:replay_unsafe:1"
-	in := InboxInput{
-		Source:  "durad",
-		Scope:   "global",
-		Title:   "需要人工确认 ReplayUnsafe 工具意图",
-		Body:    "session sess-42 entered needs_attention",
-		Payload: []byte(`{"sessionId":"sess-42","incidentSeq":1}`),
-	}
-
-	id1, created1, err := engine.PushInboxIdempotent(ctx, stableID, in)
-	if err != nil || !created1 || id1 != stableID {
-		t.Fatalf("first PushInboxIdempotent: id=%q created=%v err=%v", id1, created1, err)
-	}
-
-	// Repeat retries with the exact same stableID must be strictly idempotent.
-	id2, created2, err := engine.PushInboxIdempotent(ctx, stableID, in)
-	if err != nil || created2 || id2 != stableID {
-		t.Fatalf("second PushInboxIdempotent must not duplicate: id=%q created=%v err=%v", id2, created2, err)
-	}
-
-	items, err := engine.ListInbox("pending", 50)
-	if err != nil || len(items) != 1 || items[0].ID != stableID {
-		t.Fatalf("expected strictly 1 inbox row, got %+v err=%v", items, err)
-	}
-
-	// A new incident with a distinct stableID creates a 2nd item.
-	stableID2 := "daemon:unsafe:sess-42:replay_unsafe:2"
-	id3, created3, err := engine.PushInboxIdempotent(ctx, stableID2, in)
-	if err != nil || !created3 || id3 != stableID2 {
-		t.Fatalf("distinct stableID should create new item: id=%q created=%v err=%v", id3, created3, err)
-	}
-	items, err = engine.ListInbox("pending", 50)
-	if err != nil || len(items) != 2 {
-		t.Fatalf("expected 2 inbox rows, got %+v err=%v", items, err)
-	}
-}
-
 func TestFileActivitySummaryReader(t *testing.T) {
 	ctx := context.Background()
 
@@ -212,7 +171,8 @@ func TestFileActivitySummaryReader(t *testing.T) {
 }
 
 func TestMigrateControlDB_WALActiveAndImportPrefsFirstBoot(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
+	t.Setenv("HOME", t.TempDir())
 	srcDir := t.TempDir()
 	dstDir := t.TempDir()
 	memDir := filepath.Join(t.TempDir(), "memory")
@@ -220,15 +180,44 @@ func TestMigrateControlDB_WALActiveAndImportPrefsFirstBoot(t *testing.T) {
 	srcDBPath := filepath.Join(srcDir, "control.db")
 	dstDBPath := filepath.Join(dstDir, "memory.db")
 
-	// Seed a realistic Control 2.0 DB in WAL mode with rows in all 10 tables.
+	// Seed a realistic legacy Control 2.0 DB in WAL mode with all 10 tables
+	// (including retired watchers/inbox tables to confirm VACUUM INTO preserves them).
 	srcStore, err := openStore(srcDBPath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer srcStore.close()
 
+	legacyTablesSQL := `
+CREATE TABLE IF NOT EXISTS watchers (
+	id TEXT PRIMARY KEY,
+	name TEXT NOT NULL DEFAULT '',
+	condition TEXT NOT NULL,
+	kind TEXT NOT NULL,
+	scope TEXT NOT NULL DEFAULT '',
+	once INTEGER NOT NULL DEFAULT 0,
+	cooldown_sec INTEGER NOT NULL DEFAULT 0,
+	enabled INTEGER NOT NULL DEFAULT 1,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS inbox (
+	id TEXT PRIMARY KEY,
+	source TEXT NOT NULL,
+	scope TEXT NOT NULL DEFAULT '',
+	title TEXT NOT NULL,
+	body TEXT NOT NULL,
+	payload_json TEXT NOT NULL DEFAULT '{}',
+	status TEXT NOT NULL DEFAULT 'pending',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);`
+	if _, err := srcStore.db.ExecContext(ctx, legacyTablesSQL); err != nil {
+		t.Fatalf("seed legacy tables DDL: %v", err)
+	}
+
 	// Disable autocheckpoint so newly inserted rows remain live in -wal during VACUUM INTO!
-	if _, err := srcStore.db.Exec(`PRAGMA wal_autocheckpoint = 0`); err != nil {
+	if _, err := srcStore.db.ExecContext(ctx, `PRAGMA wal_autocheckpoint = 0`); err != nil {
 		t.Fatal(err)
 	}
 	seedSQL := []string{
@@ -237,14 +226,14 @@ func TestMigrateControlDB_WALActiveAndImportPrefsFirstBoot(t *testing.T) {
 		`INSERT INTO anchors (id, revision_id, memory_id, scope, anchor_type, signature, files_json, weight, created_at) VALUES ('a1', 'r1', 'm1', 'global', 'error_symptom', 'wal_busy_sig', '["db.go"]', 1.5, '2026-12-01T00:00:00Z')`,
 		`INSERT INTO anchors_fts (anchor_id, memory_id, scope, signature, files_json) VALUES ('a1', 'm1', 'global', 'wal_busy_sig', '["db.go"]')`,
 		`INSERT INTO watermarks (job_id, key, cursor_ts, cursor_offset, status, updated_at) VALUES ('consolidate', 'explicit', '2026-12-01T00:00:00Z', 0, 'ok', '2026-12-01T00:00:00Z')`,
-		`INSERT INTO watchers (id, kind, scope, name, spec_json, enabled, created_at) VALUES ('w1', 'inbox', 'global', 'watch1', '{"condition":"done"}', 1, '2026-12-01T00:00:00Z')`,
-		`INSERT INTO inbox (id, source, scope, title, body, payload_json, status, created_at) VALUES ('i1', 'control', 'global', 'inbox1', 'body1', '{}', 'pending', '2026-12-01T00:00:00Z')`,
+		`INSERT INTO watchers (id, name, condition, kind, scope, once, cooldown_sec, enabled, created_at, updated_at) VALUES ('w1', 'legacy', 'done', 'notify', 'global', 0, 60, 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')`,
+		`INSERT INTO inbox (id, source, scope, title, body, payload_json, status, created_at, updated_at) VALUES ('in1', 'control', 'global', 'legacy-inbox', 'body', '{}', 'pending', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')`,
 		`INSERT INTO file_ownership (path, sha256, created_by, created_at, updated_at) VALUES ('/tmp/x.md', 'abc', 'control', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')`,
 		`INSERT INTO hook_windows (session_id, scope, tool_count, error_count, updated_at) VALUES ('sess1', 'global', 7, 1, '2026-12-01T00:00:00Z')`,
 		`INSERT INTO hook_event_cache (session_id, event_kind, event_id, response_json, created_at) VALUES ('sess1', 'post-tool', 'ev1', '{}', '2026-12-01T00:00:00Z')`,
 	}
 	for _, stmt := range seedSQL {
-		if _, err := srcStore.db.Exec(stmt); err != nil {
+		if _, err := srcStore.db.ExecContext(ctx, stmt); err != nil {
 			t.Fatalf("seed %q: %v", stmt, err)
 		}
 	}
@@ -297,8 +286,14 @@ func TestMigrateControlDB_WALActiveAndImportPrefsFirstBoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	var integrity string
-	if err := verifyDB.QueryRow(`PRAGMA integrity_check`).Scan(&integrity); err != nil || integrity != "ok" {
+	if err := verifyDB.QueryRowContext(ctx, `PRAGMA integrity_check`).Scan(&integrity); err != nil || integrity != "ok" {
 		t.Fatalf("dest integrity_check=%q err=%v", integrity, err)
+	}
+	for _, legacyTbl := range []string{"watchers", "inbox"} {
+		var legacyCount int
+		if err := verifyDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+legacyTbl).Scan(&legacyCount); err != nil || legacyCount != 1 {
+			t.Fatalf("expected legacy table %s preserved with 1 row, got count=%d err=%v", legacyTbl, legacyCount, err)
+		}
 	}
 	_ = verifyDB.Close()
 
@@ -315,17 +310,11 @@ func TestMigrateControlDB_WALActiveAndImportPrefsFirstBoot(t *testing.T) {
 		snap.APIBaseURL != "http://127.0.0.1:4455/v1" ||
 		snap.ConsolidateHours != 3 ||
 		!snap.ConsolidateScanSessions ||
-		snap.WatchCheckMinutes != 15 ||
-		snap.PendingInbox != 1 ||
-		snap.EnabledWatchers != 1 ||
 		snap.ActiveRevisions != 1 {
 		t.Fatalf("first-boot StatusSnapshot mismatch after migration: %+v", snap)
 	}
 	if consolidateInterval(snap.ConsolidateHours) != 3*time.Hour {
 		t.Fatalf("imported ConsolidateHours not honored: %v", consolidateInterval(snap.ConsolidateHours))
-	}
-	if watchCheckInterval(snap.WatchCheckMinutes) != 15*time.Minute {
-		t.Fatalf("imported WatchCheckMinutes not honored: %v", watchCheckInterval(snap.WatchCheckMinutes))
 	}
 	if client := eng.consolidateClient(); client.Model != "custom/editor-model" || client.BaseURL != "http://127.0.0.1:4455/v1" || client.APIKey != "test-key-123" {
 		t.Fatalf("imported model/API config not used by consolidator client: %+v", client)
@@ -333,7 +322,7 @@ func TestMigrateControlDB_WALActiveAndImportPrefsFirstBoot(t *testing.T) {
 
 	// Verify zero-disables-schedule semantics when preferences.json has 0 values + --force overwrite.
 	zeroPrefsPath := filepath.Join(srcDir, "preferences-zero.json")
-	if err := os.WriteFile(zeroPrefsPath, []byte(`{"consolidateHours":0,"consolidateScanSessions":false,"watchCheckMinutes":0}`), 0o600); err != nil {
+	if err := os.WriteFile(zeroPrefsPath, []byte(`{"consolidateHours":0,"consolidateScanSessions":false}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	_ = eng.Close()
@@ -351,10 +340,10 @@ func TestMigrateControlDB_WALActiveAndImportPrefsFirstBoot(t *testing.T) {
 	}
 	defer engZero.Close()
 	zeroSnap := engZero.StatusSnapshot()
-	if zeroSnap.ConsolidateHours != 0 || zeroSnap.ConsolidateScanSessions || zeroSnap.WatchCheckMinutes != 0 {
+	if zeroSnap.ConsolidateHours != 0 || zeroSnap.ConsolidateScanSessions {
 		t.Fatalf("zero schedule semantics broken: %+v", zeroSnap)
 	}
-	if consolidateInterval(zeroSnap.ConsolidateHours) != 0 || watchCheckInterval(zeroSnap.WatchCheckMinutes) != 0 {
+	if consolidateInterval(zeroSnap.ConsolidateHours) != 0 {
 		t.Fatalf("zero schedule must disable loops")
 	}
 }

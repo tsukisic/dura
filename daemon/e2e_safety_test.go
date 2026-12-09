@@ -134,7 +134,7 @@ func runUnsafeSIGKILLSubproc(t *testing.T, workDir, dbPath, logFile, tag, turnKe
 	_ = cmd.Wait()
 }
 
-// E2E-2A: ReplayUnsafe SIGKILL -> needs_attention + 1 inbox item (tool strictly executed once),
+// E2E-2A: ReplayUnsafe SIGKILL -> needs_attention (tool strictly executed once),
 // --intent approve unblocks ID1 while a NEW unsafe intent ID2 still blocks!
 func TestE2E2_ReplayUnsafeSIGKILLAndIntentApprove(t *testing.T) {
 	ctx := context.Background()
@@ -187,7 +187,7 @@ func TestE2E2_ReplayUnsafeSIGKILLAndIntentApprove(t *testing.T) {
 	}
 	_ = preStore.Close()
 
-	// Start durad: must block in needs_attention + 1 inbox item, and NEVER re-execute tool #1!
+	// Start durad: must block in needs_attention (incident_seq=1), and NEVER re-execute tool #1!
 	prov := &scriptedProvider{handler: func(call int, req agent.Request) (agent.Reply, error) {
 		return agent.Reply{
 			Content:    []agent.Block{{Type: "text", Text: "acknowledged and finished"}},
@@ -210,11 +210,7 @@ func TestE2E2_ReplayUnsafeSIGKILLAndIntentApprove(t *testing.T) {
 
 	waitForCondition(t, 5*time.Second, "s-unsafe needs_attention", func() bool {
 		r, ok, _ := d.Store().GetSupervisedRun(ctx, "s-unsafe")
-		return ok && r.State == daemon.RunStateNeedsAttention && r.Reason == "replay_unsafe_interrupted"
-	})
-	waitForCondition(t, 5*time.Second, "1 inbox item delivered", func() bool {
-		items, err := d.MemoryEngine().ListInbox("", 20)
-		return err == nil && len(items) == 1
+		return ok && r.State == daemon.RunStateNeedsAttention && r.Reason == "replay_unsafe_interrupted" && r.IncidentSeq == 1
 	})
 
 	// Verify tool strictly executed ONCE.
@@ -248,7 +244,7 @@ func TestE2E2_ReplayUnsafeSIGKILLAndIntentApprove(t *testing.T) {
 	}
 
 	// Stop daemon, crash on a BRAND NEW unsafe intent #2, restart daemon:
-	// intentID1 is acknowledged, but NEW intentID2 MUST STILL BLOCK and create a 2nd inbox item!
+	// intentID1 is acknowledged, but NEW intentID2 MUST STILL BLOCK and bump incident_seq to 2!
 	if err := d.Close(); err != nil {
 		t.Fatalf("d.Close: %v", err)
 	}
@@ -280,11 +276,7 @@ func TestE2E2_ReplayUnsafeSIGKILLAndIntentApprove(t *testing.T) {
 
 	waitForCondition(t, 5*time.Second, "s-unsafe blocked again on new intentID2", func() bool {
 		r, ok, _ := d2.Store().GetSupervisedRun(ctx, "s-unsafe")
-		return ok && r.State == daemon.RunStateNeedsAttention && r.IncidentSeq == 2
-	})
-	waitForCondition(t, 5*time.Second, "2 inbox items delivered", func() bool {
-		items, err := d2.MemoryEngine().ListInbox("", 20)
-		return err == nil && len(items) == 2
+		return ok && r.State == daemon.RunStateNeedsAttention && r.Reason == "replay_unsafe_interrupted" && r.IncidentSeq == 2
 	})
 }
 

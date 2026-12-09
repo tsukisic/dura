@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
@@ -50,7 +51,7 @@ func TestMemoryDirsNeverCreateNestedRepository(t *testing.T) {
 
 func TestStoreCreatesAllTablesAndFTSSurvivesRebuild(t *testing.T) {
 	store, _, _ := testStore(t)
-	want := []string{"events", "revisions", "anchors", "anchors_fts", "watermarks", "watchers", "inbox", "file_ownership", "hook_windows", "hook_event_cache"}
+	want := []string{"events", "revisions", "anchors", "anchors_fts", "watermarks", "file_ownership", "hook_windows", "hook_event_cache"}
 	for _, table := range want {
 		var name string
 		err := store.db.QueryRow(`SELECT name FROM sqlite_master WHERE name = ?`, table).Scan(&name)
@@ -259,7 +260,7 @@ func TestEngineOpensStoreBesideItsDataAndNeverInMemoryRoot(t *testing.T) {
 		t.Fatal("database must not live in the memory repository")
 	}
 	var tables int
-	if err := eng.store.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'`).Scan(&tables); err != nil || tables < 9 {
+	if err := eng.store.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'`).Scan(&tables); err != nil || tables < 8 {
 		t.Fatalf("tables %d err %v", tables, err)
 	}
 }
@@ -278,7 +279,7 @@ func TestOpenStoreHandlesSpaceInPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store.close()
-	if _, err := store.db.Exec(`INSERT INTO inbox (id, title, status) VALUES ('i1','标题','pending')`); err != nil {
+	if _, err := store.db.Exec(`INSERT INTO watermarks (job_id, key, status) VALUES ('j1','k1','ok')`); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(memRoot, "daily", "2026-11-27.md")
@@ -287,5 +288,97 @@ func TestOpenStoreHandlesSpaceInPath(t *testing.T) {
 	}
 	if err := files.DeleteFile(path); err != nil {
 		t.Fatalf("delete own file: %v", err)
+	}
+}
+
+// TestOpenLegacyMemoryDBWithWatchersAndInboxTables verifies that opening an
+// existing memory.db containing retired watchers and inbox tables succeeds
+// cleanly without error.
+func TestOpenLegacyMemoryDBWithWatchersAndInboxTables(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	homeDir := filepath.Join(root, "home")
+	dataDir := filepath.Join(root, "data")
+	memDir := filepath.Join(root, "memory")
+	t.Setenv("HOME", homeDir)
+	t.Setenv(dataDirEnv, dataDir)
+	t.Setenv(duraMemoryEnv, memDir)
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := DefaultDBPath(dataDir)
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyDDL := `
+CREATE TABLE watchers (
+	id TEXT PRIMARY KEY,
+	kind TEXT NOT NULL,
+	scope TEXT,
+	name TEXT,
+	spec_json TEXT NOT NULL,
+	state_json TEXT,
+	enabled INTEGER DEFAULT 1,
+	once INTEGER DEFAULT 0,
+	cooldown_sec INTEGER DEFAULT 0,
+	last_fired_at TEXT,
+	created_at TEXT
+);
+CREATE TABLE inbox (
+	id TEXT PRIMARY KEY,
+	source TEXT,
+	scope TEXT,
+	title TEXT NOT NULL,
+	body TEXT,
+	payload_json TEXT,
+	status TEXT NOT NULL,
+	created_at TEXT,
+	acked_at TEXT
+);
+CREATE INDEX inbox_status_created ON inbox(status, created_at);
+INSERT INTO watchers (id, kind, scope, name, spec_json, enabled, created_at) VALUES ('w_old', 'notify', 'global', 'old', '{"condition":"done"}', 1, '2026-12-01T00:00:00Z');
+INSERT INTO inbox (id, source, scope, title, body, payload_json, status, created_at) VALUES ('i_old', 'control', 'global', 'old item', 'body', '{}', 'pending', '2026-12-01T00:00:00Z');
+`
+	if _, err := rawDB.ExecContext(ctx, legacyDDL); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("seed legacy tables: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	eng, err := Open(Config{DataDir: dataDir, MemoryDir: memDir})
+	if err != nil {
+		t.Fatalf("Open legacy memory.db failed: %v", err)
+	}
+	defer eng.Close()
+
+	res, err := eng.AddMemory(ctx, MemoryAddInput{
+		Text:  "legacy db still writable",
+		Scope: "global",
+		Kind:  "fact",
+	})
+	if err != nil || res.ID == "" {
+		t.Fatalf("AddMemory on legacy db: res=%+v err=%v", res, err)
+	}
+	snap := eng.StatusSnapshot()
+	if snap.ActiveRevisions != 1 {
+		t.Fatalf("StatusSnapshot ActiveRevisions=%d, want 1", snap.ActiveRevisions)
+	}
+}
+
+func TestSocketCallTimeoutCoversConsolidateRun(t *testing.T) {
+	if got := socketCallTimeout("/memory/consolidate"); got != 35*time.Minute || got <= consolidateRunTimeout {
+		t.Fatalf("consolidate socket timeout = %v, want 35m (> %v)", got, consolidateRunTimeout)
+	}
+	if got := socketCallTimeout("/memory/topic"); got != 5*time.Minute {
+		t.Fatalf("topic socket timeout = %v, want 5m", got)
+	}
+	if got := socketCallTimeout("/memory/add"); got != 30*time.Second {
+		t.Fatalf("default socket timeout = %v, want 30s", got)
+	}
+	if got := socketCallTimeout("/watch/check"); got != 30*time.Second {
+		t.Fatalf("retired /watch/check timeout = %v, want default 30s", got)
 	}
 }

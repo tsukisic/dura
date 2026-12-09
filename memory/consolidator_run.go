@@ -21,11 +21,6 @@ const (
 	consolidateMinPeriod    = 5 * time.Minute
 	consolidateRetryBackoff = 10 * time.Minute
 	consolidateRunTimeout   = 30 * time.Minute
-
-	// watcherCheckTick is how often the fallback watcher loop checks its
-	// configured WatchCheckMinutes, and watcherCheckTimeout bounds one check.
-	watcherCheckTick    = time.Minute
-	watcherCheckTimeout = 90 * time.Second
 )
 
 // ConsolidateInput is the CLI/JSON request for one pass.
@@ -65,77 +60,7 @@ func (e *MemoryEngine) runConsolidate(ctx context.Context, in ConsolidateInput) 
 	if in.QuietMinutes != nil {
 		opts.QuietPeriod = max(time.Duration(*in.QuietMinutes), 0) * time.Minute
 	}
-	opts.OnConsolidated = e.onConsolidated
 	return e.Consolidate(ctx, opts)
-}
-
-// onConsolidated fires semantic watchers for the scopes just modified by a
-// consolidation pass. Watchers are strictly passive (inbox/notify/remember) and
-// never execute agent runs. A failure is logged and never returned.
-func (e *MemoryEngine) onConsolidated(ctx context.Context, scopes []string) {
-	if e == nil || e.store == nil || len(scopes) == 0 {
-		return
-	}
-	checkCtx, cancel := context.WithTimeout(ctx, watcherCheckTimeout)
-	defer cancel()
-	report, err := e.CheckWatchers(checkCtx, WatcherCheckInput{Scopes: scopes})
-	if err != nil {
-		log.Printf("watchers after consolidate: %v", err)
-		e.emitEvent("watcher", "post_consolidate_error", "watchers check after consolidate failed", err)
-		return
-	}
-	if report.Triggered > 0 {
-		msg := fmt.Sprintf("scopes=%v triggered=%d inbox=%d", scopes, report.Triggered, len(report.Inbox))
-		log.Printf("watchers after consolidate: %s", msg)
-		e.emitEvent("watcher", "post_consolidate_triggered", msg, nil)
-	}
-}
-
-// RunWatchCheckLoop is the deterministic periodic fallback watcher loop.
-// WatchCheckMinutes == 0 keeps periodic scheduling off (the primary trigger is
-// post-consolidation). Watchers are strictly passive inbox/notify evaluations
-// and never execute agent runs.
-func (e *MemoryEngine) RunWatchCheckLoop(ctx context.Context) {
-	if e == nil {
-		return
-	}
-	tick := e.watchCheckTickOverride
-	if tick <= 0 {
-		tick = watcherCheckTick
-	}
-	timer := time.NewTicker(tick)
-	defer timer.Stop()
-	var last time.Time
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case now := <-timer.C:
-			cfg := e.Config()
-			interval := watchCheckInterval(cfg.WatchCheckMinutes)
-			if interval == 0 || (!last.IsZero() && now.Sub(last) < interval) {
-				continue
-			}
-			last = now
-			if e.store == nil {
-				continue
-			}
-			checkCtx, cancel := context.WithTimeout(ctx, watcherCheckTimeout)
-			report, err := e.CheckWatchers(checkCtx, WatcherCheckInput{})
-			cancel()
-			if err != nil {
-				log.Printf("watch check: %v", err)
-				e.emitEvent("watcher", "periodic_error", "periodic watcher check failed", err)
-				continue
-			}
-			if report.Triggered > 0 {
-				msg := fmt.Sprintf("candidates=%d judged=%d triggered=%d",
-					report.Candidates, report.Judged, report.Triggered)
-				log.Printf("watch check: %s", msg)
-				e.emitEvent("watcher", "periodic_triggered", msg, nil)
-			}
-		}
-	}
 }
 
 // consolidateInterval maps the configured hours to a run period. Zero means off.

@@ -300,20 +300,18 @@ func (d *Daemon) executeQueueEvent(ctx context.Context, ev QueueEvent) {
 					ActiveAttemptKey: ev.ID,
 				}); uErr != nil {
 					d.recordPersistError(ctx, "scheduler", "UpsertSupervisedRun", ev.SessionID, uErr, map[string]any{"eventId": ev.ID})
+					return
 				}
 			}
-			if _, _, tErr := d.store.TransitionNeedsAttentionWithOutbox(
-				ctx, ev.SessionID, "scheduler", verdict.Reason,
-				fmt.Sprintf("Queued task %s needs attention (%s)", ev.ID, verdict.Reason),
-				verdict.Details, "",
-				map[string]any{"eventId": ev.ID, "sessionId": ev.SessionID, "reason": verdict.Reason, "blockingIntents": verdict.BlockingIntents},
-				verdict.Details,
-			); tErr != nil {
-				d.recordPersistError(ctx, "scheduler", "TransitionNeedsAttentionWithOutbox", ev.SessionID, tErr, map[string]any{"eventId": ev.ID, "reason": verdict.Reason})
+			if _, _, tErr := d.store.TransitionNeedsAttention(ctx, ev.SessionID, verdict.Reason, verdict.Details); tErr != nil {
+				d.recordPersistError(ctx, "scheduler", "TransitionNeedsAttention", ev.SessionID, tErr, map[string]any{"eventId": ev.ID, "reason": verdict.Reason})
+				return
 			}
-			if fErr := d.FlushOutbox(ctx); fErr != nil {
-				d.recordPersistError(ctx, "scheduler", "FlushOutbox", ev.SessionID, fErr, map[string]any{"eventId": ev.ID})
-			}
+			d.store.RecordEvent(ctx, "scheduler", "needs_attention", ev.SessionID, "queued task blocked recovery", verdict.Details, map[string]any{
+				"eventId":         ev.ID,
+				"reason":          verdict.Reason,
+				"blockingIntents": verdict.BlockingIntents,
+			})
 			if _, sErr := d.store.SettleQueueEvent(ctx, ev.ID, QueueStatusNeedsAttention, "", verdict.Details); sErr != nil {
 				d.recordPersistError(ctx, "scheduler", "SettleQueueEvent", ev.SessionID, sErr, map[string]any{"eventId": ev.ID, "status": QueueStatusNeedsAttention})
 			}

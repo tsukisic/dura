@@ -5,9 +5,9 @@ Dura 是一个用 Go 编写的可恢复 Agent 运行时与本机常驻守护进�
 核心能力覆盖五层：
 1. **Durable 会话与崩溃恢复**：统一使用 SQLite WAL 持久化任务树、工具意图与回执；受控文件写入/编辑前保存原内容，崩溃后先做 SHA-256 校验再还原重放，异常时冻结日志保留现场。
 2. **树形子代理编排**：主库记录任务树、子代理独立保存会话并按稳定轮次键去重，支持 `explorer`（只读）与 `worker`（继承执行策略与写租约）角色，经三交接窗口 `SIGKILL` 强杀验证复用、续跑与单次写回。
-3. **常驻守护与多端 ACP**：`durad` 统一持有会话与记忆单写者锁（`durad.lock` / `memory-writer.lock`），通过 `OwnerHandle` 单消费接管、崩溃监督器、确定性幂等 Event Queue / Timer / Outbox，以及 `acp.sock` 为 T3 Code、CLI 等多客户端并发提供标准 ACP v1 会话、模型与模式切换。
+3. **常驻守护与多端 ACP**：`durad` 统一持有会话与记忆单写者锁（`durad.lock` / `memory-writer.lock`），通过 `OwnerHandle` 单消费接管、崩溃监督器、确定性幂等 Event Queue / Timer，以及 `acp.sock` 为 T3 Code、CLI 等多客户端并发提供标准 ACP v1 会话、模型与模式切换。
 4. **分层沙箱与统一权限治理**：跨 CLI / `dura-acp` / `durad` 共用 `internal/policy`，将 `sandboxMode`（`workspace-write` / `read-only` / `danger-full-access`）与 `networkAccess` 正交拆分，支持 macOS Seatbelt、Linux `bwrap` 与 Docker 隔离（Seatbelt 联网模式仅放行 IP 流量并阻断本机 Unix Socket 提权），内置高危 Bash 拦截、多 MCP 客户端与顺序执行 Hook。
-5. **跨会话长期记忆**：内建 SQLite FTS5 + 修订链解析引擎与轻量分类器（Jev）筛选，经 `dura mcp`（6 工具）和 `dura hook` 向 Codex、Antigravity、T3 Code 与 Dura 自身提供按需注入与历史追踪。
+5. **跨会话长期记忆**：内建 SQLite FTS5 + 修订链解析引擎与轻量分类器（Jev）筛选，经 `dura mcp`（4 工具）和 `dura hook` 向 Codex、Antigravity、T3 Code 与 Dura 自身提供按需注入与历史追踪。
 
 ---
 
@@ -90,7 +90,7 @@ durad approve <session.db> --action ack-interrupted|unfreeze|retry
 ### 4. 跨会话记忆、Hook 与 MCP 服务端
 
 ```sh
-# CLI 操作长期记忆、哨兵与收件箱
+# CLI 操作长期记忆
 dura memory add --kind decision --title "端口约定" "本机测试网关固定监听 8080"
 dura memory recall "durad.sock 权限拒绝"
 dura memory context
@@ -98,11 +98,8 @@ dura memory trace <revision_id>
 dura memory consolidate
 dura memory migrate-control-db --from <old-control.db> --to <memory.db> [--import-prefs <preferences.json>]
 
-dura watch list
-dura inbox list
-
-# 暴露 6 个记忆 MCP 工具（stdio JSON-RPC 2.0）
-# memory_add / memory_context / memory_recall / memory_trace / watch_manage / inbox_manage
+# 暴露 4 个纯记忆 MCP 工具（stdio JSON-RPC 2.0）
+# memory_add / memory_context / memory_recall / memory_trace
 dura mcp
 
 # 供 Codex / Antigravity 等宿主调用的生命周期 Hook
@@ -156,9 +153,9 @@ go test -race -count=1 ./...
 | `filejournal` | 受控文件写入/编辑前置日志、SHA-256 校验、崩溃回滚重放与现场冻结 |
 | `codingtools` | 内建编码工具、macOS Seatbelt / Linux `bwrap` / Docker 沙箱与高危 Bash 拦截（`bash_guard.go`） |
 | `orchestrate` | 树形子代理编排、`explorer` / `worker` 角色定义、写租约与多窗口 `SIGKILL` 恢复 |
-| `daemon` | `durad` 单写者守护进程、多连接 ACP 会话注册表、崩溃监督器、幂等 Event Queue / Scheduler / Outbox 与安全检查 |
+| `daemon` | `durad` 单写者守护进程、多连接 ACP 会话注册表、崩溃监督器、幂等 Event Queue / Scheduler 与安全检查 |
 | `acp` | 标准 ACP v1（NDJSON-RPC 2.0）服务端、流式事件映射与会话生命周期管理 |
-| `memory` | 跨会话长期记忆引擎（SQLite FTS5、修订链、Jev 路由、按需注入、Watcher/Inbox、MCP 服务、Hook 适配器与 Control DB 迁移） |
+| `memory` | 跨会话长期记忆引擎（SQLite FTS5、修订链、Jev 路由、按需注入、4 工具 MCP 服务、Hook 适配器与 Control DB 迁移） |
 | `mcpclient` | 多源外部 MCP 客户端管理（Streamable HTTP / stdio）与工具路由 |
 | `hooks` | 工具调用前后生命周期 Hook、策略阻断与乱序完成后的有序回调 |
 | `provider` | OpenAI Responses / Chat Completions 协议适配与 `models.json` 目录发现 |

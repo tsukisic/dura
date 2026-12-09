@@ -32,7 +32,7 @@ const (
 )
 
 // Engine is the standalone Dura memory engine owning the SQLite store, Markdown
-// projection root, consolidator, and semantic watcher evaluator.
+// projection root, and consolidator.
 type Engine = MemoryEngine
 
 // EventRecord describes an operational lifecycle event emitted by the memory
@@ -152,21 +152,19 @@ func (r FileActivitySummaryReader) ReadSummaries(ctx context.Context) ([]Summary
 // Config configures a standalone memory Engine and is persisted in
 // <dataDir>/config.json.
 type Config struct {
-	DataDir                 string                                      `json:"dataDir,omitempty"`
-	MemoryDir               string                                      `json:"memoryDir,omitempty"`
-	DBPath                  string                                      `json:"dbPath,omitempty"`
-	SocketPath              string                                      `json:"socketPath,omitempty"`
-	ActivitySummaryDir      string                                      `json:"activitySummaryDir,omitempty"`
-	AgentModel              string                                      `json:"agentModel,omitempty"`
-	APIBaseURL              string                                      `json:"apiBaseURL,omitempty"`
-	APIKey                  string                                      `json:"apiKey,omitempty"`
-	JevEndpoint             string                                      `json:"jevEndpoint,omitempty"`
-	ConsolidateHours        int                                         `json:"consolidateHours,omitempty"`
-	ConsolidateScanSessions bool                                        `json:"consolidateScanSessions,omitempty"`
-	WatchCheckMinutes       int                                         `json:"watchCheckMinutes,omitempty"`
-	Notifier                func(context.Context, string, string) error `json:"-"`
-	OnEvent                 func(EventRecord)                           `json:"-"`
-	ActivityReader          ActivitySummaryReader                       `json:"-"`
+	DataDir                 string                `json:"dataDir,omitempty"`
+	MemoryDir               string                `json:"memoryDir,omitempty"`
+	DBPath                  string                `json:"dbPath,omitempty"`
+	SocketPath              string                `json:"socketPath,omitempty"`
+	ActivitySummaryDir      string                `json:"activitySummaryDir,omitempty"`
+	AgentModel              string                `json:"agentModel,omitempty"`
+	APIBaseURL              string                `json:"apiBaseURL,omitempty"`
+	APIKey                  string                `json:"apiKey,omitempty"`
+	JevEndpoint             string                `json:"jevEndpoint,omitempty"`
+	ConsolidateHours        int                   `json:"consolidateHours,omitempty"`
+	ConsolidateScanSessions bool                  `json:"consolidateScanSessions,omitempty"`
+	OnEvent                 func(EventRecord)     `json:"-"`
+	ActivityReader          ActivitySummaryReader `json:"-"`
 }
 
 // StatusSnapshot is a point-in-time read-only status summary of the engine.
@@ -180,12 +178,8 @@ type StatusSnapshot struct {
 	JevEndpoint             string    `json:"jevEndpoint"`
 	ConsolidateHours        int       `json:"consolidateHours"`
 	ConsolidateScanSessions bool      `json:"consolidateScanSessions"`
-	WatchCheckMinutes       int       `json:"watchCheckMinutes"`
 	Consolidating           bool      `json:"consolidating"`
-	WatchRunning            bool      `json:"watchRunning"`
 	LastConsolidateAt       time.Time `json:"lastConsolidateAt,omitempty"`
-	PendingInbox            int       `json:"pendingInbox"`
-	EnabledWatchers         int       `json:"enabledWatchers"`
 	ActiveRevisions         int       `json:"activeRevisions"`
 }
 
@@ -390,9 +384,6 @@ func (e *MemoryEngine) UpdateConfig(cfg Config) {
 	if strings.TrimSpace(cfg.APIKey) != "" {
 		e.JevAPIKey = cfg.APIKey
 	}
-	if cfg.Notifier != nil {
-		e.Notifier = cfg.Notifier
-	}
 	if cfg.OnEvent != nil {
 		e.OnEvent = cfg.OnEvent
 	}
@@ -434,14 +425,10 @@ func (e *MemoryEngine) StatusSnapshot() StatusSnapshot {
 		JevEndpoint:             jev,
 		ConsolidateHours:        cfg.ConsolidateHours,
 		ConsolidateScanSessions: cfg.ConsolidateScanSessions,
-		WatchCheckMinutes:       cfg.WatchCheckMinutes,
 		Consolidating:           e.consolidating.Load(),
-		WatchRunning:            e.watchRunning.Load(),
 		LastConsolidateAt:       e.lastConsolidateRun(cfg.ConsolidateScanSessions),
 	}
 	if e.store != nil && e.store.db != nil {
-		_ = e.store.db.QueryRow(`SELECT COUNT(*) FROM inbox WHERE status = 'pending'`).Scan(&snap.PendingInbox)
-		_ = e.store.db.QueryRow(`SELECT COUNT(*) FROM watchers WHERE COALESCE(enabled, 1) != 0`).Scan(&snap.EnabledWatchers)
 		_ = e.store.db.QueryRow(`SELECT COUNT(*) FROM revisions WHERE status = 'active'`).Scan(&snap.ActiveRevisions)
 	}
 	return snap

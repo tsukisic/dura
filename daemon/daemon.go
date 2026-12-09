@@ -42,7 +42,6 @@ func DefaultACPSocketPath(dataDir string) string {
 type TestHooks struct {
 	AfterQueueClaimBeforeDBCreate      func(ev QueueEvent) error
 	AfterPromptSubmitBeforeQueueUpdate func(ev QueueEvent) error
-	AfterInboxPushBeforeBackfill       func(n OutboxNotification) error
 }
 
 // Config configures a durad Daemon instance.
@@ -75,24 +74,23 @@ type Config struct {
 
 // StatusResponse is the JSON payload returned by GET /daemon/status.
 type StatusResponse struct {
-	PID               int                   `json:"pid"`
-	StartedAt         string                `json:"startedAt"`
-	DataDir           string                `json:"dataDir"`
-	DaemonSocket      string                `json:"daemonSocket"`
-	ACPSocket         string                `json:"acpSocket"`
-	DaemonDB          string                `json:"daemonDb"`
-	WriterLockHeld    bool                  `json:"writerLockHeld"`
-	OpenACPSessions   int                   `json:"openAcpSessions"`
-	ActiveACPConns    int                   `json:"activeAcpConns"`
-	SupervisedRuns    []SupervisedRun       `json:"supervisedRuns"`
-	RunCounts         map[string]int        `json:"runCounts"`
-	ScheduledJobs     int                   `json:"scheduledJobs"`
-	QueueCounts       map[string]int        `json:"queueCounts"`
-	UndeliveredOutbox int                   `json:"undeliveredOutbox"`
-	Memory            memory.StatusSnapshot `json:"memory"`
+	PID             int                   `json:"pid"`
+	StartedAt       string                `json:"startedAt"`
+	DataDir         string                `json:"dataDir"`
+	DaemonSocket    string                `json:"daemonSocket"`
+	ACPSocket       string                `json:"acpSocket"`
+	DaemonDB        string                `json:"daemonDb"`
+	WriterLockHeld  bool                  `json:"writerLockHeld"`
+	OpenACPSessions int                   `json:"openAcpSessions"`
+	ActiveACPConns  int                   `json:"activeAcpConns"`
+	SupervisedRuns  []SupervisedRun       `json:"supervisedRuns"`
+	RunCounts       map[string]int        `json:"runCounts"`
+	ScheduledJobs   int                   `json:"scheduledJobs"`
+	QueueCounts     map[string]int        `json:"queueCounts"`
+	Memory          memory.StatusSnapshot `json:"memory"`
 }
 
-// Daemon is the durad background supervisor, scheduler, outbox, memory host,
+// Daemon is the durad background supervisor, scheduler, memory host,
 // and multiplexed ACP v1 daemon.
 type Daemon struct {
 	cfg       Config
@@ -113,7 +111,6 @@ type Daemon struct {
 	loopCancel context.CancelFunc
 	wg         sync.WaitGroup
 
-	outboxMu       sync.Mutex
 	stderrMu       sync.Mutex
 	workerMu       sync.Mutex
 	activeWorkers  map[string]bool
@@ -324,21 +321,17 @@ func Start(ctx context.Context, cfg Config) (*Daemon, error) {
 		d.serveACP(acpLis)
 	}()
 
-	// Launch background memory loops (held inside writerLock lifetime!).
+	// Launch background memory consolidation loop (held inside writerLock lifetime!).
 	if !cfg.DisableMemoryLoops {
-		d.wg.Add(2)
+		d.wg.Add(1)
 		go func() {
 			defer d.wg.Done()
 			memEngine.RunConsolidatorLoop(loopCtx)
 		}()
-		go func() {
-			defer d.wg.Done()
-			memEngine.RunWatchCheckLoop(loopCtx)
-		}()
 	}
 
-	// Launch Supervisor, Scheduler, and Outbox loops.
-	d.wg.Add(3)
+	// Launch Supervisor and Scheduler loops.
+	d.wg.Add(2)
 	go func() {
 		defer d.wg.Done()
 		d.runSupervisorLoop(loopCtx)
@@ -346,10 +339,6 @@ func Start(ctx context.Context, cfg Config) (*Daemon, error) {
 	go func() {
 		defer d.wg.Done()
 		d.runSchedulerLoop(loopCtx)
-	}()
-	go func() {
-		defer d.wg.Done()
-		d.runOutboxLoop(loopCtx)
 	}()
 
 	return d, nil
@@ -401,27 +390,22 @@ func (d *Daemon) Status(ctx context.Context) (StatusResponse, error) {
 	for _, ev := range queueEvents {
 		queueCounts[ev.Status]++
 	}
-	undelivered, err := d.store.CountUndeliveredOutbox(ctx)
-	if err != nil {
-		return StatusResponse{}, err
-	}
 	openSess, activeConns := d.registry.OpenSessionCount()
 	return StatusResponse{
-		PID:               os.Getpid(),
-		StartedAt:         formatTS(d.startedAt),
-		DataDir:           d.cfg.DataDir,
-		DaemonSocket:      d.DaemonSocketPath(),
-		ACPSocket:         d.ACPSocketPath(),
-		DaemonDB:          d.store.Path(),
-		WriterLockHeld:    d.writerLock != nil,
-		OpenACPSessions:   openSess,
-		ActiveACPConns:    activeConns,
-		SupervisedRuns:    runs,
-		RunCounts:         runCounts,
-		ScheduledJobs:     len(jobs),
-		QueueCounts:       queueCounts,
-		UndeliveredOutbox: undelivered,
-		Memory:            d.memoryEngine.StatusSnapshot(),
+		PID:             os.Getpid(),
+		StartedAt:       formatTS(d.startedAt),
+		DataDir:         d.cfg.DataDir,
+		DaemonSocket:    d.DaemonSocketPath(),
+		ACPSocket:       d.ACPSocketPath(),
+		DaemonDB:        d.store.Path(),
+		WriterLockHeld:  d.writerLock != nil,
+		OpenACPSessions: openSess,
+		ActiveACPConns:  activeConns,
+		SupervisedRuns:  runs,
+		RunCounts:       runCounts,
+		ScheduledJobs:   len(jobs),
+		QueueCounts:     queueCounts,
+		Memory:          d.memoryEngine.StatusSnapshot(),
 	}, nil
 }
 
@@ -448,7 +432,7 @@ func (d *Daemon) Close() error {
 			cancel()
 		}
 
-		// 2. Drain all background loops (consolidator, watch, supervisor, scheduler, outbox, ACP handlers).
+		// 2. Drain all background loops (consolidator, supervisor, scheduler, ACP handlers).
 		d.wg.Wait()
 
 		// 3. Close any remaining open ACP sessions.

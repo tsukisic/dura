@@ -56,10 +56,6 @@ func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer,
 			return agentsCommand(ctx, args[1:], out, stderr)
 		case "memory":
 			return memoryCommand(ctx, args[1:], out, stderr)
-		case "watch":
-			return watchCommand(ctx, args[1:], out, stderr)
-		case "inbox":
-			return inboxCommand(ctx, args[1:], out, stderr)
 		case "hook":
 			return hookCommand(ctx, args[1:], in, out, stderr)
 		case "mcp":

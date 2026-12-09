@@ -147,7 +147,7 @@ func TestLiveThreeWayMCP(t *testing.T) {
 			t.Fatalf("control tool %q must be ReadOnly and ReplaySafe", roName)
 		}
 	}
-	for _, rwName := range []string{"control__memory_add", "control__watch_manage", "control__inbox_manage"} {
+	for _, rwName := range []string{"control__memory_add"} {
 		tl, exists := byPublicName[rwName]
 		if !exists {
 			t.Fatalf("control missing tool %q", rwName)

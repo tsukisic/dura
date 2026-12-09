@@ -12,16 +12,14 @@ import (
 	"strings"
 )
 
-// All 10 Control 2.0 / Dura memory tables checked for row-count parity during
-// SQLite database migration.
+// All 8 Dura memory tables checked for row-count parity during SQLite database
+// migration.
 var memoryMigrationTables = []string{
 	"events",
 	"revisions",
 	"anchors",
 	"anchors_fts",
 	"watermarks",
-	"watchers",
-	"inbox",
 	"file_ownership",
 	"hook_windows",
 	"hook_event_cache",
@@ -54,12 +52,11 @@ type controlLegacyPreferences struct {
 	APIKey                  string `json:"apiKey,omitempty"`
 	ConsolidateHours        int    `json:"consolidateHours,omitempty"`
 	ConsolidateScanSessions bool   `json:"consolidateScanSessions,omitempty"`
-	WatchCheckMinutes       int    `json:"watchCheckMinutes,omitempty"`
 }
 
 // MigrateControlDB copies a Control 2.0 SQLite database (including live WAL
 // state) into ToDB using SQLite VACUUM INTO, runs PRAGMA integrity_check,
-// checks row-count parity across all 10 memory tables, and optionally imports
+// checks row-count parity across all 8 memory tables, and optionally imports
 // Control preferences.json into Dura's config.json.
 func MigrateControlDB(ctx context.Context, opts MigrateOptions) (MigrateReport, error) {
 	ctx = contextOrBackground(ctx)
@@ -226,7 +223,6 @@ func MigrateControlDB(ctx context.Context, opts MigrateOptions) (MigrateReport, 
 		cfg.APIKey = strings.TrimSpace(legacy.APIKey)
 		cfg.ConsolidateHours = legacy.ConsolidateHours
 		cfg.ConsolidateScanSessions = legacy.ConsolidateScanSessions
-		cfg.WatchCheckMinutes = legacy.WatchCheckMinutes
 		if err := saveConfigFile(configOut, cfg); err != nil {
 			return report, fmt.Errorf("write imported config %s: %w", configOut, err)
 		}
