@@ -13,8 +13,8 @@ import (
 	"strings"
 )
 
-// This file is Control's whole model client: an OpenAI-compatible chat client,
-// a controlled tool loop, and the System One (Jev) decision client. Control
+// This file is Dura's whole model client: an OpenAI-compatible chat client,
+// a controlled tool loop, and the System One (Jev) decision client. Dura
 // stays a single binary with no SDK; it talks to the local Magpie gateway by
 // default and to any other OpenAI-compatible endpoint that Preferences names.
 

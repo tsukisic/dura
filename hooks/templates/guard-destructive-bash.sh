@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# PreToolUse anti-footgun guard template for Dura/GoPi.
+# PreToolUse anti-footgun guard template for Dura.
 # Reads PreToolUse JSON payload from stdin (tool_name, tool_input.command) and
 # emits {"decision":"deny","reason":"..."} for destructive shell commands.
 set -euo pipefail

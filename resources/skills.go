@@ -74,7 +74,7 @@ func walkSkills(dir, root string, shared bool, parents []os.FileInfo, inherited 
 			files = append(files, children...)
 			continue
 		}
-		// Shared roots collect markdown below the root. GoPi roots accept
+		// Shared roots collect markdown below the root. Dura roots accept
 		// legacy loose markdown only at the root.
 		acceptMarkdown := shared && dir != root || !shared && dir == root
 		if acceptMarkdown && info.Mode().IsRegular() && filepath.Ext(path) == ".md" {

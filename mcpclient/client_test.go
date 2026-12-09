@@ -15,6 +15,7 @@ import (
 
 func TestClientHandshakePaginationCallsAndSafety(t *testing.T) {
 	var seenSession string
+	var seenClientName string
 	seenHeaders := make(map[string]http.Header)
 	initialized := false
 
@@ -30,6 +31,13 @@ func TestClientHandshakePaginationCallsAndSafety(t *testing.T) {
 		}
 		switch req.Method {
 		case "initialize":
+			var initParams struct {
+				ClientInfo struct {
+					Name string `json:"name"`
+				} `json:"clientInfo"`
+			}
+			_ = json.Unmarshal(req.Params, &initParams)
+			seenClientName = initParams.ClientInfo.Name
 			w.Header().Set("Mcp-Session-Id", "sess-42")
 			w.Header().Set("Content-Type", "application/json")
 			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"gw-mcp","version":"1.0"}}}`, *req.ID)
@@ -87,8 +95,8 @@ func TestClientHandshakePaginationCallsAndSafety(t *testing.T) {
 	if err := client.Initialize(context.Background()); err != nil {
 		t.Fatalf("Initialize: %v", err)
 	}
-	if !initialized || seenSession != "sess-42" {
-		t.Fatalf("handshake state initialized=%v session=%q", initialized, seenSession)
+	if !initialized || seenSession != "sess-42" || seenClientName != "dura" {
+		t.Fatalf("handshake state initialized=%v session=%q clientName=%q", initialized, seenSession, seenClientName)
 	}
 
 	tools, err := client.Tools(context.Background())

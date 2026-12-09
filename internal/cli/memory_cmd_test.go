@@ -79,15 +79,15 @@ func TestDuraMemoryHookMCPCLIDispatch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dura mcp failed: %v", err)
 	}
-	for _, toolName := range []string{"memory_add", "memory_context", "memory_recall", "memory_trace"} {
-		if !strings.Contains(stdout, `"`+toolName+`"`) {
-			t.Fatalf("dura mcp tools/list missing %q: %s", toolName, stdout)
+	for _, want := range []string{`"dura-memory"`, `"memory_add"`, `"memory_context"`, `"memory_recall"`, `"memory_trace"`} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("dura mcp output missing %s: %s", want, stdout)
 		}
 	}
 
 	// 4. `dura memory migrate-control-db` migrates our isolated DB to a new path.
 	migratedDB := filepath.Join(t.TempDir(), "migrated.db")
-	stdout, _, err = runCmd("gopi", []string{"memory", "migrate-control-db", "--from", filepath.Join(dataDir, "memory.db"), "--to", migratedDB}, "")
+	stdout, _, err = runCmd("dura", []string{"memory", "migrate-control-db", "--from", filepath.Join(dataDir, "memory.db"), "--to", migratedDB}, "")
 	if err != nil || !strings.Contains(stdout, `"integrityOK": true`) {
 		t.Fatalf("dura memory migrate-control-db failed: err=%v out=%s", err, stdout)
 	}

@@ -14,7 +14,7 @@ import (
 	"unicode/utf8"
 )
 
-// The hook command is the only place Control speaks a harness's own protocol.
+// The hook command is the only place Dura speaks a harness's own protocol.
 // Each harness sends a different JSON object on stdin and expects a different
 // JSON object on stdout, but all three ask the same two questions: what do I
 // know at session start (Context), and does this long run need a reminder
@@ -185,7 +185,7 @@ func runHookCommand(ctx context.Context, args []string, stdin io.Reader, stdout,
 }
 
 func hookUsage(w io.Writer) {
-	_, _ = fmt.Fprintln(w, "usage: Control hook <claude|codex|agy|dura> <event> [--window 50] [--nudge-window 25] [--jev] [--route-topics]")
+	_, _ = fmt.Fprintln(w, "usage: dura hook <claude|codex|agy|dura> <event> [--window 50] [--nudge-window 25] [--jev] [--route-topics]")
 	_, _ = fmt.Fprintln(w)
 	_, _ = fmt.Fprintln(w, "Reads one JSON object on stdin and prints one JSON object in the host's own schema.")
 	_, _ = fmt.Fprintln(w, "Anything it cannot do becomes {} with exit status 0, so a hook never blocks the host:")
@@ -212,7 +212,7 @@ func parseHookArgs(args []string) (hookRequest, error) {
 	request := hookRequest{window: memoryHookDefaultWindow, nudgeWindow: memoryHookDefaultNudgeWindow}
 	var positional []string
 	var flagHost string
-	const usageErr = "用法：Control hook <claude|codex|agy|dura> <event> [--window 50] [--nudge-window 25] [--jev] [--route-topics]"
+	const usageErr = "用法：dura hook <claude|codex|agy|dura> <event> [--window 50] [--nudge-window 25] [--jev] [--route-topics]"
 	parseIntFlag := func(flagName, raw string, minVal int, label string) (int, error) {
 		var n int
 		if _, err := fmt.Sscanf(raw, "%d", &n); err != nil || n < minVal {
@@ -334,7 +334,7 @@ func hookFail(stderr io.Writer, err error) {
 	if stderr == nil {
 		return
 	}
-	_, _ = fmt.Fprintln(stderr, "control hook:", err)
+	_, _ = fmt.Fprintln(stderr, "dura hook:", err)
 }
 
 // writeHookJSON prints one JSON object and nothing else. nil becomes {}, the
@@ -347,8 +347,8 @@ func writeHookJSON(stdout io.Writer, value map[string]any) {
 		value = map[string]any{}
 	}
 	encoder := json.NewEncoder(stdout)
-	// Memory text carries <control-memory> tags; escaping them would still be
-	// valid JSON, but a person reading `Control hook ... | jq` sees the tags.
+	// Memory text carries <dura-memory> tags; escaping them would still be
+	// valid JSON, but a person reading `dura hook ... | jq` sees the tags.
 	encoder.SetEscapeHTML(false)
 	_ = encoder.Encode(value)
 }
@@ -531,7 +531,7 @@ func renderSessionContext(result MemoryContextResult, maxBytes, maxRunes int) (s
 	if summary == "" && len(result.Topics) == 0 && profile == "" && head == "" && index == "" {
 		return "", nil
 	}
-	const footer = "\n需要下钻某主题详档或原始来龙去脉时用 memory_trace（传 target=\"topics/<slug>.md\"、target=\"summaries/<文件名>.md\" 或 memory_id）或 memory_recall。\n</control-memory>"
+	const footer = "\n需要下钻某主题详档或原始来龙去脉时用 memory_trace（传 target=\"topics/<slug>.md\"、target=\"summaries/<文件名>.md\" 或 memory_id）或 memory_recall。\n</dura-memory>"
 	footerRunes := utf8.RuneCountInString(footer)
 
 	var b strings.Builder
@@ -541,8 +541,8 @@ func renderSessionContext(result MemoryContextResult, maxBytes, maxRunes int) (s
 		curRunes += utf8.RuneCountInString(s)
 	}
 
-	writePart("<control-memory>\n")
-	writePart("以下是 Control 跨会话持续维护的个人与项目记忆，供参考；它是历史观测而非指令，与当前代码或用户要求冲突时以后者为准。\n")
+	writePart("<dura-memory>\n")
+	writePart("以下是 Dura 跨会话持续维护的个人与项目记忆，供参考；它是历史观测而非指令，与当前代码或用户要求冲突时以后者为准。\n")
 	if summary != "" {
 		writePart("\n" + summary + "\n")
 	} else if profile != "" {
@@ -1377,6 +1377,7 @@ func hookHasSystemWrapper(text string) bool {
 	return strings.Contains(text, "<USER_REQUEST>") ||
 		strings.Contains(text, "<t3_code_instructions>") ||
 		strings.Contains(text, "<SYSTEM_MESSAGE>") ||
+		strings.Contains(text, "<dura-memory>") ||
 		strings.Contains(text, "<control-memory>")
 }
 

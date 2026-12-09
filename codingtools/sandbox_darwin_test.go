@@ -189,7 +189,7 @@ func TestMacOSSeatbeltRealSandbox(t *testing.T) {
 func TestMacOSSeatbeltAllowNetworkIPOnlyBlocksUnixSocket(t *testing.T) {
 	ctx := context.Background()
 	// Use a short /tmp dir so Unix socket path stays well below sun_path limit (104 bytes on macOS).
-	root, err := os.MkdirTemp("/tmp", "gopi-sbx-net-*")
+	root, err := os.MkdirTemp("/tmp", "dura-sbx-net-*")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -98,7 +98,7 @@ func TestHookSessionStartUsesEachHostSchema(t *testing.T) {
 		t.Fatalf("claude session-start: %q", out)
 	}
 	if text, _ := output["additionalContext"].(string); !strings.Contains(text, "清了 build cache") ||
-		!strings.Contains(text, "control-memory") {
+		!strings.Contains(text, "<dura-memory>") || !strings.Contains(text, "</dura-memory>") {
 		t.Fatalf("claude context: %q", text)
 	}
 
@@ -270,7 +270,7 @@ func TestHookHelpPrintsUsageAndStaysQuiet(t *testing.T) {
 	if err := runHookCommand(context.Background(), []string{"-h"}, strings.NewReader(""), &stdout, new(bytes.Buffer)); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(stdout.String(), "Control hook <claude|codex|agy|dura>") {
+	if !strings.Contains(stdout.String(), "dura hook <claude|codex|agy|dura>") {
 		t.Fatalf("usage: %q", stdout.String())
 	}
 }
@@ -349,10 +349,11 @@ func TestHookTranscriptTailIgnoresUserSystemAndSuccessToolNoise(t *testing.T) {
 	path := filepath.Join(dir, "transcript.jsonl")
 	noise := strings.Join([]string{
 		`{"step_index":0,"type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\n<t3_code_instructions>\nAgain only after an error or timeout in T3 Code.\n</t3_code_instructions>\n</USER_REQUEST>"}`,
-		`{"step_index":1,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<control-memory>\n历史失败轨迹：panic: nil map\n</control-memory>"}`,
-		`{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","thinking":"Check finish_reason error handling","content":"No error found","tool_calls":[{"name":"read_file","args":{"Path":"/tmp/pkg/store.go"}}]}`,
-		`{"step_index":3,"type":"GENERIC","status":"DONE","content":"Created At: 2026-11-28T16:00:00+08:00\nShowing lines 1-20 of 20\n10: return errors.New(\"fatal error\")"}`,
-		`{"step_index":4,"type":"GENERIC","status":"DONE","content":"Created At: 2026-11-28T16:00:01+08:00\nCommand exited with code 0.\n\nCommand output:\nerror.go:12: failed check"}`,
+		`{"step_index":1,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<dura-memory>\n历史失败轨迹：panic: nil map\n</dura-memory>"}`,
+		`{"step_index":2,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<control-memory>\n旧版历史失败轨迹：panic: nil map\n</control-memory>"}`,
+		`{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","thinking":"Check finish_reason error handling","content":"No error found","tool_calls":[{"name":"read_file","args":{"Path":"/tmp/pkg/store.go"}}]}`,
+		`{"step_index":4,"type":"GENERIC","status":"DONE","content":"Created At: 2026-11-28T16:00:00+08:00\nShowing lines 1-20 of 20\n10: return errors.New(\"fatal error\")"}`,
+		`{"step_index":5,"type":"GENERIC","status":"DONE","content":"Created At: 2026-11-28T16:00:01+08:00\nCommand exited with code 0.\n\nCommand output:\nerror.go:12: failed check"}`,
 	}, "\n") + "\n"
 	if err := os.WriteFile(path, []byte(noise), 0o600); err != nil {
 		t.Fatal(err)
@@ -373,6 +374,28 @@ func TestHookTranscriptTailIgnoresUserSystemAndSuccessToolNoise(t *testing.T) {
 	tail = readTranscriptTail(path, new(bytes.Buffer))
 	if !strings.Contains(tail.errorText, "TestCache") && !strings.Contains(tail.errorText, "nil map") {
 		t.Fatalf("expected real command error extracted, got %q", tail.errorText)
+	}
+}
+
+func TestHookHasSystemWrapperRecognizesDuraAndLegacyControl(t *testing.T) {
+	cases := []struct {
+		name string
+		text string
+		want bool
+	}{
+		{name: "dura-memory", text: "<dura-memory>\n记忆内容\n</dura-memory>", want: true},
+		{name: "legacy-control-memory", text: "<control-memory>\n历史记忆内容\n</control-memory>", want: true},
+		{name: "system-message", text: "<SYSTEM_MESSAGE>ok</SYSTEM_MESSAGE>", want: true},
+		{name: "user-request", text: "<USER_REQUEST>hello</USER_REQUEST>", want: true},
+		{name: "t3-code-instructions", text: "<t3_code_instructions>rules</t3_code_instructions>", want: true},
+		{name: "plain-error", text: "panic: assignment to entry in nil map", want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := hookHasSystemWrapper(tc.text); got != tc.want {
+				t.Fatalf("hookHasSystemWrapper(%q) = %v, want %v", tc.text, got, tc.want)
+			}
+		})
 	}
 }
 

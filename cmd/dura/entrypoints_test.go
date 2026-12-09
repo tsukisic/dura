@@ -18,9 +18,9 @@ func TestUnifiedDurableEntrypoint(t *testing.T) {
 		t.Skip("skipping slow subprocess/e2e test in -short mode")
 	}
 	bin, home, project, sessions := t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()
-	build := exec.CommandContext(t.Context(), "go", "build", "-buildvcs=false", "-o", filepath.Join(bin, "gopi"), ".")
+	build := exec.CommandContext(t.Context(), "go", "build", "-buildvcs=false", "-o", filepath.Join(bin, "dura"), ".")
 	if output, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build GoPi: %v\n%s", err, output)
+		t.Fatalf("build Dura: %v\n%s", err, output)
 	}
 	t.Setenv("HOME", t.TempDir())
 	for _, key := range []string{"DURA_API", "DURA_API_KEY", "DURA_BASE_URL", "DURA_MODEL", "DURA_OFFLINE"} {
@@ -30,7 +30,7 @@ func TestUnifiedDurableEntrypoint(t *testing.T) {
 	t.Setenv("DURA_TEST_ENDPOINT_KEY", "fixture-key")
 
 	run := func(input string, args ...string) (string, error) {
-		cmd := exec.CommandContext(t.Context(), filepath.Join(bin, "gopi"), args...)
+		cmd := exec.CommandContext(t.Context(), filepath.Join(bin, "dura"), args...)
 		cmd.Dir = project
 		cmd.Stdin = strings.NewReader(input)
 		out, err := cmd.CombinedOutput()
@@ -39,7 +39,7 @@ func TestUnifiedDurableEntrypoint(t *testing.T) {
 	check := func(input, want string, args ...string) {
 		t.Helper()
 		if out, err := run(input, args...); err != nil || !strings.Contains(out, want) {
-			t.Fatalf("gopi %v = %q, %v, want %q", args, out, err, want)
+			t.Fatalf("dura %v = %q, %v, want %q", args, out, err, want)
 		}
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -69,9 +69,9 @@ func TestUnifiedDurableEntrypoint(t *testing.T) {
 	}
 
 	sqlite := filepath.Join(sessions, "default.sqlite")
-	start("fixture reply", "--session-id", "default", "hello GoPi")
+	start("fixture reply", "--session-id", "default", "hello Dura")
 	if engine, err := workspace.DetectEngine(sqlite); err != nil || engine != "durable" {
-		t.Fatalf("gopi default session engine = %q, %v, want durable", engine, err)
+		t.Fatalf("dura default session engine = %q, %v, want durable", engine, err)
 	}
 
 	// Continuing picks the SQLite session.

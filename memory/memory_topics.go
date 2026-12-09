@@ -27,7 +27,7 @@ const (
 
 // MemoryTopicCard is one coarse-grained, cross-session domain/project card
 // stored under core/topics/<slug>.md. Unlike per-cwd project heads, topic cards
-// group knowledge by semantic thread (e.g. gateway, gopi, job-dsa,
+// group knowledge by semantic thread (e.g. capgate, dura, job-dsa,
 // research-triaxis) and declare which scopes and sibling topics they pair with
 // so SessionStart only loads what is relevant to the current workspace.
 type MemoryTopicCard struct {
@@ -365,7 +365,7 @@ func (e *MemoryEngine) writeTopicCardAt(card MemoryTopicCard, relDir, fileName s
 	}
 	rel := filepath.ToSlash(filepath.Join(relDir, fileName))
 	content := formatTopicCardMarkdown(card)
-	if err := e.files.WriteScopedMarkdown(e.root, relDir, fileName, content, "control"); err != nil {
+	if err := e.files.WriteScopedMarkdown(e.root, relDir, fileName, content, "dura"); err != nil {
 		return "", err
 	}
 	return rel, nil
@@ -939,7 +939,7 @@ func segmentSubsequence(haystack, needle []string) bool {
 
 // SelectContextTopics picks the bounded, deterministically ordered set of topic
 // cards relevant to (scope, cwd). Primary matches come first, followed by
-// explicitly declared related cards (e.g. gopi <-> gateway), then any card
+// explicitly declared related cards (e.g. dura <-> capgate), then any card
 // explicitly marked always: true. Cards are sorted by slug within each tier so
 // SessionStart prompt prefixes stay cache-stable across turns.
 func (e *MemoryEngine) SelectContextTopics(scope, cwd string, limit int) ([]MemoryTopicCard, error) {

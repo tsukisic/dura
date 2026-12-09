@@ -39,7 +39,7 @@ func parseClaimTime(raw string) time.Time {
 	return parseSessionTime(raw).UTC()
 }
 
-// TopicRouteInput asks Control to select topic cards for the first user prompt
+// TopicRouteInput asks Dura to select topic cards for the first user prompt
 // of a session using Jev over full active card bodies (tier C).
 type TopicRouteInput struct {
 	SessionID string  `json:"sessionId,omitempty"`
@@ -815,8 +815,8 @@ func formatRoutedTopicsContext(cards []MemoryTopicCard, hits []TopicRouteHit, ma
 	if maxBytes <= 0 {
 		maxBytes = topicRouteInjectBytes
 	}
-	const header = "<control-memory>\n以下是根据本会话首条提问按需补注的相关主题档案（本会话内冻结，后续轮次不再重复注入）：\n"
-	const footer = "\n需要下钻某主题详档或原始来龙去脉时用 memory_trace 或 memory_recall。\n</control-memory>"
+	const header = "<dura-memory>\n以下是根据本会话首条提问按需补注的相关主题档案（本会话内冻结，后续轮次不再重复注入）：\n"
+	const footer = "\n需要下钻某主题详档或原始来龙去脉时用 memory_trace 或 memory_recall。\n</dura-memory>"
 	byteBudget := maxBytes - len(footer)
 	runeBudget := 0
 	if maxRunes > 0 {

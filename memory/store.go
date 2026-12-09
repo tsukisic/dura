@@ -51,7 +51,7 @@ func ensureMemoryDirs(root string) error {
 	return nil
 }
 
-// Store is the open control.db.
+// Store is the open memory.db.
 type Store struct {
 	db *sql.DB
 }
@@ -503,7 +503,7 @@ func ftsQuery(query string) string {
 	return strings.Join(quoted, " AND ")
 }
 
-// SafeFS writes inside an allowlist of roots and deletes only files Control
+// SafeFS writes inside an allowlist of roots and deletes only files Dura
 // created and nobody edited since: the memory directory may sit in a user's
 // own repository, where a mistaken delete of a hand-written file is the
 // expensive failure.
@@ -532,8 +532,8 @@ func newSafeFS(store *Store, roots ...string) (*SafeFS, error) {
 
 var (
 	errOutsideRoots = errors.New("路径不在允许写入的目录内")
-	errNotOwned     = errors.New("拒绝删除：这个文件不是 Control 创建的")
-	errModified     = errors.New("拒绝删除：文件在 Control 写入之后被手工修改过")
+	errNotOwned     = errors.New("拒绝删除：这个文件不是 Dura 创建的")
+	errModified     = errors.New("拒绝删除：文件在 Dura 写入之后被手工修改过")
 	errNotRegular   = errors.New("拒绝删除：不是普通文件")
 	errSymlinkPath  = errors.New("拒绝通过符号链接操作受限目录或文件")
 )
@@ -600,7 +600,7 @@ func evalExistingPrefix(path string) (string, error) {
 	}
 }
 
-// ownedHash is the hash recorded when Control wrote path. The path is resolved
+// ownedHash is the hash recorded when Dura wrote path. The path is resolved
 // the same way as on the write, so another spelling of it still matches.
 func (f *SafeFS) ownedHash(path string) (string, bool, error) {
 	if f.store == nil {
@@ -622,8 +622,8 @@ func (f *SafeFS) ownedHash(path string) (string, bool, error) {
 }
 
 // WriteMarkdown writes content at path atomically and records the new hash as
-// Control's own. Writing over a file the user changed is allowed: the memory
-// projection is Control's to refresh, and the record follows the bytes it
+// Dura's own. Writing over a file the user changed is allowed: the memory
+// projection is Dura's to refresh, and the record follows the bytes it
 // wrote.
 func (f *SafeFS) WriteMarkdown(path, content, owner string) error {
 	target, err := f.resolve(path, false)
@@ -649,7 +649,7 @@ func (f *SafeFS) WriteMarkdown(path, content, owner string) error {
 	return err
 }
 
-// DeleteFile removes a file Control created and nobody has edited since. An
+// DeleteFile removes a file Dura created and nobody has edited since. An
 // empty file is always removable: it carries nothing a user meant to keep.
 func (f *SafeFS) DeleteFile(path string) error {
 	target, err := f.resolve(path, true)

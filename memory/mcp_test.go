@@ -136,8 +136,11 @@ func TestMCPHandshakeAndProtocolErrors(t *testing.T) {
 		t.Fatalf("initialize: %+v", reply)
 	}
 	info, _ := result["serverInfo"].(map[string]any)
-	if info["name"] != mcpServerName {
+	if info["name"] != "dura-memory" {
 		t.Fatalf("server info: %+v", info)
+	}
+	if instr, _ := result["instructions"].(string); !strings.Contains(instr, "Dura 记忆门面") {
+		t.Fatalf("instructions: %q", instr)
 	}
 	// The initialized notification gets no reply at all.
 	if reply := session.rpc("notifications/initialized", nil, true); reply != nil {

@@ -1,4 +1,4 @@
-// Package resources discovers GoPi configuration, context and local resources.
+// Package resources discovers Dura configuration, context and local resources.
 package resources
 
 import (

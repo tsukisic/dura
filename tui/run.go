@@ -1,4 +1,4 @@
-// Package tui runs the GoPi Bubble Tea frontend against an SDK conversation.
+// Package tui runs the Dura Bubble Tea frontend against an SDK conversation.
 package tui
 
 import (

@@ -22,7 +22,7 @@ import (
 
 // The memory engine is the one writer of the human-readable Markdown memory
 // and of the event journal that backs it. Scope resolution lives here too:
-// every harness writes through `Control memory add`, and the scope it lands in
+// every harness writes through `dura memory add`, and the scope it lands in
 // must be the same string from any git worktree of the same repository, or the
 // scoped head of one checkout would be invisible from another.
 
@@ -44,7 +44,7 @@ const (
 // Memory kinds describe what a daily entry says, not where it came from.
 var memoryKinds = []string{"note", "decision", "fact", "preference", "pitfall", "rule", "procedure", "failure", "success", "task", "hint"}
 
-// memorySources are the origins Control accepts for an event row.
+// memorySources are the origins Dura accepts for an event row.
 var memorySources = []string{"cli", "mcp", "agent", "hook", "import"}
 
 var (
@@ -289,7 +289,7 @@ func readGitCheckout(repoDir, dotGit string, info os.FileInfo) *gitCheckout {
 }
 
 // readOriginURL reads the url of the origin remote out of .git/config. An
-// included config is not followed: Control needs a stable scope, not a full
+// included config is not followed: Dura needs a stable scope, not a full
 // git implementation.
 func readOriginURL(configPath string) string {
 	data, err := os.ReadFile(configPath)
@@ -477,7 +477,7 @@ func (e *MemoryEngine) AddMemory(ctx context.Context, in MemoryAddInput) (Memory
 	}
 	origin := oneLineText(in.Origin)
 	if origin == "" {
-		origin = "control"
+		origin = "dura"
 	}
 	session := oneLineText(in.Session)
 	files := memoryFiles(in.Files)

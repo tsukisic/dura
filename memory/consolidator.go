@@ -619,7 +619,7 @@ type consolidationResult struct {
 	actions   []string
 }
 
-const consolidatorInstructions = `你是 Control 的记忆整理器。输入分三股证据，权重不同：
+const consolidatorInstructions = `你是 Dura 的记忆整理器。输入分三股证据，权重不同：
 1. 显式记忆（daily 条目，最高权重，是用户主动要求记住的事实、决定与偏好）；
 2. 会话轨迹（中权重，已剥离工具长输出与系统模板，用于补上模型没主动记下的决策与踩坑）；
 3. 桌面活动摘要（最低权重，标 [activity]，只是行为背景：单次窗口观测不能提升为长期偏好，也不能当成用户意图的直接证据）。
@@ -1266,7 +1266,7 @@ func (e *MemoryEngine) writeProposal(ctx context.Context, action memoryAction, t
 	proposal.Path = filepath.ToSlash(rel)
 	body := renderProposal(proposal, originScope)
 	if e.files != nil {
-		if err := e.files.WriteMarkdown(filepath.Join(e.root, rel), body, "control"); err != nil {
+		if err := e.files.WriteMarkdown(filepath.Join(e.root, rel), body, "dura"); err != nil {
 			return Proposal{}, err
 		}
 	}
@@ -1594,7 +1594,7 @@ func (e *MemoryEngine) writeProposalStatus(proposal Proposal) error {
 	}
 	updated := strings.Replace(string(data), "status: "+proposalStatusPending, "status: "+proposal.Status, 1)
 	if e.files != nil {
-		return e.files.WriteMarkdown(path, updated, "control")
+		return e.files.WriteMarkdown(path, updated, "dura")
 	}
 	return atomicWrite(path, []byte(updated))
 }
@@ -1611,7 +1611,7 @@ func (e *MemoryEngine) projectMemory(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return written, err
 	}
-	if err := e.files.WriteMarkdown(filepath.Join(e.root, memoryProfileFile), profile, "control"); err != nil {
+	if err := e.files.WriteMarkdown(filepath.Join(e.root, memoryProfileFile), profile, "dura"); err != nil {
 		return written, err
 	}
 	written = append(written, memoryProfileFile)
@@ -1634,12 +1634,12 @@ func (e *MemoryEngine) projectMemory(ctx context.Context) ([]string, error) {
 		name := memorySlug(scope) + ".md"
 		activeProjectFiles[name] = true
 		rel := filepath.Join(memoryProjectDir, name)
-		if err := e.files.WriteMarkdown(filepath.Join(e.root, rel), content, "control"); err != nil {
+		if err := e.files.WriteMarkdown(filepath.Join(e.root, rel), content, "dura"); err != nil {
 			return written, err
 		}
 		written = append(written, filepath.ToSlash(rel))
 	}
-	// Remove Control-owned project projection files whose scopes no longer have
+	// Remove Dura-owned project projection files whose scopes no longer have
 	// active revisions so stale or empty placeholders are never injected on
 	// SessionStart. DeleteFile refuses hand-edited or unowned files.
 	if entries, err := os.ReadDir(filepath.Join(e.root, memoryProjectDir)); err == nil {
@@ -1654,7 +1654,7 @@ func (e *MemoryEngine) projectMemory(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return written, err
 	}
-	if err := e.files.WriteMarkdown(filepath.Join(e.root, memoryIndexFile), index, "control"); err != nil {
+	if err := e.files.WriteMarkdown(filepath.Join(e.root, memoryIndexFile), index, "dura"); err != nil {
 		return written, err
 	}
 	written = append(written, memoryIndexFile)
@@ -1694,9 +1694,9 @@ func (e *MemoryEngine) renderScopeHead(scope string, profile bool) (string, erro
 	defer func() { _ = rows.Close() }()
 	var b strings.Builder
 	if profile {
-		b.WriteString("# 长期画像\n\n<!-- 由 Control 从 scope=global 的活跃修订投影，可用 memory_trace 溯源 -->\n\n")
+		b.WriteString("# 长期画像\n\n<!-- 由 Dura 从 scope=global 的活跃修订投影，可用 memory_trace 溯源 -->\n\n")
 	} else {
-		b.WriteString("# " + scope + "\n\n<!-- 由 Control 从该 scope 的活跃修订投影，可用 memory_trace 溯源 -->\n\n")
+		b.WriteString("# " + scope + "\n\n<!-- 由 Dura 从该 scope 的活跃修订投影，可用 memory_trace 溯源 -->\n\n")
 	}
 	count := 0
 	for rows.Next() {
