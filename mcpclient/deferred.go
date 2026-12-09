@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/tsukisic/dura/agent"
 )
@@ -468,12 +469,14 @@ type deferredSearchArgs struct {
 }
 
 type deferredSearchToolHit struct {
-	Name        string          `json:"name"`
-	Server      string          `json:"server"`
-	Tool        string          `json:"tool"`
-	Description string          `json:"description,omitempty"`
-	ReadOnly    bool            `json:"readOnly"`
-	InputSchema json.RawMessage `json:"inputSchema"`
+	Name          string          `json:"name"`
+	Server        string          `json:"server"`
+	Tool          string          `json:"tool"`
+	Description   string          `json:"description,omitempty"`
+	ReadOnly      bool            `json:"readOnly"`
+	InputSchema   json.RawMessage `json:"inputSchema,omitempty"`
+	SchemaOmitted bool            `json:"schemaOmitted,omitempty"`
+	Note          string          `json:"note,omitempty"`
 }
 
 type deferredSearchResult struct {
@@ -481,6 +484,109 @@ type deferredSearchResult struct {
 	Returned     int                     `json:"returned"`
 	Truncated    bool                    `json:"truncated,omitempty"`
 	Tools        []deferredSearchToolHit `json:"tools"`
+}
+
+func marshalSearchResult(total int, hits []deferredSearchToolHit, truncated bool) ([]byte, error) {
+	return json.Marshal(deferredSearchResult{
+		TotalMatches: total,
+		Returned:     len(hits),
+		Truncated:    truncated,
+		Tools:        hits,
+	})
+}
+
+func truncateUTF8Prefix(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+func fitDescriptionToBudget(total int, base deferredSearchToolHit, fullDesc string, maxBytes int) (deferredSearchToolHit, bool, error) {
+	probe := base
+	probe.Description = ""
+	rawEmpty, err := marshalSearchResult(total, []deferredSearchToolHit{probe}, true)
+	if err != nil {
+		return deferredSearchToolHit{}, false, err
+	}
+	if len(rawEmpty) > maxBytes {
+		return deferredSearchToolHit{}, false, nil
+	}
+	if fullDesc == "" {
+		return probe, true, nil
+	}
+	probe.Description = fullDesc
+	rawFull, err := marshalSearchResult(total, []deferredSearchToolHit{probe}, true)
+	if err != nil {
+		return deferredSearchToolHit{}, false, err
+	}
+	if len(rawFull) <= maxBytes {
+		return probe, true, nil
+	}
+	best := base
+	best.Description = ""
+	lo, hi := 1, len(fullDesc)
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		prefix := truncateUTF8Prefix(fullDesc, mid)
+		cand := base
+		if prefix != "" {
+			cand.Description = prefix + "..."
+		} else {
+			cand.Description = ""
+		}
+		raw, err := marshalSearchResult(total, []deferredSearchToolHit{cand}, true)
+		if err != nil {
+			return deferredSearchToolHit{}, false, err
+		}
+		if len(raw) <= maxBytes {
+			best = cand
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	return best, true, nil
+}
+
+func fitOversizedFirstHit(total int, hit deferredSearchToolHit, maxBytes int) (deferredSearchToolHit, bool, error) {
+	// 1. Prefer keeping full inputSchema intact and trimming description.
+	descTrimmed := hit
+	descTrimmed.Note = "description truncated to fit 32 KiB search response budget"
+	if fitted, ok, err := fitDescriptionToBudget(total, descTrimmed, hit.Description, maxBytes); err != nil {
+		return deferredSearchToolHit{}, false, err
+	} else if ok {
+		return fitted, true, nil
+	}
+
+	// 2. inputSchema itself exceeds the budget: omit inputSchema and mark explicitly.
+	schemaOmitted := hit
+	schemaOmitted.InputSchema = nil
+	schemaOmitted.SchemaOmitted = true
+	schemaOmitted.Note = "inputSchema exceeded 32 KiB search response budget and was omitted"
+	if fitted, ok, err := fitDescriptionToBudget(total, schemaOmitted, hit.Description, maxBytes); err != nil {
+		return deferredSearchToolHit{}, false, err
+	} else if ok {
+		if fitted.Description != hit.Description {
+			schemaOmitted.Note = "inputSchema omitted and description truncated to fit 32 KiB search response budget"
+			if refitted, ok2, err2 := fitDescriptionToBudget(total, schemaOmitted, hit.Description, maxBytes); err2 != nil {
+				return deferredSearchToolHit{}, false, err2
+			} else if ok2 {
+				return refitted, true, nil
+			}
+		}
+		return fitted, true, nil
+	}
+
+	// 3. Even metadata without schema/description does not fit: omit the hit.
+	return deferredSearchToolHit{}, false, nil
 }
 
 func (t deferredSearchTool) Execute(ctx context.Context, args json.RawMessage, _ func(string)) ([]agent.Block, error) {
@@ -563,8 +669,7 @@ func (t deferredSearchTool) Execute(ctx context.Context, args json.RawMessage, _
 	}
 
 	hits := make([]deferredSearchToolHit, 0, len(matches))
-	usedBytes := 0
-	for _, m := range matches {
+	for i, m := range matches {
 		hit := deferredSearchToolHit{
 			Name:        m.entry.fullName,
 			Server:      m.entry.server,
@@ -573,21 +678,32 @@ func (t deferredSearchTool) Execute(ctx context.Context, args json.RawMessage, _
 			ReadOnly:    m.entry.readOnly,
 			InputSchema: bytes.Clone(m.entry.inputSchema),
 		}
-		hitBytes := len(hit.Name) + len(hit.Server) + len(hit.Tool) + len(hit.Description) + len(hit.InputSchema) + 64
-		if len(hits) > 0 && usedBytes+hitBytes > defaultDeferredSearchMaxBytes {
+		candidate := append(hits, hit)
+		// Reserve space for `"truncated":true` whenever additional matches remain
+		// or the result is already truncated by limit, so stopping on a later hit
+		// cannot push the serialized response past defaultDeferredSearchMaxBytes.
+		checkTruncated := truncated || i+1 < len(matches)
+		encoded, err := marshalSearchResult(total, candidate, checkTruncated)
+		if err != nil {
+			return nil, fmt.Errorf("mcp_tool_search: encode result: %w", err)
+		}
+		if len(encoded) > defaultDeferredSearchMaxBytes {
 			truncated = true
+			if len(hits) == 0 {
+				fitted, ok, fitErr := fitOversizedFirstHit(total, hit, defaultDeferredSearchMaxBytes)
+				if fitErr != nil {
+					return nil, fmt.Errorf("mcp_tool_search: encode result: %w", fitErr)
+				}
+				if ok {
+					hits = append(hits, fitted)
+				}
+			}
 			break
 		}
-		usedBytes += hitBytes
-		hits = append(hits, hit)
+		hits = candidate
 	}
 
-	out, err := json.Marshal(deferredSearchResult{
-		TotalMatches: total,
-		Returned:     len(hits),
-		Truncated:    truncated,
-		Tools:        hits,
-	})
+	out, err := marshalSearchResult(total, hits, truncated)
 	if err != nil {
 		return nil, fmt.Errorf("mcp_tool_search: encode result: %w", err)
 	}
@@ -623,6 +739,43 @@ func (t deferredCallTool) DurableToolVersion() string {
 		return "1/mcp/tool_call/ro/" + digest
 	}
 	return "1/mcp/tool_call/" + digest
+}
+
+// HookTargetAliases resolves the canonical public name and remote tool name
+// from the deferred registry for a mcp_tool_call invocation so PreToolUse and
+// PostToolUse tool filters cannot be bypassed via omitted server names or
+// custom public-name prefixes.
+func (t deferredCallTool) HookTargetAliases(args json.RawMessage) []string {
+	var in deferredCallArgs
+	if err := json.Unmarshal(bytes.TrimSpace(args), &in); err != nil {
+		return nil
+	}
+	server := strings.TrimSpace(in.Server)
+	tool := strings.TrimSpace(in.Tool)
+	if tool == "" {
+		return nil
+	}
+	var out []string
+	add := func(name string) {
+		name = strings.TrimSpace(name)
+		if name == "" || slices.Contains(out, name) {
+			return
+		}
+		out = append(out, name)
+	}
+	if t.reg != nil {
+		if entry, err := t.reg.resolve(server, tool); err == nil {
+			add(entry.fullName)
+			add(entry.remoteName)
+			add(tool)
+			return out
+		}
+	}
+	add(tool)
+	if server != "" && !strings.HasPrefix(tool, server+"__") {
+		add(server + "__" + tool)
+	}
+	return out
 }
 
 type deferredCallArgs struct {

@@ -409,6 +409,7 @@ func (f v3NamedMCPTool) RemoteName() string { return f.remote }
 func (f v3NamedMCPTool) ServerName() string { return f.server }
 
 func TestChildSubagentsApplyDeferredMCPProxy(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	workDir := t.TempDir()
 	canonWork, err := filepath.EvalSymlinks(workDir)
 	if err != nil {
@@ -438,7 +439,7 @@ func TestChildSubagentsApplyDeferredMCPProxy(t *testing.T) {
 	cfg := mgr.config()
 
 	// 1. explorer receives read-only deferred proxy exposing ONLY the 2 read-only tools.
-	expTools, expCloser, err := mgr.buildChildToolsWithCloser(nil, SubagentRecord{
+	expTools, expCloser, err := mgr.buildChildToolsWithCloser(t.Context(), nil, SubagentRecord{
 		ID:      "exp-defer",
 		Depth:   1,
 		Mode:    "explorer",
@@ -465,7 +466,7 @@ func TestChildSubagentsApplyDeferredMCPProxy(t *testing.T) {
 	if !expCall.(mcpclient.ReadOnlyTool).IsReadOnly() {
 		t.Fatal("explorer mcp_tool_call must be read-only")
 	}
-	if _, err := expCall.Execute(context.Background(), json.RawMessage(`{"server":"mega","tool":"op_05"}`), nil); err == nil {
+	if _, err := expCall.Execute(t.Context(), json.RawMessage(`{"server":"mega","tool":"op_05"}`), nil); err == nil {
 		t.Fatal("explorer mcp_tool_call allowed writable deferred tool")
 	}
 	if block := mcpclient.FormatDeferredCatalogBlock(expTools); strings.Contains(block, "op_05") || !strings.Contains(block, "op_01") {
@@ -473,7 +474,7 @@ func TestChildSubagentsApplyDeferredMCPProxy(t *testing.T) {
 	}
 
 	// 2. worker receives writable deferred proxy exposing all 10 tools.
-	wrkTools, wrkCloser, err := mgr.buildChildToolsWithCloser(nil, SubagentRecord{
+	wrkTools, wrkCloser, err := mgr.buildChildToolsWithCloser(t.Context(), nil, SubagentRecord{
 		ID:         "wrk-defer",
 		Depth:      1,
 		Mode:       "worker",
@@ -498,7 +499,7 @@ func TestChildSubagentsApplyDeferredMCPProxy(t *testing.T) {
 	if wrkCall.(mcpclient.ReadOnlyTool).IsReadOnly() {
 		t.Fatal("worker mcp_tool_call must not be read-only")
 	}
-	if blocks, err := wrkCall.Execute(context.Background(), json.RawMessage(`{"server":"mega","tool":"op_05"}`), nil); err != nil || blocks[0].Text != "mega/op_05" {
+	if blocks, err := wrkCall.Execute(t.Context(), json.RawMessage(`{"server":"mega","tool":"op_05"}`), nil); err != nil || blocks[0].Text != "mega/op_05" {
 		t.Fatalf("worker mcp_tool_call failed on writable tool: blocks=%+v err=%v", blocks, err)
 	}
 
@@ -509,7 +510,7 @@ func TestChildSubagentsApplyDeferredMCPProxy(t *testing.T) {
 	}
 	cfgRWOnly := cfg
 	cfgRWOnly.MCPTools = rwOnly
-	expNoneTools, expNoneCloser, err := mgr.buildChildToolsWithCloser(nil, SubagentRecord{
+	expNoneTools, expNoneCloser, err := mgr.buildChildToolsWithCloser(t.Context(), nil, SubagentRecord{
 		ID:      "exp-none",
 		Depth:   1,
 		Mode:    "explorer",

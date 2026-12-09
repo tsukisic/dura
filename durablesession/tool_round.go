@@ -55,6 +55,7 @@ func (s *Session) finishToolTasks(ctx context.Context, task *durable.TaskContext
 	}
 	var postContexts []string
 	if s.currentHooks() != nil {
+		pin := s.pinRecoveredTools(turn.Request)
 		var postItems []postToolItem
 		var needMore bool
 		if err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
@@ -76,12 +77,17 @@ func (s *Session) finishToolTasks(ctx context.Context, task *durable.TaskContext
 				if len(effArgs) == 0 {
 					effArgs = toolArguments(call)
 				}
+				var aliases []string
+				if binding, ok := pin.bindings[call.Block.Name]; ok {
+					aliases, _ = resolveHookTargetAliases(binding.tool, effArgs)
+				}
 				msg := toolResultMessage(call.Block.ID, *receipt.Result)
 				skip := receipt.Status == durable.Canceled || meta.PreToolDenied || meta.Skipped
 				postItems = append(postItems, postToolItem{
 					EventID:       toolEntryID(turn.Request, index),
 					CallID:        call.Block.ID,
 					ToolName:      call.Block.Name,
+					ToolAliases:   aliases,
 					EffectiveArgs: effArgs,
 					Message:       msg,
 					Skip:          skip,

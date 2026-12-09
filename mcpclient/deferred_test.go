@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/tsukisic/dura/agent"
 )
@@ -578,4 +579,96 @@ func TestFormatDeferredCatalogBlockDeterministicAndBareNamesOnly(t *testing.T) {
 	if strings.Contains(block, "SECRET_DESCRIPTION") || strings.Contains(block, "secretSchemaField") {
 		t.Fatalf("deferred catalog block leaked description or schema:\n%s", block)
 	}
+}
+
+func TestDeferredSearchEnforcesSerializedBudgetForFirstHitAndEscaping(t *testing.T) {
+	ctx := t.Context()
+
+	t.Run("oversized_first_description_trimmed_within_32KiB", func(t *testing.T) {
+		// Multi-byte UTF-8 description > 40 KiB, small schema.
+		hugeDesc := strings.Repeat("说明", 10*1024) // 60 KiB UTF-8
+		tl := newStubRemoteTool("huge", "desc_op", hugeDesc, true)
+		proxied := ApplyDeferredProxy([]agent.Tool{tl}, false, DeferredOptions{MaxEagerSchemaBytes: 128})
+		searchTool := findToolByName(proxied, DeferredToolSearchName)
+		if searchTool == nil {
+			t.Fatal("missing mcp_tool_search")
+		}
+		blocks, err := searchTool.Execute(ctx, json.RawMessage(`{"query":"desc_op"}`), nil)
+		if err != nil {
+			t.Fatalf("search failed: %v", err)
+		}
+		raw := blocks[0].Text
+		if len(raw) > defaultDeferredSearchMaxBytes {
+			t.Fatalf("serialized search response %d bytes exceeds 32 KiB cap (%d)", len(raw), defaultDeferredSearchMaxBytes)
+		}
+		var res deferredSearchResult
+		if err := json.Unmarshal([]byte(raw), &res); err != nil {
+			t.Fatalf("decode search result: %v", err)
+		}
+		if !res.Truncated || res.TotalMatches != 1 || res.Returned != 1 || len(res.Tools) != 1 {
+			t.Fatalf("unexpected truncated result: %+v", res)
+		}
+		hit := res.Tools[0]
+		if hit.SchemaOmitted || len(hit.InputSchema) == 0 {
+			t.Fatalf("expected small inputSchema to remain intact, got omitted=%v schema=%s", hit.SchemaOmitted, hit.InputSchema)
+		}
+		if !utf8.ValidString(hit.Description) || !strings.HasSuffix(hit.Description, "...") {
+			t.Fatalf("expected valid UTF-8 truncated description ending with ..., got len=%d", len(hit.Description))
+		}
+		if hit.Note == "" {
+			t.Fatal("expected explicit truncation note on oversized hit")
+		}
+	})
+
+	t.Run("oversized_first_schema_omitted_and_marked", func(t *testing.T) {
+		tl := newStubRemoteTool("huge", "schema_op", "short description", true)
+		tl.schema = json.RawMessage(fmt.Sprintf(`{"type":"object","description":%q}`, strings.Repeat("x", 48*1024)))
+		proxied := ApplyDeferredProxy([]agent.Tool{tl}, false, DeferredOptions{MaxEagerSchemaBytes: 128})
+		searchTool := findToolByName(proxied, DeferredToolSearchName)
+		blocks, err := searchTool.Execute(ctx, json.RawMessage(`{"query":"schema_op"}`), nil)
+		if err != nil {
+			t.Fatalf("search failed: %v", err)
+		}
+		raw := blocks[0].Text
+		if len(raw) > defaultDeferredSearchMaxBytes {
+			t.Fatalf("serialized search response %d bytes exceeds 32 KiB cap (%d)", len(raw), defaultDeferredSearchMaxBytes)
+		}
+		var res deferredSearchResult
+		if err := json.Unmarshal([]byte(raw), &res); err != nil {
+			t.Fatalf("decode search result: %v", err)
+		}
+		if !res.Truncated || res.TotalMatches != 1 || res.Returned != 1 || len(res.Tools) != 1 {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+		hit := res.Tools[0]
+		if !hit.SchemaOmitted || len(hit.InputSchema) != 0 {
+			t.Fatalf("expected oversized inputSchema omitted and flagged, got omitted=%v schemaLen=%d", hit.SchemaOmitted, len(hit.InputSchema))
+		}
+		if hit.Note == "" || hit.Description != "short description" {
+			t.Fatalf("expected explicit note and preserved short description, got %+v", hit)
+		}
+	})
+
+	t.Run("json_escaping_expansion_respects_serialized_budget", func(t *testing.T) {
+		// Raw length is ~8 KiB (< 32 KiB), but '<' escapes to "\u003c" (6x = ~48 KiB > 32 KiB)!
+		escapedDesc := strings.Repeat("<", 8*1024)
+		tl := newStubRemoteTool("escape", "html_op", escapedDesc, true)
+		proxied := ApplyDeferredProxy([]agent.Tool{tl}, false, DeferredOptions{MaxEagerSchemaBytes: 128})
+		searchTool := findToolByName(proxied, DeferredToolSearchName)
+		blocks, err := searchTool.Execute(ctx, json.RawMessage(`{"query":"html_op"}`), nil)
+		if err != nil {
+			t.Fatalf("search failed: %v", err)
+		}
+		raw := blocks[0].Text
+		if len(raw) > defaultDeferredSearchMaxBytes {
+			t.Fatalf("JSON-escaped response %d bytes exceeds 32 KiB cap (%d)", len(raw), defaultDeferredSearchMaxBytes)
+		}
+		var res deferredSearchResult
+		if err := json.Unmarshal([]byte(raw), &res); err != nil {
+			t.Fatalf("decode search result: %v", err)
+		}
+		if !res.Truncated || res.Returned != 1 {
+			t.Fatalf("expected truncated=true returned=1 for escaping-expanded hit, got %+v", res)
+		}
+	})
 }

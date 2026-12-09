@@ -250,17 +250,27 @@ type BeforePromptResult struct {
 	AdditionalContext string `json:"additionalContext,omitempty"`
 }
 
+// HookTargetAliasesProvider may be implemented by proxy tools (such as
+// mcp_tool_call) to resolve canonical target tool names for a specific
+// invocation's arguments so PreToolUse and PostToolUse hooks scoped by tool
+// name match canonical public and remote target names.
+type HookTargetAliasesProvider interface {
+	HookTargetAliases(args json.RawMessage) []string
+}
+
 // PreToolUseEvent is passed to HookMiddleware.PreToolUse before recording tool intent.
 type PreToolUseEvent struct {
-	SessionID   string          `json:"session_id"`
-	EventID     string          `json:"event_id"`
-	ToolCallID  string          `json:"tool_call_id"`
-	ToolName    string          `json:"tool_name"`
-	Arguments   json.RawMessage `json:"tool_input"`
-	ArgsSummary string          `json:"args_summary,omitempty"`
-	Files       []string        `json:"files,omitempty"`
-	CWD         string          `json:"cwd,omitempty"`
-	TraceID     string          `json:"trace_id,omitempty"`
+	SessionID          string                         `json:"session_id"`
+	EventID            string                         `json:"event_id"`
+	ToolCallID         string                         `json:"tool_call_id"`
+	ToolName           string                         `json:"tool_name"`
+	ToolAliases        []string                       `json:"tool_aliases,omitempty"`
+	ResolveToolAliases func(json.RawMessage) []string `json:"-"`
+	Arguments          json.RawMessage                `json:"tool_input"`
+	ArgsSummary        string                         `json:"args_summary,omitempty"`
+	Files              []string                       `json:"files,omitempty"`
+	CWD                string                         `json:"cwd,omitempty"`
+	TraceID            string                         `json:"trace_id,omitempty"`
 }
 
 // PreToolUseResult carries the PreToolUse decision and optional schema-validated argument override.
@@ -278,6 +288,7 @@ type PostToolUseEvent struct {
 	ToolUseID    string          `json:"tool_use_id"`
 	ToolCallID   string          `json:"tool_call_id"`
 	ToolName     string          `json:"tool_name"`
+	ToolAliases  []string        `json:"tool_aliases,omitempty"`
 	Arguments    json.RawMessage `json:"tool_input,omitempty"`
 	ToolResponse json.RawMessage `json:"tool_response,omitempty"`
 	IsError      bool            `json:"is_error"`
@@ -683,9 +694,24 @@ func (s *Session) savePreToolRecord(ctx context.Context, rec preToolRecord) erro
 	})
 }
 
+func resolveHookTargetAliases(tool agent.Tool, args json.RawMessage) ([]string, func(json.RawMessage) []string) {
+	if tool == nil {
+		return nil, nil
+	}
+	provider, ok := tool.(HookTargetAliasesProvider)
+	if !ok {
+		return nil, nil
+	}
+	resolveFn := func(raw json.RawMessage) []string {
+		return slices.Clone(provider.HookTargetAliases(raw))
+	}
+	return resolveFn(args), resolveFn
+}
+
 func (s *Session) evalPreToolUse(
 	ctx context.Context,
 	eventID, callID, toolName string,
+	tool agent.Tool,
 	rawArgs json.RawMessage,
 	schemaRaw json.RawMessage,
 	resolvedSchema *jsonschema.Resolved,
@@ -714,17 +740,20 @@ func (s *Session) evalPreToolUse(
 		return preToolRecord{}, err
 	}
 	files, summary := extractToolFeatures(rawArgs)
+	aliases, resolveAliases := resolveHookTargetAliases(tool, rawArgs)
 	started := time.Now()
 	res, hookErr := hooks.PreToolUse(ctx, PreToolUseEvent{
-		SessionID:   sid,
-		EventID:     eventID,
-		ToolCallID:  callID,
-		ToolName:    toolName,
-		Arguments:   bytes.Clone(rawArgs),
-		ArgsSummary: summary,
-		Files:       files,
-		CWD:         s.cwd,
-		TraceID:     s.TraceID(),
+		SessionID:          sid,
+		EventID:            eventID,
+		ToolCallID:         callID,
+		ToolName:           toolName,
+		ToolAliases:        aliases,
+		ResolveToolAliases: resolveAliases,
+		Arguments:          bytes.Clone(rawArgs),
+		ArgsSummary:        summary,
+		Files:              files,
+		CWD:                s.cwd,
+		TraceID:            s.TraceID(),
 	})
 	dur := time.Since(started).Milliseconds()
 
@@ -808,6 +837,7 @@ type postToolItem struct {
 	EventID       string
 	CallID        string
 	ToolName      string
+	ToolAliases   []string
 	EffectiveArgs json.RawMessage
 	Message       agent.Message
 	Skip          bool
@@ -843,6 +873,7 @@ func (s *Session) runPostToolHooks(ctx context.Context, items []postToolItem) ([
 				ToolUseID:    item.EventID,
 				ToolCallID:   item.CallID,
 				ToolName:     item.ToolName,
+				ToolAliases:  slices.Clone(item.ToolAliases),
 				Arguments:    bytes.Clone(item.EffectiveArgs),
 				ToolResponse: respJSON,
 				IsError:      item.Message.IsError,

@@ -107,7 +107,7 @@ func (s *Session) runToolCallPhase(ctx context.Context, task *durable.TaskContex
 	}
 	block := prep.input.Call.Block
 	effectiveArgs := toolArguments(prep.input.Call)
-	rec, err := s.evalPreToolUse(ctx, toolEntryID(prep.input.Request, prep.input.Index), block.ID, block.Name, effectiveArgs, prep.declared.Spec.Parameters, prep.binding.arguments)
+	rec, err := s.evalPreToolUse(ctx, toolEntryID(prep.input.Request, prep.input.Index), block.ID, block.Name, prep.binding.tool, effectiveArgs, prep.declared.Spec.Parameters, prep.binding.arguments)
 	if err != nil {
 		return err
 	}
