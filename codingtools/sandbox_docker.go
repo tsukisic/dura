@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -204,6 +205,9 @@ func runSimpleCmd(ctx context.Context, cmd *exec.Cmd) error {
 	go func() { done <- cmd.Wait() }()
 	select {
 	case err := <-done:
+		if err != nil && ctx.Err() != nil {
+			return fmt.Errorf("%w: %w", ctx.Err(), err)
+		}
 		return err
 	case <-ctx.Done():
 		killProcessGroup(cmd.Process)
@@ -415,11 +419,14 @@ func buildDockerRunArgs(
 		}
 	}
 
+	host, pidNS := currentProcessScope()
 	args = append(args,
 		"--label", "dura.managed=true",
 		"--label", "dura.instance="+instanceID,
 		"--label", "dura.pid="+strconv.Itoa(pid),
 		"--label", "dura.session="+sessionID,
+		"--label", "dura.host="+host,
+		"--label", "dura.pidns="+pidNS,
 		policy.DockerImageRef,
 		"sleep", "infinity",
 	)
@@ -607,26 +614,85 @@ func (r *DockerSandboxRunner) Close() error {
 	return r.destroyActiveLocked()
 }
 
+// ErrDockerDaemonUnavailable indicates the Docker CLI is present on PATH but
+// the Docker daemon is stopped or unreachable.
+var ErrDockerDaemonUnavailable = errors.New("codingtools: docker daemon unavailable")
+
 // DockerCleanupOptions configures CleanupOrphanContainers.
 type DockerCleanupOptions struct {
 	DockerBin string
 	ExecCmd   func(name string, args ...string) *exec.Cmd
 	// IsPIDDead optionally overrides the OS ESRCH check for unit testing.
 	IsPIDDead func(pid int) bool
+	// Host and PIDNS optionally override the local host/PID namespace scope used
+	// to verify whether a container's dura.pid belongs to the same PID namespace.
+	Host  string
+	PIDNS string
+}
+
+const maxValidPOSIXPID = 1<<31 - 1
+
+func currentProcessScope() (host, pidNS string) {
+	if h, err := os.Hostname(); err == nil {
+		host = strings.TrimSpace(h)
+	}
+	if runtime.GOOS == "linux" {
+		if target, err := os.Readlink("/proc/self/ns/pid"); err == nil {
+			pidNS = strings.TrimSpace(target)
+		}
+		return host, pidNS
+	}
+	return host, runtime.GOOS
+}
+
+func isFullContainerID(cid string) bool {
+	if len(cid) != 64 {
+		return false
+	}
+	for i := 0; i < len(cid); i++ {
+		c := cid[i]
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if !isHex {
+			return false
+		}
+	}
+	return true
 }
 
 func defaultIsPIDDead(pid int) bool {
-	if pid <= 0 {
-		return true
+	if pid <= 0 || pid > maxValidPOSIXPID {
+		return false
 	}
 	err := syscall.Kill(pid, 0)
 	return errors.Is(err, syscall.ESRCH)
 }
 
+func isDockerDaemonUnavailable(stderr string) bool {
+	lower := strings.ToLower(strings.TrimSpace(stderr))
+	if lower == "" {
+		return false
+	}
+	return strings.Contains(lower, "cannot connect to the docker daemon") ||
+		strings.Contains(lower, "is the docker daemon running") ||
+		strings.Contains(lower, "failed to connect to the docker api") ||
+		strings.Contains(lower, "docker daemon is not running") ||
+		(strings.Contains(lower, "error during connect") &&
+			(strings.Contains(lower, "no such file or directory") ||
+				strings.Contains(lower, "connection refused")))
+}
+
 // CleanupOrphanContainers lists managed containers (`dura.managed=true`) and
 // removes only containers that are NOT in-flight/active AND either belong to
-// instanceID or were owned by a dead PID (ESRCH).
+// instanceID or were owned by a dead PID (ESRCH) on the SAME host and PID
+// namespace. Containers with unknown or mismatched host/pidns ownership are
+// skipped fail-closed so shared/remote Docker daemons cannot reap live peers.
 func CleanupOrphanContainers(ctx context.Context, instanceID string, opts DockerCleanupOptions) ([]string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	dockerBin := strings.TrimSpace(opts.DockerBin)
 	if dockerBin == "" {
 		dockerBin = "docker"
@@ -634,7 +700,10 @@ func CleanupOrphanContainers(ctx context.Context, instanceID string, opts Docker
 	execFn := opts.ExecCmd
 	if execFn == nil {
 		if _, err := exec.LookPath(dockerBin); err != nil {
-			return nil, nil
+			if errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
+				return nil, nil
+			}
+			return nil, fmt.Errorf("codingtools: resolve docker binary %q: %w", dockerBin, err)
 		}
 		execFn = exec.Command
 	}
@@ -642,45 +711,89 @@ func CleanupOrphanContainers(ctx context.Context, instanceID string, opts Docker
 	if isPIDDead == nil {
 		isPIDDead = defaultIsPIDDead
 	}
+	curHost, curPIDNS := currentProcessScope()
+	if strings.TrimSpace(opts.Host) != "" {
+		curHost = strings.TrimSpace(opts.Host)
+	}
+	if strings.TrimSpace(opts.PIDNS) != "" {
+		curPIDNS = strings.TrimSpace(opts.PIDNS)
+	}
 
 	psCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	cmd := execFn(dockerBin, "ps", "-a",
+	cmd := execFn(dockerBin, "ps", "-a", "--no-trunc",
 		"--filter", "label=dura.managed=true",
-		"--format", `{{.ID}}	{{.Names}}	{{.Label "dura.instance"}}	{{.Label "dura.pid"}}`,
+		"--format", `{{.ID}}	{{.Names}}	{{.Label "dura.instance"}}	{{.Label "dura.pid"}}	{{.Label "dura.host"}}	{{.Label "dura.pidns"}}`,
 	)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := runSimpleCmd(psCtx, cmd); err != nil {
-		return nil, fmt.Errorf("codingtools: list managed containers: %s: %w", strings.TrimSpace(stderr.String()), err)
+		msg := strings.TrimSpace(stderr.String())
+		if psCtx.Err() != nil {
+			if msg != "" {
+				return nil, fmt.Errorf("codingtools: list managed containers: %s: %w", msg, err)
+			}
+			return nil, fmt.Errorf("codingtools: list managed containers: %w", err)
+		}
+		if isDockerDaemonUnavailable(msg) {
+			return nil, fmt.Errorf("%w: %s: %w", ErrDockerDaemonUnavailable, msg, err)
+		}
+		if msg != "" {
+			return nil, fmt.Errorf("codingtools: list managed containers: %s: %w", msg, err)
+		}
+		return nil, fmt.Errorf("codingtools: list managed containers: %w", err)
 	}
 
 	var reaped []string
 	var errs []error
 	for _, line := range strings.Split(stdout.String(), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
+		if err := ctx.Err(); err != nil {
+			if !errors.Is(errors.Join(errs...), err) {
+				errs = append(errs, err)
+			}
+			break
+		}
+		line = strings.TrimRight(line, "\r")
+		if strings.TrimSpace(line) == "" {
 			continue
 		}
 		parts := strings.Split(line, "\t")
-		if len(parts) < 4 {
+		if len(parts) < 6 {
+			errs = append(errs, fmt.Errorf("codingtools: malformed docker ps line (got %d fields, want 6): %q", len(parts), line))
 			continue
 		}
 		cid := strings.TrimSpace(parts[0])
 		name := strings.TrimSpace(parts[1])
 		cInstance := strings.TrimSpace(parts[2])
-		cPID, _ := strconv.Atoi(strings.TrimSpace(parts[3]))
+		rawPID := strings.TrimSpace(parts[3])
+		cHost := strings.TrimSpace(parts[4])
+		cPIDNS := strings.TrimSpace(parts[5])
+
+		if !isFullContainerID(cid) {
+			errs = append(errs, fmt.Errorf("codingtools: refusing to act on non-full container ID %q for %q", cid, name))
+			continue
+		}
 
 		// Never reap containers currently creating (inFlight) or active in this process.
 		if isContainerTracked(name) || isContainerTracked(cid) {
 			continue
 		}
 
+		var cPID int
+		if rawPID != "" {
+			parsedPID, parseErr := strconv.Atoi(rawPID)
+			if parseErr != nil || parsedPID <= 0 || parsedPID > maxValidPOSIXPID {
+				errs = append(errs, fmt.Errorf("codingtools: invalid dura.pid label %q on container %s (%s)", rawPID, name, cid))
+				continue
+			}
+			cPID = parsedPID
+		}
+
 		shouldReap := false
 		if instanceID != "" && cInstance == instanceID {
 			shouldReap = true
-		} else if cPID > 0 && isPIDDead(cPID) {
+		} else if cPID > 0 && curHost != "" && curPIDNS != "" && cHost == curHost && cPIDNS == curPIDNS && isPIDDead(cPID) {
 			shouldReap = true
 		}
 		if !shouldReap {
@@ -690,10 +803,18 @@ func CleanupOrphanContainers(ctx context.Context, instanceID string, opts Docker
 		stopCtx, stopCancel := context.WithTimeout(ctx, 10*time.Second)
 		_ = runSimpleCmd(stopCtx, execFn(dockerBin, "kill", cid))
 		_ = runSimpleCmd(stopCtx, execFn(dockerBin, "wait", cid))
-		rmErr := runSimpleCmd(stopCtx, execFn(dockerBin, "rm", "-f", cid))
+		rmCmd := execFn(dockerBin, "rm", "-f", cid)
+		var rmStderr bytes.Buffer
+		rmCmd.Stderr = &rmStderr
+		rmErr := runSimpleCmd(stopCtx, rmCmd)
 		stopCancel()
 		if rmErr != nil {
-			errs = append(errs, rmErr)
+			msg := strings.TrimSpace(rmStderr.String())
+			if msg != "" {
+				errs = append(errs, fmt.Errorf("codingtools: remove orphan container %s (%s): %s: %w", name, cid, msg, rmErr))
+			} else {
+				errs = append(errs, fmt.Errorf("codingtools: remove orphan container %s (%s): %w", name, cid, rmErr))
+			}
 		} else {
 			reaped = append(reaped, name)
 		}
