@@ -95,8 +95,15 @@ func Open(cwd, stateDir string) (*Journal, error) {
 		return nil, err
 	}
 	if parent := filepath.Dir(j.stateDir); parent != j.stateDir {
-		if err := syncAncestors(parent); err != nil {
+		// Propagate all errors (including permission errors) for the immediate
+		// parent of stateDir so stateDir's own directory entry is never silently skipped.
+		if err := syncDirFunc(parent); err != nil {
 			return nil, err
+		}
+		if grandparent := filepath.Dir(parent); grandparent != parent {
+			if err := syncAncestors(grandparent); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return j, nil

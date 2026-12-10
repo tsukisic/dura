@@ -753,6 +753,7 @@ func TestFileJournalOpenRetryAfterSyncDirFailurePersistsAncestors(t *testing.T) 
 		t.Fatalf("Open after partial high-level crash failed: %v", err)
 	}
 	for _, want := range []string{
+		realBase,
 		crashBase,
 		filepath.Join(crashBase, "c"),
 		filepath.Join(crashBase, "c", "d"),
