@@ -57,6 +57,8 @@ func (j *Journal) targetValidator() func(path string) (string, error) {
 	return fn
 }
 
+var syncDirFunc = syncDir
+
 // Open opens or initializes a single-file journal rooted at stateDir for tools
 // executing relative to cwd.
 func Open(cwd, stateDir string) (*Journal, error) {
@@ -81,6 +83,20 @@ func Open(cwd, stateDir string) (*Journal, error) {
 	}
 	if err := mkdirAllSynced(j.entriesDir(), 0o700); err != nil {
 		return nil, err
+	}
+	// Unconditionally ensure the journal directory chain (entriesDir -> stateDir ->
+	// parent of stateDir) is durable on Open, even when directories already existed
+	// after a prior crash or failed sync attempt.
+	if err := syncDirFunc(j.entriesDir()); err != nil {
+		return nil, err
+	}
+	if err := syncDirFunc(j.stateDir); err != nil {
+		return nil, err
+	}
+	if parent := filepath.Dir(j.stateDir); parent != j.stateDir {
+		if err := syncDirFunc(parent); err != nil {
+			return nil, err
+		}
 	}
 	return j, nil
 }
@@ -135,7 +151,7 @@ func (j *Journal) Freeze(reason string) (retErr error) {
 		return err
 	}
 	cleanup = false
-	return syncDir(j.stateDir)
+	return syncDirFunc(j.stateDir)
 }
 
 func (j *Journal) freezeError(reason string, cause error) error {
@@ -263,14 +279,14 @@ func (j *Journal) PrepareFile(ctx context.Context, rawPath string) (snapID strin
 	if err := writeFileSynced(filepath.Join(tmpDir, "meta.json"), rawMeta, 0o600); err != nil {
 		return "", err
 	}
-	if err := syncDir(tmpDir); err != nil {
+	if err := syncDirFunc(tmpDir); err != nil {
 		return "", err
 	}
 	if err := os.Rename(tmpDir, finalDir); err != nil {
 		return "", err
 	}
 	cleanup = false
-	if err := syncDir(j.entriesDir()); err != nil {
+	if err := syncDirFunc(j.entriesDir()); err != nil {
 		return "", err
 	}
 	return snapID, nil
@@ -672,20 +688,34 @@ func mkdirAllSynced(dir string, perm fs.FileMode) error {
 	if len(missing) == 0 {
 		return nil
 	}
-	if err := os.MkdirAll(dir, perm); err != nil {
-		return err
-	}
-	// Sync leaf-to-root so each child directory is durable before its parent
-	// directory entry (including the pre-existing ancestor of the topmost new dir).
-	for _, created := range missing {
-		if err := syncDir(created); err != nil {
+	// Create and sync one directory level at a time (top-down). If syncing a newly
+	// created directory or its parent fails, remove the empty newly created
+	// directory so a retry cannot mistake it for an already-durable directory.
+	for i := len(missing) - 1; i >= 0; i-- {
+		target := missing[i]
+		createdByUs := false
+		if err := os.Mkdir(target, perm); err == nil {
+			createdByUs = true
+		} else if !errors.Is(err, os.ErrExist) {
 			return err
 		}
-	}
-	topParent := filepath.Dir(missing[len(missing)-1])
-	if topParent != missing[len(missing)-1] {
-		if err := syncDir(topParent); err != nil {
+		if err := syncDirFunc(target); err != nil {
+			if createdByUs {
+				if rmErr := os.Remove(target); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+					return errors.Join(err, fmt.Errorf("filejournal: rollback unsynced dir %q: %w", target, rmErr))
+				}
+			}
 			return err
+		}
+		if parent := filepath.Dir(target); parent != target {
+			if err := syncDirFunc(parent); err != nil {
+				if createdByUs {
+					if rmErr := os.Remove(target); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+						return errors.Join(err, fmt.Errorf("filejournal: rollback unsynced dir %q: %w", target, rmErr))
+					}
+				}
+				return err
+			}
 		}
 	}
 	return nil

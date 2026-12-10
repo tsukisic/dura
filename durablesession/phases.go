@@ -239,7 +239,7 @@ func (s *Session) generate(ctx context.Context, task *durable.TaskContext) error
 	if err != nil {
 		return err
 	}
-	if aborted, err := s.abortIfCanceled(ctx, task, state); aborted {
+	if aborted, err := s.abortIfCanceled(ctx, task, state); err != nil || aborted {
 		return err
 	}
 	provider := s.pinRecoveredTools(request).provider

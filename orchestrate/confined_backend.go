@@ -214,12 +214,42 @@ func (b *confinedSubagentBackend) WriteFile(ctx context.Context, relPath string,
 	return b.inner.WriteFile(ctx, rel, data)
 }
 
+func (b *confinedSubagentBackend) validateLockedWriteRel(boundRel string) (string, error) {
+	if b.ReadOnly() {
+		return "", errors.New("workspace is read-only")
+	}
+	rel := filepath.Clean(boundRel)
+	if rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("orchestrate: invalid locked write path %q", boundRel)
+	}
+	if isForbiddenSubagentPath(rel) {
+		return "", fmt.Errorf("orchestrate: path %q targets a protected database or journal location", boundRel)
+	}
+	return rel, nil
+}
+
+func (b *confinedSubagentBackend) WriteLockedRel(ctx context.Context, boundRel string, data []byte) error {
+	rel, err := b.validateLockedWriteRel(boundRel)
+	if err != nil {
+		return err
+	}
+	return b.inner.WriteLockedRel(ctx, rel, data)
+}
+
 func (b *confinedSubagentBackend) EditFile(ctx context.Context, relPath string, transform func([]byte) ([]byte, error)) error {
 	rel, err := b.resolveAuthorizedPath(relPath, true)
 	if err != nil {
 		return err
 	}
 	return b.inner.EditFile(ctx, rel, transform)
+}
+
+func (b *confinedSubagentBackend) EditLockedRel(ctx context.Context, boundRel string, transform func([]byte) ([]byte, error)) error {
+	rel, err := b.validateLockedWriteRel(boundRel)
+	if err != nil {
+		return err
+	}
+	return b.inner.EditLockedRel(ctx, rel, transform)
 }
 
 func (b *confinedSubagentBackend) Stat(ctx context.Context, relPath string) (os.FileInfo, error) {

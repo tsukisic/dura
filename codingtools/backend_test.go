@@ -488,3 +488,88 @@ func TestRestrictedHostBackendPreservesExactPermsAndSymlinkBinding(t *testing.T)
 		t.Fatalf("symlink retarget escaped lock binding: a.txt=%q b.txt=%q", string(gotA), string(gotB))
 	}
 }
+
+func TestBackendWriteAndEditRejectInPlaceSymlinkSwapAfterLock(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	for _, op := range []string{"write", "edit"} {
+		t.Run(op, func(t *testing.T) {
+			dir := t.TempDir()
+			b, err := NewRestrictedHostBackend(dir, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tools, err := NewWithBackend(b, []string{op})
+			if err != nil {
+				t.Fatal(err)
+			}
+			tl := tools[0]
+
+			fileA := filepath.Join(dir, "a.txt")
+			fileB := filepath.Join(dir, "b.txt")
+			if err := os.WriteFile(fileA, []byte("hello world\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(fileB, []byte("hello world\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			lockHeld := make(chan struct{})
+			releaseLock := make(chan struct{})
+			holdDone := make(chan error, 1)
+			go func() {
+				holdDone <- mutateFile(context.Background(), fileA, func() error {
+					close(lockHeld)
+					<-releaseLock
+					return nil
+				})
+			}()
+			<-lockHeld
+
+			opDone := make(chan error, 1)
+			go func() {
+				var raw json.RawMessage
+				if op == "write" {
+					raw = json.RawMessage(`{"path":"a.txt","content":"overwritten\n"}`)
+				} else {
+					raw = json.RawMessage(`{"path":"a.txt","oldText":"world","newText":"B"}`)
+				}
+				_, err := tl.Execute(context.Background(), raw, nil)
+				opDone <- err
+			}()
+
+			keyA, err := mutationKey(fileA, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for {
+				mutations.Lock()
+				q := mutations.queues[keyA]
+				queued := q != nil && q.Len() >= 2
+				mutations.Unlock()
+				if queued {
+					break
+				}
+			}
+
+			// Swap a.txt itself into a symlink pointing to b.txt while op waits on a.txt's lock.
+			if err := os.Remove(fileA); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(fileB, fileA); err != nil {
+				t.Fatal(err)
+			}
+			close(releaseLock)
+
+			if err := <-holdDone; err != nil {
+				t.Fatal(err)
+			}
+			if err := <-opDone; err == nil {
+				t.Fatalf("%s unexpectedly succeeded after in-place symlink swap of locked target", op)
+			}
+			gotB, err := os.ReadFile(fileB)
+			if err != nil || string(gotB) != "hello world\n" {
+				t.Fatalf("%s mutated swapped symlink destination b.txt: %q (err=%v)", op, string(gotB), err)
+			}
+		})
+	}
+}

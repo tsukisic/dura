@@ -12,6 +12,7 @@ import (
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/sdk/durabletool"
 )
 
 type whiteboxProvider func(context.Context, agent.Request, func(agent.Block) error) (agent.Reply, error)
@@ -384,4 +385,132 @@ func TestAbortIfCanceledReReadsStatePreservingKeepAndClear(t *testing.T) {
 			t.Fatalf("cleared keep entry resurrected after abort settlement: queue=%+v err=%v", q, err)
 		}
 	})
+}
+
+func TestAbortIfCanceledPropagatesPreSettlementError(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	entered := make(chan struct{})
+	var providerCalls atomic.Int32
+	sentinelErr := errors.New("pre-settlement abort commit failed")
+	s, err := OpenWithOptions(ctx, filepath.Join(t.TempDir(), "abort-err.sqlite"), sdk.Config{
+		Model: "fixture",
+		Provider: whiteboxProvider(func(callCtx context.Context, _ agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
+			if providerCalls.Add(1) == 1 {
+				close(entered)
+				<-callCtx.Done()
+				return agent.Reply{}, callCtx.Err()
+			}
+			return agent.Reply{Content: []agent.Block{{Type: "text", Text: "must-not-run"}}, StopReason: "stop"}, nil
+		}),
+	}, Options{
+		TestHook: func(event string) error {
+			if event == "abort_if_canceled_before_commit" {
+				return sentinelErr
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	done := make(chan error, 1)
+	go func() { done <- s.Prompt(ctx, "abort me") }()
+	<-entered
+	s.Abort()
+	err = <-done
+	if err == nil || !strings.Contains(err.Error(), sentinelErr.Error()) {
+		t.Fatalf("expected pre-settlement error %q to propagate, got %v", sentinelErr, err)
+	}
+	if calls := providerCalls.Load(); calls != 1 {
+		t.Fatalf("provider called %d times after abortIfCanceled error, want 1", calls)
+	}
+}
+
+func TestUnsettledExternalCancelReasonNotSwallowedAfterParkedAbort(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	for _, mode := range []string{"prompt", "resume_with_keep", "prompt_with_key"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+
+			var providerCalls atomic.Int32
+			model := whiteboxProvider(func(_ context.Context, _ agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
+				if providerCalls.Add(1) == 1 {
+					return agent.Reply{
+						Content: []agent.Block{{
+							Type:      "tool_call",
+							ID:        "c1",
+							Name:      "park",
+							Arguments: []byte(`{}`),
+						}},
+						StopReason: "tool_use",
+					}, nil
+				}
+				return agent.Reply{Content: []agent.Block{{Type: "text", Text: "must-not-run"}}, StopReason: "stop"}, nil
+			})
+			tool := durabletool.ToolRegistration{
+				Definition: agent.ToolSpec{Name: "park"},
+				Run: func(_ context.Context, _ durabletool.ToolInvocation) (durabletool.ToolExecution, error) {
+					return durabletool.ToolExecution{Park: &durabletool.ToolPark{Signals: []string{"go"}}}, nil
+				},
+			}
+			s, err := Open(ctx, filepath.Join(t.TempDir(), "unsettled-cancel.sqlite"), sdk.Config{
+				Provider: model,
+				Model:    "fixture",
+				Tools:    []agent.Tool{tool},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = s.Close() }()
+
+			if err := s.Prompt(ctx, "park me"); !errors.Is(err, durabletool.ErrSessionParked) {
+				t.Fatalf("expected ErrSessionParked, got %v", err)
+			}
+			genID := s.pending
+			if genID == 0 {
+				t.Fatal("expected non-zero parked generation ID")
+			}
+
+			// External Cancel writes CancelReason="stop requested" while Error is still "".
+			if err := s.rt.Cancel(ctx, genID, "stop requested"); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "resume_with_keep" {
+				if err := s.FollowUpKeep(agent.Message{
+					Role:    "user",
+					Content: []agent.Block{{Type: "text", Text: "keep-after-custom-cancel"}},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Subsequent parked Abort sets state.Aborted=true while durable retains the first CancelReason.
+			s.Abort()
+
+			var callErr error
+			switch mode {
+			case "prompt":
+				callErr = s.Prompt(ctx, "should not run")
+			case "resume_with_keep":
+				callErr = s.Resume(ctx)
+			case "prompt_with_key":
+				_, callErr = s.PromptWithKey(ctx, "new-turn-key", "should not run")
+				if !errors.Is(callErr, sdk.ErrBusy) {
+					t.Fatalf("prompt_with_key error = %v, want sdk.ErrBusy (must not swallow custom cancel)", callErr)
+				}
+				callErr = s.Resume(ctx)
+			}
+			if callErr == nil || !strings.Contains(callErr.Error(), "stop requested") {
+				t.Fatalf("%s error = %v, want custom cancel reason %q", mode, callErr, "stop requested")
+			}
+			if calls := providerCalls.Load(); calls != 1 {
+				t.Fatalf("%s invoked provider %d times after custom cancel, want 1", mode, calls)
+			}
+		})
+	}
 }

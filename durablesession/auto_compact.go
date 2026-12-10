@@ -47,7 +47,7 @@ func (s *Session) afterModelCompaction(ctx context.Context, task *durable.TaskCo
 	if err != nil {
 		return err
 	}
-	if aborted, err := s.abortIfCanceled(ctx, task, state); aborted {
+	if aborted, err := s.abortIfCanceled(ctx, task, state); err != nil || aborted {
 		return err
 	}
 	wait, err := decodeCompactionWaitCheckpoint(task.Task())

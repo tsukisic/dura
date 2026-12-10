@@ -557,10 +557,11 @@ type Tx struct {
 	group       *commitGroup
 }
 
-// AfterCommit registers fn to run on the commit writer in exact SQLite commit
-// order once this transaction commits. Callbacks are discarded if the
-// transaction returns an error or rolls back, and must not perform blocking
-// runtime calls.
+// AfterCommit registers fn to run in exact SQLite commit order once this
+// transaction commits (on the commit writer during normal group publication, or
+// synchronously on a conflicting transaction's goroutine when a commit group
+// splits). Callbacks are discarded if the transaction returns an error or rolls
+// back, and must not perform blocking runtime calls.
 func (tx *Tx) AfterCommit(fn func()) {
 	if fn == nil || tx.ended {
 		return

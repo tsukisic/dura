@@ -567,6 +567,20 @@ func (s *Session) begin(ctx context.Context, requiresIdle bool) (*operation, dur
 	return op, s.pending, nil
 }
 
+func isSessionAbortCancel(state persistedState, task durable.Task) bool {
+	if !state.Aborted {
+		return false
+	}
+	if task.CancelReason != "" && task.CancelReason != context.Canceled.Error() {
+		return false
+	}
+	return task.Error == "" || task.Error == context.Canceled.Error()
+}
+
+func isPlainCanceledErr(err error) bool {
+	return errors.Is(err, context.Canceled) && err.Error() == context.Canceled.Error()
+}
+
 func (s *Session) run(ctx context.Context, input *agent.Message) (err error) {
 	op, pending, err := s.begin(ctx, false)
 	if err != nil {
@@ -593,7 +607,7 @@ func (s *Session) run(ctx context.Context, input *agent.Message) (err error) {
 			if stateErr != nil {
 				return stateErr
 			}
-			preAborted := preState.Aborted && (task.Error == "" || task.Error == context.Canceled.Error())
+			preAborted := isSessionAbortCancel(preState, task)
 			end.Type = agent.EventAgentEnd
 			s.emit(agent.Event{Type: agent.EventAgentStart})
 			driveErr := s.drive(op, pending)
@@ -601,7 +615,7 @@ func (s *Session) run(ctx context.Context, input *agent.Message) (err error) {
 				s.mu.Lock()
 				abortedDuringRun := op.aborted
 				s.mu.Unlock()
-				if !preAborted || abortedDuringRun || op.life.Err() != nil || !errors.Is(driveErr, context.Canceled) {
+				if !preAborted || abortedDuringRun || op.life.Err() != nil || !isPlainCanceledErr(driveErr) {
 					return driveErr
 				}
 				// A parked generation that was already canceled before this call is now

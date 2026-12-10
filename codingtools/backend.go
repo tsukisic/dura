@@ -452,7 +452,39 @@ func (b *RestrictedHostBackend) openWriteParentRoot(ctx context.Context, relPath
 	if err != nil {
 		return nil, "", err
 	}
-	if rel == "." {
+	return openParentRootNoFollow(root, rel, createParents)
+}
+
+func (b *RestrictedHostBackend) openLockedParentRoot(ctx context.Context, boundRel string, createParents bool) (*os.Root, string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+	if b.readOnly {
+		return nil, "", errors.New("workspace is read-only")
+	}
+	rel := filepath.Clean(boundRel)
+	if rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return nil, "", fmt.Errorf("invalid locked relative write path: %q", boundRel)
+	}
+	expectedAbs := filepath.Join(b.root, rel)
+	if b.policy != nil {
+		canonAbs, err := b.policy.ResolveAuthorizedTarget(expectedAbs, true)
+		if err != nil {
+			return nil, "", err
+		}
+		if filepath.Clean(canonAbs) != expectedAbs {
+			return nil, "", fmt.Errorf("locked write target %q changed before open", boundRel)
+		}
+	}
+	root, err := os.OpenRoot(b.root)
+	if err != nil {
+		return nil, "", err
+	}
+	return openParentRootNoFollow(root, rel, createParents)
+}
+
+func openParentRootNoFollow(root *os.Root, rel string, createParents bool) (*os.Root, string, error) {
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 		_ = root.Close()
 		return nil, "", errors.New("cannot write to workspace root directory")
 	}
@@ -541,23 +573,17 @@ func atomicWriteInParentRoot(parentRoot *os.Root, baseName string, data []byte, 
 	return syncRootDir(parentRoot)
 }
 
-func (b *RestrictedHostBackend) WriteFile(ctx context.Context, relPath string, data []byte) error {
-	parentRoot, baseName, err := b.openWriteParentRoot(ctx, relPath, true)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = parentRoot.Close() }()
-
+func writeFileInParentRoot(parentRoot *os.Root, baseName, displayPath string, data []byte) error {
 	var (
 		perm    fs.FileMode
 		hasPerm bool
 	)
 	if info, statErr := parentRoot.Lstat(baseName); statErr == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("refusing to overwrite symlink target: %s", relPath)
+			return fmt.Errorf("refusing to overwrite symlink target: %s", displayPath)
 		}
 		if info.IsDir() {
-			return fmt.Errorf("cannot overwrite directory: %s", relPath)
+			return fmt.Errorf("cannot overwrite directory: %s", displayPath)
 		}
 		perm = info.Mode().Perm()
 		hasPerm = true
@@ -567,16 +593,7 @@ func (b *RestrictedHostBackend) WriteFile(ctx context.Context, relPath string, d
 	return atomicWriteInParentRoot(parentRoot, baseName, data, perm, hasPerm)
 }
 
-// EditFile reads, transforms, and atomically replaces a single file under one
-// pinned parent directory handle so authorization, read, temp write, rename,
-// and directory fsync are all bound to the same target inode.
-func (b *RestrictedHostBackend) EditFile(ctx context.Context, relPath string, transform func([]byte) ([]byte, error)) error {
-	parentRoot, baseName, err := b.openWriteParentRoot(ctx, relPath, false)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = parentRoot.Close() }()
-
+func editFileInParentRoot(ctx context.Context, parentRoot *os.Root, baseName, displayPath string, transform func([]byte) ([]byte, error)) error {
 	f, err := openFileNoFollow(parentRoot, baseName)
 	if err != nil {
 		return err
@@ -588,7 +605,7 @@ func (b *RestrictedHostBackend) EditFile(ctx context.Context, relPath string, tr
 	}
 	if info.IsDir() {
 		_ = f.Close()
-		return fmt.Errorf("cannot edit directory: %s", relPath)
+		return fmt.Errorf("cannot edit directory: %s", displayPath)
 	}
 	rawContent, readErr := io.ReadAll(f)
 	closeErr := f.Close()
@@ -606,6 +623,53 @@ func (b *RestrictedHostBackend) EditFile(ctx context.Context, relPath string, tr
 		return err
 	}
 	return atomicWriteInParentRoot(parentRoot, baseName, updated, info.Mode().Perm(), true)
+}
+
+func (b *RestrictedHostBackend) WriteFile(ctx context.Context, relPath string, data []byte) error {
+	parentRoot, baseName, err := b.openWriteParentRoot(ctx, relPath, true)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = parentRoot.Close() }()
+	return writeFileInParentRoot(parentRoot, baseName, relPath, data)
+}
+
+// WriteLockedRel writes data to a pre-resolved, symlink-free canonical relative
+// path under b.root without re-resolving symlinks, enforcing O_NOFOLLOW across
+// every parent component and the target entry so the locked mutation key and
+// opened parent directory handle cannot diverge.
+func (b *RestrictedHostBackend) WriteLockedRel(ctx context.Context, boundRel string, data []byte) error {
+	parentRoot, baseName, err := b.openLockedParentRoot(ctx, boundRel, true)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = parentRoot.Close() }()
+	return writeFileInParentRoot(parentRoot, baseName, boundRel, data)
+}
+
+// EditFile reads, transforms, and atomically replaces a single file under one
+// pinned parent directory handle so authorization, read, temp write, rename,
+// and directory fsync are all bound to the same target inode.
+func (b *RestrictedHostBackend) EditFile(ctx context.Context, relPath string, transform func([]byte) ([]byte, error)) error {
+	parentRoot, baseName, err := b.openWriteParentRoot(ctx, relPath, false)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = parentRoot.Close() }()
+	return editFileInParentRoot(ctx, parentRoot, baseName, relPath, transform)
+}
+
+// EditLockedRel reads, transforms, and atomically replaces a pre-resolved,
+// symlink-free canonical relative path under b.root without re-resolving
+// symlinks, binding read, temp write, rename, and syncDir directly to the
+// locked mutation target via O_NOFOLLOW traversal from b.root.
+func (b *RestrictedHostBackend) EditLockedRel(ctx context.Context, boundRel string, transform func([]byte) ([]byte, error)) error {
+	parentRoot, baseName, err := b.openLockedParentRoot(ctx, boundRel, false)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = parentRoot.Close() }()
+	return editFileInParentRoot(ctx, parentRoot, baseName, boundRel, transform)
 }
 
 func (b *RestrictedHostBackend) Stat(ctx context.Context, relPath string) (os.FileInfo, error) {
@@ -801,6 +865,14 @@ type atomicFileEditor interface {
 	EditFile(ctx context.Context, relPath string, transform func([]byte) ([]byte, error)) error
 }
 
+type lockedRelWriter interface {
+	WriteLockedRel(ctx context.Context, boundRel string, data []byte) error
+}
+
+type lockedRelEditor interface {
+	EditLockedRel(ctx context.Context, boundRel string, transform func([]byte) ([]byte, error)) error
+}
+
 func resolveBackendWriteTarget(b Backend, rawPath string) (lockTarget string, boundPath string, err error) {
 	if resolver, ok := b.(authorizedWriteTargetResolver); ok {
 		target, err := resolver.ResolveAuthorizedWriteTarget(rawPath)
@@ -844,6 +916,9 @@ func backendWrite(ctx context.Context, b Backend, raw json.RawMessage) ([]agent.
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if lw, ok := b.(lockedRelWriter); ok {
+			return lw.WriteLockedRel(ctx, boundPath, []byte(content))
+		}
 		if err := verifyLockedWriteTarget(b, boundPath, target); err != nil {
 			return err
 		}
@@ -867,6 +942,19 @@ func backendEdit(ctx context.Context, b Backend, raw json.RawMessage) ([]agent.B
 	if err := mutateFile(ctx, target, func() error {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if le, ok := b.(lockedRelEditor); ok {
+			if err := le.EditLockedRel(ctx, boundPath, func(rawContent []byte) ([]byte, error) {
+				final, d, err := applyFileEdits(rawContent, path, edits)
+				if err != nil {
+					return nil, err
+				}
+				diff = d
+				return []byte(final), nil
+			}); err != nil {
+				return fmt.Errorf("could not edit file: %s: %w", path, err)
+			}
+			return nil
 		}
 		if err := verifyLockedWriteTarget(b, boundPath, target); err != nil {
 			return err

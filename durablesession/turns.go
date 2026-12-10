@@ -136,15 +136,14 @@ func (s *Session) promptKeyedMessage(ctx context.Context, turnKey string, messag
 				return TurnOutcome{}, nil, stateErr
 			}
 			_, sameKey := preState.Turns[turnKey]
-			preAborted := preState.Aborted && (preTask.Error == "" || preTask.Error == context.Canceled.Error())
-			if !sameKey && preAborted {
+			if !sameKey && isSessionAbortCancel(preState, preTask) {
 				settledEnd := agent.Event{Type: agent.EventAgentEnd}
 				s.emit(agent.Event{Type: agent.EventAgentStart})
 				settleErr := s.drive(op, pending)
 				s.mu.Lock()
 				abortedDuringRun := op.aborted
 				s.mu.Unlock()
-				if settleErr != nil && (abortedDuringRun || op.life.Err() != nil || !errors.Is(settleErr, context.Canceled)) {
+				if settleErr != nil && (abortedDuringRun || op.life.Err() != nil || !isPlainCanceledErr(settleErr)) {
 					end = settledEnd
 					return TurnOutcome{}, settleErr, settleErr
 				}

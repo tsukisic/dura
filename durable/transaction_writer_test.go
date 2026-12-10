@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -298,5 +299,69 @@ func TestTxAfterCommitDiscardedOnRollbackAndOrderedOnCommit(t *testing.T) {
 	}
 	if len(order) != 2 || order[0] != "first" || order[1] != "second" {
 		t.Fatalf("AfterCommit order = %v, want [first second]", order)
+	}
+}
+
+func TestTxAfterCommitRunsBeforeConflictingSplitTx(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	r, err := OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close() }()
+
+	def := DocumentDefinition{Key: "live", Version: 1, History: HistorySnapshot}
+	if err := r.Transaction(ctx, func(tx *Tx) error { return tx.PutDocument(def, "v0") }); err != nil {
+		t.Fatal(err)
+	}
+
+	var epoch atomic.Int32
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	done := make(chan error, 2)
+
+	// Job 1 writes "live" and registers an AfterCommit epoch bump.
+	go func() {
+		done <- r.Transaction(ctx, func(tx *Tx) error {
+			if err := tx.PutDocument(def, "v1"); err != nil {
+				return err
+			}
+			tx.AfterCommit(func() { epoch.Add(1) })
+			close(firstEntered)
+			<-releaseFirst
+			return nil
+		})
+	}()
+	<-firstEntered
+
+	// Job 2 enters the same commit group and reads "live", forcing commitGroup.split.
+	// Job 1's AfterCommit must run synchronously before Job 2's Document read returns.
+	var seenEpoch int32
+	go func() {
+		done <- r.Transaction(ctx, func(tx *Tx) error {
+			doc, err := tx.Document(def)
+			if err != nil {
+				return err
+			}
+			if string(doc.Value) != `"v1"` {
+				return errors.New("split tx did not observe Job 1's committed document")
+			}
+			seenEpoch = epoch.Load()
+			return nil
+		})
+	}()
+
+	waitCommitRequests(t, ctx, r, 1)
+	close(releaseFirst)
+	for range 2 {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if seenEpoch != 1 {
+		t.Fatalf("conflicting split tx saw epoch = %d before reading live doc, want 1", seenEpoch)
 	}
 }

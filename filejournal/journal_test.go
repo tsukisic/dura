@@ -668,3 +668,74 @@ func TestFileJournalMultiLevelOpenAndZeroModeRestore(t *testing.T) {
 		t.Fatalf("restored legacy mode = %o, want 0644 (err=%v)", info.Mode().Perm(), err)
 	}
 }
+
+func TestFileJournalOpenRetryAfterSyncDirFailurePersistsAncestors(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	cwd := t.TempDir()
+	base := t.TempDir()
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateDir := filepath.Join(realBase, "a", "b", "state")
+
+	origSync := syncDirFunc
+	defer func() { syncDirFunc = origSync }()
+
+	// Case 1: first syncDir on the pre-existing ancestor fails during multi-level Open.
+	failedOnce := false
+	synced := map[string]int{}
+	syncDirFunc = func(dir string) error {
+		clean := filepath.Clean(dir)
+		if !failedOnce && clean == filepath.Clean(realBase) {
+			failedOnce = true
+			return errors.New("injected ancestor sync failure")
+		}
+		if err := origSync(dir); err != nil {
+			return err
+		}
+		synced[clean]++
+		return nil
+	}
+
+	if _, err := Open(cwd, stateDir); err == nil || !strings.Contains(err.Error(), "injected ancestor sync failure") {
+		t.Fatalf("first Open = %v, want injected ancestor sync failure", err)
+	}
+	if _, err := os.Stat(filepath.Join(realBase, "a")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unsynced dir 'a' should have been rolled back on sync failure, stat err = %v", err)
+	}
+
+	// Retry must succeed and sync the entire directory chain including realBase -> a -> b -> state -> file-journal.
+	clear(synced)
+	j, err := Open(cwd, stateDir)
+	if err != nil {
+		t.Fatalf("retry Open failed: %v", err)
+	}
+	for _, want := range []string{
+		realBase,
+		filepath.Join(realBase, "a"),
+		filepath.Join(realBase, "a", "b"),
+		stateDir,
+		filepath.Join(stateDir, "file-journal"),
+	} {
+		if synced[filepath.Clean(want)] == 0 {
+			t.Fatalf("retry Open missed syncDir on %q; synced=%v", want, synced)
+		}
+	}
+
+	// Case 2: directories already exist on disk (e.g. crash between Mkdir and syncDir);
+	// Open must still sync entriesDir, stateDir, and parent(stateDir).
+	clear(synced)
+	if _, err := Open(cwd, j.StateDir()); err != nil {
+		t.Fatalf("re-Open existing stateDir failed: %v", err)
+	}
+	for _, want := range []string{
+		filepath.Join(realBase, "a", "b"),
+		stateDir,
+		filepath.Join(stateDir, "file-journal"),
+	} {
+		if synced[filepath.Clean(want)] == 0 {
+			t.Fatalf("re-Open missed unconditional syncDir on %q; synced=%v", want, synced)
+		}
+	}
+}

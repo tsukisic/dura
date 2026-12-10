@@ -438,7 +438,7 @@ func (s *Session) abortIfCanceled(ctx context.Context, task *durable.TaskContext
 	}
 	if s.testHook != nil {
 		if err := s.testHook("abort_if_canceled_before_commit"); err != nil {
-			return true, err
+			return false, err
 		}
 	}
 	var settled bool
