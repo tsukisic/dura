@@ -570,7 +570,10 @@ func openParentRootNoFollow(root *os.Root, rel string, createParents bool) (*os.
 	return curRoot, baseName, nil
 }
 
-func atomicWriteInParentRoot(parentRoot *os.Root, baseName string, data []byte, perm fs.FileMode, applyChmod bool) (retErr error) {
+func atomicWriteInParentRoot(ctx context.Context, parentRoot *os.Root, baseName string, data []byte, perm fs.FileMode, applyChmod bool) (retErr error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	createPerm := fs.FileMode(0o644)
 	if applyChmod {
 		createPerm = 0o600
@@ -602,6 +605,9 @@ func atomicWriteInParentRoot(parentRoot *os.Root, baseName string, data []byte, 
 	if err := f.Close(); err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := parentRoot.Rename(tmpName, baseName); err != nil {
 		return err
 	}
@@ -609,7 +615,10 @@ func atomicWriteInParentRoot(parentRoot *os.Root, baseName string, data []byte, 
 	return syncRootDir(parentRoot)
 }
 
-func writeFileInParentRoot(parentRoot *os.Root, baseName, displayPath string, data []byte) error {
+func writeFileInParentRoot(ctx context.Context, parentRoot *os.Root, baseName, displayPath string, data []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	var (
 		perm    fs.FileMode
 		hasPerm bool
@@ -626,7 +635,7 @@ func writeFileInParentRoot(parentRoot *os.Root, baseName, displayPath string, da
 	} else if !errors.Is(statErr, os.ErrNotExist) {
 		return statErr
 	}
-	return atomicWriteInParentRoot(parentRoot, baseName, data, perm, hasPerm)
+	return atomicWriteInParentRoot(ctx, parentRoot, baseName, data, perm, hasPerm)
 }
 
 func editFileInParentRoot(ctx context.Context, parentRoot *os.Root, baseName, displayPath string, transform func([]byte) ([]byte, error)) error {
@@ -658,7 +667,7 @@ func editFileInParentRoot(ctx context.Context, parentRoot *os.Root, baseName, di
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return atomicWriteInParentRoot(parentRoot, baseName, updated, info.Mode().Perm(), true)
+	return atomicWriteInParentRoot(ctx, parentRoot, baseName, updated, info.Mode().Perm(), true)
 }
 
 func (b *RestrictedHostBackend) WriteFile(ctx context.Context, relPath string, data []byte) error {
@@ -667,7 +676,7 @@ func (b *RestrictedHostBackend) WriteFile(ctx context.Context, relPath string, d
 		return err
 	}
 	defer func() { _ = parentRoot.Close() }()
-	return writeFileInParentRoot(parentRoot, baseName, relPath, data)
+	return writeFileInParentRoot(ctx, parentRoot, baseName, relPath, data)
 }
 
 // WriteLockedRel writes data to a pre-resolved, symlink-free canonical relative
@@ -680,7 +689,7 @@ func (b *RestrictedHostBackend) WriteLockedRel(ctx context.Context, boundRel str
 		return err
 	}
 	defer func() { _ = parentRoot.Close() }()
-	return writeFileInParentRoot(parentRoot, baseName, boundRel, data)
+	return writeFileInParentRoot(ctx, parentRoot, baseName, boundRel, data)
 }
 
 // EditFile reads, transforms, and atomically replaces a single file under one

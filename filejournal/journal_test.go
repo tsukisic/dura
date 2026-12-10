@@ -485,6 +485,7 @@ func runFaultChild(t *testing.T) {
 }
 
 func TestFileJournalTamperedPreimageFreezesAndPropagatesFreezeError(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	ctx := context.Background()
 	cwd := t.TempDir()
 	stateDir := t.TempDir()
@@ -549,6 +550,7 @@ func TestFileJournalTamperedPreimageFreezesAndPropagatesFreezeError(t *testing.T
 }
 
 func TestFileJournalNonExistentTargetRollbackRemovesFile(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	for _, validated := range []bool{false, true} {
 		t.Run(fmt.Sprintf("validated=%t", validated), func(t *testing.T) {
 			ctx := context.Background()
