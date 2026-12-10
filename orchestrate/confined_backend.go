@@ -167,6 +167,15 @@ func (b *confinedSubagentBackend) validateAbsolutePath(rawPath string) (string, 
 	return filepath.Join(b.inner.Root(), rel), nil
 }
 
+// ResolveAuthorizedWriteTarget resolves rawPath to its canonical authorized
+// absolute write path under the subagent's confined root.
+func (b *confinedSubagentBackend) ResolveAuthorizedWriteTarget(rawPath string) (string, error) {
+	if b.ReadOnly() {
+		return "", errors.New("workspace is read-only")
+	}
+	return b.validateAbsolutePath(rawPath)
+}
+
 func (b *confinedSubagentBackend) Root() string            { return b.inner.Root() }
 func (b *confinedSubagentBackend) ReadOnly() bool          { return b.inner.ReadOnly() }
 func (b *confinedSubagentBackend) ReadableRoots() []string { return b.inner.ReadableRoots() }

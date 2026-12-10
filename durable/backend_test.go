@@ -74,10 +74,6 @@ func TestRuntimeBackendConformance(t *testing.T) {
 			if err != nil || graph.Commit != 0 || len(graph.Tasks) != 0 {
 				t.Fatalf("tasks after rollback: %+v, %v", graph, err)
 			}
-			watch, err := r.WatchDocument(doc, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
 
 			const count = 12
 			var clients sync.WaitGroup
@@ -103,14 +99,6 @@ func TestRuntimeBackendConformance(t *testing.T) {
 			for range count {
 				if err := <-taskErrors; err != nil {
 					t.Fatal(err)
-				}
-			}
-			// The initialization and first increment share one commit, so
-			// revision one is the committed increment, not the staged zero.
-			for want := 1; want <= count; want++ {
-				update, err := watch.Next(ctx)
-				if err != nil || update.Revision != int64(want) || string(update.Value) != strconv.Itoa(want) {
-					t.Fatalf("increment %d: %q, %v", want, update.Value, err)
 				}
 			}
 			latest, err := r.Snapshot(ctx, doc)

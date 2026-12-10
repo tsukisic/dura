@@ -210,9 +210,31 @@ func TestHooksBeforePromptDeduplicatesToolLoopsAndReplaysAfterCrash(t *testing.T
 		t.Fatalf("expected 2 model requests (tool call + final), got %d", len(modelReqs))
 	}
 	wantCard := "ROUTED_CARD:" + promptEvents[0].EventID
-	if !strings.Contains(modelReqs[0].System, wantCard) {
-		t.Fatalf("first model request missing routed topic card %q: %q", wantCard, modelReqs[0].System)
+	if strings.Contains(modelReqs[0].System, wantCard) || strings.Contains(modelReqs[1].System, wantCard) {
+		t.Fatalf("PromptContext must NOT be appended to req.System: req0=%q req1=%q", modelReqs[0].System, modelReqs[1].System)
 	}
+	if modelReqs[0].System != "SYS" || modelReqs[1].System != "SYS" {
+		t.Fatalf("req.System drifted: req0=%q req1=%q", modelReqs[0].System, modelReqs[1].System)
+	}
+	if len(modelReqs[0].Messages) < 1 || modelReqs[0].Messages[0].Role != "user" {
+		t.Fatalf("unexpected req0 messages: %+v", modelReqs[0].Messages)
+	}
+	checkHasPromptContext := func(label string, msg agent.Message, needle string) {
+		t.Helper()
+		for _, blk := range msg.Content {
+			if blk.Type == "text" && strings.Contains(blk.Text, "<prompt_context>") && strings.Contains(blk.Text, needle) {
+				return
+			}
+		}
+		t.Fatalf("%s user message missing <prompt_context> containing %q: %+v", label, needle, msg.Content)
+	}
+	checkHasPromptContext("req0[0]", modelReqs[0].Messages[0], wantCard)
+	// Step 2 (after tool call) MUST inherit the same PromptContext on the anchor user message
+	// and MUST NOT append a bare user message after tool results.
+	if last := modelReqs[1].Messages[len(modelReqs[1].Messages)-1]; last.Role != "tool" {
+		t.Fatalf("expected step 2 last message to be role=tool (no bare user after tool), got %+v", last)
+	}
+	checkHasPromptContext("req1[0]", modelReqs[1].Messages[0], wantCard)
 }
 
 func TestHooksPreToolUseDenyOverwriteFailPoliciesAndFingerprint(t *testing.T) {
@@ -578,5 +600,151 @@ func TestHooksPostToolUseOrderingAndTurnEndStatuses(t *testing.T) {
 	}
 	if turnEnds[1].Status != "failed" || !strings.HasSuffix(turnEnds[1].EventID, ":turn-end:failed") {
 		t.Fatalf("unexpected failed TurnEnd: %+v", turnEnds[1])
+	}
+}
+
+func TestPromptCacheVariantBConstantSystemAnchorAndNoTranscriptPollution(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "prompt-cache-b.sqlite")
+
+	var mu sync.Mutex
+	var reqs []agent.Request
+
+	echoTool := &funcTool{
+		spec:   agent.ToolSpec{Name: "echo", Parameters: json.RawMessage(`{"type":"object"}`)},
+		policy: durable.ReplaySafe,
+		run: func(_ context.Context, _ json.RawMessage) ([]agent.Block, error) {
+			return []agent.Block{{Type: "text", Text: "tool-ok"}}, nil
+		},
+	}
+
+	var callSeq atomic.Int32
+	prov := &scriptedProvider{handler: func(req agent.Request) (agent.Reply, []agent.Block) {
+		mu.Lock()
+		reqs = append(reqs, req)
+		mu.Unlock()
+		switch callSeq.Add(1) {
+		case 1:
+			// Turn 1 step 1 triggers a tool call.
+			return toolReply("call-1", "echo", `{}`)
+		case 2:
+			// Turn 1 step 2 finishes turn 1.
+			return textReply("turn1-done")
+		case 3:
+			// Turn 2 step 1 triggers another tool call.
+			return toolReply("call-2", "echo", `{}`)
+		default:
+			// Turn 2 step 2 finishes turn 2.
+			return textReply("turn2-done")
+		}
+	}}
+
+	hooks := durablesession.HookFuncs{
+		OnSessionStart: func(_ context.Context, _ durablesession.SessionStartEvent) (durablesession.SessionStartResult, error) {
+			return durablesession.SessionStartResult{AdditionalContext: "SESSION_STATIC_CORE"}, nil
+		},
+		OnBeforePrompt: func(_ context.Context, ev durablesession.BeforePromptEvent) (durablesession.BeforePromptResult, error) {
+			return durablesession.BeforePromptResult{AdditionalContext: "DYNAMIC_CTX:" + ev.Prompt}, nil
+		},
+	}
+
+	s, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
+		Provider: prov,
+		Model:    "fixture",
+		System:   "BASE_SYSTEM_PROMPT",
+		Tools:    []agent.Tool{echoTool},
+	}, durablesession.Options{Hooks: hooks})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Prompt(ctx, "first question"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Prompt(ctx, "second question"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(reqs) != 4 {
+		t.Fatalf("expected 4 model requests across 2 tool-using turns, got %d", len(reqs))
+	}
+
+	// 1. req.System SHA-256 MUST be 100% constant across all 4 requests & both turns.
+	baseHash := sha256.Sum256([]byte(reqs[0].System))
+	for i, req := range reqs {
+		if h := sha256.Sum256([]byte(req.System)); h != baseHash {
+			t.Fatalf("req[%d].System hash drifted:\n  got:  %q\n  want: %q", i, req.System, reqs[0].System)
+		}
+		if strings.Contains(req.System, "DYNAMIC_CTX") || strings.Contains(req.System, "<prompt_context>") {
+			t.Fatalf("req[%d].System leaked dynamic PromptContext: %q", i, req.System)
+		}
+		if !strings.Contains(req.System, "BASE_SYSTEM_PROMPT") || !strings.Contains(req.System, "SESSION_STATIC_CORE") {
+			t.Fatalf("req[%d].System missing static base or session context: %q", i, req.System)
+		}
+	}
+
+	hasPromptContextBlock := func(msg agent.Message, needle string) bool {
+		for _, b := range msg.Content {
+			if b.Type == "text" && strings.Contains(b.Text, "<prompt_context>") && strings.Contains(b.Text, needle) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 2. Turn 1 step 1 & step 2 both attach DYNAMIC_CTX:first question onto user[0]; no bare user after tool.
+	if !hasPromptContextBlock(reqs[0].Messages[0], "DYNAMIC_CTX:first question") {
+		t.Fatalf("turn 1 step 1 missing prompt context on user[0]: %+v", reqs[0].Messages[0])
+	}
+	if !hasPromptContextBlock(reqs[1].Messages[0], "DYNAMIC_CTX:first question") {
+		t.Fatalf("turn 1 step 2 failed to inherit prompt context on anchor user[0]: %+v", reqs[1].Messages[0])
+	}
+	if last := reqs[1].Messages[len(reqs[1].Messages)-1]; last.Role != "tool" {
+		t.Fatalf("turn 1 step 2 must end with tool message (no bare user after tool), got %+v", last)
+	}
+
+	// 3. Turn 2 step 1 & step 2 attach DYNAMIC_CTX:second question onto Turn 2's user message,
+	//    and Turn 1's user[0] no longer carries Turn 1's ephemeral prompt context.
+	if hasPromptContextBlock(reqs[2].Messages[0], "DYNAMIC_CTX:") {
+		t.Fatalf("turn 2 leaked ephemeral prompt context into prior turn user[0]: %+v", reqs[2].Messages[0])
+	}
+	turn2UserIdx := -1
+	for i, m := range reqs[2].Messages {
+		if m.Role == "user" && len(m.Content) > 0 && m.Content[0].Text == "second question" {
+			turn2UserIdx = i
+			break
+		}
+	}
+	if turn2UserIdx < 0 {
+		t.Fatalf("could not locate turn 2 user message in req[2]: %+v", reqs[2].Messages)
+	}
+	if !hasPromptContextBlock(reqs[2].Messages[turn2UserIdx], "DYNAMIC_CTX:second question") {
+		t.Fatalf("turn 2 step 1 missing prompt context on anchor user[%d]: %+v", turn2UserIdx, reqs[2].Messages[turn2UserIdx])
+	}
+	if !hasPromptContextBlock(reqs[3].Messages[turn2UserIdx], "DYNAMIC_CTX:second question") {
+		t.Fatalf("turn 2 step 2 failed to inherit prompt context on anchor user[%d]: %+v", turn2UserIdx, reqs[3].Messages[turn2UserIdx])
+	}
+	if last := reqs[3].Messages[len(reqs[3].Messages)-1]; last.Role != "tool" {
+		t.Fatalf("turn 2 step 2 must end with tool message, got %+v", last)
+	}
+
+	// 4. Persisted transcript snapshot MUST NOT contain <prompt_context> or DYNAMIC_CTX.
+	snap, err := durablesession.ReadTranscriptSnapshot(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range snap.Entries {
+		if entry.Message == nil {
+			continue
+		}
+		for _, blk := range entry.Message.Content {
+			if strings.Contains(blk.Text, "<prompt_context>") || strings.Contains(blk.Text, "DYNAMIC_CTX") {
+				t.Fatalf("persisted transcript polluted with prompt context in entry %q: %q", entry.ID, blk.Text)
+			}
+		}
 	}
 }

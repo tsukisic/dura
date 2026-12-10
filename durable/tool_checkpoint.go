@@ -26,7 +26,6 @@ func (t *TaskContext) RecordIntent(ctx context.Context, phase string, value any)
 		if _, err := tx.exec("UPDATE tasks SET phase = ?, checkpoint = ?, restarts = 0 WHERE id = ?", phase, payload, id); err != nil {
 			return err
 		}
-		tx.noteTask(id)
 		return nil
 	})
 }

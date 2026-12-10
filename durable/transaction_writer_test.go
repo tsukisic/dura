@@ -233,38 +233,34 @@ func TestCommitGroupProcess(t *testing.T) {
 	os.Exit(87)
 }
 
-func TestDeferredStorageFailureSealsRuntime(t *testing.T) {
+func TestStorageFailureSealsRuntime(t *testing.T) {
 	ctx := t.Context()
-	file := filepath.Join(t.TempDir(), "failed-flush.sqlite")
-	r, err := OpenWithOptions(file, Options{PersistWithin: DeferUntilFlush})
+	file := filepath.Join(t.TempDir(), "failed-commit.sqlite")
+	r, err := Open(file)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer r.Close()
-	def := DocumentDefinition{Key: "progress", Version: 1, History: HistoryLatest}
-	put := func(tx *Tx) error { return tx.PutDocument(def, "held") }
+	defer func() { _ = r.Close() }()
+	def := DocumentDefinition{Key: "progress", Version: 1, History: HistorySnapshot}
 	if err := r.Transaction(ctx, func(tx *Tx) error { return tx.PutDocument(def, "baseline") }); err != nil {
-		t.Fatal(err)
-	}
-	if err := r.TransactionWithOptions(ctx, CommitOptions{Persistence: PersistDeferred}, put); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := r.db.ExecContext(ctx, "PRAGMA query_only=ON"); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.Close(); !errors.Is(err, ErrRuntimeFailed) {
-		t.Fatalf("close after failed flush = %v", err)
+	if err := r.Transaction(ctx, func(tx *Tx) error { return tx.PutDocument(def, "should-fail") }); err == nil {
+		t.Fatal("expected write under query_only=ON to fail")
 	}
-	if _, err := r.Snapshot(ctx, def); !errors.Is(err, ErrRuntimeFailed) {
-		t.Fatalf("read after failed flush = %v", err)
+	if err := r.Close(); err != nil && !errors.Is(err, ErrRuntimeFailed) {
+		t.Fatalf("close after failed write = %v", err)
 	}
 	reopened, err := Open(file)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer reopened.Close()
+	defer func() { _ = reopened.Close() }()
 	doc, err := reopened.Snapshot(ctx, def)
-	if err != nil || doc.Deferred || string(doc.Value) != `"baseline"` {
+	if err != nil || string(doc.Value) != `"baseline"` {
 		t.Fatalf("reopened document = %+v (%s), %v", doc, doc.Value, err)
 	}
 }

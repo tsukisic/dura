@@ -406,7 +406,7 @@ func (s *Session) executeTool(
 		}
 		return content, err
 	}, func(tx *durable.Tx) error {
-		return setToolProgressStatus(tx, turn.Request.ID, progressIndex, ToolDone)
+		return s.setToolProgressStatus(tx, turn.Request.ID, progressIndex, ToolDone)
 	})
 	if err != nil {
 		return agent.Message{}, meta, err

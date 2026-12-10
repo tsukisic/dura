@@ -412,8 +412,18 @@ func runSixMemoryHookScenarios(t *testing.T, binPath, dataEnvKey, memEnvKey, dbF
 		if len(modelReqs) != 2 {
 			t.Fatalf("expected 2 model calls (initial + post-tool), got %d", len(modelReqs))
 		}
-		if !strings.Contains(modelReqs[0].System, "E2E_TOPIC_CARD_ALPHA") {
-			t.Fatalf("first actual model request missing cached topic card: %q", modelReqs[0].System)
+		if strings.Contains(modelReqs[0].System, "E2E_TOPIC_CARD_ALPHA") {
+			t.Fatalf("topic card must not be injected into req.System: %q", modelReqs[0].System)
+		}
+		foundCard := false
+		for _, blk := range modelReqs[0].Messages[0].Content {
+			if blk.Type == "text" && strings.Contains(blk.Text, "<prompt_context>") && strings.Contains(blk.Text, "E2E_TOPIC_CARD_ALPHA") {
+				foundCard = true
+				break
+			}
+		}
+		if !foundCard {
+			t.Fatalf("first actual model request missing cached topic card in anchor user message: %+v", modelReqs[0].Messages[0].Content)
 		}
 		t.Logf("Scenario 2 PASS: BeforePrompt replayed same event_id=%s, returned cached topic card, tool loop did not re-trigger BeforePrompt", beforePromptEvents[0].EventID)
 	})

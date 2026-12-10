@@ -7,6 +7,24 @@ import (
 	"os"
 )
 
+func syncDir(dir string) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	_ = f.Sync()
+	return f.Close()
+}
+
+func syncRootDir(root *os.Root) error {
+	f, err := root.Open(".")
+	if err != nil {
+		return err
+	}
+	_ = f.Sync()
+	return f.Close()
+}
+
 func openChildRootNoFollow(parent *os.Root, seg string) (*os.Root, error) {
 	info, err := parent.Lstat(seg)
 	if err != nil {

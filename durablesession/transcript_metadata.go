@@ -9,7 +9,11 @@ import (
 	"github.com/tsukisic/dura/transcript"
 )
 
-var transcriptMetadataDocument = durable.DocumentDefinition{Key: "dura.conversation.metadata", Version: 1}
+var transcriptMetadataDocument = durable.DocumentDefinition{
+	Key:     "dura.conversation.metadata",
+	Version: 1,
+	History: durable.HistorySnapshot,
+}
 
 // ReadTranscriptMetadata reads saved SQLite identity without opening the scheduler.
 func ReadTranscriptMetadata(ctx context.Context, path string) (metadata transcript.TranscriptMetadata, err error) {

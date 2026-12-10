@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -480,4 +482,110 @@ func runFaultChild(t *testing.T) {
 		}
 	}
 	_ = rt.RunUntilIdle(ctx)
+}
+
+func TestFileJournalTamperedPreimageFreezesAndPropagatesFreezeError(t *testing.T) {
+	ctx := context.Background()
+	cwd := t.TempDir()
+	stateDir := t.TempDir()
+	target := filepath.Join(cwd, "data.txt")
+	if err := os.WriteFile(target, []byte("original-data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	j, err := Open(cwd, stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapID, err := j.PrepareFile(ctx, "data.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Tamper with preimage bytes on disk.
+	preimagePath := filepath.Join(j.StateDir(), "file-journal", snapID, "preimage")
+	if err := os.WriteFile(preimagePath, []byte("tampered-data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	err = j.RestoreFile(ctx, snapID)
+	if !errors.Is(err, ErrJournalFrozen) {
+		t.Fatalf("tampered RestoreFile err = %v, want ErrJournalFrozen", err)
+	}
+	if !j.IsFrozen() {
+		t.Fatal("journal should be frozen after preimage tamper")
+	}
+	if _, err := j.PrepareFile(ctx, "data.txt"); !errors.Is(err, ErrJournalFrozen) {
+		t.Fatalf("PrepareFile after freeze = %v, want ErrJournalFrozen", err)
+	}
+
+	// Also verify Freeze write failure is joined into the returned recovery error (never swallowed).
+	if os.Geteuid() != 0 {
+		roState := t.TempDir()
+		j2, err := Open(cwd, roState)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap2, err := j2.PrepareFile(ctx, "data.txt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(j2.StateDir(), "file-journal", snap2, "preimage"), []byte("corrupt"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(j2.StateDir(), 0o500); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Chmod(j2.StateDir(), 0o700) }()
+
+		restoreErr := j2.RestoreFile(ctx, snap2)
+		if !errors.Is(restoreErr, ErrJournalFrozen) {
+			t.Fatalf("expected ErrJournalFrozen, got %v", restoreErr)
+		}
+		if !strings.Contains(restoreErr.Error(), "persist freeze marker") {
+			t.Fatalf("expected Freeze write error joined into RestoreFile error, got %v", restoreErr)
+		}
+	}
+}
+
+func TestFileJournalNonExistentTargetRollbackRemovesFile(t *testing.T) {
+	for _, validated := range []bool{false, true} {
+		t.Run(fmt.Sprintf("validated=%t", validated), func(t *testing.T) {
+			ctx := context.Background()
+			cwd := t.TempDir()
+			stateDir := t.TempDir()
+
+			j, err := Open(cwd, stateDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if validated {
+				b, err := codingtools.NewRestrictedHostBackend(cwd, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				j.SetTargetValidator(b.ResolveAuthorizedWriteTarget)
+			}
+
+			snapID, err := j.PrepareFile(ctx, "sub/new-file.txt")
+			if err != nil {
+				t.Fatalf("PrepareFile for non-existent target: %v", err)
+			}
+			// Simulate partial creation of the new file.
+			created := filepath.Join(cwd, "sub", "new-file.txt")
+			if err := os.MkdirAll(filepath.Dir(created), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(created, []byte("partial"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := j.RestoreFileForIntent(ctx, snapID, "sub/new-file.txt"); err != nil {
+				t.Fatalf("RestoreFileForIntent (!meta.Existed): %v", err)
+			}
+			if _, err := os.Stat(created); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected newly created file to be removed on rollback, stat err = %v", err)
+			}
+		})
+	}
 }

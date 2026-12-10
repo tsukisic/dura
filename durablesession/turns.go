@@ -182,6 +182,10 @@ func (s *Session) promptKeyedMessage(ctx context.Context, turnKey string, messag
 				}
 				updated := state.Turns[turnKey]
 				if state.Active == rec.GenerationID {
+					if task.Status == durable.Canceled || state.Aborted {
+						state.Steer = pruneAbortedQueue(state.Steer)
+						state.FollowUp = pruneAbortedQueue(state.FollowUp)
+					}
 					state = state.idle()
 				}
 				if err := tx.PutDocument(stateDocument, state); err != nil {
@@ -424,6 +428,10 @@ func (s *Session) RetryFailedTurn(ctx context.Context, baseTurnKey, nextAttemptK
 				}
 				updated := state.Turns[nextAttemptKey]
 				if state.Active == nextRec.GenerationID {
+					if task.Status == durable.Canceled || state.Aborted {
+						state.Steer = pruneAbortedQueue(state.Steer)
+						state.FollowUp = pruneAbortedQueue(state.FollowUp)
+					}
 					state = state.idle()
 				}
 				if err := tx.PutDocument(stateDocument, state); err != nil {

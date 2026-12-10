@@ -3,9 +3,11 @@ package codingtools
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -237,5 +239,127 @@ func TestLocalAndBackendDifferentialSemantics(t *testing.T) {
 	gotBackend, _ := os.ReadFile(filepath.Join(dir, "backend.txt"))
 	if string(gotLocal) != "\ufeffalpha\r\nBETA\r\n" || string(gotBackend) != string(gotLocal) {
 		t.Fatalf("BOM/CRLF edit mismatch: local=%q backend=%q", string(gotLocal), string(gotBackend))
+	}
+}
+
+func TestConcurrentBackendEditSerializedNoLostUpdates(t *testing.T) {
+	dir := t.TempDir()
+	const workers = 16
+	var initial strings.Builder
+	for i := range workers {
+		fmt.Fprintf(&initial, "line-%02d=old\n", i)
+	}
+	target := filepath.Join(dir, "shared.txt")
+	if err := os.WriteFile(target, []byte(initial.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	b, err := NewRestrictedHostBackend(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tools, err := NewWithBackend(b, []string{"edit"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	editTool := tools[0]
+
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			args, _ := json.Marshal(map[string]any{
+				"path": "shared.txt",
+				"edits": []map[string]string{{
+					"oldText": fmt.Sprintf("line-%02d=old", idx),
+					"newText": fmt.Sprintf("line-%02d=new", idx),
+				}},
+			})
+			_, execErr := editTool.Execute(context.Background(), args, nil)
+			errs <- execErr
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent backendEdit failed: %v", err)
+		}
+	}
+
+	gotBytes, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(gotBytes)
+	for i := range workers {
+		want := fmt.Sprintf("line-%02d=new", i)
+		if !strings.Contains(got, want) {
+			t.Fatalf("lost concurrent edit %q in final content:\n%s", want, got)
+		}
+	}
+}
+
+func TestRestrictedHostBackendAtomicWriteAndPreview(t *testing.T) {
+	dir := t.TempDir()
+	b, err := NewRestrictedHostBackend(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Preserve existing permissions on atomic overwrite and create nested parent dirs.
+	if err := b.WriteFile(context.Background(), "nested/sub/script.sh", []byte("#!/bin/sh\necho v1\n")); err != nil {
+		t.Fatalf("initial WriteFile: %v", err)
+	}
+	scriptPath := filepath.Join(dir, "nested", "sub", "script.sh")
+	if err := os.Chmod(scriptPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.WriteFile(context.Background(), "nested/sub/script.sh", []byte("#!/bin/sh\necho v2\n")); err != nil {
+		t.Fatalf("overwrite WriteFile: %v", err)
+	}
+	info, err := os.Stat(scriptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o755 {
+		t.Fatalf("overwritten mode = %o, want 0755", info.Mode().Perm())
+	}
+	data, err := os.ReadFile(scriptPath)
+	if err != nil || string(data) != "#!/bin/sh\necho v2\n" {
+		t.Fatalf("overwritten content = %q, %v", string(data), err)
+	}
+	entries, err := os.ReadDir(filepath.Dir(scriptPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".dura-write-") {
+			t.Fatalf("leftover temp file %q after atomic write", e.Name())
+		}
+	}
+
+	// Verify backendWrite emits the same ToolPreview (Content/Notice) as local writeTool.
+	tools, err := NewWithBackend(b, []string{"write"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var longContent strings.Builder
+	for i := range maxLines + 20 {
+		fmt.Fprintf(&longContent, "row-%d\n", i)
+	}
+	args, _ := json.Marshal(map[string]string{"path": "preview.txt", "content": longContent.String()})
+	blocks, err := tools[0].Execute(context.Background(), args, nil)
+	if err != nil {
+		t.Fatalf("backendWrite: %v", err)
+	}
+	preview, ok := DecodeToolPreview(blocks[0].ToolPreview, "write")
+	if !ok {
+		t.Fatalf("backendWrite missing ToolPreview in blocks: %+v", blocks)
+	}
+	if preview.Name != "write" || preview.Path != "preview.txt" || preview.Content == "" || !strings.Contains(preview.Notice, "Showing first") {
+		t.Fatalf("unexpected backendWrite preview: %+v", preview)
 	}
 }

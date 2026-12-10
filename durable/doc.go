@@ -64,19 +64,11 @@
 // Queued callbacks on disjoint document keys can share a SQLite commit, and
 // Go readers observe the batch atomically.
 //
-// TransactionWithOptions and TaskContext.CommitWithOptions accept
-// CommitOptions. PersistDeferred allows existing root documents with HistoryLatest
-// or HistorySnapshot to publish live progress before it reaches storage.
-// Snapshot and WatchDocument expose this state with Document.Deferred.
-// A transaction that reads a held value and writes a durable result stores both
-// together. The earliest deadline and Close also store held values.
-//
 // Runtime.TaskGraph(ctx) gives a detached snapshot of live tasks.
 // WatchTaskGraph follows its latest state, and intermediate graph states may
 // coalesce if the consumer is behind.
 //
-// Snapshot reads the current document revision and WatchDocument follows a
-// document incarnation from a revision cursor. A read migration stays in memory.
+// Snapshot reads the current document revision. A read migration stays in memory.
 // Access through Tx.Document writes a migration at commit. Tx.GetOrCreateDocument
 // initializes a missing document in the same transaction.
 package durable

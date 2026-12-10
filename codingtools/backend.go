@@ -2,12 +2,14 @@ package codingtools
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -446,7 +448,7 @@ func (b *RestrictedHostBackend) WriteFile(ctx context.Context, relPath string, d
 	if b.readOnly {
 		return errors.New("workspace is read-only")
 	}
-	root, _, rel, err := b.openConfinedAuth(ctx, relPath, true)
+	root, matchedRoot, rel, err := b.openConfinedAuth(ctx, relPath, true)
 	if err != nil {
 		return err
 	}
@@ -454,18 +456,81 @@ func (b *RestrictedHostBackend) WriteFile(ctx context.Context, relPath string, d
 	if rel == "." {
 		return errors.New("cannot write to workspace root directory")
 	}
-	if dir := filepath.Dir(rel); dir != "." {
+	dir := filepath.Dir(rel)
+	var createdDirs []string
+	if dir != "." {
+		// Record which parent directories do not exist yet so we can sync their
+		// containing directories after MkdirAll creates them.
+		cur := dir
+		for cur != "." && cur != string(filepath.Separator) {
+			if _, statErr := root.Stat(cur); errors.Is(statErr, os.ErrNotExist) {
+				createdDirs = append(createdDirs, cur)
+				cur = filepath.Dir(cur)
+				continue
+			}
+			break
+		}
 		if err := root.MkdirAll(dir, 0o755); err != nil {
 			return err
 		}
 	}
-	f, err := root.OpenFile(rel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	perm := fs.FileMode(0o644)
+	if info, statErr := root.Stat(rel); statErr == nil {
+		if info.IsDir() {
+			return fmt.Errorf("cannot overwrite directory: %s", relPath)
+		}
+		if existing := info.Mode().Perm(); existing != 0 {
+			perm = existing
+		}
+	}
+	tmpName := ".dura-write-" + rand.Text()
+	tmpRel := tmpName
+	if dir != "." {
+		tmpRel = filepath.Join(dir, tmpName)
+	}
+	f, err := root.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
 	if err != nil {
 		return err
 	}
-	_, writeErr := f.Write(data)
-	closeErr := f.Close()
-	return errors.Join(writeErr, closeErr)
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = root.Remove(tmpRel)
+		}
+	}()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := root.Rename(tmpRel, rel); err != nil {
+		return err
+	}
+	cleanup = false
+	parentAbs := matchedRoot
+	if dir != "." {
+		parentAbs = filepath.Join(matchedRoot, dir)
+	}
+	if err := syncDir(parentAbs); err != nil {
+		return err
+	}
+	for _, created := range createdDirs {
+		anc := filepath.Dir(created)
+		ancAbs := matchedRoot
+		if anc != "." {
+			ancAbs = filepath.Join(matchedRoot, anc)
+		}
+		if err := syncDir(ancAbs); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (b *RestrictedHostBackend) Stat(ctx context.Context, relPath string) (os.FileInfo, error) {
@@ -653,15 +718,35 @@ func backendRead(ctx context.Context, b Backend, raw json.RawMessage) ([]agent.B
 	return previewResult(out.text.String(), ToolPreview{Name: "read", Path: path, StartLine: start + 1}), nil
 }
 
+type authorizedWriteTargetResolver interface {
+	ResolveAuthorizedWriteTarget(string) (string, error)
+}
+
+func resolveBackendWriteTarget(b Backend, rawPath string) (string, error) {
+	if resolver, ok := b.(authorizedWriteTargetResolver); ok {
+		return resolver.ResolveAuthorizedWriteTarget(rawPath)
+	}
+	return filepath.Join(b.Root(), rawPath), nil
+}
+
 func backendWrite(ctx context.Context, b Backend, raw json.RawMessage) ([]agent.Block, error) {
 	path, content, err := decodeWriteArgs(raw)
 	if err != nil {
 		return nil, err
 	}
-	if err := b.WriteFile(ctx, path, []byte(content)); err != nil {
+	target, err := resolveBackendWriteTarget(b, path)
+	if err != nil {
 		return nil, err
 	}
-	return previewResult("Successfully wrote to "+path, ToolPreview{Name: "write", Path: path}), nil
+	if err := mutateFile(ctx, target, func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return b.WriteFile(ctx, path, []byte(content))
+	}); err != nil {
+		return nil, err
+	}
+	return writeSuccessResult(path, content), nil
 }
 
 func backendEdit(ctx context.Context, b Backend, raw json.RawMessage) ([]agent.Block, error) {
@@ -669,15 +754,29 @@ func backendEdit(ctx context.Context, b Backend, raw json.RawMessage) ([]agent.B
 	if err != nil {
 		return nil, err
 	}
-	rawContent, err := b.ReadFile(ctx, path)
-	if err != nil {
-		return nil, fmt.Errorf("could not edit file: %s: %w", path, err)
-	}
-	final, diff, err := applyFileEdits(rawContent, path, edits)
+	target, err := resolveBackendWriteTarget(b, path)
 	if err != nil {
 		return nil, err
 	}
-	if err := b.WriteFile(ctx, path, []byte(final)); err != nil {
+	var diff string
+	if err := mutateFile(ctx, target, func() error {
+		rawContent, err := b.ReadFile(ctx, path)
+		if err != nil {
+			return fmt.Errorf("could not edit file: %s: %w", path, err)
+		}
+		final, d, err := applyFileEdits(rawContent, path, edits)
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := b.WriteFile(ctx, path, []byte(final)); err != nil {
+			return err
+		}
+		diff = d
+		return nil
+	}); err != nil {
 		return nil, err
 	}
 	return editSuccessResult(path, len(edits), diff), nil

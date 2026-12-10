@@ -698,6 +698,9 @@ func (c *Client) Tools(ctx context.Context) ([]agent.Tool, error) {
 			version:    c.toolVersion(def.Name),
 		})
 	}
+	slices.SortStableFunc(tools, func(a, b agent.Tool) int {
+		return strings.Compare(a.Spec().Name, b.Spec().Name)
+	})
 	return tools, nil
 }
 

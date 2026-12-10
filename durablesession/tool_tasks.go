@@ -222,7 +222,7 @@ func (s *Session) executeResumableTool(ctx context.Context, task *durable.TaskCo
 		result, diagnostic := validateToolResult(binding, *execution.Result)
 		receipt := toolTaskResult{Result: result, Diagnostic: diagnostic, EffectiveArgs: point.EffectiveArguments}
 		err := task.CompleteTool(receipt, func(tx *durable.Tx) error {
-			return setToolProgressStatus(tx, input.RequestID, input.Index, ToolDone)
+			return s.setToolProgressStatus(tx, input.RequestID, input.Index, ToolDone)
 		})
 		if err == nil {
 			s.emitToolTaskEnd(input, result)
@@ -308,7 +308,7 @@ func (s *Session) parkTool(ctx context.Context, task *durable.TaskContext, input
 	}
 	if sleep {
 		return task.Commit(ctx, func(tx *durable.Tx) error {
-			if err := setToolProgressStatus(tx, input.RequestID, input.Index, ToolSleeping); err != nil {
+			if err := s.setToolProgressStatus(tx, input.RequestID, input.Index, ToolSleeping); err != nil {
 				return err
 			}
 			return tx.Sleep(toolParkedPhase, point, park.Until, park.Signals...)
@@ -335,7 +335,7 @@ func (s *Session) parkTool(ctx context.Context, task *durable.TaskContext, input
 				return invalidToolPark{fmt.Sprintf("task %d is not an owned child", id)}
 			}
 		}
-		if err := setToolProgressStatus(tx, input.RequestID, input.Index, ToolWaiting); err != nil {
+		if err := s.setToolProgressStatus(tx, input.RequestID, input.Index, ToolWaiting); err != nil {
 			return err
 		}
 		return tx.WaitTasks(toolParkedPhase, point, policy, park.On...)
@@ -463,7 +463,7 @@ func (s *Session) settleToolTaskMeta(ctx context.Context, task *durable.TaskCont
 		Skipped:       meta.Skipped,
 	}
 	err := task.Commit(ctx, func(tx *durable.Tx) error {
-		if err := setToolProgressStatus(tx, input.RequestID, input.Index, ToolDone); err != nil {
+		if err := s.setToolProgressStatus(tx, input.RequestID, input.Index, ToolDone); err != nil {
 			return err
 		}
 		switch status {

@@ -2,11 +2,13 @@ package durablesession_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -176,4 +178,230 @@ func TestQueuedInputSurvivesParkedReopen(t *testing.T) {
 	if !slices.Equal(inputs, []string{"start", "during park", "later"}) {
 		t.Fatalf("recovered inputs = %v", inputs)
 	}
+}
+
+func TestQueuedMessageBackwardCompatUnmarshal(t *testing.T) {
+	legacy := []byte(`[{"role":"user","content":[{"type":"text","text":"old-format"}]}]`)
+	var got []durablesession.QueuedMessage
+	if err := json.Unmarshal(legacy, &got); err != nil {
+		t.Fatalf("unmarshal legacy []agent.Message: %v", err)
+	}
+	if len(got) != 1 || got[0].Message.Role != "user" || got[0].Message.Content[0].Text != "old-format" || got[0].OnAbort != "" {
+		t.Fatalf("unexpected legacy decode: %+v", got)
+	}
+
+	modern := []byte(`[{"message":{"role":"user","content":[{"type":"text","text":"kept"}]},"onAbort":"keep"}]`)
+	got = nil
+	if err := json.Unmarshal(modern, &got); err != nil {
+		t.Fatalf("unmarshal modern []QueuedMessage: %v", err)
+	}
+	if len(got) != 1 || got[0].Message.Content[0].Text != "kept" || got[0].OnAbort != durablesession.QueueOnAbortKeep {
+		t.Fatalf("unexpected modern decode: %+v", got)
+	}
+}
+
+func TestFailedTurnRetainsQueueAndResumeConsumes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	entered, release := make(chan struct{}), make(chan struct{})
+	var call atomic.Int32
+	model := &scriptedProvider{handler: func(req agent.Request) (agent.Reply, []agent.Block) {
+		n := call.Add(1)
+		if n == 1 {
+			close(entered)
+			<-release
+			return agent.Reply{StopReason: "error"}, nil
+		}
+		return textReply("ok-after-failure")
+	}}
+	s, err := durablesession.OpenMemory(ctx, sdk.Config{Provider: model, Model: "fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	done := make(chan error, 1)
+	go func() { done <- s.Prompt(ctx, "failing turn") }()
+	awaitQueuedInput(t, ctx, entered)
+
+	if err := s.Steer("retained steer"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FollowUp("retained followup"); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+
+	if err := awaitQueuedInput(t, ctx, done); err == nil {
+		t.Fatal("expected first turn to fail")
+	}
+	if s.HasPending() {
+		t.Fatal("expected session idle after failed turn")
+	}
+	queue, err := s.Queue(ctx, false)
+	if err != nil || !slices.Equal(queue.Steering, []string{"retained steer"}) || !slices.Equal(queue.FollowUp, []string{"retained followup"}) {
+		t.Fatalf("queue after failed turn = %+v, %v", queue, err)
+	}
+
+	// Resume on an idle session with retained queued inputs MUST consume and run them.
+	if err := s.Resume(ctx); err != nil {
+		t.Fatalf("Resume retained queue: %v", err)
+	}
+	queue, err = s.Queue(ctx, false)
+	if err != nil || len(queue.Steering) != 0 || len(queue.FollowUp) != 0 {
+		t.Fatalf("queue after Resume = %+v, %v", queue, err)
+	}
+	var users []string
+	for _, m := range s.Messages() {
+		if m.Role == "user" {
+			users = append(users, m.Content[0].Text)
+		}
+	}
+	if !slices.Equal(users, []string{"failing turn", "retained steer", "retained followup"}) {
+		t.Fatalf("user messages after Resume = %v", users)
+	}
+}
+
+func TestAbortPrunesNormalQueueAndRetainsKeepEntries(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	entered := make(chan struct{})
+	var call atomic.Int32
+	model := providerFunc(func(callCtx context.Context, _ agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
+		if call.Add(1) == 1 {
+			close(entered)
+			<-callCtx.Done()
+			return agent.Reply{}, callCtx.Err()
+		}
+		reply, _ := textReply("kept-handled")
+		return reply, nil
+	})
+	s, err := durablesession.OpenMemory(ctx, sdk.Config{Provider: model, Model: "fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	done := make(chan error, 1)
+	go func() { done <- s.Prompt(ctx, "to be aborted") }()
+	awaitQueuedInput(t, ctx, entered)
+
+	if err := s.Steer("drop steer"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FollowUp("drop followup"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SteerKeep(queuedUserMessage("keep steer")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FollowUpKeep(queuedUserMessage("keep followup")); err != nil {
+		t.Fatal(err)
+	}
+
+	s.Abort()
+	if err := awaitQueuedInput(t, ctx, done); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled on Abort, got %v", err)
+	}
+
+	queue, err := s.Queue(ctx, false)
+	if err != nil || !slices.Equal(queue.Steering, []string{"keep steer"}) || !slices.Equal(queue.FollowUp, []string{"keep followup"}) {
+		t.Fatalf("queue after Abort = %+v, %v", queue, err)
+	}
+
+	// Next Prompt consumes retained keep entries as well as the new prompt.
+	if err := s.Prompt(ctx, "fresh prompt"); err != nil {
+		t.Fatalf("Prompt after Abort: %v", err)
+	}
+	var users []string
+	for _, m := range s.Messages() {
+		if m.Role == "user" {
+			users = append(users, m.Content[0].Text)
+		}
+	}
+	if !slices.Equal(users, []string{"to be aborted", "fresh prompt", "keep steer", "keep followup"}) {
+		t.Fatalf("user messages after fresh Prompt = %v", users)
+	}
+}
+
+func TestParkedAbortCancelsPersistedGenerationAndRetainsKeep(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	path := filepath.Join(t.TempDir(), "parked-abort.sqlite")
+	var call atomic.Int32
+	model := &scriptedProvider{handler: func(_ agent.Request) (agent.Reply, []agent.Block) {
+		if call.Add(1) == 1 {
+			return durableReply("park"), nil
+		}
+		return textReply("after-parked-abort")
+	}}
+	tool := durabletool.ToolRegistration{
+		Definition: agent.ToolSpec{Name: "park"},
+		Run: func(_ context.Context, call durabletool.ToolInvocation) (durabletool.ToolExecution, error) {
+			if call.Wake == nil {
+				return durabletool.ToolExecution{Park: &durabletool.ToolPark{Signals: []string{"go"}}}, nil
+			}
+			return durabletool.ToolExecution{Result: &durabletool.ToolResult{Output: []agent.Block{{Type: "text", Text: "done"}}}}, nil
+		},
+	}
+
+	s, err := durablesession.Open(ctx, path, sdk.Config{Provider: model, Model: "fixture", Tools: []agent.Tool{tool}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	if err := s.Prompt(ctx, "park me"); !errors.Is(err, durabletool.ErrSessionParked) {
+		t.Fatalf("expected ErrSessionParked, got %v", err)
+	}
+	if s.Busy() || !s.HasPending() {
+		t.Fatalf("expected parked state (Busy=false, HasPending=true), got Busy=%t HasPending=%t", s.Busy(), s.HasPending())
+	}
+
+	if err := s.Steer("drop-while-parked"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FollowUpKeep(queuedUserMessage("keep-while-parked")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Call Abort() directly while parked (s.active == nil && s.pending != 0).
+	s.Abort()
+
+	// Verify non-keep entry was pruned immediately and keep entry survived.
+	queue, err := s.Queue(ctx, false)
+	if err != nil || len(queue.Steering) != 0 || !slices.Equal(queue.FollowUp, []string{"keep-while-parked"}) {
+		t.Fatalf("queue after parked Abort = %+v, %v", queue, err)
+	}
+
+	// Resume must settle the canceled persisted generation with context.Canceled (NOT stay parked!).
+	if err := s.Resume(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Resume after parked Abort = %v, want context.Canceled", err)
+	}
+	if s.HasPending() {
+		t.Fatal("expected HasPending=false after canceled parked generation settled")
+	}
+
+	// Subsequent Resume on idle session runs the preserved keep-while-parked entry.
+	if err := s.Resume(ctx); err != nil {
+		t.Fatalf("Resume preserved keep entry = %v", err)
+	}
+	var users []string
+	for _, m := range s.Messages() {
+		if m.Role == "user" {
+			users = append(users, m.Content[0].Text)
+		}
+	}
+	if !slices.Equal(users, []string{"park me", "keep-while-parked"}) {
+		t.Fatalf("final user messages = %v", users)
+	}
+}
+
+type providerFunc func(context.Context, agent.Request, func(agent.Block) error) (agent.Reply, error)
+
+func (fn providerFunc) Stream(ctx context.Context, req agent.Request, emit func(agent.Block) error) (agent.Reply, error) {
+	return fn(ctx, req, emit)
 }

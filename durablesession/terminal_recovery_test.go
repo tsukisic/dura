@@ -73,8 +73,22 @@ func TestTerminalGenerationRecovery(t *testing.T) {
 					s.HasPending(), s.Busy(), len(requests))
 			}
 			state, err := s.readTaskState(ctx)
-			if err != nil || state.Active != 0 || state.Aborted || len(state.Steer) != 0 || len(state.FollowUp) != 0 {
+			if err != nil || state.Active != 0 || state.Aborted {
 				t.Fatalf("retired generation state = %+v, %v", state, err)
+			}
+			if tc.status == durable.Canceled {
+				if len(state.Steer) != 0 || len(state.FollowUp) != 0 {
+					t.Fatalf("canceled generation should prune non-keep queues, got %+v", state)
+				}
+			} else {
+				// Failure / orphaned recovery retains unconsumed queued inputs instead of dropping them.
+				if len(state.Steer) != 1 || len(state.FollowUp) != 1 {
+					t.Fatalf("failed/orphaned generation should retain queues, got steer=%d followUp=%d", len(state.Steer), len(state.FollowUp))
+				}
+				// Clear retained queues before testing fresh continuation prompt below.
+				if _, err := s.Queue(ctx, true); err != nil {
+					t.Fatal(err)
+				}
 			}
 			checkRecoveredToolPair(t, s.Messages())
 
@@ -139,8 +153,8 @@ func seedTerminalGeneration(t *testing.T, ctx context.Context, path string, stat
 		}
 		state := persistedState{
 			Active: id, Aborted: status == durable.Canceled,
-			Steer:    []agent.Message{textMessage("user", "stale steer")},
-			FollowUp: []agent.Message{textMessage("user", "stale follow-up")},
+			Steer:    []QueuedMessage{{Message: textMessage("user", "stale steer")}},
+			FollowUp: []QueuedMessage{{Message: textMessage("user", "stale follow-up")}},
 		}
 		for _, message := range []agent.Message{
 			textMessage("user", "original prompt"),

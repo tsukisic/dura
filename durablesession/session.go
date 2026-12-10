@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync"
@@ -59,6 +60,7 @@ type Session struct {
 	emitMu          sync.Mutex
 	transcriptMu    sync.Mutex
 	turnAdmissionMu sync.Mutex
+	live            liveProgressState
 	notify          notifyDispatcher
 	closeOnce       sync.Once
 	closeErr        error
@@ -116,6 +118,7 @@ func openSession(ctx context.Context, path string, config sdk.Config, opts Optio
 		system: config.System, autoCompaction: config.AutoCompaction, controls: controls,
 		hooks: opts.Hooks, traceRec: opts.Trace, testHook: opts.TestHook,
 	}
+	s.live.init(opts.ProgressFlushInterval)
 	if _, err := s.SetTools(config.Tools); err != nil {
 		return nil, err
 	}
@@ -249,6 +252,7 @@ func (s *Session) closeSession(retainOwner bool) (*durable.OwnerHandle, error) {
 			<-active.done
 		}
 		<-inputDone
+		s.stopLiveProgress()
 		s.releasePin()
 		if retainOwner {
 			retained, s.closeErr = s.rt.CloseRetainingOwnership()
@@ -416,6 +420,9 @@ func (s *Session) Messages() []agent.Message {
 }
 
 // Abort requests cancellation. The active Prompt or Resume returns after settlement.
+// When the session is parked (no active operation, but a pending durable generation),
+// Abort marks the persisted state aborted, prunes non-keep queued messages, and
+// cancels the pending generation task in SQLite.
 func (s *Session) Abort() {
 	s.mu.Lock()
 	closed := s.closed
@@ -423,6 +430,9 @@ func (s *Session) Abort() {
 	if op == nil {
 		s.mu.Unlock()
 		if !closed {
+			if id != 0 {
+				s.abortParked(id)
+			}
 			s.runSubagentAbortHooks(context.Background())
 		}
 		return
@@ -442,7 +452,10 @@ func (s *Session) Abort() {
 	task, err := s.rt.GetTask(op.life, id)
 	if err == nil && task.Phase == phaseDeferred {
 		// Persist the abort before interrupting the timed wait.
-		_ = s.markAborted(op.life, id)
+		if abortErr := s.markAborted(op.life, id); abortErr != nil &&
+			!errors.Is(abortErr, context.Canceled) && !errors.Is(abortErr, durable.ErrClosed) {
+			slog.Warn("durablesession: markAborted failed for deferred generation", "task_id", id, "error", abortErr)
+		}
 	}
 	if err == nil && task.Phase == phaseToolTasks && s.markAborted(op.life, id) == nil {
 		s.runSubagentAbortHooks(context.Background())
@@ -450,6 +463,47 @@ func (s *Session) Abort() {
 	}
 	op.cancel()
 	s.runSubagentAbortHooks(context.Background())
+}
+
+func (s *Session) abortParked(id durable.TaskID) {
+	ctx := context.Background()
+	s.mu.Lock()
+	if s.pending == id {
+		s.inputCalls.Cancel()
+	}
+	s.mu.Unlock()
+	err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
+		state, err := readState(tx)
+		if err != nil || state.Active != id {
+			return err
+		}
+		task, err := tx.GetTask(id)
+		if err != nil {
+			return err
+		}
+		state.Aborted = true
+		state.Steer = pruneAbortedQueue(state.Steer)
+		state.FollowUp = pruneAbortedQueue(state.FollowUp)
+		if err := tx.PutDocument(stateDocument, state); err != nil {
+			return err
+		}
+		if err := cancelModelCompaction(tx, task); err != nil {
+			return err
+		}
+		if err := cancelRound(tx, task); err != nil {
+			return err
+		}
+		return tx.Cancel(id, context.Canceled.Error())
+	})
+	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, durable.ErrClosed) {
+		slog.Warn("durablesession: parked abort failed", "task_id", id, "error", err)
+		s.recordHookTrace(trace.Event{
+			Kind:      "parked_abort_error",
+			Phase:     "abort",
+			Status:    "error",
+			ErrorKind: err.Error(),
+		})
+	}
 }
 
 // toolContext lets Abort stop tool bodies while the phase records receipts.
@@ -517,7 +571,39 @@ func (s *Session) run(ctx context.Context, input *agent.Message) (err error) {
 		return err
 	}
 	if input == nil && pending == 0 {
-		return s.endOperation(op, agent.Event{}, nil)
+		hasQueued, qErr := s.hasQueuedInput(op.ctx)
+		if qErr != nil {
+			return s.endOperation(op, agent.Event{}, qErr)
+		}
+		if !hasQueued {
+			return s.endOperation(op, agent.Event{}, nil)
+		}
+		var end agent.Event
+		defer func() { err = s.endOperation(op, end, err) }()
+		if err := s.ensureSessionStartHook(op.ctx); err != nil {
+			return err
+		}
+		s.mu.Lock()
+		request := s.newRequest()
+		s.mu.Unlock()
+		id, entries, err := s.submitQueued(op.ctx, generationStart{Request: request})
+		if err != nil {
+			s.releasePin()
+			return err
+		}
+		if id == 0 {
+			s.releasePin()
+			return nil
+		}
+		s.mu.Lock()
+		s.pending = id
+		s.mu.Unlock()
+		end.Type = agent.EventAgentEnd
+		s.emit(agent.Event{Type: agent.EventAgentStart})
+		for _, entry := range entries {
+			s.publishMessage(entry, entry.Message != nil && entry.Message.Role == "user")
+		}
+		return s.drive(op, id)
 	}
 	var end agent.Event
 	defer func() { err = s.endOperation(op, end, err) }()
@@ -651,6 +737,91 @@ func (s *Session) submit(ctx context.Context, message agent.Message, start gener
 	return id, entries, err
 }
 
+func (s *Session) hasQueuedInput(ctx context.Context) (bool, error) {
+	state, err := s.readTaskState(ctx)
+	if err != nil {
+		return false, err
+	}
+	return len(state.Steer) > 0 || len(state.FollowUp) > 0, nil
+}
+
+func (s *Session) submitQueued(ctx context.Context, start generationStart) (durable.TaskID, []transcript.Entry, error) {
+	var id durable.TaskID
+	var traceID string
+	var sessionID string
+	var placements []compactionPlacement
+	var entries []transcript.Entry
+	incomplete := incompleteToolResults(s.Messages())
+	s.mu.Lock()
+	lastSelection := transcript.BranchModel(s.entries, s.head())
+	s.mu.Unlock()
+	steering, followUp := s.controls.QueueModes()
+	err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
+		state, err := readState(tx)
+		if err != nil {
+			return err
+		}
+		if state.Active != 0 {
+			return sdk.ErrBusy
+		}
+		var inputs []agent.Message
+		switch {
+		case len(state.Steer) > 0:
+			inputs = takeQueuedMessages(&state.Steer, steering)
+		case len(state.FollowUp) > 0:
+			inputs = takeQueuedMessages(&state.FollowUp, followUp)
+		default:
+			return nil
+		}
+		placements, err = s.placeCompactionWrites(ctx, tx, &state, nil)
+		if err != nil {
+			return err
+		}
+		id, err = tx.Submit(durable.Submission{
+			Key: rand.Text(), Kind: generationKind, Version: schemaVersion, Input: start,
+		})
+		if err != nil {
+			return err
+		}
+		state.Active = id
+		if reqTrace := agent.IdentityFromContext(ctx).TraceID; reqTrace != "" {
+			state.TraceID = reqTrace
+		} else if state.TraceID == "" {
+			state.TraceID = rand.Text()
+		}
+		if state.SessionID == "" {
+			state.SessionID = rand.Text()
+		}
+		traceID = state.TraceID
+		sessionID = state.SessionID
+		entries = make([]transcript.Entry, 0, len(incomplete)+len(inputs))
+		entries = append(entries, incomplete...)
+		for i, input := range inputs {
+			entry := transcript.MessageEntry(input)
+			if i == 0 && lastSelection != start.Request.Model {
+				entry.Model = start.Request.Model
+			}
+			entries = append(entries, entry)
+		}
+		for i := range entries {
+			if err := appendEntry(tx, &state, &entries[i]); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err == nil && id != 0 {
+		s.mu.Lock()
+		s.traceID = traceID
+		if sessionID != "" {
+			s.sessionID = sessionID
+		}
+		s.mu.Unlock()
+		s.publishCompactionPlacements(placements)
+	}
+	return id, entries, err
+}
+
 func (s *Session) drive(op *operation, id durable.TaskID) error {
 	runErr := s.runDeferredUntilIdle(op.ctx, id)
 	s.mu.Lock()
@@ -746,12 +917,16 @@ func (s *Session) retire(ctx context.Context, task durable.Task) error {
 			}
 		}
 		if task.Kind == generationKind {
-			if err := clearProgress(tx); err != nil {
+			if err := s.clearProgress(tx); err != nil {
 				return err
 			}
 			if err := recordTurnOutcome(tx, &state, task.ID, turnStatusFromTask(task), task.Error); err != nil {
 				return err
 			}
+		}
+		if task.Status == durable.Canceled || state.Aborted {
+			state.Steer = pruneAbortedQueue(state.Steer)
+			state.FollowUp = pruneAbortedQueue(state.FollowUp)
 		}
 		return tx.PutDocument(stateDocument, state.idle())
 	}); err != nil {
@@ -783,17 +958,19 @@ func (s *Session) markAborted(ctx context.Context, id durable.TaskID) error {
 		if err != nil {
 			return err
 		}
+		state.Aborted = true
+		state.Steer = pruneAbortedQueue(state.Steer)
+		state.FollowUp = pruneAbortedQueue(state.FollowUp)
+		if err := tx.PutDocument(stateDocument, state); err != nil {
+			return err
+		}
 		if task.Kind == compactionKind || task.Phase == phaseDeferred {
 			return tx.Cancel(id, context.Canceled.Error())
 		}
 		if err := cancelModelCompaction(tx, task); err != nil {
 			return err
 		}
-		if err := cancelRound(tx, task); err != nil {
-			return err
-		}
-		state.Aborted = true
-		return tx.PutDocument(stateDocument, state)
+		return cancelRound(tx, task)
 	})
 }
 
@@ -835,25 +1012,28 @@ func (s *Session) enqueue(text string, steer bool) error {
 	if strings.TrimSpace(text) == "" {
 		return errors.New("queued input is empty")
 	}
-	return s.enqueueMessage(textMessage("user", text), steer)
+	return s.enqueueMessage(textMessage("user", text), steer, "")
 }
 
-func (s *Session) enqueueMessage(message agent.Message, steer bool) error {
+func (s *Session) enqueueMessage(message agent.Message, steer bool, onAbort string) error {
 	if err := validatePrompt(message); err != nil {
 		return err
 	}
+	message = transcript.CloneMessage(message)
+	keep := onAbort == QueueOnAbortKeep
+
 	s.mu.Lock()
 	op, id := s.active, s.pending
 	if s.closed {
 		s.mu.Unlock()
 		return durable.ErrClosed
 	}
-	if id == 0 || (op != nil && (op.aborted || op.ctx.Err() != nil)) {
+	if !keep && (id == 0 || (op != nil && (op.aborted || op.ctx.Err() != nil))) {
 		s.mu.Unlock()
 		return sdk.ErrIdle
 	}
 	parent := context.Background()
-	if op != nil {
+	if !keep && op != nil {
 		parent = op.ctx
 	}
 	ctx, done := s.inputCalls.Start(parent)
@@ -863,6 +1043,22 @@ func (s *Session) enqueueMessage(message agent.Message, steer bool) error {
 		defer s.mu.Unlock()
 		s.inputCalls.Finish(done)
 	}()
+
+	if keep {
+		return s.rt.Transaction(ctx, func(tx *durable.Tx) error {
+			state, err := readState(tx)
+			if err != nil {
+				return err
+			}
+			item := QueuedMessage{Message: message, OnAbort: QueueOnAbortKeep}
+			if steer {
+				state.Steer = append(state.Steer, item)
+			} else {
+				state.FollowUp = append(state.FollowUp, item)
+			}
+			return tx.PutDocument(stateDocument, state)
+		})
+	}
 
 	acceptsInput := func(task durable.Task) bool {
 		return task.Kind == generationKind && !task.Status.Terminal() && !task.CancelRequested &&
@@ -893,10 +1089,11 @@ func (s *Session) enqueueMessage(message agent.Message, steer bool) error {
 		if !acceptsInput(task) {
 			return sdk.ErrIdle
 		}
+		item := QueuedMessage{Message: message, OnAbort: onAbort}
 		if steer {
-			state.Steer = append(state.Steer, message)
+			state.Steer = append(state.Steer, item)
 		} else {
-			state.FollowUp = append(state.FollowUp, message)
+			state.FollowUp = append(state.FollowUp, item)
 		}
 		return tx.PutDocument(stateDocument, state)
 	})
