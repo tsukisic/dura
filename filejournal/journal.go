@@ -85,8 +85,9 @@ func Open(cwd, stateDir string) (*Journal, error) {
 		return nil, err
 	}
 	// Unconditionally ensure the journal directory chain (entriesDir -> stateDir ->
-	// parent of stateDir) is durable on Open, even when directories already existed
-	// after a prior crash or failed sync attempt.
+	// all accessible ancestors up to the filesystem root) is durable on Open, even
+	// when intermediate directories already existed after a prior crash between
+	// Mkdir and syncDir.
 	if err := syncDirFunc(j.entriesDir()); err != nil {
 		return nil, err
 	}
@@ -94,7 +95,7 @@ func Open(cwd, stateDir string) (*Journal, error) {
 		return nil, err
 	}
 	if parent := filepath.Dir(j.stateDir); parent != j.stateDir {
-		if err := syncDirFunc(parent); err != nil {
+		if err := syncAncestors(parent); err != nil {
 			return nil, err
 		}
 	}
@@ -666,6 +667,25 @@ func (t containedFileTool) Execute(ctx context.Context, args json.RawMessage, up
 		return nil, fmt.Errorf("%w: %s", ErrJournalFrozen, t.journal.FreezeReason())
 	}
 	return t.inner.Execute(ctx, args, update)
+}
+
+func syncAncestors(dir string) error {
+	cur := filepath.Clean(dir)
+	for {
+		if err := syncDirFunc(cur); err != nil {
+			// Stop only when ascending into an unreadable system ancestor above the
+			// journal tree; never ignore real I/O or non-permission errors.
+			if errors.Is(err, os.ErrPermission) {
+				return nil
+			}
+			return err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return nil
+		}
+		cur = parent
+	}
 }
 
 func mkdirAllSynced(dir string, perm fs.FileMode) error {

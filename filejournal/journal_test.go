@@ -724,18 +724,43 @@ func TestFileJournalOpenRetryAfterSyncDirFailurePersistsAncestors(t *testing.T) 
 	}
 
 	// Case 2: directories already exist on disk (e.g. crash between Mkdir and syncDir);
-	// Open must still sync entriesDir, stateDir, and parent(stateDir).
+	// Open must still sync entriesDir, stateDir, and all accessible ancestors up through realBase.
 	clear(synced)
 	if _, err := Open(cwd, j.StateDir()); err != nil {
 		t.Fatalf("re-Open existing stateDir failed: %v", err)
 	}
 	for _, want := range []string{
+		realBase,
+		filepath.Join(realBase, "a"),
 		filepath.Join(realBase, "a", "b"),
 		stateDir,
 		filepath.Join(stateDir, "file-journal"),
 	} {
 		if synced[filepath.Clean(want)] == 0 {
-			t.Fatalf("re-Open missed unconditional syncDir on %q; synced=%v", want, synced)
+			t.Fatalf("re-Open missed unconditional ancestor syncDir on %q; synced=%v", want, synced)
+		}
+	}
+
+	// Case 3: simulate process crash AFTER creating higher-level dir "c" but BEFORE
+	// syncing its parent realBase ("c" exists, "c/d/state" does not). Re-opening
+	// must still sync realBase so "c"'s dirent in realBase is durable.
+	crashBase := filepath.Join(realBase, "crash-parent")
+	if err := os.MkdirAll(filepath.Join(crashBase, "c"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	clear(synced)
+	if _, err := Open(cwd, filepath.Join(crashBase, "c", "d", "state")); err != nil {
+		t.Fatalf("Open after partial high-level crash failed: %v", err)
+	}
+	for _, want := range []string{
+		crashBase,
+		filepath.Join(crashBase, "c"),
+		filepath.Join(crashBase, "c", "d"),
+		filepath.Join(crashBase, "c", "d", "state"),
+		filepath.Join(crashBase, "c", "d", "state", "file-journal"),
+	} {
+		if synced[filepath.Clean(want)] == 0 {
+			t.Fatalf("Open after high-level crash missed syncDir on %q; synced=%v", want, synced)
 		}
 	}
 }

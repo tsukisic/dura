@@ -68,6 +68,7 @@ type Backend interface {
 // plus optional additional read-only roots.
 type RestrictedHostBackend struct {
 	root          string
+	rootInfo      os.FileInfo
 	readOnly      bool
 	readableRoots []string
 	runner        CommandRunner
@@ -102,7 +103,7 @@ func NewRestrictedHostBackendWithReadableRoots(root string, readOnly bool, reada
 	if err != nil {
 		return nil, fmt.Errorf("codingtools: normalize readable roots: %w", err)
 	}
-	return &RestrictedHostBackend{root: resolved, readOnly: readOnly, readableRoots: normReadable}, nil
+	return &RestrictedHostBackend{root: resolved, rootInfo: info, readOnly: readOnly, readableRoots: normReadable}, nil
 }
 
 // NewRestrictedHostBackendWithSandbox creates a workspace backend that enforces
@@ -139,8 +140,16 @@ func NewRestrictedHostBackendWithSandbox(root string, readOnly bool, runner Comm
 	if !readOnly && runner == nil {
 		return nil, fmt.Errorf("%w: sandbox runner is required for writable sandbox backend", ErrSandboxUnavailable)
 	}
+	rootInfo, err := os.Stat(norm.Root)
+	if err != nil {
+		return nil, err
+	}
+	if !rootInfo.IsDir() {
+		return nil, fmt.Errorf("codingtools: root %q is not a directory", norm.Root)
+	}
 	return &RestrictedHostBackend{
 		root:          norm.Root,
+		rootInfo:      rootInfo,
 		readOnly:      readOnly,
 		readableRoots: slices.Clone(norm.ReadableRoots),
 		runner:        runner,
@@ -413,7 +422,15 @@ func (b *RestrictedHostBackend) openConfinedAuth(ctx context.Context, relPath st
 			return nil, "", "", err
 		}
 	}
-	root, err := os.OpenRoot(matchedRoot)
+	var (
+		root *os.Root
+		err  error
+	)
+	if matchedRoot == b.root {
+		root, err = b.openAuthorizedRoot()
+	} else {
+		root, err = os.OpenRoot(matchedRoot)
+	}
 	if err != nil {
 		return nil, "", "", err
 	}
@@ -455,6 +472,25 @@ func (b *RestrictedHostBackend) openWriteParentRoot(ctx context.Context, relPath
 	return openParentRootNoFollow(root, rel, createParents)
 }
 
+func (b *RestrictedHostBackend) openAuthorizedRoot() (*os.Root, error) {
+	root, err := os.OpenRoot(b.root)
+	if err != nil {
+		return nil, err
+	}
+	if b.rootInfo != nil {
+		info, statErr := root.Lstat(".")
+		if statErr != nil {
+			_ = root.Close()
+			return nil, statErr
+		}
+		if !os.SameFile(b.rootInfo, info) {
+			_ = root.Close()
+			return nil, fmt.Errorf("workspace root %q identity changed since authorization", b.root)
+		}
+	}
+	return root, nil
+}
+
 func (b *RestrictedHostBackend) openLockedParentRoot(ctx context.Context, boundRel string, createParents bool) (*os.Root, string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, "", err
@@ -476,7 +512,7 @@ func (b *RestrictedHostBackend) openLockedParentRoot(ctx context.Context, boundR
 			return nil, "", fmt.Errorf("locked write target %q changed before open", boundRel)
 		}
 	}
-	root, err := os.OpenRoot(b.root)
+	root, err := b.openAuthorizedRoot()
 	if err != nil {
 		return nil, "", err
 	}
@@ -912,7 +948,7 @@ func backendWrite(ctx context.Context, b Backend, raw json.RawMessage) ([]agent.
 	if err != nil {
 		return nil, err
 	}
-	if err := mutateFile(ctx, target, func() error {
+	runWrite := func() error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -923,7 +959,13 @@ func backendWrite(ctx context.Context, b Backend, raw json.RawMessage) ([]agent.
 			return err
 		}
 		return b.WriteFile(ctx, boundPath, []byte(content))
-	}); err != nil {
+	}
+	if _, ok := b.(authorizedWriteTargetResolver); ok {
+		err = mutateFileWithKey(ctx, target, runWrite)
+	} else {
+		err = mutateFile(ctx, target, runWrite)
+	}
+	if err != nil {
 		return nil, err
 	}
 	return writeSuccessResult(path, content), nil
@@ -939,7 +981,7 @@ func backendEdit(ctx context.Context, b Backend, raw json.RawMessage) ([]agent.B
 		return nil, err
 	}
 	var diff string
-	if err := mutateFile(ctx, target, func() error {
+	runEdit := func() error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -988,7 +1030,13 @@ func backendEdit(ctx context.Context, b Backend, raw json.RawMessage) ([]agent.B
 		}
 		diff = d
 		return nil
-	}); err != nil {
+	}
+	if _, ok := b.(authorizedWriteTargetResolver); ok {
+		err = mutateFileWithKey(ctx, target, runEdit)
+	} else {
+		err = mutateFile(ctx, target, runEdit)
+	}
+	if err != nil {
 		return nil, err
 	}
 	return editSuccessResult(path, len(edits), diff), nil

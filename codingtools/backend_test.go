@@ -3,12 +3,14 @@ package codingtools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestRestrictedBackendBlocksPathAndSymlinkEscapes(t *testing.T) {
@@ -437,6 +439,10 @@ func TestRestrictedHostBackendPreservesExactPermsAndSymlinkBinding(t *testing.T)
 
 	lockHeld := make(chan struct{})
 	releaseLock := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseLock) }) }
+	defer release()
+
 	holdDone := make(chan error, 1)
 	go func() {
 		holdDone <- mutateFile(context.Background(), fileA, func() error {
@@ -453,28 +459,18 @@ func TestRestrictedHostBackendPreservesExactPermsAndSymlinkBinding(t *testing.T)
 		editDone <- err
 	}()
 
-	// Give backendEdit time to resolve link.txt -> a.txt and queue on a.txt's lock, then flip link.txt -> b.txt.
-	// Wait until mutations queue for a.txt has 2 waiters (holder + editTool).
 	keyA, err := mutationKey(fileA, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for {
-		mutations.Lock()
-		q := mutations.queues[keyA]
-		queued := q != nil && q.Len() >= 2
-		mutations.Unlock()
-		if queued {
-			break
-		}
-	}
+	waitMutationQueueLen(t, keyA, 2, editDone)
 	if err := os.Remove(linkPath); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(fileB, linkPath); err != nil {
 		t.Fatal(err)
 	}
-	close(releaseLock)
+	release()
 
 	if err := <-holdDone; err != nil {
 		t.Fatal(err)
@@ -486,6 +482,29 @@ func TestRestrictedHostBackendPreservesExactPermsAndSymlinkBinding(t *testing.T)
 	gotB, _ := os.ReadFile(fileB)
 	if string(gotA) != "hello A\n" || string(gotB) != "hello world\n" {
 		t.Fatalf("symlink retarget escaped lock binding: a.txt=%q b.txt=%q", string(gotA), string(gotB))
+	}
+}
+
+func waitMutationQueueLen(t *testing.T, key string, want int, earlyDone <-chan error) {
+	t.Helper()
+	deadline := time.After(5 * time.Second)
+	ticker := time.NewTicker(2 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		mutations.Lock()
+		q := mutations.queues[key]
+		queued := q != nil && q.Len() >= want
+		mutations.Unlock()
+		if queued {
+			return
+		}
+		select {
+		case err := <-earlyDone:
+			t.Fatalf("operation exited before entering mutation queue %q: %v", key, err)
+		case <-deadline:
+			t.Fatalf("timed out waiting for mutation queue %q to reach len >= %d", key, want)
+		case <-ticker.C:
+		}
 	}
 }
 
@@ -515,6 +534,10 @@ func TestBackendWriteAndEditRejectInPlaceSymlinkSwapAfterLock(t *testing.T) {
 
 			lockHeld := make(chan struct{})
 			releaseLock := make(chan struct{})
+			var releaseOnce sync.Once
+			release := func() { releaseOnce.Do(func() { close(releaseLock) }) }
+			defer release()
+
 			holdDone := make(chan error, 1)
 			go func() {
 				holdDone <- mutateFile(context.Background(), fileA, func() error {
@@ -541,15 +564,7 @@ func TestBackendWriteAndEditRejectInPlaceSymlinkSwapAfterLock(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			for {
-				mutations.Lock()
-				q := mutations.queues[keyA]
-				queued := q != nil && q.Len() >= 2
-				mutations.Unlock()
-				if queued {
-					break
-				}
-			}
+			waitMutationQueueLen(t, keyA, 2, opDone)
 
 			// Swap a.txt itself into a symlink pointing to b.txt while op waits on a.txt's lock.
 			if err := os.Remove(fileA); err != nil {
@@ -558,7 +573,7 @@ func TestBackendWriteAndEditRejectInPlaceSymlinkSwapAfterLock(t *testing.T) {
 			if err := os.Symlink(fileB, fileA); err != nil {
 				t.Fatal(err)
 			}
-			close(releaseLock)
+			release()
 
 			if err := <-holdDone; err != nil {
 				t.Fatal(err)
@@ -571,5 +586,36 @@ func TestBackendWriteAndEditRejectInPlaceSymlinkSwapAfterLock(t *testing.T) {
 				t.Fatalf("%s mutated swapped symlink destination b.txt: %q (err=%v)", op, string(gotB), err)
 			}
 		})
+	}
+}
+
+func TestRestrictedHostBackendRejectsReplacedWorkspaceRootIdentity(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	parent := t.TempDir()
+	work := filepath.Join(parent, "work")
+	other := filepath.Join(parent, "other")
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	b, err := NewRestrictedHostBackend(work, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Replace workspace root directory with a symlink to other after authorization.
+	if err := os.Remove(work); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, work); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.WriteLockedRel(context.Background(), "pwn.txt", []byte("nope")); err == nil || !strings.Contains(err.Error(), "identity changed") {
+		t.Fatalf("WriteLockedRel after root replacement = %v, want identity changed error", err)
+	}
+	if _, err := os.Stat(filepath.Join(other, "pwn.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("replaced root was unexpectedly written: stat err = %v", err)
 	}
 }

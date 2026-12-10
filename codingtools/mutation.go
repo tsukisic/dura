@@ -26,6 +26,10 @@ func mutateFile(ctx context.Context, path string, run func() error) error {
 	if err != nil {
 		return err
 	}
+	return mutateFileWithKey(ctx, key, run)
+}
+
+func mutateFileWithKey(ctx context.Context, key string, run func() error) error {
 	mutations.Lock()
 	queue := mutations.queues[key]
 	if queue == nil {
