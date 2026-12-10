@@ -135,7 +135,7 @@ func TestConnectRoutesAndOfflineCatalog(t *testing.T) {
 	}
 	before := discoveryCalls.Load()
 	all, _, err := runConnectTestCLI(t, ctx, "--offline", "--list-models")
-	if err != nil || !strings.Contains(all, "openai/gpt-6.2-sol") || strings.Contains(all, "gateway/group/ds-flash") {
+	if err != nil || !strings.Contains(all, "gateway/deepseek/org/model") || strings.Contains(all, "gateway/group/ds-flash") || strings.Contains(all, "openai/gpt-6.2-sol") {
 		t.Fatalf("offline list stdout=%q err=%v", all, err)
 	}
 	if discoveryCalls.Load() != before {
@@ -388,5 +388,48 @@ func TestCLIThinkingFlagsUseResolvedChatRoute(t *testing.T) {
 		"--base-url", server.URL+"/v1", "--model", "fixture", "--thinking", "max", "--deepseek-thinking", "hello")
 	if err != nil || out != "thought" {
 		t.Fatalf("stdout=%q stderr=%q err=%v", out, stderr, err)
+	}
+}
+
+func TestConnectAndListModelsFilterNonChatAndUnconfiguredBuiltins(t *testing.T) {
+	connectTestHome(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprint(w, `{"data":[
+			{"id":"chat-primary","kind":"chat","native_endpoints":["/v1/responses"]},
+			{"id":"group/fast"},
+			{"id":"embed-v1","kind":"embedding","native_endpoints":["/v1/embeddings"]},
+			{"id":"rerank-v1","native_endpoints":["/v1/rerank"]}
+		]}`)
+	}))
+	defer server.Close()
+
+	ctx := t.Context()
+	if out, stderr, err := runConnectTestCLI(t, ctx, "connect", server.URL+"/v1", "--provider", "capgate"); err != nil || !strings.Contains(out, "discovered 2 models") {
+		t.Fatalf("connect stdout=%q stderr=%q err=%v", out, stderr, err)
+	}
+
+	listed, stderr, err := runConnectTestCLI(t, ctx, "--list-models")
+	if err != nil {
+		t.Fatalf("--list-models stderr=%q err=%v", stderr, err)
+	}
+	got := strings.Split(listed, "\n")
+	want := []string{"capgate/chat-primary", "capgate/group/fast"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("--list-models = %q, want %q", got, want)
+	}
+
+	t.Setenv("OPENAI_API_KEY", "sk-test-visible")
+	listedWithEnv, stderr, err := runConnectTestCLI(t, ctx, "--list-models")
+	if err != nil {
+		t.Fatalf("--list-models with OPENAI_API_KEY stderr=%q err=%v", stderr, err)
+	}
+	gotWithEnv := strings.Split(listedWithEnv, "\n")
+	wantWithEnv := []string{"capgate/chat-primary", "capgate/group/fast", "openai/gpt-5.4", "openai/gpt-6.2-sol"}
+	if !slices.Equal(gotWithEnv, wantWithEnv) {
+		t.Fatalf("--list-models with OPENAI_API_KEY = %q, want %q", gotWithEnv, wantWithEnv)
 	}
 }

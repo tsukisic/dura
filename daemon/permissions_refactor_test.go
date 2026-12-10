@@ -690,6 +690,127 @@ func TestDaemonResolvesModelsJSONFromHomeDir(t *testing.T) {
 	}
 }
 
+func TestDaemonACPExcludesUnconfiguredBuiltinsAndNonChatModels(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("OPENAI_API_KEY", "")
+	t.Setenv("DEEPSEEK_API_KEY", "")
+	t.Setenv("DURA_MODEL", "")
+	t.Setenv("DURA_API", "")
+	t.Setenv("DURA_BASE_URL", "")
+	t.Setenv("DURA_API_KEY", "")
+
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprint(w, `{"data":[
+			{"id":"chat-a","kind":"chat","native_endpoints":["/v1/responses"]},
+			{"id":"embed-a","kind":"embedding","native_endpoints":["/v1/embeddings"]},
+			{"id":"rerank-a","native_endpoints":["/v1/rerank"]},
+			{"id":"chat-b"}
+		]}`)
+	}))
+	defer gateway.Close()
+
+	homeDir := t.TempDir()
+	workDir := t.TempDir()
+	modelsJSON := fmt.Sprintf(`{
+  "defaultEndpoint": "capgate",
+  "endpoints": {
+    "capgate": { "baseUrl": %q }
+  }
+}`, gateway.URL+"/v1")
+	if err := os.WriteFile(filepath.Join(homeDir, "models.json"), []byte(modelsJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	factory := daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{
+		HomeDir:            homeDir,
+		DefaultSandboxMode: "read-only",
+	})
+	sess, err := factory.OpenSession(ctx, daemon.SessionOpenParams{
+		SessionID: "acp-filter-1",
+		SessionDB: filepath.Join(t.TempDir(), "acp-filter.sqlite"),
+		CWD:       workDir,
+	})
+	if err != nil {
+		t.Fatalf("OpenSession failed: %v", err)
+	}
+	defer sess.Close()
+
+	snap := sess.Snapshot()
+	if snap.Models == nil || snap.Models.CurrentModelID != "capgate/chat-a" {
+		t.Fatalf("expected CurrentModelID capgate/chat-a, got %+v", snap.Models)
+	}
+	var availIDs []string
+	for _, m := range snap.Models.AvailableModels {
+		availIDs = append(availIDs, m.ModelID)
+	}
+	wantIDs := []string{"capgate/chat-a", "capgate/chat-b"}
+	if !slices.Equal(availIDs, wantIDs) {
+		t.Fatalf("ACP AvailableModels = %q, want %q", availIDs, wantIDs)
+	}
+
+	// Default fallback selection with only a configured provider (no defaultEndpoint)
+	// must pick that provider's model rather than an unconfigured builtin.
+	providerOnlyHome := t.TempDir()
+	providerOnlyJSON := `{
+  "providers": {
+    "local": {
+      "api": "openai-completions",
+      "baseUrl": "http://127.0.0.1:1/v1",
+      "models": [{ "id": "local-chat", "name": "Local Chat" }]
+    }
+  }
+}`
+	if err := os.WriteFile(filepath.Join(providerOnlyHome, "models.json"), []byte(providerOnlyJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	providerFactory := daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{
+		HomeDir:            providerOnlyHome,
+		DefaultSandboxMode: "read-only",
+	})
+	provSess, err := providerFactory.OpenSession(ctx, daemon.SessionOpenParams{
+		SessionID: "acp-fallback-1",
+		SessionDB: filepath.Join(t.TempDir(), "acp-fallback.sqlite"),
+		CWD:       workDir,
+	})
+	if err != nil {
+		t.Fatalf("OpenSession with provider-only models.json failed: %v", err)
+	}
+	defer provSess.Close()
+
+	provSnap := provSess.Snapshot()
+	if provSnap.Models == nil || provSnap.Models.CurrentModelID != "local/local-chat" {
+		t.Fatalf("expected fallback CurrentModelID local/local-chat, got %+v", provSnap.Models)
+	}
+	var provAvail []string
+	for _, m := range provSnap.Models.AvailableModels {
+		provAvail = append(provAvail, m.ModelID)
+	}
+	if want := []string{"local/local-chat"}; !slices.Equal(provAvail, want) {
+		t.Fatalf("provider-only AvailableModels = %q, want %q", provAvail, want)
+	}
+
+	// Empty models.json with no env credentials must not fall back to an unconfigured builtin.
+	emptyHome := t.TempDir()
+	if err := os.WriteFile(filepath.Join(emptyHome, "models.json"), []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	emptyFactory := daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{
+		HomeDir:            emptyHome,
+		DefaultSandboxMode: "read-only",
+	})
+	if _, err := emptyFactory.OpenSession(ctx, daemon.SessionOpenParams{
+		SessionID: "acp-empty-1",
+		SessionDB: filepath.Join(t.TempDir(), "acp-empty.sqlite"),
+		CWD:       workDir,
+	}); err == nil || !strings.Contains(err.Error(), "model and provider/base-url are required") {
+		t.Fatalf("expected missing model error for empty models.json without env keys, got %v", err)
+	}
+}
+
 func TestDaemonExplicitSystemPromptOverridePreserved(t *testing.T) {
 	ctx := context.Background()
 	t.Setenv("HOME", t.TempDir())

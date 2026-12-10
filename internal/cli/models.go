@@ -167,22 +167,13 @@ func qualifyModel(endpoint, selector string) string {
 }
 
 func (r *modelRoutes) availableModels(current provider.Model) []provider.Model {
-	registry := r.registry.Load()
-	models := registry.List()
-	if !registry.HasEndpointProfiles() {
-		return models
+	models := r.registry.Load().Available()
+	if current.ID != "" && !slices.ContainsFunc(models, func(model provider.Model) bool {
+		return sameModel(model, current)
+	}) {
+		models = append([]provider.Model{current}, models...)
 	}
-	return slices.DeleteFunc(models, func(model provider.Model) bool {
-		if sameModel(model, current) || model.BaseURL != "" {
-			return false
-		}
-		switch model.Provider {
-		case "openai", "deepseek":
-			return model.Config().APIKey == ""
-		default:
-			return false
-		}
-	})
+	return models
 }
 
 func modelConfigPaths(cwd, home string, trusted bool) []string {

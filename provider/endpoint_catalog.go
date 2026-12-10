@@ -209,6 +209,7 @@ func catalogModelID(id string) bool {
 
 type endpointModel struct {
 	ID                       string   `json:"id"`
+	Kind                     string   `json:"kind,omitempty"`
 	DisplayName              string   `json:"display_name,omitempty"`
 	ContextWindow            int      `json:"context_window,omitempty"`
 	MaxOutputTokens          int      `json:"max_output_tokens,omitempty"`
@@ -218,6 +219,22 @@ type endpointModel struct {
 	SupportedReasoningLevels []struct {
 		Effort string `json:"effort"`
 	} `json:"supported_reasoning_levels,omitempty"`
+}
+
+func isChatEndpointModel(m endpointModel) bool {
+	if kind := strings.ToLower(strings.TrimSpace(m.Kind)); kind != "" && kind != "chat" {
+		return false
+	}
+	if len(m.NativeEndpoints) > 0 {
+		for _, ep := range m.NativeEndpoints {
+			ep = strings.TrimSpace(ep)
+			if strings.HasSuffix(ep, "/responses") || strings.HasSuffix(ep, "/chat/completions") {
+				return true
+			}
+		}
+		return false
+	}
+	return true
 }
 
 func fetchEndpointModels(ctx context.Context, name string, profile EndpointProfile, lookup EndpointKey) ([]endpointModel, error) {
@@ -276,13 +293,22 @@ func fetchEndpointModels(ctx context.Context, name string, profile EndpointProfi
 	}
 	models := make([]endpointModel, 0, len(catalog.Data))
 	seen := make(map[string]bool, len(catalog.Data))
+	hadValidID := false
 	for _, model := range catalog.Data {
-		if catalogModelID(model.ID) && !seen[model.ID] {
-			models = append(models, model)
-			seen[model.ID] = true
+		if !catalogModelID(model.ID) || seen[model.ID] {
+			continue
 		}
+		hadValidID = true
+		seen[model.ID] = true
+		if !isChatEndpointModel(model) {
+			continue
+		}
+		models = append(models, model)
 	}
 	if len(models) == 0 {
+		if hadValidID {
+			return nil, errors.New("model catalog contains no chat models")
+		}
 		return nil, errors.New("model catalog contains no model IDs")
 	}
 	return models, nil

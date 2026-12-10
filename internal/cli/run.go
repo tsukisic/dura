@@ -147,7 +147,7 @@ func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer,
 	registry := routes.registry.Load()
 	if options.listModels {
 		query := strings.ToLower(strings.Join(options.args, " "))
-		for _, m := range registry.List() {
+		for _, m := range registry.Available() {
 			if strings.Contains(strings.ToLower(m.Selector()+" "+m.Name), query) {
 				if _, err := fmt.Fprintln(out, m.Selector()); err != nil {
 					return err

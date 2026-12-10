@@ -265,7 +265,7 @@ func (f *StandardSessionFactory) resolveProviderAndModel(ctx context.Context, re
 				model = strings.TrimSpace(reg.PreferredEndpointModel(ep))
 			}
 			if model == "" {
-				if listed := reg.List(); len(listed) > 0 {
+				if listed := reg.Available(); len(listed) > 0 {
 					model = listed[0].Selector()
 				}
 			}
@@ -1254,7 +1254,7 @@ func (s *standardManagedSession) Snapshot() acp.SessionSnapshot {
 	availModels := []acp.ModelInfo{{ModelID: curModel, Name: curModel}}
 	modelOpts := []acp.SessionConfigSelectOption{{Value: curModel, Name: curModel}}
 	if s.registry != nil {
-		if listed := s.registry.List(); len(listed) > 0 {
+		if listed := s.registry.Available(); len(listed) > 0 {
 			availModels = make([]acp.ModelInfo, 0, len(listed))
 			modelOpts = make([]acp.SessionConfigSelectOption, 0, len(listed))
 			seenCur := false
