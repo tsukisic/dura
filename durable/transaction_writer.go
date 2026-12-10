@@ -26,9 +26,8 @@ type commitJob struct {
 	request     *commitRequest
 	documents   map[documentKey]struct{}
 	otherWrites bool
-	held        map[documentKey]heldDocument
-	consumed    map[documentKey]heldDocument
 	cancelIDs   []TaskID
+	onCommit    []func()
 	dirty       bool
 	err         error
 }
@@ -52,21 +51,9 @@ func (r *Runtime) runtimeErrorLocked(stopping bool) error {
 	return nil
 }
 
-// TransactionWithOptions applies change atomically with the chosen persistence.
-// Callbacks run in order. Use Tx methods inside a callback for dependent reads.
-func (r *Runtime) TransactionWithOptions(ctx context.Context, opts CommitOptions, change func(*Tx) error) error {
-	r.writes.RLock()
-	defer r.writes.RUnlock()
-	return r.transactionWithOptions(ctx, opts, change, false)
-}
-
-func (r *Runtime) transactionWithOptions(ctx context.Context, opts CommitOptions, change func(*Tx) error, stopping bool) error {
-	within, err := r.commitDeadline(opts)
-	if err != nil {
-		return err
-	}
+func (r *Runtime) runTransaction(ctx context.Context, change func(*Tx) error, stopping bool) error {
 	r.mu.Lock()
-	err = r.runtimeErrorLocked(stopping)
+	err := r.runtimeErrorLocked(stopping)
 	r.mu.Unlock()
 	if err != nil {
 		return err
@@ -97,7 +84,7 @@ func (r *Runtime) transactionWithOptions(ctx context.Context, opts CommitOptions
 		job.err = r.runtimeErrorLocked(stopping)
 		r.mu.Unlock()
 		if job.err == nil {
-			job.err = group.stage(ctx, within, change, job)
+			job.err = group.stage(ctx, change, job)
 		}
 	}()
 	return <-request.result
@@ -169,19 +156,14 @@ func (g *commitGroup) rollbackJob() error {
 	return nil
 }
 
-func (g *commitGroup) stage(ctx context.Context, within commitWindow, change func(*Tx) error, job *commitJob) (stageErr error) {
+func (g *commitGroup) stage(ctx context.Context, change func(*Tx) error, job *commitJob) (stageErr error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if err := g.start(ctx); err != nil {
 		return err
 	}
-	if within.deferred && !g.savepoint {
-		if err := g.start(ctx); err != nil {
-			return err
-		}
-	}
-	tx := &Tx{runtime: g.runtime, ctx: ctx, sql: g.raw, group: g, allowDefer: within.deferred}
+	tx := &Tx{runtime: g.runtime, ctx: ctx, sql: g.raw, group: g}
 	settled := false
 	defer func() {
 		tx.ended = true
@@ -203,35 +185,23 @@ func (g *commitGroup) stage(ctx context.Context, within commitWindow, change fun
 	if err := tx.finish(); err != nil {
 		return err
 	}
-	held := tx.deferredWrites(within)
-	if held == nil && tx.dirty {
-		if err := tx.storeAcquired(); err != nil {
-			return err
-		}
-		if err := tx.recordPublication(); err != nil {
+	if tx.dirty {
+		if _, err := tx.commitSequence(); err != nil {
 			return err
 		}
 	}
-	if held != nil {
-		if err := g.rollbackJob(); err != nil {
-			settled = true
-			return err
+	if g.savepoint {
+		if _, err := g.raw.Exec("RELEASE durable_job"); err != nil {
+			return g.runtime.failStorage(err)
 		}
-		job.held = held
-	} else {
-		if g.savepoint {
-			if _, err := g.raw.Exec("RELEASE durable_job"); err != nil {
-				return g.runtime.failStorage(err)
-			}
-		}
-		if tx.dirty {
-			job.dirty = true
-			job.consumed = tx.acquired
-			job.otherWrites = tx.otherWrites
-			job.cancelIDs = tx.cancelIDs
-		}
+	}
+	if tx.dirty {
+		job.dirty = true
+		job.otherWrites = tx.otherWrites
+		job.cancelIDs = tx.cancelIDs
 	}
 	settled = true
+	job.onCommit = tx.onCommit
 	if len(tx.docChanges) != 0 {
 		job.documents = make(map[documentKey]struct{}, len(tx.docChanges))
 		for _, change := range tx.docChanges {
@@ -246,7 +216,7 @@ func (tx *Tx) awaitPublication(key *documentKey) error {
 		return nil
 	}
 	for _, job := range tx.group.jobs {
-		if !job.dirty && len(job.held) == 0 {
+		if !job.dirty {
 			continue
 		}
 		if key == nil || job.otherWrites {
@@ -268,11 +238,6 @@ func (g *commitGroup) split(tx *Tx) error {
 	}
 	if err := g.start(tx.ctx); err != nil {
 		return err
-	}
-	if tx.allowDefer {
-		if err := g.start(tx.ctx); err != nil {
-			return err
-		}
 	}
 	tx.sql = g.raw
 	// Earlier statements were on disjoint keys. Their generated IDs are
@@ -300,8 +265,12 @@ func (g *commitGroup) publish() error {
 		if err == nil {
 			for _, job := range g.jobs {
 				r.publishCommit(job)
+				if job.err == nil {
+					for _, fn := range job.onCommit {
+						fn()
+					}
+				}
 			}
-			r.updateDeferredTimer()
 		}
 		g.raw = nil
 		r.unlockPublished()
@@ -320,16 +289,8 @@ func (g *commitGroup) publish() error {
 }
 
 func (r *Runtime) publishCommit(job *commitJob) {
-	if !job.dirty && len(job.held) == 0 {
+	if !job.dirty {
 		return
-	}
-	for key := range job.consumed {
-		delete(r.held, key)
-	}
-	for key, held := range job.held {
-		r.liveSerial++
-		held.serial = r.liveSerial
-		r.held[key] = held
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()

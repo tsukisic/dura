@@ -3,10 +3,36 @@
 package filejournal
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"syscall"
 )
+
+func syncDir(dir string) error {
+	f, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY, 0)
+	if err != nil {
+		return err
+	}
+	return syncAndCloseDir(f)
+}
+
+func syncRootDir(root *os.Root) error {
+	f, err := root.Open(".")
+	if err != nil {
+		return err
+	}
+	return syncAndCloseDir(f)
+}
+
+func syncAndCloseDir(f *os.File) error {
+	syncErr := f.Sync()
+	closeErr := f.Close()
+	if syncErr != nil && (errors.Is(syncErr, syscall.EINVAL) || errors.Is(syncErr, syscall.EBADF) || errors.Is(syncErr, syscall.EROFS) || errors.Is(syncErr, syscall.ENOTSUP)) {
+		return closeErr
+	}
+	return errors.Join(syncErr, closeErr)
+}
 
 // openChildRootNoFollow opens child directory seg under parent without following
 // symlinks: first opens seg with O_NOFOLLOW to reject symlinks atomically at the

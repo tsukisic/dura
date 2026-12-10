@@ -57,6 +57,8 @@ func (j *Journal) targetValidator() func(path string) (string, error) {
 	return fn
 }
 
+var syncDirFunc = syncDir
+
 // Open opens or initializes a single-file journal rooted at stateDir for tools
 // executing relative to cwd.
 func Open(cwd, stateDir string) (*Journal, error) {
@@ -68,7 +70,7 @@ func Open(cwd, stateDir string) (*Journal, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(stateAbs, 0o700); err != nil {
+	if err := mkdirAllSynced(stateAbs, 0o700); err != nil {
 		return nil, err
 	}
 	stateReal, err := filepath.EvalSymlinks(stateAbs)
@@ -79,8 +81,30 @@ func Open(cwd, stateDir string) (*Journal, error) {
 		cwd:      cwdAbs,
 		stateDir: stateReal,
 	}
-	if err := os.MkdirAll(j.entriesDir(), 0o700); err != nil {
+	if err := mkdirAllSynced(j.entriesDir(), 0o700); err != nil {
 		return nil, err
+	}
+	// Unconditionally ensure the journal directory chain (entriesDir -> stateDir ->
+	// all accessible ancestors up to the filesystem root) is durable on Open, even
+	// when intermediate directories already existed after a prior crash between
+	// Mkdir and syncDir.
+	if err := syncDirFunc(j.entriesDir()); err != nil {
+		return nil, err
+	}
+	if err := syncDirFunc(j.stateDir); err != nil {
+		return nil, err
+	}
+	if parent := filepath.Dir(j.stateDir); parent != j.stateDir {
+		// Propagate all errors (including permission errors) for the immediate
+		// parent of stateDir so stateDir's own directory entry is never silently skipped.
+		if err := syncDirFunc(parent); err != nil {
+			return nil, err
+		}
+		if grandparent := filepath.Dir(parent); grandparent != parent {
+			if err := syncAncestors(grandparent); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return j, nil
 }
@@ -113,23 +137,57 @@ func (j *Journal) FreezeReason() string {
 }
 
 // Freeze persists a freeze marker refusing future writes/restores until cleared.
-func (j *Journal) Freeze(reason string) error {
+func (j *Journal) Freeze(reason string) (retErr error) {
 	if j == nil {
 		return nil
 	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	tmp := j.frozenFile() + ".tmp"
-	if err := os.WriteFile(tmp, []byte(reason+"\n"), 0o600); err != nil {
+	tmp := j.frozenFile() + "." + rand.Text() + ".tmp"
+	cleanup := true
+	defer func() {
+		if cleanup {
+			if rmErr := os.Remove(tmp); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				retErr = errors.Join(retErr, fmt.Errorf("filejournal: remove temp freeze marker: %w", rmErr))
+			}
+		}
+	}()
+	if err := writeFileSynced(tmp, []byte(reason+"\n"), 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, j.frozenFile())
+	if err := os.Rename(tmp, j.frozenFile()); err != nil {
+		return err
+	}
+	cleanup = false
+	return syncDirFunc(j.stateDir)
+}
+
+func (j *Journal) freezeError(reason string, cause error) error {
+	if freezeErr := j.Freeze(reason); freezeErr != nil {
+		return errors.Join(cause, fmt.Errorf("filejournal: persist freeze marker: %w", freezeErr))
+	}
+	return cause
+}
+
+func writeFileSynced(path string, data []byte, perm fs.FileMode) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		return errors.Join(err, f.Close())
+	}
+	if err := f.Sync(); err != nil {
+		return errors.Join(err, f.Close())
+	}
+	return f.Close()
 }
 
 type entryMeta struct {
 	Target  string      `json:"target"`
 	Existed bool        `json:"existed"`
 	Mode    fs.FileMode `json:"mode,omitempty"`
+	ModeSet bool        `json:"modeSet,omitempty"`
 	SHA256  string      `json:"sha256,omitempty"`
 }
 
@@ -155,7 +213,7 @@ func (j *Journal) SnapshotTarget(snapID string) (string, error) {
 // PrepareFile captures the pre-image and SHA-256 of the single target file
 // resolved via codingtools.ResolvePath(j.cwd, rawPath) (and validated via the
 // configured target validator, if any).
-func (j *Journal) PrepareFile(ctx context.Context, rawPath string) (string, error) {
+func (j *Journal) PrepareFile(ctx context.Context, rawPath string) (snapID string, retErr error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -177,52 +235,64 @@ func (j *Journal) PrepareFile(ctx context.Context, rawPath string) (string, erro
 		target = validated
 	}
 
-	snapID := "file-" + rand.Text()
-	tmpDir := filepath.Join(j.entriesDir(), ".tmp-"+snapID)
-	finalDir := filepath.Join(j.entriesDir(), snapID)
-	if err := os.MkdirAll(tmpDir, 0o700); err != nil {
+	if err := mkdirAllSynced(j.entriesDir(), 0o700); err != nil {
 		return "", err
 	}
+	snapID = "file-" + rand.Text()
+	tmpDir := filepath.Join(j.entriesDir(), ".tmp-"+snapID)
+	finalDir := filepath.Join(j.entriesDir(), snapID)
+	if err := os.Mkdir(tmpDir, 0o700); err != nil {
+		return "", err
+	}
+	cleanup := true
+	defer func() {
+		if cleanup {
+			if rmErr := os.RemoveAll(tmpDir); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				retErr = errors.Join(retErr, fmt.Errorf("filejournal: remove temp snapshot dir: %w", rmErr))
+			}
+		}
+	}()
 
 	meta := entryMeta{Target: target}
 	info, err := os.Stat(target)
 	switch {
 	case err == nil:
 		if info.IsDir() {
-			_ = os.RemoveAll(tmpDir)
 			return "", fmt.Errorf("filejournal: target %q is a directory", rawPath)
 		}
 		data, readErr := os.ReadFile(target)
 		if readErr != nil {
-			_ = os.RemoveAll(tmpDir)
 			return "", readErr
 		}
 		sum := sha256.Sum256(data)
 		meta.Existed = true
 		meta.Mode = info.Mode().Perm()
+		meta.ModeSet = true
 		meta.SHA256 = hex.EncodeToString(sum[:])
-		if err := os.WriteFile(filepath.Join(tmpDir, "preimage"), data, 0o600); err != nil {
-			_ = os.RemoveAll(tmpDir)
+		if err := writeFileSynced(filepath.Join(tmpDir, "preimage"), data, 0o600); err != nil {
 			return "", err
 		}
 	case errors.Is(err, os.ErrNotExist):
 		meta.Existed = false
 	default:
-		_ = os.RemoveAll(tmpDir)
 		return "", err
 	}
 
 	rawMeta, err := json.Marshal(meta)
 	if err != nil {
-		_ = os.RemoveAll(tmpDir)
 		return "", err
 	}
-	if err := os.WriteFile(filepath.Join(tmpDir, "meta.json"), rawMeta, 0o600); err != nil {
-		_ = os.RemoveAll(tmpDir)
+	if err := writeFileSynced(filepath.Join(tmpDir, "meta.json"), rawMeta, 0o600); err != nil {
+		return "", err
+	}
+	if err := syncDirFunc(tmpDir); err != nil {
 		return "", err
 	}
 	if err := os.Rename(tmpDir, finalDir); err != nil {
-		_ = os.RemoveAll(tmpDir)
+		return "", err
+	}
+	cleanup = false
+	if err := syncDirFunc(j.entriesDir()); err != nil {
 		return "", err
 	}
 	return snapID, nil
@@ -252,23 +322,19 @@ func (j *Journal) restoreFile(ctx context.Context, snapID, expectedRawPath strin
 		return fmt.Errorf("%w: %s", ErrJournalFrozen, j.FreezeReason())
 	}
 	if snapID == "" || strings.ContainsAny(snapID, `/\`) || snapID == "." || snapID == ".." {
-		_ = j.Freeze("invalid file journal snapshot ID")
-		return fmt.Errorf("%w: invalid snapshot ID %q", ErrJournalFrozen, snapID)
+		return j.freezeError("invalid file journal snapshot ID", fmt.Errorf("%w: invalid snapshot ID %q", ErrJournalFrozen, snapID))
 	}
 	dir := filepath.Join(j.entriesDir(), snapID)
 	rawMeta, err := os.ReadFile(filepath.Join(dir, "meta.json"))
 	if err != nil {
-		_ = j.Freeze("file journal metadata missing: " + err.Error())
-		return fmt.Errorf("%w: %w", ErrJournalFrozen, err)
+		return j.freezeError("file journal metadata missing: "+err.Error(), fmt.Errorf("%w: %w", ErrJournalFrozen, err))
 	}
 	var meta entryMeta
 	if err := json.Unmarshal(rawMeta, &meta); err != nil {
-		_ = j.Freeze("file journal metadata corrupt: " + err.Error())
-		return fmt.Errorf("%w: %w", ErrJournalFrozen, err)
+		return j.freezeError("file journal metadata corrupt: "+err.Error(), fmt.Errorf("%w: %w", ErrJournalFrozen, err))
 	}
 	if strings.TrimSpace(meta.Target) == "" {
-		_ = j.Freeze("file journal metadata missing target path")
-		return fmt.Errorf("%w: empty snapshot target", ErrJournalFrozen)
+		return j.freezeError("file journal metadata missing target path", fmt.Errorf("%w: empty snapshot target", ErrJournalFrozen))
 	}
 
 	target := meta.Target
@@ -291,8 +357,10 @@ func (j *Journal) restoreFile(ctx context.Context, snapID, expectedRawPath strin
 	} else if expectedRawPath != "" {
 		expectedTarget := codingtools.ResolvePath(j.cwd, expectedRawPath)
 		if canonicalizeTarget(expectedTarget) != canonicalizeTarget(meta.Target) {
-			_ = j.Freeze(fmt.Sprintf("file journal target mismatch: intent %q != snapshot %q", expectedTarget, meta.Target))
-			return fmt.Errorf("%w: recovery target mismatch", ErrJournalFrozen)
+			return j.freezeError(
+				fmt.Sprintf("file journal target mismatch: intent %q != snapshot %q", expectedTarget, meta.Target),
+				fmt.Errorf("%w: recovery target mismatch", ErrJournalFrozen),
+			)
 		}
 	}
 
@@ -307,6 +375,9 @@ func (j *Journal) restoreFile(ctx context.Context, snapID, expectedRawPath strin
 		if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
+		if err := syncDir(filepath.Dir(target)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 		return nil
 	}
 	data, perm, err := j.loadVerifiedPreimage(dir, meta, target)
@@ -319,16 +390,14 @@ func (j *Journal) restoreFile(ctx context.Context, snapID, expectedRawPath strin
 func (j *Journal) loadVerifiedPreimage(dir string, meta entryMeta, target string) ([]byte, fs.FileMode, error) {
 	data, err := os.ReadFile(filepath.Join(dir, "preimage"))
 	if err != nil {
-		_ = j.Freeze("file journal preimage missing: " + err.Error())
-		return nil, 0, fmt.Errorf("%w: %w", ErrJournalFrozen, err)
+		return nil, 0, j.freezeError("file journal preimage missing: "+err.Error(), fmt.Errorf("%w: %w", ErrJournalFrozen, err))
 	}
 	sum := sha256.Sum256(data)
 	if hex.EncodeToString(sum[:]) != meta.SHA256 {
-		_ = j.Freeze("file journal preimage SHA-256 mismatch for " + target)
-		return nil, 0, fmt.Errorf("%w: preimage checksum mismatch", ErrJournalFrozen)
+		return nil, 0, j.freezeError("file journal preimage SHA-256 mismatch for "+target, fmt.Errorf("%w: preimage checksum mismatch", ErrJournalFrozen))
 	}
 	perm := meta.Mode
-	if perm == 0 {
+	if perm == 0 && !meta.ModeSet {
 		perm = 0o644
 	}
 	return data, perm, nil
@@ -383,7 +452,7 @@ func (j *Journal) restoreUnderValidatedRoot(
 		if err := parentRoot.Remove(baseName); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		return nil
+		return syncRootDir(parentRoot)
 	}
 	return atomicWriteInRoot(parentRoot, baseName, data, perm)
 }
@@ -427,6 +496,10 @@ func openAuthorizedParentRoot(
 						_ = curRoot.Close()
 						return nil, "", false, mkErr
 					}
+					if syncErr := syncRootDir(curRoot); syncErr != nil {
+						_ = curRoot.Close()
+						return nil, "", false, syncErr
+					}
 					info, err = curRoot.Lstat(seg)
 					if err != nil {
 						_ = curRoot.Close()
@@ -457,29 +530,28 @@ func openAuthorizedParentRoot(
 	return curRoot, baseName, true, nil
 }
 
-func atomicWriteInRoot(parent *os.Root, baseName string, data []byte, perm fs.FileMode) error {
+func atomicWriteInRoot(parent *os.Root, baseName string, data []byte, perm fs.FileMode) (retErr error) {
 	tmpName := ".dura-fj-" + rand.Text()
-	f, err := parent.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm)
+	f, err := parent.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
 	cleanup := true
 	defer func() {
 		if cleanup {
-			_ = parent.Remove(tmpName)
+			if rmErr := parent.Remove(tmpName); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				retErr = errors.Join(retErr, fmt.Errorf("filejournal: remove temp restore file %q: %w", tmpName, rmErr))
+			}
 		}
 	}()
 	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		return err
+		return errors.Join(err, f.Close())
 	}
 	if err := f.Chmod(perm); err != nil {
-		_ = f.Close()
-		return err
+		return errors.Join(err, f.Close())
 	}
 	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		return err
+		return errors.Join(err, f.Close())
 	}
 	if err := f.Close(); err != nil {
 		return err
@@ -488,7 +560,7 @@ func atomicWriteInRoot(parent *os.Root, baseName string, data []byte, perm fs.Fi
 		return err
 	}
 	cleanup = false
-	return nil
+	return syncRootDir(parent)
 }
 
 func canonicalizeTarget(path string) string {
@@ -602,9 +674,81 @@ func (t containedFileTool) Execute(ctx context.Context, args json.RawMessage, up
 	return t.inner.Execute(ctx, args, update)
 }
 
-func atomicWriteFile(target string, data []byte, perm fs.FileMode) error {
+func syncAncestors(dir string) error {
+	cur := filepath.Clean(dir)
+	for {
+		if err := syncDirFunc(cur); err != nil {
+			// Stop only when ascending into an unreadable system ancestor above the
+			// journal tree; never ignore real I/O or non-permission errors.
+			if errors.Is(err, os.ErrPermission) {
+				return nil
+			}
+			return err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return nil
+		}
+		cur = parent
+	}
+}
+
+func mkdirAllSynced(dir string, perm fs.FileMode) error {
+	dir = filepath.Clean(dir)
+	var missing []string
+	cur := dir
+	for {
+		if _, err := os.Stat(cur); err == nil {
+			break
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		missing = append(missing, cur)
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	// Create and sync one directory level at a time (top-down). If syncing a newly
+	// created directory or its parent fails, remove the empty newly created
+	// directory so a retry cannot mistake it for an already-durable directory.
+	for i := len(missing) - 1; i >= 0; i-- {
+		target := missing[i]
+		createdByUs := false
+		if err := os.Mkdir(target, perm); err == nil {
+			createdByUs = true
+		} else if !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		if err := syncDirFunc(target); err != nil {
+			if createdByUs {
+				if rmErr := os.Remove(target); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+					return errors.Join(err, fmt.Errorf("filejournal: rollback unsynced dir %q: %w", target, rmErr))
+				}
+			}
+			return err
+		}
+		if parent := filepath.Dir(target); parent != target {
+			if err := syncDirFunc(parent); err != nil {
+				if createdByUs {
+					if rmErr := os.Remove(target); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+						return errors.Join(err, fmt.Errorf("filejournal: rollback unsynced dir %q: %w", target, rmErr))
+					}
+				}
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func atomicWriteFile(target string, data []byte, perm fs.FileMode) (retErr error) {
 	dir := filepath.Dir(target)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := mkdirAllSynced(dir, 0o755); err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(dir, ".dura-fj-*")
@@ -615,20 +759,19 @@ func atomicWriteFile(target string, data []byte, perm fs.FileMode) error {
 	cleanup := true
 	defer func() {
 		if cleanup {
-			_ = os.Remove(tmpPath)
+			if rmErr := os.Remove(tmpPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				retErr = errors.Join(retErr, fmt.Errorf("filejournal: remove temp restore file %q: %w", tmpPath, rmErr))
+			}
 		}
 	}()
 	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
+		return errors.Join(err, tmp.Close())
 	}
 	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
-		return err
+		return errors.Join(err, tmp.Close())
 	}
 	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
+		return errors.Join(err, tmp.Close())
 	}
 	if err := tmp.Close(); err != nil {
 		return err
@@ -637,5 +780,5 @@ func atomicWriteFile(target string, data []byte, perm fs.FileMode) error {
 		return err
 	}
 	cleanup = false
-	return nil
+	return syncDir(dir)
 }

@@ -22,12 +22,15 @@ var mutations = struct {
 }{queues: make(map[string]*list.List)}
 
 func mutateFile(ctx context.Context, path string, run func() error) error {
-	mutations.Lock()
 	key, err := mutationKey(path, 0)
 	if err != nil {
-		mutations.Unlock()
 		return err
 	}
+	return mutateFileWithKey(ctx, key, run)
+}
+
+func mutateFileWithKey(ctx context.Context, key string, run func() error) error {
+	mutations.Lock()
 	queue := mutations.queues[key]
 	if queue == nil {
 		queue = list.New()
@@ -114,6 +117,10 @@ func writeTool(ctx context.Context, cwd string, raw json.RawMessage, _ func(stri
 	if err != nil {
 		return nil, err
 	}
+	return writeSuccessResult(path, content), nil
+}
+
+func writeSuccessResult(path, content string) []agent.Block {
 	output := &headOutput{maxLines: maxLines}
 	for line := range strings.SplitSeq(strings.TrimSuffix(content, "\n"), "\n") {
 		output.add(line, len(line))
@@ -127,5 +134,5 @@ func writeTool(ctx context.Context, cwd string, raw json.RawMessage, _ func(stri
 	}
 	return previewResult("Successfully wrote to "+path, ToolPreview{
 		Name: "write", Path: path, Content: output.text.String(), Notice: notice,
-	}), nil
+	})
 }

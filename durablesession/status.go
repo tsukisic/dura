@@ -45,6 +45,11 @@ func (s *Session) SessionStatus(ctx context.Context) (sdk.SessionStatus, error) 
 	if err != nil {
 		return sdk.SessionStatus{}, err
 	}
+	if status.HasPending {
+		if live, ok := s.liveActiveSnapshot(); ok {
+			progress = live
+		}
+	}
 	status.Progress = sessionProgress(progress)
 	return status, nil
 }

@@ -18,7 +18,7 @@ func (s *Session) Queue(ctx context.Context, clear bool) (sdk.Queue, error) {
 		if err != nil {
 			return err
 		}
-		queue = sdk.QueueText(state.Steer, state.FollowUp)
+		queue = sdk.QueueText(queuedToMessages(state.Steer), queuedToMessages(state.FollowUp))
 		if clear && (len(state.Steer) > 0 || len(state.FollowUp) > 0) {
 			state.Steer, state.FollowUp = nil, nil
 			return tx.PutDocument(stateDocument, state)
@@ -56,9 +56,36 @@ func (s *Session) CompactWithInstructions(ctx context.Context, keepLast int, ins
 func (s *Session) Controls() *sdk.Controls { return s.controls }
 
 // SteerMessage queues text and images for the next turn.
-func (s *Session) SteerMessage(message agent.Message) error { return s.enqueueMessage(message, true) }
+func (s *Session) SteerMessage(message agent.Message) error {
+	return s.enqueueMessage(message, true, "")
+}
 
 // FollowUpMessage queues text and images after the current exchange.
 func (s *Session) FollowUpMessage(message agent.Message) error {
-	return s.enqueueMessage(message, false)
+	return s.enqueueMessage(message, false, "")
+}
+
+// SteerKeep queues a steering message with onAbort="keep" so it survives explicit Abort().
+func (s *Session) SteerKeep(message agent.Message) error {
+	return s.enqueueMessage(message, true, QueueOnAbortKeep)
+}
+
+// FollowUpKeep queues a follow-up message with onAbort="keep" so it survives explicit Abort().
+func (s *Session) FollowUpKeep(message agent.Message) error {
+	return s.enqueueMessage(message, false, QueueOnAbortKeep)
+}
+
+func takeQueuedMessages(queue *[]QueuedMessage, mode sdk.QueueMode) []agent.Message {
+	msgs := queuedToMessages(*queue)
+	taken := sdk.TakeQueued(&msgs, mode)
+	if mode == sdk.QueueAll {
+		*queue = nil
+	} else {
+		(*queue)[0] = QueuedMessage{}
+		*queue = (*queue)[1:]
+		if len(*queue) == 0 {
+			*queue = nil
+		}
+	}
+	return taken
 }

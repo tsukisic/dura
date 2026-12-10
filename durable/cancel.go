@@ -95,7 +95,6 @@ func (tx *Tx) markCanceled(scope, filter, reason string, args ...any) error {
 		if err := rows.Scan(&canceled); err != nil {
 			return err
 		}
-		tx.noteTask(canceled)
 		tx.cancelIDs = append(tx.cancelIDs, canceled)
 		tx.dirty = true
 	}

@@ -9,7 +9,11 @@ import (
 	"github.com/tsukisic/dura/durable"
 )
 
-var compactionUsageDocument = durable.DocumentDefinition{Key: "dura.conversation.compaction.usage", Version: 1}
+var compactionUsageDocument = durable.DocumentDefinition{
+	Key:     "dura.conversation.compaction.usage",
+	Version: 1,
+	History: durable.HistorySnapshot,
+}
 
 // CompactionUsage returns committed summarization usage by configured model.
 // It includes attempts that fail, retry, or produce a stale summary.

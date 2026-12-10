@@ -18,22 +18,19 @@ type DocumentDefinition struct {
 	Migrate func(value json.RawMessage, fromVersion int) (any, error)
 }
 
-// DocumentHistory controls revision retention and eligibility for deferred writes.
+// DocumentHistory controls revision retention for a document.
 // The zero value keeps all stored revisions.
 type DocumentHistory string
 
 const (
-	// HistoryLatest allows deferred updates and keeps all stored revisions.
-	HistoryLatest DocumentHistory = "latest"
-	// HistorySnapshot allows deferred updates and stores only the last value
-	// per incarnation. Revision numbers and commit publications keep advancing.
-	// A slow watcher skips replaced values. Historical reads of replaced
-	// revisions return ErrNotFound.
+	// HistorySnapshot stores only the last revision per incarnation.
+	// Revision numbers keep advancing, and superseded revisions are deleted
+	// in the same transaction.
 	HistorySnapshot DocumentHistory = "snapshot"
 )
 
-// Document is a detached revision. Snapshot and subscription reads may
-// migrate Value in memory and report the original version in StoredVersion.
+// Document is a detached revision. Snapshot reads may migrate Value in memory
+// and report the original version in StoredVersion.
 type Document struct {
 	Key           string
 	Revision      int64
@@ -42,10 +39,7 @@ type Document struct {
 	Value         json.RawMessage
 	Record        DocumentRecord
 	Commit        CommitSeq
-	// Deferred marks live content ahead of this stored Revision and Commit.
-	Deferred bool
-	// Carry the writer's retention policy through deferred flushes.
-	snapshotOnly bool
+	snapshotOnly  bool
 }
 
 func (def DocumentDefinition) validate() error {
@@ -126,47 +120,24 @@ func (def DocumentDefinition) materialize(doc Document) (Document, error) {
 	return doc, nil
 }
 
-// Snapshot returns the current document without persisting a migration.
-func (r *Runtime) Snapshot(ctx context.Context, def DocumentDefinition) (Document, error) {
-	if err := def.validate(); err != nil {
-		return Document{}, err
-	}
-	if _, err := r.updates(); err != nil {
-		return Document{}, err
-	}
-	doc, err := r.snapshotLive(ctx, def.Key)
-	if err != nil {
-		return Document{}, err
-	}
-	if doc.Deferred && doc.StoredVersion != def.Version {
-		err := r.Transaction(ctx, func(tx *Tx) error {
-			stored, err := tx.currentDocument(0, def.Key)
-			if err != nil {
-				return err
-			}
-			tx.acquireDocument(stored)
-			if err := tx.storeAcquired(); err != nil {
-				return r.failStorage(err)
-			}
-			return nil
-		})
-		if err != nil {
-			return Document{}, err
-		}
-		return r.readDocument(ctx, def, currentDocument, 0, def.Key)
-	}
-	return def.materialize(doc)
+type documentKey struct {
+	owner TaskID
+	key   string
 }
 
-func (r *Runtime) snapshotLive(ctx context.Context, key string) (Document, error) {
-	if err := r.lockRead(ctx); err != nil {
+func keyFor(record DocumentRecord) documentKey { return documentKey{record.Owner, record.Key} }
+
+// Snapshot returns the current document without persisting a migration.
+func (r *Runtime) Snapshot(ctx context.Context, def DocumentDefinition) (Document, error) {
+	return r.readDocument(ctx, def, currentDocument, 0, def.Key)
+}
+
+func (tx *Tx) currentDocument(owner TaskID, key string) (Document, error) {
+	address := documentKey{owner, key}
+	if err := tx.awaitPublication(&address); err != nil {
 		return Document{}, err
 	}
-	defer r.unlockPublished()
-	if held, ok := r.held[documentKey{key: key}]; ok {
-		return held.detached(), nil
-	}
-	return scanDocument(r.db.QueryRowContext(ctx, currentDocument, 0, key))
+	return scanDocument(tx.sql.QueryRowContext(tx.ctx, currentDocument, owner, key))
 }
 
 func (r *Runtime) readDocument(ctx context.Context, def DocumentDefinition, query string, args ...any) (Document, error) {
@@ -200,8 +171,6 @@ func (tx *Tx) document(owner TaskID, def DocumentDefinition) (Document, error) {
 	if err != nil {
 		return Document{}, err
 	}
-	tx.setDocumentPolicy(doc, def)
-	doc = tx.acquireDocument(doc)
 	doc, err = def.materialize(doc)
 	if err != nil {
 		return Document{}, err
@@ -278,12 +247,6 @@ func (tx *Tx) writeDocument(doc Document, data []byte) (Document, error) {
 		return Document{}, err
 	}
 	if doc.Commit != seq {
-		if _, candidate := tx.policies[doc.Record.ID]; candidate {
-			if tx.docBaselines == nil {
-				tx.docBaselines = make(map[DocumentID]CommitSeq)
-			}
-			tx.docBaselines[doc.Record.ID] = doc.Commit
-		}
 		doc.Revision++
 	}
 	if _, err := tx.mutate(`INSERT INTO documents (document_id, revision, version, value, commit_seq)
@@ -297,15 +260,7 @@ func (tx *Tx) writeDocument(doc Document, data []byte) (Document, error) {
 			return Document{}, err
 		}
 	}
-	doc.StoredVersion, doc.Commit, doc.Value, doc.Deferred = doc.Version, seq, bytes.Clone(data), false
-	if _, candidate := tx.policies[doc.Record.ID]; candidate {
-		if tx.docValues == nil {
-			tx.docValues = make(map[DocumentID]Document)
-		}
-		staged := doc
-		staged.Value = bytes.Clone(doc.Value)
-		tx.docValues[doc.Record.ID] = staged
-	}
+	doc.StoredVersion, doc.Commit, doc.Value = doc.Version, seq, bytes.Clone(data)
 	tx.noteDocument(DocumentChange{Kind: DocumentChanged, Record: doc.Record, Revision: doc.Revision})
 	return doc, nil
 }

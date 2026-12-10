@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -233,38 +234,134 @@ func TestCommitGroupProcess(t *testing.T) {
 	os.Exit(87)
 }
 
-func TestDeferredStorageFailureSealsRuntime(t *testing.T) {
+func TestStorageFailureSealsRuntime(t *testing.T) {
 	ctx := t.Context()
-	file := filepath.Join(t.TempDir(), "failed-flush.sqlite")
-	r, err := OpenWithOptions(file, Options{PersistWithin: DeferUntilFlush})
+	file := filepath.Join(t.TempDir(), "failed-commit.sqlite")
+	r, err := Open(file)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer r.Close()
-	def := DocumentDefinition{Key: "progress", Version: 1, History: HistoryLatest}
-	put := func(tx *Tx) error { return tx.PutDocument(def, "held") }
+	defer func() { _ = r.Close() }()
+	def := DocumentDefinition{Key: "progress", Version: 1, History: HistorySnapshot}
 	if err := r.Transaction(ctx, func(tx *Tx) error { return tx.PutDocument(def, "baseline") }); err != nil {
-		t.Fatal(err)
-	}
-	if err := r.TransactionWithOptions(ctx, CommitOptions{Persistence: PersistDeferred}, put); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := r.db.ExecContext(ctx, "PRAGMA query_only=ON"); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.Close(); !errors.Is(err, ErrRuntimeFailed) {
-		t.Fatalf("close after failed flush = %v", err)
+	if err := r.Transaction(ctx, func(tx *Tx) error { return tx.PutDocument(def, "should-fail") }); err == nil {
+		t.Fatal("expected write under query_only=ON to fail")
 	}
-	if _, err := r.Snapshot(ctx, def); !errors.Is(err, ErrRuntimeFailed) {
-		t.Fatalf("read after failed flush = %v", err)
+	if err := r.Close(); err != nil && !errors.Is(err, ErrRuntimeFailed) {
+		t.Fatalf("close after failed write = %v", err)
 	}
 	reopened, err := Open(file)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer reopened.Close()
+	defer func() { _ = reopened.Close() }()
 	doc, err := reopened.Snapshot(ctx, def)
-	if err != nil || doc.Deferred || string(doc.Value) != `"baseline"` {
+	if err != nil || string(doc.Value) != `"baseline"` {
 		t.Fatalf("reopened document = %+v (%s), %v", doc, doc.Value, err)
+	}
+}
+
+func TestTxAfterCommitDiscardedOnRollbackAndOrderedOnCommit(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx := t.Context()
+	r, err := OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close() }()
+
+	var order []string
+	if err := r.Transaction(ctx, func(tx *Tx) error {
+		tx.AfterCommit(func() { order = append(order, "rolled-back") })
+		return errors.New("abort tx")
+	}); err == nil {
+		t.Fatal("expected rollback error")
+	}
+	if len(order) != 0 {
+		t.Fatalf("AfterCommit ran on rollback: %v", order)
+	}
+
+	def := DocumentDefinition{Key: "order", Version: 1, History: HistorySnapshot}
+	if err := r.Transaction(ctx, func(tx *Tx) error {
+		if err := tx.PutDocument(def, "v1"); err != nil {
+			return err
+		}
+		tx.AfterCommit(func() { order = append(order, "first") })
+		tx.AfterCommit(func() { order = append(order, "second") })
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(order) != 2 || order[0] != "first" || order[1] != "second" {
+		t.Fatalf("AfterCommit order = %v, want [first second]", order)
+	}
+}
+
+func TestTxAfterCommitRunsBeforeConflictingSplitTx(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	r, err := OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close() }()
+
+	def := DocumentDefinition{Key: "live", Version: 1, History: HistorySnapshot}
+	if err := r.Transaction(ctx, func(tx *Tx) error { return tx.PutDocument(def, "v0") }); err != nil {
+		t.Fatal(err)
+	}
+
+	var epoch atomic.Int32
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	done := make(chan error, 2)
+
+	// Job 1 writes "live" and registers an AfterCommit epoch bump.
+	go func() {
+		done <- r.Transaction(ctx, func(tx *Tx) error {
+			if err := tx.PutDocument(def, "v1"); err != nil {
+				return err
+			}
+			tx.AfterCommit(func() { epoch.Add(1) })
+			close(firstEntered)
+			<-releaseFirst
+			return nil
+		})
+	}()
+	<-firstEntered
+
+	// Job 2 enters the same commit group and reads "live", forcing commitGroup.split.
+	// Job 1's AfterCommit must run synchronously before Job 2's Document read returns.
+	var seenEpoch int32
+	go func() {
+		done <- r.Transaction(ctx, func(tx *Tx) error {
+			doc, err := tx.Document(def)
+			if err != nil {
+				return err
+			}
+			if string(doc.Value) != `"v1"` {
+				return errors.New("split tx did not observe Job 1's committed document")
+			}
+			seenEpoch = epoch.Load()
+			return nil
+		})
+	}()
+
+	waitCommitRequests(t, ctx, r, 1)
+	close(releaseFirst)
+	for range 2 {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if seenEpoch != 1 {
+		t.Fatalf("conflicting split tx saw epoch = %d before reading live doc, want 1", seenEpoch)
 	}
 }

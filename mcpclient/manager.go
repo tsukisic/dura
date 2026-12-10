@@ -217,6 +217,9 @@ func (m *Manager) registerLocked(label string, client *Client, tools []agent.Too
 	m.clients[label] = client
 	m.order = append(m.order, label)
 	m.tools = append(m.tools, accepted...)
+	slices.SortStableFunc(m.tools, func(a, b agent.Tool) int {
+		return strings.Compare(a.Spec().Name, b.Spec().Name)
+	})
 	return nil
 }
 

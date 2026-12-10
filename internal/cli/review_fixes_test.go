@@ -131,25 +131,40 @@ func TestP1_Hook_2_FailedProjectSwitchPreservesOriginalHooksAndPool(t *testing.T
 	}
 
 	// Verify Project A's BeforePrompt hook STILL fires on the active session after the failed switch!
-	var sawSystem string
-	captureProv := &captureSystemProvider{inner: cliStubProvider{text: "ok"}, captured: &sawSystem}
+	var sawReq agent.Request
+	captureProv := &captureRequestProvider{inner: cliStubProvider{text: "ok"}, captured: &sawReq}
 	if _, err := ws.SetExecution(captureProv, "BASE", nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := ws.Prompt(ctx, "hello after failed switch"); err != nil {
 		t.Fatalf("Prompt after failed switch: %v", err)
 	}
-	if !bytes.Contains([]byte(sawSystem), []byte("FROM_PROJECT_A")) {
-		t.Fatalf("original Project A BeforePrompt hook was lost after failed switch; system=%q", sawSystem)
+	if sawReq.System != "BASE" {
+		t.Fatalf("expected constant system prompt BASE, got %q", sawReq.System)
+	}
+	var foundPromptCtx bool
+	for _, m := range sawReq.Messages {
+		if m.Role != "user" {
+			continue
+		}
+		for _, blk := range m.Content {
+			if blk.Type == "text" && bytes.Contains([]byte(blk.Text), []byte("<prompt_context>")) && bytes.Contains([]byte(blk.Text), []byte("FROM_PROJECT_A")) {
+				foundPromptCtx = true
+				break
+			}
+		}
+	}
+	if !foundPromptCtx {
+		t.Fatalf("original Project A BeforePrompt hook was lost after failed switch; messages=%+v", sawReq.Messages)
 	}
 }
 
-type captureSystemProvider struct {
+type captureRequestProvider struct {
 	inner    agent.Provider
-	captured *string
+	captured *agent.Request
 }
 
-func (p *captureSystemProvider) Stream(ctx context.Context, req agent.Request, emit func(agent.Block) error) (agent.Reply, error) {
-	*p.captured = req.System
+func (p *captureRequestProvider) Stream(ctx context.Context, req agent.Request, emit func(agent.Block) error) (agent.Reply, error) {
+	*p.captured = req
 	return p.inner.Stream(ctx, req, emit)
 }

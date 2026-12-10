@@ -13,22 +13,22 @@ import (
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/internal/providercap"
-	"github.com/tsukisic/dura/sdk"
 	"github.com/tsukisic/dura/transcript"
 )
 
 type requestState struct {
-	ToolExecution     agent.ToolExecutionMode `json:"toolExecution,omitempty"`
-	ID                string                  `json:"id"`
-	Model             string                  `json:"model"`
-	System            string                  `json:"system,omitempty"`
-	PromptContext     string                  `json:"promptContext,omitempty"`
-	Tools             []declaredTool          `json:"tools,omitempty"`
-	ProviderVersion   string                  `json:"providerVersion,omitempty"`
-	ModelRouteVersion string                  `json:"modelRouteVersion,omitempty"`
-	ProviderPinned    bool                    `json:"providerPinned,omitempty"`
-	PreflightDone     bool                    `json:"preflightDone,omitempty"`
-	OverflowRetried   bool                    `json:"overflowRetried,omitempty"`
+	ToolExecution        agent.ToolExecutionMode `json:"toolExecution,omitempty"`
+	ID                   string                  `json:"id"`
+	Model                string                  `json:"model"`
+	System               string                  `json:"system,omitempty"`
+	PromptContext        string                  `json:"promptContext,omitempty"`
+	PromptContextEntryID string                  `json:"promptContextEntryId,omitempty"`
+	Tools                []declaredTool          `json:"tools,omitempty"`
+	ProviderVersion      string                  `json:"providerVersion,omitempty"`
+	ModelRouteVersion    string                  `json:"modelRouteVersion,omitempty"`
+	ProviderPinned       bool                    `json:"providerPinned,omitempty"`
+	PreflightDone        bool                    `json:"preflightDone,omitempty"`
+	OverflowRetried      bool                    `json:"overflowRetried,omitempty"`
 }
 
 func (request requestState) providerAvailable(provider agent.Provider) bool {
@@ -38,13 +38,75 @@ func (request requestState) providerAvailable(provider agent.Provider) bool {
 	return request.ModelRouteVersion == "" || providercap.ModelRouteVersion(provider, request.Model) == request.ModelRouteVersion
 }
 
-func (request requestState) modelRequest(messages []agent.Message) agent.Request {
+func (request requestState) modelRequest(messages []agent.Message, entryIDs []string) agent.Request {
 	specs := make([]agent.ToolSpec, len(request.Tools))
 	for i, tool := range request.Tools {
 		specs[i] = tool.Spec.Clone()
 	}
-	system := appendPromptSection(request.System, request.PromptContext)
-	return agent.Request{Model: request.Model, System: system, Messages: messages, Tools: specs}
+	projected := injectPromptContext(messages, entryIDs, request.PromptContext, request.PromptContextEntryID)
+	return agent.Request{Model: request.Model, System: request.System, Messages: projected, Tools: specs}
+}
+
+func injectPromptContext(messages []agent.Message, entryIDs []string, promptContext, anchorEntryID string) []agent.Message {
+	promptContext = strings.TrimSpace(promptContext)
+	if promptContext == "" || len(messages) == 0 {
+		return messages
+	}
+	targetIdx := -1
+	if anchorEntryID != "" {
+		if len(entryIDs) == len(messages) {
+			for i := len(entryIDs) - 1; i >= 0; i-- {
+				if entryIDs[i] == anchorEntryID && messages[i].Role == "user" {
+					targetIdx = i
+					break
+				}
+			}
+		}
+		// An explicit anchor that was compacted away or no longer exists in the
+		// active context must omit injection rather than attaching to an earlier
+		// user message or a compaction summary (which also uses Role == "user").
+		if targetIdx < 0 {
+			return messages
+		}
+	} else {
+		// Legacy checkpoints without an anchor entry ID fall back to the last
+		// user message in context.
+		for i := len(messages) - 1; i >= 0; i-- {
+			if messages[i].Role == "user" {
+				targetIdx = i
+				break
+			}
+		}
+	}
+	if targetIdx < 0 {
+		return messages
+	}
+	out := make([]agent.Message, len(messages))
+	for i, m := range messages {
+		out[i] = transcript.CloneMessage(m)
+	}
+	out[targetIdx].Content = append(out[targetIdx].Content, agent.Block{
+		Type: "text",
+		Text: "<prompt_context>\n" + promptContext + "\n</prompt_context>",
+	})
+	return out
+}
+
+func (s *Session) buildModelRequest(ctx context.Context, request requestState) agent.Request {
+	snap := s.TranscriptStateSnapshot()
+	var entryIDs []string
+	if strings.TrimSpace(request.PromptContext) != "" && len(snap.Entries) > 0 {
+		if tree, err := transcript.NewTree(ctx, snap.Entries); err == nil {
+			items := tree.Context()
+			if len(items) == len(snap.Messages) {
+				entryIDs = make([]string, len(items))
+				for i, item := range items {
+					entryIDs[i] = item.EntryID
+				}
+			}
+		}
+	}
+	return request.modelRequest(snap.Messages, entryIDs)
 }
 
 type turnState struct {
@@ -114,6 +176,11 @@ func (s *Session) prepare(ctx context.Context, task *durable.TaskContext) error 
 				routedEntryIDs = append(routedEntryIDs, item.EntryID)
 			}
 			request.PromptContext = strings.Join(contexts, "\n\n")
+			if request.PromptContext != "" {
+				request.PromptContextEntryID = prompts[len(prompts)-1].EntryID
+			} else {
+				request.PromptContextEntryID = ""
+			}
 			if s.testHook != nil {
 				if err := s.testHook("prepare_after_before_prompt"); err != nil {
 					s.releasePin()
@@ -131,7 +198,7 @@ func (s *Session) prepare(ctx context.Context, task *durable.TaskContext) error 
 		}
 		if state.Aborted {
 			aborted = true
-			return finishTask(tx, &state, context.Canceled.Error())
+			return s.finishTask(tx, &state, context.Canceled.Error())
 		}
 		if len(routedEntryIDs) > 0 {
 			if state.RoutedUserEntries == nil {
@@ -140,9 +207,16 @@ func (s *Session) prepare(ctx context.Context, task *durable.TaskContext) error 
 			for _, id := range routedEntryIDs {
 				state.RoutedUserEntries[id] = true
 			}
+			state.ActivePromptContext = request.PromptContext
+			state.PromptContextEntryID = request.PromptContextEntryID
 			if err := tx.PutDocument(stateDocument, state); err != nil {
 				return err
 			}
+		} else if request.PromptContext == "" && state.ActivePromptContext != "" {
+			// Inherit the active turn's prompt context across multi-step tool loops
+			// (advance -> phasePrepare) so the cached message prefix stays identical.
+			request.PromptContext = state.ActivePromptContext
+			request.PromptContextEntryID = state.PromptContextEntryID
 		}
 		return tx.Checkpoint(phaseModel, request)
 	})
@@ -165,14 +239,14 @@ func (s *Session) generate(ctx context.Context, task *durable.TaskContext) error
 	if err != nil {
 		return err
 	}
-	if aborted, err := s.abortIfCanceled(ctx, task, state); aborted {
+	if aborted, err := s.abortIfCanceled(ctx, task, state); err != nil || aborted {
 		return err
 	}
 	provider := s.pinRecoveredTools(request).provider
 	if !request.providerAvailable(provider) {
 		return s.failModel(ctx, task, errors.New("the model request's provider configuration is unavailable"))
 	}
-	modelRequest := request.modelRequest(s.Messages())
+	modelRequest := s.buildModelRequest(ctx, request)
 	if s.controls.AutoCompaction() && !request.PreflightDone && !request.OverflowRetried && s.autoCompaction.ShouldCompactForModel(modelRequest, provider) {
 		return s.startModelCompaction(ctx, task, request, "threshold", s.autoCompaction.Retain(), nil)
 	}
@@ -212,7 +286,7 @@ func (s *Session) generate(ctx context.Context, task *durable.TaskContext) error
 		return ctx.Err()
 	}, report)
 	if err == nil && reply.StopReason == "deferred" {
-		err = task.Commit(ctx, clearAssistantProgress)
+		err = task.Commit(ctx, s.clearAssistantProgress)
 		if err == nil {
 			err = s.acceptDeferred(ctx, task, request, provider, reply.Deferred)
 		}
@@ -263,7 +337,7 @@ func (s *Session) completeModel(ctx context.Context, task *durable.TaskContext, 
 		}
 	}
 	if s.controls.AutoCompaction() && agent.IsContextOverflow(err) && !request.OverflowRetried {
-		if err := task.Commit(ctx, clearAssistantProgress); err != nil {
+		if err := task.Commit(ctx, s.clearAssistantProgress); err != nil {
 			return err
 		}
 		if err := s.startModelCompaction(ctx, task, request, "overflow", 1, err); err != nil {
@@ -308,7 +382,7 @@ func (s *Session) completeModel(ctx context.Context, task *durable.TaskContext, 
 			return err
 		}
 		turn.AssistantIndex = state.Count
-		if err := startToolRoundProgress(tx, turn); err != nil {
+		if err := s.startToolRoundProgress(tx, turn); err != nil {
 			return err
 		}
 		if turn.hasResumableTools() {
@@ -338,7 +412,7 @@ func (s *Session) failModel(ctx context.Context, task *durable.TaskContext, reas
 		if state.Aborted && reason.Error() == context.Canceled.Error() {
 			status = "canceled"
 		}
-		return finishTask(tx, &state, reason.Error())
+		return s.finishTask(tx, &state, reason.Error())
 	})
 	if err == nil {
 		s.notifyTurnEnd(task.Task().ID, status, reason.Error())
@@ -460,7 +534,7 @@ func (s *Session) runTool(ctx context.Context, task *durable.TaskContext) error 
 			state.Aborted = true
 		}
 		for i := range entries {
-			if err := setToolProgressStatus(tx, turn.Request.ID, first+i, ToolDone); err != nil {
+			if err := s.setToolProgressStatus(tx, turn.Request.ID, first+i, ToolDone); err != nil {
 				return err
 			}
 			entries[i].ParentID = state.head()
@@ -480,7 +554,7 @@ func (s *Session) runTool(ctx context.Context, task *durable.TaskContext) error 
 				}
 				contextEntry = &ctxEntry
 			}
-			if err := clearToolRoundProgress(tx, turn.Request.ID); err != nil {
+			if err := s.clearToolRoundProgress(tx, turn.Request.ID); err != nil {
 				return err
 			}
 		}
@@ -524,7 +598,7 @@ func (s *Session) advance(ctx context.Context, task *durable.TaskContext) error 
 		if state.Aborted {
 			finishedStatus = "canceled"
 			finishedErr = context.Canceled.Error()
-			return finishTask(tx, &state, context.Canceled.Error())
+			return s.finishTask(tx, &state, context.Canceled.Error())
 		}
 		if turn.Handoff != nil {
 			entry, err := appendHandoff(tx, &state, *turn.Handoff, s.rt.Now())
@@ -543,14 +617,14 @@ func (s *Session) advance(ctx context.Context, task *durable.TaskContext) error 
 		var inputs []agent.Message
 		switch {
 		case len(state.Steer) > 0:
-			inputs = sdk.TakeQueued(&state.Steer, steering)
+			inputs = takeQueuedMessages(&state.Steer, steering)
 		case len(turn.Calls) > 0 && !turn.Terminate:
 			return tx.Checkpoint(phasePrepare, true)
 		case len(state.FollowUp) > 0:
-			inputs = sdk.TakeQueued(&state.FollowUp, followUp)
+			inputs = takeQueuedMessages(&state.FollowUp, followUp)
 		default:
 			finishedStatus = "completed"
-			return finishTask(tx, &state, "")
+			return s.finishTask(tx, &state, "")
 		}
 		for _, input := range inputs {
 			entry := transcript.MessageEntry(input)

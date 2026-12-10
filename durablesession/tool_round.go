@@ -147,7 +147,7 @@ func (s *Session) finishToolTasks(ctx context.Context, task *durable.TaskContext
 			}
 			contextEntry = &ctxEntry
 		}
-		if err := clearToolRoundProgress(tx, turn.Request.ID); err != nil {
+		if err := s.clearToolRoundProgress(tx, turn.Request.ID); err != nil {
 			return err
 		}
 		return tx.Checkpoint(phaseAdvance, turn)

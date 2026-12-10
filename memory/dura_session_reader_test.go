@@ -441,3 +441,81 @@ func TestDuraSessionReader_LegacyV1V2AndUninitializedEmptyDB(t *testing.T) {
 		t.Fatalf("baseline must not save watermark for user_version==0 DB: ok=%v wm=%+v err=%v", ok, wm, err)
 	}
 }
+
+func TestDuraSessionScanExcludesPromptContext(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx := context.Background()
+	engine, store, _ := sessionEngine(t)
+
+	sessionsRoot := t.TempDir()
+	workDir := filepath.Join(t.TempDir(), "repo-cache-b")
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(sessionsRoot, "prompt-ctx.sqlite")
+
+	var sawPromptCtx bool
+	prov := duraTestProvider{reply: func(req agent.Request) agent.Reply {
+		for _, m := range req.Messages {
+			for _, blk := range m.Content {
+				if strings.Contains(blk.Text, "<prompt_context>") && strings.Contains(blk.Text, "EPHEMERAL_RECALL_SECRET") {
+					sawPromptCtx = true
+				}
+			}
+		}
+		return agent.Reply{
+			StopReason: "stop",
+			Content:    []agent.Block{{Type: "text", Text: "clean assistant answer"}},
+		}
+	}}
+
+	s, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
+		CWD:      workDir,
+		Provider: prov,
+		Model:    "fixture",
+		System:   "SYS",
+	}, durablesession.Options{
+		Hooks: durablesession.HookFuncs{
+			OnBeforePrompt: func(_ context.Context, _ durablesession.BeforePromptEvent) (durablesession.BeforePromptResult, error) {
+				return durablesession.BeforePromptResult{AdditionalContext: "EPHEMERAL_RECALL_SECRET"}, nil
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetTranscriptMetadata(ctx, transcript.TranscriptMetadata{ID: "sess-no-echo", CWD: workDir}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Prompt(ctx, "real user question"); err != nil {
+		t.Fatal(err)
+	}
+	sid := s.SessionID()
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !sawPromptCtx {
+		t.Fatal("model request did not receive injected <prompt_context>")
+	}
+
+	roots := &SessionSourceRoots{Dura: []string{sessionsRoot}}
+	report, err := engine.ScanSessions(ctx, SessionScanOptions{
+		Roots:       roots,
+		QuietPeriod: 0,
+		Now:         time.Now().Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("ScanSessions: %v", err)
+	}
+	if report.Scanned != 1 || report.Retryable != 0 || report.GaveUp != 0 {
+		t.Fatalf("unexpected scan report: %+v", report)
+	}
+	n, _, bodies := countDuraEvents(t, store, sid)
+	joined := strings.Join(bodies, "\n")
+	if n != 2 || !strings.Contains(joined, "real user question") || !strings.Contains(joined, "clean assistant answer") {
+		t.Fatalf("unexpected scanned events: n=%d bodies=%v", n, bodies)
+	}
+	if strings.Contains(joined, "<prompt_context>") || strings.Contains(joined, "EPHEMERAL_RECALL_SECRET") {
+		t.Fatalf("memory scanner ingested ephemeral <prompt_context>: %s", joined)
+	}
+}

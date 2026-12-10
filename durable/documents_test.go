@@ -34,10 +34,6 @@ func TestDocumentRollbackAndMigration(t *testing.T) {
 	if err != nil || read.Revision != 1 || read.StoredVersion != 1 || string(read.Value) != `{"total":"42"}` {
 		t.Fatalf("migrated read: %+v, %v", read, err)
 	}
-	sub, err := r.WatchDocument(v2, read.Revision)
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	rollback := errors.New("roll back this transaction")
 	err = r.Transaction(ctx, func(tx *durable.Tx) error {
@@ -62,7 +58,7 @@ func TestDocumentRollbackAndMigration(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	change, err := sub.Next(ctx)
+	change, err := r.Snapshot(ctx, v2)
 	if err != nil || change.Revision != 2 || change.StoredVersion != 2 || string(change.Value) != `{"total":"84"}` {
 		t.Fatalf("committed revision: %+v, %v", change, err)
 	}

@@ -305,7 +305,6 @@ func (r *Runtime) reserve(ctx context.Context, last TaskID, scope scheduleScope,
 				WHERE id = ?`, data, aborting, row.ID); err != nil {
 				return err
 			}
-			tx.noteTask(row.ID)
 			row.Status = Running
 			task = &TaskContext{
 				runtime: r, definition: def, task: row.Task,
@@ -371,7 +370,6 @@ func (tx *Tx) resetRunningScope(crashed bool, scope scheduleScope) error {
 		if err := rows.Scan(&id); err != nil {
 			return err
 		}
-		tx.noteTask(id)
 		tx.dirty = true
 	}
 	return rows.Err()
@@ -488,9 +486,6 @@ func (t *TaskContext) invoke(runCtx context.Context) error {
 			// The cancellation owns the next reservation. Preserve the
 			// checkpoint until the children and this invocation have drained.
 			_, err := tx.exec("UPDATE tasks SET status = 'pending' WHERE id = ?", t.task.ID)
-			if err == nil {
-				tx.noteTask(t.task.ID)
-			}
 			return err
 		}
 		return tx.settle(t.task.ID, Faulted, nil, err.Error())

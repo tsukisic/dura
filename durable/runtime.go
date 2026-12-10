@@ -116,9 +116,6 @@ type Options struct {
 	// without arming a timer to use a Go timer. For a virtual clock, supply
 	// both Now and SetTimer.
 	SetTimer func(deadline time.Time, wake func()) (stop func())
-	// PersistWithin is the default deadline for deferred commits. Zero uses
-	// one second. DeferUntilFlush disables the deadline.
-	PersistWithin time.Duration
 }
 
 type schedulerRun struct {
@@ -144,13 +141,6 @@ type Runtime struct {
 	slots      chan struct{}
 	published  chan struct{}
 	storageErr error // guarded by mu
-
-	// Access held documents under the same gate as committed reads.
-	held          map[documentKey]heldDocument
-	liveSerial    uint64
-	deadline      time.Time
-	stopDeadline  func()
-	persistWithin time.Duration
 
 	mu            sync.Mutex
 	changed       chan struct{}
@@ -266,12 +256,6 @@ func (c *memoryConnector) Connect(ctx context.Context) (driver.Conn, error) {
 }
 
 func openRuntime(db *sql.DB, name, journalMode string, opts Options) (*Runtime, error) {
-	if opts.PersistWithin < 0 && opts.PersistWithin != DeferUntilFlush {
-		return nil, errors.Join(errors.New("durable: invalid persistence deadline"), db.Close())
-	}
-	if opts.PersistWithin == 0 {
-		opts.PersistWithin = time.Second
-	}
 	if opts.RestartLimit < -1 {
 		return nil, errors.Join(errors.New("durable: invalid restart limit"), db.Close())
 	}
@@ -300,8 +284,6 @@ func openRuntime(db *sql.DB, name, journalMode string, opts Options) (*Runtime, 
 	r.commits = make(chan *commitRequest, maxPendingCommits)
 	r.writerDone = make(chan struct{})
 	r.published = make(chan struct{}, 1)
-	r.held = make(map[documentKey]heldDocument)
-	r.persistWithin = opts.PersistWithin
 	go r.writeCommits()
 	return r, nil
 }
@@ -390,7 +372,7 @@ func (r *Runtime) initialize(ctx context.Context, journalMode string) error {
 		return err
 	}
 	if recovery.dirty {
-		if err := recovery.recordPublication(); err != nil {
+		if _, err := recovery.commitSequence(); err != nil {
 			return err
 		}
 	}
@@ -456,15 +438,9 @@ func (r *Runtime) closeRuntime(retainOwner bool) (*OwnerHandle, error) {
 		}
 		r.writes.Lock()
 		defer r.writes.Unlock()
-		flushErr := r.transactionWithOptions(context.Background(), CommitOptions{}, func(tx *Tx) error {
-			return tx.flushDeferred(false)
-		}, true)
 		close(r.commits)
 		<-r.writerDone
-		if r.stopDeadline != nil {
-			r.stopDeadline()
-		}
-		r.closeErr = errors.Join(r.foregroundRun.err, r.backgroundRun.err, flushErr, r.db.Close())
+		r.closeErr = errors.Join(r.foregroundRun.err, r.backgroundRun.err, r.db.Close())
 		if r.ownerLock != nil {
 			if retainOwner {
 				retained = &OwnerHandle{
@@ -565,26 +541,32 @@ func (r *Runtime) notifyLocked() {
 // Use it synchronously during that callback. Access SQLite through the Tx
 // while the callback holds the transaction.
 type Tx struct {
-	runtime      *Runtime
-	ctx          context.Context
-	sql          *sql.Tx
-	ended        bool
-	dirty        bool
-	task         *TaskContext
-	next         *transition
-	seq          CommitSeq
-	taskChanges  map[TaskID]struct{}
-	docChanges   map[DocumentID]DocumentChange
-	cancelIDs    []TaskID
-	statements   []sqlMutation
-	otherWrites  bool
-	group        *commitGroup
-	policies     map[DocumentID]struct{}
-	docValues    map[DocumentID]Document
-	acquired     map[documentKey]heldDocument
-	forceStore   bool
-	allowDefer   bool
-	docBaselines map[DocumentID]CommitSeq
+	runtime     *Runtime
+	ctx         context.Context
+	sql         *sql.Tx
+	ended       bool
+	dirty       bool
+	task        *TaskContext
+	next        *transition
+	seq         CommitSeq
+	docChanges  map[DocumentID]DocumentChange
+	cancelIDs   []TaskID
+	onCommit    []func()
+	statements  []sqlMutation
+	otherWrites bool
+	group       *commitGroup
+}
+
+// AfterCommit registers fn to run in exact SQLite commit order once this
+// transaction commits (on the commit writer during normal group publication, or
+// synchronously on a conflicting transaction's goroutine when a commit group
+// splits). Callbacks are discarded if the transaction returns an error or rolls
+// back, and must not perform blocking runtime calls.
+func (tx *Tx) AfterCommit(fn func()) {
+	if fn == nil || tx.ended {
+		return
+	}
+	tx.onCommit = append(tx.onCommit, fn)
 }
 
 func (tx *Tx) check() error {
@@ -596,13 +578,13 @@ func (tx *Tx) check() error {
 
 // Transaction atomically applies task submissions, signals, and document writes.
 func (r *Runtime) Transaction(ctx context.Context, change func(*Tx) error) error {
-	return r.TransactionWithOptions(ctx, CommitOptions{}, change)
+	return r.transaction(ctx, change, false)
 }
 
 func (r *Runtime) transaction(ctx context.Context, change func(*Tx) error, stopping bool) error {
 	r.writes.RLock()
 	defer r.writes.RUnlock()
-	return r.transactionWithOptions(ctx, CommitOptions{}, change, stopping)
+	return r.runTransaction(ctx, change, stopping)
 }
 
 func (tx *Tx) finish() error {

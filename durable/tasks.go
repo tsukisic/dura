@@ -114,9 +114,6 @@ func (tx *Tx) submit(owner TaskID, request Submission) (TaskID, error) {
 		return 0, err
 	}
 	id, err := result.LastInsertId()
-	if err == nil {
-		tx.noteTask(TaskID(id))
-	}
 	return TaskID(id), err
 }
 
@@ -246,19 +243,13 @@ func (t *TaskContext) readTask(ctx context.Context, id TaskID, read func(context
 // Commit atomically applies phase and database changes. A successful state
 // transition ends the phase's write access.
 func (t *TaskContext) Commit(ctx context.Context, change func(*Tx) error) error {
-	return t.CommitWithOptions(ctx, CommitOptions{}, change)
-}
-
-// CommitWithOptions applies phase changes with the selected persistence.
-// A transition always stores immediately.
-func (t *TaskContext) CommitWithOptions(ctx context.Context, opts CommitOptions, change func(*Tx) error) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if err := t.check(); err != nil {
 		return err
 	}
 	var transitioned bool
-	err := t.runtime.TransactionWithOptions(ctx, opts, func(tx *Tx) error {
+	err := t.runtime.Transaction(ctx, func(tx *Tx) error {
 		tx.task = t
 		if err := tx.requireRunning(t.task.ID); err != nil {
 			return err
@@ -543,9 +534,6 @@ func (tx *Tx) applyTransition() error {
 	}
 	_, err := tx.exec(`UPDATE tasks SET status = ?, phase = ?, checkpoint = ?, park = ?, wake = NULL, restarts = ?
 		WHERE id = ?`, next.status, next.phase, next.value, parked, restarts, id)
-	if err == nil {
-		tx.noteTask(id)
-	}
 	return err
 }
 
@@ -578,7 +566,6 @@ func (tx *Tx) settle(id TaskID, outcome TaskStatus, result []byte, reason string
 	if err != nil {
 		return err
 	}
-	tx.noteTask(id)
 	if status.Terminal() {
 		return tx.retireTaskDocuments(id)
 	}

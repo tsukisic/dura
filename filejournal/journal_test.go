@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -480,4 +482,288 @@ func runFaultChild(t *testing.T) {
 		}
 	}
 	_ = rt.RunUntilIdle(ctx)
+}
+
+func TestFileJournalTamperedPreimageFreezesAndPropagatesFreezeError(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx := context.Background()
+	cwd := t.TempDir()
+	stateDir := t.TempDir()
+	target := filepath.Join(cwd, "data.txt")
+	if err := os.WriteFile(target, []byte("original-data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	j, err := Open(cwd, stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapID, err := j.PrepareFile(ctx, "data.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Tamper with preimage bytes on disk.
+	preimagePath := filepath.Join(j.StateDir(), "file-journal", snapID, "preimage")
+	if err := os.WriteFile(preimagePath, []byte("tampered-data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	err = j.RestoreFile(ctx, snapID)
+	if !errors.Is(err, ErrJournalFrozen) {
+		t.Fatalf("tampered RestoreFile err = %v, want ErrJournalFrozen", err)
+	}
+	if !j.IsFrozen() {
+		t.Fatal("journal should be frozen after preimage tamper")
+	}
+	if _, err := j.PrepareFile(ctx, "data.txt"); !errors.Is(err, ErrJournalFrozen) {
+		t.Fatalf("PrepareFile after freeze = %v, want ErrJournalFrozen", err)
+	}
+
+	// Also verify Freeze write failure is joined into the returned recovery error (never swallowed).
+	if os.Geteuid() != 0 {
+		roState := t.TempDir()
+		j2, err := Open(cwd, roState)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap2, err := j2.PrepareFile(ctx, "data.txt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(j2.StateDir(), "file-journal", snap2, "preimage"), []byte("corrupt"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(j2.StateDir(), 0o500); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Chmod(j2.StateDir(), 0o700) }()
+
+		restoreErr := j2.RestoreFile(ctx, snap2)
+		if !errors.Is(restoreErr, ErrJournalFrozen) {
+			t.Fatalf("expected ErrJournalFrozen, got %v", restoreErr)
+		}
+		if !strings.Contains(restoreErr.Error(), "persist freeze marker") {
+			t.Fatalf("expected Freeze write error joined into RestoreFile error, got %v", restoreErr)
+		}
+	}
+}
+
+func TestFileJournalNonExistentTargetRollbackRemovesFile(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	for _, validated := range []bool{false, true} {
+		t.Run(fmt.Sprintf("validated=%t", validated), func(t *testing.T) {
+			ctx := context.Background()
+			cwd := t.TempDir()
+			stateDir := t.TempDir()
+
+			j, err := Open(cwd, stateDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if validated {
+				b, err := codingtools.NewRestrictedHostBackend(cwd, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				j.SetTargetValidator(b.ResolveAuthorizedWriteTarget)
+			}
+
+			snapID, err := j.PrepareFile(ctx, "sub/new-file.txt")
+			if err != nil {
+				t.Fatalf("PrepareFile for non-existent target: %v", err)
+			}
+			// Simulate partial creation of the new file.
+			created := filepath.Join(cwd, "sub", "new-file.txt")
+			if err := os.MkdirAll(filepath.Dir(created), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(created, []byte("partial"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := j.RestoreFileForIntent(ctx, snapID, "sub/new-file.txt"); err != nil {
+				t.Fatalf("RestoreFileForIntent (!meta.Existed): %v", err)
+			}
+			if _, err := os.Stat(created); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected newly created file to be removed on rollback, stat err = %v", err)
+			}
+			// Idempotent retry after target is already removed must still succeed and sync parent dir.
+			if err := j.RestoreFileForIntent(ctx, snapID, "sub/new-file.txt"); err != nil {
+				t.Fatalf("idempotent retry RestoreFileForIntent (!meta.Existed): %v", err)
+			}
+		})
+	}
+}
+
+func TestFileJournalMultiLevelOpenAndZeroModeRestore(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx := context.Background()
+	cwd := t.TempDir()
+	// Non-existent multi-level stateDir exercises mkdirAllSynced in Open.
+	stateDir := filepath.Join(t.TempDir(), "nested", "state", "dir")
+	j, err := Open(cwd, stateDir)
+	if err != nil {
+		t.Fatalf("Open multi-level stateDir: %v", err)
+	}
+
+	target := filepath.Join(cwd, "secret.txt")
+	if err := os.WriteFile(target, []byte("original"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(target, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(target, 0o600) }()
+
+	// PrepareFile requires read access to capture preimage on non-root, so verify ModeSet=true
+	// and legacy ModeSet=false behavior directly on restore.
+	if err := os.Chmod(target, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snapID, err := j.PrepareFile(ctx, "secret.txt")
+	if err != nil {
+		t.Fatalf("PrepareFile: %v", err)
+	}
+	// Rewrite meta.json with mode=0, modeSet=true to simulate a captured 0000 file.
+	metaPath := filepath.Join(j.StateDir(), "file-journal", snapID, "meta.json")
+	rawMeta, err := os.ReadFile(metaPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta entryMeta
+	if err := json.Unmarshal(rawMeta, &meta); err != nil {
+		t.Fatal(err)
+	}
+	meta.Mode = 0
+	meta.ModeSet = true
+	updatedMeta, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(metaPath, updatedMeta, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte("mutated"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.RestoreFile(ctx, snapID); err != nil {
+		t.Fatalf("RestoreFile 0000: %v", err)
+	}
+	if info, err := os.Stat(target); err != nil || info.Mode().Perm() != 0o000 {
+		t.Fatalf("restored 0000 mode = %o, want 0000 (err=%v)", info.Mode().Perm(), err)
+	}
+
+	// Legacy meta without modeSet (mode=0, modeSet=false) still defaults to 0644.
+	meta.ModeSet = false
+	legacyMeta, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(metaPath, legacyMeta, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.RestoreFile(ctx, snapID); err != nil {
+		t.Fatalf("RestoreFile legacy mode=0: %v", err)
+	}
+	if info, err := os.Stat(target); err != nil || info.Mode().Perm() != 0o644 {
+		t.Fatalf("restored legacy mode = %o, want 0644 (err=%v)", info.Mode().Perm(), err)
+	}
+}
+
+func TestFileJournalOpenRetryAfterSyncDirFailurePersistsAncestors(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	cwd := t.TempDir()
+	base := t.TempDir()
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateDir := filepath.Join(realBase, "a", "b", "state")
+
+	origSync := syncDirFunc
+	defer func() { syncDirFunc = origSync }()
+
+	// Case 1: first syncDir on the pre-existing ancestor fails during multi-level Open.
+	failedOnce := false
+	synced := map[string]int{}
+	syncDirFunc = func(dir string) error {
+		clean := filepath.Clean(dir)
+		if !failedOnce && clean == filepath.Clean(realBase) {
+			failedOnce = true
+			return errors.New("injected ancestor sync failure")
+		}
+		if err := origSync(dir); err != nil {
+			return err
+		}
+		synced[clean]++
+		return nil
+	}
+
+	if _, err := Open(cwd, stateDir); err == nil || !strings.Contains(err.Error(), "injected ancestor sync failure") {
+		t.Fatalf("first Open = %v, want injected ancestor sync failure", err)
+	}
+	if _, err := os.Stat(filepath.Join(realBase, "a")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unsynced dir 'a' should have been rolled back on sync failure, stat err = %v", err)
+	}
+
+	// Retry must succeed and sync the entire directory chain including realBase -> a -> b -> state -> file-journal.
+	clear(synced)
+	j, err := Open(cwd, stateDir)
+	if err != nil {
+		t.Fatalf("retry Open failed: %v", err)
+	}
+	for _, want := range []string{
+		realBase,
+		filepath.Join(realBase, "a"),
+		filepath.Join(realBase, "a", "b"),
+		stateDir,
+		filepath.Join(stateDir, "file-journal"),
+	} {
+		if synced[filepath.Clean(want)] == 0 {
+			t.Fatalf("retry Open missed syncDir on %q; synced=%v", want, synced)
+		}
+	}
+
+	// Case 2: directories already exist on disk (e.g. crash between Mkdir and syncDir);
+	// Open must still sync entriesDir, stateDir, and all accessible ancestors up through realBase.
+	clear(synced)
+	if _, err := Open(cwd, j.StateDir()); err != nil {
+		t.Fatalf("re-Open existing stateDir failed: %v", err)
+	}
+	for _, want := range []string{
+		realBase,
+		filepath.Join(realBase, "a"),
+		filepath.Join(realBase, "a", "b"),
+		stateDir,
+		filepath.Join(stateDir, "file-journal"),
+	} {
+		if synced[filepath.Clean(want)] == 0 {
+			t.Fatalf("re-Open missed unconditional ancestor syncDir on %q; synced=%v", want, synced)
+		}
+	}
+
+	// Case 3: simulate process crash AFTER creating higher-level dir "c" but BEFORE
+	// syncing its parent realBase ("c" exists, "c/d/state" does not). Re-opening
+	// must still sync realBase so "c"'s dirent in realBase is durable.
+	crashBase := filepath.Join(realBase, "crash-parent")
+	if err := os.MkdirAll(filepath.Join(crashBase, "c"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	clear(synced)
+	if _, err := Open(cwd, filepath.Join(crashBase, "c", "d", "state")); err != nil {
+		t.Fatalf("Open after partial high-level crash failed: %v", err)
+	}
+	for _, want := range []string{
+		realBase,
+		crashBase,
+		filepath.Join(crashBase, "c"),
+		filepath.Join(crashBase, "c", "d"),
+		filepath.Join(crashBase, "c", "d", "state"),
+		filepath.Join(crashBase, "c", "d", "state", "file-journal"),
+	} {
+		if synced[filepath.Clean(want)] == 0 {
+			t.Fatalf("Open after high-level crash missed syncDir on %q; synced=%v", want, synced)
+		}
+	}
 }

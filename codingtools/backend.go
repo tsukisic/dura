@@ -2,12 +2,14 @@ package codingtools
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -66,6 +68,7 @@ type Backend interface {
 // plus optional additional read-only roots.
 type RestrictedHostBackend struct {
 	root          string
+	rootInfo      os.FileInfo
 	readOnly      bool
 	readableRoots []string
 	runner        CommandRunner
@@ -100,7 +103,7 @@ func NewRestrictedHostBackendWithReadableRoots(root string, readOnly bool, reada
 	if err != nil {
 		return nil, fmt.Errorf("codingtools: normalize readable roots: %w", err)
 	}
-	return &RestrictedHostBackend{root: resolved, readOnly: readOnly, readableRoots: normReadable}, nil
+	return &RestrictedHostBackend{root: resolved, rootInfo: info, readOnly: readOnly, readableRoots: normReadable}, nil
 }
 
 // NewRestrictedHostBackendWithSandbox creates a workspace backend that enforces
@@ -137,8 +140,16 @@ func NewRestrictedHostBackendWithSandbox(root string, readOnly bool, runner Comm
 	if !readOnly && runner == nil {
 		return nil, fmt.Errorf("%w: sandbox runner is required for writable sandbox backend", ErrSandboxUnavailable)
 	}
+	rootInfo, err := os.Stat(norm.Root)
+	if err != nil {
+		return nil, err
+	}
+	if !rootInfo.IsDir() {
+		return nil, fmt.Errorf("codingtools: root %q is not a directory", norm.Root)
+	}
 	return &RestrictedHostBackend{
 		root:          norm.Root,
+		rootInfo:      rootInfo,
 		readOnly:      readOnly,
 		readableRoots: slices.Clone(norm.ReadableRoots),
 		runner:        runner,
@@ -411,7 +422,15 @@ func (b *RestrictedHostBackend) openConfinedAuth(ctx context.Context, relPath st
 			return nil, "", "", err
 		}
 	}
-	root, err := os.OpenRoot(matchedRoot)
+	var (
+		root *os.Root
+		err  error
+	)
+	if matchedRoot == b.root {
+		root, err = b.openAuthorizedRoot()
+	} else {
+		root, err = os.OpenRoot(matchedRoot)
+	}
 	if err != nil {
 		return nil, "", "", err
 	}
@@ -439,33 +458,263 @@ func (b *RestrictedHostBackend) ReadFile(ctx context.Context, relPath string) ([
 	return io.ReadAll(f)
 }
 
-func (b *RestrictedHostBackend) WriteFile(ctx context.Context, relPath string, data []byte) error {
+func (b *RestrictedHostBackend) openWriteParentRoot(ctx context.Context, relPath string, createParents bool) (*os.Root, string, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, "", err
 	}
 	if b.readOnly {
-		return errors.New("workspace is read-only")
+		return nil, "", errors.New("workspace is read-only")
 	}
 	root, _, rel, err := b.openConfinedAuth(ctx, relPath, true)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
-	defer func() { _ = root.Close() }()
-	if rel == "." {
-		return errors.New("cannot write to workspace root directory")
+	return openParentRootNoFollow(root, rel, createParents)
+}
+
+func (b *RestrictedHostBackend) openAuthorizedRoot() (*os.Root, error) {
+	root, err := os.OpenRoot(b.root)
+	if err != nil {
+		return nil, err
 	}
-	if dir := filepath.Dir(rel); dir != "." {
-		if err := root.MkdirAll(dir, 0o755); err != nil {
-			return err
+	if b.rootInfo != nil {
+		info, statErr := root.Lstat(".")
+		if statErr != nil {
+			_ = root.Close()
+			return nil, statErr
+		}
+		if !os.SameFile(b.rootInfo, info) {
+			_ = root.Close()
+			return nil, fmt.Errorf("workspace root %q identity changed since authorization", b.root)
 		}
 	}
-	f, err := root.OpenFile(rel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	return root, nil
+}
+
+func (b *RestrictedHostBackend) openLockedParentRoot(ctx context.Context, boundRel string, createParents bool) (*os.Root, string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+	if b.readOnly {
+		return nil, "", errors.New("workspace is read-only")
+	}
+	rel := filepath.Clean(boundRel)
+	if rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return nil, "", fmt.Errorf("invalid locked relative write path: %q", boundRel)
+	}
+	expectedAbs := filepath.Join(b.root, rel)
+	if b.policy != nil {
+		canonAbs, err := b.policy.ResolveAuthorizedTarget(expectedAbs, true)
+		if err != nil {
+			return nil, "", err
+		}
+		if filepath.Clean(canonAbs) != expectedAbs {
+			return nil, "", fmt.Errorf("locked write target %q changed before open", boundRel)
+		}
+	}
+	root, err := b.openAuthorizedRoot()
+	if err != nil {
+		return nil, "", err
+	}
+	return openParentRootNoFollow(root, rel, createParents)
+}
+
+func openParentRootNoFollow(root *os.Root, rel string, createParents bool) (*os.Root, string, error) {
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		_ = root.Close()
+		return nil, "", errors.New("cannot write to workspace root directory")
+	}
+	baseName := filepath.Base(rel)
+	dirPart := filepath.Dir(rel)
+	curRoot := root
+	if dirPart != "." {
+		for _, seg := range strings.Split(filepath.ToSlash(dirPart), "/") {
+			if seg == "" || seg == "." {
+				continue
+			}
+			info, statErr := curRoot.Lstat(seg)
+			if statErr != nil {
+				if errors.Is(statErr, os.ErrNotExist) && createParents {
+					if mkErr := curRoot.Mkdir(seg, 0o755); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+						_ = curRoot.Close()
+						return nil, "", mkErr
+					}
+					if syncErr := syncRootDir(curRoot); syncErr != nil {
+						_ = curRoot.Close()
+						return nil, "", syncErr
+					}
+					info, statErr = curRoot.Lstat(seg)
+				}
+				if statErr != nil {
+					_ = curRoot.Close()
+					return nil, "", statErr
+				}
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				_ = curRoot.Close()
+				return nil, "", fmt.Errorf("refusing symlink parent directory component %q", seg)
+			}
+			if !info.IsDir() {
+				_ = curRoot.Close()
+				return nil, "", fmt.Errorf("parent path component %q is not a directory", seg)
+			}
+			childRoot, childErr := openChildRootNoFollow(curRoot, seg)
+			if childErr != nil {
+				_ = curRoot.Close()
+				return nil, "", childErr
+			}
+			_ = curRoot.Close()
+			curRoot = childRoot
+		}
+	}
+	return curRoot, baseName, nil
+}
+
+func atomicWriteInParentRoot(ctx context.Context, parentRoot *os.Root, baseName string, data []byte, perm fs.FileMode, applyChmod bool) (retErr error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	createPerm := fs.FileMode(0o644)
+	if applyChmod {
+		createPerm = 0o600
+	}
+	tmpName := ".dura-write-" + rand.Text()
+	f, err := parentRoot.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, createPerm)
 	if err != nil {
 		return err
 	}
-	_, writeErr := f.Write(data)
+	cleanup := true
+	defer func() {
+		if cleanup {
+			if rmErr := parentRoot.Remove(tmpName); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				retErr = errors.Join(retErr, fmt.Errorf("remove temp write file %q: %w", tmpName, rmErr))
+			}
+		}
+	}()
+	if _, err := f.Write(data); err != nil {
+		return errors.Join(err, f.Close())
+	}
+	if applyChmod {
+		if err := f.Chmod(perm); err != nil {
+			return errors.Join(err, f.Close())
+		}
+	}
+	if err := f.Sync(); err != nil {
+		return errors.Join(err, f.Close())
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := parentRoot.Rename(tmpName, baseName); err != nil {
+		return err
+	}
+	cleanup = false
+	return syncRootDir(parentRoot)
+}
+
+func writeFileInParentRoot(ctx context.Context, parentRoot *os.Root, baseName, displayPath string, data []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	var (
+		perm    fs.FileMode
+		hasPerm bool
+	)
+	if info, statErr := parentRoot.Lstat(baseName); statErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to overwrite symlink target: %s", displayPath)
+		}
+		if info.IsDir() {
+			return fmt.Errorf("cannot overwrite directory: %s", displayPath)
+		}
+		perm = info.Mode().Perm()
+		hasPerm = true
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return statErr
+	}
+	return atomicWriteInParentRoot(ctx, parentRoot, baseName, data, perm, hasPerm)
+}
+
+func editFileInParentRoot(ctx context.Context, parentRoot *os.Root, baseName, displayPath string, transform func([]byte) ([]byte, error)) error {
+	f, err := openFileNoFollow(parentRoot, baseName)
+	if err != nil {
+		return err
+	}
+	info, statErr := f.Stat()
+	if statErr != nil {
+		_ = f.Close()
+		return statErr
+	}
+	if info.IsDir() {
+		_ = f.Close()
+		return fmt.Errorf("cannot edit directory: %s", displayPath)
+	}
+	rawContent, readErr := io.ReadAll(f)
 	closeErr := f.Close()
-	return errors.Join(writeErr, closeErr)
+	if readErr != nil {
+		return errors.Join(readErr, closeErr)
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	updated, err := transform(rawContent)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return atomicWriteInParentRoot(ctx, parentRoot, baseName, updated, info.Mode().Perm(), true)
+}
+
+func (b *RestrictedHostBackend) WriteFile(ctx context.Context, relPath string, data []byte) error {
+	parentRoot, baseName, err := b.openWriteParentRoot(ctx, relPath, true)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = parentRoot.Close() }()
+	return writeFileInParentRoot(ctx, parentRoot, baseName, relPath, data)
+}
+
+// WriteLockedRel writes data to a pre-resolved, symlink-free canonical relative
+// path under b.root without re-resolving symlinks, enforcing O_NOFOLLOW across
+// every parent component and the target entry so the locked mutation key and
+// opened parent directory handle cannot diverge.
+func (b *RestrictedHostBackend) WriteLockedRel(ctx context.Context, boundRel string, data []byte) error {
+	parentRoot, baseName, err := b.openLockedParentRoot(ctx, boundRel, true)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = parentRoot.Close() }()
+	return writeFileInParentRoot(ctx, parentRoot, baseName, boundRel, data)
+}
+
+// EditFile reads, transforms, and atomically replaces a single file under one
+// pinned parent directory handle so authorization, read, temp write, rename,
+// and directory fsync are all bound to the same target inode.
+func (b *RestrictedHostBackend) EditFile(ctx context.Context, relPath string, transform func([]byte) ([]byte, error)) error {
+	parentRoot, baseName, err := b.openWriteParentRoot(ctx, relPath, false)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = parentRoot.Close() }()
+	return editFileInParentRoot(ctx, parentRoot, baseName, relPath, transform)
+}
+
+// EditLockedRel reads, transforms, and atomically replaces a pre-resolved,
+// symlink-free canonical relative path under b.root without re-resolving
+// symlinks, binding read, temp write, rename, and syncDir directly to the
+// locked mutation target via O_NOFOLLOW traversal from b.root.
+func (b *RestrictedHostBackend) EditLockedRel(ctx context.Context, boundRel string, transform func([]byte) ([]byte, error)) error {
+	parentRoot, baseName, err := b.openLockedParentRoot(ctx, boundRel, false)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = parentRoot.Close() }()
+	return editFileInParentRoot(ctx, parentRoot, baseName, boundRel, transform)
 }
 
 func (b *RestrictedHostBackend) Stat(ctx context.Context, relPath string) (os.FileInfo, error) {
@@ -653,15 +902,82 @@ func backendRead(ctx context.Context, b Backend, raw json.RawMessage) ([]agent.B
 	return previewResult(out.text.String(), ToolPreview{Name: "read", Path: path, StartLine: start + 1}), nil
 }
 
+type authorizedWriteTargetResolver interface {
+	ResolveAuthorizedWriteTarget(string) (string, error)
+}
+
+type atomicFileEditor interface {
+	EditFile(ctx context.Context, relPath string, transform func([]byte) ([]byte, error)) error
+}
+
+type lockedRelWriter interface {
+	WriteLockedRel(ctx context.Context, boundRel string, data []byte) error
+}
+
+type lockedRelEditor interface {
+	EditLockedRel(ctx context.Context, boundRel string, transform func([]byte) ([]byte, error)) error
+}
+
+func resolveBackendWriteTarget(b Backend, rawPath string) (lockTarget string, boundPath string, err error) {
+	if resolver, ok := b.(authorizedWriteTargetResolver); ok {
+		target, err := resolver.ResolveAuthorizedWriteTarget(rawPath)
+		if err != nil {
+			return "", "", err
+		}
+		rel, relErr := filepath.Rel(b.Root(), target)
+		if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			return "", "", fmt.Errorf("resolved write target %q escapes backend root %q", target, b.Root())
+		}
+		return filepath.Clean(target), filepath.Clean(rel), nil
+	}
+	return filepath.Join(b.Root(), rawPath), rawPath, nil
+}
+
+func verifyLockedWriteTarget(b Backend, boundPath, lockedTarget string) error {
+	resolver, ok := b.(authorizedWriteTargetResolver)
+	if !ok {
+		return nil
+	}
+	recheck, err := resolver.ResolveAuthorizedWriteTarget(boundPath)
+	if err != nil {
+		return err
+	}
+	if filepath.Clean(recheck) != filepath.Clean(lockedTarget) {
+		return fmt.Errorf("write target %q changed while waiting for lock", boundPath)
+	}
+	return nil
+}
+
 func backendWrite(ctx context.Context, b Backend, raw json.RawMessage) ([]agent.Block, error) {
 	path, content, err := decodeWriteArgs(raw)
 	if err != nil {
 		return nil, err
 	}
-	if err := b.WriteFile(ctx, path, []byte(content)); err != nil {
+	target, boundPath, err := resolveBackendWriteTarget(b, path)
+	if err != nil {
 		return nil, err
 	}
-	return previewResult("Successfully wrote to "+path, ToolPreview{Name: "write", Path: path}), nil
+	runWrite := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if lw, ok := b.(lockedRelWriter); ok {
+			return lw.WriteLockedRel(ctx, boundPath, []byte(content))
+		}
+		if err := verifyLockedWriteTarget(b, boundPath, target); err != nil {
+			return err
+		}
+		return b.WriteFile(ctx, boundPath, []byte(content))
+	}
+	if _, ok := b.(authorizedWriteTargetResolver); ok {
+		err = mutateFileWithKey(ctx, target, runWrite)
+	} else {
+		err = mutateFile(ctx, target, runWrite)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return writeSuccessResult(path, content), nil
 }
 
 func backendEdit(ctx context.Context, b Backend, raw json.RawMessage) ([]agent.Block, error) {
@@ -669,15 +985,67 @@ func backendEdit(ctx context.Context, b Backend, raw json.RawMessage) ([]agent.B
 	if err != nil {
 		return nil, err
 	}
-	rawContent, err := b.ReadFile(ctx, path)
-	if err != nil {
-		return nil, fmt.Errorf("could not edit file: %s: %w", path, err)
-	}
-	final, diff, err := applyFileEdits(rawContent, path, edits)
+	target, boundPath, err := resolveBackendWriteTarget(b, path)
 	if err != nil {
 		return nil, err
 	}
-	if err := b.WriteFile(ctx, path, []byte(final)); err != nil {
+	var diff string
+	runEdit := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if le, ok := b.(lockedRelEditor); ok {
+			if err := le.EditLockedRel(ctx, boundPath, func(rawContent []byte) ([]byte, error) {
+				final, d, err := applyFileEdits(rawContent, path, edits)
+				if err != nil {
+					return nil, err
+				}
+				diff = d
+				return []byte(final), nil
+			}); err != nil {
+				return fmt.Errorf("could not edit file: %s: %w", path, err)
+			}
+			return nil
+		}
+		if err := verifyLockedWriteTarget(b, boundPath, target); err != nil {
+			return err
+		}
+		if editor, ok := b.(atomicFileEditor); ok {
+			if err := editor.EditFile(ctx, boundPath, func(rawContent []byte) ([]byte, error) {
+				final, d, err := applyFileEdits(rawContent, path, edits)
+				if err != nil {
+					return nil, err
+				}
+				diff = d
+				return []byte(final), nil
+			}); err != nil {
+				return fmt.Errorf("could not edit file: %s: %w", path, err)
+			}
+			return nil
+		}
+		rawContent, err := b.ReadFile(ctx, boundPath)
+		if err != nil {
+			return fmt.Errorf("could not edit file: %s: %w", path, err)
+		}
+		final, d, err := applyFileEdits(rawContent, path, edits)
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := b.WriteFile(ctx, boundPath, []byte(final)); err != nil {
+			return err
+		}
+		diff = d
+		return nil
+	}
+	if _, ok := b.(authorizedWriteTargetResolver); ok {
+		err = mutateFileWithKey(ctx, target, runEdit)
+	} else {
+		err = mutateFile(ctx, target, runEdit)
+	}
+	if err != nil {
 		return nil, err
 	}
 	return editSuccessResult(path, len(edits), diff), nil

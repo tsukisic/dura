@@ -15,7 +15,11 @@ import (
 	"github.com/tsukisic/dura/transcript"
 )
 
-var stateDocument = durable.DocumentDefinition{Key: "dura.conversation", Version: schemaVersion}
+var stateDocument = durable.DocumentDefinition{
+	Key:     "dura.conversation",
+	Version: schemaVersion,
+	History: durable.HistorySnapshot,
+}
 
 // TurnRecord tracks the durable admission and terminal receipt of one keyed turn.
 type TurnRecord struct {
@@ -45,22 +49,90 @@ func isTerminalTurnStatus(status string) bool {
 	}
 }
 
+// QueueOnAbortKeep marks a queued inbox message to survive explicit Abort().
+const QueueOnAbortKeep = "keep"
+
+// QueuedMessage is a persisted Steer or FollowUp entry in the durable inbox.
+// It embeds agent.Message so JSON remains flat and compatible with v7
+// []agent.Message readers in both upgrade and rollback directions.
+type QueuedMessage struct {
+	agent.Message
+	OnAbort string `json:"onAbort,omitempty"`
+}
+
+func (q *QueuedMessage) UnmarshalJSON(data []byte) error {
+	type flatQueuedMessage struct {
+		agent.Message
+		OnAbort string `json:"onAbort,omitempty"`
+	}
+	var flat flatQueuedMessage
+	if err := json.Unmarshal(data, &flat); err != nil {
+		return err
+	}
+	if flat.Role != "" || len(flat.Content) > 0 || flat.ToolCallID != "" {
+		q.Message = flat.Message
+		q.OnAbort = flat.OnAbort
+		return nil
+	}
+	var nested struct {
+		Message *agent.Message `json:"message"`
+		OnAbort string         `json:"onAbort"`
+	}
+	if err := json.Unmarshal(data, &nested); err != nil {
+		return err
+	}
+	if nested.Message != nil {
+		q.Message = *nested.Message
+		q.OnAbort = nested.OnAbort
+		return nil
+	}
+	q.Message = flat.Message
+	q.OnAbort = flat.OnAbort
+	return nil
+}
+
+func pruneAbortedQueue(queue []QueuedMessage) []QueuedMessage {
+	if len(queue) == 0 {
+		return nil
+	}
+	var kept []QueuedMessage
+	for _, item := range queue {
+		if item.OnAbort == QueueOnAbortKeep {
+			kept = append(kept, item)
+		}
+	}
+	return kept
+}
+
+func queuedToMessages(queue []QueuedMessage) []agent.Message {
+	if len(queue) == 0 {
+		return nil
+	}
+	msgs := make([]agent.Message, len(queue))
+	for i, item := range queue {
+		msgs[i] = item.Message
+	}
+	return msgs
+}
+
 type persistedState struct {
-	Active             durable.TaskID        `json:"active,omitempty"`
-	TraceID            string                `json:"traceId,omitempty"`
-	SessionID          string                `json:"sessionId,omitempty"`
-	SessionHookApplied bool                  `json:"sessionHookApplied,omitempty"`
-	SessionContext     string                `json:"sessionContext,omitempty"`
-	RoutedUserEntries  map[string]bool       `json:"routedUserEntries,omitempty"`
-	NextModel          string                `json:"nextModel,omitempty"` // selection awaiting a transcript entry
-	Count              int                   `json:"count"`
-	Head               string                `json:"head,omitempty"`
-	Steer              []agent.Message       `json:"steer,omitempty"`
-	FollowUp           []agent.Message       `json:"followUp,omitempty"`
-	LastToolTasks      []durable.TaskID      `json:"lastToolTasks,omitempty"`
-	CompactionWrites   []compactionWrite     `json:"compactionWrites,omitempty"`
-	Turns              map[string]TurnRecord `json:"turns,omitempty"`
-	Aborted            bool                  `json:"aborted,omitempty"`
+	Active               durable.TaskID        `json:"active,omitempty"`
+	TraceID              string                `json:"traceId,omitempty"`
+	SessionID            string                `json:"sessionId,omitempty"`
+	SessionHookApplied   bool                  `json:"sessionHookApplied,omitempty"`
+	SessionContext       string                `json:"sessionContext,omitempty"`
+	ActivePromptContext  string                `json:"activePromptContext,omitempty"`
+	PromptContextEntryID string                `json:"promptContextEntryId,omitempty"`
+	RoutedUserEntries    map[string]bool       `json:"routedUserEntries,omitempty"`
+	NextModel            string                `json:"nextModel,omitempty"` // selection awaiting a transcript entry
+	Count                int                   `json:"count"`
+	Head                 string                `json:"head,omitempty"`
+	Steer                []QueuedMessage       `json:"steer,omitempty"`
+	FollowUp             []QueuedMessage       `json:"followUp,omitempty"`
+	LastToolTasks        []durable.TaskID      `json:"lastToolTasks,omitempty"`
+	CompactionWrites     []compactionWrite     `json:"compactionWrites,omitempty"`
+	Turns                map[string]TurnRecord `json:"turns,omitempty"`
+	Aborted              bool                  `json:"aborted,omitempty"`
 }
 
 func (state persistedState) head() string {
@@ -80,6 +152,8 @@ func (state persistedState) idle() persistedState {
 		Count:              state.Count,
 		Head:               state.Head,
 		NextModel:          state.NextModel,
+		Steer:              state.Steer,
+		FollowUp:           state.FollowUp,
 		LastToolTasks:      state.LastToolTasks,
 		CompactionWrites:   state.CompactionWrites,
 		Turns:              state.Turns,
@@ -280,8 +354,8 @@ func readTranscript(document func(durable.DocumentDefinition) (durable.Document,
 	return entries, state, nil
 }
 
-func finishTask(tx *durable.Tx, state *persistedState, reason string) error {
-	if err := clearProgress(tx); err != nil {
+func (s *Session) finishTask(tx *durable.Tx, state *persistedState, reason string) error {
+	if err := s.clearProgress(tx); err != nil {
 		return err
 	}
 	status := "completed"
@@ -289,6 +363,8 @@ func finishTask(tx *durable.Tx, state *persistedState, reason string) error {
 	if reason != "" {
 		if state.Aborted && reason == context.Canceled.Error() {
 			status = "canceled"
+			state.Steer = pruneAbortedQueue(state.Steer)
+			state.FollowUp = pruneAbortedQueue(state.FollowUp)
 		} else {
 			status = "failed"
 		}
@@ -360,13 +436,27 @@ func (s *Session) abortIfCanceled(ctx context.Context, task *durable.TaskContext
 	if !state.Aborted {
 		return false, nil
 	}
+	if s.testHook != nil {
+		if err := s.testHook("abort_if_canceled_before_commit"); err != nil {
+			return false, err
+		}
+	}
+	var settled bool
 	err := task.Commit(ctx, func(tx *durable.Tx) error {
-		return finishTask(tx, &state, context.Canceled.Error())
+		current, err := readState(tx)
+		if err != nil {
+			return err
+		}
+		if !current.Aborted || current.Active != task.Task().ID {
+			return nil
+		}
+		settled = true
+		return s.finishTask(tx, &current, context.Canceled.Error())
 	})
-	if err == nil {
+	if err == nil && settled {
 		s.notifyTurnEnd(task.Task().ID, "canceled", context.Canceled.Error())
 	}
-	return true, err
+	return settled, err
 }
 
 func (s *Session) readTaskState(ctx context.Context) (persistedState, error) {

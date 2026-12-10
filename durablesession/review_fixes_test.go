@@ -391,7 +391,7 @@ func TestBeforePromptRoutesAllQueueAllEntriesInOrder(t *testing.T) {
 	var (
 		mu            sync.Mutex
 		routedPrompts []string
-		secondReqSys  string
+		secondReq     agent.Request
 		toolEntered   = make(chan struct{})
 		releaseTool   = make(chan struct{})
 	)
@@ -414,7 +414,7 @@ func TestBeforePromptRoutesAllQueueAllEntriesInOrder(t *testing.T) {
 			}, nil
 		default:
 			mu.Lock()
-			secondReqSys = req.System
+			secondReq = req
 			mu.Unlock()
 			return agent.Reply{StopReason: "stop", Content: []agent.Block{{Type: "text", Text: "all-done"}}}, nil
 		}
@@ -463,7 +463,7 @@ func TestBeforePromptRoutesAllQueueAllEntriesInOrder(t *testing.T) {
 
 	mu.Lock()
 	gotPrompts := append([]string(nil), routedPrompts...)
-	gotSys := secondReqSys
+	gotReq := secondReq
 	mu.Unlock()
 
 	want := []string{"initial", "steer-1", "steer-2", "steer-3"}
@@ -475,9 +475,22 @@ func TestBeforePromptRoutesAllQueueAllEntriesInOrder(t *testing.T) {
 			t.Fatalf("BeforePrompt[%d] = %q, want %q (all=%v)", i, gotPrompts[i], want[i], gotPrompts)
 		}
 	}
-	for _, needle := range []string{"CTX:steer-1", "CTX:steer-2", "CTX:steer-3"} {
-		if !strings.Contains(gotSys, needle) {
-			t.Fatalf("merged PromptContext missing %q in system prompt:\n%s", needle, gotSys)
+	if gotReq.System != "BASE" {
+		t.Fatalf("req.System should remain constant BASE, got %q", gotReq.System)
+	}
+	lastMsg := gotReq.Messages[len(gotReq.Messages)-1]
+	if lastMsg.Role != "user" {
+		t.Fatalf("expected last message to be anchor user steer-3, got %+v", lastMsg)
+	}
+	var mergedText string
+	for _, blk := range lastMsg.Content {
+		if blk.Type == "text" {
+			mergedText += blk.Text + "\n"
+		}
+	}
+	for _, needle := range []string{"<prompt_context>", "CTX:steer-1", "CTX:steer-2", "CTX:steer-3"} {
+		if !strings.Contains(mergedText, needle) {
+			t.Fatalf("merged PromptContext missing %q in anchor user message:\n%s", needle, mergedText)
 		}
 	}
 }

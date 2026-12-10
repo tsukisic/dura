@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"time"
 
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/durable"
@@ -27,6 +28,9 @@ type Options struct {
 	Trace *trace.Recorder
 	// TestHook is an optional synchronization/fault-injection callback for tests.
 	TestHook func(event string) error
+	// ProgressFlushInterval overrides the periodic SQLite flush interval for
+	// streaming live progress (defaults to 1s when <= 0).
+	ProgressFlushInterval time.Duration
 }
 
 // OpenWithOptions opens a durable session with application task definitions.

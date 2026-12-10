@@ -201,3 +201,31 @@ func TestManagerCollisionDetectionNeverOverwrites(t *testing.T) {
 	}
 	_ = c.Close(context.Background())
 }
+
+func TestManagerToolsGlobalSortedOrderAcrossCustomPrefixes(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	srvA := mockHTTPMCPServer(t, "a", "", []ToolDefinition{{Name: "zeta"}}, nil)
+	defer srvA.Close()
+	srvB := mockHTTPMCPServer(t, "b", "", []ToolDefinition{{Name: "alpha"}}, nil)
+	defer srvB.Close()
+
+	// Server "a" uses prefix "z__" ("z__zeta") while server "b" uses prefix "a__" ("a__alpha").
+	// Aggregated Tools() must sort globally by public tool name, not server registration order.
+	mgr, err := NewManager(context.Background(), map[string]Config{
+		"a": {Endpoint: srvA.URL, ToolPrefix: "z__"},
+		"b": {Endpoint: srvB.URL, ToolPrefix: "a__"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close(context.Background())
+
+	got := mgr.Tools()
+	if len(got) != 2 || got[0].Spec().Name != "a__alpha" || got[1].Spec().Name != "z__zeta" {
+		names := make([]string, len(got))
+		for i, tl := range got {
+			names[i] = tl.Spec().Name
+		}
+		t.Fatalf("Manager.Tools() = %v, want [a__alpha z__zeta]", names)
+	}
+}
