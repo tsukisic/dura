@@ -118,7 +118,7 @@ func openSession(ctx context.Context, path string, config sdk.Config, opts Optio
 		system: config.System, autoCompaction: config.AutoCompaction, controls: controls,
 		hooks: opts.Hooks, traceRec: opts.Trace, testHook: opts.TestHook,
 	}
-	s.live.init(opts.ProgressFlushInterval)
+	s.live.init(ctx, opts.ProgressFlushInterval)
 	if _, err := s.SetTools(config.Tools); err != nil {
 		return nil, err
 	}
@@ -252,13 +252,15 @@ func (s *Session) closeSession(retainOwner bool) (*durable.OwnerHandle, error) {
 			<-active.done
 		}
 		<-inputDone
-		s.stopLiveProgress()
+		liveCloseErr := s.stopLiveProgress()
 		s.releasePin()
+		var rtCloseErr error
 		if retainOwner {
-			retained, s.closeErr = s.rt.CloseRetainingOwnership()
+			retained, rtCloseErr = s.rt.CloseRetainingOwnership()
 		} else {
-			s.closeErr = s.rt.Close()
+			rtCloseErr = s.rt.Close()
 		}
+		s.closeErr = errors.Join(liveCloseErr, rtCloseErr)
 		if bg != nil {
 			<-bg.done
 			if bg.err != nil && !errors.Is(bg.err, context.Canceled) && !errors.Is(bg.err, durable.ErrClosed) {
@@ -570,43 +572,9 @@ func (s *Session) run(ctx context.Context, input *agent.Message) (err error) {
 	if err != nil {
 		return err
 	}
-	if input == nil && pending == 0 {
-		hasQueued, qErr := s.hasQueuedInput(op.ctx)
-		if qErr != nil {
-			return s.endOperation(op, agent.Event{}, qErr)
-		}
-		if !hasQueued {
-			return s.endOperation(op, agent.Event{}, nil)
-		}
-		var end agent.Event
-		defer func() { err = s.endOperation(op, end, err) }()
-		if err := s.ensureSessionStartHook(op.ctx); err != nil {
-			return err
-		}
-		s.mu.Lock()
-		request := s.newRequest()
-		s.mu.Unlock()
-		id, entries, err := s.submitQueued(op.ctx, generationStart{Request: request})
-		if err != nil {
-			s.releasePin()
-			return err
-		}
-		if id == 0 {
-			s.releasePin()
-			return nil
-		}
-		s.mu.Lock()
-		s.pending = id
-		s.mu.Unlock()
-		end.Type = agent.EventAgentEnd
-		s.emit(agent.Event{Type: agent.EventAgentStart})
-		for _, entry := range entries {
-			s.publishMessage(entry, entry.Message != nil && entry.Message.Role == "user")
-		}
-		return s.drive(op, id)
-	}
 	var end agent.Event
 	defer func() { err = s.endOperation(op, end, err) }()
+
 	if pending != 0 {
 		task, err := s.rt.GetTask(op.ctx, pending)
 		if err != nil {
@@ -621,15 +589,50 @@ func (s *Session) run(ctx context.Context, input *agent.Message) (err error) {
 			end = agent.Event{}
 			pending = 0
 		} else {
+			preState, stateErr := s.readTaskState(op.ctx)
+			if stateErr != nil {
+				return stateErr
+			}
+			preAborted := preState.Aborted && (task.Error == "" || task.Error == context.Canceled.Error())
 			end.Type = agent.EventAgentEnd
 			s.emit(agent.Event{Type: agent.EventAgentStart})
-			if err := s.drive(op, pending); err != nil {
-				return err
+			driveErr := s.drive(op, pending)
+			if driveErr != nil {
+				s.mu.Lock()
+				abortedDuringRun := op.aborted
+				s.mu.Unlock()
+				if !preAborted || abortedDuringRun || op.life.Err() != nil || !errors.Is(driveErr, context.Canceled) {
+					return driveErr
+				}
+				// A parked generation that was already canceled before this call is now
+				// retired. Continue directly when this call supplies new input or when
+				// surviving queued input (e.g. onAbort="keep") is ready to run.
+				if input == nil {
+					hasQueued, qErr := s.hasQueuedInput(op.ctx)
+					if qErr != nil {
+						return qErr
+					}
+					if !hasQueued {
+						return driveErr
+					}
+				}
+				settledEnd := end
+				settledEnd.Error = driveErr.Error()
+				s.emit(settledEnd)
+				end = agent.Event{}
+				pending = 0
 			}
 		}
 	}
 	if input == nil {
-		return nil
+		if pending != 0 {
+			return nil
+		}
+		hasQueued, qErr := s.hasQueuedInput(op.ctx)
+		if qErr != nil || !hasQueued {
+			return qErr
+		}
+		return s.runQueued(op, &end)
 	}
 	if err := s.ensureSessionStartHook(op.ctx); err != nil {
 		return err
@@ -651,6 +654,33 @@ func (s *Session) run(ctx context.Context, input *agent.Message) (err error) {
 	}
 	for _, entry := range entries {
 		s.publishMessage(entry, entry.Message.Role == "user")
+	}
+	return s.drive(op, id)
+}
+
+func (s *Session) runQueued(op *operation, end *agent.Event) error {
+	if err := s.ensureSessionStartHook(op.ctx); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	request := s.newRequest()
+	s.mu.Unlock()
+	id, entries, err := s.submitQueued(op.ctx, generationStart{Request: request})
+	if err != nil {
+		s.releasePin()
+		return err
+	}
+	if id == 0 {
+		s.releasePin()
+		return nil
+	}
+	s.mu.Lock()
+	s.pending = id
+	s.mu.Unlock()
+	end.Type = agent.EventAgentEnd
+	s.emit(agent.Event{Type: agent.EventAgentStart})
+	for _, entry := range entries {
+		s.publishMessage(entry, entry.Message != nil && entry.Message.Role == "user")
 	}
 	return s.drive(op, id)
 }

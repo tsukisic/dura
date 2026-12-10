@@ -443,6 +443,7 @@ func TestDuraSessionReader_LegacyV1V2AndUninitializedEmptyDB(t *testing.T) {
 }
 
 func TestDuraSessionScanExcludesPromptContext(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	ctx := context.Background()
 	engine, store, _ := sessionEngine(t)
 

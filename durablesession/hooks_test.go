@@ -604,6 +604,7 @@ func TestHooksPostToolUseOrderingAndTurnEndStatuses(t *testing.T) {
 }
 
 func TestPromptCacheVariantBConstantSystemAnchorAndNoTranscriptPollution(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "prompt-cache-b.sqlite")
 

@@ -551,9 +551,21 @@ type Tx struct {
 	seq         CommitSeq
 	docChanges  map[DocumentID]DocumentChange
 	cancelIDs   []TaskID
+	onCommit    []func()
 	statements  []sqlMutation
 	otherWrites bool
 	group       *commitGroup
+}
+
+// AfterCommit registers fn to run on the commit writer in exact SQLite commit
+// order once this transaction commits. Callbacks are discarded if the
+// transaction returns an error or rolls back, and must not perform blocking
+// runtime calls.
+func (tx *Tx) AfterCommit(fn func()) {
+	if fn == nil || tx.ended {
+		return
+	}
+	tx.onCommit = append(tx.onCommit, fn)
 }
 
 func (tx *Tx) check() error {

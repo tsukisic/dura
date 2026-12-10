@@ -27,6 +27,7 @@ type commitJob struct {
 	documents   map[documentKey]struct{}
 	otherWrites bool
 	cancelIDs   []TaskID
+	onCommit    []func()
 	dirty       bool
 	err         error
 }
@@ -200,6 +201,7 @@ func (g *commitGroup) stage(ctx context.Context, change func(*Tx) error, job *co
 		job.cancelIDs = tx.cancelIDs
 	}
 	settled = true
+	job.onCommit = tx.onCommit
 	if len(tx.docChanges) != 0 {
 		job.documents = make(map[documentKey]struct{}, len(tx.docChanges))
 		for _, change := range tx.docChanges {
@@ -263,6 +265,11 @@ func (g *commitGroup) publish() error {
 		if err == nil {
 			for _, job := range g.jobs {
 				r.publishCommit(job)
+				if job.err == nil {
+					for _, fn := range job.onCommit {
+						fn()
+					}
+				}
 			}
 		}
 		g.raw = nil

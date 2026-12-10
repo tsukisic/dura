@@ -243,6 +243,7 @@ func TestLocalAndBackendDifferentialSemantics(t *testing.T) {
 }
 
 func TestConcurrentBackendEditSerializedNoLostUpdates(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	dir := t.TempDir()
 	const workers = 16
 	var initial strings.Builder
@@ -303,6 +304,7 @@ func TestConcurrentBackendEditSerializedNoLostUpdates(t *testing.T) {
 }
 
 func TestRestrictedHostBackendAtomicWriteAndPreview(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	dir := t.TempDir()
 	b, err := NewRestrictedHostBackend(dir, false)
 	if err != nil {
@@ -361,5 +363,128 @@ func TestRestrictedHostBackendAtomicWriteAndPreview(t *testing.T) {
 	}
 	if preview.Name != "write" || preview.Path != "preview.txt" || preview.Content == "" || !strings.Contains(preview.Notice, "Showing first") {
 		t.Fatalf("unexpected backendWrite preview: %+v", preview)
+	}
+}
+
+func TestRestrictedHostBackendPreservesExactPermsAndSymlinkBinding(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	dir := t.TempDir()
+	b, err := NewRestrictedHostBackend(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify explicit Chmod restores exact existing mode bypassing process umask (e.g. 0666 and 0000).
+	widePath := filepath.Join(dir, "wide.txt")
+	if err := os.WriteFile(widePath, []byte("v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(widePath, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.WriteFile(context.Background(), "wide.txt", []byte("v2\n")); err != nil {
+		t.Fatalf("WriteFile 0666: %v", err)
+	}
+	if info, err := os.Stat(widePath); err != nil || info.Mode().Perm() != 0o666 {
+		t.Fatalf("overwritten mode = %o, want 0666 (err=%v)", info.Mode().Perm(), err)
+	}
+
+	if err := b.EditFile(context.Background(), "wide.txt", func(in []byte) ([]byte, error) {
+		return []byte(strings.ReplaceAll(string(in), "v2", "v3")), nil
+	}); err != nil {
+		t.Fatalf("EditFile 0666: %v", err)
+	}
+	if info, err := os.Stat(widePath); err != nil || info.Mode().Perm() != 0o666 {
+		t.Fatalf("edited mode = %o, want 0666 (err=%v)", info.Mode().Perm(), err)
+	}
+
+	// Preserve 0000 permissions on atomic overwrite (not silently promoted to 0644).
+	zeroPath := filepath.Join(dir, "zero.txt")
+	if err := os.WriteFile(zeroPath, []byte("z1"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(zeroPath, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(zeroPath, 0o600) }()
+	if err := b.WriteFile(context.Background(), "zero.txt", []byte("z2")); err != nil {
+		t.Fatalf("WriteFile 0000: %v", err)
+	}
+	if info, err := os.Stat(zeroPath); err != nil || info.Mode().Perm() != 0o000 {
+		t.Fatalf("overwritten 0000 mode = %o, want 0000 (err=%v)", info.Mode().Perm(), err)
+	}
+
+	// Verify backendEdit binds read+write to the resolved target even when a symlink is
+	// retargeted while waiting in the mutation queue for the original target.
+	fileA := filepath.Join(dir, "a.txt")
+	fileB := filepath.Join(dir, "b.txt")
+	linkPath := filepath.Join(dir, "link.txt")
+	if err := os.WriteFile(fileA, []byte("hello world\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fileB, []byte("hello world\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(fileA, linkPath); err != nil {
+		t.Fatal(err)
+	}
+
+	tools, err := NewWithBackend(b, []string{"edit"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	editTool := tools[0]
+
+	lockHeld := make(chan struct{})
+	releaseLock := make(chan struct{})
+	holdDone := make(chan error, 1)
+	go func() {
+		holdDone <- mutateFile(context.Background(), fileA, func() error {
+			close(lockHeld)
+			<-releaseLock
+			return nil
+		})
+	}()
+	<-lockHeld
+
+	editDone := make(chan error, 1)
+	go func() {
+		_, err := editTool.Execute(context.Background(), json.RawMessage(`{"path":"link.txt","oldText":"world","newText":"A"}`), nil)
+		editDone <- err
+	}()
+
+	// Give backendEdit time to resolve link.txt -> a.txt and queue on a.txt's lock, then flip link.txt -> b.txt.
+	// Wait until mutations queue for a.txt has 2 waiters (holder + editTool).
+	keyA, err := mutationKey(fileA, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		mutations.Lock()
+		q := mutations.queues[keyA]
+		queued := q != nil && q.Len() >= 2
+		mutations.Unlock()
+		if queued {
+			break
+		}
+	}
+	if err := os.Remove(linkPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(fileB, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	close(releaseLock)
+
+	if err := <-holdDone; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-editDone; err != nil {
+		t.Fatalf("backendEdit on retargeted symlink: %v", err)
+	}
+	gotA, _ := os.ReadFile(fileA)
+	gotB, _ := os.ReadFile(fileB)
+	if string(gotA) != "hello A\n" || string(gotB) != "hello world\n" {
+		t.Fatalf("symlink retarget escaped lock binding: a.txt=%q b.txt=%q", string(gotA), string(gotB))
 	}
 }

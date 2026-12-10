@@ -8,20 +8,22 @@ import (
 )
 
 func syncDir(dir string) error {
+	// Non-Unix platforms (e.g. Windows) do not support FlushFileBuffers on
+	// directory handles opened via os.Open; verify the directory and close it.
 	f, err := os.Open(dir)
 	if err != nil {
 		return err
 	}
-	_ = f.Sync()
 	return f.Close()
 }
 
 func syncRootDir(root *os.Root) error {
+	// Non-Unix platforms (e.g. Windows) do not support FlushFileBuffers on
+	// directory handles opened via os.Root.Open; verify the handle and close it.
 	f, err := root.Open(".")
 	if err != nil {
 		return err
 	}
-	_ = f.Sync()
 	return f.Close()
 }
 

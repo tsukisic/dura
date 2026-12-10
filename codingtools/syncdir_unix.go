@@ -4,12 +4,13 @@ package codingtools
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"syscall"
 )
 
-func syncDir(dir string) error {
-	f, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY, 0)
+func syncRootDir(root *os.Root) error {
+	f, err := root.Open(".")
 	if err != nil {
 		return err
 	}
@@ -19,4 +20,37 @@ func syncDir(dir string) error {
 		return closeErr
 	}
 	return errors.Join(syncErr, closeErr)
+}
+
+func openChildRootNoFollow(parent *os.Root, seg string) (*os.Root, error) {
+	f, err := parent.OpenFile(seg, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open parent directory %q no-follow: %w", seg, err)
+	}
+	defer func() { _ = f.Close() }()
+	fInfo, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fInfo.IsDir() {
+		return nil, fmt.Errorf("parent path component %q is not a directory", seg)
+	}
+	child, err := parent.OpenRoot(seg)
+	if err != nil {
+		return nil, err
+	}
+	childInfo, err := child.Lstat(".")
+	if err != nil {
+		_ = child.Close()
+		return nil, err
+	}
+	if !os.SameFile(fInfo, childInfo) {
+		_ = child.Close()
+		return nil, fmt.Errorf("parent directory %q changed during traversal", seg)
+	}
+	return child, nil
+}
+
+func openFileNoFollow(parent *os.Root, name string) (*os.File, error) {
+	return parent.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 }

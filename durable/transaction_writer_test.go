@@ -264,3 +264,39 @@ func TestStorageFailureSealsRuntime(t *testing.T) {
 		t.Fatalf("reopened document = %+v (%s), %v", doc, doc.Value, err)
 	}
 }
+
+func TestTxAfterCommitDiscardedOnRollbackAndOrderedOnCommit(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx := t.Context()
+	r, err := OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close() }()
+
+	var order []string
+	if err := r.Transaction(ctx, func(tx *Tx) error {
+		tx.AfterCommit(func() { order = append(order, "rolled-back") })
+		return errors.New("abort tx")
+	}); err == nil {
+		t.Fatal("expected rollback error")
+	}
+	if len(order) != 0 {
+		t.Fatalf("AfterCommit ran on rollback: %v", order)
+	}
+
+	def := DocumentDefinition{Key: "order", Version: 1, History: HistorySnapshot}
+	if err := r.Transaction(ctx, func(tx *Tx) error {
+		if err := tx.PutDocument(def, "v1"); err != nil {
+			return err
+		}
+		tx.AfterCommit(func() { order = append(order, "first") })
+		tx.AfterCommit(func() { order = append(order, "second") })
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(order) != 2 || order[0] != "first" || order[1] != "second" {
+		t.Fatalf("AfterCommit order = %v, want [first second]", order)
+	}
+}

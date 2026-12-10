@@ -181,26 +181,56 @@ func TestQueuedInputSurvivesParkedReopen(t *testing.T) {
 }
 
 func TestQueuedMessageBackwardCompatUnmarshal(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	legacy := []byte(`[{"role":"user","content":[{"type":"text","text":"old-format"}]}]`)
 	var got []durablesession.QueuedMessage
 	if err := json.Unmarshal(legacy, &got); err != nil {
 		t.Fatalf("unmarshal legacy []agent.Message: %v", err)
 	}
-	if len(got) != 1 || got[0].Message.Role != "user" || got[0].Message.Content[0].Text != "old-format" || got[0].OnAbort != "" {
+	if len(got) != 1 || got[0].Role != "user" || got[0].Content[0].Text != "old-format" || got[0].OnAbort != "" {
 		t.Fatalf("unexpected legacy decode: %+v", got)
 	}
 
-	modern := []byte(`[{"message":{"role":"user","content":[{"type":"text","text":"kept"}]},"onAbort":"keep"}]`)
-	got = nil
-	if err := json.Unmarshal(modern, &got); err != nil {
-		t.Fatalf("unmarshal modern []QueuedMessage: %v", err)
+	// Verify flat JSON encoding so older v7 binaries decoding []agent.Message still
+	// read valid Role and Content cleanly on downgrade/rollback.
+	encoded, err := json.Marshal([]durablesession.QueuedMessage{
+		{Message: queuedUserMessage("flat-normal")},
+		{Message: queuedUserMessage("flat-kept"), OnAbort: durablesession.QueueOnAbortKeep},
+	})
+	if err != nil {
+		t.Fatalf("marshal flat []QueuedMessage: %v", err)
 	}
-	if len(got) != 1 || got[0].Message.Content[0].Text != "kept" || got[0].OnAbort != durablesession.QueueOnAbortKeep {
-		t.Fatalf("unexpected modern decode: %+v", got)
+	var asLegacy []agent.Message
+	if err := json.Unmarshal(encoded, &asLegacy); err != nil {
+		t.Fatalf("older v7 []agent.Message decode failed: %v", err)
+	}
+	if len(asLegacy) != 2 || asLegacy[0].Role != "user" || asLegacy[0].Content[0].Text != "flat-normal" ||
+		asLegacy[1].Role != "user" || asLegacy[1].Content[0].Text != "flat-kept" {
+		t.Fatalf("older v7 decode mismatch: %+v", asLegacy)
+	}
+
+	// Round-trip flat JSON with onAbort="keep" into []QueuedMessage.
+	got = nil
+	if err := json.Unmarshal(encoded, &got); err != nil {
+		t.Fatalf("unmarshal flat []QueuedMessage: %v", err)
+	}
+	if len(got) != 2 || got[0].OnAbort != "" || got[1].OnAbort != durablesession.QueueOnAbortKeep || got[1].Content[0].Text != "flat-kept" {
+		t.Fatalf("unexpected flat round-trip decode: %+v", got)
+	}
+
+	// Legacy wrapper form still decodes cleanly if encountered.
+	nested := []byte(`[{"message":{"role":"user","content":[{"type":"text","text":"kept"}]},"onAbort":"keep"}]`)
+	got = nil
+	if err := json.Unmarshal(nested, &got); err != nil {
+		t.Fatalf("unmarshal nested []QueuedMessage: %v", err)
+	}
+	if len(got) != 1 || got[0].Content[0].Text != "kept" || got[0].OnAbort != durablesession.QueueOnAbortKeep {
+		t.Fatalf("unexpected nested decode: %+v", got)
 	}
 }
 
 func TestFailedTurnRetainsQueueAndResumeConsumes(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
@@ -264,6 +294,7 @@ func TestFailedTurnRetainsQueueAndResumeConsumes(t *testing.T) {
 }
 
 func TestAbortPrunesNormalQueueAndRetainsKeepEntries(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
@@ -327,6 +358,7 @@ func TestAbortPrunesNormalQueueAndRetainsKeepEntries(t *testing.T) {
 }
 
 func TestParkedAbortCancelsPersistedGenerationAndRetainsKeep(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
@@ -377,17 +409,13 @@ func TestParkedAbortCancelsPersistedGenerationAndRetainsKeep(t *testing.T) {
 		t.Fatalf("queue after parked Abort = %+v, %v", queue, err)
 	}
 
-	// Resume must settle the canceled persisted generation with context.Canceled (NOT stay parked!).
-	if err := s.Resume(ctx); !errors.Is(err, context.Canceled) {
-		t.Fatalf("Resume after parked Abort = %v, want context.Canceled", err)
+	// A single Resume() settles the pre-aborted parked generation and immediately
+	// runs the preserved keep-while-parked entry without requiring a second call.
+	if err := s.Resume(ctx); err != nil {
+		t.Fatalf("Resume after parked Abort = %v, want nil (settle + run keep queue)", err)
 	}
 	if s.HasPending() {
-		t.Fatal("expected HasPending=false after canceled parked generation settled")
-	}
-
-	// Subsequent Resume on idle session runs the preserved keep-while-parked entry.
-	if err := s.Resume(ctx); err != nil {
-		t.Fatalf("Resume preserved keep entry = %v", err)
+		t.Fatal("expected HasPending=false after keep entry settled")
 	}
 	var users []string
 	for _, m := range s.Messages() {
@@ -397,6 +425,97 @@ func TestParkedAbortCancelsPersistedGenerationAndRetainsKeep(t *testing.T) {
 	}
 	if !slices.Equal(users, []string{"park me", "keep-while-parked"}) {
 		t.Fatalf("final user messages = %v", users)
+	}
+}
+
+func TestParkedAbortFollowedBySinglePromptRunsFreshInput(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	path := filepath.Join(t.TempDir(), "parked-abort-prompt.sqlite")
+	var call atomic.Int32
+	model := &scriptedProvider{handler: func(_ agent.Request) (agent.Reply, []agent.Block) {
+		if call.Add(1) == 1 {
+			return durableReply("park"), nil
+		}
+		return textReply("fresh-reply")
+	}}
+	tool := durabletool.ToolRegistration{
+		Definition: agent.ToolSpec{Name: "park"},
+		Run: func(_ context.Context, call durabletool.ToolInvocation) (durabletool.ToolExecution, error) {
+			if call.Wake == nil {
+				return durabletool.ToolExecution{Park: &durabletool.ToolPark{Signals: []string{"go"}}}, nil
+			}
+			return durabletool.ToolExecution{Result: &durabletool.ToolResult{Output: []agent.Block{{Type: "text", Text: "done"}}}}, nil
+		},
+	}
+
+	s, err := durablesession.Open(ctx, path, sdk.Config{Provider: model, Model: "fixture", Tools: []agent.Tool{tool}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Prompt(ctx, "park me"); !errors.Is(err, durabletool.ErrSessionParked) {
+		t.Fatalf("expected ErrSessionParked, got %v", err)
+	}
+	s.Abort()
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen across restart and issue a single Prompt: it must settle the aborted
+	// parked generation and run the fresh prompt in one call.
+	s2, err := durablesession.Open(ctx, path, sdk.Config{Provider: model, Model: "fixture", Tools: []agent.Tool{tool}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s2.Close() }()
+
+	if err := s2.Prompt(ctx, "fresh after parked abort"); err != nil {
+		t.Fatalf("Prompt after parked Abort = %v, want nil", err)
+	}
+	var users []string
+	for _, m := range s2.Messages() {
+		if m.Role == "user" {
+			users = append(users, m.Content[0].Text)
+		}
+	}
+	if !slices.Equal(users, []string{"park me", "fresh after parked abort"}) {
+		t.Fatalf("user messages = %v", users)
+	}
+}
+
+func TestParkedAbortWithoutKeepReturnsCanceled(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	path := filepath.Join(t.TempDir(), "parked-abort-nokeep.sqlite")
+	model := &scriptedProvider{handler: func(_ agent.Request) (agent.Reply, []agent.Block) {
+		return durableReply("park"), nil
+	}}
+	tool := durabletool.ToolRegistration{
+		Definition: agent.ToolSpec{Name: "park"},
+		Run: func(_ context.Context, _ durabletool.ToolInvocation) (durabletool.ToolExecution, error) {
+			return durabletool.ToolExecution{Park: &durabletool.ToolPark{Signals: []string{"go"}}}, nil
+		},
+	}
+
+	s, err := durablesession.Open(ctx, path, sdk.Config{Provider: model, Model: "fixture", Tools: []agent.Tool{tool}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+
+	if err := s.Prompt(ctx, "park me"); !errors.Is(err, durabletool.ErrSessionParked) {
+		t.Fatalf("expected ErrSessionParked, got %v", err)
+	}
+	s.Abort()
+	if err := s.Resume(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Resume after parked Abort without keep = %v, want context.Canceled", err)
+	}
+	if s.HasPending() {
+		t.Fatal("expected HasPending=false after canceled parked generation settled")
 	}
 }
 

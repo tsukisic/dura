@@ -79,19 +79,22 @@ type liveProgressState struct {
 	closed        bool
 	buf           Progress
 	flushInterval time.Duration
+	flushFailures int
 	timer         *time.Timer
 	flushing      bool
 	flushDone     chan struct{}
-	lastFlushErr  error
 	ctx           context.Context
 	cancel        context.CancelFunc
 }
 
-func (l *liveProgressState) init(interval time.Duration) {
+func (l *liveProgressState) init(parentCtx context.Context, interval time.Duration) {
 	if interval <= 0 {
 		interval = defaultProgressFlushInterval
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	// Preserve parent context values while decoupling session-lifetime periodic
+	// flushes from Open's startup deadline; Close() cancels this context after
+	// draining the final flush.
+	ctx, cancel := context.WithCancel(context.WithoutCancel(parentCtx))
 	l.flushInterval = interval
 	l.ctx = ctx
 	l.cancel = cancel
@@ -132,44 +135,101 @@ func (s *Session) liveActiveSnapshot() (Progress, bool) {
 	return snap, true
 }
 
-func (s *Session) syncLiveBuffer(progress Progress) {
+func (s *Session) publishLiveProgress(progress Progress, touchedRequestID string, touchedIndex int) {
 	s.live.mu.Lock()
 	defer s.live.mu.Unlock()
-	s.live.epoch++
-	s.live.dirty = false
-	s.live.active = true
-	if s.live.timer != nil {
-		s.live.timer.Stop()
-		s.live.timer = nil
+	committed := cloneProgress(progress)
+	hasUnflushedSibling := false
+	if touchedIndex >= 0 && s.live.active && len(s.live.buf.Tools) == len(committed.Tools) {
+		for j := range committed.Tools {
+			if j == touchedIndex {
+				continue
+			}
+			cur := s.live.buf.Tools[j]
+			dst := &committed.Tools[j]
+			if dst.RequestID == touchedRequestID && dst.Status == ToolRunning &&
+				cur.RequestID == touchedRequestID && cur.Status == ToolRunning {
+				curTotal := cur.DroppedBytes + len(cur.Output)
+				dstTotal := dst.DroppedBytes + len(dst.Output)
+				if curTotal > dstTotal {
+					dst.Output = cur.Output
+					dst.DroppedBytes = cur.DroppedBytes
+					dst.DroppedLines = cur.DroppedLines
+					hasUnflushedSibling = true
+				}
+			}
+		}
 	}
-	progress.Deferred = false
-	s.live.buf = cloneProgress(progress)
-}
-
-func (s *Session) invalidateLiveProgress() {
-	s.live.mu.Lock()
-	defer s.live.mu.Unlock()
 	s.live.epoch++
-	s.live.dirty = false
-	s.live.active = false
-	if s.live.timer != nil {
-		s.live.timer.Stop()
-		s.live.timer = nil
+	s.live.active = true
+	s.live.flushFailures = 0
+	committed.Deferred = false
+	s.live.buf = committed
+	if hasUnflushedSibling {
+		s.live.dirty = true
+		s.live.writeSeq++
+		s.scheduleProgressFlushLocked()
+	} else {
+		s.live.dirty = false
+		if s.live.timer != nil {
+			s.live.timer.Stop()
+			s.live.timer = nil
+		}
 	}
 }
 
 func (s *Session) scheduleProgressFlushLocked() {
-	if s.live.closed || s.live.timer != nil || s.live.flushing {
-		return
-	}
 	interval := s.live.flushInterval
 	if interval <= 0 {
 		interval = defaultProgressFlushInterval
 	}
-	s.live.timer = time.AfterFunc(interval, s.flushLiveProgress)
+	s.scheduleProgressFlushAfterLocked(interval)
 }
 
-func (s *Session) stopLiveProgress() {
+func (s *Session) scheduleProgressFlushAfterLocked(delay time.Duration) {
+	if s.live.closed || s.live.timer != nil || s.live.flushing {
+		return
+	}
+	if delay <= 0 {
+		delay = defaultProgressFlushInterval
+	}
+	s.live.timer = time.AfterFunc(delay, s.flushLiveProgress)
+}
+
+func (s *Session) flushLiveSnapshot(ctx context.Context, snapEpoch uint64, snap Progress, allowClosed bool) (bool, int64, durable.CommitSeq, error) {
+	var (
+		flushed bool
+		rev     int64
+		commit  durable.CommitSeq
+	)
+	err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
+		// Reading liveDocument first forces any earlier conflicting commitJob
+		// in the same commitGroup to publish and run its AfterCommit epoch bump
+		// before we evaluate snapEpoch.
+		if _, err := tx.Document(liveDocument); err != nil && !errors.Is(err, durable.ErrNotFound) {
+			return err
+		}
+		s.live.mu.Lock()
+		stale := (!allowClosed && s.live.closed) || s.live.epoch != snapEpoch
+		s.live.mu.Unlock()
+		if stale {
+			return nil
+		}
+		if err := tx.PutDocument(liveDocument, snap); err != nil {
+			return err
+		}
+		updated, err := tx.Document(liveDocument)
+		if err != nil {
+			return err
+		}
+		rev, commit = updated.Revision, updated.Commit
+		flushed = true
+		return nil
+	})
+	return flushed, rev, commit, err
+}
+
+func (s *Session) stopLiveProgress() error {
 	s.live.mu.Lock()
 	s.live.closed = true
 	if s.live.timer != nil {
@@ -182,9 +242,48 @@ func (s *Session) stopLiveProgress() {
 	if done != nil {
 		<-done
 	}
+
+	s.live.mu.Lock()
+	needFlush := s.live.dirty && s.live.active
+	snapEpoch := s.live.epoch
+	snapSeq := s.live.writeSeq
+	var (
+		snap     Progress
+		flushCtx context.Context
+	)
+	if needFlush {
+		snap = cloneProgress(s.live.buf)
+		snap.Deferred = false
+		flushCtx = s.live.ctx
+	}
+	s.live.mu.Unlock()
+
+	var flushErr error
+	if needFlush && s.rt != nil {
+		var (
+			flushed bool
+			rev     int64
+			commit  durable.CommitSeq
+		)
+		flushed, rev, commit, flushErr = s.flushLiveSnapshot(flushCtx, snapEpoch, snap, true)
+		if flushErr == nil && flushed {
+			s.live.mu.Lock()
+			if s.live.epoch == snapEpoch {
+				s.live.buf.Revision = rev
+				s.live.buf.Commit = commit
+				if s.live.writeSeq == snapSeq {
+					s.live.dirty = false
+				}
+			}
+			s.live.mu.Unlock()
+		} else if errors.Is(flushErr, context.Canceled) || errors.Is(flushErr, durable.ErrClosed) {
+			flushErr = nil
+		}
+	}
 	if cancel != nil {
 		cancel()
 	}
+	return flushErr
 }
 
 func (s *Session) flushLiveProgress() {
@@ -215,18 +314,34 @@ func (s *Session) flushLiveProgress() {
 		s.live.flushing = false
 		s.live.flushDone = nil
 		if flushErr != nil {
-			if !errors.Is(flushErr, context.Canceled) && !errors.Is(flushErr, durable.ErrClosed) {
-				s.live.lastFlushErr = flushErr
+			if !errors.Is(flushErr, context.Canceled) && !errors.Is(flushErr, durable.ErrClosed) && !errors.Is(flushErr, durable.ErrRuntimeFailed) {
+				s.live.flushFailures++
+				if !s.live.closed && s.live.dirty {
+					base := s.live.flushInterval
+					if base <= 0 {
+						base = defaultProgressFlushInterval
+					}
+					shift := min(s.live.flushFailures-1, 4)
+					delay := base << shift
+					maxDelay := max(base, 5*time.Second)
+					if delay > maxDelay {
+						delay = maxDelay
+					}
+					s.scheduleProgressFlushAfterLocked(delay)
+				}
 			}
-		} else if flushed && s.live.epoch == snapEpoch {
-			s.live.buf.Revision = rev
-			s.live.buf.Commit = commit
-			if s.live.writeSeq == snapSeq {
-				s.live.dirty = false
+		} else {
+			s.live.flushFailures = 0
+			if flushed && s.live.epoch == snapEpoch {
+				s.live.buf.Revision = rev
+				s.live.buf.Commit = commit
+				if s.live.writeSeq == snapSeq {
+					s.live.dirty = false
+				}
 			}
-		}
-		if !s.live.closed && s.live.dirty && flushErr == nil {
-			s.scheduleProgressFlushLocked()
+			if !s.live.closed && s.live.dirty {
+				s.scheduleProgressFlushLocked()
+			}
 		}
 		s.live.mu.Unlock()
 		close(done)
@@ -247,25 +362,7 @@ func (s *Session) flushLiveProgress() {
 		}
 	}
 
-	flushErr = s.rt.Transaction(flushCtx, func(tx *durable.Tx) error {
-		// Authoritative epoch guard inside the serialized SQLite writer transaction.
-		s.live.mu.Lock()
-		stale := s.live.closed || s.live.epoch != snapEpoch
-		s.live.mu.Unlock()
-		if stale {
-			return nil
-		}
-		if err := tx.PutDocument(liveDocument, snap); err != nil {
-			return err
-		}
-		updated, err := tx.Document(liveDocument)
-		if err != nil {
-			return err
-		}
-		rev, commit = updated.Revision, updated.Commit
-		flushed = true
-		return nil
-	})
+	flushed, rev, commit, flushErr = s.flushLiveSnapshot(flushCtx, snapEpoch, snap, false)
 	if flushErr != nil && !errors.Is(flushErr, context.Canceled) && !errors.Is(flushErr, durable.ErrClosed) {
 		slog.Warn("durablesession: live progress flush failed", "error", flushErr)
 		s.recordHookTrace(trace.Event{
@@ -301,6 +398,10 @@ func (s *Session) Progress(ctx context.Context) (Progress, error) {
 }
 
 func (s *Session) editProgressTx(tx *durable.Tx, edit func(*Progress) bool) error {
+	return s.editProgressSlotTx(tx, "", -1, edit)
+}
+
+func (s *Session) editProgressSlotTx(tx *durable.Tx, touchedRequestID string, touchedIndex int, edit func(*Progress) bool) error {
 	doc, err := tx.Document(liveDocument)
 	var progress Progress
 	switch {
@@ -324,7 +425,10 @@ func (s *Session) editProgressTx(tx *durable.Tx, edit func(*Progress) bool) erro
 		}
 		progress.Revision, progress.Commit = updated.Revision, updated.Commit
 	}
-	s.syncLiveBuffer(progress)
+	published := cloneProgress(progress)
+	tx.AfterCommit(func() {
+		s.publishLiveProgress(published, touchedRequestID, touchedIndex)
+	})
 	return nil
 }
 
@@ -337,7 +441,7 @@ func (s *Session) clearProgress(tx *durable.Tx) error {
 }
 
 func (s *Session) restoreProgress(ctx context.Context) error {
-	err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
+	return s.rt.Transaction(ctx, func(tx *durable.Tx) error {
 		_, err := tx.GetOrCreateDocument(liveDocument, func() (any, error) { return Progress{}, nil })
 		if err != nil {
 			return err
@@ -367,14 +471,10 @@ func (s *Session) restoreProgress(ctx context.Context) error {
 			return changed
 		})
 	})
-	if err != nil {
-		s.invalidateLiveProgress()
-	}
-	return err
 }
 
 func (s *Session) startAssistantProgress(ctx context.Context, task *durable.TaskContext, requestID string) error {
-	err := task.Commit(ctx, func(tx *durable.Tx) error {
+	return task.Commit(ctx, func(tx *durable.Tx) error {
 		return s.editProgressTx(tx, func(p *Progress) bool {
 			attempt := 1
 			if p.Assistant != nil && p.Assistant.RequestID == requestID {
@@ -386,10 +486,6 @@ func (s *Session) startAssistantProgress(ctx context.Context, task *durable.Task
 			return true
 		})
 	})
-	if err != nil {
-		s.invalidateLiveProgress()
-	}
-	return err
 }
 
 func (s *Session) appendAssistantProgress(ctx context.Context, _ *durable.TaskContext, requestID string, block agent.Block) error {
@@ -459,7 +555,7 @@ func (s *Session) startToolRoundProgress(tx *durable.Tx, turn turnState) error {
 }
 
 func (s *Session) editToolProgressTx(tx *durable.Tx, requestID string, index int, edit func(*ToolProgress) bool) error {
-	return s.editProgressTx(tx, func(p *Progress) bool {
+	return s.editProgressSlotTx(tx, requestID, index, func(p *Progress) bool {
 		if index < 0 || index >= len(p.Tools) || p.Tools[index].RequestID != requestID {
 			return false
 		}
@@ -473,9 +569,13 @@ func (s *Session) editToolProgressTx(tx *durable.Tx, requestID string, index int
 				}
 				if p.Tools[j].RequestID == requestID && p.Tools[j].Status == ToolRunning &&
 					s.live.buf.Tools[j].RequestID == requestID && s.live.buf.Tools[j].Status == ToolRunning {
-					p.Tools[j].Output = s.live.buf.Tools[j].Output
-					p.Tools[j].DroppedBytes = s.live.buf.Tools[j].DroppedBytes
-					p.Tools[j].DroppedLines = s.live.buf.Tools[j].DroppedLines
+					curTotal := s.live.buf.Tools[j].DroppedBytes + len(s.live.buf.Tools[j].Output)
+					dstTotal := p.Tools[j].DroppedBytes + len(p.Tools[j].Output)
+					if curTotal > dstTotal {
+						p.Tools[j].Output = s.live.buf.Tools[j].Output
+						p.Tools[j].DroppedBytes = s.live.buf.Tools[j].DroppedBytes
+						p.Tools[j].DroppedLines = s.live.buf.Tools[j].DroppedLines
+					}
 				}
 			}
 		}
@@ -485,7 +585,7 @@ func (s *Session) editToolProgressTx(tx *durable.Tx, requestID string, index int
 }
 
 func (s *Session) startToolProgress(ctx context.Context, taskID durable.TaskID, requestID string, index int) error {
-	err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
+	return s.rt.Transaction(ctx, func(tx *durable.Tx) error {
 		return s.editToolProgressTx(tx, requestID, index, func(tool *ToolProgress) bool {
 			tool.TaskID = taskID
 			tool.Status = ToolRunning
@@ -493,10 +593,6 @@ func (s *Session) startToolProgress(ctx context.Context, taskID durable.TaskID, 
 			return true
 		})
 	})
-	if err != nil {
-		s.invalidateLiveProgress()
-	}
-	return err
 }
 
 func (s *Session) appendToolProgress(ctx context.Context, requestID string, index int, update string) error {

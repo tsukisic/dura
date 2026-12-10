@@ -113,7 +113,7 @@ func (s *Session) promptKeyedMessage(ctx context.Context, turnKey string, messag
 	}
 	message = transcript.CloneMessage(message)
 
-	op, _, err := s.begin(ctx, false)
+	op, pending, err := s.begin(ctx, false)
 	if err != nil {
 		return TurnOutcome{}, nil, err
 	}
@@ -121,6 +121,40 @@ func (s *Session) promptKeyedMessage(ctx context.Context, turnKey string, messag
 	defer func() {
 		retErr = s.endOperation(op, end, retErr)
 	}()
+
+	// If a previous parked generation was already canceled via parked Abort()
+	// and this turnKey is for a brand-new turn, settle the canceled generation
+	// first so the new PromptWithKey succeeds on the first call.
+	if pending != 0 {
+		preTask, taskErr := s.rt.GetTask(op.ctx, pending)
+		if taskErr != nil {
+			return TurnOutcome{}, nil, taskErr
+		}
+		if preTask.Kind == generationKind {
+			preState, stateErr := s.readTaskState(op.ctx)
+			if stateErr != nil {
+				return TurnOutcome{}, nil, stateErr
+			}
+			_, sameKey := preState.Turns[turnKey]
+			preAborted := preState.Aborted && (preTask.Error == "" || preTask.Error == context.Canceled.Error())
+			if !sameKey && preAborted {
+				settledEnd := agent.Event{Type: agent.EventAgentEnd}
+				s.emit(agent.Event{Type: agent.EventAgentStart})
+				settleErr := s.drive(op, pending)
+				s.mu.Lock()
+				abortedDuringRun := op.aborted
+				s.mu.Unlock()
+				if settleErr != nil && (abortedDuringRun || op.life.Err() != nil || !errors.Is(settleErr, context.Canceled)) {
+					end = settledEnd
+					return TurnOutcome{}, settleErr, settleErr
+				}
+				if settleErr != nil {
+					settledEnd.Error = settleErr.Error()
+				}
+				s.emit(settledEnd)
+			}
+		}
+	}
 
 	if err := s.ensureSessionStartHook(op.ctx); err != nil {
 		return TurnOutcome{}, nil, err

@@ -53,15 +53,24 @@ func injectPromptContext(messages []agent.Message, entryIDs []string, promptCont
 		return messages
 	}
 	targetIdx := -1
-	if anchorEntryID != "" && len(entryIDs) == len(messages) {
-		for i := len(entryIDs) - 1; i >= 0; i-- {
-			if entryIDs[i] == anchorEntryID && messages[i].Role == "user" {
-				targetIdx = i
-				break
+	if anchorEntryID != "" {
+		if len(entryIDs) == len(messages) {
+			for i := len(entryIDs) - 1; i >= 0; i-- {
+				if entryIDs[i] == anchorEntryID && messages[i].Role == "user" {
+					targetIdx = i
+					break
+				}
 			}
 		}
-	}
-	if targetIdx < 0 {
+		// An explicit anchor that was compacted away or no longer exists in the
+		// active context must omit injection rather than attaching to an earlier
+		// user message or a compaction summary (which also uses Role == "user").
+		if targetIdx < 0 {
+			return messages
+		}
+	} else {
+		// Legacy checkpoints without an anchor entry ID fall back to the last
+		// user message in context.
 		for i := len(messages) - 1; i >= 0; i-- {
 			if messages[i].Role == "user" {
 				targetIdx = i

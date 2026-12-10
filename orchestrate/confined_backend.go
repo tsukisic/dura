@@ -214,6 +214,14 @@ func (b *confinedSubagentBackend) WriteFile(ctx context.Context, relPath string,
 	return b.inner.WriteFile(ctx, rel, data)
 }
 
+func (b *confinedSubagentBackend) EditFile(ctx context.Context, relPath string, transform func([]byte) ([]byte, error)) error {
+	rel, err := b.resolveAuthorizedPath(relPath, true)
+	if err != nil {
+		return err
+	}
+	return b.inner.EditFile(ctx, rel, transform)
+}
+
 func (b *confinedSubagentBackend) Stat(ctx context.Context, relPath string) (os.FileInfo, error) {
 	rel, err := b.resolveAuthorizedPath(relPath, false)
 	if err != nil {

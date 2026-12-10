@@ -586,6 +586,85 @@ func TestFileJournalNonExistentTargetRollbackRemovesFile(t *testing.T) {
 			if _, err := os.Stat(created); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("expected newly created file to be removed on rollback, stat err = %v", err)
 			}
+			// Idempotent retry after target is already removed must still succeed and sync parent dir.
+			if err := j.RestoreFileForIntent(ctx, snapID, "sub/new-file.txt"); err != nil {
+				t.Fatalf("idempotent retry RestoreFileForIntent (!meta.Existed): %v", err)
+			}
 		})
+	}
+}
+
+func TestFileJournalMultiLevelOpenAndZeroModeRestore(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx := context.Background()
+	cwd := t.TempDir()
+	// Non-existent multi-level stateDir exercises mkdirAllSynced in Open.
+	stateDir := filepath.Join(t.TempDir(), "nested", "state", "dir")
+	j, err := Open(cwd, stateDir)
+	if err != nil {
+		t.Fatalf("Open multi-level stateDir: %v", err)
+	}
+
+	target := filepath.Join(cwd, "secret.txt")
+	if err := os.WriteFile(target, []byte("original"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(target, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(target, 0o600) }()
+
+	// PrepareFile requires read access to capture preimage on non-root, so verify ModeSet=true
+	// and legacy ModeSet=false behavior directly on restore.
+	if err := os.Chmod(target, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snapID, err := j.PrepareFile(ctx, "secret.txt")
+	if err != nil {
+		t.Fatalf("PrepareFile: %v", err)
+	}
+	// Rewrite meta.json with mode=0, modeSet=true to simulate a captured 0000 file.
+	metaPath := filepath.Join(j.StateDir(), "file-journal", snapID, "meta.json")
+	rawMeta, err := os.ReadFile(metaPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta entryMeta
+	if err := json.Unmarshal(rawMeta, &meta); err != nil {
+		t.Fatal(err)
+	}
+	meta.Mode = 0
+	meta.ModeSet = true
+	updatedMeta, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(metaPath, updatedMeta, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte("mutated"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.RestoreFile(ctx, snapID); err != nil {
+		t.Fatalf("RestoreFile 0000: %v", err)
+	}
+	if info, err := os.Stat(target); err != nil || info.Mode().Perm() != 0o000 {
+		t.Fatalf("restored 0000 mode = %o, want 0000 (err=%v)", info.Mode().Perm(), err)
+	}
+
+	// Legacy meta without modeSet (mode=0, modeSet=false) still defaults to 0644.
+	meta.ModeSet = false
+	legacyMeta, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(metaPath, legacyMeta, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.RestoreFile(ctx, snapID); err != nil {
+		t.Fatalf("RestoreFile legacy mode=0: %v", err)
+	}
+	if info, err := os.Stat(target); err != nil || info.Mode().Perm() != 0o644 {
+		t.Fatalf("restored legacy mode = %o, want 0644 (err=%v)", info.Mode().Perm(), err)
 	}
 }

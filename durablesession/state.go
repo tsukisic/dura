@@ -53,31 +53,41 @@ func isTerminalTurnStatus(status string) bool {
 const QueueOnAbortKeep = "keep"
 
 // QueuedMessage is a persisted Steer or FollowUp entry in the durable inbox.
-// UnmarshalJSON remains backward-compatible with legacy []agent.Message arrays.
+// It embeds agent.Message so JSON remains flat and compatible with v7
+// []agent.Message readers in both upgrade and rollback directions.
 type QueuedMessage struct {
-	Message agent.Message `json:"message"`
-	OnAbort string        `json:"onAbort,omitempty"`
+	agent.Message
+	OnAbort string `json:"onAbort,omitempty"`
 }
 
 func (q *QueuedMessage) UnmarshalJSON(data []byte) error {
-	var wrapper struct {
+	type flatQueuedMessage struct {
+		agent.Message
+		OnAbort string `json:"onAbort,omitempty"`
+	}
+	var flat flatQueuedMessage
+	if err := json.Unmarshal(data, &flat); err != nil {
+		return err
+	}
+	if flat.Role != "" || len(flat.Content) > 0 || flat.ToolCallID != "" {
+		q.Message = flat.Message
+		q.OnAbort = flat.OnAbort
+		return nil
+	}
+	var nested struct {
 		Message *agent.Message `json:"message"`
 		OnAbort string         `json:"onAbort"`
 	}
-	if err := json.Unmarshal(data, &wrapper); err != nil {
+	if err := json.Unmarshal(data, &nested); err != nil {
 		return err
 	}
-	if wrapper.Message != nil {
-		q.Message = *wrapper.Message
-		q.OnAbort = wrapper.OnAbort
+	if nested.Message != nil {
+		q.Message = *nested.Message
+		q.OnAbort = nested.OnAbort
 		return nil
 	}
-	var legacy agent.Message
-	if err := json.Unmarshal(data, &legacy); err != nil {
-		return err
-	}
-	q.Message = legacy
-	q.OnAbort = ""
+	q.Message = flat.Message
+	q.OnAbort = flat.OnAbort
 	return nil
 }
 
@@ -426,13 +436,27 @@ func (s *Session) abortIfCanceled(ctx context.Context, task *durable.TaskContext
 	if !state.Aborted {
 		return false, nil
 	}
+	if s.testHook != nil {
+		if err := s.testHook("abort_if_canceled_before_commit"); err != nil {
+			return true, err
+		}
+	}
+	var settled bool
 	err := task.Commit(ctx, func(tx *durable.Tx) error {
-		return s.finishTask(tx, &state, context.Canceled.Error())
+		current, err := readState(tx)
+		if err != nil {
+			return err
+		}
+		if !current.Aborted || current.Active != task.Task().ID {
+			return nil
+		}
+		settled = true
+		return s.finishTask(tx, &current, context.Canceled.Error())
 	})
-	if err == nil {
+	if err == nil && settled {
 		s.notifyTurnEnd(task.Task().ID, "canceled", context.Canceled.Error())
 	}
-	return true, err
+	return settled, err
 }
 
 func (s *Session) readTaskState(ctx context.Context) (persistedState, error) {

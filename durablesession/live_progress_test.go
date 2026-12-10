@@ -360,6 +360,7 @@ func TestAbortedAssistantClearsProgress(t *testing.T) {
 }
 
 func TestConversationStateDocumentSnapshotRetention50Turns(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	dbPath := filepath.Join(t.TempDir(), "retention-50.sqlite")
@@ -409,6 +410,7 @@ func TestConversationStateDocumentSnapshotRetention50Turns(t *testing.T) {
 }
 
 func TestLiveProgressZeroSQLiteWritesDuringStreamingAndTimerFlush(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	dbPath := filepath.Join(t.TempDir(), "streaming-zero-tx.sqlite")
@@ -487,6 +489,7 @@ func TestLiveProgressZeroSQLiteWritesDuringStreamingAndTimerFlush(t *testing.T) 
 }
 
 func TestLiveProgressEpochGuardBlocksStaleFlushOverwrite(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	dbPath := filepath.Join(t.TempDir(), "epoch-guard.sqlite")
