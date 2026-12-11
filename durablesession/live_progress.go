@@ -492,13 +492,63 @@ func (s *Session) clearProgress(tx *durable.Tx) error {
 	})
 }
 
+func (s *Session) editProgressConvTx(tx *durable.Tx, convID string, edit func(*Progress) bool) error {
+	if convID == "" || convID == s.conversationID() {
+		return s.editProgressTx(tx, edit)
+	}
+	doc, err := tx.ConversationDocument(convID, liveDocument)
+	var progress Progress
+	switch {
+	case errors.Is(err, durable.ErrNotFound):
+	case err != nil:
+		return err
+	default:
+		progress, err = decodeProgress(doc)
+		if err != nil {
+			return err
+		}
+	}
+	if edit(&progress) {
+		if err := tx.PutConversationDocument(convID, liveDocument, progress); err != nil {
+			return err
+		}
+		updated, err := tx.ConversationDocument(convID, liveDocument)
+		if err != nil {
+			return err
+		}
+		progress.Revision, progress.Commit = updated.Revision, updated.Commit
+	}
+	published := cloneProgress(progress)
+	root := s.Root()
+	tx.AfterCommit(func() {
+		root.childrenMu.Lock()
+		child := root.children[convID]
+		root.childrenMu.Unlock()
+		if child != nil {
+			child.publishLiveProgress(published, "", -1)
+		}
+	})
+	return nil
+}
+
 // clearLiveProgressTx drops live assistant, tool and retry progress while
 // keeping a recorded run failure.
 func (s *Session) clearLiveProgressTx(tx *durable.Tx) error {
-	return s.editProgressTx(tx, func(p *Progress) bool {
+	return s.clearLiveProgressConvTx(tx, s.conversationID())
+}
+
+func (s *Session) clearLiveProgressConvTx(tx *durable.Tx, convID string) error {
+	return s.editProgressConvTx(tx, convID, func(p *Progress) bool {
 		changed := p.Assistant != nil || len(p.Tools) > 0 || p.Retry != nil
 		p.Assistant, p.Tools, p.Retry = nil, nil, nil
 		return changed
+	})
+}
+
+func (s *Session) setRunFailureConvTx(tx *durable.Tx, convID string, failure RunFailure) error {
+	return s.editProgressConvTx(tx, convID, func(p *Progress) bool {
+		p.RunFailure = &failure
+		return true
 	})
 }
 

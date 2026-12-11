@@ -337,7 +337,35 @@ func (s *Session) resolveSession(ctx context.Context, convID string) (*Session, 
 	if err != nil {
 		return nil, err
 	}
-	controls, err := executionControls(spec.Config)
+	// Child conversations never run root-scoped auto-compaction.
+	childConfig := spec.Config
+	childControls := sdk.NewControls(false)
+	if childConfig.Controls != nil {
+		childControls = sdk.NewControls(childConfig.Controls.AutoRetry())
+		steering, followUp := childConfig.Controls.QueueModes()
+		if err := childControls.SetQueueMode(true, steering); err != nil {
+			if spec.Close != nil {
+				_ = spec.Close()
+			}
+			return nil, err
+		}
+		if err := childControls.SetQueueMode(false, followUp); err != nil {
+			if spec.Close != nil {
+				_ = spec.Close()
+			}
+			return nil, err
+		}
+		if err := childControls.SetToolExecution(childConfig.Controls.ToolExecution()); err != nil {
+			if spec.Close != nil {
+				_ = spec.Close()
+			}
+			return nil, err
+		}
+	}
+	childControls.SetAutoCompaction(false)
+	childConfig.Controls = childControls
+	childConfig.AutoCompaction = sdk.AutoCompactionConfig{}
+	controls, err := executionControls(childConfig)
 	if err != nil {
 		if spec.Close != nil {
 			_ = spec.Close()
@@ -347,7 +375,7 @@ func (s *Session) resolveSession(ctx context.Context, convID string) (*Session, 
 	child := &Session{
 		rt:              root.rt,
 		path:            root.path,
-		cwd:             spec.Config.CWD,
+		cwd:             childConfig.CWD,
 		convID:          convID,
 		root:            root,
 		maxTurns:        spec.MaxTurns,
@@ -355,7 +383,7 @@ func (s *Session) resolveSession(ctx context.Context, convID string) (*Session, 
 		slotAcquire:     root.slotAcquire,
 		onChildSettleTx: root.onChildSettleTx,
 		onChildSettled:  root.onChildSettled,
-		autoCompaction:  spec.Config.AutoCompaction,
+		autoCompaction:  childConfig.AutoCompaction,
 		controls:        controls,
 		hooks:           spec.Hooks,
 		traceRec:        spec.Trace,
@@ -462,17 +490,6 @@ func (s *Session) routePhase(fn func(*Session, context.Context, *durable.TaskCon
 			return err
 		}
 		return fn(target, ctx, task)
-	}
-}
-
-func (s *Session) routeFault(fn func(*Session, *durable.Tx, durable.Task, string) error) func(*durable.Tx, durable.Task, string) error {
-	return func(tx *durable.Tx, task durable.Task, reason string) error {
-		target, err := s.resolveSession(context.Background(), task.ConversationID)
-		if err != nil {
-			// Fallback to root if child cannot be resolved during fault handling.
-			return fn(s, tx, task, reason)
-		}
-		return fn(target, tx, task, reason)
 	}
 }
 

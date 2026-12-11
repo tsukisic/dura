@@ -362,10 +362,10 @@ func TestPR3a_SubagentBeforeToolParkReleasesPoolSlot(t *testing.T) {
 }
 
 // TestPR3a_ParentAbortCancelsForegroundKeepsBackgroundAndCancelAllCancelsAll verifies:
-// (A) Parent Abort() recursively cancels foreground (wait:true) subagent while
+// (A) Parent Abort() recursively cancels depth=2 foreground (wait:true) subtree
 //
-//	background (wait:false) subagent keeps running, completes, and injects
-//	[subagent_result ...] into parent's FollowUpKeep queue.
+//	(fg-sub -> fg-grand) while background (wait:false) subagent keeps running,
+//	completes, and injects [subagent_result ...] into parent's FollowUpKeep queue.
 //
 // (B) TreeManager.CancelAllActive cancels BOTH foreground and background subagents.
 func TestPR3a_ParentAbortCancelsForegroundKeepsBackgroundAndCancelAllCancelsAll(t *testing.T) {
@@ -373,17 +373,24 @@ func TestPR3a_ParentAbortCancelsForegroundKeepsBackgroundAndCancelAllCancelsAll(
 	workDir := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "abort-vs-cancelall.sqlite")
 
-	fgStarted := make(chan struct{})
+	fgGrandStarted := make(chan struct{})
 	bgStarted := make(chan struct{})
 	releaseBG := make(chan struct{})
-	var fgOnce, bgOnce sync.Once
-	var rootStep atomic.Int32
+	var fgGrandOnce, bgOnce sync.Once
+	var fgSubStep, rootStep atomic.Int32
 	var sawInjectedFollowUp atomic.Bool
 
 	prov := providerFunc(func(ctx context.Context, req agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
 		switch agent.IdentityFromContext(ctx).AgentID {
 		case "fg-sub":
-			fgOnce.Do(func() { close(fgStarted) })
+			if fgSubStep.Add(1) == 1 {
+				return toolCallReply(
+					makeToolBlock("sp-fg-grand", "spawn_subagent", `{"id":"fg-grand","prompt":"run grandchild in fg","wait":true}`),
+				), nil
+			}
+			return stopTextReply("fg-sub-done"), nil
+		case "fg-grand":
+			fgGrandOnce.Do(func() { close(fgGrandStarted) })
 			<-ctx.Done()
 			return agent.Reply{}, ctx.Err()
 		case "bg-sub":
@@ -425,7 +432,7 @@ func TestPR3a_ParentAbortCancelsForegroundKeepsBackgroundAndCancelAllCancelsAll(
 		Model:      "m",
 		WorkDir:    workDir,
 		ParentMode: "readonly",
-		MaxDepth:   1,
+		MaxDepth:   2,
 	})
 	s, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
 		Provider: prov, Model: "m", CWD: workDir, Tools: mgr.Tools(),
@@ -435,12 +442,12 @@ func TestPR3a_ParentAbortCancelsForegroundKeepsBackgroundAndCancelAllCancelsAll(
 	}
 	defer s.Close()
 
-	// Part A: Parent spawns bg-sub (wait:false) and fg-sub (wait:true), then Aborts!
+	// Part A: Parent spawns bg-sub (wait:false) and fg-sub (wait:true) -> fg-grand (wait:true), then Aborts!
 	promptDone := make(chan error, 1)
 	go func() {
-		promptDone <- s.Prompt(ctx, "spawn fg and bg")
+		promptDone <- s.Prompt(ctx, "spawn fg chain and bg")
 	}()
-	<-fgStarted
+	<-fgGrandStarted
 	<-bgStarted
 
 	s.Abort()
@@ -448,11 +455,13 @@ func TestPR3a_ParentAbortCancelsForegroundKeepsBackgroundAndCancelAllCancelsAll(
 		t.Fatalf("expected context.Canceled from parent Abort, got %v", err)
 	}
 
-	// fg-sub must be canceled; bg-sub must still be running!
+	// Both fg-sub and depth=2 fg-grand must be canceled; bg-sub must still be running!
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		fgInfo, err := mgr.Inspect(ctx, "fg-sub")
-		if err == nil && len(fgInfo) == 1 && !fgInfo[0].Running && fgInfo[0].Cancelled {
+		fgInfo, err1 := mgr.Inspect(ctx, "fg-sub")
+		grandInfo, err2 := mgr.Inspect(ctx, "fg-grand")
+		if err1 == nil && len(fgInfo) == 1 && !fgInfo[0].Running && fgInfo[0].Cancelled &&
+			err2 == nil && len(grandInfo) == 1 && !grandInfo[0].Running && grandInfo[0].Cancelled {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
@@ -460,6 +469,10 @@ func TestPR3a_ParentAbortCancelsForegroundKeepsBackgroundAndCancelAllCancelsAll(
 	fgInfo, err := mgr.Inspect(ctx, "fg-sub")
 	if err != nil || len(fgInfo) != 1 || !fgInfo[0].Cancelled || fgInfo[0].Running {
 		t.Fatalf("expected fg-sub canceled on parent Abort, got %+v err=%v", fgInfo, err)
+	}
+	grandInfo, err := mgr.Inspect(ctx, "fg-grand")
+	if err != nil || len(grandInfo) != 1 || !grandInfo[0].Cancelled || grandInfo[0].Running {
+		t.Fatalf("expected depth=2 fg-grand canceled on parent Abort, got %+v err=%v", grandInfo, err)
 	}
 	bgInfo, err := mgr.Inspect(ctx, "bg-sub")
 	if err != nil || len(bgInfo) != 1 || !bgInfo[0].Running || bgInfo[0].Cancelled {
@@ -502,5 +515,408 @@ func TestPR3a_ParentAbortCancelsForegroundKeepsBackgroundAndCancelAllCancelsAll(
 	allInfo, err := mgr.Inspect(ctx, "bg-all")
 	if err != nil || len(allInfo) != 1 || allInfo[0].Running || !allInfo[0].Cancelled {
 		t.Fatalf("expected bg-all canceled by CancelAllActive, got %+v err=%v", allInfo, err)
+	}
+}
+
+// TestPR3a_R1_F1_ChildFaultWithoutProviderSettlesWithoutDeadlock verifies F1:
+// When a child conversation faults (e.g. TreeManager has nil Provider while
+// spawning with wait:true), onGenerationFault settles directly inside the
+// existing transaction without opening a nested transaction or deadlocking.
+func TestPR3a_R1_F1_ChildFaultWithoutProviderSettlesWithoutDeadlock(t *testing.T) {
+	ctx := context.Background()
+	workDir := t.TempDir()
+	dbPath := filepath.Join(t.TempDir(), "r1-f1-fault.sqlite")
+
+	var rootStep atomic.Int32
+	var spawnResultRaw string
+	rootProv := providerFunc(func(_ context.Context, req agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
+		if rootStep.Add(1) == 1 {
+			return toolCallReply(
+				makeToolBlock("sp-fault", "spawn_subagent", `{"id":"fault-sub","prompt":"will fault","wait":true}`),
+			), nil
+		}
+		for _, m := range req.Messages {
+			if m.Role == "tool" && m.ToolCallID == "sp-fault" && len(m.Content) > 0 {
+				spawnResultRaw = m.Content[0].Text
+			}
+		}
+		return stopTextReply("root-survived-child-fault"), nil
+	})
+
+	// Intentionally omit Provider on TreeConfig so resolveChild fails and faults the child task.
+	mgr := NewTreeManager(TreeConfig{
+		Pool:       NewPool(PoolConfig{MaxConcurrency: 2, AllowedMode: codingtools.ModeReadOnly}),
+		Provider:   nil,
+		Model:      "m",
+		WorkDir:    workDir,
+		ParentMode: "readonly",
+		MaxDepth:   1,
+	})
+	s, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
+		Provider: rootProv, Model: "m", CWD: workDir, Tools: mgr.Tools(),
+	}, mgr.SessionOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	runCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := s.Prompt(runCtx, "spawn failing child"); err != nil {
+		t.Fatalf("Prompt should complete without deadlock when child faults: %v", err)
+	}
+	var item subagentOutcomeItem
+	if err := json.Unmarshal([]byte(spawnResultRaw), &item); err != nil {
+		t.Fatalf("decode spawn result %q: %v", spawnResultRaw, err)
+	}
+	if item.Status != "failed" {
+		t.Fatalf("expected failed status from faulted child, got %+v", item)
+	}
+	// Root session progress must NOT have a RunFailure polluted by child fault.
+	prog, err := s.Progress(ctx)
+	if err != nil {
+		t.Fatalf("Progress: %v", err)
+	}
+	if prog.RunFailure != nil {
+		t.Fatalf("root RunFailure must remain nil after child fault, got %+v", prog.RunFailure)
+	}
+}
+
+// TestPR3a_R1_F2_ConcurrentWaiterConflictAndDirectChildOnly verifies F2:
+// (1) SubscribeSubmission returns durable.ErrConflict when another live waiter is already subscribed.
+// (2) wait_subagents rejects waiting on a non-direct child (e.g. grandchild from root).
+func TestPR3a_R1_F2_ConcurrentWaiterConflictAndDirectChildOnly(t *testing.T) {
+	ctx := context.Background()
+	workDir := t.TempDir()
+	dbPath := filepath.Join(t.TempDir(), "r1-f2-waiter.sqlite")
+
+	grandStarted := make(chan struct{})
+	releaseGrand := make(chan struct{})
+	var grandOnce sync.Once
+	var childStep, rootStep atomic.Int32
+	var waitGrandErrText string
+
+	prov := providerFunc(func(ctx context.Context, req agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
+		switch agent.IdentityFromContext(ctx).AgentID {
+		case "c1":
+			if childStep.Add(1) == 1 {
+				return toolCallReply(
+					makeToolBlock("sp-g1", "spawn_subagent", `{"id":"g1","prompt":"block","wait":false}`),
+				), nil
+			}
+			return stopTextReply("c1-done"), nil
+		case "g1":
+			grandOnce.Do(func() { close(grandStarted) })
+			select {
+			case <-releaseGrand:
+				return stopTextReply("g1-done"), nil
+			case <-ctx.Done():
+				return agent.Reply{}, ctx.Err()
+			}
+		default:
+			switch rootStep.Add(1) {
+			case 1:
+				return toolCallReply(
+					makeToolBlock("sp-c1", "spawn_subagent", `{"id":"c1","prompt":"spawn g1","wait":true}`),
+				), nil
+			case 2:
+				return toolCallReply(
+					makeToolBlock("w-g1", "wait_subagents", `{"ids":["g1"],"policy":"all_settled"}`),
+				), nil
+			default:
+				for _, m := range req.Messages {
+					if m.Role == "tool" && m.ToolCallID == "w-g1" && len(m.Content) > 0 {
+						waitGrandErrText = m.Content[0].Text
+					}
+				}
+				return stopTextReply("done"), nil
+			}
+		}
+	})
+
+	mgr := NewTreeManager(TreeConfig{
+		Pool:       NewPool(PoolConfig{MaxConcurrency: 4, AllowedMode: codingtools.ModeReadOnly}),
+		Provider:   prov,
+		Model:      "m",
+		WorkDir:    workDir,
+		ParentMode: "readonly",
+		MaxDepth:   2,
+	})
+	s, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
+		Provider: prov, Model: "m", CWD: workDir, Tools: mgr.Tools(),
+	}, mgr.SessionOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		close(releaseGrand)
+		_ = s.Close()
+	}()
+
+	runCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := s.Prompt(runCtx, "spawn c1 then try waiting on g1"); err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+	<-grandStarted
+	if !strings.Contains(waitGrandErrText, "not a direct child") {
+		t.Fatalf("expected direct-child rejection for wait_subagents on grandchild, got %q", waitGrandErrText)
+	}
+
+	// Verify SubscribeSubmission rejects a second live waiter with durable.ErrConflict.
+	rt, err := durable.OpenMemory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rt.Close()
+	if err := rt.Register(durable.TaskDefinition{
+		Kind: "dummy", Version: 1, InitialPhase: "run",
+		Phases: map[string]durable.PhaseFunc{"run": func(context.Context, *durable.TaskContext) error { return nil }},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	err = rt.Transaction(ctx, func(tx *durable.Tx) error {
+		if err := tx.EnsureConversation(durable.Conversation{ID: "c-sub", ParentID: durable.RootConversationID, Kind: "subagent", Status: "active"}); err != nil {
+			return err
+		}
+		genID, err := tx.Submit(durable.Submission{Key: "g", Kind: "dummy", Version: 1, ConversationID: "c-sub", Background: true})
+		if err != nil {
+			return err
+		}
+		if _, err := tx.PutSubmission(durable.TurnSubmission{ConversationID: "c-sub", TurnKey: "t1", GenerationID: genID, Status: durable.SubmissionRunning}); err != nil {
+			return err
+		}
+		w1, err := tx.Submit(durable.Submission{Key: "w1", Kind: "dummy", Version: 1})
+		if err != nil {
+			return err
+		}
+		w2, err := tx.Submit(durable.Submission{Key: "w2", Kind: "dummy", Version: 1})
+		if err != nil {
+			return err
+		}
+		if _, err := tx.SubscribeSubmission("c-sub", "t1", w1, "k1"); err != nil {
+			return err
+		}
+		_, err = tx.SubscribeSubmission("c-sub", "t1", w2, "k2")
+		if !errors.Is(err, durable.ErrConflict) {
+			return errors.New("expected durable.ErrConflict for second live waiter, got: " + errString(err))
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func errString(err error) string {
+	if err == nil {
+		return "<nil>"
+	}
+	return err.Error()
+}
+
+// TestPR3a_R1_F3_WaitAnyRemainingSubagentSurvivesAbortAndInjectsResult verifies F3:
+// After wait_subagents(policy:"any") completes early on fast-sub, slow-sub's stale
+// notify_task_id points to a terminal task. Therefore:
+// (1) A subsequent parent Abort() does NOT cancel slow-sub.
+// (2) When slow-sub completes, its [subagent_result ...] IS injected into parent FollowUpKeep.
+func TestPR3a_R1_F3_WaitAnyRemainingSubagentSurvivesAbortAndInjectsResult(t *testing.T) {
+	ctx := context.Background()
+	workDir := t.TempDir()
+	dbPath := filepath.Join(t.TempDir(), "r1-f3-wait-any.sqlite")
+
+	slowStarted := make(chan struct{})
+	releaseFast := make(chan struct{})
+	releaseSlow := make(chan struct{})
+	abortReady := make(chan struct{})
+	var slowOnce, fastReleaseOnce, abortOnce sync.Once
+	var rootStep atomic.Int32
+	var sawSlowInjected atomic.Bool
+
+	prov := providerFunc(func(ctx context.Context, req agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
+		switch agent.IdentityFromContext(ctx).AgentID {
+		case "fast-sub":
+			select {
+			case <-releaseFast:
+				return stopTextReply("FAST-OK"), nil
+			case <-ctx.Done():
+				return agent.Reply{}, ctx.Err()
+			}
+		case "slow-sub":
+			slowOnce.Do(func() { close(slowStarted) })
+			select {
+			case <-releaseSlow:
+				return stopTextReply("SLOW-BG-RESULT"), nil
+			case <-ctx.Done():
+				return agent.Reply{}, ctx.Err()
+			}
+		default:
+			var lastUser string
+			for _, m := range req.Messages {
+				if m.Role == "user" {
+					for _, b := range m.Content {
+						lastUser = b.Text
+						if strings.Contains(b.Text, "[subagent_result id=slow-sub") && strings.Contains(b.Text, "SLOW-BG-RESULT") {
+							sawSlowInjected.Store(true)
+						}
+					}
+				}
+			}
+			if lastUser == "abortable parent turn" {
+				abortOnce.Do(func() { close(abortReady) })
+				<-ctx.Done()
+				return agent.Reply{}, ctx.Err()
+			}
+			switch rootStep.Add(1) {
+			case 1:
+				return toolCallReply(
+					makeToolBlock("sp-fast", "spawn_subagent", `{"id":"fast-sub","prompt":"fast","wait":false}`),
+					makeToolBlock("sp-slow", "spawn_subagent", `{"id":"slow-sub","prompt":"slow","wait":false}`),
+				), nil
+			case 2:
+				go func() {
+					time.Sleep(30 * time.Millisecond)
+					fastReleaseOnce.Do(func() { close(releaseFast) })
+				}()
+				return toolCallReply(
+					makeToolBlock("w-any", "wait_subagents", `{"ids":["fast-sub","slow-sub"],"policy":"any"}`),
+				), nil
+			case 3:
+				return stopTextReply("wait-any-returned"), nil
+			default:
+				return stopTextReply("consumed-slow-bg"), nil
+			}
+		}
+	})
+
+	mgr := NewTreeManager(TreeConfig{
+		Pool:       NewPool(PoolConfig{MaxConcurrency: 4, AllowedMode: codingtools.ModeReadOnly}),
+		Provider:   prov,
+		Model:      "m",
+		WorkDir:    workDir,
+		ParentMode: "readonly",
+		MaxDepth:   1,
+	})
+	s, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
+		Provider: prov, Model: "m", CWD: workDir, Tools: mgr.Tools(),
+	}, mgr.SessionOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	// Turn 1: spawn fast-sub & slow-sub, wait_subagents(any) finishes on fast-sub.
+	if err := s.Prompt(ctx, "spawn and wait any"); err != nil {
+		t.Fatalf("Prompt 1: %v", err)
+	}
+	<-slowStarted
+
+	// Turn 2: start a new parent turn and Abort() it while slow-sub is still running.
+	abortDone := make(chan error, 1)
+	go func() {
+		abortDone <- s.Prompt(ctx, "abortable parent turn")
+	}()
+	<-abortReady
+	s.Abort()
+	if err := <-abortDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from parent Abort, got %v", err)
+	}
+
+	// slow-sub must still be running (NOT canceled by parent Abort)!
+	info, err := mgr.Inspect(ctx, "slow-sub")
+	if err != nil || len(info) != 1 || !info[0].Running || info[0].Cancelled {
+		t.Fatalf("expected slow-sub to survive parent Abort after wait_any ended, got %+v err=%v", info, err)
+	}
+
+	// Release slow-sub -> completes and injects [subagent_result id=slow-sub ...] into parent FollowUpKeep.
+	close(releaseSlow)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		info, err = mgr.Inspect(ctx, "slow-sub")
+		if err == nil && len(info) == 1 && !info[0].Running && info[0].LastStatus == "completed" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if info[0].LastStatus != "completed" {
+		t.Fatalf("expected slow-sub completed, got %+v", info[0])
+	}
+
+	if err := s.Resume(ctx); err != nil {
+		t.Fatalf("Resume parent to consume slow-sub follow-up: %v", err)
+	}
+	if !sawSlowInjected.Load() {
+		t.Fatal("expected slow-sub result to be injected into parent FollowUpKeep after wait_any ended")
+	}
+}
+
+// TestPR3a_R1_F4_ChildContextOverflowDoesNotAutoCompactRoot verifies F4:
+// When a child subagent hits context overflow, child auto-compaction is disabled,
+// so no compaction summary LLM call is made against the root session and the child
+// fails directly.
+func TestPR3a_R1_F4_ChildContextOverflowDoesNotAutoCompactRoot(t *testing.T) {
+	ctx := context.Background()
+	workDir := t.TempDir()
+	dbPath := filepath.Join(t.TempDir(), "r1-f4-overflow.sqlite")
+
+	var rootStep, childCalls, compactionCalls atomic.Int32
+	var spawnResultRaw string
+
+	prov := providerFunc(func(ctx context.Context, req agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
+		if strings.Contains(strings.ToLower(req.System), "compaction") || strings.Contains(strings.ToLower(req.System), "summariz") {
+			compactionCalls.Add(1)
+		}
+		switch agent.IdentityFromContext(ctx).AgentID {
+		case "overflow-sub":
+			childCalls.Add(1)
+			return agent.Reply{}, errors.New("prompt is too long: 210000 tokens > 200000 maximum")
+		default:
+			if rootStep.Add(1) == 1 {
+				return toolCallReply(
+					makeToolBlock("sp-ovf", "spawn_subagent", `{"id":"overflow-sub","prompt":"overflow","wait":true}`),
+				), nil
+			}
+			for _, m := range req.Messages {
+				if m.Role == "tool" && m.ToolCallID == "sp-ovf" && len(m.Content) > 0 {
+					spawnResultRaw = m.Content[0].Text
+				}
+			}
+			return stopTextReply("handled-overflow"), nil
+		}
+	})
+
+	mgr := NewTreeManager(TreeConfig{
+		Pool:       NewPool(PoolConfig{MaxConcurrency: 2, AllowedMode: codingtools.ModeReadOnly}),
+		Provider:   prov,
+		Model:      "m",
+		WorkDir:    workDir,
+		ParentMode: "readonly",
+		MaxDepth:   1,
+	})
+	s, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
+		Provider: prov, Model: "m", CWD: workDir, Tools: mgr.Tools(),
+	}, mgr.SessionOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	runCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := s.Prompt(runCtx, "trigger child overflow"); err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+	var item subagentOutcomeItem
+	if err := json.Unmarshal([]byte(spawnResultRaw), &item); err != nil {
+		t.Fatalf("decode spawn result %q: %v", spawnResultRaw, err)
+	}
+	if item.Status != "failed" {
+		t.Fatalf("expected overflow child to fail cleanly, got %+v", item)
+	}
+	if childCalls.Load() != 1 {
+		t.Fatalf("expected child provider called once without compaction retry, got %d", childCalls.Load())
+	}
+	if compactionCalls.Load() != 0 {
+		t.Fatalf("expected 0 compaction LLM calls on child overflow, got %d", compactionCalls.Load())
 	}
 }

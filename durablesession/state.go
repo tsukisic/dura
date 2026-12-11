@@ -491,13 +491,13 @@ func (s *Session) onGenerationFault(tx *durable.Tx, task durable.Task, reason st
 	if reason == "restart_limit" {
 		code = "restart_limit"
 	}
-	if err := s.setRunFailureTx(tx, RunFailure{
+	if err := s.setRunFailureConvTx(tx, convID, RunFailure{
 		// A faulted task blocks automatic recovery until a human acknowledges it.
 		Code: code, Category: "runtime", Recoverable: false, Message: reason,
 	}); err != nil {
 		return err
 	}
-	if err := s.clearLiveProgressTx(tx); err != nil {
+	if err := s.clearLiveProgressConvTx(tx, convID); err != nil {
 		return err
 	}
 	if convID != durable.RootConversationID {

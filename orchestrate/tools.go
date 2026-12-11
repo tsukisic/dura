@@ -415,7 +415,9 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 			assign = existing
 			if args.Wait {
 				sigKey := subagentSignalKey(inv.TaskID, existing.AgentID, existing.TurnKey)
-				_, _ = tx.SubscribeSubmission(existing.AgentID, existing.TurnKey, inv.TaskID, sigKey)
+				if _, err := tx.SubscribeSubmission(existing.AgentID, existing.TurnKey, inv.TaskID, sigKey); err != nil {
+					return err
+				}
 			}
 			return nil
 		}
@@ -615,7 +617,9 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 			assign = existing
 			if args.Wait {
 				sigKey := subagentSignalKey(inv.TaskID, existing.AgentID, existing.TurnKey)
-				_, _ = tx.SubscribeSubmission(existing.AgentID, existing.TurnKey, inv.TaskID, sigKey)
+				if _, err := tx.SubscribeSubmission(existing.AgentID, existing.TurnKey, inv.TaskID, sigKey); err != nil {
+					return err
+				}
 			}
 			return nil
 		}
@@ -843,6 +847,9 @@ func (m *TreeManager) execWait(ctx context.Context, scope callerScope, inv durab
 			if !ok {
 				return fmt.Errorf("orchestrate: subagent %q not found", id)
 			}
+			if rec.ParentID != callerID {
+				return fmt.Errorf("orchestrate: subagent %q is not a direct child of caller", id)
+			}
 			if rec.Running && rec.ActiveKey != "" {
 				targets = append(targets, WaitTarget{
 					AgentID:      id,
@@ -933,7 +940,11 @@ func (m *TreeManager) evaluateOrParkWait(ctx context.Context, root *durablesessi
 			}
 			sigKey := subagentSignalKey(toolTaskID, target.AgentID, target.TurnKey)
 			if target.TurnKey != "" {
-				if sub, subErr := tx.SubscribeSubmission(target.AgentID, target.TurnKey, toolTaskID, sigKey); subErr == nil && sub.Status.Terminal() {
+				sub, subErr := tx.SubscribeSubmission(target.AgentID, target.TurnKey, toolTaskID, sigKey)
+				if subErr != nil {
+					return subErr
+				}
+				if sub.Status.Terminal() {
 					// Settled concurrently; re-resolve cleanly.
 					item, _, err = resolveWaitTargetTx(tx, state, target, m.config().MaxOutputBytes)
 					if err != nil {
@@ -1009,7 +1020,11 @@ func (m *TreeManager) parkOrReturnSingleTarget(ctx context.Context, root *durabl
 			return err
 		}
 		if !isTerminal && target.TurnKey != "" {
-			if sub, subErr := tx.SubscribeSubmission(target.AgentID, target.TurnKey, toolTaskID, sigKey); subErr == nil && sub.Status.Terminal() {
+			sub, subErr := tx.SubscribeSubmission(target.AgentID, target.TurnKey, toolTaskID, sigKey)
+			if subErr != nil {
+				return subErr
+			}
+			if sub.Status.Terminal() {
 				item, isTerminal, err = resolveWaitTargetTx(tx, state, target, m.config().MaxOutputBytes)
 				return err
 			}

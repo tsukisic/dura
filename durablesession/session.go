@@ -152,7 +152,7 @@ func openSession(ctx context.Context, path string, config sdk.Config, opts Optio
 			phaseRetry:      s.routePhase((*Session).retryModelPhase),
 		},
 		Abort:   s.routePhase((*Session).abortGeneration),
-		OnFault: s.routeFault((*Session).onGenerationFault),
+		OnFault: s.onGenerationFault,
 	})
 	if err == nil {
 		err = s.registerCompaction()

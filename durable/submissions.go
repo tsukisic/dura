@@ -262,6 +262,16 @@ func (tx *Tx) SubscribeSubmission(convID, turnKey string, notifyTaskID TaskID, n
 	if sub.Status.Terminal() {
 		return sub, nil
 	}
+	if sub.NotifyTaskID != 0 && sub.NotifyTaskID != notifyTaskID {
+		existing, err := tx.GetTask(sub.NotifyTaskID)
+		if err == nil && !existing.Status.Terminal() {
+			return TurnSubmission{}, fmt.Errorf("%w: submission %s/%s already has active waiter task %d",
+				ErrConflict, convID, turnKey, sub.NotifyTaskID)
+		}
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return TurnSubmission{}, err
+		}
+	}
 	seq, err := tx.commitSequence()
 	if err != nil {
 		return TurnSubmission{}, err

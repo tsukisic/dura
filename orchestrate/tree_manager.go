@@ -516,8 +516,19 @@ func (m *TreeManager) onChildSettleTx(tx *durable.Tx, sub durable.TurnSubmission
 		return err
 	}
 
-	// Background subagent (no waiting parent tool task): inject result into parent's next turn.
-	if sub.NotifyTaskID == 0 && sub.Status != durable.SubmissionCanceled {
+	// Background subagent (no live waiting parent tool task): inject result into parent's next turn.
+	isBackground := sub.NotifyTaskID == 0
+	if !isBackground {
+		waiter, err := tx.GetTask(sub.NotifyTaskID)
+		if errors.Is(err, durable.ErrNotFound) {
+			isBackground = true
+		} else if err != nil {
+			return err
+		} else if waiter.Status.Terminal() {
+			isBackground = true
+		}
+	}
+	if isBackground && sub.Status != durable.SubmissionCanceled {
 		parentConv := rec.ParentID
 		if parentConv == "" {
 			parentConv = durable.RootConversationID
