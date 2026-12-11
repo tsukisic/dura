@@ -49,6 +49,7 @@ func (t acceptanceEchoTool) Execute(ctx context.Context, raw json.RawMessage, _ 
 // 3 concurrent subagents running tools -> wait_subagents(any) wakes on the first
 // completion, and wait_subagents(all_settled) wakes when all remaining settle.
 func TestPR3a_ThreeConcurrentSubagentsWithToolsWaitAnyAndAllSettled(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	ctx := context.Background()
 	workDir := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "three-concurrent.sqlite")
@@ -195,6 +196,7 @@ func TestPR3a_ThreeConcurrentSubagentsWithToolsWaitAnyAndAllSettled(t *testing.T
 // and timed sleep) does not fail, releases its Pool slot while parked so another
 // subagent can run and complete on the same 1-slot Pool, and then wakes cleanly.
 func TestPR3a_SubagentBeforeToolParkReleasesPoolSlot(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	ctx := context.Background()
 	workDir := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "beforetool-park.sqlite")
@@ -369,6 +371,7 @@ func TestPR3a_SubagentBeforeToolParkReleasesPoolSlot(t *testing.T) {
 //
 // (B) TreeManager.CancelAllActive cancels BOTH foreground and background subagents.
 func TestPR3a_ParentAbortCancelsForegroundKeepsBackgroundAndCancelAllCancelsAll(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	ctx := context.Background()
 	workDir := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "abort-vs-cancelall.sqlite")
@@ -523,6 +526,7 @@ func TestPR3a_ParentAbortCancelsForegroundKeepsBackgroundAndCancelAllCancelsAll(
 // spawning with wait:true), onGenerationFault settles directly inside the
 // existing transaction without opening a nested transaction or deadlocking.
 func TestPR3a_R1_F1_ChildFaultWithoutProviderSettlesWithoutDeadlock(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	ctx := context.Background()
 	workDir := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "r1-f1-fault.sqlite")
@@ -586,6 +590,7 @@ func TestPR3a_R1_F1_ChildFaultWithoutProviderSettlesWithoutDeadlock(t *testing.T
 // (1) SubscribeSubmission returns durable.ErrConflict when another live waiter is already subscribed.
 // (2) wait_subagents rejects waiting on a non-direct child (e.g. grandchild from root).
 func TestPR3a_R1_F2_ConcurrentWaiterConflictAndDirectChildOnly(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	ctx := context.Background()
 	workDir := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "r1-f2-waiter.sqlite")
@@ -721,6 +726,7 @@ func errString(err error) string {
 // (1) A subsequent parent Abort() does NOT cancel slow-sub.
 // (2) When slow-sub completes, its [subagent_result ...] IS injected into parent FollowUpKeep.
 func TestPR3a_R1_F3_WaitAnyRemainingSubagentSurvivesAbortAndInjectsResult(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	ctx := context.Background()
 	workDir := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "r1-f3-wait-any.sqlite")
@@ -855,6 +861,7 @@ func TestPR3a_R1_F3_WaitAnyRemainingSubagentSurvivesAbortAndInjectsResult(t *tes
 // so no compaction summary LLM call is made against the root session and the child
 // fails directly.
 func TestPR3a_R1_F4_ChildContextOverflowDoesNotAutoCompactRoot(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	ctx := context.Background()
 	workDir := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "r1-f4-overflow.sqlite")

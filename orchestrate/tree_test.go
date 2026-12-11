@@ -378,8 +378,29 @@ func TestMaxDepth2MaxConcurrency1NestedWaitAndSignalRecovery(t *testing.T) {
 	case <-time.After(8 * time.Second):
 		t.Fatal("grandchild never ran under MaxConcurrency=1 (possible pool slot deadlock!)")
 	}
-	// Let grandchild commit its root outcome, then abruptly cancel & close before child finishes.
-	time.Sleep(30 * time.Millisecond)
+	// Wait until the grandchild's submission is durably settled (a fixed sleep was
+	// flaky under CI -race), then abruptly cancel & close before child finishes.
+	settleDeadline := time.Now().Add(8 * time.Second)
+	for {
+		var settled bool
+		if err := s1.Transaction(ctx, func(tx *durable.Tx) error {
+			subs, err := tx.Submissions("grand")
+			if err != nil {
+				return err
+			}
+			settled = len(subs) > 0 && subs[len(subs)-1].Status.Terminal()
+			return nil
+		}); err != nil {
+			t.Fatalf("inspect grand submission: %v", err)
+		}
+		if settled {
+			break
+		}
+		if time.Now().After(settleDeadline) {
+			t.Fatal("grandchild submission never settled before interrupt")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	cancelRun()
 	<-promptDone
 	if err := sessionRef.Close(); err != nil {
