@@ -6,20 +6,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
-	"time"
 
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/codingtools"
 	"github.com/tsukisic/dura/durable"
-	"github.com/tsukisic/dura/durablesession"
 )
 
 // ErrWriteLeaseConflict is returned when a parent or subagent attempts to write to
-// a path that overlaps an active write lease held by a different owner.
+// a path that overlaps an active write lease or unsettled tool intent held by another conversation.
 var ErrWriteLeaseConflict = errors.New("orchestrate: write directory lease conflict")
 
 // CanonicalLeasePath resolves path to an absolute, symlink-canonicalized path even
@@ -28,67 +26,14 @@ func CanonicalLeasePath(path string) (string, error) {
 	if strings.TrimSpace(path) == "" {
 		return "", errors.New("orchestrate: lease path is empty")
 	}
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return "", err
-	}
-	resolved, err := resolveWithMissingTail(abs)
-	if err != nil {
-		return "", err
-	}
-	return filepath.Clean(resolved), nil
-}
-
-func resolveWithMissingTail(abs string) (string, error) {
-	cur := abs
-	var tail []string
-	for {
-		realPath, err := filepath.EvalSymlinks(cur)
-		if err == nil {
-			parts := make([]string, 0, len(tail)+1)
-			parts = append(parts, realPath)
-			for i := len(tail) - 1; i >= 0; i-- {
-				parts = append(parts, tail[i])
-			}
-			return filepath.Join(parts...), nil
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return "", err
-		}
-		// Handle dangling symlink directly if present.
-		if target, linkErr := os.Readlink(cur); linkErr == nil {
-			if !filepath.IsAbs(target) {
-				target = filepath.Join(filepath.Dir(cur), target)
-			}
-			resolvedTarget, rErr := resolveWithMissingTail(filepath.Clean(target))
-			if rErr != nil {
-				return "", rErr
-			}
-			parts := make([]string, 0, len(tail)+1)
-			parts = append(parts, resolvedTarget)
-			for i := len(tail) - 1; i >= 0; i-- {
-				parts = append(parts, tail[i])
-			}
-			return filepath.Join(parts...), nil
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return abs, nil
-		}
-		tail = append(tail, filepath.Base(cur))
-		cur = parent
-	}
+	return codingtools.CanonicalMutationKey(path)
 }
 
 // PathsOverlap reports whether canonical paths a and b are equal or one is an
 // ancestor directory of the other.
 func PathsOverlap(a, b string) bool {
-	a = filepath.Clean(a)
-	b = filepath.Clean(b)
-	if a == b {
-		return true
-	}
-	return isPathAncestor(a, b) || isPathAncestor(b, a)
+	a, b = filepath.Clean(a), filepath.Clean(b)
+	return a == b || isPathAncestor(a, b) || isPathAncestor(b, a)
 }
 
 func isPathAncestor(ancestor, target string) bool {
@@ -96,564 +41,128 @@ func isPathAncestor(ancestor, target string) bool {
 		return strings.HasPrefix(target, ancestor)
 	}
 	rel, err := filepath.Rel(ancestor, target)
-	if err != nil {
-		return false
-	}
-	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
+	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
 }
-
-func checkWriteLeaseConflict(leases map[string]WriteLease, ownerID, canonicalPath string) error {
-	for _, lease := range leases {
-		if lease.OwnerID == ownerID {
-			continue
-		}
-		if PathsOverlap(lease.Path, canonicalPath) {
-			return fmt.Errorf("%w: %q conflicts with active lease on %q held by %q",
-				ErrWriteLeaseConflict, canonicalPath, lease.Path, lease.OwnerID)
-		}
-	}
-	return nil
-}
-
-func acquireWriteLeaseLocked(state *SubagentTreeState, leaseKey, ownerID, canonicalPath string, ephemeral bool, now time.Time) error {
-	state.initMaps()
-	if err := checkWriteLeaseConflict(state.WriteLeases, ownerID, canonicalPath); err != nil {
-		return err
-	}
-	state.WriteLeases[leaseKey] = WriteLease{
-		OwnerID:    ownerID,
-		Path:       canonicalPath,
-		Ephemeral:  ephemeral,
-		AcquiredAt: now,
-	}
-	return nil
-}
-
-const rootIntentLeasePrefix = "$root-intent:"
 
 func normalizeLeaseOwner(ownerID string) string {
-	if ownerID == "" || ownerID == "root" || ownerID == rootNamespace {
-		return rootNamespace
+	if ownerID == "" || ownerID == durable.RootConversationID || ownerID == rootNamespace {
+		return durable.RootConversationID
 	}
 	return ownerID
 }
 
-func rootIntentLeaseKey(snapshotRef string) string {
-	return rootIntentLeasePrefix + snapshotRef
-}
-
-func hasActiveSubagentOrLease(state SubagentTreeState) bool {
-	for _, rec := range state.Agents {
-		if rec.Running {
-			return true
-		}
+// checkWriteLeaseConflictTx checks both write_leases and unsettled tool intents
+// (tools with status='intent' and non-empty canonical_path) in the same transaction.
+func checkWriteLeaseConflictTx(tx *durable.Tx, ownerConvID, canonicalPath string) error {
+	ownerConvID = normalizeLeaseOwner(ownerConvID)
+	leases, err := tx.ListWriteLeases()
+	if err != nil {
+		return err
 	}
-	for _, lease := range state.WriteLeases {
-		if lease.OwnerID != rootNamespace {
-			return true
-		}
-	}
-	return false
-}
-
-// lockSessionLeases serializes in-memory lease mutations, materialization, and
-// release for root around SQLite transactions so in-memory and persisted lease
-// sets remain strictly disjoint even across transaction rollbacks or concurrent
-// release/spawn calls.
-// Lock ordering: sessionLeaseMu -> leaseMu (leaseMu never waits on sessionLeaseMu or SQLite).
-func (m *TreeManager) lockSessionLeases(root *durablesession.Session) func() {
-	m.leaseMu.Lock()
-	if m.sessionLeaseMus == nil {
-		m.sessionLeaseMus = make(map[*durablesession.Session]*sync.Mutex)
-	}
-	smu := m.sessionLeaseMus[root]
-	if smu == nil {
-		smu = &sync.Mutex{}
-		m.sessionLeaseMus[root] = smu
-	}
-	m.leaseMu.Unlock()
-	smu.Lock()
-	return smu.Unlock
-}
-
-func (m *TreeManager) clearMemoryLeasesForSession(root *durablesession.Session) {
-	if m == nil || root == nil {
-		return
-	}
-	m.leaseMu.Lock()
-	delete(m.memoryLeases, root)
-	delete(m.sessionLeaseMus, root)
-	m.leaseMu.Unlock()
-}
-
-func (m *TreeManager) putMemoryLease(root *durablesession.Session, leaseKey string, lease WriteLease) {
-	m.leaseMu.Lock()
-	defer m.leaseMu.Unlock()
-	if m.memoryLeases == nil {
-		m.memoryLeases = make(map[*durablesession.Session]map[string]WriteLease)
-	}
-	table := m.memoryLeases[root]
-	if table == nil {
-		table = make(map[string]WriteLease)
-		m.memoryLeases[root] = table
-	}
-	table[leaseKey] = lease
-}
-
-func (m *TreeManager) swapMemoryLease(root *durablesession.Session, oldKey, newKey string, lease WriteLease) {
-	m.leaseMu.Lock()
-	defer m.leaseMu.Unlock()
-	if m.memoryLeases == nil {
-		m.memoryLeases = make(map[*durablesession.Session]map[string]WriteLease)
-	}
-	table := m.memoryLeases[root]
-	if table == nil {
-		table = make(map[string]WriteLease)
-		m.memoryLeases[root] = table
-	}
-	table[newKey] = lease
-	if oldKey != "" && oldKey != newKey {
-		delete(table, oldKey)
-	}
-}
-
-func (m *TreeManager) deleteMemoryLease(root *durablesession.Session, leaseKey string) bool {
-	if leaseKey == "" {
-		return false
-	}
-	m.leaseMu.Lock()
-	defer m.leaseMu.Unlock()
-	table := m.memoryLeases[root]
-	if table == nil {
-		return false
-	}
-	if _, ok := table[leaseKey]; !ok {
-		return false
-	}
-	delete(table, leaseKey)
-	return true
-}
-
-func (m *TreeManager) deleteMemoryLeases(root *durablesession.Session, keys ...string) {
-	if len(keys) == 0 {
-		return
-	}
-	m.leaseMu.Lock()
-	defer m.leaseMu.Unlock()
-	table := m.memoryLeases[root]
-	if table == nil {
-		return
-	}
-	for _, key := range keys {
-		if key != "" {
-			delete(table, key)
-		}
-	}
-}
-
-func (m *TreeManager) checkMemoryLeaseConflict(root *durablesession.Session, ownerID, canonicalPath string) error {
-	m.leaseMu.Lock()
-	defer m.leaseMu.Unlock()
-	table := m.memoryLeases[root]
-	for _, lease := range table {
-		if lease.OwnerID == ownerID {
-			continue
-		}
-		if PathsOverlap(lease.Path, canonicalPath) {
+	for _, l := range leases {
+		if normalizeLeaseOwner(l.ConversationID) != ownerConvID && PathsOverlap(l.Path, canonicalPath) {
 			return fmt.Errorf("%w: %q conflicts with active lease on %q held by %q",
-				ErrWriteLeaseConflict, canonicalPath, lease.Path, lease.OwnerID)
+				ErrWriteLeaseConflict, canonicalPath, l.Path, l.ConversationID)
+		}
+	}
+	intents, err := tx.ActiveToolIntentPaths()
+	if err != nil {
+		return err
+	}
+	for _, intent := range intents {
+		if normalizeLeaseOwner(intent.ConversationID) != ownerConvID && PathsOverlap(intent.CanonicalPath, canonicalPath) {
+			return fmt.Errorf("%w: %q conflicts with active tool intent on %q held by %q",
+				ErrWriteLeaseConflict, canonicalPath, intent.CanonicalPath, intent.ConversationID)
 		}
 	}
 	return nil
 }
 
-// stageMemoryIntentLeases copies unsettled in-memory $root-intent:* leases into
-// state.WriteLeases without mutating memoryLeases. The caller MUST remove the
-// returned keys from memoryLeases only after the surrounding SQLite transaction
-// commits so a rollback never loses in-memory path protection.
-func (m *TreeManager) stageMemoryIntentLeases(root *durablesession.Session, state *SubagentTreeState) []string {
-	m.leaseMu.Lock()
-	defer m.leaseMu.Unlock()
-	table := m.memoryLeases[root]
-	if len(table) == 0 {
-		return nil
+func acquireWriteLeaseTx(tx *durable.Tx, lease durable.WriteLease) error {
+	lease.ConversationID = normalizeLeaseOwner(lease.ConversationID)
+	if err := checkWriteLeaseConflictTx(tx, lease.ConversationID, lease.Path); err != nil {
+		return err
 	}
-	state.initMaps()
-	var staged []string
-	for key, lease := range table {
-		if !strings.HasPrefix(key, rootIntentLeasePrefix) {
-			continue
-		}
-		if _, exists := state.WriteLeases[key]; !exists {
-			lease.Ephemeral = false
-			state.WriteLeases[key] = lease
-		}
-		staged = append(staged, key)
-	}
-	return staged
+	return tx.PutWriteLease(lease)
 }
 
-// AcquireWriteLease acquires a write lease for ownerID on path and returns a
-// leaseKey that must be passed to ReleaseWriteLease when the operation completes.
+// AcquireWriteLease acquires a write lease for ownerID on path in write_leases
+// and returns a leaseKey to pass to ReleaseWriteLease.
 func (m *TreeManager) AcquireWriteLease(ctx context.Context, ownerID, path string) (string, error) {
-	if m == nil {
+	if m == nil || m.session() == nil {
 		return "", nil
 	}
 	root := m.session()
-	if root == nil {
-		return "", nil
-	}
 	canon, err := CanonicalLeasePath(path)
 	if err != nil {
 		return "", err
 	}
-	ownerID = normalizeLeaseOwner(ownerID)
-	ephemeral := ownerID == rootNamespace
-
-	unlock := m.lockSessionLeases(root)
-	defer unlock()
-
-	if ephemeral {
-		leaseKey := rootNamespace + ":" + rand.Text()
-		var acquiredAt time.Time
-		err = root.Transaction(ctx, func(tx *durable.Tx) error {
-			state, err := readTreeStateTx(tx)
-			if err != nil {
-				return err
-			}
-			if err := checkWriteLeaseConflict(state.WriteLeases, rootNamespace, canon); err != nil {
-				return err
-			}
-			acquiredAt = root.Now()
-			return nil
-		})
-		if err != nil {
-			return "", err
-		}
-		m.putMemoryLease(root, leaseKey, WriteLease{
-			OwnerID:    rootNamespace,
-			Path:       canon,
-			Ephemeral:  true,
-			AcquiredAt: acquiredAt,
-		})
-		return leaseKey, nil
+	ownerConvID := normalizeLeaseOwner(ownerID)
+	leaseKey, scope := ownerConvID, "subagent"
+	if ownerConvID == durable.RootConversationID {
+		leaseKey, scope = durable.RootConversationID+":"+rand.Text(), "ephemeral"
 	}
-
-	leaseKey := ownerID
-	var matKeys []string
-	err = root.Transaction(ctx, func(tx *durable.Tx) error {
-		matKeys = nil
-		state, err := readTreeStateTx(tx)
-		if err != nil {
-			return err
+	if err := root.Transaction(ctx, func(tx *durable.Tx) error {
+		if ownerConvID != durable.RootConversationID {
+			if err := tx.EnsureConversation(durable.Conversation{
+				ID: ownerConvID, ParentID: durable.RootConversationID, Kind: "child",
+			}); err != nil {
+				return err
+			}
 		}
-		if err := m.checkMemoryLeaseConflict(root, ownerID, canon); err != nil {
-			return err
-		}
-		if err := acquireWriteLeaseLocked(&state, leaseKey, ownerID, canon, false, root.Now()); err != nil {
-			return err
-		}
-		matKeys = m.stageMemoryIntentLeases(root, &state)
-		if err := writeTreeStateTx(tx, state); err != nil {
-			return err
-		}
-		if m.testAfterLeaseTxCallback != nil {
-			m.testAfterLeaseTxCallback()
-		}
-		return nil
-	})
-	if err != nil {
+		return acquireWriteLeaseTx(tx, durable.WriteLease{
+			LeaseKey: leaseKey, ConversationID: ownerConvID, Scope: scope,
+			Path: canon, CreatedAt: root.Now().UnixNano(),
+		})
+	}); err != nil {
 		return "", err
 	}
-	m.deleteMemoryLeases(root, matKeys...)
 	return leaseKey, nil
 }
 
-func (m *TreeManager) acquirePersistentRootLease(ctx context.Context, leaseKey, path string) error {
-	if m == nil || leaseKey == "" {
-		return nil
-	}
-	root := m.session()
-	if root == nil {
-		return nil
-	}
-	canon, err := CanonicalLeasePath(path)
-	if err != nil {
-		return err
-	}
-
-	unlock := m.lockSessionLeases(root)
-	defer unlock()
-
-	const (
-		actionNone = iota
-		actionStoreMem
-		actionDropMem
-	)
-	var (
-		action int
-		lease  WriteLease
-	)
-	err = root.Transaction(ctx, func(tx *durable.Tx) error {
-		action = actionNone
-		state, err := readTreeStateTx(tx)
-		if err != nil {
-			return err
-		}
-		if err := checkWriteLeaseConflict(state.WriteLeases, rootNamespace, canon); err != nil {
-			return err
-		}
-		if existing, ok := state.WriteLeases[leaseKey]; ok &&
-			existing.OwnerID == rootNamespace && existing.Path == canon && !existing.Ephemeral {
-			action = actionDropMem
-			return nil
-		}
-		if !hasActiveSubagentOrLease(state) {
-			lease = WriteLease{
-				OwnerID:    rootNamespace,
-				Path:       canon,
-				Ephemeral:  false,
-				AcquiredAt: root.Now(),
-			}
-			action = actionStoreMem
-			return nil
-		}
-		if err := acquireWriteLeaseLocked(&state, leaseKey, rootNamespace, canon, false, root.Now()); err != nil {
-			return err
-		}
-		action = actionDropMem
-		if err := writeTreeStateTx(tx, state); err != nil {
-			return err
-		}
-		if m.testAfterLeaseTxCallback != nil {
-			m.testAfterLeaseTxCallback()
-		}
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	switch action {
-	case actionStoreMem:
-		m.putMemoryLease(root, leaseKey, lease)
-	case actionDropMem:
-		m.deleteMemoryLeases(root, leaseKey)
-	}
-	return nil
-}
-
-func (m *TreeManager) promoteRootIntentLease(ctx context.Context, tempKey, snapshotRef, path string) error {
-	if m == nil || snapshotRef == "" {
-		return nil
-	}
-	root := m.session()
-	if root == nil {
-		return nil
-	}
-	canon, err := CanonicalLeasePath(path)
-	if err != nil {
-		return err
-	}
-
-	unlock := m.lockSessionLeases(root)
-	defer unlock()
-
-	intentKey := rootIntentLeaseKey(snapshotRef)
-	const (
-		promoteNone = iota
-		promoteMem
-		promotePersisted
-	)
-	var (
-		action int
-		lease  WriteLease
-	)
-	err = root.Transaction(ctx, func(tx *durable.Tx) error {
-		action = promoteNone
-		state, err := readTreeStateTx(tx)
-		if err != nil {
-			return err
-		}
-		if err := checkWriteLeaseConflict(state.WriteLeases, rootNamespace, canon); err != nil {
-			return err
-		}
-		hadTempInDB := false
-		if tempKey != "" {
-			if _, ok := state.WriteLeases[tempKey]; ok {
-				delete(state.WriteLeases, tempKey)
-				hadTempInDB = true
-			}
-		}
-		_, intentInDB := state.WriteLeases[intentKey]
-		if !hasActiveSubagentOrLease(state) && !hadTempInDB && !intentInDB {
-			lease = WriteLease{
-				OwnerID:    rootNamespace,
-				Path:       canon,
-				Ephemeral:  false,
-				AcquiredAt: root.Now(),
-			}
-			action = promoteMem
-			return nil
-		}
-		if err := acquireWriteLeaseLocked(&state, intentKey, rootNamespace, canon, false, root.Now()); err != nil {
-			return err
-		}
-		action = promotePersisted
-		return writeTreeStateTx(tx, state)
-	})
-	if err != nil {
-		return err
-	}
-	switch action {
-	case promoteMem:
-		m.swapMemoryLease(root, tempKey, intentKey, lease)
-	case promotePersisted:
-		m.deleteMemoryLeases(root, tempKey, intentKey)
-	}
-	return nil
-}
-
-// ReleaseWriteLease removes a previously acquired write lease from memory and,
-// if persisted, from the root database.
+// ReleaseWriteLease removes a previously acquired write lease from write_leases.
 func (m *TreeManager) ReleaseWriteLease(ctx context.Context, leaseKey string) error {
-	if m == nil || leaseKey == "" {
+	if m == nil || leaseKey == "" || m.session() == nil {
 		return nil
 	}
-	root := m.session()
-	if root == nil {
-		return nil
-	}
-	unlock := m.lockSessionLeases(root)
-	defer unlock()
-
-	if m.deleteMemoryLease(root, leaseKey) {
-		return nil
-	}
-	return root.Transaction(ctx, func(tx *durable.Tx) error {
-		state, err := readTreeStateTx(tx)
-		if err != nil {
-			return err
-		}
-		if _, exists := state.WriteLeases[leaseKey]; !exists {
-			return nil
-		}
-		delete(state.WriteLeases, leaseKey)
-		return writeTreeStateTx(tx, state)
-	})
+	return m.session().Transaction(ctx, func(tx *durable.Tx) error { return tx.DeleteWriteLease(leaseKey) })
 }
 
-func (m *TreeManager) reconcileRootLeases(ctx context.Context, root *durablesession.Session) error {
-	if root == nil {
-		return nil
-	}
-	workDir := strings.TrimSpace(m.config().WorkDir)
-	if workDir == "" {
-		workDir = strings.TrimSpace(root.CWD())
-	}
-	unlock := m.lockSessionLeases(root)
-	defer unlock()
-
-	type restoredLease struct {
-		key   string
-		lease WriteLease
-	}
-	var restored []restoredLease
-
-	err := root.Transaction(ctx, func(tx *durable.Tx) error {
-		restored = nil
-		state, err := readTreeStateTx(tx)
-		if err != nil {
-			return err
-		}
-		intents, err := tx.ActiveToolIntents()
-		if err != nil {
-			return err
-		}
-		activeSet := make(map[string]bool, len(intents))
-		for _, intent := range intents {
-			activeSet[intent.SnapshotRef] = true
-		}
-		changed := false
-		for key, lease := range state.WriteLeases {
-			if lease.Ephemeral {
-				delete(state.WriteLeases, key)
-				changed = true
-				continue
-			}
-			if strings.HasPrefix(key, rootIntentLeasePrefix) {
-				snapRef := strings.TrimPrefix(key, rootIntentLeasePrefix)
-				if !activeSet[snapRef] {
-					delete(state.WriteLeases, key)
-					changed = true
-				}
-			}
-		}
-		now := root.Now()
-		for _, intent := range intents {
-			if intent.Name != "write" && intent.Name != "edit" {
-				continue
-			}
-			key := rootIntentLeaseKey(intent.SnapshotRef)
-			if _, persisted := state.WriteLeases[key]; persisted {
-				continue
-			}
-			target, err := resolveToolLeaseTarget(intent.Name, workDir, intent.Arguments)
-			if err != nil {
-				return fmt.Errorf("orchestrate: restore intent lease %q (%s): %w", key, intent.Name, err)
-			}
-			canon, err := CanonicalLeasePath(target)
-			if err != nil {
-				return fmt.Errorf("orchestrate: canonicalize restored intent lease %q: %w", key, err)
-			}
-			restored = append(restored, restoredLease{
-				key: key,
-				lease: WriteLease{
-					OwnerID:    rootNamespace,
-					Path:       canon,
-					Ephemeral:  false,
-					AcquiredAt: now,
-				},
-			})
-		}
-		if !changed {
-			return nil
-		}
-		return writeTreeStateTx(tx, state)
-	})
+func (m *TreeManager) withRootLease(ctx context.Context, toolName, workDir string, raw json.RawMessage, fn func() error) error {
+	target, err := resolveToolLeaseTarget(toolName, workDir, raw)
 	if err != nil {
 		return err
 	}
-	for _, r := range restored {
-		m.putMemoryLease(root, r.key, r.lease)
+	leaseKey, err := m.AcquireWriteLease(ctx, durable.RootConversationID, target)
+	if err != nil {
+		return err
 	}
-	return nil
+	defer func() {
+		if rErr := m.ReleaseWriteLease(context.WithoutCancel(ctx), leaseKey); rErr != nil {
+			slog.Warn("orchestrate: release write lease failed", "leaseKey", leaseKey, "error", rErr)
+		}
+	}()
+	return fn()
 }
 
-// WrapParentTools wraps parent host mutating tools ("write", "edit", "bash") and any
-// FileJournal ReplayContained recovery hooks so every parent write, shell command,
-// and crash rollback checks the unified root WriteLeases table.
+// WrapParentTools wraps parent mutating tools ("write", "edit", "bash") and any
+// FileJournal ReplayContained recovery hooks against the unified write_leases table.
 func WrapParentTools(tools []agent.Tool, mgr *TreeManager, workDir string) []agent.Tool {
 	if mgr == nil || len(tools) == 0 {
 		return tools
 	}
 	wrapped := make([]agent.Tool, len(tools))
 	for i, t := range tools {
-		if t == nil {
-			continue
-		}
-		switch t.Spec().Name {
-		case "write", "edit", "bash":
+		if t != nil && (t.Spec().Name == "write" || t.Spec().Name == "edit" || t.Spec().Name == "bash") {
 			wrapped[i] = newLeasedParentTool(t, mgr, workDir)
-		default:
+		} else {
 			wrapped[i] = t
 		}
 	}
 	return wrapped
 }
 
-type containedTool interface {
-	ToolRecovery() *durable.ToolRecovery
-}
+type containedTool interface{ ToolRecovery() *durable.ToolRecovery }
 
 type leasedParentTool struct {
 	inner    agent.Tool
@@ -663,69 +172,31 @@ type leasedParentTool struct {
 }
 
 func newLeasedParentTool(inner agent.Tool, mgr *TreeManager, workDir string) agent.Tool {
-	lt := &leasedParentTool{
-		inner:   inner,
-		mgr:     mgr,
-		workDir: workDir,
-	}
+	lt := &leasedParentTool{inner: inner, mgr: mgr, workDir: workDir}
 	if ct, ok := inner.(containedTool); ok && ct.ToolRecovery() != nil {
-		orig := ct.ToolRecovery()
+		orig, name := ct.ToolRecovery(), inner.Spec().Name
 		lt.recovery = &durable.ToolRecovery{
-			Prepare: func(ctx context.Context, key string, args json.RawMessage) (string, error) {
-				target, err := resolveToolLeaseTarget(inner.Spec().Name, workDir, args)
-				if err != nil {
-					return "", err
-				}
-				tempKey, err := mgr.AcquireWriteLease(ctx, rootNamespace, target)
-				if err != nil {
-					return "", err
-				}
-				snapRef, err := orig.Prepare(ctx, key, args)
-				if err != nil {
-					_ = mgr.ReleaseWriteLease(context.WithoutCancel(ctx), tempKey)
-					return "", err
-				}
-				if err := mgr.promoteRootIntentLease(context.WithoutCancel(ctx), tempKey, snapRef, target); err != nil {
-					_ = mgr.ReleaseWriteLease(context.WithoutCancel(ctx), tempKey)
-					if orig.Cleanup != nil {
-						orig.Cleanup(context.WithoutCancel(ctx), snapRef)
-					}
-					return "", err
-				}
-				return snapRef, nil
+			Prepare: func(ctx context.Context, key string, args json.RawMessage) (snapRef string, err error) {
+				err = mgr.withRootLease(ctx, name, workDir, args, func() error {
+					snapRef, err = orig.Prepare(ctx, key, args)
+					return err
+				})
+				return snapRef, err
 			},
 			Recover: func(ctx context.Context, intent durable.ToolIntent) error {
-				target, err := resolveToolLeaseTarget(inner.Spec().Name, workDir, intent.Arguments)
-				if err != nil {
-					return err
-				}
-				if intent.SnapshotRef != "" {
-					if err := mgr.acquirePersistentRootLease(ctx, rootIntentLeaseKey(intent.SnapshotRef), target); err != nil {
-						return err
-					}
-					return orig.Recover(ctx, intent)
-				}
-				leaseKey, err := mgr.AcquireWriteLease(ctx, rootNamespace, target)
-				if err != nil {
-					return err
-				}
-				defer func() { _ = mgr.ReleaseWriteLease(context.WithoutCancel(ctx), leaseKey) }()
-				return orig.Recover(ctx, intent)
+				return mgr.withRootLease(ctx, name, workDir, intent.Arguments, func() error { return orig.Recover(ctx, intent) })
 			},
-			Cleanup: func(ctx context.Context, snapshotRef string) {
-				if orig.Cleanup != nil {
-					orig.Cleanup(ctx, snapshotRef)
-				}
-				if snapshotRef != "" {
-					_ = mgr.ReleaseWriteLease(context.WithoutCancel(ctx), rootIntentLeaseKey(snapshotRef))
-				}
-			},
+			Cleanup: orig.Cleanup,
 		}
 	}
 	return lt
 }
 
-func (t *leasedParentTool) Spec() agent.ToolSpec { return t.inner.Spec() }
+func (t *leasedParentTool) Spec() agent.ToolSpec                { return t.inner.Spec() }
+func (t *leasedParentTool) ToolRecovery() *durable.ToolRecovery { return t.recovery }
+func (t *leasedParentTool) DurableToolVersion() string {
+	return appendToolVersion(t.inner, "/writelease")
+}
 
 func (t *leasedParentTool) ReplayPolicy() durable.ReplayPolicy {
 	if rp, ok := t.inner.(durable.ToolReplayPolicy); ok {
@@ -737,59 +208,21 @@ func (t *leasedParentTool) ReplayPolicy() durable.ReplayPolicy {
 	return durable.ReplayUnsafe
 }
 
-func (t *leasedParentTool) ToolRecovery() *durable.ToolRecovery { return t.recovery }
-
 func (t *leasedParentTool) ResolveContainedPath(args json.RawMessage) (string, error) {
-	resolver, ok := t.inner.(interface {
+	if r, ok := t.inner.(interface {
 		ResolveContainedPath(json.RawMessage) (string, error)
+	}); ok {
+		return r.ResolveContainedPath(args)
+	}
+	return "", errors.New("orchestrate: contained tool lacks a path resolver")
+}
+
+func (t *leasedParentTool) Execute(ctx context.Context, args json.RawMessage, update func(string)) (blocks []agent.Block, err error) {
+	err = t.mgr.withRootLease(ctx, t.inner.Spec().Name, t.workDir, args, func() error {
+		blocks, err = t.inner.Execute(ctx, args, update)
+		return err
 	})
-	if !ok {
-		return "", errors.New("orchestrate: contained tool lacks a path resolver")
-	}
-	return resolver.ResolveContainedPath(args)
-}
-
-func appendToolVersion(inner agent.Tool, suffix string) string {
-	if v, ok := inner.(interface{ DurableToolVersion() string }); ok {
-		return v.DurableToolVersion() + suffix
-	}
-	return "1" + suffix
-}
-
-func decodeToolPathArg(raw json.RawMessage) (string, error) {
-	var args struct {
-		Path string `json:"path"`
-	}
-	if err := json.Unmarshal(raw, &args); err != nil {
-		return "", err
-	}
-	return args.Path, nil
-}
-
-func (t *leasedParentTool) DurableToolVersion() string {
-	return appendToolVersion(t.inner, "/writelease")
-}
-
-func (t *leasedParentTool) Execute(ctx context.Context, args json.RawMessage, update func(string)) ([]agent.Block, error) {
-	target, err := resolveToolLeaseTarget(t.inner.Spec().Name, t.workDir, args)
-	if err != nil {
-		return nil, err
-	}
-	if t.recovery != nil {
-		if intent, ok := durable.ToolIntentFromContext(ctx); ok && intent.SnapshotRef != "" {
-			if err := t.mgr.acquirePersistentRootLease(ctx, rootIntentLeaseKey(intent.SnapshotRef), target); err != nil {
-				return nil, err
-			}
-			// Keep the intent-bound lease held until receipt settlement & Cleanup.
-			return t.inner.Execute(ctx, args, update)
-		}
-	}
-	leaseKey, err := t.mgr.AcquireWriteLease(ctx, rootNamespace, target)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = t.mgr.ReleaseWriteLease(context.WithoutCancel(ctx), leaseKey) }()
-	return t.inner.Execute(ctx, args, update)
+	return blocks, err
 }
 
 func resolveToolLeaseTarget(toolName, workDir string, raw json.RawMessage) (string, error) {

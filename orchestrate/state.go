@@ -33,10 +33,9 @@ var validSubagentID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
 
 // SubagentTreeState is persisted atomically in the root session's dura.subagents document.
 type SubagentTreeState struct {
-	NextSeq     int                       `json:"nextSeq,omitempty"`
-	Agents      map[string]SubagentRecord `json:"agents,omitempty"`
-	OpDedup     map[string]TurnAssignment `json:"opDedup,omitempty"`
-	WriteLeases map[string]WriteLease     `json:"writeLeases,omitempty"`
+	NextSeq int                       `json:"nextSeq,omitempty"`
+	Agents  map[string]SubagentRecord `json:"agents,omitempty"`
+	OpDedup map[string]TurnAssignment `json:"opDedup,omitempty"`
 }
 
 func (s *SubagentTreeState) initMaps() {
@@ -45,9 +44,6 @@ func (s *SubagentTreeState) initMaps() {
 	}
 	if s.OpDedup == nil {
 		s.OpDedup = make(map[string]TurnAssignment)
-	}
-	if s.WriteLeases == nil {
-		s.WriteLeases = make(map[string]WriteLease)
 	}
 }
 
@@ -78,14 +74,6 @@ type TurnAssignment struct {
 	Turn         int            `json:"turn"`
 	TurnKey      string         `json:"turnKey"`
 	GenerationID durable.TaskID `json:"generationId"`
-}
-
-// WriteLease records an active directory or file write lease held by "root" or a writable subagent.
-type WriteLease struct {
-	OwnerID    string    `json:"ownerId"`
-	Path       string    `json:"path"`
-	Ephemeral  bool      `json:"ephemeral,omitempty"` // transient root tool lease cleared on process restart
-	AcquiredAt time.Time `json:"acquiredAt"`
 }
 
 // WaitTarget pins a specific subagent turn and its submission key for wait_subagents.

@@ -300,6 +300,26 @@ func TestSubagentSIGKILLHelper(t *testing.T) {
 				return stopTextReply("root-w2-done"), nil
 			}
 
+		case "lease_held":
+			if id.AgentID == "lw1" {
+				if phase == "crash" {
+					writeMarker(markerPath)
+					time.Sleep(time.Hour) // wait for real SIGKILL while holding write_leases row
+				}
+				appendCallLog(logPath, "child:lw1")
+				return stopTextReply("LW1-DONE"), nil
+			}
+			hasToolResult := false
+			for _, m := range req.Messages {
+				if m.Role == "tool" && m.ToolCallID == "spawn-lw1" {
+					hasToolResult = true
+				}
+			}
+			if !hasToolResult {
+				return toolCallReply(makeToolBlock("spawn-lw1", "spawn_subagent", `{"id":"lw1","mode":"host","prompt":"write while leased","wait":true}`)), nil
+			}
+			return stopTextReply("root-lw1-done"), nil
+
 		case "window3":
 			if id.AgentID == "w3" {
 				appendCallLog(logPath, "child:w3")
@@ -326,12 +346,18 @@ func TestSubagentSIGKILLHelper(t *testing.T) {
 		}
 	})
 
+	allowedMode := codingtools.ModeReadOnly
+	parentMode := "readonly"
+	if scenario == "lease_held" {
+		allowedMode = codingtools.ModeExecute
+		parentMode = "host"
+	}
 	mgr := NewTreeManager(TreeConfig{
-		Pool:       NewPool(PoolConfig{MaxConcurrency: 4, AllowedMode: codingtools.ModeReadOnly}),
+		Pool:       NewPool(PoolConfig{MaxConcurrency: 4, AllowedMode: allowedMode}),
 		Provider:   prov,
 		Model:      "m",
 		WorkDir:    workDir,
-		ParentMode: "readonly",
+		ParentMode: parentMode,
 		MaxDepth:   1,
 	})
 
@@ -372,9 +398,25 @@ func TestSubagentSIGKILLHelper(t *testing.T) {
 		want = "root-w2-done"
 	case "window3":
 		want = "root-w3-done"
+	case "lease_held":
+		want = "root-lw1-done"
 	}
 	if lastText != want {
 		raw, _ := json.Marshal(msgs)
 		t.Fatalf("recover(%s): expected final reply %q, got %q (msgs=%s)", scenario, want, lastText, string(raw))
+	}
+}
+
+// TestW3B3b_SIGKILLDuringWriteLeaseReleasesOnRecovery verifies Acceptance 3:
+// When a process is SIGKILL'd while a writable subagent holds a write_leases row,
+// restarting recovers the subagent to completion and releases the write lease with zero residue.
+func TestW3B3b_SIGKILLDuringWriteLeaseReleasesOnRecovery(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	dbPath, logPath := runSIGKILLCrashAndRecover(t, "lease_held")
+	if got := countCallLog(t, logPath, "child:lw1"); got != 1 {
+		t.Fatalf("expected child lw1 to execute once on recovery, got %d", got)
+	}
+	if n := queryWriteLeaseCount(t, dbPath); n != 0 {
+		t.Fatalf("expected 0 residual write_leases after SIGKILL recovery, got %d", n)
 	}
 }

@@ -17,8 +17,9 @@ import (
 // ToolCandidate pairs a named configuration slot ("active" or "pending") with
 // its live tool catalog for recovered tool fingerprint matching.
 type ToolCandidate struct {
-	Name  string
-	Tools []agent.Tool
+	Name       string
+	Tools      []agent.Tool
+	ChildTools map[string][]agent.Tool
 }
 
 // SafetyCheckInput carries all read-only evidence needed for single-lock crash
@@ -128,15 +129,27 @@ func CheckRecoverySafety(_ context.Context, in SafetyCheckInput) SafetyCheckResu
 		}
 	}
 
-	// 6. Recovered tool fingerprint verification against active (and optional pending) candidates.
-	hasLiveGen := false
+	// 6. Recovered tool fingerprint verification grouped by conversation_id against
+	// active (and optional pending) candidates using the single RawInspection.
+	tasksByConv := make(map[string][]durable.Task)
+	for _, t := range in.Raw.Tasks {
+		cid := t.ConversationID
+		if cid == "" {
+			cid = durable.RootConversationID
+		}
+		tasksByConv[cid] = append(tasksByConv[cid], t)
+	}
+	liveGenByConv := make(map[string]bool)
 	for _, t := range in.Raw.LiveTasks {
 		if t.Kind == "dura.conversation.generate" {
-			hasLiveGen = true
-			break
+			cid := t.ConversationID
+			if cid == "" {
+				cid = durable.RootConversationID
+			}
+			liveGenByConv[cid] = true
 		}
 	}
-	needFPCheck := hasLiveGen || in.CheckLatestWhenIdle
+	needFPCheck := len(liveGenByConv) > 0 || in.CheckLatestWhenIdle
 	if len(in.LiveToolsCandidates) == 0 {
 		if in.RequireFingerprintCheck && needFPCheck {
 			details := "no candidate tool catalog available for fingerprint verification"
@@ -153,7 +166,7 @@ func CheckRecoverySafety(_ context.Context, in SafetyCheckInput) SafetyCheckResu
 		if needFPCheck {
 			var lastErr error
 			for _, cand := range in.LiveToolsCandidates {
-				if err := durablesession.VerifyRecoveredToolFingerprints(in.Raw.Tasks, cand.Tools, in.CheckLatestWhenIdle); err == nil {
+				if err := verifyCandidateFingerprints(tasksByConv, liveGenByConv, cand, in.CheckLatestWhenIdle); err == nil {
 					return SafetyCheckResult{
 						Safe:             true,
 						MatchedCandidate: cand.Name,
@@ -175,4 +188,32 @@ func CheckRecoverySafety(_ context.Context, in SafetyCheckInput) SafetyCheckResu
 	}
 
 	return SafetyCheckResult{Safe: true}
+}
+
+func verifyCandidateFingerprints(tasksByConv map[string][]durable.Task, liveGenByConv map[string]bool, cand ToolCandidate, checkLatestWhenIdle bool) error {
+	if rootTasks := tasksByConv[durable.RootConversationID]; len(rootTasks) > 0 && (liveGenByConv[durable.RootConversationID] || checkLatestWhenIdle) {
+		if err := durablesession.VerifyConversationToolFingerprints(rootTasks, durable.RootConversationID, cand.Tools, checkLatestWhenIdle); err != nil {
+			return err
+		}
+	}
+	if len(cand.ChildTools) == 0 {
+		return nil
+	}
+	convIDs := make([]string, 0, len(tasksByConv))
+	for cid := range tasksByConv {
+		if cid != durable.RootConversationID {
+			convIDs = append(convIDs, cid)
+		}
+	}
+	slices.Sort(convIDs)
+	for _, cid := range convIDs {
+		childCatalog, ok := cand.ChildTools[cid]
+		if !ok || !liveGenByConv[cid] {
+			continue
+		}
+		if err := durablesession.VerifyConversationToolFingerprints(tasksByConv[cid], cid, childCatalog, false); err != nil {
+			return err
+		}
+	}
+	return nil
 }

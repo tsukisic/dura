@@ -520,8 +520,8 @@ func TestP1_Tree_2_SessionSwitchIsolatesHostBindings(t *testing.T) {
 }
 
 // TestP1_Tree_3_ParentJournalPrepareHoldsLeaseUntilCleanup verifies P1-Tree-3:
-// Once parent FileJournal Prepare takes a snapshot (before Execute/Commit), a host subagent
-// trying to acquire an overlapping directory write lease is rejected until Cleanup releases it.
+// While a parent ReplayContained tool holds an unsettled intent in tools(status='intent', canonical_path),
+// a host subagent trying to acquire an overlapping directory write lease is rejected until it settles.
 func TestP1_Tree_3_ParentJournalPrepareHoldsLeaseUntilCleanup(t *testing.T) {
 	ctx := context.Background()
 	workDir := t.TempDir()
@@ -531,52 +531,74 @@ func TestP1_Tree_3_ParentJournalPrepareHoldsLeaseUntilCleanup(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(workDir, "target.txt"), []byte("v1"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var calls int
 	prov := rfMockProvider{fn: func(_ context.Context, _ agent.Request) (agent.Reply, error) {
+		calls++
+		if calls == 1 {
+			return agent.Reply{
+				StopReason: "tool_use",
+				Content: []agent.Block{{
+					Type:      "tool_call",
+					ID:        "tc-p1-tree-3",
+					Name:      "write",
+					Arguments: json.RawMessage(`{"path":"target.txt","content":"v2"}`),
+				}},
+			}, nil
+		}
 		return agent.Reply{StopReason: "stop", Content: []agent.Block{{Type: "text", Text: "ok"}}}, nil
 	}}
+	j, err := filejournal.Open(workDir, journalDir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	mgr := NewTreeManager(TreeConfig{
-		Provider: prov, Model: "m", WorkDir: workDir, ParentMode: "host", MaxDepth: 1,
+		Provider: prov, Model: "m", WorkDir: workDir, ParentMode: "host", MaxDepth: 1, Journal: j,
 	})
+	rawWrite, err := codingtools.New(workDir, []string{"write"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapped := WrapParentTools(filejournal.Wrap(rawWrite, j), mgr, workDir)
+	blocking := blockingContainedTool{inner: wrapped[0], entered: entered, release: release}
+
 	s, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
-		Provider: prov, Model: "m", CWD: workDir, Tools: mgr.Tools(),
+		Provider: prov, Model: "m", CWD: workDir, Tools: append([]agent.Tool{blocking}, mgr.Tools()...),
 	}, mgr.SessionOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.Close()
 
-	rawWrite, err := codingtools.New(workDir, []string{"write"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	j, err := filejournal.Open(workDir, journalDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	wrapped := WrapParentTools(filejournal.Wrap(rawWrite, j), mgr, workDir)
-	rec := wrapped[0].(containedTool).ToolRecovery()
-
-	// Step 1: Parent calls Prepare (snapshot taken, NOT yet committed).
-	snapRef, err := rec.Prepare(ctx, "write/0", json.RawMessage(`{"path":"target.txt","content":"v2"}`))
-	if err != nil {
-		t.Fatalf("Prepare: %v", err)
+	// Step 1: Parent starts executing write tool (intent committed in tools table, not yet settled).
+	done := make(chan error, 1)
+	go func() { done <- s.Prompt(ctx, "write target.txt") }()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for parent write tool to enter Execute")
 	}
 
-	// Step 2: While parent intent is prepared & uncommitted, child host spawn on workDir MUST fail!
+	// Step 2: While parent intent is unsettled, child host spawn on workDir MUST fail!
 	spawnTool := mgr.spawnTool(callerScope{})
 	_, spawnErr := spawnTool.ExecuteDurable(ctx, durabletool.ToolInvocation{
 		TaskID:    100,
 		Arguments: json.RawMessage(`{"id":"child-conflict","mode":"host","prompt":"write"}`),
 	})
 	if !errors.Is(spawnErr, ErrWriteLeaseConflict) {
-		t.Fatalf("expected ErrWriteLeaseConflict while parent Prepare snapshot uncommitted, got %v", spawnErr)
+		close(release)
+		t.Fatalf("expected ErrWriteLeaseConflict while parent tool intent unsettled, got %v", spawnErr)
 	}
 
-	// Step 3: After Cleanup settles the intent, child host lease succeeds!
-	rec.Cleanup(ctx, snapRef)
+	// Step 3: After parent tool settles, child host lease succeeds!
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("parent Prompt: %v", err)
+	}
 	lk, err := mgr.AcquireWriteLease(ctx, "child-ok", workDir)
 	if err != nil {
-		t.Fatalf("expected child lease to succeed after parent Cleanup, got %v", err)
+		t.Fatalf("expected child lease to succeed after parent intent settled, got %v", err)
 	}
 	_ = mgr.ReleaseWriteLease(ctx, lk)
 }

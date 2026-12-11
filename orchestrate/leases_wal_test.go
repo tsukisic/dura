@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -38,7 +39,22 @@ func querySubagentsDocStats(t *testing.T, dbPath string) (rowCount int, maxRevis
 	return rowCount, maxRevision
 }
 
+func queryWriteLeaseCount(t *testing.T, dbPath string) int {
+	t.Helper()
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var n int
+	if err := db.QueryRow(`SELECT count(*) FROM write_leases`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
 func TestSubagentsDocumentHistorySnapshotAndNoWriteWithoutSubagents(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	ctx := context.Background()
 	workDir := t.TempDir()
 	canonWork, err := filepath.EvalSymlinks(workDir)
@@ -54,6 +70,10 @@ func TestSubagentsDocumentHistorySnapshotAndNoWriteWithoutSubagents(t *testing.T
 	prov := providerFunc(func(_ context.Context, _ agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
 		return stopTextReply("done"), nil
 	})
+	parentJournal, err := filejournal.Open(canonWork, filepath.Join(t.TempDir(), "parent-journal"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	mgr := NewTreeManager(TreeConfig{
 		Pool:       NewPool(PoolConfig{MaxConcurrency: 2, AllowedMode: codingtools.ModeExecute}),
 		Provider:   prov,
@@ -61,12 +81,9 @@ func TestSubagentsDocumentHistorySnapshotAndNoWriteWithoutSubagents(t *testing.T
 		WorkDir:    canonWork,
 		ParentMode: "host",
 		MaxDepth:   1,
+		Journal:    parentJournal,
 	})
 
-	parentJournal, err := filejournal.Open(canonWork, filepath.Join(t.TempDir(), "parent-journal"))
-	if err != nil {
-		t.Fatal(err)
-	}
 	rawTools, err := codingtools.New(canonWork, []string{"read", "write", "edit", "bash"})
 	if err != nil {
 		t.Fatal(err)
@@ -88,8 +105,6 @@ func TestSubagentsDocumentHistorySnapshotAndNoWriteWithoutSubagents(t *testing.T
 	}
 	defer s.Close()
 
-	// 1. With zero subagents, repeated bash/write/edit (including Prepare+Execute+Cleanup)
-	// MUST NOT write dura.subagents to SQLite at all.
 	writeTool := byName["write"]
 	editTool := byName["edit"]
 	bashTool := byName["bash"]
@@ -125,9 +140,10 @@ func TestSubagentsDocumentHistorySnapshotAndNoWriteWithoutSubagents(t *testing.T
 	if rows != 0 || maxRev != 0 {
 		t.Fatalf("expected zero dura.subagents writes without subagents, got rows=%d maxRevision=%d", rows, maxRev)
 	}
+	if n := queryWriteLeaseCount(t, dbPath); n != 0 {
+		t.Fatalf("expected 0 write_leases after idle root ops, got %d", n)
+	}
 
-	// 2. Spawn and complete two subagents -> multiple revisions written, yet HistorySnapshot
-	// retains ONLY 1 row in documents table.
 	spawnTool := mgr.spawnTool(callerScope{})
 	for i, id := range []string{"ro-1", "ro-2"} {
 		args, _ := json.Marshal(map[string]any{
@@ -160,8 +176,6 @@ func TestSubagentsDocumentHistorySnapshotAndNoWriteWithoutSubagents(t *testing.T
 		t.Fatalf("expected multiple revisions after spawning/completing 2 subagents, got maxRev=%d", revAfterSubagents)
 	}
 
-	// 3. Once all subagents are inactive (Running == false), further root bash/write
-	// calls MUST NOT advance dura.subagents revision.
 	for i := 0; i < 5; i++ {
 		if _, err := bashTool.Execute(ctx, json.RawMessage(`{"command":"echo idle"}`), nil); err != nil {
 			t.Fatalf("post-subagent bash iter %d: %v", i, err)
@@ -184,7 +198,13 @@ func TestSubagentsDocumentHistorySnapshotAndNoWriteWithoutSubagents(t *testing.T
 	}
 }
 
-func TestInMemoryRootIntentLeaseBlocksOverlapAndMaterializesOnDisjointSpawn(t *testing.T) {
+// TestW3B3b_WriteLeaseConflictAndParentIntentBlocksSubagent verifies Acceptance 1:
+//  1. Two writable subagents targeting the same path: one acquires the lease in
+//     write_leases while the second receives ErrWriteLeaseConflict.
+//  2. While a root tool holds an unsettled intent in tools(status='intent', canonical_path),
+//     a subagent cannot acquire a lease on an overlapping path until the intent settles.
+func TestW3B3b_WriteLeaseConflictAndParentIntentBlocksSubagent(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	ctx := context.Background()
 	workDir := t.TempDir()
 	canonWork, err := filepath.EvalSymlinks(workDir)
@@ -192,23 +212,24 @@ func TestInMemoryRootIntentLeaseBlocksOverlapAndMaterializesOnDisjointSpawn(t *t
 		t.Fatal(err)
 	}
 	dirA := filepath.Join(canonWork, "dirA")
-	dirB := filepath.Join(canonWork, "dirB")
-	for _, d := range []string{dirA, dirB} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.MkdirAll(dirA, 0o755); err != nil {
+		t.Fatal(err)
 	}
-	dbPath := filepath.Join(t.TempDir(), "materialize.sqlite")
+	dbPath := filepath.Join(t.TempDir(), "leases.sqlite")
+	rootJournal, err := filejournal.Open(canonWork, filepath.Join(t.TempDir(), "root-journal"))
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	childEntered := make(chan struct{})
-	childRelease := make(chan struct{})
-	prov := providerFunc(func(callCtx context.Context, _ agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
-		if agent.IdentityFromContext(callCtx).AgentID == "worker-b" {
-			close(childEntered)
-			<-childRelease
-			return stopTextReply("worker-b done"), nil
+	releaseFirst := make(chan struct{})
+	firstStarted := make(chan struct{}, 1)
+	prov := providerFunc(func(_ context.Context, _ agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
+		select {
+		case firstStarted <- struct{}{}:
+		default:
 		}
-		return stopTextReply("ok"), nil
+		<-releaseFirst
+		return stopTextReply("done"), nil
 	})
 	mgr := NewTreeManager(TreeConfig{
 		Pool:       NewPool(PoolConfig{MaxConcurrency: 2, AllowedMode: codingtools.ModeExecute}),
@@ -217,308 +238,187 @@ func TestInMemoryRootIntentLeaseBlocksOverlapAndMaterializesOnDisjointSpawn(t *t
 		WorkDir:    canonWork,
 		ParentMode: "host",
 		MaxDepth:   1,
+		Journal:    rootJournal,
 	})
-
-	parentJournal, err := filejournal.Open(canonWork, filepath.Join(t.TempDir(), "parent-journal"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	rawTools, err := codingtools.New(canonWork, []string{"write"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	wrappedTools := WrapParentTools(filejournal.Wrap(rawTools, parentJournal), mgr, canonWork)
-	writeRec := wrappedTools[0].(containedTool).ToolRecovery()
-
 	s, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
 		Provider: prov,
 		Model:    "mock",
 		CWD:      canonWork,
-		Tools:    append(wrappedTools, mgr.Tools()...),
+		Tools:    mgr.Tools(),
 	}, mgr.SessionOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.Close()
 
-	// Root prepares a FileJournal write on dirA/file.txt with NO active subagents -> zero SQLite writes.
-	snapRef, err := writeRec.Prepare(ctx, "k-intent", json.RawMessage(`{"path":"dirA/file.txt","content":"v1"}`))
-	if err != nil {
-		t.Fatalf("Prepare: %v", err)
-	}
-	rows, maxRev := querySubagentsDocStats(t, dbPath)
-	if rows != 0 || maxRev != 0 {
-		t.Fatalf("expected 0 SQLite writes on Prepare without subagents, got rows=%d rev=%d", rows, maxRev)
-	}
-
-	// Concurrent host subagent spawn on overlapping dirA MUST be rejected by the in-memory root intent lease!
+	// Part A: Two writable subagents targeting the same directory dirA.
 	spawnTool := mgr.spawnTool(callerScope{})
+	args1, _ := json.Marshal(map[string]any{
+		"id": "writer-1", "mode": "host", "work_dir": "dirA", "prompt": "edit dirA", "wait": false,
+	})
 	if _, err := spawnTool.ExecuteDurable(ctx, durabletool.ToolInvocation{
-		TaskID:    100,
-		Arguments: json.RawMessage(`{"id":"conflict-a","prompt":"nope","mode":"host","work_dir":"dirA"}`),
-	}); !errors.Is(err, ErrWriteLeaseConflict) {
-		t.Fatalf("expected ErrWriteLeaseConflict for overlapping spawn on dirA, got %v", err)
-	}
-
-	// Concurrent host subagent spawn on disjoint dirB succeeds AND atomically materializes
-	// the unsettled $root-intent:<snapRef> lease into SQLite state.WriteLeases!
-	if _, err := spawnTool.ExecuteDurable(ctx, durabletool.ToolInvocation{
-		TaskID:    101,
-		Arguments: json.RawMessage(`{"id":"worker-b","prompt":"run","mode":"host","work_dir":"dirB","wait":false}`),
+		TaskID: 101, Arguments: args1,
 	}); err != nil {
-		t.Fatalf("disjoint spawn on dirB failed: %v", err)
+		t.Fatalf("first writable subagent spawn failed: %v", err)
 	}
-	<-childEntered
-
-	intentKey := rootIntentLeaseKey(snapRef)
-	var persistedHasIntent bool
-	if err := s.Transaction(ctx, func(tx *durable.Tx) error {
-		st, err := readTreeStateTx(tx)
-		if err != nil {
-			return err
-		}
-		_, persistedHasIntent = st.WriteLeases[intentKey]
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if !persistedHasIntent {
-		t.Fatalf("expected %q to be materialized into SQLite state.WriteLeases on concurrent disjoint spawn", intentKey)
+	select {
+	case <-firstStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for writer-1 to start")
 	}
 
-	// Cleanup releases the materialized $root-intent lease from SQLite!
-	writeRec.Cleanup(ctx, snapRef)
-	if err := s.Transaction(ctx, func(tx *durable.Tx) error {
-		st, err := readTreeStateTx(tx)
-		if err != nil {
-			return err
-		}
-		if _, stillThere := st.WriteLeases[intentKey]; stillThere {
-			t.Fatalf("expected %q to be removed from SQLite after Cleanup", intentKey)
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
+	args2, _ := json.Marshal(map[string]any{
+		"id": "writer-2", "mode": "host", "work_dir": "dirA", "prompt": "edit dirA too", "wait": false,
+	})
+	_, conflictErr := spawnTool.ExecuteDurable(ctx, durabletool.ToolInvocation{
+		TaskID: 102, Arguments: args2,
+	})
+	if !errors.Is(conflictErr, ErrWriteLeaseConflict) {
+		t.Fatalf("second overlapping subagent spawn = %v, want ErrWriteLeaseConflict", conflictErr)
 	}
 
-	close(childRelease)
+	close(releaseFirst)
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		list, err := mgr.Inspect(ctx, "worker-b")
-		if err == nil && len(list) == 1 && !list[0].Running {
+		if queryWriteLeaseCount(t, dbPath) == 0 {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-}
+	if n := queryWriteLeaseCount(t, dbPath); n != 0 {
+		t.Fatalf("write_leases not released after writer-1 settled: count=%d", n)
+	}
 
-func TestRestartRebuildsUnmaterializedRootIntentLeaseBeforeRecover(t *testing.T) {
-	ctx := context.Background()
-	workDir := t.TempDir()
-	canonWork, err := filepath.EvalSymlinks(workDir)
+	// Part B: Root tool holds an unsettled tools(status='intent', canonical_path) on dirA/file.txt.
+	// Use a real root Prompt executing a blocking ReplayContained write tool so durablesession
+	// records tools(status='intent', canonical_path) in SQLite.
+	intentEntered := make(chan struct{}, 1)
+	releaseIntent := make(chan struct{})
+	rawWrite, err := codingtools.New(canonWork, []string{"write"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	dirA := filepath.Join(canonWork, "dirA")
-	dirB := filepath.Join(canonWork, "dirB")
-	for _, d := range []string{dirA, dirB} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			t.Fatal(err)
+	blockingWrite := blockingContainedTool{
+		inner:   filejournal.Wrap(rawWrite, rootJournal)[0],
+		entered: intentEntered,
+		release: releaseIntent,
+	}
+	var rootTurn int
+	rootProv := providerFunc(func(_ context.Context, _ agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
+		rootTurn++
+		if rootTurn == 1 {
+			return agent.Reply{
+				StopReason: "tool_use",
+				Content: []agent.Block{{
+					Type:      "tool_call",
+					ID:        "tc-root-write",
+					Name:      "write",
+					Arguments: json.RawMessage(`{"path":"dirA/file.txt","content":"from-root"}`),
+				}},
+			}, nil
 		}
-	}
-	dbPath := filepath.Join(t.TempDir(), "restart-intent.sqlite")
-	journalDir := filepath.Join(t.TempDir(), "parent-journal")
-
-	prov := providerFunc(func(_ context.Context, _ agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
-		return stopTextReply("ok"), nil
+		return stopTextReply("root done"), nil
 	})
-
-	// Phase 1: root prepares a write on dirA/file.txt with zero subagents -> in-memory lease only.
-	mgr1 := NewTreeManager(TreeConfig{
-		Pool:       NewPool(PoolConfig{MaxConcurrency: 2, AllowedMode: codingtools.ModeExecute}),
-		Provider:   prov,
-		Model:      "mock",
-		WorkDir:    canonWork,
-		ParentMode: "host",
-		MaxDepth:   1,
-	})
-	journal1, err := filejournal.Open(canonWork, journalDir)
-	if err != nil {
+	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	rawTools1, err := codingtools.New(canonWork, []string{"write"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	wrapped1 := WrapParentTools(filejournal.Wrap(rawTools1, journal1), mgr1, canonWork)
-	writeRec1 := wrapped1[0].(containedTool).ToolRecovery()
-
-	s1, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
-		Provider: prov,
-		Model:    "mock",
-		CWD:      canonWork,
-		Tools:    append(wrapped1, mgr1.Tools()...),
-	}, mgr1.SessionOptions())
-	if err != nil {
-		t.Fatal(err)
-	}
-	writeArgs := json.RawMessage(`{"path":"dirA/file.txt","content":"v1"}`)
-	snapRef, err := writeRec1.Prepare(ctx, "k-crash", writeArgs)
-	if err != nil {
-		t.Fatalf("Prepare: %v", err)
-	}
-	// Verify dura.subagents was never written on the no-subagent fast path.
-	if rows, rev := querySubagentsDocStats(t, dbPath); rows != 0 || rev != 0 {
-		t.Fatalf("expected 0 dura.subagents writes before crash, got rows=%d rev=%d", rows, rev)
-	}
-	if err := s1.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	// Simulate crash after durable recorded the unsettled ReplayContained intent row in tools.
-	sqlDB, err := sql.Open("sqlite", dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := sqlDB.Exec(`
-		INSERT INTO tasks (id, request_key, kind, version, input, status, phase, background)
-		VALUES (9001, 'turn-crash', 'dura.conversation.generate', 1, X'7B7D', 'running', 'tools', 0)
-	`); err != nil {
-		sqlDB.Close()
-		t.Fatalf("insert synthetic task: %v", err)
-	}
-	if _, err := sqlDB.Exec(`
-		INSERT INTO tools (task_id, key, intent_id, name, arguments, replay, status, snapshot_ref)
-		VALUES (9001, 'k-crash', 'intent-crash-1', 'write', ?, 'contained', 'intent', ?)
-	`, []byte(writeArgs), snapRef); err != nil {
-		sqlDB.Close()
-		t.Fatalf("insert synthetic unsettled intent: %v", err)
-	}
-	if err := sqlDB.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	// Phase 2: fresh process/TreeManager reopens dbPath. OnOpen (AttachSession -> reconcileRootLeases)
-	// MUST rebuild in-memory lease protection BEFORE root Recover runs, still with zero SQLite writes.
-	childEntered := make(chan struct{})
-	childRelease := make(chan struct{})
-	prov2 := providerFunc(func(callCtx context.Context, _ agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
-		if agent.IdentityFromContext(callCtx).AgentID == "worker-b" {
-			close(childEntered)
-			<-childRelease
-			return stopTextReply("worker-b done"), nil
-		}
-		return stopTextReply("ok"), nil
-	})
-	mgr2 := NewTreeManager(TreeConfig{
-		Pool:       NewPool(PoolConfig{MaxConcurrency: 2, AllowedMode: codingtools.ModeExecute}),
-		Provider:   prov2,
-		Model:      "mock",
-		WorkDir:    canonWork,
-		ParentMode: "host",
-		MaxDepth:   1,
-	})
-	journal2, err := filejournal.Open(canonWork, journalDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rawTools2, err := codingtools.New(canonWork, []string{"write"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	wrapped2 := WrapParentTools(filejournal.Wrap(rawTools2, journal2), mgr2, canonWork)
-	writeRec2 := wrapped2[0].(containedTool).ToolRecovery()
-
 	s2, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
-		Provider: prov2,
+		Provider: rootProv,
 		Model:    "mock",
 		CWD:      canonWork,
-		Tools:    append(wrapped2, mgr2.Tools()...),
-	}, mgr2.SessionOptions())
+		Tools:    append([]agent.Tool{blockingWrite}, mgr.Tools()...),
+	}, mgr.SessionOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s2.Close()
 
-	// Still zero dura.subagents SQLite writes on reopen.
-	if rows, rev := querySubagentsDocStats(t, dbPath); rows != 0 || rev != 0 {
-		t.Fatalf("expected 0 dura.subagents writes after reopen, got rows=%d rev=%d", rows, rev)
+	promptDone := make(chan error, 1)
+	go func() {
+		promptDone <- s2.Prompt(ctx, "write file in dirA")
+	}()
+	select {
+	case <-intentEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for root write tool to enter Execute with active intent")
 	}
 
-	// BEFORE calling root Recover, overlapping AcquireWriteLease AND overlapping spawn_subagent
-	// on dirA MUST both be rejected!
-	if _, err := mgr2.AcquireWriteLease(ctx, "intruder", dirA); !errors.Is(err, ErrWriteLeaseConflict) {
-		t.Fatalf("AcquireWriteLease(dirA) before Recover = %v, want ErrWriteLeaseConflict", err)
-	}
-	spawnTool2 := mgr2.spawnTool(callerScope{})
-	if _, err := spawnTool2.ExecuteDurable(ctx, durabletool.ToolInvocation{
-		TaskID:    200,
-		Arguments: json.RawMessage(`{"id":"conflict-a","prompt":"nope","mode":"host","work_dir":"dirA"}`),
-	}); !errors.Is(err, ErrWriteLeaseConflict) {
-		t.Fatalf("spawn_subagent(dirA) before Recover = %v, want ErrWriteLeaseConflict", err)
+	args3, _ := json.Marshal(map[string]any{
+		"id": "writer-3", "mode": "host", "work_dir": "dirA", "prompt": "overlap parent intent", "wait": false,
+	})
+	_, intentConflictErr := spawnTool.ExecuteDurable(ctx, durabletool.ToolInvocation{
+		TaskID: 103, Arguments: args3,
+	})
+	if !errors.Is(intentConflictErr, ErrWriteLeaseConflict) {
+		close(releaseIntent)
+		t.Fatalf("subagent overlapping active parent intent = %v, want ErrWriteLeaseConflict", intentConflictErr)
 	}
 
-	// Disjoint spawn on dirB succeeds and materializes the restored root intent lease into SQLite.
-	if _, err := spawnTool2.ExecuteDurable(ctx, durabletool.ToolInvocation{
-		TaskID:    201,
-		Arguments: json.RawMessage(`{"id":"worker-b","prompt":"run","mode":"host","work_dir":"dirB","wait":false}`),
-	}); err != nil {
-		t.Fatalf("disjoint spawn on dirB failed: %v", err)
+	// Release root write so the intent settles -> overlapping subagent lease now succeeds.
+	close(releaseIntent)
+	if err := <-promptDone; err != nil {
+		t.Fatalf("root Prompt failed: %v", err)
 	}
-	<-childEntered
-
-	intentKey := rootIntentLeaseKey(snapRef)
-	var persisted bool
-	if err := s2.Transaction(ctx, func(tx *durable.Tx) error {
-		st, err := readTreeStateTx(tx)
-		if err != nil {
-			return err
-		}
-		_, persisted = st.WriteLeases[intentKey]
-		return nil
-	}); err != nil {
-		t.Fatal(err)
+	lk, err := mgr.AcquireWriteLease(ctx, "writer-after-intent", dirA)
+	if err != nil {
+		t.Fatalf("AcquireWriteLease after parent intent settled: %v", err)
 	}
-	if !persisted {
-		t.Fatalf("expected restored intent lease %q to materialize into SQLite on disjoint spawn", intentKey)
-	}
-
-	writeRec2.Cleanup(ctx, snapRef)
-	close(childRelease)
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		list, err := mgr2.Inspect(ctx, "worker-b")
-		if err == nil && len(list) == 1 && !list[0].Running {
-			break
-		}
-		time.Sleep(15 * time.Millisecond)
+	if err := mgr.ReleaseWriteLease(ctx, lk); err != nil {
+		t.Fatalf("ReleaseWriteLease: %v", err)
 	}
 }
 
-func TestCancelledPersistenceTransactionPreservesInMemoryRootIntentLease(t *testing.T) {
+type blockingContainedTool struct {
+	inner   agent.Tool
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (b blockingContainedTool) Spec() agent.ToolSpec { return b.inner.Spec() }
+func (b blockingContainedTool) ReplayPolicy() durable.ReplayPolicy {
+	return durable.ReplayContained
+}
+func (b blockingContainedTool) ToolRecovery() *durable.ToolRecovery {
+	return b.inner.(containedTool).ToolRecovery()
+}
+func (b blockingContainedTool) ResolveContainedPath(args json.RawMessage) (string, error) {
+	return b.inner.(interface {
+		ResolveContainedPath(json.RawMessage) (string, error)
+	}).ResolveContainedPath(args)
+}
+func (b blockingContainedTool) Execute(ctx context.Context, args json.RawMessage, update func(string)) ([]agent.Block, error) {
+	select {
+	case b.entered <- struct{}{}:
+	default:
+	}
+	<-b.release
+	return b.inner.Execute(ctx, args, update)
+}
+
+// TestW3B3b_SharedRootJournalFreezeBlocksParentAndSubagent verifies Acceptance 2:
+// Parent and subagents share one root *filejournal.Journal (no per-subagent journal dirs),
+// and tampering with a pre-image triggers freeze that blocks both parent and subagent writes.
+func TestW3B3b_SharedRootJournalFreezeBlocksParentAndSubagent(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	ctx := context.Background()
 	workDir := t.TempDir()
 	canonWork, err := filepath.EvalSymlinks(workDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	dirA := filepath.Join(canonWork, "dirA")
-	dirB := filepath.Join(canonWork, "dirB")
-	for _, d := range []string{dirA, dirB} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			t.Fatal(err)
-		}
+	targetFile := filepath.Join(canonWork, "shared.txt")
+	if err := os.WriteFile(targetFile, []byte("original\n"), 0o644); err != nil {
+		t.Fatal(err)
 	}
-	dbPath := filepath.Join(t.TempDir(), "rollback-lease.sqlite")
 
-	roEntered := make(chan struct{})
-	roRelease := make(chan struct{})
-	prov := providerFunc(func(callCtx context.Context, _ agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
-		if agent.IdentityFromContext(callCtx).AgentID == "ro-1" {
-			close(roEntered)
-			<-roRelease
-			return stopTextReply("ro done"), nil
-		}
+	dbPath := filepath.Join(t.TempDir(), "shared-journal.sqlite")
+	journalDir := filepath.Join(t.TempDir(), "root-journal")
+	rootJournal, err := filejournal.Open(canonWork, journalDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prov := providerFunc(func(_ context.Context, _ agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
 		return stopTextReply("ok"), nil
 	})
 	mgr := NewTreeManager(TreeConfig{
@@ -528,92 +428,80 @@ func TestCancelledPersistenceTransactionPreservesInMemoryRootIntentLease(t *test
 		WorkDir:    canonWork,
 		ParentMode: "host",
 		MaxDepth:   1,
+		Journal:    rootJournal,
 	})
-	parentJournal, err := filejournal.Open(canonWork, filepath.Join(t.TempDir(), "parent-journal"))
+	rawParent, err := codingtools.New(canonWork, []string{"read", "write", "edit"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	rawTools, err := codingtools.New(canonWork, []string{"write"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	wrapped := WrapParentTools(filejournal.Wrap(rawTools, parentJournal), mgr, canonWork)
-	writeRec := wrapped[0].(containedTool).ToolRecovery()
+	parentTools := WrapParentTools(filejournal.Wrap(rawParent, rootJournal), mgr, canonWork)
 
 	s, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
 		Provider: prov,
 		Model:    "mock",
 		CWD:      canonWork,
-		Tools:    append(wrapped, mgr.Tools()...),
+		Tools:    append(parentTools, mgr.Tools()...),
 	}, mgr.SessionOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.Close()
 
-	// 1. Prepare puts $root-intent:<snapRef> in memory (0 subagents).
-	snapRef, err := writeRec.Prepare(ctx, "k-rollback", json.RawMessage(`{"path":"dirA/file.txt","content":"v1"}`))
+	// Build child tools for a writable host subagent and verify no per-subagent journal dir is created.
+	childTools, err := mgr.buildChildTools(ctx, s, SubagentRecord{
+		ID:      "child-w",
+		Mode:    "host",
+		WorkDir: canonWork,
+		Depth:   1,
+	}, mgr.config())
 	if err != nil {
-		t.Fatalf("Prepare: %v", err)
+		t.Fatalf("buildChildTools: %v", err)
 	}
-	intentKey := rootIntentLeaseKey(snapRef)
-
-	// 2. Spawn a read-only subagent so hasActiveSubagentOrLease(state) becomes true
-	//    while $root-intent:<snapRef> is still only in memory.
-	spawnTool := mgr.spawnTool(callerScope{})
-	if _, err := spawnTool.ExecuteDurable(ctx, durabletool.ToolInvocation{
-		TaskID:    300,
-		Arguments: json.RawMessage(`{"id":"ro-1","prompt":"inspect","mode":"readonly","wait":false}`),
-	}); err != nil {
-		t.Fatalf("spawn ro-1: %v", err)
-	}
-	<-roEntered
-
-	// 3. Cancel context AFTER the transaction callback succeeds and BEFORE SQLite commits.
-	//    The SQLite transaction rolls back, yet the pre-existing in-memory lease MUST stay intact.
-	txCtx, cancel := context.WithCancel(ctx)
-	mgr.testAfterLeaseTxCallback = cancel
-	err = mgr.acquirePersistentRootLease(txCtx, intentKey, filepath.Join(dirA, "file.txt"))
-	mgr.testAfterLeaseTxCallback = nil
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected context.Canceled on post-callback rollback, got %v", err)
+	subagentsDir := strings.TrimSuffix(dbPath, filepath.Ext(dbPath)) + ".subagents"
+	if _, statErr := os.Stat(subagentsDir); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected no per-subagent journal directory %q, stat err=%v", subagentsDir, statErr)
 	}
 
-	// Overlapping writer on dirA MUST STILL be rejected!
-	if _, err := mgr.AcquireWriteLease(ctx, "intruder", dirA); !errors.Is(err, ErrWriteLeaseConflict) {
-		t.Fatalf("overlapping AcquireWriteLease after rollback = %v, want ErrWriteLeaseConflict", err)
-	}
-
-	// 4. Reverse direction: disjoint non-root AcquireWriteLease stages $root-intent:<snapRef>
-	//    into SQLite, then rolls back on post-callback cancellation -> memory lease stays intact.
-	txCtx2, cancel2 := context.WithCancel(ctx)
-	mgr.testAfterLeaseTxCallback = cancel2
-	_, err = mgr.AcquireWriteLease(txCtx2, "worker-b", dirB)
-	mgr.testAfterLeaseTxCallback = nil
-	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected context.Canceled on non-root AcquireWriteLease rollback, got %v", err)
-	}
-	if _, err := mgr.AcquireWriteLease(ctx, "intruder-2", dirA); !errors.Is(err, ErrWriteLeaseConflict) {
-		t.Fatalf("overlapping AcquireWriteLease after staging rollback = %v, want ErrWriteLeaseConflict", err)
-	}
-
-	// Cleanup releases cleanly and allows subsequent dirA writers.
-	writeRec.Cleanup(ctx, snapRef)
-	lk, err := mgr.AcquireWriteLease(ctx, "after-cleanup", dirA)
-	if err != nil {
-		t.Fatalf("AcquireWriteLease after Cleanup failed: %v", err)
-	}
-	if err := mgr.ReleaseWriteLease(ctx, lk); err != nil {
-		t.Fatalf("ReleaseWriteLease: %v", err)
-	}
-
-	close(roRelease)
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		list, err := mgr.Inspect(ctx, "ro-1")
-		if err == nil && len(list) == 1 && !list[0].Running {
-			break
+	var parentWrite, childWrite agent.Tool
+	for _, tl := range parentTools {
+		if tl.Spec().Name == "write" {
+			parentWrite = tl
 		}
-		time.Sleep(15 * time.Millisecond)
+	}
+	for _, tl := range childTools {
+		if tl.Spec().Name == "write" {
+			childWrite = tl
+		}
+	}
+	if parentWrite == nil || childWrite == nil {
+		t.Fatalf("expected write tool on both parent (%v) and child (%v)", parentWrite != nil, childWrite != nil)
+	}
+
+	// Capture a snapshot via the shared journal, tamper with its pre-image, and trigger Restore -> freeze!
+	snapID, err := rootJournal.PrepareFile(ctx, "shared.txt")
+	if err != nil {
+		t.Fatalf("PrepareFile: %v", err)
+	}
+	preimagePath := filepath.Join(journalDir, "file-journal", snapID, "preimage")
+	if err := os.WriteFile(preimagePath, []byte("TAMPERED"), 0o600); err != nil {
+		t.Fatalf("tamper preimage: %v", err)
+	}
+	if err := rootJournal.RestoreFile(ctx, snapID); !errors.Is(err, filejournal.ErrJournalFrozen) {
+		t.Fatalf("RestoreFile after tamper = %v, want ErrJournalFrozen", err)
+	}
+	if !rootJournal.IsFrozen() {
+		t.Fatal("expected shared root journal to be frozen after preimage tamper")
+	}
+
+	// Both parent and subagent writes MUST be blocked by ErrJournalFrozen.
+	writeArgs := json.RawMessage(`{"path":"shared.txt","content":"new"}`)
+	if _, err := parentWrite.Execute(ctx, writeArgs, nil); !errors.Is(err, filejournal.ErrJournalFrozen) {
+		t.Fatalf("parent write on frozen journal = %v, want ErrJournalFrozen", err)
+	}
+	if _, err := childWrite.Execute(ctx, writeArgs, nil); !errors.Is(err, filejournal.ErrJournalFrozen) {
+		t.Fatalf("subagent write on frozen journal = %v, want ErrJournalFrozen", err)
+	}
+	if _, err := childWrite.(containedTool).ToolRecovery().Prepare(ctx, "w/0", writeArgs); !errors.Is(err, filejournal.ErrJournalFrozen) {
+		t.Fatalf("subagent Prepare on frozen journal = %v, want ErrJournalFrozen", err)
 	}
 }

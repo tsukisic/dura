@@ -624,11 +624,11 @@ func (d *Daemon) classifySettledRun(ctx context.Context, run SupervisedRun, raw 
 		}
 	}
 
-	// Fallback: inspect latest generation task status if TurnRecord was absent (legacy / unkeyed).
+	// Fallback: inspect latest root generation task status if TurnRecord was absent (legacy / unkeyed).
 	var latestGen *durable.Task
 	for i := range raw.Tasks {
 		t := raw.Tasks[i]
-		if t.Kind == "dura.conversation.generate" {
+		if t.Kind == "dura.conversation.generate" && (t.ConversationID == "" || t.ConversationID == durable.RootConversationID) {
 			if latestGen == nil || t.ID > latestGen.ID {
 				tc := t
 				latestGen = &tc

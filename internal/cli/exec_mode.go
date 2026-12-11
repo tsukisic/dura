@@ -68,6 +68,9 @@ func (m *modeRuntime) resetJournal() {
 		m.journalTempDir = ""
 	}
 	m.journal = nil
+	if m.treeMgr != nil {
+		m.treeMgr.SetJournal(nil)
+	}
 }
 
 func (m *modeRuntime) closeWithDrain(drained <-chan struct{}) error {
@@ -515,6 +518,7 @@ func (h *toolHost) commitCandidateLocked(cand *toolruntime.Candidate, res *resou
 		h.runtime.journal = journal
 	}
 	if h.runtime.treeMgr != nil {
+		h.runtime.treeMgr.SetJournal(h.runtime.journal)
 		var prov agent.Provider
 		if routes != nil {
 			prov = routes.execution()

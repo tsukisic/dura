@@ -114,6 +114,28 @@ func Open(cwd, stateDir string) (*Journal, error) {
 func (j *Journal) CWD() string      { return j.cwd }
 func (j *Journal) StateDir() string { return j.stateDir }
 
+// Scoped returns a lightweight Journal view sharing the same stateDir (entries
+// and freeze marker) while resolving relative paths against cwd and applying
+// validateTarget without mutating the parent Journal.
+func (j *Journal) Scoped(cwd string, validateTarget func(path string) (string, error)) *Journal {
+	if j == nil {
+		return nil
+	}
+	scopedCWD := j.cwd
+	if strings.TrimSpace(cwd) != "" {
+		if abs, err := filepath.Abs(cwd); err == nil {
+			scopedCWD = abs
+		} else {
+			scopedCWD = cwd
+		}
+	}
+	return &Journal{
+		cwd:            scopedCWD,
+		stateDir:       j.stateDir,
+		validateTarget: validateTarget,
+	}
+}
+
 func (j *Journal) entriesDir() string { return filepath.Join(j.stateDir, "file-journal") }
 func (j *Journal) frozenFile() string { return filepath.Join(j.stateDir, "frozen") }
 

@@ -608,7 +608,8 @@ func (f *StandardSessionFactory) prepareRuntime(ctx context.Context, params Sess
 		}
 		return nil, err
 	}
-	// Sync exact parent built-in tool ceiling onto treeMgr so children never regain excluded tools.
+	// Sync exact parent built-in tool ceiling and shared root journal onto treeMgr.
+	treeMgr.SetJournal(cand.Journal)
 	treeMgr.UpdateRuntimePolicy(toolruntime.TreeRuntimePolicy(eff, cand.AllowedBuiltins))
 
 	system := params.System
@@ -1093,6 +1094,9 @@ func (s *standardManagedSession) CommitModeSwitch(
 		oldBackend = s.backend
 		s.backend = backend
 		s.journal = journal
+		if s.treeMgr != nil {
+			s.treeMgr.SetJournal(s.journal)
+		}
 		s.system = prep.System
 		s.mode = prep.Mode
 		s.effPolicy = prep.effPolicy
