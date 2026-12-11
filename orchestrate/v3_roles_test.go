@@ -55,6 +55,7 @@ func TestV3RolesWorkerInheritsWorkspaceWriteNetworkBackendAndToolCeiling(t *test
 	var capturedPolicy codingtools.NormalizedSandboxPolicy
 	mgr := NewTreeManager(TreeConfig{
 		WorkDir:              canonWork,
+		StateDir:             journalDir,
 		ParentMode:           "workspace-write",
 		ParentSandboxMode:    "workspace-write",
 		ParentSandboxBackend: "docker",
@@ -112,11 +113,10 @@ func TestV3RolesWorkerInheritsWorkspaceWriteNetworkBackendAndToolCeiling(t *test
 
 	// 3. worker under workspace-write inherits networkAccess=true, docker image, readableRoots, and OptionalDenyWrite.
 	workerTools, workerCloser, err := mgr.buildChildToolsWithCloser(t.Context(), nil, SubagentRecord{
-		ID:         "wrk-1",
-		Depth:      1,
-		Mode:       "worker",
-		WorkDir:    canonWork,
-		JournalDir: journalDir,
+		ID:      "wrk-1",
+		Depth:   1,
+		Mode:    "worker",
+		WorkDir: canonWork,
 	}, cfg)
 	if err != nil {
 		t.Fatalf("buildChildTools worker: %v", err)
@@ -157,11 +157,10 @@ func TestV3RolesWorkerInheritsWorkspaceWriteNetworkBackendAndToolCeiling(t *test
 		SchemaVersion:        3,
 	})
 	filteredTools, filteredCloser, err := mgr.buildChildToolsWithCloser(t.Context(), nil, SubagentRecord{
-		ID:         "wrk-nobash",
-		Depth:      1,
-		Mode:       "worker",
-		WorkDir:    canonWork,
-		JournalDir: journalDir,
+		ID:      "wrk-nobash",
+		Depth:   1,
+		Mode:    "worker",
+		WorkDir: canonWork,
 	}, mgr.config())
 	if err != nil {
 		t.Fatalf("buildChildTools filtered worker: %v", err)
@@ -214,11 +213,10 @@ func TestV3RolesWorkerInheritsWorkspaceWriteNetworkBackendAndToolCeiling(t *test
 		}
 	}
 	hostChildTools, err := mgr.buildChildTools(t.Context(), nil, SubagentRecord{
-		ID:         "host-nobash",
-		Depth:      1,
-		Mode:       "host",
-		WorkDir:    canonWork,
-		JournalDir: journalDir,
+		ID:      "host-nobash",
+		Depth:   1,
+		Mode:    "host",
+		WorkDir: canonWork,
 	}, mgr.config())
 	if err != nil {
 		t.Fatalf("buildChildTools host: %v", err)
@@ -250,16 +248,16 @@ func TestV3WorkerDangerFullAccessHostBashReplayUnsafeAndRootLease(t *testing.T) 
 	// Verify danger-full-access worker receives real host bash with ReplayUnsafe and destructive guard.
 	mgrInspect := NewTreeManager(TreeConfig{
 		WorkDir:           canonWork,
+		StateDir:          t.TempDir(),
 		ParentMode:        "danger-full-access",
 		ParentSandboxMode: "danger-full-access",
 		EnableV3Roles:     true,
 	})
 	tools, closer, err := mgrInspect.buildChildToolsWithCloser(t.Context(), nil, SubagentRecord{
-		ID:         "dfa-1",
-		Depth:      1,
-		Mode:       "worker",
-		WorkDir:    dirA,
-		JournalDir: t.TempDir(),
+		ID:      "dfa-1",
+		Depth:   1,
+		Mode:    "worker",
+		WorkDir: dirA,
 	}, mgrInspect.config())
 	if err != nil {
 		t.Fatalf("buildChildTools danger-full-access worker: %v", err)
@@ -427,6 +425,7 @@ func TestChildSubagentsApplyDeferredMCPProxy(t *testing.T) {
 
 	mgr := NewTreeManager(TreeConfig{
 		WorkDir:              canonWork,
+		StateDir:             t.TempDir(),
 		ParentMode:           "workspace-write",
 		ParentSandboxMode:    "workspace-write",
 		ParentSandboxBackend: "os",
@@ -475,11 +474,10 @@ func TestChildSubagentsApplyDeferredMCPProxy(t *testing.T) {
 
 	// 2. worker receives writable deferred proxy exposing all 10 tools.
 	wrkTools, wrkCloser, err := mgr.buildChildToolsWithCloser(t.Context(), nil, SubagentRecord{
-		ID:         "wrk-defer",
-		Depth:      1,
-		Mode:       "worker",
-		WorkDir:    canonWork,
-		JournalDir: t.TempDir(),
+		ID:      "wrk-defer",
+		Depth:   1,
+		Mode:    "worker",
+		WorkDir: canonWork,
 	}, cfg)
 	if err != nil {
 		t.Fatalf("buildChildTools worker: %v", err)

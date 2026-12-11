@@ -131,6 +131,7 @@ type persistedState struct {
 	LastToolTasks        []durable.TaskID  `json:"lastToolTasks,omitempty"`
 	CompactionWrites     []compactionWrite `json:"compactionWrites,omitempty"`
 	Aborted              bool              `json:"aborted,omitempty"`
+	TurnCount            int               `json:"turnCount,omitempty"`
 }
 
 func (state persistedState) head() string {
@@ -155,7 +156,31 @@ func (state persistedState) idle() persistedState {
 }
 
 func readState(tx *durable.Tx) (persistedState, error) {
-	return transcriptState(tx.Document)
+	return readStateConv(tx, durable.RootConversationID)
+}
+
+func readStateConv(tx *durable.Tx, convID string) (persistedState, error) {
+	if convID == "" {
+		convID = durable.RootConversationID
+	}
+	return transcriptState(func(def durable.DocumentDefinition) (durable.Document, error) {
+		return tx.ConversationDocument(convID, def)
+	})
+}
+
+func putStateConv(tx *durable.Tx, convID string, state persistedState) error {
+	if convID == "" {
+		convID = durable.RootConversationID
+	}
+	return tx.PutConversationDocument(convID, stateDocument, state)
+}
+
+func (s *Session) readStateTx(tx *durable.Tx) (persistedState, error) {
+	return readStateConv(tx, s.conversationID())
+}
+
+func (s *Session) putStateTx(tx *durable.Tx, state persistedState) error {
+	return putStateConv(tx, s.conversationID(), state)
 }
 
 func transcriptState(document func(durable.DocumentDefinition) (durable.Document, error)) (persistedState, error) {
@@ -200,6 +225,13 @@ func decodeEntries(records []durable.EntryRecord) ([]transcript.Entry, error) {
 // appendEntry writes one transcript entry into the native entries table and
 // keeps the durable.conversation state document's count and head in step.
 func appendEntry(tx *durable.Tx, state *persistedState, entry *transcript.Entry) error {
+	return appendEntryConv(tx, durable.RootConversationID, state, entry)
+}
+
+func appendEntryConv(tx *durable.Tx, convID string, state *persistedState, entry *transcript.Entry) error {
+	if convID == "" {
+		convID = durable.RootConversationID
+	}
 	if entry.ID == "" {
 		entry.ID = rand.Text()
 		entry.ParentID = state.head()
@@ -209,7 +241,7 @@ func appendEntry(tx *durable.Tx, state *persistedState, entry *transcript.Entry)
 	if err != nil {
 		return err
 	}
-	if _, err := tx.AppendEntry(durable.RootConversationID, durable.EntryRecord{
+	if _, err := tx.AppendEntry(convID, durable.EntryRecord{
 		ID:       entry.ID,
 		ParentID: entry.ParentID,
 		Type:     string(entry.Type),
@@ -219,15 +251,23 @@ func appendEntry(tx *durable.Tx, state *persistedState, entry *transcript.Entry)
 	}
 	state.Count++
 	state.Head = entry.ID
-	return tx.PutDocument(stateDocument, state)
+	return putStateConv(tx, convID, *state)
+}
+
+func (s *Session) appendEntryTx(tx *durable.Tx, state *persistedState, entry *transcript.Entry) error {
+	return appendEntryConv(tx, s.conversationID(), state, entry)
 }
 
 func restore(ctx context.Context, rt *durable.Runtime) ([]transcript.Entry, persistedState, error) {
+	return restoreConversation(ctx, rt, durable.RootConversationID)
+}
+
+func restoreConversation(ctx context.Context, rt *durable.Runtime, convID string) ([]transcript.Entry, persistedState, error) {
 	var entries []transcript.Entry
 	var state persistedState
 	err := rt.Transaction(ctx, func(tx *durable.Tx) error {
 		var err error
-		entries, state, err = readTranscriptTx(tx)
+		entries, state, err = readConversationTranscriptTx(tx, convID)
 		return err
 	})
 	return entries, state, err
@@ -369,11 +409,18 @@ func ReadSavedModel(ctx context.Context, path string, recoverPending bool) (mode
 
 // readTranscriptTx reads the committed transcript and state in one transaction.
 func readTranscriptTx(tx *durable.Tx) ([]transcript.Entry, persistedState, error) {
-	state, err := readState(tx)
+	return readConversationTranscriptTx(tx, durable.RootConversationID)
+}
+
+func readConversationTranscriptTx(tx *durable.Tx, convID string) ([]transcript.Entry, persistedState, error) {
+	if convID == "" {
+		convID = durable.RootConversationID
+	}
+	state, err := readStateConv(tx, convID)
 	if err != nil {
 		return nil, state, err
 	}
-	records, err := tx.Entries(durable.RootConversationID)
+	records, err := tx.Entries(convID)
 	if err != nil {
 		return nil, state, err
 	}
@@ -417,10 +464,10 @@ func (s *Session) finishTask(tx *durable.Tx, state *persistedState, reason strin
 			status = "failed"
 		}
 	}
-	if err := settleTurnSubmission(tx, state.Active, status, errMsg); err != nil {
+	if err := s.settleTurnSubmissionTx(tx, state.Active, status, errMsg); err != nil {
 		return err
 	}
-	if err := tx.PutDocument(stateDocument, state.idle()); err != nil {
+	if err := s.putStateTx(tx, state.idle()); err != nil {
 		return err
 	}
 	if reason != "" {
@@ -432,7 +479,11 @@ func (s *Session) finishTask(tx *durable.Tx, state *persistedState, reason strin
 // onGenerationFault records why a generation faulted inside the same
 // transaction that settles it, and retires the generation's live state.
 func (s *Session) onGenerationFault(tx *durable.Tx, task durable.Task, reason string) error {
-	state, err := readState(tx)
+	convID := task.ConversationID
+	if convID == "" {
+		convID = s.conversationID()
+	}
+	state, err := readStateConv(tx, convID)
 	if err != nil || state.Active != task.ID {
 		return err
 	}
@@ -440,53 +491,114 @@ func (s *Session) onGenerationFault(tx *durable.Tx, task durable.Task, reason st
 	if reason == "restart_limit" {
 		code = "restart_limit"
 	}
-	if err := s.setRunFailureTx(tx, RunFailure{
+	if err := s.setRunFailureConvTx(tx, convID, RunFailure{
 		// A faulted task blocks automatic recovery until a human acknowledges it.
 		Code: code, Category: "runtime", Recoverable: false, Message: reason,
 	}); err != nil {
 		return err
 	}
-	if err := s.clearLiveProgressTx(tx); err != nil {
+	if err := s.clearLiveProgressConvTx(tx, convID); err != nil {
 		return err
 	}
-	if err := settleTurnSubmission(tx, task.ID, "failed", reason); err != nil {
+	if convID != durable.RootConversationID {
+		if err := s.Root().settleChildSubmissionByConvTx(tx, task.ID, "failed", reason); err != nil {
+			return err
+		}
+	} else if err := settleTurnSubmission(tx, task.ID, "failed", reason); err != nil {
 		return err
 	}
-	return tx.PutDocument(stateDocument, state.idle())
+	return putStateConv(tx, convID, state.idle())
+}
+
+func (s *Session) settleChildSubmissionByConvTx(tx *durable.Tx, genID durable.TaskID, status, errMsg string) error {
+	settled, ok, err := settleTurnSubmissionWithResult(tx, genID, status, errMsg)
+	if err != nil || !ok {
+		return err
+	}
+	summary, err := submissionSummaryTx(tx, settled)
+	if err != nil {
+		return err
+	}
+	if s.onChildSettleTx != nil {
+		if err := s.onChildSettleTx(tx, settled, summary); err != nil {
+			return err
+		}
+	}
+	if s.onChildSettled != nil {
+		cb := s.onChildSettled
+		subCopy := settled
+		sumCopy := summary
+		tx.AfterCommit(func() {
+			cb(subCopy, sumCopy)
+		})
+	}
+	return nil
+}
+
+func (s *Session) settleTurnSubmissionTx(tx *durable.Tx, genID durable.TaskID, status, errMsg string) error {
+	settled, ok, err := settleTurnSubmissionWithResult(tx, genID, status, errMsg)
+	if err != nil || !ok || !s.isChild() {
+		return err
+	}
+	summary, err := submissionSummaryTx(tx, settled)
+	if err != nil {
+		return err
+	}
+	if s.onChildSettleTx != nil {
+		if err := s.onChildSettleTx(tx, settled, summary); err != nil {
+			return err
+		}
+	}
+	if s.onChildSettled != nil {
+		cb := s.onChildSettled
+		subCopy := settled
+		sumCopy := summary
+		tx.AfterCommit(func() {
+			cb(subCopy, sumCopy)
+		})
+	}
+	return nil
 }
 
 // settleTurnSubmission records the terminal receipt of one generation on its
 // durable submission row. Only the answer entry id is persisted; the answer
 // text itself stays in the native entries table.
 func settleTurnSubmission(tx *durable.Tx, genID durable.TaskID, status, errMsg string) error {
+	_, _, err := settleTurnSubmissionWithResult(tx, genID, status, errMsg)
+	return err
+}
+
+func settleTurnSubmissionWithResult(tx *durable.Tx, genID durable.TaskID, status, errMsg string) (durable.TurnSubmission, bool, error) {
 	if genID == 0 || !isTerminalTurnStatus(status) {
-		return nil
+		return durable.TurnSubmission{}, false, nil
 	}
 	sub, err := tx.SubmissionByGeneration(genID)
 	if errors.Is(err, durable.ErrNotFound) {
-		return nil
+		return durable.TurnSubmission{}, false, nil
 	}
 	if err != nil {
-		return err
+		return durable.TurnSubmission{}, false, err
 	}
 	if sub.Status.Terminal() {
-		return nil
+		return sub, false, nil
 	}
-	answerEntryID, err := findAnswerEntryID(tx, sub.UserEntryID, sub.CommitSeq)
+	answerEntryID, err := findAnswerEntryID(tx, sub.ConversationID, sub.UserEntryID, sub.CommitSeq)
 	if err != nil {
-		return err
+		return durable.TurnSubmission{}, false, err
 	}
-	_, _, err = tx.SettleSubmission(genID, durable.SubmissionStatus(status), answerEntryID, errMsg)
-	return err
+	return tx.SettleSubmission(genID, durable.SubmissionStatus(status), answerEntryID, errMsg)
 }
 
 // findAnswerEntryID returns the id of the last non-empty assistant text entry
 // appended after the turn's admission commit (and stopAtEntryID), or "" when
 // the attempt produced none. It walks entries newest-first so settlement
 // touches only the current attempt.
-func findAnswerEntryID(tx *durable.Tx, stopAtEntryID string, admittedAt durable.CommitSeq) (string, error) {
+func findAnswerEntryID(tx *durable.Tx, convID, stopAtEntryID string, admittedAt durable.CommitSeq) (string, error) {
+	if convID == "" {
+		convID = durable.RootConversationID
+	}
 	var answerID string
-	err := tx.WalkEntriesReverse(durable.RootConversationID, func(record durable.EntryRecord) (bool, error) {
+	err := tx.WalkEntriesReverse(convID, func(record durable.EntryRecord) (bool, error) {
 		if admittedAt > 0 && record.CommitSeq <= admittedAt {
 			return true, nil
 		}
@@ -578,7 +690,7 @@ func (s *Session) abortIfCanceled(ctx context.Context, task *durable.TaskContext
 	}
 	var settled bool
 	err := task.Commit(ctx, func(tx *durable.Tx) error {
-		current, err := readState(tx)
+		current, err := s.readStateTx(tx)
 		if err != nil {
 			return err
 		}
@@ -598,7 +710,7 @@ func (s *Session) readTaskState(ctx context.Context) (persistedState, error) {
 	var state persistedState
 	err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
 		var err error
-		state, err = readState(tx)
+		state, err = s.readStateTx(tx)
 		return err
 	})
 	return state, err

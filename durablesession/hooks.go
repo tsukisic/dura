@@ -551,7 +551,7 @@ func (s *Session) ensureSessionID(ctx context.Context) (string, bool, error) {
 	var applied bool
 	var sessionCtx string
 	err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
-		state, err := readState(tx)
+		state, err := s.readStateTx(tx)
 		if err != nil {
 			return err
 		}
@@ -564,7 +564,7 @@ func (s *Session) ensureSessionID(ctx context.Context) (string, bool, error) {
 		applied = state.SessionHookApplied
 		sessionCtx = state.SessionContext
 		if changed {
-			return tx.PutDocument(stateDocument, state)
+			return s.putStateTx(tx, state)
 		}
 		return nil
 	})

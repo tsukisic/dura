@@ -31,6 +31,18 @@ type Options struct {
 	// ProgressFlushInterval overrides the periodic SQLite flush interval for
 	// streaming live progress (defaults to 1s when <= 0).
 	ProgressFlushInterval time.Duration
+	// ChildResolver lazily constructs a child conversation's Session view when
+	// a phase executes for a non-root ConversationID.
+	ChildResolver ChildResolver
+	// SlotAcquire acquires a concurrency slot for child model/tool execution
+	// phases and returns a release function invoked before the phase returns.
+	SlotAcquire func(ctx context.Context) (release func(), err error)
+	// OnChildSettleTx is invoked inside the settlement transaction when a child
+	// conversation's submission reaches a terminal status.
+	OnChildSettleTx func(tx *durable.Tx, sub durable.TurnSubmission, summary string) error
+	// OnChildSettled is invoked after the settlement transaction commits for a
+	// child conversation's submission.
+	OnChildSettled func(sub durable.TurnSubmission, summary string)
 }
 
 // OpenWithOptions opens a durable session with application task definitions.

@@ -230,3 +230,92 @@ func (tx *Tx) SettleSubmission(genID TaskID, status SubmissionStatus, answerEntr
 	}
 	return settled, true, nil
 }
+
+// LatestSubmission reads the most recently admitted submission of a conversation.
+func (tx *Tx) LatestSubmission(convID string) (TurnSubmission, error) {
+	if err := tx.check(); err != nil {
+		return TurnSubmission{}, err
+	}
+	if convID == "" {
+		convID = RootConversationID
+	}
+	return scanSubmission(tx.row("SELECT "+submissionColumns+` FROM submissions
+		WHERE conversation_id = ? ORDER BY id DESC LIMIT 1`, convID))
+}
+
+// SubscribeSubmission binds a waiting task and signal key to a running submission.
+// If the submission has already reached a terminal status, it is returned unchanged.
+func (tx *Tx) SubscribeSubmission(convID, turnKey string, notifyTaskID TaskID, notifyKey string) (TurnSubmission, error) {
+	if err := tx.check(); err != nil {
+		return TurnSubmission{}, err
+	}
+	if convID == "" {
+		convID = RootConversationID
+	}
+	if notifyTaskID == 0 || notifyKey == "" {
+		return TurnSubmission{}, errors.New("durable: subscription requires notify task id and key")
+	}
+	sub, err := tx.SubmissionByKey(convID, turnKey)
+	if err != nil {
+		return TurnSubmission{}, err
+	}
+	if sub.Status.Terminal() {
+		return sub, nil
+	}
+	if sub.NotifyTaskID != 0 && sub.NotifyTaskID != notifyTaskID {
+		existing, err := tx.GetTask(sub.NotifyTaskID)
+		if err == nil && !existing.Status.Terminal() {
+			return TurnSubmission{}, fmt.Errorf("%w: submission %s/%s already has active waiter task %d",
+				ErrConflict, convID, turnKey, sub.NotifyTaskID)
+		}
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return TurnSubmission{}, err
+		}
+	}
+	seq, err := tx.commitSequence()
+	if err != nil {
+		return TurnSubmission{}, err
+	}
+	if _, err := tx.exec(`UPDATE submissions
+		SET notify_task_id = ?, notify_key = ?, commit_seq = ?
+		WHERE id = ? AND status NOT IN ('completed', 'failed', 'canceled')`,
+		notifyTaskID, notifyKey, seq, sub.ID); err != nil {
+		return TurnSubmission{}, err
+	}
+	return tx.SubmissionByKey(convID, turnKey)
+}
+
+// LiveSubscribedSubmissions returns all running submissions whose notify_task_id
+// is in notifyTaskIDs.
+func (tx *Tx) LiveSubscribedSubmissions(notifyTaskIDs []TaskID) ([]TurnSubmission, error) {
+	if err := tx.check(); err != nil {
+		return nil, err
+	}
+	if len(notifyTaskIDs) == 0 {
+		return nil, nil
+	}
+	placeholders := make([]byte, 0, len(notifyTaskIDs)*2-1)
+	args := make([]any, len(notifyTaskIDs))
+	for i, id := range notifyTaskIDs {
+		if i > 0 {
+			placeholders = append(placeholders, ',')
+		}
+		placeholders = append(placeholders, '?')
+		args[i] = id
+	}
+	rows, err := tx.query("SELECT "+submissionColumns+` FROM submissions
+		WHERE status = 'running' AND notify_task_id IN (`+string(placeholders)+`) ORDER BY id ASC`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var subs []TurnSubmission
+	for rows.Next() {
+		sub, scanErr := scanSubmission(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		subs = append(subs, sub)
+	}
+	return subs, rows.Err()
+}

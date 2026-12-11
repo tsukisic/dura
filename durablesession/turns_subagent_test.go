@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -153,32 +152,13 @@ func TestPromptWithKeyResumesInterruptedGenerationWithoutDuplicateUserEntry(t *t
 	}
 }
 
-func TestBackgroundDriverAutoWakeAndExternalParkSemanticsPreserved(t *testing.T) {
+func TestBackgroundChildAutoWakeAndExternalParkSemanticsPreserved(t *testing.T) {
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "bg-wake.sqlite")
 
-	var host *durablesession.SubagentHost
-	driverDone := make(chan struct{})
-	driverDef := durable.TaskDefinition{
-		Kind:         durablesession.SubagentDriverTaskKind,
-		Version:      1,
-		InitialPhase: "run",
-		Concurrent:   true,
-		Phases: map[string]durable.PhaseFunc{
-			"run": func(ctx context.Context, task *durable.TaskContext) error {
-				select {
-				case <-driverDone:
-				case <-ctx.Done():
-					return ctx.Err()
-				}
-				return task.Commit(ctx, func(tx *durable.Tx) error {
-					return tx.Complete(map[string]string{"ok": "yes"})
-				})
-			},
-		},
-	}
+	var root *durablesession.Session
+	childRelease := make(chan struct{})
 
-	var submittedDriverID atomic.Int64
 	spawnTool := durabletool.ToolRegistration{
 		Definition: agent.ToolSpec{
 			Name:       "spawn_subagent",
@@ -193,48 +173,30 @@ func TestBackgroundDriverAutoWakeAndExternalParkSemanticsPreserved(t *testing.T)
 					},
 				}, nil
 			}
-			var id durable.TaskID
-			if err := host.Transaction(ctx, func(tx durablesession.SubagentTx) error {
-				var err error
-				id, err = tx.SubmitDriver(durable.Submission{
-					Key:        "subagent:demo:turn:1",
-					Kind:       durablesession.SubagentDriverTaskKind,
-					Version:    1,
-					Background: true,
-					Input:      map[string]string{"id": "demo"},
+			sigKey := "sub:demo:turn-1"
+			if err := root.Transaction(ctx, func(tx *durable.Tx) error {
+				_, err := root.SubmitChildTurnTx(tx, durablesession.ChildTurnRequest{
+					ConversationID: "demo",
+					OwnerTaskID:    inv.TaskID,
+					TurnKey:        "subagent:demo:turn:1",
+					Prompt:         "child work",
+					NotifyTaskID:   inv.TaskID,
+					NotifyKey:      sigKey,
 				})
 				return err
 			}); err != nil {
 				return durabletool.ToolExecution{}, err
 			}
-			submittedDriverID.Store(int64(id))
+			root.EnsureBackgroundScheduler()
 			return durabletool.ToolExecution{
 				Park: &durabletool.ToolPark{
-					On:     []durable.TaskID{id},
-					Policy: durable.WaitAllSettled,
+					Signals: []string{sigKey},
 				},
 			}, nil
 		},
 	}
 
-	// Ordinary tool trying to wait on the background driver must STILL fail with invalidToolPark.
-	unauthorizedTool := durabletool.ToolRegistration{
-		Definition: agent.ToolSpec{
-			Name:       "rogue_tool",
-			Parameters: json.RawMessage(`{"type":"object"}`),
-		},
-		Replay: durable.ReplaySafe,
-		Run: func(ctx context.Context, inv durabletool.ToolInvocation) (durabletool.ToolExecution, error) {
-			return durabletool.ToolExecution{
-				Park: &durabletool.ToolPark{
-					On:     []durable.TaskID{durable.TaskID(submittedDriverID.Load())},
-					Policy: durable.WaitAllSettled,
-				},
-			}, nil
-		},
-	}
-
-	// Signal tool must STILL return ErrSessionParked.
+	// Signal tool with no subscribed background submission must STILL return ErrSessionParked.
 	humanSignalTool := durabletool.ToolRegistration{
 		Definition: agent.ToolSpec{
 			Name:       "ask_human",
@@ -254,37 +216,42 @@ func TestBackgroundDriverAutoWakeAndExternalParkSemanticsPreserved(t *testing.T)
 	}
 
 	var step atomic.Int32
-	var rogueFeedback string
 	prov := &scriptedProvider{
 		handler: func(req agent.Request) (agent.Reply, []agent.Block) {
 			switch step.Add(1) {
 			case 1:
 				return toolReply("c1", "spawn_subagent", `{}`)
 			case 2:
-				return toolReply("c2", "rogue_tool", `{}`)
-			case 3:
-				for _, m := range req.Messages {
-					if m.Role == "tool" && m.ToolCallID == "c2" && len(m.Content) > 0 {
-						rogueFeedback = m.Content[0].Text
-					}
-				}
-				return toolReply("c3", "ask_human", `{}`)
+				return toolReply("c2", "ask_human", `{}`)
 			default:
 				return textReply("all-done")
 			}
 		},
 	}
 
-	// AutoCompaction is completely disabled (zero config).
+	childProv := ctxProviderFunc(func(ctx context.Context, _ agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
+		select {
+		case <-childRelease:
+		case <-ctx.Done():
+			return agent.Reply{}, ctx.Err()
+		}
+		reply, _ := textReply("child-done")
+		return reply, nil
+	})
+
 	s, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
 		Provider: prov,
 		Model:    "m",
-		Tools:    []agent.Tool{spawnTool, unauthorizedTool, humanSignalTool},
+		Tools:    []agent.Tool{spawnTool, humanSignalTool},
 	}, durablesession.Options{
-		Tasks: []durable.TaskDefinition{driverDef},
 		OnOpen: func(sess *durablesession.Session) error {
-			host = sess.SubagentHost()
+			root = sess
 			return nil
+		},
+		ChildResolver: func(_ context.Context, _ *durablesession.Session, _ string) (durablesession.ChildSpec, error) {
+			return durablesession.ChildSpec{
+				Config: sdk.Config{Provider: childProv, Model: "m"},
+			}, nil
 		},
 	})
 	if err != nil {
@@ -292,18 +259,16 @@ func TestBackgroundDriverAutoWakeAndExternalParkSemanticsPreserved(t *testing.T)
 	}
 	defer s.Close()
 
-	// Release background driver shortly after Prompt starts waiting.
 	go func() {
 		time.Sleep(40 * time.Millisecond)
-		close(driverDone)
+		close(childRelease)
 	}()
 
 	err = s.Prompt(ctx, "go")
-	// Must auto-wake past spawn_subagent, reject rogue_tool, and park cleanly on ask_human.
 	if !errors.Is(err, durabletool.ErrSessionParked) {
 		t.Fatalf("expected ErrSessionParked on ask_human, got %v", err)
 	}
-	if !strings.Contains(rogueFeedback, "invalid_park") {
-		t.Fatalf("expected unauthorized tool to receive invalid_park, got %q", rogueFeedback)
+	if step.Load() != 2 {
+		t.Fatalf("expected parent to auto-wake past spawn_subagent into step 2, got step=%d", step.Load())
 	}
 }

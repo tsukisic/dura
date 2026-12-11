@@ -2,6 +2,7 @@ package durable
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 )
 
@@ -126,4 +127,108 @@ func (tx *Tx) requireRunning(id TaskID) error {
 		return fmt.Errorf("%w: task %d is %s", ErrPhaseEnded, id, status)
 	}
 	return nil
+}
+
+// CancelForegroundSubtree recursively cancels all live tasks belonging to child
+// conversations reachable from rootConvID through running subscribed submissions
+// (submissions.notify_task_id <> 0). Background subagents without a foreground
+// subscriber are left untouched. Returns the canceled child conversation IDs.
+func (tx *Tx) CancelForegroundSubtree(rootConvID, reason string) ([]string, error) {
+	if err := tx.check(); err != nil {
+		return nil, err
+	}
+	if rootConvID == "" {
+		rootConvID = RootConversationID
+	}
+	const fgConvs = `WITH RECURSIVE fg_convs(conv_id) AS (
+		SELECT ?
+		UNION
+		SELECT s.conversation_id
+		FROM submissions s
+		JOIN tasks t ON t.id = s.notify_task_id
+		JOIN fg_convs fc ON t.conversation_id = fc.conv_id
+		WHERE s.status = 'running' AND s.notify_task_id <> 0
+			AND t.` + liveTask + `
+	)`
+	rows, err := tx.query(fgConvs+` SELECT conv_id FROM fg_convs WHERE conv_id <> ?`, rootConvID, rootConvID)
+	if err != nil {
+		return nil, err
+	}
+	var convIDs []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		convIDs = append(convIDs, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+	if len(convIDs) == 0 {
+		return nil, nil
+	}
+	if err := tx.markCanceled(fgConvs,
+		" AND conversation_id IN (SELECT conv_id FROM fg_convs WHERE conv_id <> ?)",
+		reason, rootConvID, rootConvID); err != nil {
+		return nil, err
+	}
+	return convIDs, nil
+}
+
+// CancelConversationSubtree recursively cancels all live tasks in rootConvID's
+// conversation subtree (walking conversations.parent_id). When includeSelf is
+// false, only descendant conversations are canceled.
+func (tx *Tx) CancelConversationSubtree(rootConvID, reason string, includeSelf bool) ([]string, error) {
+	if err := tx.check(); err != nil {
+		return nil, err
+	}
+	if rootConvID == "" {
+		rootConvID = RootConversationID
+	}
+	const subConvs = `WITH RECURSIVE sub_convs(conv_id) AS (
+		SELECT id FROM conversations WHERE id = ?
+		UNION ALL
+		SELECT c.id FROM conversations c JOIN sub_convs sc ON c.parent_id = sc.conv_id
+	)`
+	var rows *sql.Rows
+	var err error
+	if includeSelf {
+		rows, err = tx.query(subConvs+` SELECT conv_id FROM sub_convs`, rootConvID)
+	} else {
+		rows, err = tx.query(subConvs+` SELECT conv_id FROM sub_convs WHERE conv_id <> ?`, rootConvID, rootConvID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	var convIDs []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		convIDs = append(convIDs, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+	if len(convIDs) == 0 {
+		return nil, nil
+	}
+	if includeSelf {
+		if err := tx.markCanceled(subConvs, " AND conversation_id IN (SELECT conv_id FROM sub_convs)", reason, rootConvID); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := tx.markCanceled(subConvs, " AND conversation_id IN (SELECT conv_id FROM sub_convs WHERE conv_id <> ?)", reason, rootConvID, rootConvID); err != nil {
+			return nil, err
+		}
+	}
+	return convIDs, nil
 }

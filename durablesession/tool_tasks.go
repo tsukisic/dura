@@ -49,11 +49,11 @@ func (s *Session) toolDefinition() durable.TaskDefinition {
 	return durable.TaskDefinition{
 		Kind: toolTaskKind, Version: 1, InitialPhase: toolCallPhase, Concurrent: true,
 		Phases: map[string]durable.PhaseFunc{
-			toolCallPhase:    s.runToolCallPhase,
-			toolExecutePhase: s.runToolExecutePhase,
-			toolParkedPhase:  s.runToolParkedPhase,
+			toolCallPhase:    s.routePhase((*Session).runToolCallPhase),
+			toolExecutePhase: s.routePhase((*Session).runToolExecutePhase),
+			toolParkedPhase:  s.routePhase((*Session).runToolParkedPhase),
 		},
-		Abort: s.abortToolTask,
+		Abort: s.routePhase((*Session).abortToolTask),
 	}
 }
 
@@ -253,6 +253,13 @@ func memoSnapshot(memo PreToolMemo) map[string]json.RawMessage {
 }
 
 func (s *Session) enterExecute(ctx context.Context, task *durable.TaskContext, prep preparedToolTask) error {
+	if s.isChild() && s.slotAcquire != nil {
+		release, err := s.slotAcquire(ctx)
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
 	input, point := prep.input, prep.point
 	intent := durable.ToolIntent{
 		TaskID: prep.snapshot.ID, Key: toolIntentKey(input), Name: input.Name,
@@ -467,9 +474,6 @@ func (s *Session) executeBoundTool(ctx context.Context, prep preparedToolTask, i
 	block := prep.input.Call.Block
 	execCtx := agent.WithToolIdentity(s.identityContext(ctx), block.ID, intent.ID)
 	execCtx = durable.WithToolIntent(execCtx, intent)
-	if s.hasSubagentDriver {
-		execCtx = withSubagentHost(execCtx, s.SubagentHost())
-	}
 	var (
 		content []agent.Block
 		err     error
@@ -510,9 +514,6 @@ func (s *Session) runDurableTool(ctx context.Context, task *durable.TaskContext,
 		return submit(ctx, submission)
 	}
 	execCtx := durable.WithToolIntent(agent.WithToolIdentity(s.identityContext(ctx), input.CallID, intent.ID), intent)
-	if s.hasSubagentDriver {
-		execCtx = withSubagentHost(execCtx, s.SubagentHost())
-	}
 	execution, err := callDurableTool(execCtx, tool.ExecuteDurable, invocation)
 	admission.Lock()
 	accepting = false
@@ -636,7 +637,7 @@ func (s *Session) parkTool(ctx context.Context, task *durable.TaskContext, prep 
 			if err != nil {
 				return err
 			}
-			if child.Owner != task.Task().ID && !s.isAuthorizedSubagentWait(input.Name, policy, child) {
+			if child.Owner != task.Task().ID {
 				return invalidToolPark{fmt.Sprintf("task %d is not an owned child", id)}
 			}
 		}

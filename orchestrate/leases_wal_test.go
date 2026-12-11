@@ -272,7 +272,7 @@ func TestInMemoryRootIntentLeaseBlocksOverlapAndMaterializesOnDisjointSpawn(t *t
 
 	intentKey := rootIntentLeaseKey(snapRef)
 	var persistedHasIntent bool
-	if err := s.SubagentHost().Transaction(ctx, func(tx durablesession.SubagentTx) error {
+	if err := s.Transaction(ctx, func(tx *durable.Tx) error {
 		st, err := readTreeStateTx(tx)
 		if err != nil {
 			return err
@@ -288,7 +288,7 @@ func TestInMemoryRootIntentLeaseBlocksOverlapAndMaterializesOnDisjointSpawn(t *t
 
 	// Cleanup releases the materialized $root-intent lease from SQLite!
 	writeRec.Cleanup(ctx, snapRef)
-	if err := s.SubagentHost().Transaction(ctx, func(tx durablesession.SubagentTx) error {
+	if err := s.Transaction(ctx, func(tx *durable.Tx) error {
 		st, err := readTreeStateTx(tx)
 		if err != nil {
 			return err
@@ -469,7 +469,7 @@ func TestRestartRebuildsUnmaterializedRootIntentLeaseBeforeRecover(t *testing.T)
 
 	intentKey := rootIntentLeaseKey(snapRef)
 	var persisted bool
-	if err := s2.SubagentHost().Transaction(ctx, func(tx durablesession.SubagentTx) error {
+	if err := s2.Transaction(ctx, func(tx *durable.Tx) error {
 		st, err := readTreeStateTx(tx)
 		if err != nil {
 			return err

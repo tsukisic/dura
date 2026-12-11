@@ -35,7 +35,7 @@ func (s *Session) acceptDeferred(ctx context.Context, task *durable.TaskContext,
 	err := s.parkDeferred(ctx, task, pending)
 	if err != nil {
 		s.mu.Lock()
-		aborted := s.active.aborted
+		aborted := s.active != nil && s.active.aborted
 		s.mu.Unlock()
 		if aborted {
 			s.cancelDeferred(context.WithoutCancel(ctx), p, pending)
@@ -141,6 +141,9 @@ func (s *Session) pollDeferred(ctx context.Context, task *durable.TaskContext) e
 func (s *Session) openDeferredTurn() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.active == nil {
+		return false
+	}
 	open := s.active.deferredTurnOpen
 	s.active.deferredTurnOpen = true
 	return !open
@@ -149,6 +152,9 @@ func (s *Session) openDeferredTurn() bool {
 func (s *Session) closeDeferredTurn() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.active == nil {
+		return
+	}
 	s.active.deferredTurnOpen = false
 }
 
@@ -251,7 +257,35 @@ func (s *Session) runUntilParkedOrIdle(ctx context.Context, id durable.TaskID) e
 			continue
 		}
 
-		ready, waitBg := classifyLocalBackgroundWait(graph, id)
+		ready, waitBg, sleepingTools := classifyLocalBackgroundWait(graph, id)
+		if !ready && !waitBg && len(sleepingTools) > 0 {
+			var subs []durable.TurnSubmission
+			var woke bool
+			if subErr := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
+				var err error
+				woke, err = tx.HasReadySleepingTask(sleepingTools)
+				if err != nil || woke {
+					return err
+				}
+				subs, err = tx.LiveSubscribedSubmissions(sleepingTools)
+				return err
+			}); subErr != nil {
+				return subErr
+			}
+			if woke {
+				ready = true
+			}
+			for _, sub := range subs {
+				dep, depLive := graph.Tasks[sub.GenerationID]
+				if !depLive {
+					ready = true
+					break
+				}
+				if dep.Background {
+					waitBg = true
+				}
+			}
+		}
 		if ready {
 			continue
 		}
@@ -319,29 +353,33 @@ func waitModelRetry(ctx context.Context, delay time.Duration) error {
 	}
 }
 
-func classifyLocalBackgroundWait(graph durable.TaskGraph, genID durable.TaskID) (ready bool, waitBg bool) {
+func classifyLocalBackgroundWait(graph durable.TaskGraph, genID durable.TaskID) (ready bool, waitBg bool, sleepingTools []durable.TaskID) {
 	gen, live := graph.Tasks[genID]
 	if !live {
-		return false, false
+		return false, false, nil
 	}
 	if gen.Status == durable.Pending || gen.Status == durable.Running || gen.CancelRequested {
-		return true, false
+		return true, false, nil
 	}
 	if gen.Status != durable.Waiting || gen.Phase != phaseToolTasks {
-		return false, false
+		return false, false, nil
 	}
 	for _, node := range graph.Tasks {
 		if node.Owner != genID || node.Kind != toolTaskKind {
 			continue
 		}
 		if node.CancelRequested || node.Status == durable.Pending || node.Status == durable.Running {
-			return true, false
+			return true, false, nil
+		}
+		if node.Status == durable.Sleeping {
+			sleepingTools = append(sleepingTools, node.ID)
+			continue
 		}
 		if node.Status != durable.Waiting {
 			continue
 		}
 		if len(node.On) == 0 {
-			return true, false
+			return true, false, nil
 		}
 		terminalCount := 0
 		localBgLive := 0
@@ -356,16 +394,16 @@ func classifyLocalBackgroundWait(graph durable.TaskGraph, genID durable.TaskID) 
 			}
 		}
 		if node.Policy == durable.WaitAny && terminalCount > 0 {
-			return true, false
+			return true, false, nil
 		}
 		if node.Policy != durable.WaitAny && terminalCount == len(node.On) {
-			return true, false
+			return true, false, nil
 		}
 		if localBgLive > 0 {
 			waitBg = true
 		}
 	}
-	return false, waitBg
+	return false, waitBg, sleepingTools
 }
 
 func (s *Session) abortGeneration(ctx context.Context, task *durable.TaskContext) error {
@@ -389,6 +427,25 @@ func (s *Session) abortGeneration(ctx context.Context, task *durable.TaskContext
 	err := task.Commit(ctx, func(tx *durable.Tx) error {
 		if snapshot.CancelReason == deferredRetryCanceled {
 			status = "failed"
+		}
+		if s.isChild() {
+			state, err := s.readStateTx(tx)
+			if err != nil {
+				return err
+			}
+			if err := s.clearLiveProgressTx(tx); err != nil {
+				return err
+			}
+			if err := s.settleTurnSubmissionTx(tx, snapshot.ID, status, errMsg); err != nil {
+				return err
+			}
+			if state.Active == snapshot.ID {
+				if err := s.putStateTx(tx, state.idle()); err != nil {
+					return err
+				}
+			}
+		}
+		if snapshot.CancelReason == deferredRetryCanceled {
 			return tx.Fail(deferredRetryCanceled, nil)
 		}
 		return tx.Abort(nil)

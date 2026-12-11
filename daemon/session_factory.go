@@ -592,7 +592,6 @@ func (f *StandardSessionFactory) prepareRuntime(ctx context.Context, params Sess
 		SandboxRunnerFactory: f.cfg.SandboxRunnerFactory,
 		EnableV3Roles:        treePol.EnableV3Roles,
 		SchemaVersion:        treePol.SchemaVersion,
-		ChildPreOpenGuard:    NewChildPreOpenGuard(params.AcknowledgedIntents),
 	}
 	if hookAdapter != nil {
 		treeCfg.Hooks = hookAdapter

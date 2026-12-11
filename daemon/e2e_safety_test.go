@@ -19,7 +19,6 @@ import (
 	"github.com/tsukisic/dura/daemon"
 	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/durablesession"
-	"github.com/tsukisic/dura/orchestrate"
 	"github.com/tsukisic/dura/sdk"
 	_ "modernc.org/sqlite"
 )
@@ -278,118 +277,6 @@ func TestE2E2_ReplayUnsafeSIGKILLAndIntentApprove(t *testing.T) {
 		r, ok, _ := d2.Store().GetSupervisedRun(ctx, "s-unsafe")
 		return ok && r.State == daemon.RunStateNeedsAttention && r.Reason == "replay_unsafe_interrupted" && r.IncidentSeq == 2
 	})
-}
-
-// E2E-2B: ChildPreOpenGuard intercepts missing child DB (LastTurn >= 1) and frozen
-// child journal BEFORE buildChildToolsWithCloser (so journalDir is NOT newly created!).
-func TestE2E2_ChildPreOpenGuardInterceptsBeforeBuildChildTools(t *testing.T) {
-	ctx := context.Background()
-	root := shortTempDir(t)
-	workDir := filepath.Join(root, "work")
-	if err := os.MkdirAll(workDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	rootDB := filepath.Join(root, "root.sqlite")
-
-	// 1. Run one normal subagent turn so worker-1 reaches LastTurn = 1.
-	var calls int
-	prov := &scriptedProvider{handler: func(call int, req agent.Request) (agent.Reply, error) {
-		calls++
-		// Root turn 1 spawns worker-1; worker-1 replies "done1"; root replies "ok1".
-		if len(req.Messages) == 1 && strings.Contains(req.Messages[0].Content[0].Text, "turn1") {
-			return agent.Reply{
-				Content: []agent.Block{{
-					Type:      "tool_call",
-					ID:        "sp1",
-					Name:      "spawn_subagent",
-					Arguments: json.RawMessage(`{"id":"worker-1","mode":"host","prompt":"child work 1","wait":true}`),
-				}},
-				StopReason: "tool_use",
-			}, nil
-		}
-		if len(req.Messages) >= 3 && strings.Contains(req.Messages[len(req.Messages)-1].Content[0].Text, "turn2") {
-			return agent.Reply{
-				Content: []agent.Block{{
-					Type:      "tool_call",
-					ID:        "sn2",
-					Name:      "send_subagent",
-					Arguments: json.RawMessage(`{"id":"worker-1","prompt":"child work 2","wait":true}`),
-				}},
-				StopReason: "tool_use",
-			}, nil
-		}
-		return agent.Reply{
-			Content:    []agent.Block{{Type: "text", Text: fmt.Sprintf("reply-%d", calls)}},
-			StopReason: "stop",
-		}, nil
-	}}
-
-	tm := orchestrate.NewTreeManager(orchestrate.TreeConfig{
-		Provider:          prov,
-		Model:             "test-model",
-		WorkDir:           workDir,
-		ParentMode:        "host",
-		MaxDepth:          1,
-		ChildPreOpenGuard: daemon.NewChildPreOpenGuard(nil),
-	})
-	s, err := durablesession.OpenWithOptions(ctx, rootDB, sdk.Config{
-		CWD:      workDir,
-		Provider: prov,
-		Model:    "test-model",
-		Tools:    tm.Tools(),
-		Controls: sdk.NewControls(false),
-	}, tm.SessionOptions())
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if err := s.Prompt(ctx, "turn1"); err != nil {
-		t.Fatalf("turn1: %v", err)
-	}
-
-	// Verify child DB and journal dir exist after turn 1, then DELETE BOTH to simulate
-	// missing child DB with LastTurn >= 1 and verify journalDir is NOT re-created on turn 2!
-	childDB := filepath.Join(root, "root.subagents", "worker-1.sqlite")
-	childJournal := filepath.Join(root, "root.subagents", "worker-1.journal")
-	for _, p := range []string{childDB, childDB + "-wal", childDB + "-shm", childJournal} {
-		_ = os.RemoveAll(p)
-	}
-	if _, err := os.Stat(childJournal); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected childJournal removed before turn2, err=%v", err)
-	}
-
-	// Send turn 2 to worker-1: ChildPreOpenGuard MUST intercept BEFORE buildChildToolsWithCloser!
-	if err := s.Prompt(ctx, "turn2"); err != nil {
-		t.Fatalf("turn2 prompt itself should complete with tool failure info: %v", err)
-	}
-	if _, err := os.Stat(childJournal); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("ChildPreOpenGuard failed to intercept before buildChildTools: journal dir %s was created!", childJournal)
-	}
-
-	// Verify worker-1 recorded LastStatus == "failed" citing child_db_missing.
-	insp, err := orchestrate.InspectTree(ctx, rootDB, "worker-1")
-	if err != nil || len(insp) != 1 {
-		t.Fatalf("InspectTree: %+v, %v", insp, err)
-	}
-	if insp[0].LastStatus != "failed" || !strings.Contains(insp[0].LastError, "child_db_missing") {
-		t.Fatalf("expected child_db_missing failure, got status=%s err=%q", insp[0].LastStatus, insp[0].LastError)
-	}
-
-	// Also verify frozen child journal is intercepted by ChildPreOpenGuard directly.
-	_ = s.Close()
-	if err := os.MkdirAll(childJournal, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(childJournal, "frozen"), []byte("corrupt pre-image\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	guard := daemon.NewChildPreOpenGuard(nil)
-	guardErr := guard(ctx, orchestrate.SubagentRecord{
-		ID: "worker-1", Mode: "host", DBPath: childDB, JournalDir: childJournal, LastTurn: 1, ActiveTurn: 2,
-	}, durable.RawInspection{Exists: true, SchemaVersion: 7})
-	if guardErr == nil || !strings.Contains(guardErr.Error(), "child_journal_frozen") {
-		t.Fatalf("expected child_journal_frozen error, got %v", guardErr)
-	}
 }
 
 // E2E-2C: failed & canceled turns are NEVER misclassified as completed;

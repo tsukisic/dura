@@ -202,6 +202,36 @@ func (tx *Tx) parkedWake(task storedTask, now time.Time) (bool, *Wake, error) {
 	return true, &Wake{Reason: WakeExpired}, nil
 }
 
+// HasReadySleepingTask reports whether any task in ids is no longer sleeping,
+// has cancellation requested, or already has a delivered signal or elapsed
+// deadline ready to wake it on the next scheduler pass.
+func (tx *Tx) HasReadySleepingTask(ids []TaskID) (bool, error) {
+	if err := tx.check(); err != nil {
+		return false, err
+	}
+	now := tx.runtime.Now()
+	for _, id := range ids {
+		task, err := scanTask(tx.row("SELECT "+taskColumns+" FROM tasks WHERE id = ?", id))
+		if errors.Is(err, ErrNotFound) {
+			return true, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if task.Status != Sleeping || task.CancelRequested {
+			return true, nil
+		}
+		ready, _, err := tx.parkedWake(task, now)
+		if err != nil {
+			return false, err
+		}
+		if ready {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (tx *Tx) recordParkedWake(task storedTask, wake *Wake) error {
 	switch wake.Reason {
 	case WakeSignal:

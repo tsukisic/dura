@@ -49,7 +49,7 @@ func (s *Session) finishToolTasks(ctx context.Context, task *durable.TaskContext
 		var postItems []postToolItem
 		var needMore bool
 		if err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
-			state, err := readState(tx)
+			state, err := s.readStateTx(tx)
 			if err != nil {
 				return err
 			}
@@ -98,7 +98,7 @@ func (s *Session) finishToolTasks(ctx context.Context, task *durable.TaskContext
 	var entries []transcript.Entry
 	var contextEntry *transcript.Entry
 	err = task.Commit(ctx, func(tx *durable.Tx) error {
-		state, err := readState(tx)
+		state, err := s.readStateTx(tx)
 		if err != nil {
 			return err
 		}
@@ -122,7 +122,7 @@ func (s *Session) finishToolTasks(ctx context.Context, task *durable.TaskContext
 			entry.ID = toolEntryID(turn.Request, index)
 			entry.ParentID = state.head()
 			entry.Time = s.rt.Now().UTC()
-			if err := appendEntry(tx, &state, &entry); err != nil {
+			if err := s.appendEntryTx(tx, &state, &entry); err != nil {
 				return err
 			}
 			entries = append(entries, entry)
@@ -132,7 +132,7 @@ func (s *Session) finishToolTasks(ctx context.Context, task *durable.TaskContext
 			ctxEntry.ID = fmt.Sprintf("%s-post-tool-context", turn.Request.ID)
 			ctxEntry.ParentID = state.head()
 			ctxEntry.Time = s.rt.Now().UTC()
-			if err := appendEntry(tx, &state, &ctxEntry); err != nil {
+			if err := s.appendEntryTx(tx, &state, &ctxEntry); err != nil {
 				return err
 			}
 			contextEntry = &ctxEntry
@@ -198,7 +198,7 @@ func roundToolReceiptWithMeta(tx *durable.Tx, turn turnState, index int) (durabl
 	}, toolExecMeta{Skipped: true}, nil
 }
 
-func appendHandoff(tx *durable.Tx, state *persistedState, text string, now time.Time) (transcript.Entry, error) {
+func (s *Session) appendHandoff(tx *durable.Tx, state *persistedState, text string, now time.Time) (transcript.Entry, error) {
 	entry := transcript.Entry{
 		ID: rand.Text(), ParentID: state.head(), Type: transcript.EntryBranch, Time: now,
 		Context: &transcript.BranchContext{},
@@ -206,7 +206,7 @@ func appendHandoff(tx *durable.Tx, state *persistedState, text string, now time.
 	if text != "" {
 		entry.Context.Messages = []transcript.ContextMessage{{EntryID: entry.ID, Message: textMessage("user", text)}}
 	}
-	return entry, appendEntry(tx, state, &entry)
+	return entry, s.appendEntryTx(tx, state, &entry)
 }
 
 func (s *Session) publishHandoff(entry transcript.Entry) {

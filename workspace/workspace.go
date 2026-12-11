@@ -100,14 +100,8 @@ func OpenWithOptions(ctx context.Context, path, engine string, cfg sdk.Config, o
 			return nil, statErr
 		}
 	}
-	sessionOpts := durablesession.Options{
-		Tasks:    slices.Clone(opts.SessionOptions.Tasks),
-		Owner:    opts.SessionOptions.Owner,
-		OnOpen:   opts.SessionOptions.OnOpen,
-		Hooks:    opts.SessionOptions.Hooks,
-		Trace:    opts.SessionOptions.Trace,
-		TestHook: opts.SessionOptions.TestHook,
-	}
+	sessionOpts := opts.SessionOptions
+	sessionOpts.Tasks = slices.Clone(opts.SessionOptions.Tasks)
 	current, err := openBackend(ctx, path, engine, cfg, sessionOpts)
 	if err != nil {
 		if rollback != nil {

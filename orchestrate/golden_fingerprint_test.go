@@ -122,6 +122,7 @@ func TestGoldenSubagentToolFingerprints(t *testing.T) {
 	mgr := NewTreeManager(TreeConfig{
 		Pool:       pool,
 		WorkDir:    canonCWD,
+		StateDir:   journalDir,
 		ParentMode: "host",
 		MaxDepth:   2,
 	})
@@ -151,11 +152,10 @@ func TestGoldenSubagentToolFingerprints(t *testing.T) {
 
 	// 2. Subagent host (confined read/write/edit with guardedSubagentFileTool + nested subagent tools)
 	hostTools, err := mgr.buildChildTools(t.Context(), nil, SubagentRecord{
-		ID:         "sa-host",
-		Depth:      1,
-		Mode:       "host",
-		WorkDir:    canonCWD,
-		JournalDir: journalDir,
+		ID:      "sa-host",
+		Depth:   1,
+		Mode:    "host",
+		WorkDir: canonCWD,
 	}, cfg)
 	if err != nil {
 		t.Fatal(err)

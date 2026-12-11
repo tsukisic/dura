@@ -49,21 +49,6 @@ func countCallLog(t *testing.T, logPath, tag string) int {
 	return count
 }
 
-func countUserEntriesInDB(t *testing.T, dbPath string) int {
-	t.Helper()
-	entries, err := durablesession.ReadTranscript(context.Background(), dbPath)
-	if err != nil {
-		t.Fatalf("ReadTranscript(%s): %v", dbPath, err)
-	}
-	count := 0
-	for _, e := range entries {
-		if e.Message != nil && e.Message.Role == "user" {
-			count++
-		}
-	}
-	return count
-}
-
 func countToolResultsInDB(t *testing.T, dbPath, toolCallID string) int {
 	t.Helper()
 	entries, err := durablesession.ReadTranscript(context.Background(), dbPath)
@@ -175,8 +160,8 @@ func TestSubagentSIGKILLWindow1RootAdmittedBeforeChildTurnKey(t *testing.T) {
 	dbPath, logPath := runSIGKILLCrashAndRecover(t, "window1")
 
 	subDB := filepath.Join(filepath.Dir(dbPath), "root.subagents", "w1.sqlite")
-	if got := countUserEntriesInDB(t, subDB); got != 1 {
-		t.Fatalf("window1: expected child user entries == 1, got %d", got)
+	if _, err := os.Stat(subDB); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("window1: expected no separate child DB, stat err=%v", err)
 	}
 	if got := countCallLog(t, logPath, "child:w1"); got != 1 {
 		t.Fatalf("window1: expected child w1 model calls == 1, got %d", got)
@@ -193,16 +178,8 @@ func TestSubagentSIGKILLWindow1RootAdmittedBeforeChildTurnKey(t *testing.T) {
 func TestSubagentSIGKILLWindow2ChildADoneChildBInFlight(t *testing.T) {
 	dbPath, logPath := runSIGKILLCrashAndRecover(t, "window2")
 
-	subA := filepath.Join(filepath.Dir(dbPath), "root.subagents", "a.sqlite")
-	subB := filepath.Join(filepath.Dir(dbPath), "root.subagents", "b.sqlite")
 	if got := countCallLog(t, logPath, "child:a"); got != 1 {
 		t.Fatalf("window2: child A must NOT re-run after SIGKILL; expected 1 model call, got %d", got)
-	}
-	if got := countUserEntriesInDB(t, subA); got != 1 {
-		t.Fatalf("window2: expected child A user entries == 1, got %d", got)
-	}
-	if got := countUserEntriesInDB(t, subB); got != 1 {
-		t.Fatalf("window2: expected child B user entries == 1, got %d", got)
 	}
 	if got := countToolResultsInDB(t, dbPath, "wait-ab"); got != 1 {
 		t.Fatalf("window2: expected parent wait_subagents tool result injected exactly once, got %d", got)
@@ -226,12 +203,8 @@ func TestSubagentSIGKILLWindow2ChildADoneChildBInFlight(t *testing.T) {
 func TestSubagentSIGKILLWindow3ChildDoneBeforeRootBackfill(t *testing.T) {
 	dbPath, logPath := runSIGKILLCrashAndRecover(t, "window3")
 
-	subDB := filepath.Join(filepath.Dir(dbPath), "root.subagents", "w3.sqlite")
 	if got := countCallLog(t, logPath, "child:w3"); got != 1 {
 		t.Fatalf("window3: child W3 must NOT re-run after SIGKILL; expected 1 model call, got %d", got)
-	}
-	if got := countUserEntriesInDB(t, subDB); got != 1 {
-		t.Fatalf("window3: expected child W3 user entries == 1, got %d", got)
 	}
 	if got := countToolResultsInDB(t, dbPath, "spawn-w3"); got != 1 {
 		t.Fatalf("window3: expected parent tool result injected once, got %d", got)
@@ -261,6 +234,10 @@ func TestSubagentSIGKILLHelper(t *testing.T) {
 		switch scenario {
 		case "window1":
 			if id.AgentID == "w1" {
+				if phase == "crash" {
+					writeMarker(markerPath)
+					time.Sleep(time.Hour) // wait for real SIGKILL mid-child-generation
+				}
 				appendCallLog(logPath, "child:w1")
 				return stopTextReply("W1-DONE"), nil
 			}
@@ -338,32 +315,16 @@ func TestSubagentSIGKILLHelper(t *testing.T) {
 				_ = rootTurn.Add(1)
 				return toolCallReply(makeToolBlock("spawn-w3", "spawn_subagent", `{"id":"w3","prompt":"work w3","wait":true}`)), nil
 			}
+			if phase == "crash" {
+				writeMarker(markerPath)
+				time.Sleep(time.Hour) // wait for real SIGKILL after child settled and parent woke
+			}
 			return stopTextReply("root-w3-done"), nil
 		default:
 			t.Fatalf("unknown scenario %q", scenario)
 			return agent.Reply{}, nil
 		}
 	})
-
-	var hook func(event, agentID string, turn int)
-	if phase == "crash" {
-		switch scenario {
-		case "window1":
-			hook = func(event, agentID string, turn int) {
-				if event == "driver_before_child_open" && agentID == "w1" {
-					writeMarker(markerPath)
-					time.Sleep(time.Hour) // wait for real SIGKILL before child DB admits turnKey
-				}
-			}
-		case "window3":
-			hook = func(event, agentID string, turn int) {
-				if event == "driver_after_child_turn" && agentID == "w3" {
-					writeMarker(markerPath)
-					time.Sleep(time.Hour) // wait for real SIGKILL after child TurnRecord committed, before root backfill
-				}
-			}
-		}
-	}
 
 	mgr := NewTreeManager(TreeConfig{
 		Pool:       NewPool(PoolConfig{MaxConcurrency: 4, AllowedMode: codingtools.ModeReadOnly}),
@@ -372,7 +333,6 @@ func TestSubagentSIGKILLHelper(t *testing.T) {
 		WorkDir:    workDir,
 		ParentMode: "readonly",
 		MaxDepth:   1,
-		TestHook:   hook,
 	})
 
 	// AutoCompaction explicitly disabled (zero value), no TUI, single Prompt / Resume.

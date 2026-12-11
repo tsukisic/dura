@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"slices"
 	"strings"
 
@@ -14,14 +13,13 @@ import (
 )
 
 // AgentInspection combines root tree metadata with lock-free WAL snapshot telemetry
-// from the subagent's own SQLite database.
+// from the subagent's conversation in the root SQLite database.
 type AgentInspection struct {
 	ID          string   `json:"id"`
 	ParentID    string   `json:"parent_id,omitempty"`
 	Depth       int      `json:"depth"`
 	Mode        string   `json:"mode"`
 	WorkDir     string   `json:"work_dir"`
-	DBPath      string   `json:"db_path"`
 	Running     bool     `json:"running"`
 	Cancelled   bool     `json:"cancelled"`
 	ActiveTurn  int      `json:"active_turn"`
@@ -35,38 +33,37 @@ type AgentInspection struct {
 	ActiveTools []string `json:"active_tools,omitempty"`
 }
 
-// Inspect reads the subagent tree attached to this TreeManager without acquiring
-// any child session's .dura-owner.lock.
+// Inspect reads the subagent tree attached to this TreeManager.
 func (m *TreeManager) Inspect(ctx context.Context, filterID string) ([]AgentInspection, error) {
-	return m.inspectHost(ctx, m.hostForContext(ctx), filterID)
+	return m.inspectSession(ctx, m.session(), filterID)
 }
 
-func (m *TreeManager) inspectHost(ctx context.Context, host *durablesession.SubagentHost, filterID string) ([]AgentInspection, error) {
-	if host == nil {
+func (m *TreeManager) inspectSession(ctx context.Context, root *durablesession.Session, filterID string) ([]AgentInspection, error) {
+	if root == nil {
 		return nil, errors.New("orchestrate: tree manager not attached to a root session")
 	}
-	if rootPath := host.Path(); rootPath != "" {
+	if rootPath := root.Path(); rootPath != "" {
 		return InspectTree(ctx, rootPath, filterID)
 	}
 	var state SubagentTreeState
-	if err := host.Transaction(ctx, func(tx durablesession.SubagentTx) error {
+	if err := root.Transaction(ctx, func(tx *durable.Tx) error {
 		var err error
 		state, err = readTreeStateTx(tx)
 		return err
 	}); err != nil {
 		return nil, err
 	}
-	return inspectState(ctx, state, filterID)
+	return inspectState(ctx, "", state, filterID)
 }
 
-// InspectTree reads the subagent tree from rootDBPath and each child's live progress
-// purely via durable.ReadSnapshotWithTasks (read-only WAL snapshots, zero owner lock contention).
-func InspectTree(ctx context.Context, rootDBPath, filterID string) ([]AgentInspection, error) {
-	if strings.TrimSpace(rootDBPath) == "" {
+// InspectTree reads the subagent tree from rootPath and each child conversation's
+// live progress purely via read-only WAL snapshots (zero owner lock contention).
+func InspectTree(ctx context.Context, rootPath, filterID string) ([]AgentInspection, error) {
+	if strings.TrimSpace(rootPath) == "" {
 		return nil, errors.New("orchestrate: session database path is required")
 	}
 	var state SubagentTreeState
-	err := durable.ReadSnapshotWithTasks(ctx, rootDBPath, func(
+	err := durable.ReadSnapshotWithTasks(ctx, rootPath, func(
 		document func(durable.DocumentDefinition) (durable.Document, error),
 		_ func(durable.TaskID) (durable.Task, error),
 	) error {
@@ -77,10 +74,10 @@ func InspectTree(ctx context.Context, rootDBPath, filterID string) ([]AgentInspe
 	if err != nil {
 		return nil, err
 	}
-	return inspectState(ctx, state, filterID)
+	return inspectState(ctx, rootPath, state, filterID)
 }
 
-func inspectState(ctx context.Context, state SubagentTreeState, filterID string) ([]AgentInspection, error) {
+func inspectState(ctx context.Context, rootPath string, state SubagentTreeState, filterID string) ([]AgentInspection, error) {
 	filterID = strings.TrimSpace(filterID)
 	var records []SubagentRecord
 	if filterID != "" {
@@ -115,7 +112,6 @@ func inspectState(ctx context.Context, state SubagentTreeState, filterID string)
 			Depth:       rec.Depth,
 			Mode:        rec.Mode,
 			WorkDir:     rec.WorkDir,
-			DBPath:      rec.DBPath,
 			Running:     rec.Running,
 			Cancelled:   rec.Cancelled,
 			ActiveTurn:  rec.ActiveTurn,
@@ -124,10 +120,9 @@ func inspectState(ctx context.Context, state SubagentTreeState, filterID string)
 			LastSummary: rec.LastSummary,
 			LastError:   rec.LastError,
 		}
-		if rec.DBPath != "" {
-			snap, err := durablesession.InspectSnapshot(ctx, rec.DBPath)
-			switch {
-			case err == nil:
+		if rootPath != "" {
+			snap, err := durablesession.InspectConversationSnapshot(ctx, rootPath, rec.ID)
+			if err == nil {
 				item.EntryCount = snap.EntryCount
 				item.ToolCalls = snap.ToolCalls
 				item.ActiveTools = snap.ActiveTools
@@ -138,18 +133,15 @@ func inspectState(ctx context.Context, state SubagentTreeState, filterID string)
 				} else {
 					item.Phase = "idle"
 				}
-			case errors.Is(err, os.ErrNotExist):
-				if rec.Running {
-					item.Phase = "pending"
-				} else {
-					item.Phase = "idle"
-				}
-			default:
-				// Tolerate transient read-only snapshot errors on a brand-new DB being initialized.
-				if rec.Running {
-					item.Phase = "pending"
-				}
+			} else if rec.Running {
+				item.Phase = "running"
+			} else {
+				item.Phase = "idle"
 			}
+		} else if rec.Running {
+			item.Phase = "running"
+		} else {
+			item.Phase = "idle"
 		}
 		out = append(out, item)
 	}

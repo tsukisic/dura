@@ -38,9 +38,8 @@ func (m *TreeManager) toolsForCaller(scope callerScope) []agent.Tool {
 }
 
 type waitParkCheckpoint struct {
-	Policy    string       `json:"policy"`
-	Targets   []WaitTarget `json:"targets"`
-	SignalKey string       `json:"signalKey,omitempty"`
+	Policy  string       `json:"policy"`
+	Targets []WaitTarget `json:"targets"`
 }
 
 type subagentOutcomeItem struct {
@@ -245,6 +244,10 @@ func checkSubagentModeAllowedWithConfig(callerMode string, cfg TreeConfig, targe
 	}
 }
 
+func subagentSignalKey(taskID durable.TaskID, agentID, turnKey string) string {
+	return fmt.Sprintf("sub:%d:%s:%s", taskID, agentID, turnKey)
+}
+
 func (m *TreeManager) spawnTool(scope callerScope) durabletool.DurableTool {
 	cfg := m.config()
 	params := json.RawMessage(`{
@@ -315,15 +318,14 @@ func (m *TreeManager) spawnTool(scope callerScope) durabletool.DurableTool {
 }
 
 func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv durabletool.ToolInvocation) (durabletool.ToolExecution, error) {
-	host := m.hostForScope(ctx, scope)
-	if host == nil {
+	root := m.sessionForScope(scope)
+	if root == nil {
 		return durabletool.ToolExecution{}, errors.New("orchestrate: tree manager not attached to a root session")
 	}
 	callerID, callerDepth, callerMode, callerWorkDir := m.resolveCaller(scope)
 
-	// Waking from a prior ToolPark: read only the pinned TurnAssignment from Checkpoint.
 	if len(inv.Checkpoint) > 0 && inv.Wake != nil {
-		return m.resumeSingleTargetWake(ctx, host, inv, "spawn")
+		return m.resumeSingleTargetWake(ctx, root, inv, "spawn")
 	}
 
 	var args struct {
@@ -394,7 +396,7 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 	opKey := subagentOpKey(callerID, inv.TaskID)
 	traceID := agent.IdentityFromContext(ctx).TraceID
 	if traceID == "" {
-		traceID = host.TraceID()
+		traceID = root.TraceID()
 	}
 
 	var (
@@ -402,8 +404,8 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 		admitted bool
 		matKeys  []string
 	)
-	unlockLeases := m.lockHostLeases(host)
-	txErr := host.Transaction(ctx, func(tx durablesession.SubagentTx) error {
+	unlockLeases := m.lockSessionLeases(root)
+	txErr := root.Transaction(ctx, func(tx *durable.Tx) error {
 		matKeys = nil
 		state, err := readTreeStateTx(tx)
 		if err != nil {
@@ -411,6 +413,12 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 		}
 		if existing, ok := state.OpDedup[opKey]; ok {
 			assign = existing
+			if args.Wait {
+				sigKey := subagentSignalKey(inv.TaskID, existing.AgentID, existing.TurnKey)
+				if _, err := tx.SubscribeSubmission(existing.AgentID, existing.TurnKey, inv.TaskID, sigKey); err != nil {
+					return err
+				}
+			}
 			return nil
 		}
 		if callerID != "" {
@@ -432,39 +440,33 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 			return fmt.Errorf("orchestrate: subagent %q already exists", id)
 		}
 
-		dbPath, journalDir, err := m.ensureStoragePaths(host, id)
-		if err != nil {
-			return err
-		}
-		if !isWritableSubagentMode(mode) {
-			journalDir = ""
-		}
-
-		now := host.Now()
+		now := root.Now()
 		if isWritableSubagentMode(mode) {
 			leasePath := writeLeasePathForSubagent(cfg, mode, workDir)
-			if err := m.checkMemoryLeaseConflict(host, id, leasePath); err != nil {
+			if err := m.checkMemoryLeaseConflict(root, id, leasePath); err != nil {
 				return err
 			}
 			if err := acquireWriteLeaseLocked(&state, id, id, leasePath, false, now); err != nil {
 				return err
 			}
-			matKeys = m.stageMemoryIntentLeases(host, &state)
+			matKeys = m.stageMemoryIntentLeases(root, &state)
 		}
 
 		turnKey := subagentTurnKey(id, 1)
-		driverID, err := tx.SubmitDriver(durable.Submission{
-			Key:        turnKey,
-			Kind:       durablesession.SubagentDriverTaskKind,
-			Version:    1,
-			Background: true,
-			Input: driverTaskInput{
-				AgentID: id,
-				Turn:    1,
-				TurnKey: turnKey,
-				Prompt:  args.Prompt,
-				TraceID: traceID,
-			},
+		var notifyTaskID durable.TaskID
+		var notifyKey string
+		if args.Wait {
+			notifyTaskID = inv.TaskID
+			notifyKey = subagentSignalKey(inv.TaskID, id, turnKey)
+		}
+		receipt, err := root.SubmitChildTurnTx(tx, durablesession.ChildTurnRequest{
+			ConversationID: id,
+			ParentID:       callerID,
+			OwnerTaskID:    inv.TaskID,
+			TurnKey:        turnKey,
+			Prompt:         args.Prompt,
+			NotifyTaskID:   notifyTaskID,
+			NotifyKey:      notifyKey,
 		})
 		if err != nil {
 			return err
@@ -476,12 +478,10 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 			Depth:        callerDepth + 1,
 			Mode:         mode,
 			WorkDir:      workDir,
-			DBPath:       dbPath,
-			JournalDir:   journalDir,
 			Running:      true,
 			Cancelled:    false,
 			ActiveTurn:   1,
-			ActiveTaskID: driverID,
+			ActiveTaskID: receipt.Submission.GenerationID,
 			ActiveKey:    turnKey,
 			CreatedAt:    now,
 			UpdatedAt:    now,
@@ -490,19 +490,21 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 			AgentID:      id,
 			Turn:         1,
 			TurnKey:      turnKey,
-			DriverTaskID: driverID,
+			GenerationID: receipt.Submission.GenerationID,
 		}
 		state.OpDedup[opKey] = assign
 		admitted = true
 		return writeTreeStateTx(tx, state)
 	})
 	if txErr == nil && len(matKeys) > 0 {
-		m.deleteMemoryLeases(host, matKeys...)
+		m.deleteMemoryLeases(root, matKeys...)
 	}
 	unlockLeases()
 	if txErr != nil {
 		return durabletool.ToolExecution{}, txErr
 	}
+
+	root.EnsureBackgroundScheduler()
 
 	if admitted {
 		m.recordTrace(trace.Event{
@@ -519,7 +521,7 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 	if !args.Wait {
 		return jsonToolResult(subagentOutcomeItem{
 			SubagentID: assign.AgentID,
-			TaskID:     assign.DriverTaskID,
+			TaskID:     assign.GenerationID,
 			Turn:       assign.Turn,
 			Status:     "running",
 		})
@@ -528,9 +530,10 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 	target := WaitTarget{
 		AgentID:      assign.AgentID,
 		Turn:         assign.Turn,
-		DriverTaskID: assign.DriverTaskID,
+		TurnKey:      assign.TurnKey,
+		GenerationID: assign.GenerationID,
 	}
-	return m.parkForSingleTarget(ctx, host, scope, inv, target)
+	return m.parkOrReturnSingleTarget(ctx, root, inv.TaskID, target)
 }
 
 func (m *TreeManager) sendTool(scope callerScope) durabletool.DurableTool {
@@ -569,15 +572,15 @@ func (m *TreeManager) sendTool(scope callerScope) durabletool.DurableTool {
 }
 
 func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durabletool.ToolInvocation) (durabletool.ToolExecution, error) {
-	host := m.hostForScope(ctx, scope)
-	if host == nil {
+	root := m.sessionForScope(scope)
+	if root == nil {
 		return durabletool.ToolExecution{}, errors.New("orchestrate: tree manager not attached to a root session")
 	}
 	callerID, _, callerMode, _ := m.resolveCaller(scope)
 	cfg := m.config()
 
 	if len(inv.Checkpoint) > 0 && inv.Wake != nil {
-		return m.resumeSingleTargetWake(ctx, host, inv, "send")
+		return m.resumeSingleTargetWake(ctx, root, inv, "send")
 	}
 
 	var args struct {
@@ -595,7 +598,7 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 	opKey := subagentOpKey(callerID, inv.TaskID)
 	traceID := agent.IdentityFromContext(ctx).TraceID
 	if traceID == "" {
-		traceID = host.TraceID()
+		traceID = root.TraceID()
 	}
 
 	var (
@@ -603,8 +606,8 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 		admitted bool
 		matKeys  []string
 	)
-	unlockLeases := m.lockHostLeases(host)
-	txErr := host.Transaction(ctx, func(tx durablesession.SubagentTx) error {
+	unlockLeases := m.lockSessionLeases(root)
+	txErr := root.Transaction(ctx, func(tx *durable.Tx) error {
 		matKeys = nil
 		state, err := readTreeStateTx(tx)
 		if err != nil {
@@ -612,6 +615,12 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 		}
 		if existing, ok := state.OpDedup[opKey]; ok {
 			assign = existing
+			if args.Wait {
+				sigKey := subagentSignalKey(inv.TaskID, existing.AgentID, existing.TurnKey)
+				if _, err := tx.SubscribeSubmission(existing.AgentID, existing.TurnKey, inv.TaskID, sigKey); err != nil {
+					return err
+				}
+			}
 			return nil
 		}
 		rec, ok := state.Agents[args.ID]
@@ -631,32 +640,34 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 			return err
 		}
 
-		now := host.Now()
+		now := root.Now()
 		if isWritableSubagentMode(rec.Mode) {
 			leasePath := writeLeasePathForSubagent(cfg, rec.Mode, rec.WorkDir)
-			if err := m.checkMemoryLeaseConflict(host, rec.ID, leasePath); err != nil {
+			if err := m.checkMemoryLeaseConflict(root, rec.ID, leasePath); err != nil {
 				return err
 			}
 			if err := acquireWriteLeaseLocked(&state, rec.ID, rec.ID, leasePath, false, now); err != nil {
 				return err
 			}
-			matKeys = m.stageMemoryIntentLeases(host, &state)
+			matKeys = m.stageMemoryIntentLeases(root, &state)
 		}
 
 		nextTurn := max(rec.LastTurn, rec.ActiveTurn) + 1
 		turnKey := subagentTurnKey(rec.ID, nextTurn)
-		driverID, err := tx.SubmitDriver(durable.Submission{
-			Key:        turnKey,
-			Kind:       durablesession.SubagentDriverTaskKind,
-			Version:    1,
-			Background: true,
-			Input: driverTaskInput{
-				AgentID: rec.ID,
-				Turn:    nextTurn,
-				TurnKey: turnKey,
-				Prompt:  args.Prompt,
-				TraceID: traceID,
-			},
+		var notifyTaskID durable.TaskID
+		var notifyKey string
+		if args.Wait {
+			notifyTaskID = inv.TaskID
+			notifyKey = subagentSignalKey(inv.TaskID, rec.ID, turnKey)
+		}
+		receipt, err := root.SubmitChildTurnTx(tx, durablesession.ChildTurnRequest{
+			ConversationID: rec.ID,
+			ParentID:       callerID,
+			OwnerTaskID:    inv.TaskID,
+			TurnKey:        turnKey,
+			Prompt:         args.Prompt,
+			NotifyTaskID:   notifyTaskID,
+			NotifyKey:      notifyKey,
 		})
 		if err != nil {
 			return err
@@ -664,7 +675,7 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 
 		rec.Running = true
 		rec.ActiveTurn = nextTurn
-		rec.ActiveTaskID = driverID
+		rec.ActiveTaskID = receipt.Submission.GenerationID
 		rec.ActiveKey = turnKey
 		rec.UpdatedAt = now
 		state.Agents[rec.ID] = rec
@@ -673,19 +684,21 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 			AgentID:      rec.ID,
 			Turn:         nextTurn,
 			TurnKey:      turnKey,
-			DriverTaskID: driverID,
+			GenerationID: receipt.Submission.GenerationID,
 		}
 		state.OpDedup[opKey] = assign
 		admitted = true
 		return writeTreeStateTx(tx, state)
 	})
 	if txErr == nil && len(matKeys) > 0 {
-		m.deleteMemoryLeases(host, matKeys...)
+		m.deleteMemoryLeases(root, matKeys...)
 	}
 	unlockLeases()
 	if txErr != nil {
 		return durabletool.ToolExecution{}, txErr
 	}
+
+	root.EnsureBackgroundScheduler()
 
 	if admitted {
 		m.recordTrace(trace.Event{
@@ -702,7 +715,7 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 	if !args.Wait {
 		return jsonToolResult(subagentOutcomeItem{
 			SubagentID: assign.AgentID,
-			TaskID:     assign.DriverTaskID,
+			TaskID:     assign.GenerationID,
 			Turn:       assign.Turn,
 			Status:     "running",
 		})
@@ -711,9 +724,10 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 	target := WaitTarget{
 		AgentID:      assign.AgentID,
 		Turn:         assign.Turn,
-		DriverTaskID: assign.DriverTaskID,
+		TurnKey:      assign.TurnKey,
+		GenerationID: assign.GenerationID,
 	}
-	return m.parkForSingleTarget(ctx, host, scope, inv, target)
+	return m.parkOrReturnSingleTarget(ctx, root, inv.TaskID, target)
 }
 
 func (m *TreeManager) waitTool(scope callerScope) durabletool.DurableTool {
@@ -774,19 +788,19 @@ func (m *TreeManager) waitTool(scope callerScope) durabletool.DurableTool {
 }
 
 func (m *TreeManager) execWait(ctx context.Context, scope callerScope, inv durabletool.ToolInvocation) (durabletool.ToolExecution, error) {
-	host := m.hostForScope(ctx, scope)
-	if host == nil {
+	root := m.sessionForScope(scope)
+	if root == nil {
 		return durabletool.ToolExecution{}, errors.New("orchestrate: tree manager not attached to a root session")
 	}
-	callerID, callerDepth, _, _ := m.resolveCaller(scope)
+	callerID, _, _, _ := m.resolveCaller(scope)
 
-	// Waking from prior park: resolve pinned targets from Checkpoint.
+	// Waking from prior park: evaluate pinned targets; return if satisfied, else re-park on remaining signals.
 	if len(inv.Checkpoint) > 0 && inv.Wake != nil {
 		var cp waitParkCheckpoint
 		if err := json.Unmarshal(inv.Checkpoint, &cp); err != nil {
 			return durabletool.ToolExecution{}, fmt.Errorf("orchestrate: decode wait checkpoint: %w", err)
 		}
-		return m.buildWaitOutput(ctx, host, cp.Policy, cp.Targets)
+		return m.evaluateOrParkWait(ctx, root, inv.TaskID, cp)
 	}
 
 	var args struct {
@@ -807,7 +821,6 @@ func (m *TreeManager) execWait(ctx context.Context, scope callerScope, inv durab
 		return durabletool.ToolExecution{}, fmt.Errorf("orchestrate: unsupported wait policy %q", args.Policy)
 	}
 
-	// Deduplicate requested IDs preserving order.
 	seen := make(map[string]bool, len(args.IDs))
 	ids := make([]string, 0, len(args.IDs))
 	for _, id := range args.IDs {
@@ -822,13 +835,8 @@ func (m *TreeManager) execWait(ctx context.Context, scope callerScope, inv durab
 		return durabletool.ToolExecution{}, errors.New("orchestrate: wait_subagents ids must not be empty")
 	}
 
-	// Pin the target turns from the root DB in one atomic transaction.
-	var (
-		targets     []WaitTarget
-		pendingDeps []durable.TaskID
-		settled     int
-	)
-	if err := host.Transaction(ctx, func(tx durablesession.SubagentTx) error {
+	var targets []WaitTarget
+	if err := root.Transaction(ctx, func(tx *durable.Tx) error {
 		state, err := readTreeStateTx(tx)
 		if err != nil {
 			return err
@@ -839,46 +847,44 @@ func (m *TreeManager) execWait(ctx context.Context, scope callerScope, inv durab
 			if !ok {
 				return fmt.Errorf("orchestrate: subagent %q not found", id)
 			}
-			if rec.Running && rec.ActiveTaskID != 0 {
-				t, err := tx.GetTask(rec.ActiveTaskID)
-				if err != nil {
-					return err
-				}
-				if t.Status.Terminal() {
-					item := targetResultFromTask(rec, rec.ActiveTurn, t)
-					targets = append(targets, WaitTarget{
-						AgentID:        id,
-						Turn:           rec.ActiveTurn,
-						DriverTaskID:   rec.ActiveTaskID,
-						AlreadySettled: true,
-						Status:         item.Status,
-						Summary:        item.Summary,
-						Error:          item.Error,
-					})
-					settled++
-				} else {
-					targets = append(targets, WaitTarget{
-						AgentID:      id,
-						Turn:         rec.ActiveTurn,
-						DriverTaskID: rec.ActiveTaskID,
-					})
-					pendingDeps = append(pendingDeps, rec.ActiveTaskID)
-				}
-			} else {
-				status := rec.LastStatus
-				if status == "" && rec.Cancelled {
-					status = "canceled"
+			if rec.ParentID != callerID {
+				return fmt.Errorf("orchestrate: subagent %q is not a direct child of caller", id)
+			}
+			if rec.Running && rec.ActiveKey != "" {
+				targets = append(targets, WaitTarget{
+					AgentID:      id,
+					Turn:         rec.ActiveTurn,
+					TurnKey:      rec.ActiveKey,
+					GenerationID: rec.ActiveTaskID,
+				})
+				continue
+			}
+			// Check if a submission exists even if rec.Running was already flipped.
+			if sub, subErr := tx.LatestSubmission(id); subErr == nil && !sub.Status.Terminal() {
+				turn := parseSubagentTurnNumber(sub.TurnKey)
+				if turn <= 0 {
+					turn = rec.ActiveTurn
 				}
 				targets = append(targets, WaitTarget{
-					AgentID:        id,
-					Turn:           rec.LastTurn,
-					AlreadySettled: true,
-					Status:         status,
-					Summary:        rec.LastSummary,
-					Error:          rec.LastError,
+					AgentID:      id,
+					Turn:         turn,
+					TurnKey:      sub.TurnKey,
+					GenerationID: sub.GenerationID,
 				})
-				settled++
+				continue
 			}
+			status := rec.LastStatus
+			if status == "" && rec.Cancelled {
+				status = "canceled"
+			}
+			targets = append(targets, WaitTarget{
+				AgentID:        id,
+				Turn:           rec.LastTurn,
+				AlreadySettled: true,
+				Status:         status,
+				Summary:        rec.LastSummary,
+				Error:          rec.LastError,
+			})
 		}
 		return nil
 	}); err != nil {
@@ -887,7 +893,7 @@ func (m *TreeManager) execWait(ctx context.Context, scope callerScope, inv durab
 
 	m.recordTrace(trace.Event{
 		Kind:          "subagent_wait",
-		TraceID:       m.traceIDForHost(host, agent.IdentityFromContext(ctx).TraceID),
+		TraceID:       m.traceIDForSession(root, agent.IdentityFromContext(ctx).TraceID),
 		AgentID:       strings.Join(ids, ","),
 		ParentAgentID: parentLabelFor(callerID),
 		Phase:         policy,
@@ -895,16 +901,10 @@ func (m *TreeManager) execWait(ctx context.Context, scope callerScope, inv durab
 		Engine:        string(EngineDurable),
 	})
 
-	// If already satisfied without blocking, return immediately.
-	if isWaitSatisfied(policy, settled, len(targets)) {
-		return m.buildWaitOutput(ctx, host, policy, targets)
-	}
-
-	cp := waitParkCheckpoint{
+	return m.evaluateOrParkWait(ctx, root, inv.TaskID, waitParkCheckpoint{
 		Policy:  policy,
 		Targets: targets,
-	}
-	return m.parkForTargets(ctx, host, callerID, callerDepth, inv.TaskID, cp, pendingDeps)
+	})
 }
 
 func isWaitSatisfied(policy string, settled, total int) bool {
@@ -914,95 +914,133 @@ func isWaitSatisfied(policy string, settled, total int) bool {
 	return settled == total
 }
 
-func durableWaitPolicy(policy string) durable.WaitPolicy {
-	if policy == "any" {
-		return durable.WaitAny
-	}
-	return durable.WaitAllSettled
-}
-
-func (m *TreeManager) resumeSingleTargetWake(ctx context.Context, host *durablesession.SubagentHost, inv durabletool.ToolInvocation, label string) (durabletool.ToolExecution, error) {
-	var cp waitParkCheckpoint
-	if err := json.Unmarshal(inv.Checkpoint, &cp); err != nil {
-		return durabletool.ToolExecution{}, fmt.Errorf("orchestrate: decode %s checkpoint: %w", label, err)
-	}
-	if len(cp.Targets) != 1 {
-		return durabletool.ToolExecution{}, fmt.Errorf("orchestrate: invalid %s checkpoint targets", label)
-	}
-	item, err := m.readSingleTargetResult(ctx, host, cp.Targets[0])
-	if err != nil {
-		return durabletool.ToolExecution{}, err
-	}
-	return jsonToolResult(item)
-}
-
-func (m *TreeManager) parkForTargets(ctx context.Context, host *durablesession.SubagentHost, callerID string, callerDepth int, toolTaskID durable.TaskID, cp waitParkCheckpoint, pendingDeps []durable.TaskID) (durabletool.ToolExecution, error) {
-	if callerDepth == 0 {
-		rawCP, err := json.Marshal(cp)
-		if err != nil {
-			return durabletool.ToolExecution{}, err
-		}
-		return durabletool.ToolExecution{
-			Park: &durabletool.ToolPark{
-				Checkpoint: rawCP,
-				On:         pendingDeps,
-				Policy:     durableWaitPolicy(cp.Policy),
-			},
-		}, nil
-	}
-	// Nested subagent (depth >= 1): register PendingWaiter in root DB and park on a local signal.
-	return m.parkNestedWaiter(ctx, host, callerID, toolTaskID, cp)
-}
-
-func (m *TreeManager) parkForSingleTarget(ctx context.Context, host *durablesession.SubagentHost, scope callerScope, inv durabletool.ToolInvocation, target WaitTarget) (durabletool.ToolExecution, error) {
-	callerID, callerDepth, _, _ := m.resolveCaller(scope)
-	// Fast path: if the driver task is already terminal, return directly.
-	if t, err := host.GetDriverTask(ctx, target.DriverTaskID); err == nil && t.Status.Terminal() {
-		item, err := m.readSingleTargetResult(ctx, host, target)
-		if err != nil {
-			return durabletool.ToolExecution{}, err
-		}
-		return jsonToolResult(item)
-	}
-	cp := waitParkCheckpoint{
-		Policy:  "all_settled",
-		Targets: []WaitTarget{target},
-	}
-	return m.parkForTargets(ctx, host, callerID, callerDepth, inv.TaskID, cp, []durable.TaskID{target.DriverTaskID})
-}
-
-func (m *TreeManager) parkNestedWaiter(ctx context.Context, host *durablesession.SubagentHost, callerID string, toolTaskID durable.TaskID, cp waitParkCheckpoint) (durabletool.ToolExecution, error) {
-	sigKey := fmt.Sprintf("wait:%s:%d", callerID, toolTaskID)
-	waiterKey := fmt.Sprintf("%s:%d:%s", callerID, toolTaskID, sigKey)
-	cp.SignalKey = sigKey
-
-	if err := host.Transaction(ctx, func(tx durablesession.SubagentTx) error {
+func (m *TreeManager) evaluateOrParkWait(ctx context.Context, root *durablesession.Session, toolTaskID durable.TaskID, cp waitParkCheckpoint) (durabletool.ToolExecution, error) {
+	var (
+		settled        int
+		items          []subagentOutcomeItem
+		pendingSignals []string
+	)
+	if err := root.Transaction(ctx, func(tx *durable.Tx) error {
 		state, err := readTreeStateTx(tx)
 		if err != nil {
 			return err
 		}
-		parentRec, ok := state.Agents[callerID]
-		if !ok {
-			return fmt.Errorf("orchestrate: caller subagent %q not found", callerID)
-		}
-		if _, exists := state.PendingWaiters[waiterKey]; !exists {
-			state.PendingWaiters[waiterKey] = PendingWaiter{
-				Key:              waiterKey,
-				ParentAgentID:    callerID,
-				ParentDBPath:     parentRec.DBPath,
-				ParentToolTaskID: toolTaskID,
-				SignalKey:        sigKey,
-				Policy:           cp.Policy,
-				Targets:          cp.Targets,
+		settled = 0
+		items = make([]subagentOutcomeItem, 0, len(cp.Targets))
+		pendingSignals = nil
+		for _, target := range cp.Targets {
+			item, isTerminal, err := resolveWaitTargetTx(tx, state, target, m.config().MaxOutputBytes)
+			if err != nil {
+				return err
 			}
-			return writeTreeStateTx(tx, state)
+			items = append(items, item)
+			if isTerminal {
+				settled++
+				continue
+			}
+			sigKey := subagentSignalKey(toolTaskID, target.AgentID, target.TurnKey)
+			if target.TurnKey != "" {
+				sub, subErr := tx.SubscribeSubmission(target.AgentID, target.TurnKey, toolTaskID, sigKey)
+				if subErr != nil {
+					return subErr
+				}
+				if sub.Status.Terminal() {
+					// Settled concurrently; re-resolve cleanly.
+					item, _, err = resolveWaitTargetTx(tx, state, target, m.config().MaxOutputBytes)
+					if err != nil {
+						return err
+					}
+					items[len(items)-1] = item
+					settled++
+					continue
+				}
+			}
+			pendingSignals = append(pendingSignals, sigKey)
 		}
 		return nil
 	}); err != nil {
 		return durabletool.ToolExecution{}, err
 	}
 
+	if isWaitSatisfied(cp.Policy, settled, len(cp.Targets)) || len(pendingSignals) == 0 {
+		var (
+			results    []subagentOutcomeItem
+			pendingIDs []string
+		)
+		if cp.Policy == "any" {
+			for _, it := range items {
+				if isTerminalOutcomeStatus(it.Status) {
+					results = append(results, it)
+				} else {
+					pendingIDs = append(pendingIDs, it.SubagentID)
+				}
+			}
+		} else {
+			results = items
+		}
+		if results == nil {
+			results = []subagentOutcomeItem{}
+		}
+		return jsonToolResult(struct {
+			Policy     string                `json:"policy"`
+			Results    []subagentOutcomeItem `json:"results"`
+			PendingIDs []string              `json:"pending_ids,omitempty"`
+		}{
+			Policy:     cp.Policy,
+			Results:    results,
+			PendingIDs: pendingIDs,
+		})
+	}
+
 	rawCP, err := json.Marshal(cp)
+	if err != nil {
+		return durabletool.ToolExecution{}, err
+	}
+	return durabletool.ToolExecution{
+		Park: &durabletool.ToolPark{
+			Checkpoint: rawCP,
+			Signals:    pendingSignals,
+		},
+	}, nil
+}
+
+func (m *TreeManager) parkOrReturnSingleTarget(ctx context.Context, root *durablesession.Session, toolTaskID durable.TaskID, target WaitTarget) (durabletool.ToolExecution, error) {
+	var (
+		item       subagentOutcomeItem
+		isTerminal bool
+		sigKey     = subagentSignalKey(toolTaskID, target.AgentID, target.TurnKey)
+	)
+	if err := root.Transaction(ctx, func(tx *durable.Tx) error {
+		state, err := readTreeStateTx(tx)
+		if err != nil {
+			return err
+		}
+		item, isTerminal, err = resolveWaitTargetTx(tx, state, target, m.config().MaxOutputBytes)
+		if err != nil {
+			return err
+		}
+		if !isTerminal && target.TurnKey != "" {
+			sub, subErr := tx.SubscribeSubmission(target.AgentID, target.TurnKey, toolTaskID, sigKey)
+			if subErr != nil {
+				return subErr
+			}
+			if sub.Status.Terminal() {
+				item, isTerminal, err = resolveWaitTargetTx(tx, state, target, m.config().MaxOutputBytes)
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return durabletool.ToolExecution{}, err
+	}
+
+	if isTerminal {
+		return jsonToolResult(item)
+	}
+	rawCP, err := json.Marshal(waitParkCheckpoint{
+		Policy:  "all_settled",
+		Targets: []WaitTarget{target},
+	})
 	if err != nil {
 		return durabletool.ToolExecution{}, err
 	}
@@ -1014,152 +1052,83 @@ func (m *TreeManager) parkNestedWaiter(ctx context.Context, host *durablesession
 	}, nil
 }
 
-func (m *TreeManager) readSingleTargetResult(ctx context.Context, host *durablesession.SubagentHost, target WaitTarget) (subagentOutcomeItem, error) {
-	var item subagentOutcomeItem
-	err := host.Transaction(ctx, func(tx durablesession.SubagentTx) error {
-		state, err := readTreeStateTx(tx)
-		if err != nil {
-			return err
-		}
-		_, items, err := collectWaitTargetsTx(tx, state, []WaitTarget{target}, "all_settled")
-		if err != nil {
-			return err
-		}
-		if len(items) == 0 {
-			return fmt.Errorf("orchestrate: no result for subagent %q turn %d", target.AgentID, target.Turn)
-		}
-		item = items[0]
-		return nil
-	})
-	return item, err
+func (m *TreeManager) resumeSingleTargetWake(ctx context.Context, root *durablesession.Session, inv durabletool.ToolInvocation, label string) (durabletool.ToolExecution, error) {
+	var cp waitParkCheckpoint
+	if err := json.Unmarshal(inv.Checkpoint, &cp); err != nil {
+		return durabletool.ToolExecution{}, fmt.Errorf("orchestrate: decode %s checkpoint: %w", label, err)
+	}
+	if len(cp.Targets) != 1 {
+		return durabletool.ToolExecution{}, fmt.Errorf("orchestrate: invalid %s checkpoint targets", label)
+	}
+	return m.parkOrReturnSingleTarget(ctx, root, inv.TaskID, cp.Targets[0])
 }
 
-func (m *TreeManager) buildWaitOutput(ctx context.Context, host *durablesession.SubagentHost, policy string, targets []WaitTarget) (durabletool.ToolExecution, error) {
-	var (
-		results    []subagentOutcomeItem
-		pendingIDs []string
-	)
-	if err := host.Transaction(ctx, func(tx durablesession.SubagentTx) error {
-		state, err := readTreeStateTx(tx)
-		if err != nil {
-			return err
-		}
-		_, items, err := collectWaitTargetsTx(tx, state, targets, policy)
-		if err != nil {
-			return err
-		}
-		if policy == "any" {
-			for _, it := range items {
-				if isTerminalOutcomeStatus(it.Status) {
-					results = append(results, it)
-				} else {
-					pendingIDs = append(pendingIDs, it.SubagentID)
+func resolveWaitTargetTx(tx *durable.Tx, state SubagentTreeState, target WaitTarget, maxOutputBytes int) (subagentOutcomeItem, bool, error) {
+	if target.AlreadySettled {
+		return subagentOutcomeItem{
+			SubagentID: target.AgentID,
+			TaskID:     target.GenerationID,
+			Turn:       target.Turn,
+			Status:     target.Status,
+			Summary:    target.Summary,
+			Error:      target.Error,
+		}, true, nil
+	}
+	rec := state.Agents[target.AgentID]
+	if target.TurnKey != "" {
+		sub, err := tx.SubmissionByKey(target.AgentID, target.TurnKey)
+		if err == nil {
+			if sub.Status.Terminal() {
+				summary, sumErr := durablesession.SubmissionSummaryTx(tx, sub)
+				if sumErr != nil {
+					return subagentOutcomeItem{}, false, sumErr
 				}
+				return subagentOutcomeItem{
+					SubagentID: target.AgentID,
+					TaskID:     sub.GenerationID,
+					Turn:       target.Turn,
+					Status:     string(sub.Status),
+					Summary:    truncateSummary(summary, maxOutputBytes),
+					Error:      sub.Error,
+				}, true, nil
 			}
-		} else {
-			results = items
-		}
-		return nil
-	}); err != nil {
-		return durabletool.ToolExecution{}, err
-	}
-	out := struct {
-		Policy     string                `json:"policy"`
-		Results    []subagentOutcomeItem `json:"results"`
-		PendingIDs []string              `json:"pending_ids,omitempty"`
-	}{
-		Policy:     policy,
-		Results:    results,
-		PendingIDs: pendingIDs,
-	}
-	if out.Results == nil {
-		out.Results = []subagentOutcomeItem{}
-	}
-	return jsonToolResult(out)
-}
-
-func collectWaitTargetsTx(tx durablesession.SubagentTx, state SubagentTreeState, targets []WaitTarget, _ string) (settled int, items []subagentOutcomeItem, err error) {
-	items = make([]subagentOutcomeItem, 0, len(targets))
-	for _, target := range targets {
-		if target.AlreadySettled {
-			settled++
-			items = append(items, subagentOutcomeItem{
+			// Check if the record was already marked canceled synchronously by cancel_subagent.
+			if rec.Cancelled && !rec.Running {
+				return subagentOutcomeItem{
+					SubagentID: target.AgentID,
+					TaskID:     sub.GenerationID,
+					Turn:       target.Turn,
+					Status:     "canceled",
+					Error:      rec.LastError,
+				}, true, nil
+			}
+			return subagentOutcomeItem{
 				SubagentID: target.AgentID,
-				TaskID:     target.DriverTaskID,
+				TaskID:     sub.GenerationID,
 				Turn:       target.Turn,
-				Status:     target.Status,
-				Summary:    target.Summary,
-				Error:      target.Error,
-			})
-			continue
+				Status:     "running",
+			}, false, nil
 		}
-		rec := state.Agents[target.AgentID]
-		if target.DriverTaskID != 0 {
-			t, err := tx.GetTask(target.DriverTaskID)
-			if err != nil {
-				return 0, nil, err
-			}
-			item := targetResultFromTask(rec, target.Turn, t)
-			if isTerminalOutcomeStatus(item.Status) {
-				settled++
-			}
-			items = append(items, item)
-			continue
+		if !errors.Is(err, durable.ErrNotFound) {
+			return subagentOutcomeItem{}, false, err
 		}
-		status := rec.LastStatus
-		if status == "" {
+	}
+	status := rec.LastStatus
+	if status == "" {
+		if rec.Cancelled {
+			status = "canceled"
+		} else {
 			status = "running"
 		}
-		if isTerminalOutcomeStatus(status) {
-			settled++
-		}
-		items = append(items, subagentOutcomeItem{
-			SubagentID: target.AgentID,
-			Turn:       target.Turn,
-			Status:     status,
-			Summary:    rec.LastSummary,
-			Error:      rec.LastError,
-		})
 	}
-	return settled, items, nil
-}
-
-func targetResultFromTask(rec SubagentRecord, turn int, task durable.Task) subagentOutcomeItem {
-	item := subagentOutcomeItem{
-		SubagentID: rec.ID,
-		TaskID:     task.ID,
-		Turn:       turn,
-		Status:     "running",
-	}
-	if !task.Status.Terminal() {
-		return item
-	}
-	if len(task.Result) > 0 && string(task.Result) != "null" {
-		var res driverTaskResult
-		if err := json.Unmarshal(task.Result, &res); err == nil && res.Status != "" {
-			item.Status = res.Status
-			item.Summary = res.Summary
-			item.Error = res.Error
-			if res.AgentID != "" {
-				item.SubagentID = res.AgentID
-			}
-			return item
-		}
-	}
-	switch task.Status {
-	case durable.Completed:
-		item.Status = "completed"
-	case durable.Canceled:
-		item.Status = "canceled"
-		item.Error = task.Error
-	default:
-		item.Status = "failed"
-		item.Error = task.Error
-	}
-	if rec.LastTurn == turn && rec.LastSummary != "" {
-		item.Summary = rec.LastSummary
-	}
-	return item
+	return subagentOutcomeItem{
+		SubagentID: target.AgentID,
+		TaskID:     target.GenerationID,
+		Turn:       target.Turn,
+		Status:     status,
+		Summary:    rec.LastSummary,
+		Error:      rec.LastError,
+	}, isTerminalOutcomeStatus(status), nil
 }
 
 func (m *TreeManager) inspectTool(scope callerScope) durabletool.DurableTool {
@@ -1192,7 +1161,7 @@ func (m *TreeManager) inspectTool(scope callerScope) durabletool.DurableTool {
 					return durabletool.ToolExecution{}, fmt.Errorf("orchestrate: decode inspect_subagent args: %w", err)
 				}
 			}
-			agents, err := m.inspectHost(ctx, m.hostForScope(ctx, scope), strings.TrimSpace(args.ID))
+			agents, err := m.inspectSession(ctx, m.sessionForScope(scope), strings.TrimSpace(args.ID))
 			if err != nil {
 				return durabletool.ToolExecution{}, err
 			}
@@ -1239,7 +1208,7 @@ func (m *TreeManager) cancelTool(scope callerScope) durabletool.DurableTool {
 			if strings.TrimSpace(args.ID) == "" {
 				return durabletool.ToolExecution{}, errors.New("orchestrate: cancel_subagent requires id")
 			}
-			ids, err := m.cancelSubtreeOnHost(ctx, m.hostForScope(ctx, scope), scope.agentID, strings.TrimSpace(args.ID), "canceled by cancel_subagent")
+			ids, err := m.cancelSubtreeOnSession(ctx, m.sessionForScope(scope), scope.agentID, strings.TrimSpace(args.ID), "canceled by cancel_subagent")
 			if err != nil {
 				return durabletool.ToolExecution{}, err
 			}

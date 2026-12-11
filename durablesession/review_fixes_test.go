@@ -159,26 +159,15 @@ func TestPromptWithKeyPreservesParkedPinOnDedupAndBusy(t *testing.T) {
 }
 
 // TestForegroundWaitObservesBackgroundSchedulerExit verifies P1-Tree-7:
-// When a foreground generation waits on a local background task and the background
-// scheduler exits with an error, Prompt must return that error immediately rather than hanging.
+// When a foreground generation waits on a subscribed child submission and the
+// background scheduler exits with an error, Prompt must return that error immediately rather than hanging.
 func TestForegroundWaitObservesBackgroundSchedulerExit(t *testing.T) {
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "bg-exit.sqlite")
 
 	bgErr := errors.New("synthetic background scheduler crash")
-	bgTaskDef := durable.TaskDefinition{
-		Kind:         SubagentDriverTaskKind,
-		Version:      1,
-		InitialPhase: "run",
-		Phases: map[string]durable.PhaseFunc{
-			"run": func(ctx context.Context, task *durable.TaskContext) error {
-				<-ctx.Done()
-				return ctx.Err()
-			},
-		},
-	}
 
-	var host *SubagentHost
+	var root *Session
 	spawnWaitTool := durabletool.ToolRegistration{
 		Definition: agent.ToolSpec{
 			Name:       "spawn_subagent",
@@ -187,25 +176,26 @@ func TestForegroundWaitObservesBackgroundSchedulerExit(t *testing.T) {
 		Replay:  durable.ReplaySafe,
 		Version: "1/test_spawn",
 		Run: func(ctx context.Context, inv durabletool.ToolInvocation) (durabletool.ToolExecution, error) {
-			var bgID durable.TaskID
-			err := host.Transaction(ctx, func(tx SubagentTx) error {
-				var subErr error
-				bgID, subErr = tx.SubmitDriver(durable.Submission{
-					Key:        "bg-driver-1",
-					Kind:       SubagentDriverTaskKind,
-					Version:    1,
-					Background: true,
+			sigKey := "sub:child-1:turn-1"
+			err := root.Transaction(ctx, func(tx *durable.Tx) error {
+				_, subErr := root.SubmitChildTurnTx(tx, ChildTurnRequest{
+					ConversationID: "child-1",
+					OwnerTaskID:    inv.TaskID,
+					TurnKey:        "turn-1",
+					Prompt:         "work",
+					NotifyTaskID:   inv.TaskID,
+					NotifyKey:      sigKey,
 				})
 				return subErr
 			})
 			if err != nil {
 				return durabletool.ToolExecution{}, err
 			}
+			root.EnsureBackgroundScheduler()
 			return durabletool.ToolExecution{
 				Park: &durabletool.ToolPark{
 					Checkpoint: json.RawMessage(`{}`),
-					On:         []durable.TaskID{bgID},
-					Policy:     durable.WaitAllSettled,
+					Signals:    []string{sigKey},
 				},
 			}, nil
 		},
@@ -221,13 +211,23 @@ func TestForegroundWaitObservesBackgroundSchedulerExit(t *testing.T) {
 	s, err := OpenWithOptions(ctx, dbPath, sdk.Config{
 		Provider: prov, Model: "m", Tools: []agent.Tool{spawnWaitTool},
 	}, Options{
-		Tasks: []durable.TaskDefinition{bgTaskDef},
+		ChildResolver: func(_ context.Context, _ *Session, _ string) (ChildSpec, error) {
+			return ChildSpec{
+				Config: sdk.Config{
+					Provider: rfProvider{fn: func(ctx context.Context, _ agent.Request) (agent.Reply, error) {
+						<-ctx.Done()
+						return agent.Reply{}, ctx.Err()
+					}},
+					Model: "m",
+				},
+			}, nil
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	host = s.SubagentHost()
+	root = s
 
 	// Inject a failing background scheduler that exits quickly with bgErr.
 	s.mu.Lock()
@@ -240,7 +240,7 @@ func TestForegroundWaitObservesBackgroundSchedulerExit(t *testing.T) {
 	pCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	start := time.Now()
-	err = s.Prompt(pCtx, "wait on background driver")
+	err = s.Prompt(pCtx, "wait on background child")
 	if !errors.Is(err, bgErr) {
 		t.Fatalf("expected foreground wait to surface background error %v, got %v (elapsed=%v)", bgErr, err, time.Since(start))
 	}

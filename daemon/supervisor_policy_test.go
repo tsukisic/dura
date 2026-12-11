@@ -2,7 +2,6 @@ package daemon
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -13,9 +12,7 @@ import (
 
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/codingtools"
-	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/internal/policy"
-	"github.com/tsukisic/dura/orchestrate"
 )
 
 type stubProvider struct{}
@@ -234,87 +231,4 @@ func TestCommitModeSwitchTaintsAndClosesSessionWhenRollbackFails(t *testing.T) {
 	if _, err := sess.PreparePolicySwitch(ctx, policy.PolicyPatch{NetworkAccess: &netOn}); !errors.Is(err, ErrExecutionCatalogInconsistent) {
 		t.Fatalf("PreparePolicySwitch on tainted session = %v, want ErrExecutionCatalogInconsistent", err)
 	}
-}
-
-type fakeJournalOwner struct {
-	insp     durable.RawInspection
-	inspErr  error
-	closeErr error
-	closeCnt int
-}
-
-func (f *fakeJournalOwner) InspectRaw(context.Context) (durable.RawInspection, error) {
-	return f.insp, f.inspErr
-}
-
-func (f *fakeJournalOwner) Close() error {
-	f.closeCnt++
-	return f.closeErr
-}
-
-func TestUnfreezeRunJournalsReportsOwnershipCloseError(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	ctx := t.Context()
-
-	t.Run("close_error_after_successful_unfreeze", func(t *testing.T) {
-		childJDir := filepath.Join(t.TempDir(), "child-j")
-		if err := os.MkdirAll(childJDir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		frozenFile := filepath.Join(childJDir, "frozen")
-		if err := os.WriteFile(frozenFile, []byte("frozen"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		treeBytes, err := json.Marshal(orchestrate.SubagentTreeState{
-			Agents: map[string]orchestrate.SubagentRecord{
-				"w1": {ID: "w1", Mode: "worker", JournalDir: childJDir},
-			},
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		closeBoom := errors.New("simulated owner unlock failure")
-		owner := &fakeJournalOwner{
-			insp: durable.RawInspection{
-				Documents: map[string]durable.Document{
-					orchestrate.SubagentsDocument.Key: {Key: orchestrate.SubagentsDocument.Key, Value: treeBytes},
-				},
-			},
-			closeErr: closeBoom,
-		}
-		var unfrozen []string
-		err = unfreezeRunJournalsWithAcquire(ctx, SupervisedRun{
-			SessionID: "s-close-err",
-			SessionDB: filepath.Join(t.TempDir(), "s.sqlite"),
-			Reason:    "child_journal_frozen",
-		}, &unfrozen, func(string) (journalInspectOwner, error) {
-			return owner, nil
-		})
-		if !errors.Is(err, closeBoom) {
-			t.Fatalf("expected ownership close error propagated, got %v", err)
-		}
-		if owner.closeCnt != 1 {
-			t.Fatalf("owner.Close called %d times, want 1", owner.closeCnt)
-		}
-		if len(unfrozen) != 1 || unfrozen[0] != childJDir {
-			t.Fatalf("expected child journal unfrozen before close error, got %v", unfrozen)
-		}
-	})
-
-	t.Run("close_error_joined_with_inspect_error", func(t *testing.T) {
-		inspBoom := errors.New("simulated inspect failure")
-		closeBoom := errors.New("simulated owner unlock failure")
-		owner := &fakeJournalOwner{inspErr: inspBoom, closeErr: closeBoom}
-		var unfrozen []string
-		err := unfreezeRunJournalsWithAcquire(ctx, SupervisedRun{
-			SessionID: "s-both-err",
-			SessionDB: filepath.Join(t.TempDir(), "s.sqlite"),
-			Reason:    "child_journal_frozen",
-		}, &unfrozen, func(string) (journalInspectOwner, error) {
-			return owner, nil
-		})
-		if !errors.Is(err, inspBoom) || !errors.Is(err, closeBoom) {
-			t.Fatalf("expected both inspect and close errors joined, got %v", err)
-		}
-	})
 }

@@ -19,13 +19,24 @@ import (
 )
 
 type Session struct {
-	rt                *durable.Runtime
-	path              string
-	cwd               string
-	hasSubagentDriver bool
-	autoCompaction    sdk.AutoCompactionConfig
-	controls          *sdk.Controls
-	testHook          func(event string) error
+	rt              *durable.Runtime
+	path            string
+	cwd             string
+	convID          string
+	root            *Session
+	maxTurns        int
+	childCloser     func() error
+	childResolver   ChildResolver
+	slotAcquire     func(context.Context) (func(), error)
+	onChildSettleTx func(*durable.Tx, durable.TurnSubmission, string) error
+	onChildSettled  func(durable.TurnSubmission, string)
+	autoCompaction  sdk.AutoCompactionConfig
+	controls        *sdk.Controls
+	testHook        func(event string) error
+
+	childrenMu  sync.Mutex
+	children    map[string]*Session
+	childInitMu map[string]*sync.Mutex
 
 	mu                  sync.Mutex
 	hooks               HookMiddleware
@@ -40,7 +51,6 @@ type Session struct {
 	bg                  *backgroundRunner
 	runBackground       func(context.Context) error
 	detachSummaryRetry  func()
-	subagentHost        *SubagentHost
 	subagentHooks       []*subagentHookEntry
 	model               string
 	baseModel           string
@@ -116,6 +126,10 @@ func openSession(ctx context.Context, path string, config sdk.Config, opts Optio
 		path: path, cwd: config.CWD, provider: config.Provider, model: config.Model, baseModel: config.Model,
 		system: config.System, autoCompaction: config.AutoCompaction, controls: controls,
 		hooks: opts.Hooks, traceRec: opts.Trace, testHook: opts.TestHook,
+		childResolver:   opts.ChildResolver,
+		slotAcquire:     opts.SlotAcquire,
+		onChildSettleTx: opts.OnChildSettleTx,
+		onChildSettled:  opts.OnChildSettled,
 	}
 	s.live.init(ctx, opts.ProgressFlushInterval)
 	if _, err := s.SetTools(config.Tools); err != nil {
@@ -129,13 +143,15 @@ func openSession(ctx context.Context, path string, config sdk.Config, opts Optio
 	err = rt.Register(durable.TaskDefinition{
 		Kind: generationKind, Version: schemaVersion, InitialPhase: phasePrepare,
 		Phases: map[string]durable.PhaseFunc{
-			phasePrepare: s.prepare, phaseModel: s.generate, phaseAdvance: s.advance,
-			phaseCompaction: s.afterModelCompaction,
-			phaseToolTasks:  s.finishToolTasks,
-			phaseDeferred:   s.pollDeferred,
-			phaseRetry:      s.retryModelPhase,
+			phasePrepare:    s.routePhase((*Session).prepare),
+			phaseModel:      s.routePhase((*Session).generate),
+			phaseAdvance:    s.routePhase((*Session).advance),
+			phaseCompaction: s.routePhase((*Session).afterModelCompaction),
+			phaseToolTasks:  s.routePhase((*Session).finishToolTasks),
+			phaseDeferred:   s.routePhase((*Session).pollDeferred),
+			phaseRetry:      s.routePhase((*Session).retryModelPhase),
 		},
-		Abort:   s.abortGeneration,
+		Abort:   s.routePhase((*Session).abortGeneration),
 		OnFault: s.onGenerationFault,
 	})
 	if err == nil {
@@ -151,27 +167,6 @@ func openSession(ctx context.Context, path string, config sdk.Config, opts Optio
 		if def.Kind == generationKind || def.Kind == toolTaskKind || def.Kind == compactionKind {
 			err = fmt.Errorf("task kind %q is reserved for the session", def.Kind)
 			break
-		}
-		if def.Kind == SubagentDriverTaskKind {
-			s.hasSubagentDriver = true
-			host := s.SubagentHost()
-			wrapped := def
-			if len(def.Phases) > 0 {
-				wrapped.Phases = make(map[string]durable.PhaseFunc, len(def.Phases))
-				for name, fn := range def.Phases {
-					phaseFn := fn
-					wrapped.Phases[name] = func(ctx context.Context, task *durable.TaskContext) error {
-						return phaseFn(withSubagentHost(ctx, host), task)
-					}
-				}
-			}
-			if def.Abort != nil {
-				abortFn := def.Abort
-				wrapped.Abort = func(ctx context.Context, task *durable.TaskContext) error {
-					return abortFn(withSubagentHost(ctx, host), task)
-				}
-			}
-			def = wrapped
 		}
 		err = rt.Register(def)
 	}
@@ -270,6 +265,9 @@ func (s *Session) closeSession(retainOwner bool) (*durable.OwnerHandle, error) {
 			if bg.err != nil && !errors.Is(bg.err, context.Canceled) && !errors.Is(bg.err, durable.ErrClosed) {
 				s.closeErr = errors.Join(s.closeErr, bg.err)
 			}
+		}
+		if childErr := s.CloseAllChildren(); childErr != nil {
+			s.closeErr = errors.Join(s.closeErr, childErr)
 		}
 		for _, fn := range closeHooks {
 			fn()
@@ -493,6 +491,9 @@ func (s *Session) abortParked(id durable.TaskID) {
 		if err := cancelRound(tx, task); err != nil {
 			return err
 		}
+		if _, err := tx.CancelForegroundSubtree(s.conversationID(), context.Canceled.Error()); err != nil {
+			return err
+		}
 		return tx.Cancel(id, context.Canceled.Error())
 	})
 	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, durable.ErrClosed) {
@@ -688,7 +689,7 @@ func (s *Session) identityContext(ctx context.Context) context.Context {
 		id.TraceID = s.TraceID()
 	}
 	if id.AgentID == "" {
-		id.AgentID = "root"
+		id.AgentID = s.conversationID()
 	}
 	id.ToolCallID = ""
 	id.IntentID = ""
@@ -1026,6 +1027,9 @@ func (s *Session) markAborted(ctx context.Context, id durable.TaskID) error {
 		state.Steer = pruneAbortedQueue(state.Steer)
 		state.FollowUp = pruneAbortedQueue(state.FollowUp)
 		if err := tx.PutDocument(stateDocument, state); err != nil {
+			return err
+		}
+		if _, err := tx.CancelForegroundSubtree(s.conversationID(), context.Canceled.Error()); err != nil {
 			return err
 		}
 		if task.Kind == compactionKind || task.Phase == phaseDeferred || task.Phase == phaseRetry {
