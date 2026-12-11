@@ -3,9 +3,36 @@
 package filejournal
 
 import (
+	"errors"
 	"fmt"
 	"os"
 )
+
+func openFileNoFollow(root *os.Root, path string) (*os.File, error) {
+	lstat, open := os.Lstat, os.Open
+	if root != nil {
+		lstat, open = root.Lstat, root.Open
+	}
+	info, err := lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("filejournal: refusing to read non-regular file %q", path)
+	}
+	file, err := open(path)
+	if err != nil {
+		return nil, err
+	}
+	current, err := file.Stat()
+	if err != nil {
+		return nil, errors.Join(err, file.Close())
+	}
+	if !os.SameFile(info, current) {
+		return nil, errors.Join(fmt.Errorf("filejournal: target %q changed during open", path), file.Close())
+	}
+	return file, nil
+}
 
 func syncDir(dir string) error {
 	// Non-Unix platforms (e.g. Windows) do not support FlushFileBuffers on

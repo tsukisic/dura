@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"time"
 
 	"github.com/tsukisic/dura/agent"
 )
@@ -44,6 +45,23 @@ type SessionStatus struct {
 type SessionProgress struct {
 	Assistant *AssistantProgress
 	Tools     []ToolProgress
+	Retry     *RetryProgress
+	// RunFailure records why the last turn stopped before it could continue.
+	RunFailure *RunFailure
+}
+
+type RetryProgress struct {
+	RequestID string
+	Attempt   int
+	RetryAt   time.Time
+	Error     string
+}
+
+type RunFailure struct {
+	Code        string
+	Category    string
+	Recoverable bool
+	Message     string
 }
 
 type AssistantProgress struct {

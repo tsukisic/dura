@@ -213,7 +213,6 @@ type TaskContext struct {
 
 	mu        sync.Mutex
 	ended     bool
-	inTool    bool
 	committed bool
 }
 
@@ -297,9 +296,6 @@ func (t *TaskContext) Commit(ctx context.Context, change func(*Tx) error) error 
 func (t *TaskContext) check() error {
 	if t.ended || t.committed {
 		return ErrPhaseEnded
-	}
-	if t.inTool {
-		return errors.New("durable: a tool invocation is in progress")
 	}
 	return context.Cause(t.ctx)
 }
@@ -587,10 +583,12 @@ func (tx *Tx) settle(id TaskID, outcome TaskStatus, result []byte, reason string
 		status = Completing
 		held = outcome
 	}
-	_, err = tx.exec(`UPDATE tasks SET status = ?, held_status = ?, phase = '', checkpoint = NULL,
+	_, err = tx.exec(`UPDATE tasks SET status = ?, held_status = ?,
+		phase = CASE WHEN ? THEN phase ELSE '' END,
+		checkpoint = CASE WHEN ? THEN checkpoint ELSE NULL END,
 		park = NULL, wake = NULL, result = ?, error = ?, abort_running = 0,
 		restarts = CASE WHEN ? THEN 0 ELSE restarts END WHERE id = ?`,
-		status, held, result, reason, tx.task != nil && id == tx.task.task.ID, id)
+		status, held, live, live, result, reason, tx.task != nil && id == tx.task.task.ID, id)
 	if err != nil {
 		return err
 	}

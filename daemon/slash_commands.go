@@ -373,7 +373,7 @@ func (h *connSessionHandle) cmdDaemon(ctx context.Context, args string) (string,
 
 		var highlighted []SupervisedRun
 		for _, r := range st.SupervisedRuns {
-			if r.State == RunStateActive || r.State == RunStateNeedsAttention || r.State == RunStateBackoff {
+			if isSupervisedRunLive(r.State) || r.State == RunStateNeedsAttention {
 				highlighted = append(highlighted, r)
 			}
 		}

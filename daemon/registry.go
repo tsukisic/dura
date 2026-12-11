@@ -6,8 +6,10 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -22,6 +24,7 @@ import (
 	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/durablesession"
 	"github.com/tsukisic/dura/internal/policy"
+	"github.com/tsukisic/dura/sdk"
 	"github.com/tsukisic/dura/transcript"
 	"github.com/tsukisic/dura/workspace"
 )
@@ -70,7 +73,6 @@ type SessionRegistry struct {
 	mu       sync.Mutex
 	sessions map[string]*sessionEntry
 	idLocks  map[string]*sync.Mutex
-	turnSeq  atomic.Uint64
 	connSeq  atomic.Uint64
 }
 
@@ -169,50 +171,18 @@ func (r *SessionRegistry) CloseAll() {
 		if cancel != nil {
 			cancel()
 		}
-		if sess != nil {
+		if sess != nil && done != nil {
 			sess.Abort()
 		}
 		if done != nil {
 			<-done
 		}
 		if sess != nil {
-			_ = sess.Close()
+			if err := sess.Close(); err != nil {
+				slog.Warn("daemon: close ACP session", "session_id", e.sessionID, "error", err)
+			}
 		}
 	}
-}
-
-// TryRunBackoffRetryOnOpenSession runs RetryFailedTurn on an already-open idle
-// session in the registry if present. Returns handled=false if the session is
-// not open in the registry (caller should acquire OwnerHandle and open it).
-func (r *SessionRegistry) TryRunBackoffRetryOnOpenSession(ctx context.Context, sessionID, baseTurnKey, nextAttemptKey string) (handled bool, err error) {
-	r.mu.Lock()
-	e, ok := r.sessions[sessionID]
-	r.mu.Unlock()
-	if !ok {
-		return false, nil
-	}
-	e.mu.Lock()
-	if e.closed || e.deleting {
-		e.mu.Unlock()
-		return false, nil
-	}
-	if e.activeDriverConnID != "" {
-		e.mu.Unlock()
-		return true, nil // actively driven by an ACP client right now; skip
-	}
-	e.activeDriverConnID = "$supervisor"
-	sess := e.session
-	e.mu.Unlock()
-
-	defer func() {
-		e.mu.Lock()
-		if e.activeDriverConnID == "$supervisor" {
-			e.activeDriverConnID = ""
-		}
-		e.mu.Unlock()
-	}()
-
-	return true, sess.RetryFailedTurn(ctx, baseTurnKey, nextAttemptKey)
 }
 
 func (r *SessionRegistry) sessionsRootDir() string {
@@ -680,6 +650,7 @@ func (r *SessionRegistry) Close(ctx context.Context, connID, sessionID string) e
 		entry.mu.Unlock()
 		return nil
 	}
+	delete(entry.attachedConns, connID)
 	var cancel context.CancelFunc
 	var sideCancel context.CancelFunc
 	var done chan struct{}
@@ -713,10 +684,6 @@ func (r *SessionRegistry) Close(ctx context.Context, connID, sessionID string) e
 	}
 
 	entry.mu.Lock()
-	delete(entry.attachedConns, connID)
-	if entry.activeDriverConnID == connID {
-		entry.activeDriverConnID = ""
-	}
 	remaining := len(entry.attachedConns)
 	if remaining > 0 || entry.deleting || entry.closed {
 		entry.mu.Unlock()
@@ -762,7 +729,9 @@ func (r *SessionRegistry) Delete(ctx context.Context, connID, sessionID string) 
 	if r.daemon.isOwnedByBackgroundWorker(id) {
 		return fmt.Errorf("%w: session %s", ErrSessionOwnedByWorkers, id)
 	}
-	if run, ok, _ := r.daemon.store.GetSupervisedRun(ctx, id); ok && run.Source == "queue" && (run.State == RunStateActive || run.State == RunStateBackoff) {
+	if run, ok, err := r.daemon.store.GetSupervisedRun(ctx, id); err != nil {
+		return err
+	} else if ok && run.Source == "queue" && isSupervisedRunLive(run.State) {
 		return fmt.Errorf("%w: session %s", ErrSessionOwnedByWorkers, id)
 	}
 
@@ -1125,6 +1094,49 @@ type connSessionHandle struct {
 }
 
 var _ acp.SlashCommandHandler = (*connSessionHandle)(nil)
+var _ acp.TaskResumer = (*connSessionHandle)(nil)
+
+func (h *connSessionHandle) Tasks(ctx context.Context) (acp.SessionTasksResult, error) {
+	if err := h.requireAttached(); err != nil {
+		return acp.SessionTasksResult{}, err
+	}
+	list, err := h.entry.session.Tasks(ctx)
+	if err != nil {
+		return acp.SessionTasksResult{}, err
+	}
+	result := acp.SessionTasksResult{GenerationID: list.GenerationID, Tasks: make([]acp.SessionTaskInfo, 0, len(list.Tasks))}
+	for _, task := range list.Tasks {
+		result.Tasks = append(result.Tasks, acp.SessionTaskInfo(task))
+	}
+	return result, nil
+}
+
+func (h *connSessionHandle) SignalTask(ctx context.Context, taskID int64, key string, value json.RawMessage) (string, error) {
+	if err := h.requireDriverForControl(); err != nil {
+		return "", err
+	}
+	result, err := h.entry.session.SignalTask(ctx, taskID, key, value)
+	return string(result), err
+}
+
+func (h *connSessionHandle) ResumeTurn(ctx context.Context) error {
+	return h.withDriverTurn(ctx, func(turnCtx context.Context) error {
+		daemon := h.registry.daemon
+		run, ok, err := daemon.store.GetSupervisedRun(turnCtx, h.ID())
+		if err != nil {
+			return err
+		}
+		if !ok || (run.State != RunStateParked && run.State != RunStateActive) {
+			return nil
+		}
+		driveCtx := context.WithoutCancel(turnCtx)
+		stopAbort := context.AfterFunc(turnCtx, h.entry.session.Abort)
+		defer stopAbort()
+		resumeErr := h.entry.session.Resume(driveCtx)
+		daemon.handleTurnResult(driveCtx, h.ID(), run.ActiveAttemptKey, resumeErr)
+		return resumeErr
+	})
+}
 
 func (h *connSessionHandle) ID() string                    { return h.entry.sessionID }
 func (h *connSessionHandle) CWD() string                   { return h.entry.cwd }
@@ -1395,12 +1407,28 @@ func (h *connSessionHandle) Prompt(ctx context.Context, msg agent.Message) error
 	})
 	defer stopAbort()
 
-	turnKey := fmt.Sprintf("acp:%s:%d", h.entry.sessionID, h.registry.turnSeq.Add(1))
+	// An unfinished (running or parked) generation still owns the session:
+	// refuse the new prompt from the kernel's own state before touching the run
+	// record, so session/resume_turn and the supervisor keep seeing it.
+	if pending, err := sess.Tasks(turnCtx); err != nil {
+		return err
+	} else if pending.GenerationID != 0 {
+		return fmt.Errorf("%w: session %s has an unfinished turn; signal or resume it first", sdk.ErrBusy, h.entry.sessionID)
+	}
+
+	// Turn keys must stay unique across daemon restarts: a reused key with a
+	// different input is rejected by the kernel as a conflict.
+	turnKey := fmt.Sprintf("acp:%s:%s", h.entry.sessionID, rand.Text())
 	if err := h.registry.daemon.store.MarkTurnActive(context.Background(), h.entry.sessionID, turnKey, turnKey, ephMCP); err != nil {
 		h.registry.daemon.recordPersistError(context.Background(), "acp", "MarkTurnActive", h.entry.sessionID, err, map[string]any{"turnKey": turnKey})
 	}
 
 	promptErr := sess.PromptMessageWithKey(driveCtx, turnKey, msg)
+	if errors.Is(promptErr, sdk.ErrBusy) {
+		// Another generation still owns the session; its own result settles the
+		// run record, so a refused prompt must not mark it failed.
+		return promptErr
+	}
 	h.registry.daemon.handleTurnResult(context.Background(), h.entry.sessionID, turnKey, promptErr)
 	return promptErr
 }

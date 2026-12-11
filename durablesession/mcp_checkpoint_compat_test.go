@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -41,7 +42,8 @@ func mockCompatMCPServer(t *testing.T, replyText string) *httptest.Server {
 	}))
 }
 
-func TestLegacyMCPCheckpointRecoveryAndRebindRejection(t *testing.T) {
+func TestMCPCheckpointRecoveryAndPreIntentRebind(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	ctx := context.Background()
 	srvOld := mockCompatMCPServer(t, "legacy-ok")
 	defer srvOld.Close()
@@ -59,7 +61,11 @@ func TestLegacyMCPCheckpointRecoveryAndRebindRejection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer legacyClient.Close(ctx)
+	defer func() {
+		if err := legacyClient.Close(ctx); err != nil {
+			t.Error(err)
+		}
+	}()
 	if err := legacyClient.Initialize(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -172,7 +178,11 @@ func TestLegacyMCPCheckpointRecoveryAndRebindRejection(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer reopenedClient.Close(ctx)
+		defer func() {
+			if err := reopenedClient.Close(ctx); err != nil {
+				t.Error(err)
+			}
+		}()
 		if err := reopenedClient.Initialize(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -200,7 +210,11 @@ func TestLegacyMCPCheckpointRecoveryAndRebindRejection(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer s2.Close()
+		defer func() {
+			if err := s2.Close(); err != nil {
+				t.Error(err)
+			}
+		}()
 		if err := s2.Resume(ctx); err != nil {
 			t.Fatalf("Resume with legacy client failed: %v", err)
 		}
@@ -209,9 +223,7 @@ func TestLegacyMCPCheckpointRecoveryAndRebindRejection(t *testing.T) {
 		}
 	})
 
-	// Sub-case 2: Rebinding same public tool name "search_knowledge" to a different server or
-	// contract version MUST be deterministically rejected by pin verification!
-	t.Run("rebinding same tool name to another server is rejected by pin", func(t *testing.T) {
+	t.Run("rebinding a tool before its intent changes the implementation", func(t *testing.T) {
 		dbPath := filepath.Join(t.TempDir(), "rebind-reject.sqlite")
 		var mcpResultMsg agent.Message
 		calls := 0
@@ -245,10 +257,19 @@ func TestLegacyMCPCheckpointRecoveryAndRebindRejection(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_ = s1.Prompt(ctx, "run")
-		tasks, _ := s1.ToolTasks(ctx)
-		_, _ = s1.SignalTool(ctx, tasks[0].TaskID, "go", json.RawMessage(`true`))
-		_ = s1.Close()
+		if err := s1.Prompt(ctx, "run"); !errors.Is(err, sdk.ErrSessionParked) {
+			t.Fatalf("prompt = %v", err)
+		}
+		tasks, err := s1.ToolTasks(ctx)
+		if err != nil || len(tasks) != 1 {
+			t.Fatalf("tasks = %+v, %v", tasks, err)
+		}
+		if _, err := s1.SignalTool(ctx, tasks[0].TaskID, "go", json.RawMessage(`true`)); err != nil {
+			t.Fatal(err)
+		}
+		if err := s1.Close(); err != nil {
+			t.Fatal(err)
+		}
 
 		// Reopen with same tool name bound to a DIFFERENT server endpoint (srvOther)!
 		reboundClient, err := mcpclient.New(mcpclient.Config{
@@ -259,7 +280,11 @@ func TestLegacyMCPCheckpointRecoveryAndRebindRejection(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer reboundClient.Close(ctx)
+		defer func() {
+			if err := reboundClient.Close(ctx); err != nil {
+				t.Error(err)
+			}
+		}()
 		if err := reboundClient.Initialize(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -277,12 +302,16 @@ func TestLegacyMCPCheckpointRecoveryAndRebindRejection(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer s2.Close()
+		defer func() {
+			if err := s2.Close(); err != nil {
+				t.Error(err)
+			}
+		}()
 		if err := s2.Resume(ctx); err != nil {
 			t.Fatalf("Resume: %v", err)
 		}
-		if !mcpResultMsg.IsError || len(mcpResultMsg.Content) == 0 || !strings.Contains(mcpResultMsg.Content[0].Text, "unavailable") {
-			t.Fatalf("expected pin rejection error for rebound server, got %+v", mcpResultMsg)
+		if mcpResultMsg.IsError || len(mcpResultMsg.Content) == 0 || mcpResultMsg.Content[0].Text != "other-server" {
+			t.Fatalf("expected the rebound server to answer the gated call, got %+v", mcpResultMsg)
 		}
 	})
 
@@ -294,7 +323,11 @@ func TestLegacyMCPCheckpointRecoveryAndRebindRejection(t *testing.T) {
 			Trusted:         true,
 			ContractVersion: "v1",
 		})
-		defer c1.Close(ctx)
+		defer func() {
+			if err := c1.Close(ctx); err != nil {
+				t.Error(err)
+			}
+		}()
 		_ = c1.Initialize(ctx)
 		t1, _ := c1.Tools(ctx)
 
@@ -304,7 +337,11 @@ func TestLegacyMCPCheckpointRecoveryAndRebindRejection(t *testing.T) {
 			Trusted:         true,
 			ContractVersion: "v1",
 		})
-		defer c2.Close(ctx)
+		defer func() {
+			if err := c2.Close(ctx); err != nil {
+				t.Error(err)
+			}
+		}()
 		_ = c2.Initialize(ctx)
 		t2, _ := c2.Tools(ctx)
 

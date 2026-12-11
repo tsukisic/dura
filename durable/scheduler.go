@@ -269,7 +269,7 @@ func (r *Runtime) reserve(ctx context.Context, last TaskID, scope scheduleScope,
 			}
 			if r.restartLimit > 0 && row.Restarts >= r.restartLimit {
 				worked = true
-				return tx.settle(row.ID, Faulted, nil, "restart_limit")
+				return tx.fault(row, def, "restart_limit")
 			}
 			if blocked != "" || (!background[row.ID] && (foregroundExclusive || (foregroundBusy && !def.Concurrent))) {
 				continue
@@ -287,8 +287,8 @@ func (r *Runtime) reserve(ctx context.Context, last TaskID, scope scheduleScope,
 					}
 					continue
 				}
-				if row.Status == Sleeping {
-					if err := tx.recordSleepingWake(row, wake); err != nil {
+				if row.Status == Sleeping || isGated(row) {
+					if err := tx.recordParkedWake(row, wake); err != nil {
 						return err
 					}
 				}
@@ -376,6 +376,23 @@ func (tx *Tx) resetRunningScope(crashed bool, scope scheduleScope) error {
 }
 
 func (tx *Tx) ready(task storedTask, now time.Time) (bool, *Wake, error) {
+	if isGated(task) {
+		// A gated pending row keeps its park so it can re-evaluate. Dispatch the
+		// real wake when a signal arrived or its deadline expired; otherwise
+		// run it with the WakeGate marker.
+		task.Status = Sleeping
+		if task.park.Policy != "" || len(task.park.Children) > 0 {
+			task.Status = Waiting
+		}
+		ready, wake, err := tx.ready(task, now)
+		if err != nil {
+			return false, nil, err
+		}
+		if ready {
+			return true, wake, nil
+		}
+		return true, &Wake{Reason: WakeGate}, nil
+	}
 	switch task.Status {
 	case Pending, Running:
 		return true, task.Wake, nil
@@ -401,10 +418,21 @@ func (tx *Tx) ready(task storedTask, now time.Time) (bool, *Wake, error) {
 		}
 		return true, &Wake{Reason: WakeTasks, Tasks: terminal}, nil
 	case Sleeping:
-		return tx.sleepingWake(task, now)
+		return tx.parkedWake(task, now)
 	default:
 		return false, nil, fmt.Errorf("durable: unsupported task status %q", task.Status)
 	}
+}
+
+// fault settles a task as Faulted and runs its definition's OnFault hook in
+// the same transaction.
+func (tx *Tx) fault(row storedTask, def TaskDefinition, reason string) error {
+	if def.OnFault != nil {
+		if err := def.OnFault(tx, row.Task, reason); err != nil {
+			return err
+		}
+	}
+	return tx.settle(row.ID, Faulted, nil, reason)
 }
 
 func (tx *Tx) reconcileFailFast(candidates []storedTask) error {
@@ -477,18 +505,17 @@ func (t *TaskContext) invoke(runCtx context.Context) error {
 		err = errors.New("phase returned without committing a transition")
 	}
 	return r.Transaction(runCtx, func(tx *Tx) error {
-		var requested bool
-		if sqlErr := tx.row("SELECT cancel_requested FROM tasks WHERE id = ?", t.task.ID).
-			Scan(&requested); sqlErr != nil {
+		row, sqlErr := scanTask(tx.row("SELECT "+taskColumns+" FROM tasks WHERE id = ?", t.task.ID))
+		if sqlErr != nil {
 			return sqlErr
 		}
-		if requested && !t.aborting {
+		if row.CancelRequested && !t.aborting {
 			// The cancellation owns the next reservation. Preserve the
 			// checkpoint until the children and this invocation have drained.
 			_, err := tx.exec("UPDATE tasks SET status = 'pending' WHERE id = ?", t.task.ID)
 			return err
 		}
-		return tx.settle(t.task.ID, Faulted, nil, err.Error())
+		return tx.fault(row, t.definition, err.Error())
 	})
 }
 

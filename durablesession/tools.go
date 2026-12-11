@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/tsukisic/dura/agent"
@@ -36,37 +37,66 @@ func ToolIntentFromContext(ctx context.Context) (durable.ToolIntent, bool) {
 // match the persisted tool fingerprints pinned in a recovered durable task.
 var ErrToolFingerprintMismatch = errors.New("durablesession: recovered tool fingerprint mismatch")
 
-// VerifyRecoveredToolFingerprints verifies that liveTools exactly match the
-// persisted tool fingerprints of all live generation tasks in tasks (or, when
-// checkLatestWhenIdle is true and no live generation tasks exist, the most
-// recent generation task).
+// VerifyRecoveredToolFingerprints checks the bindings required by live work.
 func VerifyRecoveredToolFingerprints(tasks []durable.Task, liveTools []agent.Tool, checkLatestWhenIdle bool) error {
 	bindings, _, err := bindCatalog(liveTools)
 	if err != nil {
 		return err
 	}
-	var targets []durable.Task
-	var latestGen *durable.Task
-	for i := range tasks {
-		t := tasks[i]
-		if t.Kind != generationKind {
+	var latest *durable.Task
+	live := false
+	for _, task := range tasks {
+		if task.Kind != generationKind {
 			continue
 		}
-		if latestGen == nil || t.ID > latestGen.ID {
-			tc := t
-			latestGen = &tc
+		if latest == nil || latest.ID < task.ID {
+			latest = &task
 		}
-		if !t.Status.Terminal() {
-			targets = append(targets, t)
+		if task.Status.Terminal() {
+			continue
 		}
-	}
-	if len(targets) == 0 && checkLatestWhenIdle && latestGen != nil {
-		targets = append(targets, *latestGen)
-	}
-	for _, task := range targets {
-		if err := verifyTaskToolFingerprintsWithBindings(task, bindings); err != nil {
+		live = true
+		if task.Phase != phaseToolTasks {
+			if err := verifyTaskToolFingerprintsWithBindings(task, bindings); err != nil {
+				return err
+			}
+			continue
+		}
+		turn, err := decodeTurnCheckpoint(task, "tool round")
+		if err != nil {
 			return err
 		}
+		for _, child := range tasks {
+			if child.Owner != task.ID || child.Kind != toolTaskKind || child.Status.Terminal() {
+				continue
+			}
+			point, err := decodeToolTaskCheckpoint(child)
+			if err != nil {
+				return err
+			}
+			if child.Phase == toolCallPhase && (child.Status == durable.Sleeping || point.WasGated ||
+				(child.Wake != nil && child.Wake.Reason == durable.WakeGate)) {
+				continue
+			}
+			var identity toolTaskIdentity
+			if err := json.Unmarshal(child.Input, &identity); err != nil {
+				return err
+			}
+			declared, offered := turn.Request.toolDeclaration(identity.Name)
+			if !offered {
+				continue
+			}
+			expected := point.PinnedFingerprint
+			if expected == "" {
+				expected = fingerprintHex(declared.Fingerprint)
+			}
+			if binding, ok := bindings[identity.Name]; !ok || fingerprintHex(binding.declaration.Fingerprint) != expected {
+				return fmt.Errorf("%w: tool %q implementation unavailable", ErrToolFingerprintMismatch, identity.Name)
+			}
+		}
+	}
+	if !live && checkLatestWhenIdle && latest != nil {
+		return verifyTaskToolFingerprintsWithBindings(*latest, bindings)
 	}
 	return nil
 }
@@ -155,11 +185,14 @@ func (s *Session) SetTools(tools []agent.Tool) (<-chan struct{}, error) {
 		return nil, err
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
+		s.mu.Unlock()
 		return nil, durable.ErrClosed
 	}
-	return s.replaceCatalog(bindings, specs), nil
+	drained := s.replaceCatalog(bindings, specs)
+	s.mu.Unlock()
+	s.wakeGates()
+	return drained, nil
 }
 
 // SetExecution atomically installs a provider, system prompt and tool catalog.
@@ -172,12 +205,24 @@ func (s *Session) SetExecution(provider agent.Provider, system string, tools []a
 		return nil, err
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
+		s.mu.Unlock()
 		return nil, durable.ErrClosed
 	}
 	s.provider, s.system = provider, system
-	return s.replaceCatalog(bindings, specs), nil
+	drained := s.replaceCatalog(bindings, specs)
+	s.mu.Unlock()
+	s.wakeGates()
+	return drained, nil
+}
+
+func (s *Session) wakeGates() {
+	if s.rt == nil {
+		return
+	}
+	if err := s.rt.WakeGatedTasks(s.live.ctx, toolTaskKind, toolCallPhase); err != nil && !errors.Is(err, durable.ErrClosed) {
+		slog.Warn("durablesession: wake tool gates", "error", err)
+	}
 }
 
 func bindCatalog(tools []agent.Tool) (map[string]toolBinding, []declaredTool, error) {
@@ -253,10 +298,18 @@ func bindTool(tool agent.Tool) (toolBinding, error) {
 	if policy != durable.ReplaySafe && policy != durable.ReplayUnsafe && policy != durable.ReplayContained {
 		return toolBinding{}, fmt.Errorf("tool %q has invalid replay policy %q", spec.Name, policy)
 	}
+	_, resumable := tool.(durabletool.DurableTool)
+	_, contained := tool.(containedTool)
+	if resumable && policy == durable.ReplayContained {
+		return toolBinding{}, fmt.Errorf("tool %q cannot declare both durable and contained replay", spec.Name)
+	}
 	if policy == durable.ReplayContained {
-		ct, ok := tool.(containedTool)
-		if !ok || ct.ToolRecovery() == nil {
+		if !contained || tool.(containedTool).ToolRecovery() == nil {
 			return toolBinding{}, fmt.Errorf("tool %q declares contained replay without recovery hooks", spec.Name)
+		}
+		recovery := tool.(containedTool).ToolRecovery()
+		if _, ok := tool.(containedPathResolver); !ok || recovery.Prepare == nil || recovery.Recover == nil {
+			return toolBinding{}, fmt.Errorf("tool %q requires a contained path resolver and recovery hooks", spec.Name)
 		}
 		spec.ExecutionMode = agent.ToolExecutionSequential
 	}
@@ -275,12 +328,12 @@ func bindTool(tool agent.Tool) (toolBinding, error) {
 	}
 	declaration := declaredTool{Spec: spec, Replay: policy, Fingerprint: sha256.Sum256(description)}
 	binding := toolBinding{declaration: declaration, tool: tool}
+	binding.arguments, err = resolveToolSchema(spec.Parameters)
+	if err != nil {
+		return toolBinding{}, fmt.Errorf("tool %q argument schema: %w", spec.Name, err)
+	}
 	if resumable, ok := tool.(durabletool.DurableTool); ok {
 		binding.declaration.Resumable = true
-		binding.arguments, err = resolveToolSchema(spec.Parameters)
-		if err != nil {
-			return toolBinding{}, fmt.Errorf("tool %q argument schema: %w", spec.Name, err)
-		}
 		output := resumable.StructuredOutputSchema()
 		if len(output) != 0 {
 			binding.output, err = resolveToolSchema(output)
@@ -341,96 +394,6 @@ type toolExecMeta struct {
 	EffectiveArgs json.RawMessage
 	Skipped       bool
 	PreToolDenied bool
-}
-
-func (s *Session) executeTool(
-	ctx context.Context, taskID durable.TaskID, group *durable.ToolGroup, pin *pinnedTools, turn turnState, index, progressIndex int,
-) (agent.Message, toolExecMeta, error) {
-	call := turn.Calls[index]
-	block := call.Block
-	rawArgs := toolArguments(call)
-	meta := toolExecMeta{EffectiveArgs: rawArgs}
-	if call.Error != "" {
-		meta.Skipped = true
-		return toolError(block.ID, call.Error), meta, nil
-	}
-	declared, offered := turn.Request.toolDeclaration(block.Name)
-	if !offered {
-		meta.Skipped = true
-		return toolError(block.ID, fmt.Sprintf("tool %q was not declared for this request", block.Name)), meta, nil
-	}
-	binding := pin.bindings[block.Name]
-	effectiveArgs := rawArgs
-	if ctx.Err() == nil {
-		rec, err := s.evalPreToolUse(ctx, toolEntryID(turn.Request, progressIndex), block.ID, block.Name, binding.tool, rawArgs, declared.Spec.Parameters, binding.arguments)
-		if err != nil {
-			return agent.Message{}, meta, err
-		}
-		if rec.Decision == PreToolDeny {
-			meta.PreToolDenied = true
-			return toolError(block.ID, rec.Reason), meta, nil
-		}
-		if len(rec.EffectiveArguments) > 0 {
-			effectiveArgs = rec.EffectiveArguments
-			meta.EffectiveArgs = effectiveArgs
-		}
-	}
-	var recovery *durable.ToolRecovery
-	if ct, ok := binding.tool.(containedTool); ok {
-		recovery = ct.ToolRecovery()
-	}
-	toolCtx := ctx
-	if s.hasSubagentDriver {
-		toolCtx = withSubagentHost(toolCtx, s.SubagentHost())
-	}
-	result, err := group.RunWithSettlement(toolCtx, durable.ToolCall{
-		Key:  fmt.Sprintf("%s/%d", turn.Request.ID, index),
-		Name: block.Name, Arguments: effectiveArgs, Replay: declared.Replay, Recovery: recovery,
-	}, func(ctx context.Context, intent durable.ToolIntent) (any, error) {
-		if binding.tool == nil {
-			return nil, fmt.Errorf("declared implementation of tool %q is unavailable", block.Name)
-		}
-		if err := s.startToolProgress(ctx, taskID, turn.Request.ID, progressIndex); err != nil {
-			return nil, err
-		}
-		execCtx := agent.WithToolIdentity(s.identityContext(ctx), block.ID, intent.ID)
-		if s.hasSubagentDriver {
-			execCtx = withSubagentHost(execCtx, s.SubagentHost())
-		}
-		content, err := binding.tool.Execute(execCtx, bytes.Clone(intent.Arguments), func(update string) {
-			s.reportToolProgress(ctx, turn.Request.ID, progressIndex, block, update)
-		})
-		var resultErr *agent.ToolResultError
-		if errors.As(err, &resultErr) {
-			return agent.ToolResultMessage(block.ID, content, err), nil
-		}
-		return content, err
-	}, func(tx *durable.Tx) error {
-		return s.setToolProgressStatus(tx, turn.Request.ID, progressIndex, ToolDone)
-	})
-	if err != nil {
-		return agent.Message{}, meta, err
-	}
-	if result.Status == durable.ToolSkipped {
-		meta.Skipped = true
-		return toolError(block.ID, agent.SkippedToolCall), meta, nil
-	}
-	if result.Status != durable.ToolCompleted {
-		return toolError(block.ID, result.Error), meta, nil
-	}
-	message := agent.Message{Role: "tool", ToolCallID: block.ID}
-	// Tool-reported failures store a message so recovery also preserves their
-	// blocks and error flag. Ordinary receipts are still arrays of blocks.
-	if bytes.HasPrefix(result.Result, []byte("{")) {
-		if err := json.Unmarshal(result.Result, &message); err != nil {
-			return agent.Message{}, meta, fmt.Errorf("decode tool error receipt %s: %w", result.Intent.ID, err)
-		}
-		return message, meta, nil
-	}
-	if err := json.Unmarshal(result.Result, &message.Content); err != nil {
-		return agent.Message{}, meta, fmt.Errorf("decode tool receipt %s: %w", result.Intent.ID, err)
-	}
-	return message, meta, nil
 }
 
 func toolError(id, reason string) agent.Message {

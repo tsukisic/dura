@@ -6,10 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 
 	"github.com/tsukisic/dura/agent"
@@ -168,6 +166,7 @@ func TestWrapThreeTierReplayPolicies(t *testing.T) {
 }
 
 func TestSingleFileEditCrashRecoveryReplay(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	ctx := context.Background()
 	cwd := t.TempDir()
 	stateDir := t.TempDir()
@@ -190,41 +189,43 @@ func TestSingleFileEditCrashRecoveryReplay(t *testing.T) {
 	rec1 := editTool1.(interface{ ToolRecovery() *durable.ToolRecovery }).ToolRecovery()
 	editArgs := json.RawMessage(`{"path":"app.conf","edits":[{"oldText":"retries = 1","newText":"retries = 3"}]}`)
 
-	// Phase 1: Prepare + insert intent + write file on disk + crash before receipt commit.
+	// Phase 1: Prepare a pre-image, record the intent, then mutate the file on
+	// disk and abandon the process before any receipt exists.
 	rt1, err := durable.Open(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cCtx, cancel := context.WithCancel(ctx)
+	var taskID durable.TaskID
 	if err := rt1.Register(durable.TaskDefinition{
 		Kind: "edit-job", Version: 1, InitialPhase: "run",
-		Phases: map[string]durable.PhaseFunc{"run": func(ctx context.Context, task *durable.TaskContext) error {
-			_, err := task.Tool(ctx, durable.ToolCall{
-				Key:       "edit/0",
-				Name:      "edit",
-				Arguments: editArgs,
-				Replay:    durable.ReplayContained,
-				Recovery: &durable.ToolRecovery{
-					Prepare: rec1.Prepare,
-					Recover: func(context.Context, durable.ToolIntent) error { return nil }, // simulate abrupt SIGKILL
-				},
-			}, func(ctx context.Context, _ durable.ToolIntent) (any, error) {
-				if _, err := editTool1.Execute(ctx, editArgs, nil); err != nil {
-					return nil, err
-				}
-				cancel()
-				return nil, context.Canceled
-			})
-			return err
-		}},
+		Phases: map[string]durable.PhaseFunc{"run": func(context.Context, *durable.TaskContext) error { return nil }},
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := rt1.Submit(ctx, durable.Submission{Key: "k1", Kind: "edit-job", Version: 1}); err != nil {
+	snapRef, err := rec1.Prepare(ctx, "edit/0", editArgs)
+	if err != nil {
 		t.Fatal(err)
 	}
-	_ = rt1.RunUntilIdle(cCtx)
-	_ = rt1.Close()
+	if err := rt1.Transaction(ctx, func(tx *durable.Tx) error {
+		var err error
+		taskID, err = tx.Submit(durable.Submission{Key: "k1", Kind: "edit-job", Version: 1})
+		if err != nil {
+			return err
+		}
+		_, err = tx.RecordToolIntent(durable.ToolIntent{
+			TaskID: taskID, Key: "edit/0", Name: "edit", Arguments: editArgs,
+			Replay: durable.ReplayContained, SnapshotRef: snapRef,
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := editTool1.Execute(ctx, editArgs, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt1.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	// File was already mutated to "retries = 3" on disk before the simulated SIGKILL.
 	// Without Recover restoring "retries = 1", replaying edit(oldText="retries = 1") would fail.
@@ -249,25 +250,41 @@ func TestSingleFileEditCrashRecoveryReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rt2.Close()
-	var recovered bool
+	defer func() {
+		if err := rt2.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	var recoveredRef string
 	if err := rt2.Register(durable.TaskDefinition{
 		Kind: "edit-job", Version: 1, InitialPhase: "run",
 		Phases: map[string]durable.PhaseFunc{"run": func(ctx context.Context, task *durable.TaskContext) error {
-			out, err := task.Tool(ctx, durable.ToolCall{
-				Key:       "edit/0",
-				Name:      "edit",
-				Arguments: editArgs,
-				Replay:    durable.ReplayContained,
-				Recovery:  rec2,
-			}, func(ctx context.Context, _ durable.ToolIntent) (any, error) {
-				return editTool2.Execute(ctx, editArgs, nil)
+			var record durable.ToolRecord
+			err := task.Commit(ctx, func(tx *durable.Tx) error {
+				var err error
+				record, err = tx.GetToolRecord(taskID, "edit/0")
+				return err
 			})
 			if err != nil {
 				return err
 			}
-			recovered = out.Recovered
-			return task.Commit(ctx, func(tx *durable.Tx) error { return tx.Complete("ok") })
+			recoveredRef = record.Intent.SnapshotRef
+			if err := rec2.Recover(ctx, record.Intent); err != nil {
+				return err
+			}
+			if _, err := editTool2.Execute(ctx, editArgs, nil); err != nil {
+				return err
+			}
+			if err := task.Commit(ctx, func(tx *durable.Tx) error {
+				if err := tx.SettleToolIntent(taskID, "edit/0", durable.ToolCompleted, json.RawMessage(`"ok"`), ""); err != nil {
+					return err
+				}
+				return tx.Complete("ok")
+			}); err != nil {
+				return err
+			}
+			rec2.Cleanup(ctx, record.Intent.SnapshotRef)
+			return nil
 		}},
 	}); err != nil {
 		t.Fatal(err)
@@ -275,213 +292,13 @@ func TestSingleFileEditCrashRecoveryReplay(t *testing.T) {
 	if err := rt2.RunUntilIdle(ctx); err != nil {
 		t.Fatalf("recovery replay failed: %v", err)
 	}
-	if !recovered {
-		t.Fatal("expected out.Recovered=true on post-crash replay")
+	if recoveredRef != snapRef {
+		t.Fatalf("recovered snapshot = %q, want %q", recoveredRef, snapRef)
 	}
 	final, _ := os.ReadFile(target)
 	if string(final) != "retries = 3\n" {
 		t.Fatalf("final file = %q, want retries = 3", final)
 	}
-}
-
-func TestSIGKILLSingleFileContainedFiveWindows(t *testing.T) {
-	if os.Getenv("DURA_FJ_FAULT_CHILD") == "1" {
-		runFaultChild(t)
-		return
-	}
-	windows := []string{
-		"after_prepare",
-		"mid_exec_partial",
-		"after_write_before_receipt",
-		"during_rollback",
-		"after_receipt",
-	}
-
-	for _, win := range windows {
-		t.Run(win, func(t *testing.T) {
-			cwd := t.TempDir()
-			stateDir := t.TempDir()
-			dbPath := filepath.Join(t.TempDir(), "fault.sqlite")
-			target := filepath.Join(cwd, "app.conf")
-			if err := os.WriteFile(target, []byte("retries = 1\n"), 0o644); err != nil {
-				t.Fatal(err)
-			}
-
-			// First crash in real child process via SIGKILL.
-			runChild := func(window string) {
-				cmd := exec.Command(os.Args[0], "-test.run=^TestSIGKILLSingleFileContainedFiveWindows$")
-				cmd.Env = append(os.Environ(),
-					"DURA_FJ_FAULT_CHILD=1",
-					"DURA_FJ_FAULT_WINDOW="+window,
-					"DURA_FJ_FAULT_CWD="+cwd,
-					"DURA_FJ_FAULT_STATE="+stateDir,
-					"DURA_FJ_FAULT_DB="+dbPath,
-				)
-				out, err := cmd.CombinedOutput()
-				if err == nil {
-					t.Fatalf("child (%s) exited cleanly instead of being SIGKILLed; output:\n%s", window, out)
-				}
-			}
-
-			if win == "during_rollback" {
-				// First kill after writing dirty file so intent is pending;
-				// then kill a second child right inside Recover before replay completes.
-				runChild("after_write_before_receipt")
-				runChild("during_rollback")
-			} else {
-				runChild(win)
-			}
-
-			// Reopen in parent process and recover cleanly.
-			ctx := context.Background()
-			j, err := Open(cwd, stateDir)
-			if err != nil {
-				t.Fatalf("reopen journal: %v", err)
-			}
-			raw, err := codingtools.New(cwd, []string{"edit"})
-			if err != nil {
-				t.Fatal(err)
-			}
-			editTool := Wrap(raw, j)[0]
-			rec := editTool.(interface{ ToolRecovery() *durable.ToolRecovery }).ToolRecovery()
-			editArgs := json.RawMessage(`{"path":"app.conf","edits":[{"oldText":"retries = 1","newText":"retries = 3"}]}`)
-
-			rt, err := durable.Open(dbPath)
-			if err != nil {
-				t.Fatalf("reopen durable db: %v", err)
-			}
-			defer rt.Close()
-
-			execCount := 0
-			var finalOut durable.ToolOutcome
-			if err := rt.Register(durable.TaskDefinition{
-				Kind: "fault-edit", Version: 1, InitialPhase: "run",
-				Phases: map[string]durable.PhaseFunc{"run": func(ctx context.Context, task *durable.TaskContext) error {
-					out, err := task.Tool(ctx, durable.ToolCall{
-						Key:       "edit/0",
-						Name:      "edit",
-						Arguments: editArgs,
-						Replay:    durable.ReplayContained,
-						Recovery:  rec,
-					}, func(ctx context.Context, _ durable.ToolIntent) (any, error) {
-						execCount++
-						return editTool.Execute(ctx, editArgs, nil)
-					})
-					if err != nil {
-						return err
-					}
-					finalOut = out
-					return task.Commit(ctx, func(tx *durable.Tx) error { return tx.Complete("done") })
-				}},
-			}); err != nil {
-				t.Fatal(err)
-			}
-			if err := rt.RunUntilIdle(ctx); err != nil {
-				t.Fatalf("window=%s RunUntilIdle failed: %v", win, err)
-			}
-
-			got, err := os.ReadFile(target)
-			if err != nil {
-				t.Fatalf("read target after recovery: %v", err)
-			}
-			if string(got) != "retries = 3\n" {
-				t.Fatalf("window=%s final content = %q, want %q (execCount=%d reused=%v recovered=%v)",
-					win, string(got), "retries = 3\n", execCount, finalOut.Reused, finalOut.Recovered)
-			}
-			if win == "after_receipt" && execCount != 0 {
-				t.Fatalf("after_receipt must reuse stored receipt without re-executing (execCount=%d)", execCount)
-			}
-			if win != "after_receipt" && execCount != 1 {
-				t.Fatalf("window=%s expected clean single replay, got execCount=%d", win, execCount)
-			}
-		})
-	}
-}
-
-func runFaultChild(t *testing.T) {
-	win := os.Getenv("DURA_FJ_FAULT_WINDOW")
-	cwd := os.Getenv("DURA_FJ_FAULT_CWD")
-	stateDir := os.Getenv("DURA_FJ_FAULT_STATE")
-	dbPath := os.Getenv("DURA_FJ_FAULT_DB")
-
-	ctx := context.Background()
-	j, err := Open(cwd, stateDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw, err := codingtools.New(cwd, []string{"edit"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	editTool := Wrap(raw, j)[0]
-	rec := editTool.(interface{ ToolRecovery() *durable.ToolRecovery }).ToolRecovery()
-	editArgs := json.RawMessage(`{"path":"app.conf","edits":[{"oldText":"retries = 1","newText":"retries = 3"}]}`)
-
-	rt, err := durable.Open(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := rt.Register(durable.TaskDefinition{
-		Kind: "fault-edit", Version: 1, InitialPhase: "run",
-		Phases: map[string]durable.PhaseFunc{"run": func(ctx context.Context, task *durable.TaskContext) error {
-			_, err := task.Tool(ctx, durable.ToolCall{
-				Key:       "edit/0",
-				Name:      "edit",
-				Arguments: editArgs,
-				Replay:    durable.ReplayContained,
-				Recovery: &durable.ToolRecovery{
-					Prepare: func(ctx context.Context, key string, args json.RawMessage) (string, error) {
-						ref, err := rec.Prepare(ctx, key, args)
-						if err != nil {
-							return "", err
-						}
-						if win == "after_prepare" {
-							_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
-						}
-						return ref, nil
-					},
-					Recover: func(ctx context.Context, intent durable.ToolIntent) error {
-						if err := rec.Recover(ctx, intent); err != nil {
-							return err
-						}
-						if win == "during_rollback" {
-							_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
-						}
-						return nil
-					},
-					Cleanup: func(ctx context.Context, ref string) {
-						if win == "after_receipt" {
-							_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
-						}
-						rec.Cleanup(ctx, ref)
-					},
-				},
-			}, func(ctx context.Context, _ durable.ToolIntent) (any, error) {
-				if win == "mid_exec_partial" {
-					// Simulate torn/corrupted file mid-write before sudden SIGKILL.
-					_ = os.WriteFile(filepath.Join(cwd, "app.conf"), []byte("retries = PARTIAL_TORN"), 0o644)
-					_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
-				}
-				res, err := editTool.Execute(ctx, editArgs, nil)
-				if err != nil {
-					return nil, err
-				}
-				if win == "after_write_before_receipt" {
-					_ = syscall.Kill(os.Getpid(), syscall.SIGKILL)
-				}
-				return res, nil
-			})
-			return err
-		}},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if win != "during_rollback" {
-		if _, err := rt.Submit(ctx, durable.Submission{Key: "k1", Kind: "fault-edit", Version: 1}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	_ = rt.RunUntilIdle(ctx)
 }
 
 func TestFileJournalTamperedPreimageFreezesAndPropagatesFreezeError(t *testing.T) {

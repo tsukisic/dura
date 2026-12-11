@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 )
 
 // OwnerHandle represents a process-exclusive advisory lock on a durable SQLite
@@ -55,6 +56,11 @@ type RawInspection struct {
 	Conversations []Conversation
 	Entries       []EntryRecord
 	Submissions   []TurnSubmission
+	// Parked reports whether every live task is parked with no runnable work,
+	// and ParkUntil is the earliest deadline among them (zero when none).
+	Parked          bool
+	ParkUntil       time.Time
+	CancelRequested bool
 }
 
 // Document returns the latest committed global document for key, if present.
@@ -228,7 +234,11 @@ func (h *OwnerHandle) InspectRaw(ctx context.Context) (insp RawInspection, err e
 	if err != nil {
 		return RawInspection{}, err
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer func() {
+		if rollbackErr := tx.Rollback(); rollbackErr != nil && !errors.Is(rollbackErr, sql.ErrTxDone) {
+			err = errors.Join(err, rollbackErr)
+		}
+	}()
 
 	version, err := readSchemaVersion(ctx, tx)
 	if err != nil {
@@ -248,20 +258,52 @@ func (h *OwnerHandle) InspectRaw(ctx context.Context) (insp RawInspection, err e
 	if err != nil {
 		return RawInspection{}, err
 	}
+	parked := true
+	var parkUntil time.Time
+	var live []storedTask
 	for taskRows.Next() {
 		st, scanErr := scanTask(taskRows)
 		if scanErr != nil {
-			_ = taskRows.Close()
-			return RawInspection{}, scanErr
+			return RawInspection{}, errors.Join(scanErr, taskRows.Close())
 		}
 		insp.Tasks = append(insp.Tasks, st.Task)
 		if !st.Status.Terminal() {
 			insp.LiveTasks = append(insp.LiveTasks, st.Task)
+			live = append(live, st)
 		}
 	}
 	if err := errors.Join(taskRows.Err(), taskRows.Close()); err != nil {
 		return RawInspection{}, err
 	}
+	readTx := &Tx{ctx: ctx, sql: tx}
+	now := time.Now()
+	for _, task := range live {
+		insp.CancelRequested = insp.CancelRequested || task.CancelRequested
+		var ready bool
+		if task.Status == Completing {
+			hasChildren, err := readTx.hasLiveChildren(task.ID)
+			if err != nil {
+				return RawInspection{}, err
+			}
+			ready = !hasChildren
+		} else {
+			canRun, _, err := readTx.ready(task, now)
+			if err != nil {
+				return RawInspection{}, err
+			}
+			targets, err := readTx.failFastTargets(task)
+			if err != nil {
+				return RawInspection{}, err
+			}
+			ready = canRun || len(targets) > 0
+		}
+		parked = parked && !ready && !task.CancelRequested
+		if until := task.park.Until; !until.IsZero() && (parkUntil.IsZero() || until.Before(parkUntil)) {
+			parkUntil = until
+		}
+	}
+	insp.Parked = parked && len(live) > 0
+	insp.ParkUntil = parkUntil
 
 	toolRows, err := tx.QueryContext(ctx, `SELECT task_id, key, conversation_id, intent_id, name, arguments,
 		replay, status, result, error, snapshot_ref, canonical_path FROM tools ORDER BY task_id, key`)
@@ -275,8 +317,7 @@ func (h *OwnerHandle) InspectRaw(ctx context.Context) (insp RawInspection, err e
 			&rec.TaskID, &rec.Key, &rec.ConversationID, &rec.IntentID, &rec.Name,
 			&args, &rec.ReplayPolicy, &rec.Status, &result, &rec.Error, &rec.SnapshotRef, &rec.CanonicalPath,
 		); scanErr != nil {
-			_ = toolRows.Close()
-			return RawInspection{}, scanErr
+			return RawInspection{}, errors.Join(scanErr, toolRows.Close())
 		}
 		rec.Arguments = args
 		rec.Result = result
@@ -300,8 +341,7 @@ func (h *OwnerHandle) InspectRaw(ctx context.Context) (insp RawInspection, err e
 		var val []byte
 		if scanErr := docRows.Scan(&doc.Record.ID, &doc.Key, &doc.Record.ConversationID, &doc.Record.CreatedAt,
 			&doc.Revision, &doc.Version, &val, &doc.Commit); scanErr != nil {
-			_ = docRows.Close()
-			return RawInspection{}, scanErr
+			return RawInspection{}, errors.Join(scanErr, docRows.Close())
 		}
 		doc.Value = val
 		doc.Record.Key = doc.Key
@@ -319,8 +359,7 @@ func (h *OwnerHandle) InspectRaw(ctx context.Context) (insp RawInspection, err e
 	for convRows.Next() {
 		conv, scanErr := scanConversation(convRows)
 		if scanErr != nil {
-			_ = convRows.Close()
-			return RawInspection{}, scanErr
+			return RawInspection{}, errors.Join(scanErr, convRows.Close())
 		}
 		insp.Conversations = append(insp.Conversations, conv)
 	}
@@ -335,8 +374,7 @@ func (h *OwnerHandle) InspectRaw(ctx context.Context) (insp RawInspection, err e
 	for entryRows.Next() {
 		entry, scanErr := scanEntry(entryRows)
 		if scanErr != nil {
-			_ = entryRows.Close()
-			return RawInspection{}, scanErr
+			return RawInspection{}, errors.Join(scanErr, entryRows.Close())
 		}
 		insp.Entries = append(insp.Entries, entry)
 	}
@@ -351,8 +389,7 @@ func (h *OwnerHandle) InspectRaw(ctx context.Context) (insp RawInspection, err e
 	for submissionRows.Next() {
 		sub, scanErr := scanSubmission(submissionRows)
 		if scanErr != nil {
-			_ = submissionRows.Close()
-			return RawInspection{}, scanErr
+			return RawInspection{}, errors.Join(scanErr, submissionRows.Close())
 		}
 		insp.Submissions = append(insp.Submissions, sub)
 	}

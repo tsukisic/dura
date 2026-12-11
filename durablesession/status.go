@@ -3,6 +3,7 @@ package durablesession
 import (
 	"context"
 	"errors"
+	"log/slog"
 
 	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/sdk"
@@ -17,7 +18,19 @@ func (s *Session) SessionStatus(ctx context.Context) (sdk.SessionStatus, error) 
 	err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
 		state, err := readState(tx)
 		if err != nil || state.Active == 0 {
-			return err
+			if err != nil {
+				return err
+			}
+			// An idle session still surfaces the last persisted run failure.
+			doc, docErr := tx.Document(liveDocument)
+			if errors.Is(docErr, durable.ErrNotFound) {
+				return nil
+			}
+			if docErr != nil {
+				return docErr
+			}
+			progress, docErr = decodeProgress(doc)
+			return docErr
 		}
 		status.HasPending = true
 		task, err := tx.GetTask(state.Active)
@@ -55,7 +68,7 @@ func (s *Session) SessionStatus(ctx context.Context) (sdk.SessionStatus, error) 
 }
 
 func sessionProgress(progress Progress) *sdk.SessionProgress {
-	if progress.Assistant == nil && len(progress.Tools) == 0 {
+	if progress.Assistant == nil && len(progress.Tools) == 0 && progress.Retry == nil && progress.RunFailure == nil {
 		return nil
 	}
 	// decodeProgress unmarshals a fresh message, including nested blocks and
@@ -77,5 +90,34 @@ func sessionProgress(progress Progress) *sdk.SessionProgress {
 			}
 		}
 	}
+	if retry := progress.Retry; retry != nil {
+		snapshot.Retry = &sdk.RetryProgress{
+			RequestID: retry.RequestID, Attempt: retry.Attempt, RetryAt: retry.RetryAt, Error: retry.Error,
+		}
+	}
+	if failure := progress.RunFailure; failure != nil {
+		snapshot.RunFailure = &sdk.RunFailure{
+			Code: failure.Code, Category: failure.Category,
+			Recoverable: failure.Recoverable, Message: failure.Message,
+		}
+	}
 	return snapshot
+}
+
+// ReadRunFailureFromRaw projects the persisted run failure of a session from a
+// read-only inspection, without opening SQLite.
+func ReadRunFailureFromRaw(raw durable.RawInspection) *RunFailure {
+	doc, ok := raw.Document(liveDocument.Key)
+	if !ok {
+		return nil
+	}
+	progress, err := decodeProgress(doc)
+	if err != nil {
+		slog.Warn("durablesession: decode run failure", "error", err)
+	}
+	if progress.RunFailure == nil {
+		return nil
+	}
+	failure := *progress.RunFailure
+	return &failure
 }

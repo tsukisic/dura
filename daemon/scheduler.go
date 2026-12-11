@@ -195,7 +195,7 @@ func (d *Daemon) reconcileRunningEvent(ctx context.Context, ev QueueEvent) {
 	}
 
 	// DB exists on disk. Check whether turn ev.ID has been submitted yet.
-	if hasRun && (run.State == RunStateActive || run.State == RunStateBackoff) {
+	if hasRun && isSupervisedRunLive(run.State) {
 		// Check whether ev.ID is already recorded in session_db's Turns map.
 		submitted := d.isTurnSubmitted(ctx, ev.SessionDB, ev.ID)
 		if submitted {
@@ -400,7 +400,12 @@ func (d *Daemon) executeQueueEvent(ctx context.Context, ev QueueEvent) {
 		Content: []agent.Block{{Type: "text", Text: ev.Prompt}},
 	}
 	promptErr := sess.PromptMessageWithKey(ctx, ev.ID, msg)
-	_ = sess.Close()
+	if err := sess.Close(); err != nil {
+		d.recordPersistError(context.WithoutCancel(ctx), "scheduler", "CloseSession", ev.SessionID, err, nil)
+	}
+	if ctx.Err() != nil {
+		return
+	}
 
 	if d.cfg.TestHooks.AfterPromptSubmitBeforeQueueUpdate != nil {
 		if hookErr := d.cfg.TestHooks.AfterPromptSubmitBeforeQueueUpdate(ev); hookErr != nil {
@@ -412,7 +417,6 @@ func (d *Daemon) executeQueueEvent(ctx context.Context, ev QueueEvent) {
 	d.handleTurnResult(ctx, ev.SessionID, ev.ID, promptErr)
 
 	// Only settle event_queue if supervised_runs entered a terminal state!
-	// If it entered 'backoff' (State ③), leave event_queue in 'running' so Supervisor retries!
 	updatedRun, ok, err := d.store.GetSupervisedRun(ctx, ev.SessionID)
 	if err != nil {
 		d.recordPersistError(ctx, "scheduler", "GetSupervisedRun", ev.SessionID, err, map[string]any{"eventId": ev.ID})

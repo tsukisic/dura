@@ -67,9 +67,6 @@ type Config struct {
 	MemoryConfig                  *memory.Config
 	SessionFactory                SessionFactory
 	DisableMemoryLoops            bool
-	RetryBaseDelay                time.Duration
-	RetryMaxDelay                 time.Duration
-	MaxRetryAttempts              int
 	TickInterval                  time.Duration
 	Stderr                        io.Writer
 	OrphanContainerCleanup        func(ctx context.Context) ([]string, error)
@@ -124,6 +121,11 @@ type Daemon struct {
 	acpConnMu sync.Mutex
 	acpConns  map[net.Conn]struct{}
 
+	// gateReevaluated records parked sessions whose beforeTool gates were
+	// re-evaluated once by this process, so a restart re-checks policy exactly
+	// once and later ticks keep skipping them until their deadline.
+	gateReevaluated sync.Map
+
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -161,15 +163,6 @@ func Start(ctx context.Context, cfg Config) (*Daemon, error) {
 	}
 	if cfg.TickInterval <= 0 {
 		cfg.TickInterval = time.Second
-	}
-	if cfg.RetryBaseDelay <= 0 {
-		cfg.RetryBaseDelay = 2 * time.Second
-	}
-	if cfg.RetryMaxDelay <= 0 {
-		cfg.RetryMaxDelay = 60 * time.Second
-	}
-	if cfg.MaxRetryAttempts <= 0 {
-		cfg.MaxRetryAttempts = 5
 	}
 	if cfg.OrphanContainerCleanupTimeout <= 0 {
 		cfg.OrphanContainerCleanupTimeout = defaultOrphanContainerCleanupTimeout
@@ -237,7 +230,7 @@ func Start(ctx context.Context, cfg Config) (*Daemon, error) {
 			DefaultSandboxBackend: cfg.DefaultSandboxBackend,
 			DefaultNetworkAccess:  cfg.DefaultNetworkAccess,
 			SandboxImage:          cfg.DefaultSandboxImage,
-			AutoRetry:             false,
+			AutoRetry:             true,
 		}
 		if cfg.DefaultSubagents != nil {
 			fCfg.EnableSubagents = *cfg.DefaultSubagents

@@ -24,6 +24,7 @@ func (provider terminalRecoveryProvider) Stream(
 }
 
 func TestTerminalGenerationRecovery(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	for _, tc := range []struct {
 		status durable.TaskStatus
 		reason string
@@ -52,7 +53,11 @@ func TestTerminalGenerationRecovery(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer s.Close()
+			t.Cleanup(func() {
+				if err := s.Close(); err != nil {
+					t.Error(err)
+				}
+			})
 			if !s.HasPending() {
 				t.Fatal("terminal generation pointer was not restored")
 			}
@@ -99,7 +104,6 @@ func TestTerminalGenerationRecovery(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer s.Close()
 			if s.HasPending() {
 				t.Fatal("retired generation restored as pending")
 			}
@@ -134,11 +138,15 @@ func seedTerminalGeneration(t *testing.T, ctx context.Context, path string, stat
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rt.Close()
+	defer func() {
+		if err := rt.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	err = rt.Register(durable.TaskDefinition{
-		Kind: generationKind, Version: schemaVersion, InitialPhase: phaseTools,
+		Kind: generationKind, Version: schemaVersion, InitialPhase: phaseToolTasks,
 		Phases: map[string]durable.PhaseFunc{
-			phaseTools: func(context.Context, *durable.TaskContext) error { return errors.New(reason) },
+			phaseToolTasks: func(context.Context, *durable.TaskContext) error { return errors.New(reason) },
 		},
 	})
 	if err != nil {
@@ -183,7 +191,6 @@ func seedTerminalGeneration(t *testing.T, ctx context.Context, path string, stat
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer rt.Close()
 	}
 	if status == durable.Canceled || status == durable.Orphaned {
 		if err := rt.Cancel(ctx, id, "stop requested"); err != nil {

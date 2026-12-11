@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -64,7 +65,12 @@ func dialACPClient(t *testing.T, sockPath string) *acpRPCClient {
 }
 
 func (c *acpRPCClient) close() {
-	_ = c.conn.Close()
+	if c.conn != nil {
+		if err := c.conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			c.t.Error(err)
+		}
+		c.conn = nil
+	}
 }
 
 func (c *acpRPCClient) sendRaw(payload map[string]any) {
@@ -114,124 +120,58 @@ func (c *acpRPCClient) notify(method string, params any) {
 	})
 }
 
-// E2E-3A: Transient 429 on ACP path -> backoff -> restart daemon mid-backoff ->
-// RetryFailedTurn sends real 2nd HTTP request -> succeeds with original failed
-// turn preserved and strictly 1 user turn!
-func TestE2E3_Transient429RetryAcrossRestart_ACPPath(t *testing.T) {
-	ctx := context.Background()
+func TestE2E3_Transient429RetriesInlineOnACP(t *testing.T) {
+	ctx := t.Context()
+	t.Setenv("HOME", t.TempDir())
 	root := shortTempDir(t)
-	dataDir := filepath.Join(root, "data")
-	memDir := filepath.Join(root, "mem")
-	homeDir := filepath.Join(root, "home")
-	workDir := filepath.Join(root, "work")
-	if err := os.MkdirAll(workDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-
-	srv, attempts := newFakeOpenAIHTTPServer(t, func(n int32) (int, string) {
-		if n == 1 {
+	srv, attempts := newFakeOpenAIHTTPServer(t, func(attempt int32) (int, string) {
+		if attempt == 1 {
 			return http.StatusTooManyRequests, "rate limit exceeded"
 		}
 		return http.StatusOK, "acp-retry-succeeded"
 	})
-
-	cfg := daemon.Config{
-		DataDir:            dataDir,
-		MemoryDir:          memDir,
-		HomeDir:            homeDir,
-		DefaultCWD:         workDir,
+	daemonInstance, err := daemon.Start(ctx, daemon.Config{
+		DataDir: filepath.Join(root, "data"), MemoryDir: filepath.Join(root, "mem"),
+		HomeDir: filepath.Join(root, "home"), DefaultCWD: root,
 		DefaultSandboxMode: "danger-full-access",
-		API:                "openai-completions",
-		BaseURL:            srv.URL + "/v1",
-		APIKey:             "test-key",
-		Model:              "fake-model",
-		DisableMemoryLoops: true,
-		RetryBaseDelay:     350 * time.Millisecond, // long enough to restart mid-backoff
-		TickInterval:       25 * time.Millisecond,
-	}
-
-	// 1. Start daemon #1, send ACP session/prompt -> hits HTTP 429 -> enters backoff.
-	d1, err := daemon.Start(ctx, cfg)
-	if err != nil {
-		t.Fatalf("daemon.Start #1: %v", err)
-	}
-	client := dialACPClient(t, d1.ACPSocketPath())
-	_ = client.call("initialize", map[string]any{"protocolVersion": 1})
-	newRes := client.call("session/new", map[string]any{"cwd": workDir})
-	if newRes["error"] != nil {
-		t.Fatalf("session/new error: %v", newRes["error"])
-	}
-	sessionID := newRes["result"].(map[string]any)["sessionId"].(string)
-
-	promptRes := client.call("session/prompt", map[string]any{
-		"sessionId": sessionID,
-		"prompt":    []any{map[string]any{"type": "text", "text": "hello transient 429"}},
+		API:                "openai-completions", BaseURL: srv.URL + "/v1", APIKey: "test-key", Model: "fake-model",
+		DisableMemoryLoops: true, TickInterval: 25 * time.Millisecond,
 	})
-	if promptRes["error"] == nil {
-		t.Fatalf("expected 429 error on first ACP prompt attempt, got %+v", promptRes)
-	}
-	client.close()
-
-	// Verify run entered backoff before restart.
-	runBefore, ok, err := d1.Store().GetSupervisedRun(ctx, sessionID)
-	if err != nil || !ok || runBefore.State != daemon.RunStateBackoff || runBefore.AttemptCount != 1 {
-		t.Fatalf("expected backoff after 429, got ok=%v run=%+v err=%v", ok, runBefore, err)
-	}
-	if attempts.Load() != 1 {
-		t.Fatalf("expected strictly 1 HTTP call before restart, got %d", attempts.Load())
-	}
-
-	// 2. Restart daemon #1 -> daemon #2 DURING backoff!
-	if err := d1.Close(); err != nil {
-		t.Fatalf("d1.Close: %v", err)
-	}
-	d2, err := daemon.Start(ctx, cfg)
-	if err != nil {
-		t.Fatalf("daemon.Start #2: %v", err)
-	}
-	defer d2.Close()
-
-	// 3. Wait for backoff deadline -> Supervisor runs RetryFailedTurn -> real 2nd HTTP request succeeds!
-	waitForCondition(t, 5*time.Second, "ACP run completed after backoff restart", func() bool {
-		r, ok, _ := d2.Store().GetSupervisedRun(ctx, sessionID)
-		return ok && r.State == daemon.RunStateCompleted
-	})
-
-	if got := attempts.Load(); got != 2 {
-		t.Fatalf("expected strictly 2 HTTP calls (1 failed 429 + 1 retry), got %d", got)
-	}
-	// Verify original failed turn preserved, retry attempt completed, and strictly 1 user message in transcript.
-	snap, err := durablesession.InspectSnapshot(ctx, runBefore.SessionDB)
-	if err != nil {
-		t.Fatalf("InspectSnapshot: %v", err)
-	}
-	if snap.Turns[runBefore.BaseTurnKey].Status != "failed" {
-		t.Fatalf("original failed turn not preserved: %+v", snap.Turns)
-	}
-	retryKey := runBefore.BaseTurnKey + ":retry:1"
-	if snap.Turns[retryKey].Status != "completed" {
-		t.Fatalf("retry turn %s not completed: %+v", retryKey, snap.Turns)
-	}
-	entries, err := durablesession.ReadTranscript(ctx, runBefore.SessionDB)
 	if err != nil {
 		t.Fatal(err)
 	}
-	userMsgs := 0
-	for _, e := range entries {
-		if e.Message != nil && e.Message.Role == "user" {
-			userMsgs++
+	t.Cleanup(func() {
+		if err := daemonInstance.Close(); err != nil {
+			t.Error(err)
 		}
+	})
+	client := dialACPClient(t, daemonInstance.ACPSocketPath())
+	defer client.close()
+	newSession := client.call("session/new", map[string]any{"cwd": root})
+	if newSession["error"] != nil {
+		t.Fatal(newSession)
 	}
-	if userMsgs != 1 {
-		t.Fatalf("expected strictly 1 user message in transcript, got %d", userMsgs)
+	sessionID := newSession["result"].(map[string]any)["sessionId"].(string)
+	result := client.call("session/prompt", map[string]any{
+		"sessionId": sessionID,
+		"prompt":    []map[string]string{{"type": "text", "text": "retry this turn"}},
+	})
+	if result["error"] != nil || result["result"].(map[string]any)["stopReason"] != "end_turn" || attempts.Load() != 2 {
+		t.Fatalf("prompt response = %v, HTTP calls = %d", result, attempts.Load())
+	}
+	run, ok, err := daemonInstance.Store().GetSupervisedRun(ctx, sessionID)
+	if err != nil || !ok || run.State != daemon.RunStateCompleted {
+		t.Fatalf("supervised run = %+v, %v", run, err)
+	}
+	snapshot, err := durablesession.InspectSnapshot(ctx, run.SessionDB)
+	if err != nil || len(snapshot.Turns) != 1 || snapshot.Turns[run.BaseTurnKey].Status != "completed" {
+		t.Fatalf("turns = %+v, %v", snapshot.Turns, err)
 	}
 }
 
-// E2E-3B: Transient 503 on scheduled queue path -> backoff -> restart daemon mid-backoff ->
-// event_queue NOT prematurely settled -> RetryFailedTurn sends real 2nd HTTP request ->
-// succeeds and settles event_queue ONCE!
 func TestE2E3_Transient503RetryAcrossRestart_QueuePath(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
+	t.Setenv("HOME", t.TempDir())
 	root := shortTempDir(t)
 	dataDir := filepath.Join(root, "data")
 	memDir := filepath.Join(root, "mem")
@@ -258,7 +198,6 @@ func TestE2E3_Transient503RetryAcrossRestart_QueuePath(t *testing.T) {
 		APIKey:             "test-key",
 		Model:              "fake-model",
 		DisableMemoryLoops: true,
-		RetryBaseDelay:     400 * time.Millisecond,
 		TickInterval:       25 * time.Millisecond,
 	}
 
@@ -282,16 +221,16 @@ func TestE2E3_Transient503RetryAcrossRestart_QueuePath(t *testing.T) {
 	}
 
 	eventID := "job:job-503:" + dueAt
-	// Wait until event is running AND supervised_run entered backoff (after 503).
-	var sessionID string
-	waitForCondition(t, 5*time.Second, "queue event running and run in backoff", func() bool {
-		ev, ok, _ := d1.Store().GetQueueEvent(ctx, eventID)
-		if !ok || ev.Status != daemon.QueueStatusRunning || ev.SessionID == "" {
+	waitForCondition(t, 5*time.Second, "queue generation checkpointed in retry", func() bool {
+		ev, ok, err := d1.Store().GetQueueEvent(ctx, eventID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !ok || ev.Status != daemon.QueueStatusRunning || ev.SessionDB == "" {
 			return false
 		}
-		sessionID = ev.SessionID
-		r, rok, _ := d1.Store().GetSupervisedRun(ctx, sessionID)
-		return rok && r.State == daemon.RunStateBackoff
+		snapshot, err := durablesession.InspectSnapshot(ctx, ev.SessionDB)
+		return err == nil && snapshot.ActivePhase == "retry"
 	})
 
 	// Restart daemon DURING backoff!
@@ -302,9 +241,12 @@ func TestE2E3_Transient503RetryAcrossRestart_QueuePath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("daemon.Start #2: %v", err)
 	}
-	defer d2.Close()
+	defer func() {
+		if err := d2.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 
-	// Wait for Supervisor RetryFailedTurn to succeed and Scheduler State ④ to settle queue event!
 	waitForCondition(t, 6*time.Second, "queue event completed after restart backoff", func() bool {
 		ev, ok, _ := d2.Store().GetQueueEvent(ctx, eventID)
 		return ok && ev.Status == daemon.QueueStatusCompleted && ev.SettledAt != ""
@@ -331,6 +273,7 @@ func TestE2E3_Transient503RetryAcrossRestart_QueuePath(t *testing.T) {
 
 // E2E-3C: Permanent 401 -> immediate needs_attention on supervised_runs (zero retries!).
 func TestE2E3_Permanent401ImmediateNeedsAttention(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	ctx := context.Background()
 	root := shortTempDir(t)
 	dataDir := filepath.Join(root, "data")
@@ -355,13 +298,16 @@ func TestE2E3_Permanent401ImmediateNeedsAttention(t *testing.T) {
 		APIKey:             "bad-key",
 		Model:              "fake-model",
 		DisableMemoryLoops: true,
-		RetryBaseDelay:     50 * time.Millisecond,
 		TickInterval:       25 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("daemon.Start: %v", err)
 	}
-	defer d.Close()
+	defer func() {
+		if err := d.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 
 	if _, err := d.Store().EnqueueEvent(ctx, daemon.QueueEvent{
 		ID:       "ev-401",

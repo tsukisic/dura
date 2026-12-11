@@ -107,6 +107,8 @@ type ManagedSession interface {
 	PromptMessageWithKey(ctx context.Context, turnKey string, msg agent.Message) error
 	RetryFailedTurn(ctx context.Context, baseTurnKey, nextAttemptKey string) error
 	Resume(ctx context.Context) error
+	Tasks(ctx context.Context) (sdk.TaskList, error)
+	SignalTask(ctx context.Context, taskID int64, key string, value json.RawMessage) (sdk.TaskSignalResult, error)
 	Abort()
 	Subscribe(func(agent.Event)) func()
 	Close() error
@@ -136,8 +138,7 @@ type StandardFactoryConfig struct {
 	EnableSubagents       bool
 	EnableSubagentsSet    bool
 	ExtraTools            []agent.Tool
-	// AutoRetry controls durablesession's internal retry loop (default false in
-	// daemon so transient 429/503 surface cleanly to the durable Supervisor backoff).
+	// AutoRetry enables durablesession's persisted model retry budget.
 	AutoRetry bool
 	// SandboxRunnerFactory optionally overrides OS sandbox creation (for tests).
 	SandboxRunnerFactory func(policy codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error)
@@ -815,6 +816,14 @@ func (s *standardManagedSession) AppendRecalledContext(ctx context.Context, quer
 }
 func (s *standardManagedSession) Provider() agent.Provider { return s.provider }
 func (s *standardManagedSession) Abort()                   { s.ds.Abort() }
+
+func (s *standardManagedSession) Tasks(ctx context.Context) (sdk.TaskList, error) {
+	return s.ds.Tasks(ctx)
+}
+
+func (s *standardManagedSession) SignalTask(ctx context.Context, taskID int64, key string, value json.RawMessage) (sdk.TaskSignalResult, error) {
+	return s.ds.SignalTask(ctx, taskID, key, value)
+}
 
 func (s *standardManagedSession) EffectivePolicy() policy.EffectivePolicy {
 	s.mu.Lock()

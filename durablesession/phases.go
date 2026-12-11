@@ -6,13 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
+	"log/slog"
 	"strings"
 	"time"
 
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/internal/providercap"
+	"github.com/tsukisic/dura/sdk"
 	"github.com/tsukisic/dura/transcript"
 )
 
@@ -29,6 +30,11 @@ type requestState struct {
 	ProviderPinned       bool                    `json:"providerPinned,omitempty"`
 	PreflightDone        bool                    `json:"preflightDone,omitempty"`
 	OverflowRetried      bool                    `json:"overflowRetried,omitempty"`
+	Attempt              int                     `json:"attempt,omitempty"`
+	InFlight             bool                    `json:"inFlight,omitempty"`
+	RetryFrom            string                  `json:"retryFrom,omitempty"`
+	RetryAt              *time.Time              `json:"retryAt,omitempty"`
+	LastError            string                  `json:"lastError,omitempty"`
 }
 
 func (request requestState) providerAvailable(provider agent.Provider) bool {
@@ -110,17 +116,15 @@ func (s *Session) buildModelRequest(ctx context.Context, request requestState) a
 }
 
 type turnState struct {
-	Request         requestState            `json:"request"`
-	AssistantIndex  int                     `json:"assistantId"`
-	StopReason      string                  `json:"stopReason"`
-	Usage           agent.Usage             `json:"usage"`
-	Calls           []agent.ModelToolCall   `json:"calls,omitempty"`
-	ToolMode        agent.ToolExecutionMode `json:"toolMode,omitempty"`
-	NextTool        int                     `json:"nextTool,omitempty"`
-	ToolTasks       []durable.TaskID        `json:"toolTasks,omitempty"`
-	PostToolContext []string                `json:"postToolContext,omitempty"`
-	Terminate       bool                    `json:"terminate,omitempty"`
-	Handoff         *string                 `json:"handoff,omitempty"`
+	Request        requestState            `json:"request"`
+	AssistantIndex int                     `json:"assistantId"`
+	StopReason     string                  `json:"stopReason"`
+	Usage          agent.Usage             `json:"usage"`
+	Calls          []agent.ModelToolCall   `json:"calls,omitempty"`
+	ToolMode       agent.ToolExecutionMode `json:"toolMode,omitempty"`
+	ToolTasks      []durable.TaskID        `json:"toolTasks,omitempty"`
+	Terminate      bool                    `json:"terminate,omitempty"`
+	Handoff        *string                 `json:"handoff,omitempty"`
 }
 
 func (s *Session) prepare(ctx context.Context, task *durable.TaskContext) error {
@@ -242,9 +246,20 @@ func (s *Session) generate(ctx context.Context, task *durable.TaskContext) error
 	if aborted, err := s.abortIfCanceled(ctx, task, state); err != nil || aborted {
 		return err
 	}
+	if request.InFlight {
+		// The previous attempt died while the provider stream was in flight.
+		// Spend one retry budget on it before trying again.
+		if request.Attempt >= sdk.MaxModelRetries {
+			return s.failModelWith(ctx, task, errors.New("model request interrupted"),
+				RunFailure{Code: "retry_exhausted", Category: "runtime", Recoverable: true})
+		}
+		return s.scheduleModelRetry(ctx, task, request, errors.New("model request was interrupted before it settled"), "crash", time.Second)
+	}
 	provider := s.pinRecoveredTools(request).provider
 	if !request.providerAvailable(provider) {
-		return s.failModel(ctx, task, errors.New("the model request's provider configuration is unavailable"))
+		return s.failModelWith(ctx, task,
+			errors.New("the model request's provider configuration is unavailable"),
+			RunFailure{Code: "provider_unavailable", Category: "permanent"})
 	}
 	modelRequest := s.buildModelRequest(ctx, request)
 	if s.controls.AutoCompaction() && !request.PreflightDone && !request.OverflowRetried && s.autoCompaction.ShouldCompactForModel(modelRequest, provider) {
@@ -255,64 +270,127 @@ func (s *Session) generate(ctx context.Context, task *durable.TaskContext) error
 		agent.EstimateInputTokens(modelRequest) >= s.autoCompaction.BackgroundThresholdTokens {
 		return s.startBackgroundCompaction(ctx, task, request)
 	}
-	if err := s.startAssistantProgress(ctx, task, request.ID); err != nil {
+	request.InFlight = true
+	if err := task.Commit(ctx, func(tx *durable.Tx) error {
+		if err := tx.RecordIntent(phaseModel, request); err != nil {
+			return err
+		}
+		return s.startAssistantProgressTx(tx, request.ID)
+	}); err != nil {
 		return err
 	}
+	defer func() {
+		if ctx.Err() == nil || errors.Is(context.Cause(ctx), durable.ErrTaskCanceled) {
+			return
+		}
+		s.mu.Lock()
+		aborted := s.active.aborted
+		s.mu.Unlock()
+		if aborted {
+			return
+		}
+		cleared := request
+		cleared.InFlight = false
+		err := s.rt.Transaction(context.WithoutCancel(ctx), func(tx *durable.Tx) error {
+			current, err := tx.GetTask(task.Task().ID)
+			if err != nil {
+				return err
+			}
+			if current.Status != durable.Running || current.Phase != phaseModel || current.CancelRequested {
+				return nil
+			}
+			return tx.UpdateRunningCheckpoint(task.Task().ID, phaseModel, cleared)
+		})
+		if err != nil && !errors.Is(err, durable.ErrClosed) && !errors.Is(err, context.Canceled) {
+			slog.Warn("durablesession: clear in-flight model mark failed", "task_id", task.Task().ID, "error", err)
+		}
+	}()
 	s.emit(agent.Event{Type: agent.EventTurnStart})
 	s.emit(agent.Event{Type: agent.EventMessageStart, Message: &agent.Message{Role: "assistant"}})
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	var retryEnd agent.Event
-	report := func(event agent.Event) {
-		switch event.Type {
-		case agent.EventAutoRetryEnd:
-			retryEnd = event
-			return
-		case agent.EventAgentAttemptEnd, agent.EventAgentAttemptStart:
-			s.setModelAttemptEnded(event.Type == agent.EventAgentAttemptEnd)
-		}
-		s.emit(event)
-	}
+	emitted := false
 	modelCtx := s.identityContext(ctx)
-	reply, err := s.controls.Stream(modelCtx, provider, modelRequest, func(block agent.Block) error {
+	reply, streamErr := provider.Stream(modelCtx, modelRequest, func(block agent.Block) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		emitted = true
 		if err := s.appendAssistantProgress(ctx, task, request.ID, block); err != nil {
 			return err
 		}
 		s.emit(agent.Event{Type: agent.EventMessageDelta, Block: &block})
 		return ctx.Err()
-	}, report)
-	if err == nil && reply.StopReason == "deferred" {
-		err = task.Commit(ctx, s.clearAssistantProgress)
-		if err == nil {
-			err = s.acceptDeferred(ctx, task, request, provider, reply.Deferred)
-		}
-		if retryEnd.Type != "" {
-			s.emit(retryEnd)
-		}
-		return err
-	}
+	})
+	request.InFlight = false
 	if err := ctx.Err(); err != nil {
-		if retryEnd.Type != "" {
-			s.endModelAttempt(err, false)
-			s.emit(retryEnd)
-		}
 		return err
 	}
-	return s.completeModel(ctx, task, request, reply, err, retryEnd)
+	if streamErr != nil && !emitted {
+		if delay, retry := s.controls.ModelRetryDelay(request.Attempt+1, streamErr); retry {
+			return s.scheduleModelRetry(ctx, task, request, streamErr, "stream", delay)
+		}
+		if _, retryable := agent.ModelRetryAdvice(streamErr); retryable && request.Attempt >= sdk.MaxModelRetries {
+			defer s.emit(agent.Event{Type: agent.EventAutoRetryEnd, Attempt: request.Attempt, Error: streamErr.Error()})
+			return s.failModelWith(ctx, task, fmt.Errorf("stream assistant response: %w", streamErr),
+				RunFailure{Code: "retry_exhausted", Category: "transient", Recoverable: true, Message: streamErr.Error()})
+		}
+	}
+	if request.Attempt > 0 {
+		event := agent.Event{Type: agent.EventAutoRetryEnd, Attempt: request.Attempt}
+		if streamErr != nil {
+			event.Error = streamErr.Error()
+		}
+		defer s.emit(event)
+	}
+	if streamErr == nil && reply.StopReason == "deferred" {
+		if err := task.Commit(ctx, s.clearAssistantProgress); err != nil {
+			return err
+		}
+		return s.acceptDeferred(ctx, task, request, provider, reply.Deferred)
+	}
+	return s.completeModel(ctx, task, request, reply, streamErr)
 }
 
-func (s *Session) completeModel(ctx context.Context, task *durable.TaskContext, request requestState, reply agent.Reply, err error, retryEnd agent.Event) error {
-	finishRetry := func() {
-		if retryEnd.Type != "" {
-			s.emit(retryEnd)
-			retryEnd = agent.Event{}
+// scheduleModelRetry persists a backoff before the next attempt.
+func (s *Session) scheduleModelRetry(ctx context.Context, task *durable.TaskContext, request requestState, cause error, source string, delay time.Duration) error {
+	request.Attempt++
+	request.InFlight = false
+	request.RetryFrom = source
+	retryAt := s.rt.Now().Add(delay)
+	request.RetryAt = &retryAt
+	request.LastError = cause.Error()
+	err := task.Commit(ctx, func(tx *durable.Tx) error {
+		if err := s.setRetryProgressTx(tx, RetryProgress{
+			RequestID: request.ID, Attempt: request.Attempt, RetryAt: retryAt, Error: cause.Error(),
+		}); err != nil {
+			return err
 		}
+		return tx.Sleep(phaseRetry, request, retryAt)
+	})
+	if err == nil {
+		s.endModelAttempt(cause, true)
 	}
-	defer finishRetry()
+	return err
+}
+
+// retryModelPhase drives one persisted model retry after its backoff elapsed.
+func (s *Session) retryModelPhase(ctx context.Context, task *durable.TaskContext) error {
+	request, err := decodeRequestCheckpoint(task.Task())
+	if err != nil {
+		return err
+	}
+	if s.setModelAttemptEnded(false) {
+		s.emit(agent.Event{Type: agent.EventAgentAttemptStart})
+	}
+	request.RetryAt = nil
+	return task.Commit(ctx, func(tx *durable.Tx) error {
+		return tx.Checkpoint(phaseModel, request)
+	})
+}
+
+func (s *Session) completeModel(ctx context.Context, task *durable.TaskContext, request requestState, reply agent.Reply, err error) error {
 	var stopError error
 	if err == nil && agent.ContextOverflowReason(reply.StopReason) {
 		err = fmt.Errorf("%w: %s", agent.ErrContextOverflow, reply.StopReason)
@@ -321,19 +399,6 @@ func (s *Session) completeModel(ctx context.Context, task *durable.TaskContext, 
 		switch reply.StopReason {
 		case "error", "aborted", "cancelled", "canceled", "pending":
 			stopError = fmt.Errorf("model stopped with reason %q", reply.StopReason)
-		}
-	}
-	if retryEnd.Type != "" {
-		reason := err
-		if reason == nil {
-			reason = stopError
-		}
-		if reason != nil {
-			if retryEnd.Error == "" {
-				retryEnd.Error = reason.Error()
-			}
-			s.endModelAttempt(reason, false)
-			finishRetry()
 		}
 	}
 	if s.controls.AutoCompaction() && agent.IsContextOverflow(err) && !request.OverflowRetried {
@@ -364,14 +429,11 @@ func (s *Session) completeModel(ctx context.Context, task *durable.TaskContext, 
 	entry.StopReason, entry.Usage = reply.StopReason, &reply.Usage
 	entry.ModelUsage = []agent.ModelUsage{reply.AccountedUsage(request.Model)}
 	turn := turnState{Request: request, StopReason: reply.StopReason, Usage: reply.Usage, Calls: calls}
-	next := phaseAdvance
 	if len(calls) > 0 {
-		// Requests checkpointed before batch scheduling keep their serial policy.
 		turn.ToolMode = agent.ToolExecutionSequential
 		if request.ToolExecution != "" {
 			turn.ToolMode = agent.ToolBatchMode(request.ToolExecution, calls, request.toolMode)
 		}
-		next = phaseTools
 	}
 	if err := task.Commit(ctx, func(tx *durable.Tx) error {
 		state, err := readState(tx)
@@ -385,10 +447,11 @@ func (s *Session) completeModel(ctx context.Context, task *durable.TaskContext, 
 		if err := s.startToolRoundProgress(tx, turn); err != nil {
 			return err
 		}
-		if turn.hasResumableTools() {
+		if len(calls) > 0 {
+			// Every call runs as its own durable tool task.
 			return waitToolTasks(tx, &turn)
 		}
-		return tx.Checkpoint(next, turn)
+		return tx.Checkpoint(phaseAdvance, turn)
 	}); err != nil {
 		return err
 	}
@@ -397,6 +460,14 @@ func (s *Session) completeModel(ctx context.Context, task *durable.TaskContext, 
 }
 
 func (s *Session) failModel(ctx context.Context, task *durable.TaskContext, reason error) error {
+	return s.failModelWith(ctx, task, reason, RunFailure{})
+}
+
+// failModelWith settles the generation and records why the turn stopped.
+func (s *Session) failModelWith(ctx context.Context, task *durable.TaskContext, reason error, failure RunFailure) error {
+	if failure.Message == "" {
+		failure.Message = reason.Error()
+	}
 	s.mu.Lock()
 	ended := s.active.modelAttemptEnded
 	s.mu.Unlock()
@@ -411,6 +482,11 @@ func (s *Session) failModel(ctx context.Context, task *durable.TaskContext, reas
 		}
 		if state.Aborted && reason.Error() == context.Canceled.Error() {
 			status = "canceled"
+		}
+		if failure.Code != "" {
+			if err := s.setRunFailureTx(tx, failure); err != nil {
+				return err
+			}
 		}
 		return s.finishTask(tx, &state, reason.Error())
 	})
@@ -433,142 +509,6 @@ func (s *Session) endModelAttempt(reason error, willRetry bool) {
 		s.emit(agent.Event{Type: agent.EventTurnEnd, Error: reason.Error()})
 		s.emit(agent.Event{Type: agent.EventAgentAttemptEnd, Error: reason.Error(), WillRetry: willRetry})
 	}
-}
-
-func (s *Session) runTool(ctx context.Context, task *durable.TaskContext) error {
-	turn, err := decodeTurnCheckpoint(task.Task(), "tool checkpoint")
-	if err != nil {
-		return err
-	}
-	if turn.NextTool < 0 || turn.NextTool >= len(turn.Calls) {
-		return errors.New("tool checkpoint has no pending tool call")
-	}
-	state, err := s.readTaskState(ctx)
-	if err != nil {
-		return err
-	}
-	toolCtx, settle := s.toolContext(ctx, state.Aborted)
-	defer settle()
-	pin := s.pinRecoveredTools(turn.Request)
-	first := turn.NextTool
-	count := 1
-	// Older tool checkpoints have only NextTool. Keep their remaining calls
-	// serial and use their original indexes as journal keys.
-	if turn.ToolMode == agent.ToolExecutionParallel {
-		count = len(turn.Calls) - first
-	}
-	entries := make([]transcript.Entry, count)
-	metas := make([]toolExecMeta, count)
-	type toolBatchItem struct {
-		entry transcript.Entry
-		meta  toolExecMeta
-	}
-	err = task.ToolGroup(func(group *durable.ToolGroup) error {
-		return agent.RunToolBatch(turn.ToolMode, count, func(i int) {
-			block := turn.Calls[first+i].Block
-			s.emit(agent.Event{Type: agent.EventToolExecutionStart, ToolCallID: block.ID, ToolName: block.Name, Block: &block})
-		}, func(i int) (toolBatchItem, error) {
-			index := first + i
-			message, meta, err := s.executeTool(toolCtx, task.Task().ID, group, pin, turn, index, index)
-			if err != nil {
-				return toolBatchItem{}, err
-			}
-			entry := transcript.MessageEntry(message)
-			entry.ID = fmt.Sprintf("%s-tool-%d", turn.Request.ID, index)
-			s.emit(entry.ToolEndEvent(turn.Calls[index].Block.Name))
-			return toolBatchItem{entry: entry, meta: meta}, nil
-		}, func(i int, item toolBatchItem) error {
-			entries[i] = item.entry
-			metas[i] = item.meta
-			return nil
-		})
-	})
-	if err != nil {
-		return err
-	}
-	var batchContexts []string
-	if s.currentHooks() != nil {
-		postItems := make([]postToolItem, 0, count)
-		for i := 0; i < count; i++ {
-			index := first + i
-			call := turn.Calls[index]
-			effArgs := metas[i].EffectiveArgs
-			if len(effArgs) == 0 {
-				effArgs = toolArguments(call)
-			}
-			var aliases []string
-			if binding, ok := pin.bindings[call.Block.Name]; ok {
-				aliases, _ = resolveHookTargetAliases(binding.tool, effArgs)
-			}
-			postItems = append(postItems, postToolItem{
-				EventID:       entries[i].ID,
-				CallID:        call.Block.ID,
-				ToolName:      call.Block.Name,
-				ToolAliases:   aliases,
-				EffectiveArgs: effArgs,
-				Message:       *entries[i].Message,
-				Skip:          metas[i].Skipped || metas[i].PreToolDenied,
-			})
-		}
-		batchContexts, err = s.runPostToolHooks(ctx, postItems)
-		if err != nil {
-			return err
-		}
-	}
-	allContexts := append(slices.Clone(turn.PostToolContext), batchContexts...)
-	turn.NextTool += count
-	next := phaseAdvance
-	if turn.NextTool < len(turn.Calls) {
-		next = phaseTools
-		turn.PostToolContext = allContexts
-	} else {
-		turn.PostToolContext = nil
-	}
-	var contextEntry *transcript.Entry
-	if err := task.Commit(ctx, func(tx *durable.Tx) error {
-		state, err := readState(tx)
-		if err != nil {
-			return err
-		}
-		if toolCtx.Err() != nil {
-			state.Aborted = true
-		}
-		for i := range entries {
-			if err := s.setToolProgressStatus(tx, turn.Request.ID, first+i, ToolDone); err != nil {
-				return err
-			}
-			entries[i].ParentID = state.head()
-			entries[i].Time = time.Now().UTC()
-			if err := appendEntry(tx, &state, &entries[i]); err != nil {
-				return err
-			}
-		}
-		if next == phaseAdvance {
-			if len(allContexts) > 0 {
-				ctxEntry := transcript.MessageEntry(textMessage("custom", strings.Join(allContexts, "\n\n")))
-				ctxEntry.ID = fmt.Sprintf("%s-post-tool-context", turn.Request.ID)
-				ctxEntry.ParentID = state.head()
-				ctxEntry.Time = time.Now().UTC()
-				if err := appendEntry(tx, &state, &ctxEntry); err != nil {
-					return err
-				}
-				contextEntry = &ctxEntry
-			}
-			if err := s.clearToolRoundProgress(tx, turn.Request.ID); err != nil {
-				return err
-			}
-		}
-		return tx.Checkpoint(next, turn)
-	}); err != nil {
-		return err
-	}
-	for _, entry := range entries {
-		s.publishMessage(entry, false)
-	}
-	if contextEntry != nil {
-		s.publishMessage(*contextEntry, false)
-	}
-	return nil
 }
 
 func (s *Session) advance(ctx context.Context, task *durable.TaskContext) error {

@@ -71,7 +71,6 @@ type operation struct {
 	cancelLife        context.CancelFunc
 	ctx               context.Context
 	cancel            context.CancelFunc
-	cancelTools       context.CancelFunc
 	done              chan struct{}
 	aborted           bool
 	compactionStarted durable.TaskID
@@ -130,12 +129,14 @@ func openSession(ctx context.Context, path string, config sdk.Config, opts Optio
 	err = rt.Register(durable.TaskDefinition{
 		Kind: generationKind, Version: schemaVersion, InitialPhase: phasePrepare,
 		Phases: map[string]durable.PhaseFunc{
-			phasePrepare: s.prepare, phaseModel: s.generate, phaseTools: s.runTool, phaseAdvance: s.advance,
+			phasePrepare: s.prepare, phaseModel: s.generate, phaseAdvance: s.advance,
 			phaseCompaction: s.afterModelCompaction,
 			phaseToolTasks:  s.finishToolTasks,
 			phaseDeferred:   s.pollDeferred,
+			phaseRetry:      s.retryModelPhase,
 		},
-		Abort: s.abortGeneration,
+		Abort:   s.abortGeneration,
+		OnFault: s.onGenerationFault,
 	})
 	if err == nil {
 		err = s.registerCompaction()
@@ -208,6 +209,9 @@ func openSession(ctx context.Context, path string, config sdk.Config, opts Optio
 		if err := opts.OnOpen(s); err != nil {
 			return nil, errors.Join(err, rt.Close())
 		}
+	}
+	if err := rt.WakeGatedTasks(ctx, toolTaskKind, toolCallPhase); err != nil {
+		return nil, errors.Join(err, rt.Close())
 	}
 	if err := s.startBackgroundScheduler(ctx); err != nil {
 		return nil, errors.Join(err, rt.Close())
@@ -441,22 +445,16 @@ func (s *Session) Abort() {
 	}
 	op.aborted = true
 	s.inputCalls.Cancel()
-	if op.cancelTools != nil {
-		op.cancelTools()
-		s.mu.Unlock()
-		s.runSubagentAbortHooks(context.Background())
-		return
-	}
 	s.mu.Unlock()
 
 	// A round with independent tool tasks can cancel those tasks while the
 	// scheduler is running, so their cleanup can use the live scheduler.
 	task, err := s.rt.GetTask(op.life, id)
-	if err == nil && task.Phase == phaseDeferred {
+	if err == nil && (task.Phase == phaseDeferred || task.Phase == phaseRetry) {
 		// Persist the abort before interrupting the timed wait.
 		if abortErr := s.markAborted(op.life, id); abortErr != nil &&
 			!errors.Is(abortErr, context.Canceled) && !errors.Is(abortErr, durable.ErrClosed) {
-			slog.Warn("durablesession: markAborted failed for deferred generation", "task_id", id, "error", abortErr)
+			slog.Warn("durablesession: markAborted failed for sleeping generation", "task_id", id, "error", abortErr)
 		}
 	}
 	if err == nil && task.Phase == phaseToolTasks && s.markAborted(op.life, id) == nil {
@@ -505,28 +503,6 @@ func (s *Session) abortParked(id durable.TaskID) {
 			Status:    "error",
 			ErrorKind: err.Error(),
 		})
-	}
-}
-
-// toolContext lets Abort stop tool bodies while the phase records receipts.
-func (s *Session) toolContext(ctx context.Context, aborted bool) (context.Context, func()) {
-	toolCtx, cancel := context.WithCancel(ctx)
-	s.mu.Lock()
-	op := s.active
-	op.cancelTools = cancel
-	if aborted || op.aborted {
-		cancel()
-	}
-	s.mu.Unlock()
-	return toolCtx, func() {
-		s.mu.Lock()
-		op.cancelTools = nil
-		if op.aborted {
-			// Fall back to the normal abort settlement if it raced the commit.
-			op.cancel()
-		}
-		s.mu.Unlock()
-		cancel()
 	}
 }
 
@@ -757,6 +733,9 @@ func (s *Session) submit(ctx context.Context, message agent.Message, start gener
 			return err
 		}
 		state.Active = id
+		if err := s.clearProgress(tx); err != nil {
+			return err
+		}
 		if reqTrace := agent.IdentityFromContext(ctx).TraceID; reqTrace != "" {
 			state.TraceID = reqTrace
 		} else if state.TraceID == "" {
@@ -844,6 +823,9 @@ func (s *Session) submitQueued(ctx context.Context, start generationStart) (dura
 			return err
 		}
 		state.Active = id
+		if err := s.clearProgress(tx); err != nil {
+			return err
+		}
 		if reqTrace := agent.IdentityFromContext(ctx).TraceID; reqTrace != "" {
 			state.TraceID = reqTrace
 		} else if state.TraceID == "" {
@@ -896,7 +878,7 @@ func (s *Session) submitQueued(ctx context.Context, start generationStart) (dura
 }
 
 func (s *Session) drive(op *operation, id durable.TaskID) error {
-	runErr := s.runDeferredUntilIdle(op.ctx, id)
+	runErr := s.runUntilParkedOrIdle(op.ctx, id)
 	s.mu.Lock()
 	aborted := op.aborted
 	s.mu.Unlock()
@@ -923,6 +905,15 @@ func (s *Session) drive(op *operation, id durable.TaskID) error {
 	}
 	if err := s.retire(op.life, task); err != nil {
 		return err
+	}
+	if task.Kind == generationKind && (task.Status == durable.Failed || task.Status == durable.Faulted) && !aborted {
+		progress, err := s.Progress(op.life)
+		if err != nil && !errors.Is(err, durable.ErrClosed) {
+			return errors.Join(runErr, err)
+		}
+		if progress.RunFailure != nil {
+			return progress.RunFailure
+		}
 	}
 	if task.Kind == compactionKind {
 		if aborted {
@@ -990,7 +981,7 @@ func (s *Session) retire(ctx context.Context, task durable.Task) error {
 			}
 		}
 		if task.Kind == generationKind {
-			if err := s.clearProgress(tx); err != nil {
+			if err := s.clearLiveProgressTx(tx); err != nil {
 				return err
 			}
 			if err := settleTurnSubmission(tx, task.ID, turnStatusFromTask(task), task.Error); err != nil {
@@ -1037,7 +1028,7 @@ func (s *Session) markAborted(ctx context.Context, id durable.TaskID) error {
 		if err := tx.PutDocument(stateDocument, state); err != nil {
 			return err
 		}
-		if task.Kind == compactionKind || task.Phase == phaseDeferred {
+		if task.Kind == compactionKind || task.Phase == phaseDeferred || task.Phase == phaseRetry {
 			return tx.Cancel(id, context.Canceled.Error())
 		}
 		if err := cancelModelCompaction(tx, task); err != nil {

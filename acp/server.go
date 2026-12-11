@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/sdk"
 )
 
 // ErrSessionNotFound indicates an unknown session ID.
@@ -59,6 +60,14 @@ type SessionHandle interface {
 type SlashCommandResult struct {
 	Text     string
 	Snapshot *SessionSnapshot
+}
+
+// TaskResumer is optionally implemented by a SessionHandle that exposes its
+// durable tasks and can resume a parked turn.
+type TaskResumer interface {
+	Tasks(ctx context.Context) (SessionTasksResult, error)
+	SignalTask(ctx context.Context, taskID int64, key string, value json.RawMessage) (string, error)
+	ResumeTurn(ctx context.Context) error
 }
 
 // SlashCommandHandler is optionally implemented by a SessionHandle to advertise
@@ -233,11 +242,19 @@ func (s *Server) handleFrame(ctx context.Context, line []byte) {
 	}
 
 	// Run session/prompt asynchronously so session/cancel and other RPCs stay responsive.
-	if req.Method == "session/prompt" {
+	if req.Method == "session/prompt" || req.Method == "session/resume_turn" {
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
-			result, rpcErr := s.handlePrompt(ctx, req.Params)
+			var (
+				result any
+				rpcErr *RPCError
+			)
+			if req.Method == "session/prompt" {
+				result, rpcErr = s.handlePrompt(ctx, req.Params)
+			} else {
+				result, rpcErr = s.handleResumeTurn(ctx, req.Params)
+			}
 			if rpcErr != nil {
 				_ = s.transport.SendError(req.ID, rpcErr.Code, rpcErr.Message, rpcErr.Data)
 				return
@@ -338,6 +355,10 @@ func (s *Server) dispatchRequest(ctx context.Context, method string, params json
 		return s.handleSetMode(ctx, params)
 	case "session/set_config_option":
 		return s.handleSetConfigOption(ctx, params)
+	case "session/tasks":
+		return s.handleSessionTasks(ctx, params)
+	case "session/signal_task":
+		return s.handleSessionSignalTask(ctx, params)
 	default:
 		return nil, &RPCError{Code: ErrCodeMethodNotFound, Message: fmt.Sprintf("method not found: %s", method)}
 	}
@@ -694,28 +715,11 @@ func (s *Server) handlePrompt(ctx context.Context, params json.RawMessage) (Prom
 		return PromptResult{}, &RPCError{Code: ErrCodeInvalidParams, Message: err.Error()}
 	}
 
-	turnCtx, cancelTurn := context.WithCancel(ctx)
-	turnDone := make(chan struct{})
-	ms.turnMu.Lock()
-	if ms.turnActive {
-		ms.turnMu.Unlock()
-		cancelTurn()
-		return PromptResult{}, &RPCError{Code: ErrCodeInternalError, Message: "session already has an active prompt"}
+	turnCtx, finishTurn, rpcErr := ms.beginTurn(ctx)
+	if rpcErr != nil {
+		return PromptResult{}, rpcErr
 	}
-	ms.turnActive = true
-	ms.turnCancel = cancelTurn
-	ms.turnDone = turnDone
-	ms.turnMu.Unlock()
-
-	defer func() {
-		cancelTurn()
-		ms.turnMu.Lock()
-		ms.turnActive = false
-		ms.turnCancel = nil
-		ms.turnDone = nil
-		ms.turnMu.Unlock()
-		close(turnDone)
-	}()
+	defer finishTurn()
 
 	if slashHandler, ok := ms.handle.(SlashCommandHandler); ok && len(p.Prompt) == 1 && p.Prompt[0].Type == "text" {
 		if trimmed := strings.TrimSpace(p.Prompt[0].Text); strings.HasPrefix(trimmed, "/") {
@@ -765,6 +769,10 @@ func (s *Server) handlePrompt(ctx context.Context, params json.RawMessage) (Prom
 			Usage:      streamer.usage(),
 		}, nil
 	}
+	if errors.Is(promptErr, sdk.ErrSessionParked) {
+		// The turn parked on a durable checkpoint; it resumes explicitly.
+		return PromptResult{StopReason: "parked", Usage: streamer.usage()}, nil
+	}
 	if promptErr != nil {
 		return PromptResult{}, &RPCError{Code: ErrCodeInternalError, Message: promptErr.Error()}
 	}
@@ -772,6 +780,111 @@ func (s *Server) handlePrompt(ctx context.Context, params json.RawMessage) (Prom
 		StopReason: streamer.stopReason(),
 		Usage:      streamer.usage(),
 	}, nil
+}
+
+func (s *Server) sessionResumer(sessionID string) (*managedSession, TaskResumer, *RPCError) {
+	ms := s.getSession(sessionID)
+	if ms == nil {
+		return nil, nil, &RPCError{Code: ErrCodeResourceNotFound, Message: "session not found"}
+	}
+	resumer, ok := ms.handle.(TaskResumer)
+	if !ok {
+		return nil, nil, &RPCError{Code: ErrCodeInvalidRequest, Message: "session does not support durable task controls"}
+	}
+	return ms, resumer, nil
+}
+
+func (s *Server) handleSessionTasks(ctx context.Context, params json.RawMessage) (SessionTasksResult, *RPCError) {
+	var p SessionTasksParams
+	if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.SessionID) == "" {
+		return SessionTasksResult{}, &RPCError{Code: ErrCodeInvalidParams, Message: "sessionId is required"}
+	}
+	_, resumer, rpcErr := s.sessionResumer(p.SessionID)
+	if rpcErr != nil {
+		return SessionTasksResult{}, rpcErr
+	}
+	result, err := resumer.Tasks(ctx)
+	if err != nil {
+		return SessionTasksResult{}, &RPCError{Code: ErrCodeInternalError, Message: err.Error()}
+	}
+	if result.Tasks == nil {
+		result.Tasks = []SessionTaskInfo{}
+	}
+	return result, nil
+}
+
+func (s *Server) handleSessionSignalTask(ctx context.Context, params json.RawMessage) (SessionSignalTaskResult, *RPCError) {
+	var p SessionSignalTaskParams
+	if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.SessionID) == "" || p.TaskID <= 0 || p.Key == "" {
+		return SessionSignalTaskResult{}, &RPCError{Code: ErrCodeInvalidParams, Message: "sessionId, taskId and key are required"}
+	}
+	_, resumer, rpcErr := s.sessionResumer(p.SessionID)
+	if rpcErr != nil {
+		return SessionSignalTaskResult{}, rpcErr
+	}
+	result, err := resumer.SignalTask(ctx, p.TaskID, p.Key, p.Value)
+	if err != nil {
+		return SessionSignalTaskResult{}, &RPCError{Code: ErrCodeInternalError, Message: err.Error()}
+	}
+	return SessionSignalTaskResult{Result: result}, nil
+}
+
+func (s *Server) handleResumeTurn(ctx context.Context, params json.RawMessage) (PromptResult, *RPCError) {
+	var p SessionResumeTurnParams
+	if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.SessionID) == "" {
+		return PromptResult{}, &RPCError{Code: ErrCodeInvalidParams, Message: "sessionId is required"}
+	}
+	ms, resumer, rpcErr := s.sessionResumer(p.SessionID)
+	if rpcErr != nil {
+		return PromptResult{}, rpcErr
+	}
+	turnCtx, finishTurn, rpcErr := ms.beginTurn(ctx)
+	if rpcErr != nil {
+		return PromptResult{}, rpcErr
+	}
+	defer finishTurn()
+
+	streamer := newTurnStreamer(s, p.SessionID, ms.handle.Snapshot().ContextWindow)
+	unsubscribe := ms.handle.Subscribe(streamer.onEvent)
+	resumeErr := resumer.ResumeTurn(turnCtx)
+	unsubscribe()
+
+	switch {
+	case turnCtx.Err() != nil || errors.Is(resumeErr, context.Canceled) || streamer.wasAborted():
+		return PromptResult{StopReason: "cancelled", Usage: streamer.usage()}, nil
+	case errors.Is(resumeErr, sdk.ErrSessionParked):
+		return PromptResult{StopReason: "parked", Usage: streamer.usage()}, nil
+	case resumeErr != nil:
+		return PromptResult{}, &RPCError{Code: ErrCodeInternalError, Message: resumeErr.Error()}
+	default:
+		return PromptResult{StopReason: streamer.stopReason(), Usage: streamer.usage()}, nil
+	}
+}
+
+func (ms *managedSession) beginTurn(ctx context.Context) (context.Context, func(), *RPCError) {
+	turnCtx, cancelTurn := context.WithCancel(ctx)
+	turnDone := make(chan struct{})
+	ms.turnMu.Lock()
+	if ms.turnActive {
+		ms.turnMu.Unlock()
+		cancelTurn()
+		return nil, nil, &RPCError{Code: ErrCodeInternalError, Message: "session already has an active prompt"}
+	}
+	ms.turnActive = true
+	ms.turnCancel = cancelTurn
+	ms.turnDone = turnDone
+	ms.turnMu.Unlock()
+
+	finish := func() {
+		cancelTurn()
+		ms.turnMu.Lock()
+		ms.turnActive = false
+		ms.turnCancel = nil
+		ms.turnDone = nil
+		ms.turnMu.Unlock()
+		close(turnDone)
+	}
+	return turnCtx, finish, nil
 }
 
 func (s *Server) sendUpdate(sessionID string, update any, meta map[string]any) error {

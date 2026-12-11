@@ -333,6 +333,9 @@ func (s *Session) promptKeyedMessage(ctx context.Context, turnKey string, messag
 			return err
 		}
 		state.Active = id
+		if err := s.clearProgress(tx); err != nil {
+			return err
+		}
 		if reqTrace := agent.IdentityFromContext(ctx).TraceID; reqTrace != "" {
 			state.TraceID = reqTrace
 		} else if state.TraceID == "" {
@@ -597,6 +600,9 @@ func (s *Session) RetryFailedTurn(ctx context.Context, baseTurnKey, nextAttemptK
 			return err
 		}
 		state.Active = id
+		if err := s.clearProgress(tx); err != nil {
+			return err
+		}
 		if reqTrace := agent.IdentityFromContext(ctx).TraceID; reqTrace != "" {
 			state.TraceID = reqTrace
 		} else if state.TraceID == "" {

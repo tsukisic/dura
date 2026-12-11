@@ -15,6 +15,8 @@ import (
 
 var cleanupDocument = durable.DocumentDefinition{Key: "abort-cleanup", Version: 1}
 
+const crashExit = 86
+
 func abortRecoveryTask(abort durable.PhaseFunc) durable.TaskDefinition {
 	return durable.TaskDefinition{
 		Kind: "recover-abort", Version: 1, InitialPhase: "start", Abort: abort,
