@@ -724,6 +724,7 @@ func (s *Session) submit(ctx context.Context, message agent.Message, start gener
 	var traceID string
 	var sessionID string
 	var placements []compactionPlacement
+	turnKey := rand.Text()
 	entries := incompleteToolResults(s.Messages())
 	s.mu.Lock()
 	lastSelection := transcript.BranchModel(s.entries, s.head())
@@ -733,7 +734,11 @@ func (s *Session) submit(ctx context.Context, message agent.Message, start gener
 		entry.Model = start.Request.Model
 	}
 	entries = append(entries, entry)
-	err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
+	inputHash, err := hashTurnMessage(message)
+	if err != nil {
+		return 0, nil, err
+	}
+	err = s.rt.Transaction(ctx, func(tx *durable.Tx) error {
 		state, err := readState(tx)
 		if err != nil {
 			return err
@@ -746,7 +751,7 @@ func (s *Session) submit(ctx context.Context, message agent.Message, start gener
 			return err
 		}
 		id, err = tx.Submit(durable.Submission{
-			Key: rand.Text(), Kind: generationKind, Version: schemaVersion, Input: start,
+			Key: turnKey, Kind: generationKind, Version: schemaVersion, Input: start,
 		})
 		if err != nil {
 			return err
@@ -766,6 +771,16 @@ func (s *Session) submit(ctx context.Context, message agent.Message, start gener
 			if err := appendEntry(tx, &state, &entries[i]); err != nil {
 				return err
 			}
+		}
+		if _, err := tx.PutSubmission(durable.TurnSubmission{
+			ConversationID: durable.RootConversationID,
+			TurnKey:        turnKey,
+			InputHash:      inputHash,
+			GenerationID:   id,
+			UserEntryID:    entries[len(entries)-1].ID,
+			Status:         durable.SubmissionRunning,
+		}); err != nil {
+			return err
 		}
 		return nil
 	})
@@ -800,6 +815,7 @@ func (s *Session) submitQueued(ctx context.Context, start generationStart) (dura
 	lastSelection := transcript.BranchModel(s.entries, s.head())
 	s.mu.Unlock()
 	steering, followUp := s.controls.QueueModes()
+	turnKey := rand.Text()
 	err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
 		state, err := readState(tx)
 		if err != nil {
@@ -822,7 +838,7 @@ func (s *Session) submitQueued(ctx context.Context, start generationStart) (dura
 			return err
 		}
 		id, err = tx.Submit(durable.Submission{
-			Key: rand.Text(), Kind: generationKind, Version: schemaVersion, Input: start,
+			Key: turnKey, Kind: generationKind, Version: schemaVersion, Input: start,
 		})
 		if err != nil {
 			return err
@@ -851,6 +867,19 @@ func (s *Session) submitQueued(ctx context.Context, start generationStart) (dura
 			if err := appendEntry(tx, &state, &entries[i]); err != nil {
 				return err
 			}
+		}
+		userEntryID := ""
+		if len(entries) > 0 {
+			userEntryID = entries[len(entries)-1].ID
+		}
+		if _, err := tx.PutSubmission(durable.TurnSubmission{
+			ConversationID: durable.RootConversationID,
+			TurnKey:        turnKey,
+			GenerationID:   id,
+			UserEntryID:    userEntryID,
+			Status:         durable.SubmissionRunning,
+		}); err != nil {
+			return err
 		}
 		return nil
 	})
@@ -942,7 +971,7 @@ func (s *Session) retire(ctx context.Context, task durable.Task) error {
 		}
 		if state.Active == 0 {
 			if task.Kind == generationKind {
-				if err := recordTurnOutcome(tx, &state, task.ID, turnStatusFromTask(task), task.Error); err != nil {
+				if err := settleTurnSubmission(tx, task.ID, turnStatusFromTask(task), task.Error); err != nil {
 					return err
 				}
 				return tx.PutDocument(stateDocument, state)
@@ -964,7 +993,7 @@ func (s *Session) retire(ctx context.Context, task durable.Task) error {
 			if err := s.clearProgress(tx); err != nil {
 				return err
 			}
-			if err := recordTurnOutcome(tx, &state, task.ID, turnStatusFromTask(task), task.Error); err != nil {
+			if err := settleTurnSubmission(tx, task.ID, turnStatusFromTask(task), task.Error); err != nil {
 				return err
 			}
 		}

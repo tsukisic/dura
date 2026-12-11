@@ -7,29 +7,28 @@ import (
 	"errors"
 	"net/url"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
-func TestV6ToolsSchemaMigratesToV7PreservingPendingAndReceipts(t *testing.T) {
+func TestTerminalSchemaPreservesPendingAndSettledToolReceipts(t *testing.T) {
 	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "v6.sqlite")
+	path := filepath.Join(t.TempDir(), "v8.sqlite")
 	dsn := url.URL{Scheme: "file", Path: filepath.ToSlash(path)}
 	db, err := sql.Open("sqlite", dsn.String())
 	if err != nil {
 		t.Fatal(err)
 	}
-	v6Schema := strings.Replace(schema, "\tsnapshot_ref TEXT NOT NULL DEFAULT '',\n", "", 1)
-	if _, err := db.Exec(v6Schema + `
+	if _, err := db.Exec(schema + `
+		INSERT INTO conversations (id, kind, status, created_at) VALUES ('root', 'root', 'active', 0);
 		INSERT INTO tasks (id, request_key, kind, version, input, status, phase)
-		VALUES (1, 'req', 'v6-task', 1, 'null', 'pending', 'run');
+		VALUES (1, 'req', 'v8-task', 1, 'null', 'pending', 'run');
 		INSERT INTO tools (task_id, key, intent_id, name, arguments, replay, status)
 		VALUES (1, 'k-safe', 'int-safe', 'read', '{}', 'safe', 'intent');
 		INSERT INTO tools (task_id, key, intent_id, name, arguments, replay, status)
 		VALUES (1, 'k-unsafe', 'int-unsafe', 'write', '{}', 'unsafe', 'intent');
 		INSERT INTO tools (task_id, key, intent_id, name, arguments, replay, status, result)
 		VALUES (1, 'k-done', 'int-done', 'done', '{}', 'unsafe', 'completed', '"ok"');
-		PRAGMA user_version = 6;
+		PRAGMA user_version = 8;
 	`); err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +38,7 @@ func TestV6ToolsSchemaMigratesToV7PreservingPendingAndReceipts(t *testing.T) {
 
 	r, err := Open(path)
 	if err != nil {
-		t.Fatalf("Open v6 db: %v", err)
+		t.Fatalf("Open v8 db: %v", err)
 	}
 	defer r.Close()
 
@@ -47,7 +46,7 @@ func TestV6ToolsSchemaMigratesToV7PreservingPendingAndReceipts(t *testing.T) {
 	var unsafeStatus, doneStatus ToolStatus
 	var safeRecovered, doneReused bool
 	if err := r.Register(TaskDefinition{
-		Kind: "v6-task", Version: 1, InitialPhase: "run",
+		Kind: "v8-task", Version: 1, InitialPhase: "run",
 		Phases: map[string]PhaseFunc{"run": func(ctx context.Context, task *TaskContext) error {
 			out1, err := task.Tool(ctx, ToolCall{Key: "k-safe", Name: "read", Arguments: map[string]any{}, Replay: ReplaySafe}, func(_ context.Context, intent ToolIntent) (any, error) {
 				safeRan++
@@ -87,7 +86,7 @@ func TestV6ToolsSchemaMigratesToV7PreservingPendingAndReceipts(t *testing.T) {
 		t.Fatal(err)
 	}
 	if safeRan != 1 || !safeRecovered || unsafeStatus != ToolInterrupted || doneRan != 0 || doneStatus != ToolCompleted || !doneReused {
-		t.Fatalf("unexpected v6 migration outcomes: safeRan=%d safeRecovered=%v unsafe=%s doneRan=%d done=%s reused=%v",
+		t.Fatalf("unexpected reopened tool outcomes: safeRan=%d safeRecovered=%v unsafe=%s doneRan=%d done=%s reused=%v",
 			safeRan, safeRecovered, unsafeStatus, doneRan, doneStatus, doneReused)
 	}
 }

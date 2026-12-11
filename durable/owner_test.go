@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -112,8 +113,8 @@ func TestOwnerHandleAcquireInspectConsumeAndRetain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("retained.InspectRaw: %v", err)
 	}
-	if !raw2.Exists || raw2.SchemaVersion != 7 {
-		t.Fatalf("retained.InspectRaw = %+v, want Exists=true SchemaVersion=7", raw2)
+	if !raw2.Exists || raw2.SchemaVersion != 8 {
+		t.Fatalf("retained.InspectRaw = %+v, want Exists=true SchemaVersion=8", raw2)
 	}
 	if _, ok := raw2.Document("test.doc"); !ok {
 		t.Fatal("expected test.doc in InspectRaw documents")
@@ -157,10 +158,10 @@ func TestReleaseOwnerSameFileGuard(t *testing.T) {
 	}
 }
 
-func TestInspectRawLegacySchemasAndNoMutation(t *testing.T) {
+func TestInspectRawTerminalSchemaAndNoMutation(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	ctx := context.Background()
 
-	// v0: empty uninitialized SQLite file
 	t.Run("v0_uninitialized", func(t *testing.T) {
 		p := filepath.Join(t.TempDir(), "v0.sqlite")
 		db, err := sql.Open("sqlite", p)
@@ -170,12 +171,18 @@ func TestInspectRawLegacySchemasAndNoMutation(t *testing.T) {
 		if _, err := db.Exec(`CREATE TABLE dummy (x INT)`); err != nil {
 			t.Fatal(err)
 		}
-		_ = db.Close()
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
 		owner, err := durable.AcquireOwnership(p)
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer owner.Close()
+		t.Cleanup(func() {
+			if err := owner.Close(); err != nil {
+				t.Errorf("owner.Close v0: %v", err)
+			}
+		})
 		raw, err := owner.InspectRaw(ctx)
 		if err != nil {
 			t.Fatalf("InspectRaw v0: %v", err)
@@ -185,133 +192,179 @@ func TestInspectRawLegacySchemasAndNoMutation(t *testing.T) {
 		}
 	})
 
-	// v1: legacy documents table, no cancel_requested/background/restarts/snapshot_ref
-	t.Run("v1_legacy", func(t *testing.T) {
-		p := filepath.Join(t.TempDir(), "v1.sqlite")
-		db, err := sql.Open("sqlite", p)
+	t.Run("v8_full_read", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "v8.sqlite")
+		r, err := durable.Open(p)
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = db.Exec(`
-			PRAGMA user_version = 1;
-			CREATE TABLE tasks (
-				id INTEGER PRIMARY KEY, owner INTEGER, request_key TEXT NOT NULL,
-				kind TEXT NOT NULL, version INTEGER NOT NULL, input BLOB NOT NULL,
-				status TEXT NOT NULL, phase TEXT NOT NULL, checkpoint BLOB, park BLOB,
-				wake BLOB, result BLOB, error TEXT NOT NULL DEFAULT '', held_status TEXT NOT NULL DEFAULT ''
-			);
-			CREATE TABLE tools (
-				task_id INTEGER NOT NULL, key TEXT NOT NULL, intent_id TEXT NOT NULL UNIQUE,
-				name TEXT NOT NULL, arguments BLOB NOT NULL, replay TEXT NOT NULL,
-				status TEXT NOT NULL, result BLOB, error TEXT NOT NULL DEFAULT '',
-				PRIMARY KEY (task_id, key)
-			);
-			CREATE TABLE documents (
-				key TEXT NOT NULL, revision INTEGER NOT NULL, version INTEGER NOT NULL, value BLOB NOT NULL,
-				PRIMARY KEY (key, revision)
-			);
-			INSERT INTO tasks (id, request_key, kind, version, input, status, phase)
-				VALUES (1, 'k1', 'demo', 1, '{}', 'running', 'p1');
-			INSERT INTO tools (task_id, key, intent_id, name, arguments, replay, status)
-				VALUES (1, 't1', 'intent-v1', 'bash', '{}', 'unsafe', 'intent');
-			INSERT INTO documents (key, revision, version, value) VALUES ('dura.conversation', 1, 1, '{"count":0}');
-		`)
-		if err != nil {
+		if err := r.Register(durable.TaskDefinition{
+			Kind: "demo", Version: 1, InitialPhase: "p1",
+			Phases: map[string]durable.PhaseFunc{
+				"p1": func(ctx context.Context, task *durable.TaskContext) error {
+					return task.Commit(ctx, func(tx *durable.Tx) error {
+						return tx.Checkpoint("p2", nil)
+					})
+				},
+				"p2": func(context.Context, *durable.TaskContext) error { return nil },
+			},
+		}); err != nil {
 			t.Fatal(err)
 		}
-		_ = db.Close()
+		var taskID durable.TaskID
+		if err := r.Transaction(ctx, func(tx *durable.Tx) error {
+			var err error
+			taskID, err = tx.Submit(durable.Submission{Key: "k1", Kind: "demo", Version: 1})
+			if err != nil {
+				return err
+			}
+			if err := tx.PutDocument(durable.DocumentDefinition{Key: "dura.conversation", Version: 1}, map[string]int{"count": 0}); err != nil {
+				return err
+			}
+			if err := tx.EnsureConversation(durable.Conversation{ID: "child-1", ParentID: durable.RootConversationID, Kind: "child"}); err != nil {
+				return err
+			}
+			if _, err := tx.AppendEntry(durable.RootConversationID, durable.EntryRecord{ID: "e1", Type: "message", Data: []byte(`{"n":1}`)}); err != nil {
+				return err
+			}
+			if _, err := tx.AppendEntry("child-1", durable.EntryRecord{ID: "c1", Type: "message", Data: []byte(`{"n":2}`)}); err != nil {
+				return err
+			}
+			if _, err := tx.PutSubmission(durable.TurnSubmission{
+				ConversationID: durable.RootConversationID,
+				TurnKey:        "turn-1",
+				InputHash:      "hash",
+				GenerationID:   taskID,
+				UserEntryID:    "e1",
+			}); err != nil {
+				return err
+			}
+			_, err = tx.PutSubmission(durable.TurnSubmission{
+				ConversationID: "child-1",
+				TurnKey:        "child-turn",
+				GenerationID:   0,
+			})
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Transaction(ctx, func(tx *durable.Tx) error {
+			return tx.Cancel(taskID, "stop")
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Close(); err != nil {
+			t.Fatal(err)
+		}
 
 		owner, err := durable.AcquireOwnership(p)
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer owner.Close()
+		t.Cleanup(func() {
+			if err := owner.Close(); err != nil {
+				t.Errorf("owner.Close v8: %v", err)
+			}
+		})
 		raw, err := owner.InspectRaw(ctx)
 		if err != nil {
-			t.Fatalf("InspectRaw v1: %v", err)
+			t.Fatalf("InspectRaw v8: %v", err)
 		}
-		if raw.SchemaVersion != 1 || len(raw.LiveTasks) != 1 || raw.LiveTasks[0].Status != durable.Running {
-			t.Fatalf("unexpected v1 tasks: %+v", raw)
+		if raw.SchemaVersion != 8 || raw.Uninitialized {
+			t.Fatalf("unexpected v8 header: %+v", raw)
 		}
-		inFlight := raw.InFlightTools()
-		if len(inFlight) != 1 || inFlight[0].IntentID != "intent-v1" || inFlight[0].ReplayPolicy != durable.ReplayUnsafe {
-			t.Fatalf("unexpected v1 tools: %+v", inFlight)
+		if len(raw.Tasks) != 1 || raw.Tasks[0].ConversationID != durable.RootConversationID {
+			t.Fatalf("unexpected v8 tasks: %+v", raw.Tasks)
+		}
+		if len(raw.Conversations) != 2 {
+			t.Fatalf("unexpected v8 conversations: %+v", raw.Conversations)
+		}
+		rootEntries := raw.ConversationEntries(durable.RootConversationID)
+		if len(rootEntries) != 1 || rootEntries[0].ID != "e1" {
+			t.Fatalf("unexpected root entries: %+v", rootEntries)
+		}
+		childEntries := raw.ConversationEntries("child-1")
+		if len(childEntries) != 1 || childEntries[0].ID != "c1" {
+			t.Fatalf("unexpected child entries: %+v", childEntries)
+		}
+		rootSubs := raw.ConversationSubmissions(durable.RootConversationID)
+		if len(rootSubs) != 1 || rootSubs[0].TurnKey != "turn-1" || rootSubs[0].GenerationID != taskID {
+			t.Fatalf("unexpected root submissions: %+v", rootSubs)
+		}
+		childSubs := raw.ConversationSubmissions("child-1")
+		if len(childSubs) != 1 || childSubs[0].TurnKey != "child-turn" {
+			t.Fatalf("unexpected child submissions: %+v", childSubs)
 		}
 		if _, ok := raw.Document("dura.conversation"); !ok {
-			t.Fatal("missing v1 dura.conversation document")
+			t.Fatal("missing dura.conversation document")
 		}
-		// Verify InspectRaw did NOT mutate user_version or reset running task.
+
+		// InspectRaw must stay read-only: user_version and the live task survive.
 		db2, err := sql.Open("sqlite", p)
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer db2.Close()
+		t.Cleanup(func() {
+			if err := db2.Close(); err != nil {
+				t.Errorf("db2.Close: %v", err)
+			}
+		})
 		var uv int
-		var st string
-		_ = db2.QueryRow("PRAGMA user_version").Scan(&uv)
-		_ = db2.QueryRow("SELECT status FROM tasks WHERE id = 1").Scan(&st)
-		if uv != 1 || st != "running" {
-			t.Fatalf("InspectRaw mutated DB: user_version=%d status=%q", uv, st)
+		var status string
+		if err := db2.QueryRow("PRAGMA user_version").Scan(&uv); err != nil {
+			t.Fatal(err)
+		}
+		if err := db2.QueryRow("SELECT status FROM tasks WHERE id = ?", int64(taskID)).Scan(&status); err != nil {
+			t.Fatal(err)
+		}
+		if uv != 8 || status == "running" {
+			t.Fatalf("InspectRaw mutated DB: user_version=%d status=%q", uv, status)
 		}
 	})
 
-	// v4 and v6: document_records + documents, v4 lacks background/restarts, v6 lacks tools.snapshot_ref
-	for _, ver := range []int{4, 6} {
-		t.Run("v"+string(rune('0'+ver))+"_legacy", func(t *testing.T) {
+	t.Run("unsupported_versions_rejected", func(t *testing.T) {
+		t.Setenv("HOME", t.TempDir())
+		for _, version := range []int{1, 4, 6, 7, 9} {
 			p := filepath.Join(t.TempDir(), "legacy.sqlite")
 			db, err := sql.Open("sqlite", p)
 			if err != nil {
 				t.Fatal(err)
 			}
-			extraTaskCols := ""
-			if ver >= 5 {
-				extraTaskCols = ", background INTEGER NOT NULL DEFAULT 0, restarts INTEGER NOT NULL DEFAULT 0, abort_running INTEGER NOT NULL DEFAULT 0"
-			}
-			_, err = db.Exec(`
-				CREATE TABLE tasks (
-					id INTEGER PRIMARY KEY, owner INTEGER, request_key TEXT NOT NULL,
-					kind TEXT NOT NULL, version INTEGER NOT NULL, input BLOB NOT NULL,
-					status TEXT NOT NULL, phase TEXT NOT NULL, checkpoint BLOB, park BLOB,
-					wake BLOB, result BLOB, error TEXT NOT NULL DEFAULT '', held_status TEXT NOT NULL DEFAULT '',
-					cancel_requested INTEGER NOT NULL DEFAULT 0, cancel_reason TEXT NOT NULL DEFAULT ''` + extraTaskCols + `
-				);
-				CREATE TABLE tools (
-					task_id INTEGER NOT NULL, key TEXT NOT NULL, intent_id TEXT NOT NULL UNIQUE,
-					name TEXT NOT NULL, arguments BLOB NOT NULL, replay TEXT NOT NULL,
-					status TEXT NOT NULL, result BLOB, error TEXT NOT NULL DEFAULT '',
-					PRIMARY KEY (task_id, key)
-				);
-				CREATE TABLE commits (seq INTEGER PRIMARY KEY, changes BLOB NOT NULL DEFAULT '{}');
-				CREATE TABLE document_records (id INTEGER PRIMARY KEY, owner INTEGER, key TEXT NOT NULL, created_at INTEGER NOT NULL, retired_at INTEGER);
-				CREATE TABLE documents (document_id INTEGER NOT NULL, revision INTEGER NOT NULL, version INTEGER NOT NULL, value BLOB NOT NULL, commit_seq INTEGER NOT NULL, PRIMARY KEY (document_id, revision));
-				INSERT INTO tasks (id, request_key, kind, version, input, status, phase) VALUES (1, 'k', 'demo', 1, '{}', 'running', 'p');
-				INSERT INTO tools (task_id, key, intent_id, name, arguments, replay, status) VALUES (1, 't1', 'int-legacy', 'write', '{}', 'unsafe', 'intent');
-				INSERT INTO document_records (id, key, created_at) VALUES (1, 'dura.conversation', 1);
-				INSERT INTO documents (document_id, revision, version, value, commit_seq) VALUES (1, 1, 1, '{"count":0}', 1);
-			`)
-			if err != nil {
+			if _, err := db.Exec("CREATE TABLE tasks (id INTEGER PRIMARY KEY, request_key TEXT NOT NULL)"); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := db.Exec("PRAGMA user_version = " + string(rune('0'+ver))); err != nil {
+			if _, err := db.Exec("PRAGMA user_version = " + strconv.Itoa(version)); err != nil {
 				t.Fatal(err)
 			}
-			_ = db.Close()
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
 
 			owner, err := durable.AcquireOwnership(p)
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer owner.Close()
-			raw, err := owner.InspectRaw(ctx)
+			_, err = owner.InspectRaw(ctx)
+			if closeErr := owner.Close(); closeErr != nil {
+				t.Fatalf("owner.Close v%d: %v", version, closeErr)
+			}
+			if !errors.Is(err, durable.ErrUnsupportedSchema) {
+				t.Fatalf("InspectRaw v%d error = %v, want ErrUnsupportedSchema", version, err)
+			}
+			db2, err := sql.Open("sqlite", p)
 			if err != nil {
-				t.Fatalf("InspectRaw v%d: %v", ver, err)
+				t.Fatal(err)
 			}
-			if raw.SchemaVersion != ver || len(raw.LiveTasks) != 1 || len(raw.Tools) != 1 {
-				t.Fatalf("unexpected v%d raw: %+v", ver, raw)
+			var uv int
+			if scanErr := db2.QueryRow("PRAGMA user_version").Scan(&uv); scanErr != nil {
+				t.Fatal(scanErr)
 			}
-			if _, ok := raw.Document("dura.conversation"); !ok {
-				t.Fatalf("missing v%d dura.conversation doc", ver)
+			if closeErr := db2.Close(); closeErr != nil {
+				t.Fatal(closeErr)
 			}
-		})
-	}
+			if uv != version {
+				t.Fatalf("InspectRaw v%d mutated user_version to %d", version, uv)
+			}
+		}
+	})
 }

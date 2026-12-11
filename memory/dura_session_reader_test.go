@@ -3,9 +3,7 @@ package memory
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +11,7 @@ import (
 	"time"
 
 	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/durablesession"
 	"github.com/tsukisic/dura/sdk"
 	"github.com/tsukisic/dura/transcript"
@@ -46,74 +45,6 @@ func openTestDuraSession(t *testing.T, dbPath, cwd string, replyFn func(agent.Re
 		t.Fatalf("open durable session %s: %v", dbPath, err)
 	}
 	return s
-}
-
-func seedLegacyDuraV1OrV2DB(t *testing.T, path string, version int, cwd string) {
-	t.Helper()
-	dsn := url.URL{Scheme: "file", Path: filepath.ToSlash(path)}
-	db, err := sql.Open("sqlite", dsn.String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-
-	_, err = db.Exec(fmt.Sprintf(`
-		CREATE TABLE documents (
-			key TEXT NOT NULL,
-			revision INTEGER NOT NULL,
-			version INTEGER NOT NULL,
-			value BLOB NOT NULL,
-			PRIMARY KEY (key, revision)
-		);
-		PRAGMA user_version = %d;
-	`, version))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	ts1 := time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
-	ts2 := time.Date(2026, 11, 1, 10, 1, 0, 0, time.UTC)
-	metaJSON, _ := json.Marshal(transcript.TranscriptMetadata{
-		ID:        fmt.Sprintf("legacy-v%d-sess", version),
-		CWD:       cwd,
-		Timestamp: ts1,
-	})
-	entry1 := transcript.Entry{
-		ID:      "e1",
-		Type:    transcript.EntryMessage,
-		Time:    ts1,
-		Message: &agent.Message{Role: "user", Content: []agent.Block{{Type: "text", Text: fmt.Sprintf("legacy v%d user question", version)}}},
-	}
-	entry2 := transcript.Entry{
-		ID:       "e2",
-		ParentID: "e1",
-		Type:     transcript.EntryMessage,
-		Time:     ts2,
-		Message:  &agent.Message{Role: "assistant", Content: []agent.Block{{Type: "text", Text: fmt.Sprintf("legacy v%d assistant answer", version)}}},
-	}
-	e1JSON, _ := json.Marshal(entry1)
-	e2JSON, _ := json.Marshal(entry2)
-	stateJSON, _ := json.Marshal(map[string]any{
-		"sessionId": fmt.Sprintf("legacy-v%d-sess", version),
-		"count":     2,
-		"head":      "e2",
-	})
-
-	rows := []struct {
-		key string
-		rev int
-		val []byte
-	}{
-		{"dura.conversation.metadata", 1, metaJSON},
-		{"dura.conversation.message/1", 2, e1JSON},
-		{"dura.conversation.message/2", 3, e2JSON},
-		{"dura.conversation", 4, stateJSON},
-	}
-	for _, r := range rows {
-		if _, err := db.Exec(`INSERT INTO documents (key, revision, version, value) VALUES (?, ?, 1, ?)`, r.key, r.rev, r.val); err != nil {
-			t.Fatal(err)
-		}
-	}
 }
 
 func countDuraEvents(t *testing.T, store *Store, sessionID string) (int, []string, []string) {
@@ -344,7 +275,8 @@ func TestDuraSessionReader_BranchedConversationAttribution(t *testing.T) {
 	}
 }
 
-func TestDuraSessionReader_LegacyV1V2AndUninitializedEmptyDB(t *testing.T) {
+func TestDuraSessionReader_V0SkippedV8ScannedLegacyRejected(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	engine, store, _ := sessionEngine(t)
 	ctx := context.Background()
 
@@ -354,40 +286,68 @@ func TestDuraSessionReader_LegacyV1V2AndUninitializedEmptyDB(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Legacy v1 and v2 Dura DB fixtures (watermark from MAX(revision) FROM documents).
-	v1Path := filepath.Join(sessionsRoot, "legacy-v1.sqlite")
-	v2Path := filepath.Join(sessionsRoot, "legacy-v2.sqlite")
-	seedLegacyDuraV1OrV2DB(t, v1Path, 1, workDir)
-	seedLegacyDuraV1OrV2DB(t, v2Path, 2, workDir)
+	// 1. A real v8 session with one turn.
+	v8Path := filepath.Join(sessionsRoot, "v8.sqlite")
+	s := openTestDuraSession(t, v8Path, workDir, func(agent.Request) agent.Reply {
+		return agent.Reply{
+			StopReason: "stop",
+			Content:    []agent.Block{{Type: "text", Text: "v8 assistant answer"}},
+		}
+	})
+	if err := s.Prompt(ctx, "v8 user question"); err != nil {
+		t.Fatalf("v8 prompt: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
 
-	// 2. Brand-new empty SQLite file with PRAGMA user_version == 0 (before schema init commits).
+	// 2. Brand-new empty SQLite file with PRAGMA user_version == 0.
 	emptyPath := filepath.Join(sessionsRoot, "brand-new-empty.sqlite")
 	emptyDB, err := sql.Open("sqlite", emptyPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := emptyDB.Exec(`PRAGMA user_version = 0`); err != nil {
+	if _, err := emptyDB.Exec(`CREATE TABLE dummy (x INT)`); err != nil {
 		t.Fatal(err)
 	}
 	if err := emptyDB.Close(); err != nil {
 		t.Fatal(err)
 	}
 
-	// Verify ReadTranscriptSnapshot directly for v0, v1, v2.
+	// 3. A legacy v1 artifact that must be rejected, not silently scanned.
+	legacyPath := filepath.Join(sessionsRoot, "legacy-v1.sqlite")
+	legacyDB, err := sql.Open("sqlite", legacyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legacyDB.Exec(`
+		CREATE TABLE documents (
+			key TEXT NOT NULL,
+			revision INTEGER NOT NULL,
+			version INTEGER NOT NULL,
+			value BLOB NOT NULL,
+			PRIMARY KEY (key, revision)
+		);
+		PRAGMA user_version = 1;
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacyDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
 	snap0, err := durablesession.ReadTranscriptSnapshot(ctx, emptyPath)
 	if err != nil || !snap0.Uninitialized || snap0.SchemaVersion != 0 {
 		t.Fatalf("expected Uninitialized=true nil err for user_version=0, got snap=%+v err=%v", snap0, err)
 	}
-	snap1, err := durablesession.ReadTranscriptSnapshot(ctx, v1Path)
-	if err != nil || snap1.SchemaVersion != 1 || snap1.WatermarkSeq != 4 || len(snap1.Entries) != 2 {
-		t.Fatalf("unexpected v1 snapshot: snap=%+v err=%v", snap1, err)
+	snap8, err := durablesession.ReadTranscriptSnapshot(ctx, v8Path)
+	if err != nil || snap8.SchemaVersion != 8 || len(snap8.Entries) == 0 {
+		t.Fatalf("unexpected v8 snapshot: snap=%+v err=%v", snap8, err)
 	}
-	snap2, err := durablesession.ReadTranscriptSnapshot(ctx, v2Path)
-	if err != nil || snap2.SchemaVersion != 2 || snap2.WatermarkSeq != 4 || len(snap2.Entries) != 2 {
-		t.Fatalf("unexpected v2 snapshot: snap=%+v err=%v", snap2, err)
+	if _, err := durablesession.ReadTranscriptSnapshot(ctx, legacyPath); err == nil {
+		t.Fatal("expected legacy v1 snapshot to be rejected")
 	}
 
-	// Scan all three via engine.ScanSessions.
 	roots := &SessionSourceRoots{Dura: []string{sessionsRoot}}
 	report, err := engine.ScanSessions(ctx, SessionScanOptions{
 		Roots:       roots,
@@ -397,48 +357,87 @@ func TestDuraSessionReader_LegacyV1V2AndUninitializedEmptyDB(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ScanSessions: %v", err)
 	}
-	if report.Retryable != 0 || report.GaveUp != 0 {
-		t.Fatalf("expected zero errors on v1/v2/v0 fixtures, got %+v", report)
+	if report.Scanned != 1 || report.SkippedUnchanged != 1 {
+		t.Fatalf("expected 1 scanned (v8) and 1 skipped (v0), got %+v", report)
 	}
-	if report.Scanned != 2 || report.SkippedUnchanged != 1 {
-		t.Fatalf("expected 2 scanned (v1+v2) and 1 skipped (v0), got %+v", report)
+	if report.Retryable+report.GaveUp != 1 {
+		t.Fatalf("expected the legacy artifact to record exactly one failure, got %+v", report)
 	}
-	// Verify v0 empty DB did NOT advance/save a watermark!
+	// The v0 DB must NOT advance or save a watermark.
 	if wm, ok, err := loadWatermark(store, sessionScanJob, "dura/brand-new-empty"); err != nil || ok {
 		t.Fatalf("user_version==0 DB must not save a watermark: ok=%v wm=%+v err=%v", ok, wm, err)
 	}
-	// Verify v1 and v2 events were ingested with schema_version & watermark_seq recorded.
-	for _, v := range []int{1, 2} {
-		sid := fmt.Sprintf("legacy-v%d-sess", v)
-		n, _, bodies := countDuraEvents(t, store, sid)
-		if n != 2 || !strings.Contains(strings.Join(bodies, "\n"), fmt.Sprintf("legacy v%d user question", v)) {
-			t.Fatalf("missing legacy v%d events: n=%d bodies=%v", v, n, bodies)
+	sid := snap8.SessionID
+	n, _, bodies := countDuraEvents(t, store, sid)
+	if n == 0 || !strings.Contains(strings.Join(bodies, "\n"), "v8 user question") {
+		t.Fatalf("missing v8 events: n=%d bodies=%v", n, bodies)
+	}
+}
+
+// TestDuraSessionReader_ChildConversationDoesNotMoveRootWatermark proves that
+// writes into a non-root conversation never advance the root watermark, so the
+// memory scanner does not rescan the session.
+func TestDuraSessionReader_ChildConversationDoesNotMoveRootWatermark(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx := context.Background()
+	sessionsRoot := t.TempDir()
+	workDir := filepath.Join(t.TempDir(), "repo-child")
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(sessionsRoot, "child.sqlite")
+
+	s := openTestDuraSession(t, dbPath, workDir, func(agent.Request) agent.Reply {
+		return agent.Reply{
+			StopReason: "stop",
+			Content:    []agent.Block{{Type: "text", Text: "root assistant answer"}},
 		}
-		wm, ok, err := loadWatermark(store, sessionScanJob, "dura/"+sid)
-		if err != nil || !ok || wm.CursorOffset != 4 {
-			t.Fatalf("expected v%d watermark_seq=4, got ok=%v wm=%+v err=%v", v, ok, wm, err)
-		}
-		st, ok := decodeDuraWatermark(wm.PrefixFingerprint)
-		if !ok || st.SchemaVersion != v || st.WatermarkSeq != 4 || st.LastEntryID != "e2" {
-			t.Fatalf("unexpected v%d structured watermark: ok=%v st=%+v", v, ok, st)
-		}
+	})
+	if err := s.Prompt(ctx, "root user question"); err != nil {
+		t.Fatalf("root prompt: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
 	}
 
-	// Also test BaselineOnFirstRun uses ReadTranscriptSnapshot (skips v0 without saving watermark, baselines v1/v2).
-	engineBase, storeBase, _ := sessionEngine(t)
-	baseReport, err := engineBase.ScanSessions(ctx, SessionScanOptions{
-		Roots:              roots,
-		BaselineOnFirstRun: true,
-		Now:                time.Now().Add(time.Hour),
-	})
+	before, err := durablesession.ReadTranscriptSnapshot(ctx, dbPath)
 	if err != nil {
-		t.Fatalf("baseline scan: %v", err)
+		t.Fatal(err)
 	}
-	if baseReport.SkippedBaseline != 2 {
-		t.Fatalf("expected 2 baselined (v1+v2) and v0 skipped cleanly, got %+v", baseReport)
+
+	// Write a child conversation's entries and documents directly.
+	rt, err := durable.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if wm, ok, err := loadWatermark(storeBase, sessionScanJob, "dura/brand-new-empty"); err != nil || ok {
-		t.Fatalf("baseline must not save watermark for user_version==0 DB: ok=%v wm=%+v err=%v", ok, wm, err)
+	if err := rt.Transaction(ctx, func(tx *durable.Tx) error {
+		if err := tx.EnsureConversation(durable.Conversation{ID: "child-1", ParentID: durable.RootConversationID, Kind: "child"}); err != nil {
+			return err
+		}
+		for _, id := range []string{"c1", "c2", "c3"} {
+			if _, err := tx.AppendEntry("child-1", durable.EntryRecord{
+				ID: id, Type: "message", Data: []byte(`{"child":true}`),
+			}); err != nil {
+				return err
+			}
+		}
+		return tx.PutConversationDocument("child-1", durable.DocumentDefinition{Key: "dura.child.state", Version: 1}, map[string]int{"n": 3})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	after, err := durablesession.ReadTranscriptSnapshot(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.WatermarkSeq != before.WatermarkSeq {
+		t.Fatalf("child conversation moved the root watermark: %d -> %d", before.WatermarkSeq, after.WatermarkSeq)
+	}
+	if len(after.Entries) != len(before.Entries) || after.HeadEntryID != before.HeadEntryID {
+		t.Fatalf("child conversation changed the root transcript: before=%+v after=%+v", before, after)
 	}
 }
 

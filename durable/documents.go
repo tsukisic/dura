@@ -55,11 +55,12 @@ type DocumentID int64
 // DocumentRecord describes the lifetime of one document. Owner is zero for
 // global documents. RetiredAt is zero while the document is current.
 type DocumentRecord struct {
-	ID        DocumentID
-	Key       string
-	Owner     TaskID
-	CreatedAt CommitSeq
-	RetiredAt CommitSeq
+	ID             DocumentID
+	Key            string
+	Owner          TaskID
+	ConversationID string
+	CreatedAt      CommitSeq
+	RetiredAt      CommitSeq
 }
 
 type DocumentChangeKind string
@@ -81,16 +82,16 @@ type DocumentChange struct {
 	SourceRevision int64
 }
 
-const documentColumns = `r.id, r.key, coalesce(r.owner, 0), r.created_at,
+const documentColumns = `r.id, r.key, coalesce(r.owner, 0), r.conversation_id, r.created_at,
 	coalesce(r.retired_at, 0), d.revision, d.version, d.value, d.commit_seq`
 const documentRows = "SELECT " + documentColumns + " FROM document_records r JOIN documents d ON d.document_id = r.id"
-const documentAddress = "coalesce(r.owner, 0) = ? AND r.key = ?"
+const documentAddress = "r.conversation_id = ? AND coalesce(r.owner, 0) = ? AND r.key = ?"
 const currentDocument = documentRows + " WHERE " + documentAddress + " AND r.retired_at IS NULL ORDER BY d.revision DESC LIMIT 1"
 
 func scanDocument(row rowScanner) (Document, error) {
 	var doc Document
 	var value []byte
-	err := row.Scan(&doc.Record.ID, &doc.Record.Key, &doc.Record.Owner, &doc.Record.CreatedAt,
+	err := row.Scan(&doc.Record.ID, &doc.Record.Key, &doc.Record.Owner, &doc.Record.ConversationID, &doc.Record.CreatedAt,
 		&doc.Record.RetiredAt, &doc.Revision, &doc.StoredVersion, &value, &doc.Commit)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Document{}, ErrNotFound
@@ -121,23 +122,34 @@ func (def DocumentDefinition) materialize(doc Document) (Document, error) {
 }
 
 type documentKey struct {
-	owner TaskID
-	key   string
+	conversation string
+	owner        TaskID
+	key          string
 }
 
-func keyFor(record DocumentRecord) documentKey { return documentKey{record.Owner, record.Key} }
+func normalizeConversation(id string) string {
+	if id == "" {
+		return RootConversationID
+	}
+	return id
+}
+
+func keyFor(record DocumentRecord) documentKey {
+	return documentKey{normalizeConversation(record.ConversationID), record.Owner, record.Key}
+}
 
 // Snapshot returns the current document without persisting a migration.
 func (r *Runtime) Snapshot(ctx context.Context, def DocumentDefinition) (Document, error) {
-	return r.readDocument(ctx, def, currentDocument, 0, def.Key)
+	return r.readDocument(ctx, def, currentDocument, RootConversationID, 0, def.Key)
 }
 
-func (tx *Tx) currentDocument(owner TaskID, key string) (Document, error) {
-	address := documentKey{owner, key}
+func (tx *Tx) currentDocument(conversation string, owner TaskID, key string) (Document, error) {
+	conversation = normalizeConversation(conversation)
+	address := documentKey{conversation, owner, key}
 	if err := tx.awaitPublication(&address); err != nil {
 		return Document{}, err
 	}
-	return scanDocument(tx.sql.QueryRowContext(tx.ctx, currentDocument, owner, key))
+	return scanDocument(tx.sql.QueryRowContext(tx.ctx, currentDocument, conversation, owner, key))
 }
 
 func (r *Runtime) readDocument(ctx context.Context, def DocumentDefinition, query string, args ...any) (Document, error) {
@@ -157,17 +169,23 @@ func (r *Runtime) readDocument(ctx context.Context, def DocumentDefinition, quer
 // Document reads the current document in this transaction. Typed access
 // stages a newer version if migration is required.
 func (tx *Tx) Document(def DocumentDefinition) (Document, error) {
-	return tx.document(0, def)
+	return tx.document(RootConversationID, 0, def)
 }
 
-func (tx *Tx) document(owner TaskID, def DocumentDefinition) (Document, error) {
+// ConversationDocument reads a document owned by a specific conversation.
+func (tx *Tx) ConversationDocument(conversationID string, def DocumentDefinition) (Document, error) {
+	return tx.document(normalizeConversation(conversationID), 0, def)
+}
+
+func (tx *Tx) document(conversation string, owner TaskID, def DocumentDefinition) (Document, error) {
+	conversation = normalizeConversation(conversation)
 	if err := tx.check(); err != nil {
 		return Document{}, err
 	}
 	if err := def.validate(); err != nil {
 		return Document{}, err
 	}
-	doc, err := tx.currentDocument(owner, def.Key)
+	doc, err := tx.currentDocument(conversation, owner, def.Key)
 	if err != nil {
 		return Document{}, err
 	}
@@ -183,11 +201,11 @@ func (tx *Tx) document(owner TaskID, def DocumentDefinition) (Document, error) {
 
 // GetOrCreateDocument calls initial in the transaction if the key is absent.
 func (tx *Tx) GetOrCreateDocument(def DocumentDefinition, initial func() (any, error)) (Document, error) {
-	return tx.getOrCreateDocument(0, def, initial)
+	return tx.getOrCreateDocument(RootConversationID, 0, def, initial)
 }
 
-func (tx *Tx) getOrCreateDocument(owner TaskID, def DocumentDefinition, initial func() (any, error)) (Document, error) {
-	doc, err := tx.document(owner, def)
+func (tx *Tx) getOrCreateDocument(conversation string, owner TaskID, def DocumentDefinition, initial func() (any, error)) (Document, error) {
+	doc, err := tx.document(conversation, owner, def)
 	if !errors.Is(err, ErrNotFound) {
 		return doc, err
 	}
@@ -202,39 +220,46 @@ func (tx *Tx) getOrCreateDocument(owner TaskID, def DocumentDefinition, initial 
 	if err != nil {
 		return Document{}, err
 	}
-	return tx.createDocument(owner, def.Key, def.Version, data)
+	return tx.createDocument(conversation, owner, def.Key, def.Version, data)
 }
 
 // PutDocument creates or replaces a document. Multiple writes, including
 // migration, produce one final revision per incarnation in a commit.
 func (tx *Tx) PutDocument(def DocumentDefinition, value any) error {
-	return tx.putDocument(0, def, value)
+	return tx.putDocument(RootConversationID, 0, def, value)
 }
 
-func (tx *Tx) putDocument(owner TaskID, def DocumentDefinition, value any) error {
+// PutConversationDocument writes a document scoped to a specific conversation.
+func (tx *Tx) PutConversationDocument(conversationID string, def DocumentDefinition, value any) error {
+	return tx.putDocument(normalizeConversation(conversationID), 0, def, value)
+}
+
+func (tx *Tx) putDocument(conversation string, owner TaskID, def DocumentDefinition, value any) error {
+	conversation = normalizeConversation(conversation)
 	data, err := json.Marshal(value)
 	if err != nil {
 		return err
 	}
-	doc, err := tx.document(owner, def)
+	doc, err := tx.document(conversation, owner, def)
 	switch {
 	case errors.Is(err, ErrNotFound):
-		_, err = tx.createDocument(owner, def.Key, def.Version, data)
+		_, err = tx.createDocument(conversation, owner, def.Key, def.Version, data)
 	case err == nil:
 		_, err = tx.writeDocument(doc, data)
 	}
 	return err
 }
 
-func (tx *Tx) createDocument(owner TaskID, key string, version int, data []byte) (Document, error) {
+func (tx *Tx) createDocument(conversation string, owner TaskID, key string, version int, data []byte) (Document, error) {
+	conversation = normalizeConversation(conversation)
 	seq, err := tx.commitSequence()
 	if err != nil {
 		return Document{}, err
 	}
 	var record DocumentRecord
-	record.Key, record.Owner, record.CreatedAt = key, owner, seq
-	err = tx.mutateReturning(&record.ID, `INSERT INTO document_records (owner, key, created_at)
-		VALUES (nullif(?, 0), ?, ?) RETURNING id`, owner, key, seq)
+	record.Key, record.Owner, record.ConversationID, record.CreatedAt = key, owner, conversation, seq
+	err = tx.mutateReturning(&record.ID, `INSERT INTO document_records (owner, conversation_id, key, created_at)
+		VALUES (nullif(?, 0), ?, ?, ?) RETURNING id`, owner, conversation, key, seq)
 	if err != nil {
 		return Document{}, err
 	}
@@ -279,7 +304,7 @@ func (tx *Tx) retireDocumentRecord(record DocumentRecord) error {
 }
 
 func (tx *Tx) retireTaskDocuments(owner TaskID) error {
-	rows, err := tx.query(`SELECT id, key, created_at FROM document_records
+	rows, err := tx.query(`SELECT id, key, conversation_id, created_at FROM document_records
 		WHERE owner = ? AND retired_at IS NULL`, owner)
 	if err != nil {
 		return err
@@ -288,7 +313,7 @@ func (tx *Tx) retireTaskDocuments(owner TaskID) error {
 	var records []DocumentRecord
 	for rows.Next() {
 		record := DocumentRecord{Owner: owner}
-		if err := rows.Scan(&record.ID, &record.Key, &record.CreatedAt); err != nil {
+		if err := rows.Scan(&record.ID, &record.Key, &record.ConversationID, &record.CreatedAt); err != nil {
 			return err
 		}
 		records = append(records, record)

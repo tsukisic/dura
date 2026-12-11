@@ -42,7 +42,7 @@ func TestTerminalTaskRetiresLegacyOwnedDocumentRecords(t *testing.T) {
 		if err := tx.PutDocument(state, "global"); err != nil {
 			return err
 		}
-		doc, err := tx.createDocument(owner, state.Key, state.Version, []byte(`"owned"`))
+		doc, err := tx.createDocument(RootConversationID, owner, state.Key, state.Version, []byte(`"owned"`))
 		if err != nil {
 			return err
 		}
