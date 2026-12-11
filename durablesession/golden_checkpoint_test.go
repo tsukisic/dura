@@ -257,6 +257,7 @@ func (p *goldenDeferredProvider) PollDeferred(_ context.Context, _, token string
 func (p *goldenDeferredProvider) CancelDeferred(_ context.Context, _, _ string) error { return nil }
 
 func TestGoldenBe31570ReopenRecovery(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	t.Run("partial_legacy_nextTool_reopen", func(t *testing.T) {
 		ctx := t.Context()
 		path := filepath.Join(t.TempDir(), "legacy-tools.sqlite")
@@ -366,7 +367,11 @@ func TestGoldenBe31570ReopenRecovery(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer s.Close()
+		t.Cleanup(func() {
+			if err := s.Close(); err != nil {
+				t.Errorf("close session: %v", err)
+			}
+		})
 		if err := s.Resume(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -458,6 +463,7 @@ func TestGoldenBe31570ReopenRecovery(t *testing.T) {
 	})
 
 	t.Run("native_entries_transcript_reopen", func(t *testing.T) {
+		t.Setenv("HOME", t.TempDir())
 		ctx := t.Context()
 		path := filepath.Join(t.TempDir(), "native-entries.sqlite")
 		seed := []transcript.Entry{
@@ -490,7 +496,11 @@ func TestGoldenBe31570ReopenRecovery(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer s.Close()
+		t.Cleanup(func() {
+			if err := s.Close(); err != nil {
+				t.Errorf("close session: %v", err)
+			}
+		})
 		if err := s.Prompt(ctx, "linear q2"); err != nil {
 			t.Fatal(err)
 		}
