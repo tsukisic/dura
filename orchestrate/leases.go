@@ -32,8 +32,7 @@ func CanonicalLeasePath(path string) (string, error) {
 // PathsOverlap reports whether canonical paths a and b are equal or one is an
 // ancestor directory of the other.
 func PathsOverlap(a, b string) bool {
-	a, b = filepath.Clean(a), filepath.Clean(b)
-	return a == b || isPathAncestor(a, b) || isPathAncestor(b, a)
+	return durable.PathsOverlap(a, b)
 }
 
 func isPathAncestor(ancestor, target string) bool {

@@ -505,3 +505,190 @@ func TestW3B3b_SharedRootJournalFreezeBlocksParentAndSubagent(t *testing.T) {
 		t.Fatalf("subagent Prepare on frozen journal = %v, want ErrJournalFrozen", err)
 	}
 }
+
+// TestReattachSessionPreservesActiveEphemeralWriteLease verifies that calling
+// AttachSession again on an already-open session does not wipe an active root
+// ephemeral write lease (e.g. held by an in-flight root bash tool).
+func TestReattachSessionPreservesActiveEphemeralWriteLease(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx := context.Background()
+	workDir := t.TempDir()
+	dbPath := filepath.Join(t.TempDir(), "reattach.sqlite")
+
+	prov := providerFunc(func(_ context.Context, _ agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
+		return stopTextReply("ok"), nil
+	})
+	mgr := NewTreeManager(TreeConfig{
+		Pool:       NewPool(PoolConfig{MaxConcurrency: 2, AllowedMode: codingtools.ModeExecute}),
+		Provider:   prov,
+		Model:      "mock",
+		WorkDir:    workDir,
+		ParentMode: "host",
+		MaxDepth:   1,
+	})
+	s, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
+		Provider: prov,
+		Model:    "mock",
+		CWD:      workDir,
+		Tools:    mgr.Tools(),
+	}, mgr.SessionOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("s.Close: %v", err)
+		}
+	})
+
+	leaseKey, err := mgr.AcquireWriteLease(ctx, durable.RootConversationID, workDir)
+	if err != nil {
+		t.Fatalf("AcquireWriteLease(root): %v", err)
+	}
+	if leaseKey == "" {
+		t.Fatal("expected non-empty ephemeral root lease key")
+	}
+
+	// Re-attaching the same session must only refresh hooks and preserve the active ephemeral lease.
+	if err := mgr.AttachSession(s); err != nil {
+		t.Fatalf("second AttachSession: %v", err)
+	}
+
+	var leases []durable.WriteLease
+	if err := s.Transaction(ctx, func(tx *durable.Tx) error {
+		var err error
+		leases, err = tx.ListWriteLeases()
+		return err
+	}); err != nil {
+		t.Fatalf("ListWriteLeases: %v", err)
+	}
+	if len(leases) != 1 || leases[0].LeaseKey != leaseKey || leases[0].Scope != "ephemeral" {
+		t.Fatalf("expected active ephemeral lease %q to survive re-AttachSession, got %+v", leaseKey, leases)
+	}
+}
+
+type prepareWindowRaceTool struct {
+	path        string
+	onPrepare   func(ctx context.Context) error
+	cleanedRefs []string
+}
+
+func (t *prepareWindowRaceTool) Spec() agent.ToolSpec {
+	return agent.ToolSpec{Name: "write", Description: "race test write"}
+}
+
+func (t *prepareWindowRaceTool) ReplayPolicy() durable.ReplayPolicy {
+	return durable.ReplayContained
+}
+
+func (t *prepareWindowRaceTool) ResolveContainedPath(_ json.RawMessage) (string, error) {
+	return t.path, nil
+}
+
+func (t *prepareWindowRaceTool) ToolRecovery() *durable.ToolRecovery {
+	return &durable.ToolRecovery{
+		Prepare: func(ctx context.Context, _ string, _ json.RawMessage) (string, error) {
+			if t.onPrepare != nil {
+				if err := t.onPrepare(ctx); err != nil {
+					return "", err
+				}
+			}
+			return "snap-race-1", nil
+		},
+		Recover: func(_ context.Context, _ durable.ToolIntent) error { return nil },
+		Cleanup: func(_ context.Context, ref string) {
+			t.cleanedRefs = append(t.cleanedRefs, ref)
+		},
+	}
+}
+
+func (t *prepareWindowRaceTool) Execute(_ context.Context, _ json.RawMessage, _ func(string)) ([]agent.Block, error) {
+	return []agent.Block{{Type: "text", Text: "written"}}, nil
+}
+
+// TestParentToolIntentCommitRechecksWriteLeaseOverlap verifies that if a subagent
+// acquires a conflicting write lease in the window between a root ReplayContained
+// tool's Prepare returning and RecordToolIntent committing, the commit transaction
+// rejects the intent, cleans up the pre-image, and leaves no unsettled tool intent.
+func TestParentToolIntentCommitRechecksWriteLeaseOverlap(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx := context.Background()
+	workDir := t.TempDir()
+	dbPath := filepath.Join(t.TempDir(), "intent-race.sqlite")
+	targetPath := filepath.Join(workDir, "target.txt")
+
+	var mgr *TreeManager
+	raceTool := &prepareWindowRaceTool{
+		path: targetPath,
+		onPrepare: func(callCtx context.Context) error {
+			// Inject a conflicting subagent write lease right before Prepare returns,
+			// simulating a subagent acquiring a lease in the Prepare -> Commit window.
+			_, err := mgr.AcquireWriteLease(callCtx, "sub-racer", workDir)
+			return err
+		},
+	}
+
+	var calls int
+	prov := providerFunc(func(_ context.Context, req agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
+		calls++
+		if calls == 1 {
+			return toolCallReply(makeToolBlock("w1", "write", `{"path":"target.txt","content":"hello"}`)), nil
+		}
+		return stopTextReply("done"), nil
+	})
+	mgr = NewTreeManager(TreeConfig{
+		Pool:       NewPool(PoolConfig{MaxConcurrency: 2, AllowedMode: codingtools.ModeExecute}),
+		Provider:   prov,
+		Model:      "mock",
+		WorkDir:    workDir,
+		ParentMode: "host",
+		MaxDepth:   1,
+	})
+	s, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
+		Provider: prov,
+		Model:    "mock",
+		CWD:      workDir,
+		Tools:    []agent.Tool{raceTool},
+	}, mgr.SessionOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("s.Close: %v", err)
+		}
+	})
+
+	if err := s.Prompt(ctx, "write target"); err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+
+	// Verify tool call received a write lease conflict error.
+	var sawConflict bool
+	for _, msg := range s.Messages() {
+		if msg.Role == "tool" && msg.ToolCallID == "w1" && msg.IsError {
+			for _, b := range msg.Content {
+				if strings.Contains(b.Text, "write lease conflict") {
+					sawConflict = true
+				}
+			}
+		}
+	}
+	if !sawConflict {
+		t.Fatalf("expected root tool call w1 to fail with write lease conflict, msgs=%+v", s.Messages())
+	}
+	if len(raceTool.cleanedRefs) != 1 || raceTool.cleanedRefs[0] != "snap-race-1" {
+		t.Fatalf("expected pre-image snap-race-1 to be cleaned up on commit conflict, got %v", raceTool.cleanedRefs)
+	}
+	var activeIntents []durable.ActiveIntentPath
+	if err := s.Transaction(ctx, func(tx *durable.Tx) error {
+		var err error
+		activeIntents, err = tx.ActiveToolIntentPaths()
+		return err
+	}); err != nil {
+		t.Fatalf("ActiveToolIntentPaths: %v", err)
+	}
+	if len(activeIntents) != 0 {
+		t.Fatalf("expected 0 unsettled tool intents after commit conflict, got %+v", activeIntents)
+	}
+}

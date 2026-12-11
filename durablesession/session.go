@@ -200,6 +200,11 @@ func openSession(ctx context.Context, path string, config sdk.Config, opts Optio
 	if err := s.flushModelSelection(ctx); err != nil {
 		return nil, errors.Join(err, rt.Close())
 	}
+	if err := rt.Transaction(ctx, func(tx *durable.Tx) error {
+		return tx.DeleteStaleWriteLeases()
+	}); err != nil {
+		return nil, errors.Join(err, rt.Close())
+	}
 	if opts.OnOpen != nil {
 		if err := opts.OnOpen(s); err != nil {
 			return nil, errors.Join(err, rt.Close())

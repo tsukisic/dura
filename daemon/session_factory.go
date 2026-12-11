@@ -122,6 +122,12 @@ type SessionFactory interface {
 	BuildToolCatalog(ctx context.Context, params SessionOpenParams) ([]agent.Tool, func() error, error)
 }
 
+// ToolCandidateFactory optionally builds both root and active-subagent tool
+// catalogs for grouped fingerprint verification.
+type ToolCandidateFactory interface {
+	BuildToolCandidate(ctx context.Context, name string, params SessionOpenParams, childConvIDs []string, raw durable.RawInspection) (ToolCandidate, func() error, error)
+}
+
 // StandardFactoryConfig configures StandardSessionFactory.
 type StandardFactoryConfig struct {
 	HomeDir               string
@@ -663,6 +669,57 @@ func (f *StandardSessionFactory) BuildToolCatalog(ctx context.Context, params Se
 		return nil, nil, err
 	}
 	return rt.cand.Tools, rt.closeResources, nil
+}
+
+// BuildToolCandidate constructs a candidate live tool catalog for both the root
+// session and any active subagent conversations needing fingerprint verification.
+func (f *StandardSessionFactory) BuildToolCandidate(
+	ctx context.Context,
+	name string,
+	params SessionOpenParams,
+	childConvIDs []string,
+	raw durable.RawInspection,
+) (ToolCandidate, func() error, error) {
+	rt, err := f.prepareRuntime(ctx, params, false)
+	if err != nil {
+		return ToolCandidate{}, nil, err
+	}
+	cand := ToolCandidate{Name: name, Tools: rt.cand.Tools}
+	closers := []func() error{rt.closeResources}
+	closeAll := func() error {
+		var errs []error
+		for i := len(closers) - 1; i >= 0; i-- {
+			if closers[i] != nil {
+				errs = append(errs, closers[i]())
+			}
+		}
+		return errors.Join(errs...)
+	}
+	if len(childConvIDs) == 0 {
+		return cand, closeAll, nil
+	}
+	state, _, err := orchestrate.DecodeTreeStateFromDocuments(raw.Documents)
+	if err != nil {
+		_ = closeAll()
+		return ToolCandidate{}, nil, err
+	}
+	cand.ChildTools = make(map[string][]agent.Tool, len(childConvIDs))
+	for _, cid := range childConvIDs {
+		rec, ok := state.Agents[cid]
+		if !ok {
+			continue
+		}
+		childTools, closer, err := rt.treeMgr.BuildChildToolCatalog(ctx, rec)
+		if err != nil {
+			_ = closeAll()
+			return ToolCandidate{}, nil, fmt.Errorf("subagent %q tool catalog: %w", cid, err)
+		}
+		if closer != nil {
+			closers = append(closers, closer)
+		}
+		cand.ChildTools[cid] = childTools
+	}
+	return cand, closeAll, nil
 }
 
 // OpenSession opens or creates a ManagedSession, consuming params.Owner if supplied.

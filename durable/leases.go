@@ -1,6 +1,57 @@
 package durable
 
-import "strings"
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// ErrWriteLeaseConflict is returned when a write lease or tool intent overlaps
+// an active write_leases row owned by another conversation.
+var ErrWriteLeaseConflict = errors.New("durable: write lease conflict")
+
+// PathsOverlap reports whether canonical paths a and b are equal or one is an
+// ancestor directory of the other.
+func PathsOverlap(a, b string) bool {
+	a, b = filepath.Clean(a), filepath.Clean(b)
+	return a == b || isPathAncestor(a, b) || isPathAncestor(b, a)
+}
+
+func isPathAncestor(ancestor, target string) bool {
+	if ancestor == string(os.PathSeparator) {
+		return strings.HasPrefix(target, ancestor)
+	}
+	rel, err := filepath.Rel(ancestor, target)
+	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
+}
+
+// CheckWriteLeaseConflict reports ErrWriteLeaseConflict if canonicalPath
+// overlaps any active write_leases row held by a conversation other than ownerConvID.
+func (tx *Tx) CheckWriteLeaseConflict(ownerConvID, canonicalPath string) error {
+	if strings.TrimSpace(canonicalPath) == "" {
+		return nil
+	}
+	if ownerConvID == "" {
+		ownerConvID = RootConversationID
+	}
+	leases, err := tx.ListWriteLeases()
+	if err != nil {
+		return err
+	}
+	for _, l := range leases {
+		other := l.ConversationID
+		if other == "" {
+			other = RootConversationID
+		}
+		if other != ownerConvID && PathsOverlap(l.Path, canonicalPath) {
+			return fmt.Errorf("%w: %q conflicts with active lease on %q held by %q",
+				ErrWriteLeaseConflict, canonicalPath, l.Path, l.ConversationID)
+		}
+	}
+	return nil
+}
 
 // WriteLease represents a persisted write lease row in the write_leases table.
 type WriteLease struct {

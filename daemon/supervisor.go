@@ -288,7 +288,7 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 	requireFPCheck := false
 	if (hasLiveTasks || hasPendingMode) && !run.EphemeralMCPBound && raw.Exists && !raw.Uninitialized {
 		requireFPCheck = true
-		activeTools, activeCloser, err := d.factory.BuildToolCatalog(ctx, SessionOpenParams{
+		activeCand, activeCloser, err := d.buildToolCandidate(ctx, "active", SessionOpenParams{
 			SessionID:           run.SessionID,
 			SessionDB:           run.SessionDB,
 			JournalDir:          run.JournalDir,
@@ -303,9 +303,9 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 			// an explicit persisted EffectivePolicy snapshot; an explicit policy
 			// snapshot (including AgentsEnabled=false) is authoritative.
 			EnableSubagents: activePol == nil && hasSubagentDocument(raw),
-		})
+		}, raw)
 		if err == nil {
-			candidates = append(candidates, ToolCandidate{Name: "active", Tools: activeTools})
+			candidates = append(candidates, activeCand)
 			if activeCloser != nil {
 				candidateClosers = append(candidateClosers, activeCloser)
 			}
@@ -313,7 +313,7 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 			candidateBuildErrs = append(candidateBuildErrs, fmt.Errorf("active candidate: %w", err))
 		}
 		if hasPendingMode {
-			pendingTools, pendingCloser, err := d.factory.BuildToolCatalog(ctx, SessionOpenParams{
+			pendingCand, pendingCloser, err := d.buildToolCandidate(ctx, "pending", SessionOpenParams{
 				SessionID:           run.SessionID,
 				SessionDB:           run.SessionDB,
 				JournalDir:          run.JournalDir,
@@ -325,9 +325,9 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 				Policy:              pendingPol,
 				AcknowledgedIntents: run.AcknowledgedIntentSet(),
 				EnableSubagents:     pendingPol == nil && hasSubagentDocument(raw),
-			})
+			}, raw)
 			if err == nil {
-				candidates = append(candidates, ToolCandidate{Name: "pending", Tools: pendingTools})
+				candidates = append(candidates, pendingCand)
 				if pendingCloser != nil {
 					candidateClosers = append(candidateClosers, pendingCloser)
 				}
@@ -501,6 +501,18 @@ func nextRetryAttemptKey(run SupervisedRun) string {
 	default:
 		return fmt.Sprintf("%s:retry:%d", run.BaseTurnKey, max(1, run.AttemptCount))
 	}
+}
+
+func (d *Daemon) buildToolCandidate(ctx context.Context, name string, params SessionOpenParams, raw durable.RawInspection) (ToolCandidate, func() error, error) {
+	childIDs := childConversationsNeedingFingerprint(raw)
+	if builder, ok := d.factory.(ToolCandidateFactory); ok {
+		return builder.BuildToolCandidate(ctx, name, params, childIDs, raw)
+	}
+	tools, closer, err := d.factory.BuildToolCatalog(ctx, params)
+	if err != nil {
+		return ToolCandidate{}, nil, err
+	}
+	return ToolCandidate{Name: name, Tools: tools}, closer, nil
 }
 
 func hasSubagentDocument(raw durable.RawInspection) bool {
@@ -681,7 +693,7 @@ func (d *Daemon) reconcilePendingPolicyForOpen(
 
 	requireFPCheck := !run.EphemeralMCPBound && raw.Exists && !raw.Uninitialized
 	if requireFPCheck {
-		activeTools, activeCloser, err := d.factory.BuildToolCatalog(ctx, SessionOpenParams{
+		activeCand, activeCloser, err := d.buildToolCandidate(ctx, "active", SessionOpenParams{
 			SessionID:           run.SessionID,
 			SessionDB:           run.SessionDB,
 			JournalDir:          journalDir,
@@ -693,16 +705,16 @@ func (d *Daemon) reconcilePendingPolicyForOpen(
 			Policy:              activePol,
 			AcknowledgedIntents: run.AcknowledgedIntentSet(),
 			EnableSubagents:     activePol == nil && hasSubagentDocument(raw),
-		})
+		}, raw)
 		if err == nil {
-			candidates = append(candidates, ToolCandidate{Name: "active", Tools: activeTools})
+			candidates = append(candidates, activeCand)
 			if activeCloser != nil {
 				candidateClosers = append(candidateClosers, activeCloser)
 			}
 		} else {
 			candidateBuildErrs = append(candidateBuildErrs, fmt.Errorf("active candidate: %w", err))
 		}
-		pendingTools, pendingCloser, err := d.factory.BuildToolCatalog(ctx, SessionOpenParams{
+		pendingCand, pendingCloser, err := d.buildToolCandidate(ctx, "pending", SessionOpenParams{
 			SessionID:           run.SessionID,
 			SessionDB:           run.SessionDB,
 			JournalDir:          journalDir,
@@ -714,9 +726,9 @@ func (d *Daemon) reconcilePendingPolicyForOpen(
 			Policy:              pendingPol,
 			AcknowledgedIntents: run.AcknowledgedIntentSet(),
 			EnableSubagents:     pendingPol == nil && hasSubagentDocument(raw),
-		})
+		}, raw)
 		if err == nil {
-			candidates = append(candidates, ToolCandidate{Name: "pending", Tools: pendingTools})
+			candidates = append(candidates, pendingCand)
 			if pendingCloser != nil {
 				candidateClosers = append(candidateClosers, pendingCloser)
 			}

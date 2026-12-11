@@ -109,6 +109,21 @@ func readTreeStateTx(tx *durable.Tx) (SubagentTreeState, error) {
 	return readTreeState(tx.Document)
 }
 
+// DecodeTreeStateFromDocuments decodes SubagentTreeState from RawInspection documents.
+func DecodeTreeStateFromDocuments(docs map[string]durable.Document) (SubagentTreeState, bool, error) {
+	var state SubagentTreeState
+	doc, ok := docs[subagentsDocKey]
+	if !ok || doc.Version != subagentsDocVersion {
+		state.initMaps()
+		return state, false, nil
+	}
+	if err := json.Unmarshal(doc.Value, &state); err != nil {
+		return SubagentTreeState{}, true, fmt.Errorf("orchestrate: decode %s: %w", subagentsDocKey, err)
+	}
+	state.initMaps()
+	return state, true, nil
+}
+
 func writeTreeStateTx(tx *durable.Tx, state SubagentTreeState) error {
 	return tx.PutDocument(SubagentsDocument, state)
 }

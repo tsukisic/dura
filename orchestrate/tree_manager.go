@@ -176,9 +176,7 @@ func (m *TreeManager) AttachSession(s *durablesession.Session) error {
 	})
 	m.sessionDetachers[root] = detach
 	m.mu.Unlock()
-	return root.Transaction(context.Background(), func(tx *durable.Tx) error {
-		return tx.DeleteStaleWriteLeases()
-	})
+	return nil
 }
 
 // UpdateConfig dynamically updates provider, model, parent mode, workDir, and MCP tools.
@@ -665,6 +663,12 @@ func filterChildBuiltinNames(desired []string, cfg TreeConfig) []string {
 	return out
 }
 
+// BuildChildToolCatalog constructs the live tool catalog for rec using the same
+// builder as resolveChild, without requiring an attached live session.
+func (m *TreeManager) BuildChildToolCatalog(ctx context.Context, rec SubagentRecord) ([]agent.Tool, func() error, error) {
+	return m.buildChildToolsWithCloser(ctx, nil, rec, m.config())
+}
+
 func (m *TreeManager) buildChildToolsWithCloser(ctx context.Context, root *durablesession.Session, rec SubagentRecord, cfg TreeConfig) ([]agent.Tool, func() error, error) {
 	var (
 		tools  []agent.Tool
@@ -942,9 +946,6 @@ func (m *TreeManager) cancelSubtreeOnSession(ctx context.Context, root *durables
 			}
 			rec.UpdatedAt = now
 			state.Agents[id] = rec
-			if err := tx.DeleteWriteLeasesByConversation(id); err != nil {
-				return err
-			}
 		}
 		return writeTreeStateTx(tx, state)
 	}); err != nil {
@@ -1032,9 +1033,6 @@ func (m *TreeManager) cancelAllActiveForSession(ctx context.Context, root *durab
 			}
 			rec.UpdatedAt = now
 			state.Agents[id] = rec
-			if err := tx.DeleteWriteLeasesByConversation(id); err != nil {
-				return err
-			}
 			changed = true
 		}
 		if !changed {

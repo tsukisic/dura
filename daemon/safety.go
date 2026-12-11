@@ -149,7 +149,8 @@ func CheckRecoverySafety(_ context.Context, in SafetyCheckInput) SafetyCheckResu
 			liveGenByConv[cid] = true
 		}
 	}
-	needFPCheck := len(liveGenByConv) > 0 || in.CheckLatestWhenIdle
+	childNeedFP := childConversationsNeedingFingerprint(in.Raw)
+	needFPCheck := len(liveGenByConv) > 0 || len(childNeedFP) > 0 || in.CheckLatestWhenIdle
 	if len(in.LiveToolsCandidates) == 0 {
 		if in.RequireFingerprintCheck && needFPCheck {
 			details := "no candidate tool catalog available for fingerprint verification"
@@ -166,7 +167,7 @@ func CheckRecoverySafety(_ context.Context, in SafetyCheckInput) SafetyCheckResu
 		if needFPCheck {
 			var lastErr error
 			for _, cand := range in.LiveToolsCandidates {
-				if err := verifyCandidateFingerprints(tasksByConv, liveGenByConv, cand, in.CheckLatestWhenIdle); err == nil {
+				if err := verifyCandidateFingerprints(tasksByConv, liveGenByConv, childNeedFP, cand, in.CheckLatestWhenIdle); err == nil {
 					return SafetyCheckResult{
 						Safe:             true,
 						MatchedCandidate: cand.Name,
@@ -190,28 +191,48 @@ func CheckRecoverySafety(_ context.Context, in SafetyCheckInput) SafetyCheckResu
 	return SafetyCheckResult{Safe: true}
 }
 
-func verifyCandidateFingerprints(tasksByConv map[string][]durable.Task, liveGenByConv map[string]bool, cand ToolCandidate, checkLatestWhenIdle bool) error {
+func childConversationsNeedingFingerprint(raw durable.RawInspection) []string {
+	need := make(map[string]bool)
+	for _, t := range raw.LiveTasks {
+		if t.Kind == "dura.conversation.generate" && t.ConversationID != "" && t.ConversationID != durable.RootConversationID {
+			need[t.ConversationID] = true
+		}
+	}
+	for _, tool := range raw.Tools {
+		if (tool.Status == durable.ToolIntentStatus || tool.Status == durable.ToolInterrupted) &&
+			tool.ConversationID != "" && tool.ConversationID != durable.RootConversationID {
+			need[tool.ConversationID] = true
+		}
+	}
+	if len(need) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(need))
+	for cid := range need {
+		out = append(out, cid)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func verifyCandidateFingerprints(
+	tasksByConv map[string][]durable.Task,
+	liveGenByConv map[string]bool,
+	childNeedFP []string,
+	cand ToolCandidate,
+	checkLatestWhenIdle bool,
+) error {
 	if rootTasks := tasksByConv[durable.RootConversationID]; len(rootTasks) > 0 && (liveGenByConv[durable.RootConversationID] || checkLatestWhenIdle) {
 		if err := durablesession.VerifyConversationToolFingerprints(rootTasks, durable.RootConversationID, cand.Tools, checkLatestWhenIdle); err != nil {
 			return err
 		}
 	}
-	if len(cand.ChildTools) == 0 {
-		return nil
-	}
-	convIDs := make([]string, 0, len(tasksByConv))
-	for cid := range tasksByConv {
-		if cid != durable.RootConversationID {
-			convIDs = append(convIDs, cid)
-		}
-	}
-	slices.Sort(convIDs)
-	for _, cid := range convIDs {
+	for _, cid := range childNeedFP {
 		childCatalog, ok := cand.ChildTools[cid]
-		if !ok || !liveGenByConv[cid] {
-			continue
+		if !ok {
+			return fmt.Errorf("missing tool catalog for subagent conversation %q", cid)
 		}
-		if err := durablesession.VerifyConversationToolFingerprints(tasksByConv[cid], cid, childCatalog, false); err != nil {
+		if err := durablesession.VerifyConversationToolFingerprints(tasksByConv[cid], cid, childCatalog, !liveGenByConv[cid]); err != nil {
 			return err
 		}
 	}

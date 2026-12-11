@@ -17,6 +17,7 @@ import (
 
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/codingtools"
+	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/durablesession"
 	"github.com/tsukisic/dura/sdk"
 )
@@ -229,6 +230,30 @@ func TestSubagentSIGKILLHelper(t *testing.T) {
 	logPath := os.Getenv("DURA_SIGKILL_LOG")
 
 	var rootTurn atomic.Int32
+	var mgr *TreeManager
+	hasWriteLease := func(callCtx context.Context, convID string) bool {
+		if mgr == nil || mgr.session() == nil {
+			return false
+		}
+		found := false
+		if err := mgr.session().Transaction(callCtx, func(tx *durable.Tx) error {
+			leases, err := tx.ListWriteLeases()
+			if err != nil {
+				return err
+			}
+			for _, l := range leases {
+				if l.ConversationID == convID {
+					found = true
+					break
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("ListWriteLeases(%s): %v", convID, err)
+		}
+		return found
+	}
+
 	prov := providerFunc(func(ctx context.Context, req agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
 		id := agent.IdentityFromContext(ctx)
 		switch scenario {
@@ -303,9 +328,17 @@ func TestSubagentSIGKILLHelper(t *testing.T) {
 		case "lease_held":
 			if id.AgentID == "lw1" {
 				if phase == "crash" {
+					if !hasWriteLease(ctx, "lw1") {
+						t.Fatalf("expected lw1 to hold write lease before SIGKILL")
+					}
+					appendCallLog(logPath, "lease_held_before_kill")
 					writeMarker(markerPath)
 					time.Sleep(time.Hour) // wait for real SIGKILL while holding write_leases row
 				}
+				if !hasWriteLease(ctx, "lw1") {
+					t.Fatalf("expected lw1 to still hold write lease during recovery before returning")
+				}
+				appendCallLog(logPath, "lease_held_during_recover")
 				appendCallLog(logPath, "child:lw1")
 				return stopTextReply("LW1-DONE"), nil
 			}
@@ -352,7 +385,7 @@ func TestSubagentSIGKILLHelper(t *testing.T) {
 		allowedMode = codingtools.ModeExecute
 		parentMode = "host"
 	}
-	mgr := NewTreeManager(TreeConfig{
+	mgr = NewTreeManager(TreeConfig{
 		Pool:       NewPool(PoolConfig{MaxConcurrency: 4, AllowedMode: allowedMode}),
 		Provider:   prov,
 		Model:      "m",
@@ -413,6 +446,12 @@ func TestSubagentSIGKILLHelper(t *testing.T) {
 func TestW3B3b_SIGKILLDuringWriteLeaseReleasesOnRecovery(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	dbPath, logPath := runSIGKILLCrashAndRecover(t, "lease_held")
+	if got := countCallLog(t, logPath, "lease_held_before_kill"); got != 1 {
+		t.Fatalf("expected lw1 to hold write lease before SIGKILL, got %d", got)
+	}
+	if got := countCallLog(t, logPath, "lease_held_during_recover"); got != 1 {
+		t.Fatalf("expected lw1 to still hold write lease during recovery before returning, got %d", got)
+	}
 	if got := countCallLog(t, logPath, "child:lw1"); got != 1 {
 		t.Fatalf("expected child lw1 to execute once on recovery, got %d", got)
 	}

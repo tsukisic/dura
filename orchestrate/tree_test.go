@@ -735,10 +735,18 @@ func TestCancelAbortCloseResumeAndLockFreeInspect(t *testing.T) {
 	if err != nil || len(ids) != 1 || ids[0] != "c-cancel" {
 		t.Fatalf("CancelSubtree: ids=%v err=%v", ids, err)
 	}
-	// Write lease must be released immediately after cancel.
-	leaseKey, err := mgr1.AcquireWriteLease(ctx, "root", workDir)
-	if err != nil {
-		t.Fatalf("expected write lease released after cancel, got %v", err)
+	// Write lease is released once the canceled child submission actually settles.
+	var leaseKey string
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		leaseKey, err = mgr1.AcquireWriteLease(ctx, "root", workDir)
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected write lease released after canceled child settled, got %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	_ = mgr1.ReleaseWriteLease(ctx, leaseKey)
 
