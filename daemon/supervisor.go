@@ -18,6 +18,7 @@ import (
 	"github.com/tsukisic/dura/internal/policy"
 	"github.com/tsukisic/dura/orchestrate"
 	"github.com/tsukisic/dura/provider"
+	"github.com/tsukisic/dura/sdk"
 )
 
 // ErrorClass categorizes turn execution errors for supervisor retry/triage.
@@ -82,34 +83,16 @@ func ClassifyError(err error) ErrorClass {
 	return ErrClassOther
 }
 
-func (d *Daemon) retryDelay(attempt int) time.Duration {
-	base := d.cfg.RetryBaseDelay
-	if base <= 0 {
-		base = 2 * time.Second
-	}
-	maxDelay := d.cfg.RetryMaxDelay
-	if maxDelay <= 0 {
-		maxDelay = 60 * time.Second
-	}
-	shift := max(0, attempt-1)
-	if shift > 10 {
-		shift = 10
-	}
-	delay := base * time.Duration(1<<shift)
-	if delay > maxDelay {
-		delay = maxDelay
-	}
-	return delay
-}
-
-func (d *Daemon) maxRetryAttempts() int {
-	if d.cfg.MaxRetryAttempts <= 0 {
-		return 5
-	}
-	return d.cfg.MaxRetryAttempts
-}
-
 func (d *Daemon) handleTurnResult(ctx context.Context, sessionID, attemptKey string, err error) {
+	if errors.Is(err, sdk.ErrSessionParked) {
+		// Parked by this process: its gates were just evaluated, so the
+		// supervisor only needs to reopen it once its deadline passes.
+		d.gateReevaluated.Store(sessionID, struct{}{})
+		if parkErr := d.store.TransitionParked(ctx, sessionID, "session_parked", time.Time{}); parkErr != nil {
+			d.recordPersistError(ctx, "supervisor", "TransitionParked", sessionID, parkErr, nil)
+		}
+		return
+	}
 	if err == nil {
 		if tErr := d.store.TransitionTerminal(ctx, sessionID, RunStateCompleted, "", ""); tErr != nil {
 			d.recordPersistError(ctx, "supervisor", "TransitionTerminal", sessionID, tErr, map[string]any{"state": RunStateCompleted, "attemptKey": attemptKey})
@@ -118,11 +101,12 @@ func (d *Daemon) handleTurnResult(ctx context.Context, sessionID, attemptKey str
 		return
 	}
 
-	run, ok, getErr := d.store.GetSupervisedRun(ctx, sessionID)
-	if getErr != nil {
-		d.recordPersistError(ctx, "supervisor", "GetSupervisedRun", sessionID, getErr, map[string]any{"attemptKey": attemptKey})
-	}
 	class := ClassifyError(err)
+	var failure *durablesession.RunFailure
+	if errors.As(err, &failure) {
+		d.needsAttention(ctx, sessionID, failure.Code, err.Error())
+		return
+	}
 	switch class {
 	case ErrClassCanceled:
 		if tErr := d.store.TransitionTerminal(ctx, sessionID, RunStateCanceled, "canceled", err.Error()); tErr != nil {
@@ -134,32 +118,31 @@ func (d *Daemon) handleTurnResult(ctx context.Context, sessionID, attemptKey str
 			d.recordPersistError(ctx, "supervisor", "TransitionNeedsAttention", sessionID, tErr, map[string]any{"reason": "auth_or_config_error", "attemptKey": attemptKey})
 		}
 		d.store.RecordEvent(ctx, "supervisor", "needs_attention", sessionID, "permanent auth/config error", err.Error(), map[string]any{"reason": "auth_or_config_error"})
-	case ErrClassTransient:
-		nextAttempt := 1
-		if ok {
-			nextAttempt = run.AttemptCount + 1
-		}
-		if nextAttempt > d.maxRetryAttempts() {
-			if _, _, tErr := d.store.TransitionNeedsAttention(ctx, sessionID, "retry_exhausted", err.Error()); tErr != nil {
-				d.recordPersistError(ctx, "supervisor", "TransitionNeedsAttention", sessionID, tErr, map[string]any{"reason": "retry_exhausted", "attempts": nextAttempt})
-			}
-			d.store.RecordEvent(ctx, "supervisor", "needs_attention", sessionID, "retry attempts exhausted", err.Error(), map[string]any{"attempts": nextAttempt})
-			return
-		}
-		nextAt := time.Now().UTC().Add(d.retryDelay(nextAttempt))
-		if bErr := d.store.TransitionBackoff(ctx, sessionID, "transient_error", err.Error(), nextAttempt, nextAt); bErr != nil {
-			d.recordPersistError(ctx, "supervisor", "TransitionBackoff", sessionID, bErr, map[string]any{"attemptCount": nextAttempt})
-		}
-		d.store.RecordEvent(ctx, "supervisor", "turn_backoff", sessionID, "scheduled transient retry backoff", err.Error(), map[string]any{
-			"attemptCount": nextAttempt,
-			"nextRetryAt":  formatTS(nextAt),
-		})
 	default:
 		if tErr := d.store.TransitionTerminal(ctx, sessionID, RunStateFailed, "turn_failed", err.Error()); tErr != nil {
 			d.recordPersistError(ctx, "supervisor", "TransitionTerminal", sessionID, tErr, map[string]any{"state": RunStateFailed, "attemptKey": attemptKey})
 		}
 		d.store.RecordEvent(ctx, "supervisor", "turn_failed", sessionID, "turn failed", err.Error(), map[string]any{"attemptKey": attemptKey})
 	}
+}
+
+func (d *Daemon) needsAttention(ctx context.Context, sessionID, reason, message string) {
+	if _, _, err := d.store.TransitionNeedsAttention(ctx, sessionID, reason, message); err != nil {
+		d.recordPersistError(ctx, "supervisor", "TransitionNeedsAttention", sessionID, err, map[string]any{"reason": reason})
+	}
+	d.store.RecordEvent(ctx, "supervisor", "needs_attention", sessionID, reason, message, nil)
+}
+
+// gateAlreadyReevaluated reports whether this process has seen the session
+// park after evaluating its gates (recorded by handleTurnResult). Until then
+// the supervisor reopens it, so a failed reopen is retried on the next tick.
+func (d *Daemon) gateAlreadyReevaluated(sessionID string) bool {
+	_, ok := d.gateReevaluated.Load(sessionID)
+	return ok
+}
+
+func isSupervisedRunLive(state string) bool {
+	return state == RunStateActive || state == RunStateBackoff || state == RunStateParked
 }
 
 func (d *Daemon) runSupervisorLoop(ctx context.Context) {
@@ -186,7 +169,7 @@ func hasPendingPolicySwitch(run SupervisedRun) bool {
 	return strings.TrimSpace(run.PendingExecMode) != "" || strings.TrimSpace(run.PendingPolicyJSON) != ""
 }
 
-// ReconcileSupervisedRuns inspects all active and backoff runs in daemon.db
+// ReconcileSupervisedRuns inspects all supervised live runs in daemon.db
 // (plus any idle/terminal runs with an unreconciled pending_* mode switch),
 // performs single-lock crash safety triage, resumes live tasks, executes due
 // RetryFailedTurn backoff attempts, and classifies terminal outcomes.
@@ -208,6 +191,9 @@ func (d *Daemon) ReconcileSupervisedRuns(ctx context.Context) {
 }
 
 func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
+	if d.registry.HasOpenSession(run.SessionID) {
+		return
+	}
 	now := time.Now().UTC()
 	if run.State == RunStateBackoff && run.NextRetryAt != "" && !hasPendingPolicySwitch(run) {
 		if retryAt, err := time.Parse(time.RFC3339Nano, run.NextRetryAt); err == nil && now.Before(retryAt) {
@@ -226,7 +212,7 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 		d.recordPersistError(ctx, "supervisor", "GetSupervisedRun", run.SessionID, err, nil)
 		return
 	}
-	if !ok || (fresh.State != RunStateActive && fresh.State != RunStateBackoff && !hasPendingPolicySwitch(fresh)) {
+	if !ok || (!isSupervisedRunLive(fresh.State) && !hasPendingPolicySwitch(fresh)) {
 		return
 	}
 	run = fresh
@@ -234,40 +220,17 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 	// For fast pending-policy reconciliation on idle/terminal runs, serialize with
 	// SessionRegistry.OpenSession via sessionLock so concurrent session/load never
 	// hits a transient ErrOwnerLocked against in-process reconciliation.
-	if run.State != RunStateActive && run.State != RunStateBackoff {
+	if !isSupervisedRunLive(run.State) {
 		idMu := d.registry.sessionLock(run.SessionID)
 		idMu.Lock()
 		defer idMu.Unlock()
 		// Re-check row under sessionLock in case OpenSession just reconciled it.
 		if latest, exists, gErr := d.store.GetSupervisedRun(ctx, run.SessionID); gErr == nil && exists {
 			run = latest
-			if !hasPendingPolicySwitch(run) {
+			if !hasPendingPolicySwitch(run) || d.registry.HasOpenSession(run.SessionID) {
 				return
 			}
 		}
-	}
-
-	// If session is currently open in ACP SessionRegistry:
-	// - active/idle/etc: currently managed in-process by ACP -> do not interfere.
-	// - backoff (due): attempt in-process retry through registry if idle.
-	if d.registry.HasOpenSession(run.SessionID) {
-		if run.State == RunStateBackoff && run.BaseTurnKey != "" {
-			if run.NextRetryAt != "" {
-				if retryAt, parseErr := time.Parse(time.RFC3339Nano, run.NextRetryAt); parseErr == nil && now.Before(retryAt) {
-					return
-				}
-			}
-			nextAttemptKey := nextRetryAttemptKey(run)
-			if mErr := d.store.MarkTurnActive(ctx, run.SessionID, run.BaseTurnKey, nextAttemptKey, run.EphemeralMCPBound); mErr != nil {
-				d.recordPersistError(ctx, "supervisor", "MarkTurnActive", run.SessionID, mErr, map[string]any{"nextAttemptKey": nextAttemptKey})
-			}
-			handled, retryErr := d.registry.TryRunBackoffRetryOnOpenSession(ctx, run.SessionID, run.BaseTurnKey, nextAttemptKey)
-			if handled {
-				d.handleTurnResult(ctx, run.SessionID, nextAttemptKey, retryErr)
-				return
-			}
-		}
-		return
 	}
 
 	// Acquire single exclusive OwnerHandle for triage + handover.
@@ -281,7 +244,9 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 	}
 	closeOwner := func() {
 		if owner != nil {
-			_ = owner.Close()
+			if err := owner.Close(); err != nil {
+				d.recordPersistError(ctx, "supervisor", "CloseOwner", run.SessionID, err, nil)
+			}
 			owner = nil
 		}
 	}
@@ -290,6 +255,15 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 	raw, err := owner.InspectRaw(ctx)
 	if err != nil {
 		d.store.RecordEvent(ctx, "supervisor", "inspect_error", run.SessionID, "InspectRaw failed", err.Error(), nil)
+		return
+	}
+	if run.State == RunStateParked && !hasPendingPolicySwitch(run) && raw.Parked && !raw.CancelRequested &&
+		(raw.ParkUntil.IsZero() || now.Before(raw.ParkUntil)) && d.gateAlreadyReevaluated(run.SessionID) {
+		if !raw.ParkUntil.IsZero() && run.NextRetryAt != formatTS(raw.ParkUntil) {
+			if err := d.store.TransitionParked(ctx, run.SessionID, run.Reason, raw.ParkUntil); err != nil {
+				d.recordPersistError(ctx, "supervisor", "TransitionParked", run.SessionID, err, nil)
+			}
+		}
 		return
 	}
 
@@ -379,7 +353,6 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 		CandidateBuildErrors:    candidateBuildErrs,
 	})
 	if !verdict.Safe {
-		closeOwner()
 		if _, _, tErr := d.store.TransitionNeedsAttention(ctx, run.SessionID, verdict.Reason, verdict.Details); tErr != nil {
 			d.recordPersistError(ctx, "supervisor", "TransitionNeedsAttention", run.SessionID, tErr, map[string]any{"reason": verdict.Reason})
 		}
@@ -428,7 +401,7 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 	// If this run was only inspected to reconcile a pending policy switch while
 	// idle/terminal (or while backoff is not yet due), stop here without mutating
 	// its lifecycle state.
-	if run.State != RunStateActive && run.State != RunStateBackoff {
+	if !isSupervisedRunLive(run.State) {
 		closeOwner()
 		return
 	}
@@ -462,15 +435,18 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 		owner = nil // consumed by sess
 		d.store.RecordEvent(ctx, "supervisor", "resume_start", run.SessionID, "resuming live durable tasks", "", map[string]any{"liveTasks": len(raw.LiveTasks)})
 		resumeErr := sess.Resume(ctx)
-		_ = sess.Close()
-		d.handleTurnResult(ctx, run.SessionID, run.ActiveAttemptKey, resumeErr)
+		if ctx.Err() == nil {
+			d.handleTurnResult(ctx, run.SessionID, run.ActiveAttemptKey, resumeErr)
+		}
+		if err := sess.Close(); err != nil {
+			d.recordPersistError(ctx, "supervisor", "CloseSession", run.SessionID, err, nil)
+		}
 		return
 	}
 
 	// Branch 2: No live tasks + due retryable backoff -> hand SAME OwnerHandle to OpenWithOwner + RetryFailedTurn.
 	if run.State == RunStateBackoff {
 		if run.BaseTurnKey == "" {
-			closeOwner()
 			if tErr := d.store.TransitionTerminal(ctx, run.SessionID, RunStateFailed, "missing_base_turn_key", "cannot retry backoff without base_turn_key"); tErr != nil {
 				d.recordPersistError(ctx, "supervisor", "TransitionTerminal", run.SessionID, tErr, map[string]any{"state": RunStateFailed, "reason": "missing_base_turn_key"})
 			}
@@ -505,14 +481,17 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 			"attemptCount":   run.AttemptCount,
 		})
 		retryErr := sess.RetryFailedTurn(ctx, run.BaseTurnKey, nextAttemptKey)
-		_ = sess.Close()
-		d.handleTurnResult(ctx, run.SessionID, nextAttemptKey, retryErr)
+		if ctx.Err() == nil {
+			d.handleTurnResult(ctx, run.SessionID, nextAttemptKey, retryErr)
+		}
+		if err := sess.Close(); err != nil {
+			d.recordPersistError(ctx, "supervisor", "CloseSession", run.SessionID, err, nil)
+		}
 		return
 	}
 
 	// Branch 3: No live tasks + non-backoff -> inspect latest persisted TurnOutcome
 	// (NEVER misclassify failed/canceled as completed!).
-	closeOwner()
 	d.classifySettledRun(ctx, run, raw)
 }
 
@@ -588,6 +567,10 @@ func decodeRunPolicies(run SupervisedRun) (activePol, pendingPol *policy.Effecti
 }
 
 func (d *Daemon) classifySettledRun(ctx context.Context, run SupervisedRun, raw durable.RawInspection) {
+	if failure := durablesession.ReadRunFailureFromRaw(raw); failure != nil {
+		d.needsAttention(ctx, run.SessionID, failure.Code, failure.Error())
+		return
+	}
 	transition := func(state, reason, lastErr string) {
 		if tErr := d.store.TransitionTerminal(ctx, run.SessionID, state, reason, lastErr); tErr != nil {
 			d.recordPersistError(ctx, "supervisor", "TransitionTerminal", run.SessionID, tErr, map[string]any{"state": state, "reason": reason})
@@ -811,6 +794,12 @@ func (d *Daemon) Approve(ctx context.Context, req ApproveRequest) (SupervisedRun
 	}
 	if !ok {
 		return SupervisedRun{}, fmt.Errorf("supervised run not found for %q", req.SessionDB)
+	}
+	sessionLock := d.registry.sessionLock(run.SessionID)
+	sessionLock.Lock()
+	defer sessionLock.Unlock()
+	if d.registry.HasOpenSession(run.SessionID) {
+		return SupervisedRun{}, errors.New("close the ACP session before approving supervisor recovery")
 	}
 	if run.State != RunStateNeedsAttention {
 		return SupervisedRun{}, fmt.Errorf("supervised run %q is in state %q (approval requires %s)", run.SessionID, run.State, RunStateNeedsAttention)

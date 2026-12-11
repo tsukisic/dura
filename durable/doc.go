@@ -48,15 +48,14 @@
 // A canceled task without a compatible definition yields an Orphaned receipt.
 // An unhandled phase error or an exhausted restart limit yields Faulted.
 //
-// For external effects, TaskContext.Tool(context.Context, ToolCall,
-// ToolFunc) (ToolOutcome, error) commits a ToolIntent before invoking the
-// function. ToolCall supplies Key, Name, Arguments and Replay (ReplaySafe or
-// ReplayUnsafe). ToolFunc has signature
-// func(context.Context, ToolIntent) (any, error). ReplaySafe reruns an
-// interrupted intent with the same ID and arguments. ReplayUnsafe stores an
-// interrupted outcome for the phase to reconcile. A recorded outcome is
-// returned on subsequent calls. For external deduplication, use ToolIntent.ID
-// as the receiver's idempotency key.
+// For external effects, a phase records a ToolIntent in its own transaction
+// with Tx.RecordToolIntent, performs the effect outside SQLite, and settles
+// the receipt with Tx.SettleToolIntent. The intent carries Key, Name,
+// Arguments and Replay (ReplaySafe, ReplayUnsafe or ReplayContained).
+// ReplaySafe reruns an interrupted intent with the same ID and arguments.
+// ReplayUnsafe stores an interrupted outcome for the phase to reconcile.
+// For external deduplication, use ToolIntent.ID as the receiver's idempotency
+// key, and WithToolIntent to pass it to the executing context.
 //
 // Transaction(context.Context, func(*Tx) error) can atomically submit
 // tasks, deliver signals, and put documents. Use the Tx methods inside the

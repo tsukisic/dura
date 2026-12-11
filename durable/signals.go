@@ -63,7 +63,8 @@ func (tx *Tx) Signal(id TaskID, key string, value any) (SignalResult, error) {
 	case "expired":
 		return SignalClosed, nil
 	}
-	if task.Status == Sleeping && !task.park.Until.IsZero() && !tx.runtime.Now().Before(task.park.Until) &&
+	if (task.Status == Sleeping || isGated(task)) && !task.park.Until.IsZero() &&
+		!tx.runtime.Now().Before(task.park.Until) &&
 		slices.Contains(task.park.Signals, key) {
 		if err := tx.expireSignal(id, key); err != nil {
 			return "", err
@@ -94,13 +95,95 @@ func (tx *Tx) signalState(id TaskID, key string) (string, json.RawMessage, error
 	return state, value, err
 }
 
+// ReadSignal reads one signal's state and value without consuming it.
+func (tx *Tx) ReadSignal(id TaskID, key string) (string, json.RawMessage, error) {
+	if err := tx.check(); err != nil {
+		return "", nil, err
+	}
+	return tx.signalState(id, key)
+}
+
+// ReadSignal reads one signal's state and value without consuming it.
+func (r *Runtime) ReadSignal(ctx context.Context, id TaskID, key string) (string, json.RawMessage, error) {
+	var (
+		state string
+		value json.RawMessage
+	)
+	err := r.Transaction(ctx, func(tx *Tx) error {
+		var err error
+		state, value, err = tx.ReadSignal(id, key)
+		return err
+	})
+	return state, value, err
+}
+
+// WakeGatedTasks re-evaluates tasks of the given kind and phase that are
+// parked on a gate. A task whose real wake already arrived keeps its parked
+// status so the scheduler dispatches that wake; otherwise it becomes pending
+// with a WakeGate marker while retaining its park.
+func (r *Runtime) WakeGatedTasks(ctx context.Context, kind, phase string) error {
+	return r.Transaction(ctx, func(tx *Tx) error { return tx.WakeGatedTasks(kind, phase) })
+}
+
+// WakeGatedTasks stages the gate re-evaluation in the current transaction.
+func (tx *Tx) WakeGatedTasks(kind, phase string) error {
+	if err := tx.check(); err != nil {
+		return err
+	}
+	rows, err := tx.query(`SELECT `+taskColumns+` FROM tasks
+		WHERE kind = ? AND phase = ? AND status IN ('sleeping', 'waiting') AND cancel_requested = 0
+		ORDER BY id`, kind, phase)
+	if err != nil {
+		return err
+	}
+	var gated []storedTask
+	for rows.Next() {
+		task, scanErr := scanTask(rows)
+		if scanErr != nil {
+			return errors.Join(scanErr, rows.Close())
+		}
+		gated = append(gated, task)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	now := tx.runtime.Now()
+	marker, err := json.Marshal(&Wake{Reason: WakeGate})
+	if err != nil {
+		return err
+	}
+	for _, task := range gated {
+		ready, _, err := tx.ready(task, now)
+		if err != nil {
+			return err
+		}
+		if ready {
+			// The real wake already arrived: leave the row untouched so the
+			// scheduler dispatches WakeSignal/WakeExpired/WakeTasks.
+			tx.dirty = true
+			continue
+		}
+		if _, err := tx.exec(`UPDATE tasks SET status = 'pending', wake = ? WHERE id = ?`,
+			marker, task.ID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// isGated reports whether a pending task still carries its park while it waits
+// for a gate re-evaluation.
+func isGated(task storedTask) bool {
+	return task.Status == Pending && task.Wake != nil && task.Wake.Reason == WakeGate
+}
+
 func (tx *Tx) expireSignal(id TaskID, key string) error {
 	_, err := tx.exec(`INSERT INTO signals (task_id, key, state) VALUES (?, ?, 'expired')
 		ON CONFLICT (task_id, key) DO NOTHING`, id, key)
 	return err
 }
 
-func (tx *Tx) sleepingWake(task storedTask, now time.Time) (bool, *Wake, error) {
+func (tx *Tx) parkedWake(task storedTask, now time.Time) (bool, *Wake, error) {
 	for _, key := range task.park.Signals {
 		state, value, err := tx.signalState(task.ID, key)
 		if err != nil {
@@ -119,7 +202,7 @@ func (tx *Tx) sleepingWake(task storedTask, now time.Time) (bool, *Wake, error) 
 	return true, &Wake{Reason: WakeExpired}, nil
 }
 
-func (tx *Tx) recordSleepingWake(task storedTask, wake *Wake) error {
+func (tx *Tx) recordParkedWake(task storedTask, wake *Wake) error {
 	switch wake.Reason {
 	case WakeSignal:
 		_, err := tx.exec(`UPDATE signals SET state = 'consumed' WHERE task_id = ? AND key = ?`,

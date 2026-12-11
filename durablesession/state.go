@@ -403,7 +403,7 @@ func checkHead(state persistedState, entries []transcript.Entry) error {
 }
 
 func (s *Session) finishTask(tx *durable.Tx, state *persistedState, reason string) error {
-	if err := s.clearProgress(tx); err != nil {
+	if err := s.clearLiveProgressTx(tx); err != nil {
 		return err
 	}
 	status := "completed"
@@ -427,6 +427,32 @@ func (s *Session) finishTask(tx *durable.Tx, state *persistedState, reason strin
 		return tx.Fail(reason, nil)
 	}
 	return tx.Complete(nil)
+}
+
+// onGenerationFault records why a generation faulted inside the same
+// transaction that settles it, and retires the generation's live state.
+func (s *Session) onGenerationFault(tx *durable.Tx, task durable.Task, reason string) error {
+	state, err := readState(tx)
+	if err != nil || state.Active != task.ID {
+		return err
+	}
+	code := "task_faulted"
+	if reason == "restart_limit" {
+		code = "restart_limit"
+	}
+	if err := s.setRunFailureTx(tx, RunFailure{
+		// A faulted task blocks automatic recovery until a human acknowledges it.
+		Code: code, Category: "runtime", Recoverable: false, Message: reason,
+	}); err != nil {
+		return err
+	}
+	if err := s.clearLiveProgressTx(tx); err != nil {
+		return err
+	}
+	if err := settleTurnSubmission(tx, task.ID, "failed", reason); err != nil {
+		return err
+	}
+	return tx.PutDocument(stateDocument, state.idle())
 }
 
 // settleTurnSubmission records the terminal receipt of one generation on its

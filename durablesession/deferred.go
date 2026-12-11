@@ -132,11 +132,10 @@ func (s *Session) pollDeferred(ctx context.Context, task *durable.TaskContext) e
 	if finalError != "" {
 		s.cancelDeferred(ctx, provider, pending)
 	}
-	var retryEnd agent.Event
 	if pending.RetryCount != 0 {
-		retryEnd = agent.Event{Type: agent.EventAutoRetryEnd, Attempt: pending.RetryCount, Error: finalError}
+		s.emit(agent.Event{Type: agent.EventAutoRetryEnd, Attempt: pending.RetryCount, Error: finalError})
 	}
-	return s.completeModel(ctx, task, pending.Request, reply, pollErr, retryEnd)
+	return s.completeModel(ctx, task, pending.Request, reply, pollErr)
 }
 
 func (s *Session) openDeferredTurn() bool {
@@ -153,7 +152,7 @@ func (s *Session) closeDeferredTurn() {
 	s.active.deferredTurnOpen = false
 }
 
-func (s *Session) runDeferredUntilIdle(ctx context.Context, id durable.TaskID) error {
+func (s *Session) runUntilParkedOrIdle(ctx context.Context, id durable.TaskID) error {
 	for {
 		if err := s.rt.RunForegroundUntilIdle(ctx, compactionKind); err != nil {
 			return err
@@ -169,6 +168,46 @@ func (s *Session) runDeferredUntilIdle(ctx context.Context, id durable.TaskID) e
 		gen, live := graph.Tasks[id]
 		if !live {
 			return nil
+		}
+		if gen.Phase == phaseRetry && gen.Status == durable.Sleeping {
+			// A persisted model retry is an inline wait, never a parked session.
+			task, err := s.rt.GetTask(ctx, id)
+			if err != nil {
+				return err
+			}
+			if task.Phase != phaseRetry || task.Status != durable.Sleeping {
+				continue
+			}
+			request, err := decodeRequestCheckpoint(task)
+			if err != nil {
+				return err
+			}
+			if request.RetryAt == nil {
+				return errors.New("retry checkpoint missing deadline")
+			}
+			delay := request.RetryAt.Sub(s.rt.Now())
+			if delay <= 0 {
+				continue
+			}
+			report := func() {
+				s.emit(agent.Event{Type: agent.EventAutoRetryStart, Attempt: request.Attempt,
+					MaxAttempts: sdk.MaxModelRetries, DelayMS: delay.Milliseconds(), Error: request.LastError})
+			}
+			if request.RetryFrom == "crash" {
+				report()
+				if err := waitModelRetry(ctx, delay); err != nil {
+					return err
+				}
+			} else if err := s.controls.WaitModelRetry(ctx, delay, report); err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if err := s.rt.Cancel(ctx, id, deferredRetryCanceled); err != nil {
+					return err
+				}
+				s.emit(agent.Event{Type: agent.EventAutoRetryEnd, Attempt: request.Attempt, Error: deferredRetryCanceled})
+			}
+			continue
 		}
 		if gen.Phase == phaseDeferred && gen.Status == durable.Sleeping {
 			task, err := s.rt.GetTask(ctx, id)
@@ -263,6 +302,20 @@ func (s *Session) runDeferredUntilIdle(ctx context.Context, id durable.TaskID) e
 			}
 			return nextErr
 		}
+	}
+}
+
+// waitModelRetry waits out a persisted retry backoff. The retry decision is
+// already durable, so a live abort request is the only thing that ends the
+// wait early; disabling automatic retry does not cancel a scheduled attempt.
+func waitModelRetry(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
 	}
 }
 

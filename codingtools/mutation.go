@@ -21,15 +21,33 @@ var mutations = struct {
 	queues map[string]*list.List
 }{queues: make(map[string]*list.List)}
 
-func mutateFile(ctx context.Context, path string, run func() error) error {
-	key, err := mutationKey(path, 0)
+type mutationLockContextKey struct{}
+
+// CanonicalMutationKey resolves the canonical path a mutation of path must
+// serialize on, following symlinks where the target already exists.
+func CanonicalMutationKey(path string) (string, error) {
+	absolute, err := filepath.Abs(path)
 	if err != nil {
-		return err
+		return "", err
 	}
-	return mutateFileWithKey(ctx, key, run)
+	return mutationKey(absolute, 0)
 }
 
-func mutateFileWithKey(ctx context.Context, key string, run func() error) error {
+// BoundMutationTarget returns the canonical path already locked in ctx.
+func BoundMutationTarget(ctx context.Context) (string, bool) {
+	key, ok := ctx.Value(mutationLockContextKey{}).(string)
+	return key, ok
+}
+
+// LockMutationPath acquires the process-wide exclusive queue for key and binds
+// it to the returned context. The release function must be called exactly once.
+func LockMutationPath(ctx context.Context, key string) (context.Context, func(), error) {
+	if err := ctx.Err(); err != nil {
+		return ctx, nil, err
+	}
+	if key == "" {
+		return ctx, nil, errors.New("codingtools: mutation key is empty")
+	}
 	mutations.Lock()
 	queue := mutations.queues[key]
 	if queue == nil {
@@ -43,7 +61,7 @@ func mutateFileWithKey(ctx context.Context, key string, run func() error) error 
 	}
 	mutations.Unlock()
 
-	defer func() {
+	release := func() {
 		mutations.Lock()
 		defer mutations.Unlock()
 		ownsQueue := queue.Front() == entry
@@ -53,15 +71,41 @@ func mutateFileWithKey(ctx context.Context, key string, run func() error) error 
 		} else if ownsQueue {
 			close(queue.Front().Value.(chan struct{}))
 		}
-	}()
+	}
 	select {
 	case <-ctx.Done():
-		return ctx.Err()
 	case <-ready:
 	}
 	if err := ctx.Err(); err != nil {
+		release()
+		return ctx, nil, err
+	}
+	return context.WithValue(ctx, mutationLockContextKey{}, key), release, nil
+}
+
+func mutateFile(ctx context.Context, path string, run func() error) error {
+	key, err := CanonicalMutationKey(path)
+	if err != nil {
 		return err
 	}
+	return mutateFileWithKey(ctx, key, run)
+}
+
+func mutateFileWithKey(ctx context.Context, key string, run func() error) error {
+	if bound, ok := BoundMutationTarget(ctx); ok {
+		if bound != key {
+			return fmt.Errorf("codingtools: mutation of %q is bound to %q", key, bound)
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return run()
+	}
+	_, release, err := LockMutationPath(ctx, key)
+	if err != nil {
+		return err
+	}
+	defer release()
 	return run()
 }
 

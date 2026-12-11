@@ -25,6 +25,7 @@ import (
 	"github.com/tsukisic/dura/durablesession"
 	"github.com/tsukisic/dura/internal/policy"
 	"github.com/tsukisic/dura/resources"
+	"github.com/tsukisic/dura/transcript"
 	_ "modernc.org/sqlite"
 )
 
@@ -232,6 +233,7 @@ func TestDaemonReadOnlyFiltersNonReadOnlyMCPTools(t *testing.T) {
 }
 
 func TestDaemonACPAdditionalDirectoriesAndPeerCompatibility(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	ctx := context.Background()
 	root := shortTempDir(t)
 	dataDir := filepath.Join(root, "data")
@@ -305,7 +307,11 @@ func TestDaemonACPAdditionalDirectoriesAndPeerCompatibility(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer d.Close()
+	defer func() {
+		if err := d.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 
 	c1 := dialACPClient(t, d.ACPSocketPath())
 	defer c1.close()
@@ -354,8 +360,17 @@ func TestDaemonACPAdditionalDirectoriesAndPeerCompatibility(t *testing.T) {
 		"sessionId": sid,
 		"prompt":    []any{map[string]any{"type": "text", "text": "write extra"}},
 	})
-	if pRes2["error"] == nil {
-		t.Fatalf("expected write to additionalDirectory to fail closed, got %+v", pRes2)
+	if pRes2["error"] != nil {
+		t.Fatalf("write admission error should reach the model as a tool result: %+v", pRes2)
+	}
+	entries, err := durablesession.ReadTranscript(ctx, run.SessionDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(entries, func(entry transcript.Entry) bool {
+		return entry.Message != nil && entry.Message.ToolCallID == "c2" && entry.Message.IsError
+	}) {
+		t.Fatal("write to additionalDirectory did not record a failed tool result")
 	}
 	afterBytes, _ := os.ReadFile(extraFile)
 	if string(afterBytes) != "EXTRA_DOC_BODY\n" {

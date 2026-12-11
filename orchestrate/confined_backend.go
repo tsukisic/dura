@@ -370,6 +370,12 @@ func (t guardedSubagentFileTool) ReplayPolicy() durable.ReplayPolicy {
 
 func (t guardedSubagentFileTool) ToolRecovery() *durable.ToolRecovery { return t.recovery }
 
+func (t guardedSubagentFileTool) ResolveContainedPath(args json.RawMessage) (string, error) {
+	return t.inner.(interface {
+		ResolveContainedPath(json.RawMessage) (string, error)
+	}).ResolveContainedPath(args)
+}
+
 func (t guardedSubagentFileTool) DurableToolVersion() string {
 	return appendToolVersion(t.inner, "/confined")
 }

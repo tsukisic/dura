@@ -98,6 +98,10 @@ const (
 	WakeSignal   WakeReason = "signal"
 	WakeChildren WakeReason = "children"
 	WakeTasks    WakeReason = "tasks"
+	// WakeGate marks a pending task whose park must be re-evaluated. The
+	// scheduler keeps its park and dispatches the real wake when a signal
+	// arrives or its deadline expires.
+	WakeGate WakeReason = "gate"
 )
 
 // WaitPolicy controls when a Tx.WaitTasks dependency becomes ready.
@@ -137,6 +141,10 @@ type TaskDefinition struct {
 	// It may run again after interruption and must commit a terminal outcome.
 	// With a nil handler, cancellation records Canceled without cleanup.
 	Abort PhaseFunc
+	// OnFault runs inside the transaction that settles a task as Faulted
+	// (restart limit or an unhandled phase error). It can record application
+	// state in the same commit; returning an error rolls the settlement back.
+	OnFault func(tx *Tx, task Task, reason string) error
 }
 
 // PhaseFunc runs outside the SQLite transaction. It must synchronously commit

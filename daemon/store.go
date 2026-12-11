@@ -104,9 +104,12 @@ CREATE INDEX IF NOT EXISTS idx_daemon_events_comp ON daemon_events (component, i
 
 // Run state constants persisted in supervised_runs.state.
 const (
-	RunStateIdle           = "idle"
-	RunStateActive         = "active"
-	RunStateBackoff        = "backoff"
+	RunStateIdle    = "idle"
+	RunStateActive  = "active"
+	RunStateBackoff = "backoff"
+	// RunStateParked is a non-terminal state: the session's generation waits
+	// on a durable checkpoint until its deadline or an explicit signal.
+	RunStateParked         = "parked"
 	RunStateCompleted      = "completed"
 	RunStateFailed         = "failed"
 	RunStateCanceled       = "canceled"
@@ -540,7 +543,7 @@ func (s *Store) ListSupervisedRuns(ctx context.Context, states ...string) ([]Sup
 	return out, rows.Err()
 }
 
-// ListSupervisedRunsForReconcile returns all runs in active/backoff state as
+// ListSupervisedRunsForReconcile returns active, parked and backoff runs as
 // well as any run (including idle or terminal) that still has an unreconciled
 // two-phase pending mode/policy switch.
 func (s *Store) ListSupervisedRunsForReconcile(ctx context.Context) ([]SupervisedRun, error) {
@@ -549,9 +552,9 @@ func (s *Store) ListSupervisedRunsForReconcile(ctx context.Context) ([]Supervise
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT `+supervisedRunCols+`
 		FROM supervised_runs
-		WHERE state IN (?, ?) OR pending_exec_mode <> '' OR pending_policy_json <> ''
+		WHERE state IN (?, ?, ?) OR pending_exec_mode <> '' OR pending_policy_json <> ''
 		ORDER BY updated_at DESC`,
-		RunStateActive, RunStateBackoff,
+		RunStateActive, RunStateBackoff, RunStateParked,
 	)
 	if err != nil {
 		return nil, err
@@ -658,15 +661,16 @@ func (s *Store) MarkTurnActive(ctx context.Context, sessionID, baseTurnKey, acti
 	return err
 }
 
-// TransitionBackoff moves a supervised run into retryable backoff state.
-func (s *Store) TransitionBackoff(ctx context.Context, sessionID, reason, errMsg string, attemptCount int, nextRetryAt time.Time) error {
+// TransitionParked records that a run is waiting on a durable checkpoint. It
+// is not terminal: the supervisor re-checks it once nextWakeAt passes.
+func (s *Store) TransitionParked(ctx context.Context, sessionID, reason string, nextWakeAt time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE supervised_runs
-		SET state = ?, reason = ?, attempt_count = ?, next_retry_at = ?, last_error = ?, updated_at = ?
+		SET state = ?, reason = ?, next_retry_at = ?, updated_at = ?
 		WHERE session_id = ?`,
-		RunStateBackoff, reason, attemptCount, formatTS(nextRetryAt), errMsg, formatTS(time.Now()), sessionID,
+		RunStateParked, reason, formatTS(nextWakeAt), formatTS(time.Now()), sessionID,
 	)
 	return err
 }
@@ -1007,10 +1011,10 @@ func (s *Store) ClaimNextQueuedEvent(
 		  )
 		  AND NOT EXISTS (
 			SELECT 1 FROM supervised_runs sr
-			WHERE sr.source = 'queue' AND sr.cwd = q.cwd AND sr.state IN (?, ?)
+			WHERE sr.source = 'queue' AND sr.cwd = q.cwd AND sr.state IN (?, ?, ?)
 		  )
 		ORDER BY q.created_at ASC, q.id ASC
-		LIMIT 1`, QueueStatusQueued, QueueStatusRunning, RunStateActive, RunStateBackoff)
+		LIMIT 1`, QueueStatusQueued, QueueStatusRunning, RunStateActive, RunStateBackoff, RunStateParked)
 	ev, err := scanQueueEvent(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return QueueEvent{}, false, nil

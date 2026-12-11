@@ -17,11 +17,11 @@ const (
 
 	phasePrepare    = "prepare"
 	phaseModel      = "model"
-	phaseTools      = "tools"
 	phaseToolTasks  = "tool-tasks"
 	phaseAdvance    = "advance"
 	phaseCompaction = "compaction"
 	phaseDeferred   = "deferred_model"
+	phaseRetry      = "retry"
 
 	toolTaskKind     = "dura.conversation.tool"
 	toolCallPhase    = "call"

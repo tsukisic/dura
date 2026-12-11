@@ -321,6 +321,46 @@ type PromptResult struct {
 	Usage      *Usage `json:"usage,omitempty"`
 }
 
+// SessionTasksParams is the request payload for "session/tasks".
+type SessionTasksParams struct {
+	SessionID string `json:"sessionId"`
+}
+
+// SessionTaskInfo describes one durable task of a session.
+type SessionTaskInfo struct {
+	TaskID     int64  `json:"taskId"`
+	CallID     string `json:"callId,omitempty"`
+	Name       string `json:"name,omitempty"`
+	Status     string `json:"status"`
+	Diagnostic string `json:"diagnostic,omitempty"`
+	HasResult  bool   `json:"hasResult,omitempty"`
+	IsError    bool   `json:"isError,omitempty"`
+}
+
+// SessionTasksResult is the response payload for "session/tasks".
+type SessionTasksResult struct {
+	GenerationID int64             `json:"generationId,omitempty"`
+	Tasks        []SessionTaskInfo `json:"tasks"`
+}
+
+// SessionSignalTaskParams is the request payload for "session/signal_task".
+type SessionSignalTaskParams struct {
+	SessionID string          `json:"sessionId"`
+	TaskID    int64           `json:"taskId"`
+	Key       string          `json:"key"`
+	Value     json.RawMessage `json:"value,omitempty"`
+}
+
+// SessionSignalTaskResult is the response payload for "session/signal_task".
+type SessionSignalTaskResult struct {
+	Result string `json:"result"`
+}
+
+// SessionResumeTurnParams is the request payload for "session/resume_turn".
+type SessionResumeTurnParams struct {
+	SessionID string `json:"sessionId"`
+}
+
 // SessionNotification is the params payload for "session/update" notifications.
 type SessionNotification struct {
 	SessionID string         `json:"sessionId"`

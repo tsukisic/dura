@@ -18,6 +18,7 @@ import (
 
 	"github.com/tsukisic/dura/acp"
 	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/codingtools"
 	"github.com/tsukisic/dura/daemon"
 	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/durablesession"
@@ -96,6 +97,16 @@ func (c *containedCrashTool) Spec() agent.ToolSpec {
 
 func (c *containedCrashTool) ReplayPolicy() durable.ReplayPolicy { return durable.ReplayContained }
 
+func (c *containedCrashTool) ResolveContainedPath(args json.RawMessage) (string, error) {
+	var in struct {
+		Path string `json:"path"`
+	}
+	if err := json.Unmarshal(args, &in); err != nil {
+		return "", err
+	}
+	return c.journal.ResolveTargetPath(in.Path)
+}
+
 func (c *containedCrashTool) ToolRecovery() *durable.ToolRecovery {
 	return &durable.ToolRecovery{
 		Prepare: func(ctx context.Context, _ string, args json.RawMessage) (string, error) {
@@ -108,6 +119,9 @@ func (c *containedCrashTool) ToolRecovery() *durable.ToolRecovery {
 			return c.journal.PrepareFile(ctx, in.Path)
 		},
 		Recover: func(ctx context.Context, intent durable.ToolIntent) error {
+			if bound, ok := codingtools.BoundMutationTarget(ctx); !ok || bound != intent.CanonicalPath {
+				return errors.New("recovery lost canonical mutation lock")
+			}
 			var in struct {
 				Path string `json:"path"`
 			}
@@ -122,7 +136,12 @@ func (c *containedCrashTool) ToolRecovery() *durable.ToolRecovery {
 	}
 }
 
-func (c *containedCrashTool) Execute(_ context.Context, raw json.RawMessage, _ func(string)) ([]agent.Block, error) {
+func (c *containedCrashTool) Execute(ctx context.Context, raw json.RawMessage, _ func(string)) ([]agent.Block, error) {
+	if intent, ok := durable.ToolIntentFromContext(ctx); !ok || intent.CanonicalPath == "" {
+		return nil, errors.New("file effect entered before committing its intent")
+	} else if bound, ok := codingtools.BoundMutationTarget(ctx); !ok || bound != intent.CanonicalPath {
+		return nil, errors.New("file effect entered without its canonical mutation lock")
+	}
 	var in struct {
 		Path    string `json:"path"`
 		Content string `json:"content"`
@@ -158,6 +177,7 @@ func TestE2E1SubprocessHelper(t *testing.T) {
 	if mode == "" {
 		return // no-op when running normal `go test`
 	}
+	t.Setenv("HOME", t.TempDir())
 	ctx := context.Background()
 	workDir := os.Getenv("DURA_E2E1_WORKDIR")
 	dbPath := os.Getenv("DURA_E2E1_DB")
@@ -190,7 +210,11 @@ func TestE2E1SubprocessHelper(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Open: %v", err)
 		}
-		defer s.Close()
+		defer func() {
+			if err := s.Close(); err != nil {
+				t.Error(err)
+			}
+		}()
 		_ = s.PromptMessageWithKey(ctx, "turn-contained-1", agent.Message{
 			Role:    "user",
 			Content: []agent.Block{{Type: "text", Text: "write note.txt"}},
@@ -230,7 +254,11 @@ func TestE2E1SubprocessHelper(t *testing.T) {
 		if err != nil {
 			t.Fatalf("OpenWithOptions: %v", err)
 		}
-		defer s.Close()
+		defer func() {
+			if err := s.Close(); err != nil {
+				t.Error(err)
+			}
+		}()
 		_ = s.PromptMessageWithKey(ctx, "turn-window1", agent.Message{
 			Role:    "user",
 			Content: []agent.Block{{Type: "text", Text: "spawn worker"}},
@@ -240,6 +268,7 @@ func TestE2E1SubprocessHelper(t *testing.T) {
 
 // E2E-1A: Real subprocess SIGKILL during ReplayContained tool -> single-lock takeover & auto-resume success.
 func TestE2E1_SIGKILLReplayContainedAutoResume(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	ctx := context.Background()
 	root := shortTempDir(t)
 	dataDir := filepath.Join(root, "data")
@@ -324,7 +353,9 @@ func TestE2E1_SIGKILLReplayContainedAutoResume(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	_ = preStore.Close()
+	if err := preStore.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	d, err := daemon.Start(ctx, daemon.Config{
 		DataDir:            dataDir,
@@ -338,7 +369,11 @@ func TestE2E1_SIGKILLReplayContainedAutoResume(t *testing.T) {
 	if err != nil {
 		t.Fatalf("daemon.Start: %v", err)
 	}
-	defer d.Close()
+	defer func() {
+		if err := d.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 
 	// 3. Wait for Supervisor auto-resume to complete.
 	waitForCondition(t, 3*time.Second, "s-contained completed", func() bool {
@@ -609,7 +644,13 @@ func (s *thinManagedSession) RetryFailedTurn(ctx context.Context, base, next str
 	return s.ds.RetryFailedTurn(ctx, base, next)
 }
 func (s *thinManagedSession) Resume(ctx context.Context) error { return s.ds.Resume(ctx) }
-func (s *thinManagedSession) Abort()                           { s.ds.Abort() }
+func (s *thinManagedSession) Tasks(ctx context.Context) (sdk.TaskList, error) {
+	return s.ds.Tasks(ctx)
+}
+func (s *thinManagedSession) SignalTask(ctx context.Context, taskID int64, key string, value json.RawMessage) (sdk.TaskSignalResult, error) {
+	return s.ds.SignalTask(ctx, taskID, key, value)
+}
+func (s *thinManagedSession) Abort() { s.ds.Abort() }
 func (s *thinManagedSession) Subscribe(fn func(agent.Event)) func() {
 	return s.ds.Subscribe(fn)
 }

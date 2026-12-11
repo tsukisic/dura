@@ -34,6 +34,14 @@ func syncAndCloseDir(f *os.File) error {
 	return errors.Join(syncErr, closeErr)
 }
 
+func openFileNoFollow(root *os.Root, path string) (*os.File, error) {
+	flags := os.O_RDONLY | syscall.O_NOFOLLOW | syscall.O_NONBLOCK
+	if root != nil {
+		return root.OpenFile(path, flags, 0)
+	}
+	return os.OpenFile(path, flags, 0)
+}
+
 // openChildRootNoFollow opens child directory seg under parent without following
 // symlinks: first opens seg with O_NOFOLLOW to reject symlinks atomically at the
 // kernel boundary, then binds an *os.Root child handle and verifies os.SameFile.

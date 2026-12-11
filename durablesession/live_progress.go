@@ -33,9 +33,29 @@ const (
 type Progress struct {
 	Assistant *AssistantProgress `json:"assistant,omitempty"`
 	Tools     []ToolProgress     `json:"tools,omitempty"`
-	Revision  int64              `json:"-"`
-	Commit    durable.CommitSeq  `json:"-"`
-	Deferred  bool               `json:"-"`
+	Retry     *RetryProgress     `json:"retry,omitempty"`
+	// RunFailure records why a turn stopped before it could continue. It is
+	// persisted until the next turn starts.
+	RunFailure *RunFailure       `json:"runFailure,omitempty"`
+	Revision   int64             `json:"-"`
+	Commit     durable.CommitSeq `json:"-"`
+	Deferred   bool              `json:"-"`
+}
+
+// RetryProgress reports a persisted backoff before the next model attempt.
+type RetryProgress struct {
+	RequestID string    `json:"requestId"`
+	Attempt   int       `json:"attempt"`
+	RetryAt   time.Time `json:"retryAt"`
+	Error     string    `json:"error,omitempty"`
+}
+
+// RunFailure is the terminal reason a turn could not continue on its own.
+type RunFailure struct {
+	Code        string `json:"code"`
+	Category    string `json:"category"`
+	Recoverable bool   `json:"recoverable"`
+	Message     string `json:"message,omitempty"`
 }
 
 type AssistantProgress struct {
@@ -43,6 +63,13 @@ type AssistantProgress struct {
 	Attempt     int           `json:"attempt"`
 	Interrupted bool          `json:"interrupted,omitempty"`
 	Message     agent.Message `json:"message"`
+}
+
+func (failure *RunFailure) Error() string {
+	if failure.Message == "" {
+		return failure.Code
+	}
+	return failure.Code + ": " + failure.Message
 }
 
 // ToolProgress retains the tail of running output and the bytes and lines
@@ -114,6 +141,14 @@ func cloneProgress(p Progress) Progress {
 	if len(p.Tools) > 0 {
 		out.Tools = slices.Clone(p.Tools)
 	}
+	if p.Retry != nil {
+		retry := *p.Retry
+		out.Retry = &retry
+	}
+	if p.RunFailure != nil {
+		failure := *p.RunFailure
+		out.RunFailure = &failure
+	}
 	return out
 }
 
@@ -127,7 +162,8 @@ func decodeProgress(doc durable.Document) (Progress, error) {
 func (s *Session) liveActiveSnapshot() (Progress, bool) {
 	s.live.mu.Lock()
 	defer s.live.mu.Unlock()
-	if !s.live.active || (s.live.buf.Assistant == nil && len(s.live.buf.Tools) == 0) {
+	if !s.live.active || (s.live.buf.Assistant == nil && len(s.live.buf.Tools) == 0 &&
+		s.live.buf.Retry == nil && s.live.buf.RunFailure == nil) {
 		return Progress{}, false
 	}
 	snap := cloneProgress(s.live.buf)
@@ -434,8 +470,18 @@ func (s *Session) editProgressSlotTx(tx *durable.Tx, touchedRequestID string, to
 
 func (s *Session) clearProgress(tx *durable.Tx) error {
 	return s.editProgressTx(tx, func(p *Progress) bool {
-		changed := p.Assistant != nil || len(p.Tools) > 0
-		p.Assistant, p.Tools = nil, nil
+		changed := p.Assistant != nil || len(p.Tools) > 0 || p.Retry != nil || p.RunFailure != nil
+		p.Assistant, p.Tools, p.Retry, p.RunFailure = nil, nil, nil, nil
+		return changed
+	})
+}
+
+// clearLiveProgressTx drops live assistant, tool and retry progress while
+// keeping a recorded run failure.
+func (s *Session) clearLiveProgressTx(tx *durable.Tx) error {
+	return s.editProgressTx(tx, func(p *Progress) bool {
+		changed := p.Assistant != nil || len(p.Tools) > 0 || p.Retry != nil
+		p.Assistant, p.Tools, p.Retry = nil, nil, nil
 		return changed
 	})
 }
@@ -447,14 +493,14 @@ func (s *Session) restoreProgress(ctx context.Context) error {
 			return err
 		}
 		if s.pending == 0 {
-			return s.clearProgress(tx)
+			return s.clearLiveProgressTx(tx)
 		}
 		task, err := tx.GetTask(s.pending)
 		if err != nil {
 			return err
 		}
 		if task.Kind != generationKind || task.Status.Terminal() {
-			return s.clearProgress(tx)
+			return s.clearLiveProgressTx(tx)
 		}
 		return s.editProgressTx(tx, func(p *Progress) bool {
 			changed := false
@@ -473,18 +519,19 @@ func (s *Session) restoreProgress(ctx context.Context) error {
 	})
 }
 
-func (s *Session) startAssistantProgress(ctx context.Context, task *durable.TaskContext, requestID string) error {
-	return task.Commit(ctx, func(tx *durable.Tx) error {
-		return s.editProgressTx(tx, func(p *Progress) bool {
-			attempt := 1
-			if p.Assistant != nil && p.Assistant.RequestID == requestID {
-				attempt = p.Assistant.Attempt + 1
-			}
-			p.Assistant = &AssistantProgress{
-				RequestID: requestID, Attempt: attempt, Message: agent.Message{Role: "assistant"},
-			}
-			return true
-		})
+// startAssistantProgressTx opens a new assistant attempt in the current
+// transaction, clearing any retry backoff and the previous run failure.
+func (s *Session) startAssistantProgressTx(tx *durable.Tx, requestID string) error {
+	return s.editProgressTx(tx, func(p *Progress) bool {
+		attempt := 1
+		if p.Assistant != nil && p.Assistant.RequestID == requestID {
+			attempt = p.Assistant.Attempt + 1
+		}
+		p.Assistant = &AssistantProgress{
+			RequestID: requestID, Attempt: attempt, Message: agent.Message{Role: "assistant"},
+		}
+		p.Retry, p.RunFailure = nil, nil
+		return true
 	})
 }
 
@@ -529,10 +576,26 @@ func (s *Session) appendAssistantProgress(ctx context.Context, _ *durable.TaskCo
 
 func (s *Session) clearAssistantProgress(tx *durable.Tx) error {
 	return s.editProgressTx(tx, func(p *Progress) bool {
-		if p.Assistant == nil {
+		if p.Assistant == nil && p.Retry == nil {
 			return false
 		}
-		p.Assistant = nil
+		p.Assistant, p.Retry = nil, nil
+		return true
+	})
+}
+
+// setRetryProgressTx records a persisted backoff before the next attempt.
+func (s *Session) setRetryProgressTx(tx *durable.Tx, retry RetryProgress) error {
+	return s.editProgressTx(tx, func(p *Progress) bool {
+		p.Retry = &retry
+		return true
+	})
+}
+
+// setRunFailureTx records the terminal reason a turn could not continue.
+func (s *Session) setRunFailureTx(tx *durable.Tx, failure RunFailure) error {
+	return s.editProgressTx(tx, func(p *Progress) bool {
+		p.RunFailure = &failure
 		return true
 	})
 }
@@ -584,14 +647,19 @@ func (s *Session) editToolProgressTx(tx *durable.Tx, requestID string, index int
 	})
 }
 
+// startToolProgressTx marks one tool slot as running in the current transaction.
+func (s *Session) startToolProgressTx(tx *durable.Tx, taskID durable.TaskID, requestID string, index int) error {
+	return s.editToolProgressTx(tx, requestID, index, func(tool *ToolProgress) bool {
+		tool.TaskID = taskID
+		tool.Status = ToolRunning
+		tool.Output, tool.DroppedBytes, tool.DroppedLines = "", 0, 0
+		return true
+	})
+}
+
 func (s *Session) startToolProgress(ctx context.Context, taskID durable.TaskID, requestID string, index int) error {
 	return s.rt.Transaction(ctx, func(tx *durable.Tx) error {
-		return s.editToolProgressTx(tx, requestID, index, func(tool *ToolProgress) bool {
-			tool.TaskID = taskID
-			tool.Status = ToolRunning
-			tool.Output, tool.DroppedBytes, tool.DroppedLines = "", 0, 0
-			return true
-		})
+		return s.startToolProgressTx(tx, taskID, requestID, index)
 	})
 }
 

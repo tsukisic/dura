@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -58,6 +60,7 @@ const (
 	HookDispositionSchemaInvalid HookDisposition = "schema_invalid"
 	HookDispositionNotified      HookDisposition = "notified"
 	HookDispositionDropped       HookDisposition = "dropped"
+	HookDispositionSleep         HookDisposition = "sleep"
 )
 
 const (
@@ -258,6 +261,19 @@ type HookTargetAliasesProvider interface {
 	HookTargetAliases(args json.RawMessage) []string
 }
 
+// PreToolMemo is the durable memo a PreToolUse hook keeps across its own
+// sleeps. It is stored with the tool task checkpoint and survives a restart.
+type PreToolMemo map[string]json.RawMessage
+
+// PreToolSleep parks a tool call on the beforeTool gate before any intent or
+// pre-image is recorded. Signals wake the task; Until bounds the wait.
+type PreToolSleep struct {
+	Signals  []string      `json:"signals,omitempty"`
+	Until    time.Time     `json:"until,omitempty"`
+	Duration time.Duration `json:"duration,omitempty"`
+	Reason   string        `json:"reason,omitempty"`
+}
+
 // PreToolUseEvent is passed to HookMiddleware.PreToolUse before recording tool intent.
 type PreToolUseEvent struct {
 	SessionID          string                         `json:"session_id"`
@@ -271,6 +287,18 @@ type PreToolUseEvent struct {
 	Files              []string                       `json:"files,omitempty"`
 	CWD                string                         `json:"cwd,omitempty"`
 	TraceID            string                         `json:"trace_id,omitempty"`
+	// TaskID identifies the durable tool task evaluating this call.
+	TaskID durable.TaskID `json:"task_id,omitempty"`
+	// ArgsDigest is the stable digest of the arguments under evaluation.
+	ArgsDigest string `json:"args_digest,omitempty"`
+	// Now is the session clock at evaluation time.
+	Now time.Time `json:"now,omitempty"`
+	// ReadSignal reads a delivered signal of this tool task without consuming it.
+	ReadSignal func(key string) (json.RawMessage, bool, error) `json:"-"`
+	// Memo is the hook's durable memo from its previous evaluation, if any.
+	Memo *PreToolMemo `json:"memo,omitempty"`
+	// Wake is the durable wake that re-ran this evaluation, if any.
+	Wake *durable.Wake `json:"wake,omitempty"`
 }
 
 // PreToolUseResult carries the PreToolUse decision and optional schema-validated argument override.
@@ -279,6 +307,9 @@ type PreToolUseResult struct {
 	Reason       string          `json:"reason,omitempty"`
 	UpdatedInput json.RawMessage `json:"updatedInput,omitempty"`
 	FailPolicy   FailPolicy      `json:"failPolicy,omitempty"`
+	// Sleep parks the call on the beforeTool gate: no intent and no
+	// pre-image is recorded until the gate lets the call through.
+	Sleep *PreToolSleep `json:"sleep,omitempty"`
 }
 
 // PostToolUseEvent is passed to HookMiddleware.PostToolUse at parent aggregation points in index order.
@@ -400,19 +431,14 @@ func (f HookFuncs) SubagentStop(ctx context.Context, ev SubagentStopEvent) error
 	return f.OnSubagentStop(ctx, ev)
 }
 
-type preToolRecord struct {
-	EventID            string          `json:"eventId"`
-	Decision           PreToolDecision `json:"decision"`
-	Reason             string          `json:"reason,omitempty"`
-	OrigArgsSummary    string          `json:"origArgsSummary,omitempty"`
-	EffectiveArguments json.RawMessage `json:"effectiveArguments,omitempty"`
-}
-
-func preToolDecisionDocument(eventID string) durable.DocumentDefinition {
-	return durable.DocumentDefinition{
-		Key:     "dura.conversation.pretool/" + eventID,
-		Version: schemaVersion,
-	}
+// preToolEval is one beforeTool gate evaluation. The caller persists the
+// decision fields into the tool task checkpoint.
+type preToolEval struct {
+	Decision           PreToolDecision
+	Reason             string
+	EffectiveArguments json.RawMessage
+	Sleep              *PreToolSleep
+	Memo               PreToolMemo
 }
 
 // SessionID returns the stable persisted session identifier, if initialized.
@@ -427,6 +453,7 @@ func (s *Session) SetHooks(hooks HookMiddleware) {
 	s.mu.Lock()
 	s.hooks = hooks
 	s.mu.Unlock()
+	s.wakeGates()
 }
 
 // SetTrace installs or replaces the session's execution trace recorder.
@@ -668,32 +695,6 @@ func (s *Session) unroutedUserPrompts(ctx context.Context) (sessionID string, pr
 	return sessionID, prompts, err
 }
 
-func (s *Session) readPreToolRecord(ctx context.Context, eventID string) (preToolRecord, bool, error) {
-	var rec preToolRecord
-	var found bool
-	err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
-		doc, err := tx.Document(preToolDecisionDocument(eventID))
-		if errors.Is(err, durable.ErrNotFound) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if err := json.Unmarshal(doc.Value, &rec); err != nil {
-			return err
-		}
-		found = true
-		return nil
-	})
-	return rec, found, err
-}
-
-func (s *Session) savePreToolRecord(ctx context.Context, rec preToolRecord) error {
-	return s.rt.Transaction(ctx, func(tx *durable.Tx) error {
-		return tx.PutDocument(preToolDecisionDocument(rec.EventID), rec)
-	})
-}
-
 func resolveHookTargetAliases(tool agent.Tool, args json.RawMessage) ([]string, func(json.RawMessage) []string) {
 	if tool == nil {
 		return nil, nil
@@ -708,45 +709,51 @@ func resolveHookTargetAliases(tool agent.Tool, args json.RawMessage) ([]string, 
 	return resolveFn(args), resolveFn
 }
 
-func (s *Session) evalPreToolUse(
-	ctx context.Context,
-	eventID, callID, toolName string,
-	tool agent.Tool,
-	rawArgs json.RawMessage,
-	schemaRaw json.RawMessage,
-	resolvedSchema *jsonschema.Resolved,
-) (preToolRecord, error) {
-	// Always check any previously persisted PreToolUse decision BEFORE checking
-	// currentHooks() so reopening a session without hooks still enforces stored
-	// deny / overwriteArgs decisions on recovery.
-	if existing, found, err := s.readPreToolRecord(ctx, eventID); err != nil {
-		return preToolRecord{}, err
-	} else if found {
-		if len(existing.EffectiveArguments) == 0 && existing.Decision == PreToolAllow {
-			existing.EffectiveArguments = bytes.Clone(rawArgs)
-		}
-		return existing, nil
-	}
+// preToolGateInput carries everything one beforeTool gate evaluation needs.
+type preToolGateInput struct {
+	EventID  string
+	CallID   string
+	ToolName string
+	Tool     agent.Tool
+	RawArgs  json.RawMessage
+	Schema   *jsonschema.Resolved
+	TaskID   durable.TaskID
+	Memo     PreToolMemo
+	Wake     *durable.Wake
+}
+
+func (s *Session) evalPreToolUse(ctx context.Context, in preToolGateInput) (preToolEval, error) {
+	rawArgs := in.RawArgs
 	hooks := s.currentHooks()
 	if hooks == nil {
-		return preToolRecord{
-			EventID:            eventID,
+		return preToolEval{
 			Decision:           PreToolAllow,
 			EffectiveArguments: bytes.Clone(rawArgs),
 		}, nil
 	}
 	sid, _, err := s.ensureSessionID(ctx)
 	if err != nil {
-		return preToolRecord{}, err
+		return preToolEval{}, err
 	}
 	files, summary := extractToolFeatures(rawArgs)
-	aliases, resolveAliases := resolveHookTargetAliases(tool, rawArgs)
+	aliases, resolveAliases := resolveHookTargetAliases(in.Tool, rawArgs)
+	readSignal := func(key string) (json.RawMessage, bool, error) {
+		state, value, err := s.rt.ReadSignal(ctx, in.TaskID, key)
+		if err != nil {
+			return nil, false, err
+		}
+		return value, state == "delivered" || state == "consumed", nil
+	}
+	memo := PreToolMemo(memoSnapshot(in.Memo))
+	if memo == nil {
+		memo = make(PreToolMemo)
+	}
 	started := time.Now()
 	res, hookErr := hooks.PreToolUse(ctx, PreToolUseEvent{
 		SessionID:          sid,
-		EventID:            eventID,
-		ToolCallID:         callID,
-		ToolName:           toolName,
+		EventID:            in.EventID,
+		ToolCallID:         in.CallID,
+		ToolName:           in.ToolName,
 		ToolAliases:        aliases,
 		ResolveToolAliases: resolveAliases,
 		Arguments:          bytes.Clone(rawArgs),
@@ -754,26 +761,31 @@ func (s *Session) evalPreToolUse(
 		Files:              files,
 		CWD:                s.cwd,
 		TraceID:            s.TraceID(),
+		TaskID:             in.TaskID,
+		ArgsDigest:         toolArgsDigest(rawArgs),
+		Now:                s.rt.Now(),
+		ReadSignal:         readSignal,
+		Memo:               &memo,
+		Wake:               in.Wake,
 	})
 	dur := time.Since(started).Milliseconds()
 
-	rec := preToolRecord{
-		EventID:            eventID,
+	eval := preToolEval{
 		Decision:           PreToolAllow,
-		OrigArgsSummary:    summary,
 		EffectiveArguments: bytes.Clone(rawArgs),
+		Memo:               memo,
 	}
 
 	denyPreTool := func(reason string, disp HookDisposition, errKind string) {
-		rec.Decision = PreToolDeny
-		rec.Reason = reason
-		rec.EffectiveArguments = nil
-		s.recordHookOutcome("PreToolUse", toolName, callID, HookTraceDeny, disp, "denied", dur, errKind)
+		eval.Decision = PreToolDeny
+		eval.Reason = reason
+		eval.EffectiveArguments = nil
+		s.recordHookOutcome("PreToolUse", in.ToolName, in.CallID, HookTraceDeny, disp, "denied", dur, errKind)
 	}
 
 	if hookErr != nil {
 		if ctx.Err() != nil {
-			return preToolRecord{}, ctx.Err()
+			return preToolEval{}, ctx.Err()
 		}
 		policy := res.FailPolicy
 		if policy == "" {
@@ -785,7 +797,7 @@ func (s *Session) evalPreToolUse(
 			policy = FailOpen
 		}
 		errKind := classifyHookError(hookErr)
-		s.recordHookOutcome("PreToolUse", toolName, callID, HookTraceDegraded, HookDisposition(policy), "error", dur, errKind)
+		s.recordHookOutcome("PreToolUse", in.ToolName, in.CallID, HookTraceDegraded, HookDisposition(policy), "error", dur, errKind)
 		if policy == FailClosed {
 			denyPreTool(fmt.Sprintf("PreToolUse hook failed (fail-closed): %v", hookErr), HookDispositionFailClosed, errKind)
 		}
@@ -795,42 +807,32 @@ func (s *Session) evalPreToolUse(
 			reason = "tool call denied by PreToolUse hook"
 		}
 		denyPreTool(reason, HookDispositionDeny, "")
+	} else if res.Sleep != nil {
+		eval.Sleep = res.Sleep
+		s.recordHookOutcome("PreToolUse", in.ToolName, in.CallID, HookTraceRun, HookDispositionSleep, "sleep", dur, "")
 	} else {
 		disp := HookDispositionAllow
 		if trimmed := bytes.TrimSpace(res.UpdatedInput); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
 			var compacted bytes.Buffer
 			if err := json.Compact(&compacted, trimmed); err != nil {
 				denyPreTool(fmt.Sprintf("PreToolUse updatedInput is invalid JSON: %v", err), HookDispositionSchemaInvalid, "invalid_json")
+			} else if err := validateToolJSON(in.Schema, compacted.Bytes()); err != nil {
+				denyPreTool(fmt.Sprintf("PreToolUse updatedInput failed schema validation: %v", err), HookDispositionSchemaInvalid, "schema_invalid")
 			} else {
-				schema := resolvedSchema
-				var schemaErr error
-				if schema == nil && len(schemaRaw) > 0 {
-					schema, schemaErr = resolveToolSchema(schemaRaw)
-				}
-				if schemaErr != nil {
-					denyPreTool(fmt.Sprintf("PreToolUse tool schema error: %v", schemaErr), HookDispositionSchemaInvalid, "schema_invalid")
-				} else if schema != nil {
-					if valErr := validateToolJSON(schema, compacted.Bytes()); valErr != nil {
-						denyPreTool(fmt.Sprintf("PreToolUse updatedInput failed schema validation: %v", valErr), HookDispositionSchemaInvalid, "schema_invalid")
-					} else {
-						rec.EffectiveArguments = compacted.Bytes()
-						disp = HookDispositionOverwrite
-					}
-				} else {
-					rec.EffectiveArguments = compacted.Bytes()
-					disp = HookDispositionOverwrite
-				}
+				eval.EffectiveArguments = compacted.Bytes()
+				disp = HookDispositionOverwrite
 			}
 		}
-		if rec.Decision == PreToolAllow {
-			s.recordHookOutcome("PreToolUse", toolName, callID, HookTraceRun, disp, "ok", dur, "")
+		if eval.Decision == PreToolAllow {
+			s.recordHookOutcome("PreToolUse", in.ToolName, in.CallID, HookTraceRun, disp, "ok", dur, "")
 		}
 	}
+	return eval, nil
+}
 
-	if err := s.savePreToolRecord(ctx, rec); err != nil {
-		return preToolRecord{}, err
-	}
-	return rec, nil
+func toolArgsDigest(raw json.RawMessage) string {
+	sum := sha256.Sum256(bytes.TrimSpace(raw))
+	return hex.EncodeToString(sum[:])
 }
 
 type postToolItem struct {

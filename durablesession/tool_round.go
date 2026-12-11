@@ -14,16 +14,6 @@ import (
 	"github.com/tsukisic/dura/transcript"
 )
 
-func (turn turnState) hasResumableTools() bool {
-	for _, call := range turn.Calls {
-		declared, _ := turn.Request.toolDeclaration(call.Block.Name)
-		if declared.Resumable {
-			return true
-		}
-	}
-	return false
-}
-
 func toolEntryID(request requestState, index int) string {
 	return fmt.Sprintf("%s-tool-%d", request.ID, index)
 }
@@ -131,7 +121,7 @@ func (s *Session) finishToolTasks(ctx context.Context, task *durable.TaskContext
 			entry := transcript.MessageEntry(toolResultMessage(call.Block.ID, *receipt.Result))
 			entry.ID = toolEntryID(turn.Request, index)
 			entry.ParentID = state.head()
-			entry.Time = s.rt.Now()
+			entry.Time = s.rt.Now().UTC()
 			if err := appendEntry(tx, &state, &entry); err != nil {
 				return err
 			}
@@ -141,7 +131,7 @@ func (s *Session) finishToolTasks(ctx context.Context, task *durable.TaskContext
 			ctxEntry := transcript.MessageEntry(textMessage("custom", strings.Join(postContexts, "\n\n")))
 			ctxEntry.ID = fmt.Sprintf("%s-post-tool-context", turn.Request.ID)
 			ctxEntry.ParentID = state.head()
-			ctxEntry.Time = s.rt.Now()
+			ctxEntry.Time = s.rt.Now().UTC()
 			if err := appendEntry(tx, &state, &ctxEntry); err != nil {
 				return err
 			}

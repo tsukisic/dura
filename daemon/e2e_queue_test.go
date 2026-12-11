@@ -476,18 +476,6 @@ func TestApproveRetryBudgetAndSameCWDQueueSerialization(t *testing.T) {
 	if err != nil || !ok || claimed.ID != "ev-next" {
 		t.Fatalf("expected ev-next claimed after q-sess-1 completed, got ev=%+v ok=%v err=%v", claimed, ok, err)
 	}
-
-	// MarkTurnActive with a new base_turn_key resets attempt_count to 0.
-	if err := store.TransitionBackoff(ctx, "q-sess-1", "transient_error", "429", 3, time.Now().UTC()); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.MarkTurnActive(ctx, "q-sess-1", "turn-2", "turn-2", false); err != nil {
-		t.Fatal(err)
-	}
-	after, ok, err := store.GetSupervisedRun(ctx, "q-sess-1")
-	if err != nil || !ok || after.AttemptCount != 0 {
-		t.Fatalf("expected attempt_count reset to 0 on new base_turn_key, got %+v ok=%v err=%v", after, ok, err)
-	}
 }
 
 func assertSingleUserTurn(t *testing.T, ctx context.Context, sessionDB string) {

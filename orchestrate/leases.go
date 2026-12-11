@@ -746,6 +746,16 @@ func (t *leasedParentTool) ReplayPolicy() durable.ReplayPolicy {
 
 func (t *leasedParentTool) ToolRecovery() *durable.ToolRecovery { return t.recovery }
 
+func (t *leasedParentTool) ResolveContainedPath(args json.RawMessage) (string, error) {
+	resolver, ok := t.inner.(interface {
+		ResolveContainedPath(json.RawMessage) (string, error)
+	})
+	if !ok {
+		return "", errors.New("orchestrate: contained tool lacks a path resolver")
+	}
+	return resolver.ResolveContainedPath(args)
+}
+
 func appendToolVersion(inner agent.Tool, suffix string) string {
 	if v, ok := inner.(interface{ DurableToolVersion() string }); ok {
 		return v.DurableToolVersion() + suffix
