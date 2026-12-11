@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/tsukisic/dura/agent"
@@ -45,16 +44,79 @@ func turnStatusFromTask(task durable.Task) string {
 	}
 }
 
+// turnRecordOf projects a durable submission plus its answer entry into the
+// stable TurnRecord shape external callers already depend on.
+func turnRecordOf(sub durable.TurnSubmission, entriesByID map[string]transcript.Entry) TurnRecord {
+	return TurnRecord{
+		GenerationID: sub.GenerationID,
+		UserEntryID:  sub.UserEntryID,
+		InputHash:    sub.InputHash,
+		Status:       string(sub.Status),
+		Summary:      submissionSummary(entriesByID, sub),
+		Error:        sub.Error,
+	}
+}
+
+func turnOutcomeWithSummary(sub durable.TurnSubmission, summary string) TurnOutcome {
+	return TurnOutcome{
+		GenerationID: sub.GenerationID,
+		UserEntryID:  sub.UserEntryID,
+		Status:       string(sub.Status),
+		Summary:      summary,
+		Error:        sub.Error,
+	}
+}
+
+// hasTurnSubmission reports whether a turn key already has a durable row.
+func (s *Session) hasTurnSubmission(ctx context.Context, turnKey string) (bool, error) {
+	var found bool
+	err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
+		_, err := tx.SubmissionByKey(durable.RootConversationID, turnKey)
+		if errors.Is(err, durable.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		found = true
+		return nil
+	})
+	return found, err
+}
+
+// readTurnSubmission reads one submission and materializes its answer summary
+// via a single indexed entry lookup.
+func (s *Session) readTurnSubmission(ctx context.Context, turnKey string) (durable.TurnSubmission, string, bool, error) {
+	var sub durable.TurnSubmission
+	var summary string
+	var found bool
+	err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
+		stored, err := tx.SubmissionByKey(durable.RootConversationID, turnKey)
+		if errors.Is(err, durable.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		sub = stored
+		found = true
+		summary, err = submissionSummaryTx(tx, stored)
+		return err
+	})
+	return sub, summary, found, err
+}
+
 // PromptWithKey atomically admits or resumes a keyed user turn.
 //
-// In a single SQLite transaction it checks persistedState.Turns[turnKey]:
+// In a single SQLite transaction it checks the durable submissions row for
+// turnKey:
 //   - If already recorded with a different prompt hash, returns durable.ErrConflict.
 //   - If already terminal (completed/failed/canceled), immediately returns the stored
 //     TurnOutcome with zero transcript appends and zero model calls.
 //   - If already admitted and still running, resumes driving the original generation
 //     without appending a duplicate user entry.
 //   - Otherwise admits a deterministic generation (Key=turnKey, RequestID=turnKey+":req:0"),
-//     appends exactly one user entry, records Turns[turnKey], and drives it.
+//     appends exactly one user entry, records the submission, and drives it.
 //
 // Terminal outcomes ("completed", "failed", "canceled") are returned in TurnOutcome
 // with a nil error; parked generations return durabletool.ErrSessionParked; context
@@ -66,7 +128,7 @@ func (s *Session) PromptWithKey(ctx context.Context, turnKey string, prompt stri
 
 // PromptMessageWithKey atomically admits or resumes a keyed user turn while
 // preserving all agent.Message content blocks (text, images, etc.) and
-// recording an auditable TurnOutcome in persistedState.Turns.
+// recording an auditable TurnOutcome on the durable submissions row.
 // Unlike PromptWithKey, failed or canceled outcomes return a non-nil error so
 // supervised ACP and queue callers observe provider/cancellation failures.
 func (s *Session) PromptMessageWithKey(ctx context.Context, turnKey string, msg agent.Message) error {
@@ -135,7 +197,10 @@ func (s *Session) promptKeyedMessage(ctx context.Context, turnKey string, messag
 			if stateErr != nil {
 				return TurnOutcome{}, nil, stateErr
 			}
-			_, sameKey := preState.Turns[turnKey]
+			sameKey, keyErr := s.hasTurnSubmission(op.ctx, turnKey)
+			if keyErr != nil {
+				return TurnOutcome{}, nil, keyErr
+			}
 			if !sameKey && isSessionAbortCancel(preState, preTask) {
 				settledEnd := agent.Event{Type: agent.EventAgentEnd}
 				s.emit(agent.Event{Type: agent.EventAgentStart})
@@ -189,32 +254,34 @@ func (s *Session) promptKeyedMessage(ctx context.Context, turnKey string, messag
 		if err != nil {
 			return err
 		}
-		if rec, exists := state.Turns[turnKey]; exists {
-			if rec.InputHash != inputHash {
+		sub, subErr := tx.SubmissionByKey(durable.RootConversationID, turnKey)
+		switch {
+		case subErr == nil:
+			if sub.InputHash != inputHash {
 				return fmt.Errorf("%w: turn key %q input mismatch", durable.ErrConflict, turnKey)
 			}
-			if isTerminalTurnStatus(rec.Status) {
-				out := TurnOutcome{
-					GenerationID: rec.GenerationID,
-					UserEntryID:  rec.UserEntryID,
-					Status:       rec.Status,
-					Summary:      rec.Summary,
-					Error:        rec.Error,
+			if isTerminalTurnStatus(string(sub.Status)) {
+				summary, err := submissionSummaryTx(tx, sub)
+				if err != nil {
+					return err
 				}
+				out := turnOutcomeWithSummary(sub, summary)
 				existingOutcome = &out
 				return nil
 			}
-			task, err := tx.GetTask(rec.GenerationID)
+			task, err := tx.GetTask(sub.GenerationID)
 			if err != nil {
 				return err
 			}
 			if task.Status.Terminal() {
-				status := turnStatusFromTask(task)
-				if err := recordTurnOutcome(tx, &state, rec.GenerationID, status, task.Error); err != nil {
+				if err := settleTurnSubmission(tx, sub.GenerationID, turnStatusFromTask(task), task.Error); err != nil {
 					return err
 				}
-				updated := state.Turns[turnKey]
-				if state.Active == rec.GenerationID {
+				settled, err := tx.SubmissionByKey(durable.RootConversationID, turnKey)
+				if err != nil {
+					return err
+				}
+				if state.Active == sub.GenerationID {
 					if task.Status == durable.Canceled || state.Aborted {
 						state.Steer = pruneAbortedQueue(state.Steer)
 						state.FollowUp = pruneAbortedQueue(state.FollowUp)
@@ -224,29 +291,29 @@ func (s *Session) promptKeyedMessage(ctx context.Context, turnKey string, messag
 				if err := tx.PutDocument(stateDocument, state); err != nil {
 					return err
 				}
-				out := TurnOutcome{
-					GenerationID: updated.GenerationID,
-					UserEntryID:  updated.UserEntryID,
-					Status:       updated.Status,
-					Summary:      updated.Summary,
-					Error:        updated.Error,
+				summary, err := submissionSummaryTx(tx, settled)
+				if err != nil {
+					return err
 				}
+				out := turnOutcomeWithSummary(settled, summary)
 				existingOutcome = &out
 				return nil
 			}
-			if state.Active != 0 && state.Active != rec.GenerationID {
+			if state.Active != 0 && state.Active != sub.GenerationID {
 				return sdk.ErrBusy
 			}
 			if state.Active == 0 {
-				state.Active = rec.GenerationID
+				state.Active = sub.GenerationID
 				if err := tx.PutDocument(stateDocument, state); err != nil {
 					return err
 				}
 			}
-			admittedID = rec.GenerationID
-			userEntryID = rec.UserEntryID
+			admittedID = sub.GenerationID
+			userEntryID = sub.UserEntryID
 			traceID = state.TraceID
 			return nil
+		case !errors.Is(subErr, durable.ErrNotFound):
+			return subErr
 		}
 
 		if state.Active != 0 {
@@ -290,14 +357,15 @@ func (s *Session) promptKeyedMessage(ctx context.Context, turnKey string, messag
 				return err
 			}
 		}
-		if state.Turns == nil {
-			state.Turns = make(map[string]TurnRecord)
-		}
-		state.Turns[turnKey] = TurnRecord{
-			GenerationID: id,
-			UserEntryID:  toAppend[len(toAppend)-1].ID,
-			InputHash:    inputHash,
-			Status:       "running",
+		if _, err := tx.PutSubmission(durable.TurnSubmission{
+			ConversationID: durable.RootConversationID,
+			TurnKey:        turnKey,
+			InputHash:      inputHash,
+			GenerationID:   id,
+			UserEntryID:    toAppend[len(toAppend)-1].ID,
+			Status:         durable.SubmissionRunning,
+		}); err != nil {
+			return err
 		}
 		if err := tx.PutDocument(stateDocument, state); err != nil {
 			return err
@@ -358,20 +426,13 @@ func (s *Session) promptKeyedMessage(ctx context.Context, turnKey string, messag
 		return TurnOutcome{}, driveErr, driveErr
 	}
 
-	// Read back the committed terminal TurnRecord from SQLite.
-	state, readErr := s.readTaskState(op.life)
+	// Read back the committed terminal submission from SQLite.
+	sub, summary, found, readErr := s.readTurnSubmission(op.life, turnKey)
 	if readErr != nil {
 		return TurnOutcome{}, driveErr, errors.Join(driveErr, readErr)
 	}
-	rec, ok := state.Turns[turnKey]
-	if ok && isTerminalTurnStatus(rec.Status) {
-		return TurnOutcome{
-			GenerationID: rec.GenerationID,
-			UserEntryID:  rec.UserEntryID,
-			Status:       rec.Status,
-			Summary:      rec.Summary,
-			Error:        rec.Error,
-		}, driveErr, nil
+	if found && isTerminalTurnStatus(string(sub.Status)) {
+		return turnOutcomeWithSummary(sub, summary), driveErr, nil
 	}
 	if driveErr != nil {
 		return TurnOutcome{}, driveErr, driveErr
@@ -429,24 +490,27 @@ func (s *Session) RetryFailedTurn(ctx context.Context, baseTurnKey, nextAttemptK
 		if err != nil {
 			return err
 		}
-		baseRec, ok := state.Turns[baseTurnKey]
-		if !ok {
+		baseRec, err := tx.SubmissionByKey(durable.RootConversationID, baseTurnKey)
+		if errors.Is(err, durable.ErrNotFound) {
 			return fmt.Errorf("%w: base turn %q", durable.ErrNotFound, baseTurnKey)
+		}
+		if err != nil {
+			return err
 		}
 
 		// Idempotent replay of an already-admitted retry attempt.
-		if nextRec, exists := state.Turns[nextAttemptKey]; exists {
+		nextRec, nextErr := tx.SubmissionByKey(durable.RootConversationID, nextAttemptKey)
+		switch {
+		case nextErr == nil:
 			if nextRec.InputHash != baseRec.InputHash {
 				return fmt.Errorf("%w: retry key %q input mismatch", durable.ErrConflict, nextAttemptKey)
 			}
-			if isTerminalTurnStatus(nextRec.Status) {
-				out := TurnOutcome{
-					GenerationID: nextRec.GenerationID,
-					UserEntryID:  nextRec.UserEntryID,
-					Status:       nextRec.Status,
-					Summary:      nextRec.Summary,
-					Error:        nextRec.Error,
+			if isTerminalTurnStatus(string(nextRec.Status)) {
+				summary, err := submissionSummaryTx(tx, nextRec)
+				if err != nil {
+					return err
 				}
+				out := turnOutcomeWithSummary(nextRec, summary)
 				existingOutcome = &out
 				return nil
 			}
@@ -455,11 +519,13 @@ func (s *Session) RetryFailedTurn(ctx context.Context, baseTurnKey, nextAttemptK
 				return err
 			}
 			if task.Status.Terminal() {
-				status := turnStatusFromTask(task)
-				if err := recordTurnOutcome(tx, &state, nextRec.GenerationID, status, task.Error); err != nil {
+				if err := settleTurnSubmission(tx, nextRec.GenerationID, turnStatusFromTask(task), task.Error); err != nil {
 					return err
 				}
-				updated := state.Turns[nextAttemptKey]
+				settled, err := tx.SubmissionByKey(durable.RootConversationID, nextAttemptKey)
+				if err != nil {
+					return err
+				}
 				if state.Active == nextRec.GenerationID {
 					if task.Status == durable.Canceled || state.Aborted {
 						state.Steer = pruneAbortedQueue(state.Steer)
@@ -470,13 +536,11 @@ func (s *Session) RetryFailedTurn(ctx context.Context, baseTurnKey, nextAttemptK
 				if err := tx.PutDocument(stateDocument, state); err != nil {
 					return err
 				}
-				out := TurnOutcome{
-					GenerationID: updated.GenerationID,
-					UserEntryID:  updated.UserEntryID,
-					Status:       updated.Status,
-					Summary:      updated.Summary,
-					Error:        updated.Error,
+				summary, err := submissionSummaryTx(tx, settled)
+				if err != nil {
+					return err
 				}
+				out := turnOutcomeWithSummary(settled, summary)
 				existingOutcome = &out
 				return nil
 			}
@@ -492,28 +556,30 @@ func (s *Session) RetryFailedTurn(ctx context.Context, baseTurnKey, nextAttemptK
 			admittedID = nextRec.GenerationID
 			traceID = state.TraceID
 			return nil
+		case !errors.Is(nextErr, durable.ErrNotFound):
+			return nextErr
 		}
 
 		if state.Active != 0 {
 			return sdk.ErrBusy
 		}
-		if baseRec.Status != "failed" {
+		if string(baseRec.Status) != "failed" {
 			return fmt.Errorf("durable session: base turn %q is in status %q, not failed", baseTurnKey, baseRec.Status)
 		}
 
-		// Verify the original user message entry exists in the transcript.
-		foundUser := false
-		for i := state.Count; i >= 1; i-- {
-			entry, err := readMessageEntry(tx.Document, i)
-			if err != nil {
-				return err
-			}
-			if entry.ID == baseRec.UserEntryID && entry.Message != nil && entry.Message.Role == "user" {
-				foundUser = true
-				break
-			}
+		// Verify the original user message entry exists in the transcript via point lookup.
+		userRecord, err := tx.EntryByID(durable.RootConversationID, baseRec.UserEntryID)
+		if errors.Is(err, durable.ErrNotFound) {
+			return fmt.Errorf("durable session: original user entry %q for turn %q not found", baseRec.UserEntryID, baseTurnKey)
 		}
-		if !foundUser {
+		if err != nil {
+			return err
+		}
+		userEntry, err := decodeEntry(userRecord)
+		if err != nil {
+			return err
+		}
+		if userEntry.Message == nil || userEntry.Message.Role != "user" {
 			return fmt.Errorf("durable session: original user entry %q for turn %q not found", baseRec.UserEntryID, baseTurnKey)
 		}
 
@@ -548,11 +614,15 @@ func (s *Session) RetryFailedTurn(ctx context.Context, baseTurnKey, nextAttemptK
 				return err
 			}
 		}
-		state.Turns[nextAttemptKey] = TurnRecord{
-			GenerationID: id,
-			UserEntryID:  baseRec.UserEntryID,
-			InputHash:    baseRec.InputHash,
-			Status:       "running",
+		if _, err := tx.PutSubmission(durable.TurnSubmission{
+			ConversationID: durable.RootConversationID,
+			TurnKey:        nextAttemptKey,
+			InputHash:      baseRec.InputHash,
+			GenerationID:   id,
+			UserEntryID:    baseRec.UserEntryID,
+			Status:         durable.SubmissionRunning,
+		}); err != nil {
+			return err
 		}
 		if err := tx.PutDocument(stateDocument, state); err != nil {
 			return err
@@ -612,19 +682,20 @@ func (s *Session) RetryFailedTurn(ctx context.Context, baseTurnKey, nextAttemptK
 	if op.life.Err() != nil {
 		return op.life.Err()
 	}
-	state, readErr := s.readTaskState(op.life)
+	sub, summary, found, readErr := s.readTurnSubmission(op.life, nextAttemptKey)
 	if readErr != nil {
 		return readErr
 	}
-	if rec, ok := state.Turns[nextAttemptKey]; ok {
-		switch rec.Status {
+	if found {
+		outcome := turnOutcomeWithSummary(sub, summary)
+		switch outcome.Status {
 		case "completed":
 			return nil
 		case "canceled":
 			return context.Canceled
 		case "failed":
-			if rec.Error != "" {
-				return errors.New(rec.Error)
+			if outcome.Error != "" {
+				return errors.New(outcome.Error)
 			}
 			return fmt.Errorf("durable retry %q failed", nextAttemptKey)
 		}
@@ -633,7 +704,8 @@ func (s *Session) RetryFailedTurn(ctx context.Context, baseTurnKey, nextAttemptK
 }
 
 // ConversationSummary is a read-only decoded view of the persisted
-// dura.conversation document extracted from a durable.RawInspection.
+// dura.conversation document and native submissions extracted from a
+// durable.RawInspection.
 type ConversationSummary struct {
 	Active    durable.TaskID
 	SessionID string
@@ -645,8 +717,8 @@ type ConversationSummary struct {
 	Turns     map[string]TurnRecord
 }
 
-// ParseRawConversation decodes dura.conversation from a durable.RawInspection
-// without opening SQLite again.
+// ParseRawConversation decodes dura.conversation and the root conversation's
+// submissions from a durable.RawInspection without opening SQLite again.
 func ParseRawConversation(raw durable.RawInspection) (ConversationSummary, error) {
 	doc, ok := raw.Document(stateDocument.Key)
 	if !ok {
@@ -665,11 +737,18 @@ func ParseRawConversation(raw durable.RawInspection) (ConversationSummary, error
 		Head:      state.head(),
 		Aborted:   state.Aborted,
 	}
-	if len(state.Turns) > 0 {
-		summary.Turns = make(map[string]TurnRecord, len(state.Turns))
-		for k, v := range state.Turns {
-			summary.Turns[k] = v
-		}
+	submissions := raw.ConversationSubmissions(durable.RootConversationID)
+	if len(submissions) == 0 {
+		return summary, nil
+	}
+	entries, err := decodeEntries(raw.ConversationEntries(durable.RootConversationID))
+	if err != nil {
+		return ConversationSummary{}, err
+	}
+	entriesByID := indexEntriesByID(entries)
+	summary.Turns = make(map[string]TurnRecord, len(submissions))
+	for _, sub := range submissions {
+		summary.Turns[sub.TurnKey] = turnRecordOf(sub, entriesByID)
 	}
 	return summary, nil
 }
@@ -684,33 +763,10 @@ func ReadSavedModelFromRaw(raw durable.RawInspection) string {
 	if strings.TrimSpace(conv.NextModel) != "" {
 		return strings.TrimSpace(conv.NextModel)
 	}
-	if conv.Count > 0 {
-		entries := make([]transcript.Entry, 0, conv.Count)
-		var prev string
-		valid := true
-		for i := 1; i <= conv.Count; i++ {
-			doc, ok := raw.Document("dura.conversation.message/" + strconv.Itoa(i))
-			if !ok {
-				valid = false
-				break
-			}
-			var entry transcript.Entry
-			if err := json.Unmarshal(doc.Value, &entry); err != nil {
-				valid = false
-				break
-			}
-			if entry.Type == "" && entry.ID == "" && entry.Message != nil {
-				entry.ID = strconv.Itoa(i)
-				entry.Type = transcript.EntryMessage
-				entry.ParentID = prev
-			}
-			entries = append(entries, entry)
-			prev = entry.ID
-		}
-		if valid {
-			if m := strings.TrimSpace(transcript.BranchModel(entries, conv.Head)); m != "" {
-				return m
-			}
+	entries, err := decodeEntries(raw.ConversationEntries(durable.RootConversationID))
+	if err == nil && len(entries) > 0 {
+		if m := strings.TrimSpace(transcript.BranchModel(entries, conv.Head)); m != "" {
+			return m
 		}
 	}
 	if conv.Active != 0 {
@@ -741,24 +797,29 @@ type SessionSnapshot struct {
 // durable session database without acquiring the exclusive .dura-owner.lock.
 func InspectSnapshot(ctx context.Context, path string) (SessionSnapshot, error) {
 	var snap SessionSnapshot
-	err := durable.ReadSnapshotWithTasks(ctx, path, func(
-		document func(durable.DocumentDefinition) (durable.Document, error),
-		getTask func(durable.TaskID) (durable.Task, error),
-	) error {
-		state, err := transcriptState(document)
+	err := durable.ReadConversationSnapshot(ctx, path, durable.RootConversationID, func(view durable.ConversationSnapshot) error {
+		if view.Meta.Uninitialized {
+			return nil
+		}
+		state, err := transcriptState(view.Document)
+		if err != nil {
+			return err
+		}
+		entries, err := decodeEntries(view.Entries)
 		if err != nil {
 			return err
 		}
 		snap.ActiveTaskID = state.Active
 		snap.EntryCount = state.Count
-		if len(state.Turns) > 0 {
-			snap.Turns = make(map[string]TurnRecord, len(state.Turns))
-			for k, v := range state.Turns {
-				snap.Turns[k] = v
+		if len(view.Submissions) > 0 {
+			entriesByID := indexEntriesByID(entries)
+			snap.Turns = make(map[string]TurnRecord, len(view.Submissions))
+			for _, sub := range view.Submissions {
+				snap.Turns[sub.TurnKey] = turnRecordOf(sub, entriesByID)
 			}
 		}
 		if state.Active != 0 {
-			task, err := getTask(state.Active)
+			task, err := view.Task(state.Active)
 			if err == nil {
 				snap.ActiveStatus = task.Status
 				snap.ActivePhase = task.Phase
@@ -766,7 +827,7 @@ func InspectSnapshot(ctx context.Context, path string) (SessionSnapshot, error) 
 				return err
 			}
 		}
-		if liveDoc, err := document(liveDocument); err == nil {
+		if liveDoc, err := view.Document(liveDocument); err == nil {
 			if progress, decErr := decodeProgress(liveDoc); decErr == nil {
 				snap.Progress = progress
 				for _, t := range progress.Tools {
@@ -778,11 +839,7 @@ func InspectSnapshot(ctx context.Context, path string) (SessionSnapshot, error) 
 		} else if !errors.Is(err, durable.ErrNotFound) {
 			return err
 		}
-		for i := 1; i <= state.Count; i++ {
-			entry, err := readMessageEntry(document, i)
-			if err != nil {
-				return err
-			}
+		for _, entry := range entries {
 			if entry.Message != nil && entry.Message.Role == "assistant" {
 				for _, blk := range entry.Message.Content {
 					if blk.Type == "tool_call" {

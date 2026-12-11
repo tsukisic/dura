@@ -16,13 +16,31 @@ import (
 	"modernc.org/sqlite"
 )
 
-// Version 7 adds snapshot_ref to tools for ReplayContained rollback recovery.
-const schemaVersion = 7
+// Version 8 is the terminal schema: conversations, entries, submissions and
+// write_leases exist alongside the v7 task/tool/document tables. Databases at
+// any other version must be rebuilt; no migration path is kept.
+const schemaVersion = 8
 
 const schema = `
+CREATE TABLE conversations (
+	id TEXT PRIMARY KEY,
+	parent_id TEXT REFERENCES conversations(id),
+	owner_task_id INTEGER REFERENCES tasks(id),
+	kind TEXT NOT NULL DEFAULT 'root',
+	status TEXT NOT NULL DEFAULT 'active',
+	head_entry_id TEXT NOT NULL DEFAULT '',
+	entry_count INTEGER NOT NULL DEFAULT 0,
+	metadata BLOB,
+	created_at INTEGER NOT NULL DEFAULT 0,
+	updated_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX conversation_parent ON conversations (parent_id) WHERE parent_id IS NOT NULL;
+CREATE INDEX conversation_owner_task ON conversations (owner_task_id) WHERE owner_task_id IS NOT NULL;
+
 CREATE TABLE tasks (
 	id INTEGER PRIMARY KEY,
 	owner INTEGER REFERENCES tasks(id),
+	conversation_id TEXT NOT NULL DEFAULT 'root' REFERENCES conversations(id),
 	request_key TEXT NOT NULL,
 	kind TEXT NOT NULL,
 	version INTEGER NOT NULL,
@@ -39,11 +57,13 @@ CREATE TABLE tasks (
 	cancel_reason TEXT NOT NULL DEFAULT '',
 	background INTEGER NOT NULL DEFAULT 0,
 	restarts INTEGER NOT NULL DEFAULT 0,
-	abort_running INTEGER NOT NULL DEFAULT 0
+	abort_running INTEGER NOT NULL DEFAULT 0,
+	UNIQUE (id, conversation_id)
 );
-CREATE UNIQUE INDEX task_request ON tasks (coalesce(owner, 0), request_key)
+CREATE UNIQUE INDEX task_request ON tasks (conversation_id, coalesce(owner, 0), request_key)
 	WHERE request_key <> '';
 CREATE INDEX task_owner ON tasks (owner);
+CREATE INDEX task_conversation ON tasks (conversation_id, id);
 CREATE INDEX task_live ON tasks (id) WHERE ` + liveTask + `;
 
 CREATE TABLE signals (
@@ -57,6 +77,7 @@ CREATE TABLE signals (
 CREATE TABLE tools (
 	task_id INTEGER NOT NULL REFERENCES tasks(id),
 	key TEXT NOT NULL,
+	conversation_id TEXT NOT NULL DEFAULT 'root' REFERENCES conversations(id),
 	intent_id TEXT NOT NULL UNIQUE,
 	name TEXT NOT NULL,
 	arguments BLOB NOT NULL,
@@ -65,8 +86,53 @@ CREATE TABLE tools (
 	result BLOB,
 	error TEXT NOT NULL DEFAULT '',
 	snapshot_ref TEXT NOT NULL DEFAULT '',
-	PRIMARY KEY (task_id, key)
+	canonical_path TEXT NOT NULL DEFAULT '',
+	PRIMARY KEY (task_id, key),
+	FOREIGN KEY (task_id, conversation_id) REFERENCES tasks(id, conversation_id)
 );
+CREATE INDEX tool_intent_path ON tools (canonical_path)
+	WHERE status = 'intent' AND canonical_path <> '';
+
+CREATE TABLE entries (
+	seq INTEGER PRIMARY KEY AUTOINCREMENT,
+	conversation_id TEXT NOT NULL DEFAULT 'root' REFERENCES conversations(id),
+	id TEXT NOT NULL,
+	parent_id TEXT NOT NULL DEFAULT '',
+	type TEXT NOT NULL,
+	data BLOB NOT NULL,
+	commit_seq INTEGER NOT NULL,
+	UNIQUE (conversation_id, id)
+);
+CREATE INDEX entry_conversation_seq ON entries (conversation_id, seq);
+
+CREATE TABLE submissions (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	conversation_id TEXT NOT NULL DEFAULT 'root' REFERENCES conversations(id),
+	turn_key TEXT NOT NULL,
+	input_hash TEXT NOT NULL DEFAULT '',
+	generation_id INTEGER NOT NULL DEFAULT 0,
+	user_entry_id TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL DEFAULT 'running',
+	answer_entry_id TEXT NOT NULL DEFAULT '',
+	error TEXT NOT NULL DEFAULT '',
+	notify_task_id INTEGER NOT NULL DEFAULT 0,
+	notify_key TEXT NOT NULL DEFAULT '',
+	commit_seq INTEGER NOT NULL DEFAULT 0,
+	UNIQUE (conversation_id, turn_key)
+);
+CREATE UNIQUE INDEX submission_generation ON submissions (generation_id) WHERE generation_id <> 0;
+CREATE INDEX submission_conversation_id ON submissions (conversation_id, id);
+
+CREATE TABLE write_leases (
+	lease_key TEXT PRIMARY KEY,
+	conversation_id TEXT NOT NULL DEFAULT 'root' REFERENCES conversations(id),
+	task_id INTEGER NOT NULL DEFAULT 0,
+	scope TEXT NOT NULL,
+	path TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX write_lease_conversation ON write_leases (conversation_id);
+CREATE INDEX write_lease_task ON write_leases (task_id) WHERE task_id <> 0;
 
 ` + documentSchema
 
@@ -79,13 +145,14 @@ CREATE TABLE commits (
 CREATE TABLE document_records (
 	id INTEGER PRIMARY KEY,
 	owner INTEGER REFERENCES tasks(id),
+	conversation_id TEXT NOT NULL DEFAULT 'root' REFERENCES conversations(id),
 	key TEXT NOT NULL,
 	created_at INTEGER NOT NULL,
 	retired_at INTEGER
 );
-CREATE UNIQUE INDEX document_live ON document_records (coalesce(owner, 0), key)
+CREATE UNIQUE INDEX document_live ON document_records (conversation_id, coalesce(owner, 0), key)
 	WHERE retired_at IS NULL;
-CREATE INDEX document_history ON document_records (coalesce(owner, 0), key, created_at);
+CREATE INDEX document_history ON document_records (conversation_id, coalesce(owner, 0), key, created_at);
 CREATE INDEX document_owner ON document_records (owner) WHERE retired_at IS NULL;
 
 CREATE TABLE documents (
@@ -314,58 +381,16 @@ func (r *Runtime) initialize(ctx context.Context, journalMode string) error {
 		if _, err := tx.ExecContext(ctx, schema); err != nil {
 			return err
 		}
-	case 1:
-		if _, err := tx.ExecContext(ctx, `
-			ALTER TABLE tasks ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0;
-			ALTER TABLE tasks ADD COLUMN cancel_reason TEXT NOT NULL DEFAULT '';
-			DROP INDEX task_live;
-			CREATE INDEX task_live ON tasks (id) WHERE status NOT IN ('completed', 'failed', 'canceled');
-		`); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO conversations (id, kind, status, created_at)
+			VALUES ('root', 'root', 'active', 0)`); err != nil {
 			return err
 		}
-	case 2, 3, 4, 5, 6, schemaVersion:
-	default:
-		return fmt.Errorf("unsupported schema version %d", version)
-	}
-	if version == 1 || version == 2 {
-		if _, err := tx.ExecContext(ctx, `
-			ALTER TABLE documents RENAME TO documents_legacy;
-		`+documentSchema+`
-			INSERT INTO document_records (key, created_at)
-				SELECT DISTINCT key, 0 FROM documents_legacy ORDER BY key;
-			INSERT INTO documents (document_id, revision, version, value, commit_seq)
-				SELECT record.id, old.revision, old.version, old.value, 0
-				FROM documents_legacy old JOIN document_records record ON old.key = record.key;
-			DROP TABLE documents_legacy;
-		`); err != nil {
-			return err
-		}
-	}
-	if version >= 1 && version < 5 {
-		if _, err := tx.ExecContext(ctx, `
-			ALTER TABLE tasks ADD COLUMN background INTEGER NOT NULL DEFAULT 0;
-			ALTER TABLE tasks ADD COLUMN restarts INTEGER NOT NULL DEFAULT 0;
-			ALTER TABLE tasks ADD COLUMN abort_running INTEGER NOT NULL DEFAULT 0;
-			DROP INDEX task_live;
-			CREATE INDEX task_live ON tasks (id) WHERE `+liveTask); err != nil {
-			return err
-		}
-	}
-	if version >= 1 && version < 7 {
-		hasCol, err := tableHasColumn(ctx, tx, "tools", "snapshot_ref")
-		if err != nil {
-			return err
-		}
-		if !hasCol {
-			if _, err := tx.ExecContext(ctx, `ALTER TABLE tools ADD COLUMN snapshot_ref TEXT NOT NULL DEFAULT ''`); err != nil {
-				return err
-			}
-		}
-	}
-	if version != schemaVersion {
 		if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version=%d", schemaVersion)); err != nil {
 			return err
 		}
+	case schemaVersion:
+	default:
+		return fmt.Errorf("%w: %d (expected %d); rebuild the session database", ErrUnsupportedSchema, version, schemaVersion)
 	}
 	recovery := &Tx{runtime: r, ctx: ctx, sql: tx}
 	if err := recovery.resetRunning(true); err != nil {
@@ -377,27 +402,6 @@ func (r *Runtime) initialize(ctx context.Context, journalMode string) error {
 		}
 	}
 	return tx.Commit()
-}
-
-func tableHasColumn(ctx context.Context, tx *sql.Tx, table, column string) (bool, error) {
-	rows, err := tx.QueryContext(ctx, "PRAGMA table_info("+table+")")
-	if err != nil {
-		return false, err
-	}
-	defer func() { _ = rows.Close() }()
-	for rows.Next() {
-		var cid int
-		var name, ctype string
-		var notnull, pk int
-		var dflt sql.NullString
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
-			return false, err
-		}
-		if name == column {
-			return true, nil
-		}
-	}
-	return false, rows.Err()
 }
 
 // Close seals the runtime, cancels active phases, and waits for the scheduler

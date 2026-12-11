@@ -28,16 +28,18 @@ type OwnerHandle struct {
 
 // RawToolRecord is a read-only projection of a row in the durable tools table.
 type RawToolRecord struct {
-	TaskID       TaskID
-	Key          string
-	IntentID     string
-	Name         string
-	Arguments    json.RawMessage
-	ReplayPolicy ReplayPolicy
-	Status       ToolStatus
-	Result       json.RawMessage
-	Error        string
-	SnapshotRef  string
+	TaskID         TaskID
+	Key            string
+	ConversationID string
+	IntentID       string
+	Name           string
+	Arguments      json.RawMessage
+	ReplayPolicy   ReplayPolicy
+	Status         ToolStatus
+	Result         json.RawMessage
+	Error          string
+	SnapshotRef    string
+	CanonicalPath  string
 }
 
 // RawInspection captures a read-only view of a locked durable database without
@@ -50,6 +52,9 @@ type RawInspection struct {
 	LiveTasks     []Task
 	Tools         []RawToolRecord
 	Documents     map[string]Document
+	Conversations []Conversation
+	Entries       []EntryRecord
+	Submissions   []TurnSubmission
 }
 
 // Document returns the latest committed global document for key, if present.
@@ -59,6 +64,29 @@ func (r RawInspection) Document(key string) (Document, bool) {
 	}
 	doc, ok := r.Documents[key]
 	return doc, ok
+}
+
+// ConversationEntries returns the entries of one conversation in append order.
+func (r RawInspection) ConversationEntries(convID string) []EntryRecord {
+	var out []EntryRecord
+	for _, entry := range r.Entries {
+		if entry.ConversationID == convID {
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
+// ConversationSubmissions returns the submissions of one conversation in
+// admission order.
+func (r RawInspection) ConversationSubmissions(convID string) []TurnSubmission {
+	var out []TurnSubmission
+	for _, sub := range r.Submissions {
+		if sub.ConversationID == convID {
+			out = append(out, sub)
+		}
+	}
+	return out
 }
 
 // InFlightTools returns all tool records still in "intent" or "interrupted" state.
@@ -162,8 +190,8 @@ func (h *OwnerHandle) Close() error {
 }
 
 // InspectRaw opens the locked database strictly read-only (?mode=ro) and returns
-// a version-projected snapshot of tasks, tools, and global documents without
-// mutating SQLite or running resetRunningScope.
+// a snapshot of tasks, tools, conversations, entries, submissions and global
+// documents without mutating SQLite or running resetRunningScope.
 func (h *OwnerHandle) InspectRaw(ctx context.Context) (insp RawInspection, err error) {
 	if h == nil {
 		return RawInspection{}, errors.New("durable: owner handle is nil")
@@ -202,15 +230,12 @@ func (h *OwnerHandle) InspectRaw(ctx context.Context) (insp RawInspection, err e
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var version int
-	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+	version, err := readSchemaVersion(ctx, tx)
+	if err != nil {
 		return RawInspection{}, err
 	}
 	if version == 0 {
 		return RawInspection{Exists: true, Uninitialized: true, SchemaVersion: 0}, nil
-	}
-	if version < 1 || version > schemaVersion {
-		return RawInspection{}, fmt.Errorf("durable: unsupported schema version %d", version)
 	}
 
 	insp = RawInspection{
@@ -219,15 +244,7 @@ func (h *OwnerHandle) InspectRaw(ctx context.Context) (insp RawInspection, err e
 		Documents:     make(map[string]Document),
 	}
 
-	// Tasks (version-projected: v<5 skips background/restarts/abort_running).
-	tCols := taskColumns
-	switch {
-	case version == 1:
-		tCols = baseTaskColumns + ", 0, '', 0, 0"
-	case version < 5:
-		tCols = baseTaskColumns + ", cancel_requested, cancel_reason, 0, 0"
-	}
-	taskRows, err := tx.QueryContext(ctx, "SELECT "+tCols+" FROM tasks ORDER BY id")
+	taskRows, err := tx.QueryContext(ctx, "SELECT "+taskColumns+" FROM tasks ORDER BY id")
 	if err != nil {
 		return RawInspection{}, err
 	}
@@ -246,14 +263,8 @@ func (h *OwnerHandle) InspectRaw(ctx context.Context) (insp RawInspection, err e
 		return RawInspection{}, err
 	}
 
-	// Tools (version-projected: v<7 skips tools.snapshot_ref).
-	toolQuery := `SELECT task_id, key, intent_id, name, arguments, replay, status, result, error, snapshot_ref
-		FROM tools ORDER BY task_id, key`
-	if version < 7 {
-		toolQuery = `SELECT task_id, key, intent_id, name, arguments, replay, status, result, error, ''
-			FROM tools ORDER BY task_id, key`
-	}
-	toolRows, err := tx.QueryContext(ctx, toolQuery)
+	toolRows, err := tx.QueryContext(ctx, `SELECT task_id, key, conversation_id, intent_id, name, arguments,
+		replay, status, result, error, snapshot_ref, canonical_path FROM tools ORDER BY task_id, key`)
 	if err != nil {
 		return RawInspection{}, err
 	}
@@ -261,8 +272,8 @@ func (h *OwnerHandle) InspectRaw(ctx context.Context) (insp RawInspection, err e
 		var rec RawToolRecord
 		var args, result []byte
 		if scanErr := toolRows.Scan(
-			&rec.TaskID, &rec.Key, &rec.IntentID, &rec.Name,
-			&args, &rec.ReplayPolicy, &rec.Status, &result, &rec.Error, &rec.SnapshotRef,
+			&rec.TaskID, &rec.Key, &rec.ConversationID, &rec.IntentID, &rec.Name,
+			&args, &rec.ReplayPolicy, &rec.Status, &result, &rec.Error, &rec.SnapshotRef, &rec.CanonicalPath,
 		); scanErr != nil {
 			_ = toolRows.Close()
 			return RawInspection{}, scanErr
@@ -275,56 +286,78 @@ func (h *OwnerHandle) InspectRaw(ctx context.Context) (insp RawInspection, err e
 		return RawInspection{}, err
 	}
 
-	// Latest global documents (version-projected: v<=2 legacy flat documents table).
-	if version <= 2 {
-		docRows, err := tx.QueryContext(ctx, `
-			SELECT d.key, d.revision, d.version, d.value
-			FROM documents d
-			INNER JOIN (
-				SELECT key, MAX(revision) AS max_rev FROM documents GROUP BY key
-			) m ON d.key = m.key AND d.revision = m.max_rev`)
-		if err != nil {
-			return RawInspection{}, err
+	docRows, err := tx.QueryContext(ctx, `
+		SELECT r.id, r.key, r.conversation_id, r.created_at, d.revision, d.version, d.value, d.commit_seq
+		FROM document_records r
+		INNER JOIN documents d ON d.document_id = r.id
+		WHERE r.owner IS NULL AND r.retired_at IS NULL AND r.conversation_id = ?
+		  AND d.revision = (SELECT MAX(d2.revision) FROM documents d2 WHERE d2.document_id = r.id)`, RootConversationID)
+	if err != nil {
+		return RawInspection{}, err
+	}
+	for docRows.Next() {
+		var doc Document
+		var val []byte
+		if scanErr := docRows.Scan(&doc.Record.ID, &doc.Key, &doc.Record.ConversationID, &doc.Record.CreatedAt,
+			&doc.Revision, &doc.Version, &val, &doc.Commit); scanErr != nil {
+			_ = docRows.Close()
+			return RawInspection{}, scanErr
 		}
-		for docRows.Next() {
-			var doc Document
-			var val []byte
-			if scanErr := docRows.Scan(&doc.Key, &doc.Revision, &doc.Version, &val); scanErr != nil {
-				_ = docRows.Close()
-				return RawInspection{}, scanErr
-			}
-			doc.Value = val
-			doc.StoredVersion = doc.Version
-			insp.Documents[doc.Key] = doc
+		doc.Value = val
+		doc.Record.Key = doc.Key
+		doc.StoredVersion = doc.Version
+		insp.Documents[doc.Key] = doc
+	}
+	if err := errors.Join(docRows.Err(), docRows.Close()); err != nil {
+		return RawInspection{}, err
+	}
+
+	convRows, err := tx.QueryContext(ctx, "SELECT "+conversationColumns+" FROM conversations ORDER BY id")
+	if err != nil {
+		return RawInspection{}, err
+	}
+	for convRows.Next() {
+		conv, scanErr := scanConversation(convRows)
+		if scanErr != nil {
+			_ = convRows.Close()
+			return RawInspection{}, scanErr
 		}
-		if err := errors.Join(docRows.Err(), docRows.Close()); err != nil {
-			return RawInspection{}, err
+		insp.Conversations = append(insp.Conversations, conv)
+	}
+	if err := errors.Join(convRows.Err(), convRows.Close()); err != nil {
+		return RawInspection{}, err
+	}
+
+	entryRows, err := tx.QueryContext(ctx, "SELECT "+entryColumns+" FROM entries ORDER BY seq ASC")
+	if err != nil {
+		return RawInspection{}, err
+	}
+	for entryRows.Next() {
+		entry, scanErr := scanEntry(entryRows)
+		if scanErr != nil {
+			_ = entryRows.Close()
+			return RawInspection{}, scanErr
 		}
-	} else {
-		docRows, err := tx.QueryContext(ctx, `
-			SELECT r.id, r.key, r.created_at, d.revision, d.version, d.value, d.commit_seq
-			FROM document_records r
-			INNER JOIN documents d ON d.document_id = r.id
-			WHERE r.owner IS NULL AND r.retired_at IS NULL
-			  AND d.revision = (SELECT MAX(d2.revision) FROM documents d2 WHERE d2.document_id = r.id)`)
-		if err != nil {
-			return RawInspection{}, err
+		insp.Entries = append(insp.Entries, entry)
+	}
+	if err := errors.Join(entryRows.Err(), entryRows.Close()); err != nil {
+		return RawInspection{}, err
+	}
+
+	submissionRows, err := tx.QueryContext(ctx, "SELECT "+submissionColumns+" FROM submissions ORDER BY id ASC")
+	if err != nil {
+		return RawInspection{}, err
+	}
+	for submissionRows.Next() {
+		sub, scanErr := scanSubmission(submissionRows)
+		if scanErr != nil {
+			_ = submissionRows.Close()
+			return RawInspection{}, scanErr
 		}
-		for docRows.Next() {
-			var doc Document
-			var val []byte
-			if scanErr := docRows.Scan(&doc.Record.ID, &doc.Key, &doc.Record.CreatedAt, &doc.Revision, &doc.Version, &val, &doc.Commit); scanErr != nil {
-				_ = docRows.Close()
-				return RawInspection{}, scanErr
-			}
-			doc.Value = val
-			doc.Record.Key = doc.Key
-			doc.StoredVersion = doc.Version
-			insp.Documents[doc.Key] = doc
-		}
-		if err := errors.Join(docRows.Err(), docRows.Close()); err != nil {
-			return RawInspection{}, err
-		}
+		insp.Submissions = append(insp.Submissions, sub)
+	}
+	if err := errors.Join(submissionRows.Err(), submissionRows.Close()); err != nil {
+		return RawInspection{}, err
 	}
 
 	return insp, nil

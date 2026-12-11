@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 	"time"
 
@@ -116,29 +115,25 @@ func queuedToMessages(queue []QueuedMessage) []agent.Message {
 }
 
 type persistedState struct {
-	Active               durable.TaskID        `json:"active,omitempty"`
-	TraceID              string                `json:"traceId,omitempty"`
-	SessionID            string                `json:"sessionId,omitempty"`
-	SessionHookApplied   bool                  `json:"sessionHookApplied,omitempty"`
-	SessionContext       string                `json:"sessionContext,omitempty"`
-	ActivePromptContext  string                `json:"activePromptContext,omitempty"`
-	PromptContextEntryID string                `json:"promptContextEntryId,omitempty"`
-	RoutedUserEntries    map[string]bool       `json:"routedUserEntries,omitempty"`
-	NextModel            string                `json:"nextModel,omitempty"` // selection awaiting a transcript entry
-	Count                int                   `json:"count"`
-	Head                 string                `json:"head,omitempty"`
-	Steer                []QueuedMessage       `json:"steer,omitempty"`
-	FollowUp             []QueuedMessage       `json:"followUp,omitempty"`
-	LastToolTasks        []durable.TaskID      `json:"lastToolTasks,omitempty"`
-	CompactionWrites     []compactionWrite     `json:"compactionWrites,omitempty"`
-	Turns                map[string]TurnRecord `json:"turns,omitempty"`
-	Aborted              bool                  `json:"aborted,omitempty"`
+	Active               durable.TaskID    `json:"active,omitempty"`
+	TraceID              string            `json:"traceId,omitempty"`
+	SessionID            string            `json:"sessionId,omitempty"`
+	SessionHookApplied   bool              `json:"sessionHookApplied,omitempty"`
+	SessionContext       string            `json:"sessionContext,omitempty"`
+	ActivePromptContext  string            `json:"activePromptContext,omitempty"`
+	PromptContextEntryID string            `json:"promptContextEntryId,omitempty"`
+	RoutedUserEntries    map[string]bool   `json:"routedUserEntries,omitempty"`
+	NextModel            string            `json:"nextModel,omitempty"` // selection awaiting a transcript entry
+	Count                int               `json:"count"`
+	Head                 string            `json:"head,omitempty"`
+	Steer                []QueuedMessage   `json:"steer,omitempty"`
+	FollowUp             []QueuedMessage   `json:"followUp,omitempty"`
+	LastToolTasks        []durable.TaskID  `json:"lastToolTasks,omitempty"`
+	CompactionWrites     []compactionWrite `json:"compactionWrites,omitempty"`
+	Aborted              bool              `json:"aborted,omitempty"`
 }
 
 func (state persistedState) head() string {
-	if state.Head == "" && state.Count > 0 {
-		return strconv.Itoa(state.Count)
-	}
 	return state.Head
 }
 
@@ -156,7 +151,6 @@ func (state persistedState) idle() persistedState {
 		FollowUp:           state.FollowUp,
 		LastToolTasks:      state.LastToolTasks,
 		CompactionWrites:   state.CompactionWrites,
-		Turns:              state.Turns,
 	}
 }
 
@@ -177,23 +171,54 @@ func transcriptState(document func(durable.DocumentDefinition) (durable.Document
 	return state, err
 }
 
-func messageDocument(index int) durable.DocumentDefinition {
-	return durable.DocumentDefinition{
-		Key: "dura.conversation.message/" + strconv.Itoa(index), Version: schemaVersion,
-	}
+// encodeEntry serializes one transcript entry for the native entries table.
+func encodeEntry(entry transcript.Entry) ([]byte, error) {
+	return json.Marshal(entry)
 }
 
+func decodeEntry(record durable.EntryRecord) (transcript.Entry, error) {
+	var entry transcript.Entry
+	if err := json.Unmarshal(record.Data, &entry); err != nil {
+		return transcript.Entry{}, fmt.Errorf("decode transcript entry %q: %w", record.ID, err)
+	}
+	return entry, nil
+}
+
+// decodeEntries maps native entry records to transcript entries in append order.
+func decodeEntries(records []durable.EntryRecord) ([]transcript.Entry, error) {
+	entries := make([]transcript.Entry, 0, len(records))
+	for _, record := range records {
+		entry, err := decodeEntry(record)
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, entry)
+	}
+	return entries, nil
+}
+
+// appendEntry writes one transcript entry into the native entries table and
+// keeps the durable.conversation state document's count and head in step.
 func appendEntry(tx *durable.Tx, state *persistedState, entry *transcript.Entry) error {
 	if entry.ID == "" {
 		entry.ID = rand.Text()
 		entry.ParentID = state.head()
 		entry.Time = time.Now().UTC()
 	}
-	state.Count++
-	state.Head = entry.ID
-	if err := tx.PutDocument(messageDocument(state.Count), entry); err != nil {
+	data, err := encodeEntry(*entry)
+	if err != nil {
 		return err
 	}
+	if _, err := tx.AppendEntry(durable.RootConversationID, durable.EntryRecord{
+		ID:       entry.ID,
+		ParentID: entry.ParentID,
+		Type:     string(entry.Type),
+		Data:     data,
+	}); err != nil {
+		return err
+	}
+	state.Count++
+	state.Head = entry.ID
 	return tx.PutDocument(stateDocument, state)
 }
 
@@ -202,7 +227,7 @@ func restore(ctx context.Context, rt *durable.Runtime) ([]transcript.Entry, pers
 	var state persistedState
 	err := rt.Transaction(ctx, func(tx *durable.Tx) error {
 		var err error
-		entries, state, err = readTranscript(tx.Document)
+		entries, state, err = readTranscriptTx(tx)
 		return err
 	})
 	return entries, state, err
@@ -226,18 +251,25 @@ type TranscriptSnapshot struct {
 // touching dura-owner.lock.
 func ReadTranscriptSnapshot(ctx context.Context, path string) (TranscriptSnapshot, error) {
 	var snap TranscriptSnapshot
-	err := durable.ReadSnapshotWithMeta(ctx, path, func(meta durable.SnapshotMeta, document func(durable.DocumentDefinition) (durable.Document, error)) error {
-		snap.SchemaVersion = meta.SchemaVersion
-		snap.WatermarkSeq = meta.WatermarkSeq
-		snap.Uninitialized = meta.Uninitialized
-		if meta.Uninitialized {
+	err := durable.ReadConversationSnapshot(ctx, path, durable.RootConversationID, func(view durable.ConversationSnapshot) error {
+		snap.SchemaVersion = view.Meta.SchemaVersion
+		snap.WatermarkSeq = view.Meta.WatermarkSeq
+		snap.Uninitialized = view.Meta.Uninitialized
+		if view.Meta.Uninitialized {
 			return nil
 		}
-		entries, state, err := readTranscript(document)
+		state, err := transcriptState(view.Document)
 		if err != nil {
 			return err
 		}
-		if doc, err := document(transcriptMetadataDocument); err == nil {
+		entries, err := decodeEntries(view.Entries)
+		if err != nil {
+			return err
+		}
+		if err := checkHead(state, entries); err != nil {
+			return err
+		}
+		if doc, err := view.Document(transcriptMetadataDocument); err == nil {
 			if err := json.Unmarshal(doc.Value, &snap.Metadata); err != nil {
 				return err
 			}
@@ -273,10 +305,19 @@ func activeBranchID(entries []transcript.Entry, head string) string {
 // including when the runtime is open. It leaves pending operations intact.
 func ReadTranscript(ctx context.Context, path string) ([]transcript.Entry, error) {
 	var entries []transcript.Entry
-	err := durable.ReadSnapshot(ctx, path, func(document func(durable.DocumentDefinition) (durable.Document, error)) error {
-		var err error
-		entries, _, err = readTranscript(document)
-		return err
+	err := durable.ReadConversationSnapshot(ctx, path, durable.RootConversationID, func(view durable.ConversationSnapshot) error {
+		if view.Meta.Uninitialized {
+			return nil
+		}
+		state, err := transcriptState(view.Document)
+		if err != nil {
+			return err
+		}
+		entries, err = decodeEntries(view.Entries)
+		if err != nil {
+			return err
+		}
+		return checkHead(state, entries)
 	})
 	if err != nil {
 		return nil, err
@@ -287,9 +328,20 @@ func ReadTranscript(ctx context.Context, path string) ([]transcript.Entry, error
 // ReadSavedModel reads the selection from the active branch or, when
 // recovering a session, from its saved execution state.
 func ReadSavedModel(ctx context.Context, path string, recoverPending bool) (model string, err error) {
-	err = durable.ReadSnapshotWithTasks(ctx, path, func(document func(durable.DocumentDefinition) (durable.Document, error), getTask func(durable.TaskID) (durable.Task, error)) error {
-		entries, state, err := readTranscript(document)
+	err = durable.ReadConversationSnapshot(ctx, path, durable.RootConversationID, func(view durable.ConversationSnapshot) error {
+		if view.Meta.Uninitialized {
+			return nil
+		}
+		getTask := view.Task
+		state, err := transcriptState(view.Document)
 		if err != nil {
+			return err
+		}
+		entries, err := decodeEntries(view.Entries)
+		if err != nil {
+			return err
+		}
+		if err := checkHead(state, entries); err != nil {
 			return err
 		}
 		if err := transcript.ValidateEntries(ctx, entries); err != nil {
@@ -315,43 +367,39 @@ func ReadSavedModel(ctx context.Context, path string, recoverPending bool) (mode
 	return model, err
 }
 
-func readMessageEntry(document func(durable.DocumentDefinition) (durable.Document, error), index int) (transcript.Entry, error) {
-	doc, err := document(messageDocument(index))
-	if err != nil {
-		return transcript.Entry{}, fmt.Errorf("read transcript entry %d: %w", index, err)
-	}
-	var entry transcript.Entry
-	if err := json.Unmarshal(doc.Value, &entry); err != nil {
-		return transcript.Entry{}, fmt.Errorf("decode transcript entry %d: %w", index, err)
-	}
-	return entry, nil
-}
-
-func readTranscript(document func(durable.DocumentDefinition) (durable.Document, error)) ([]transcript.Entry, persistedState, error) {
-	state, err := transcriptState(document)
+// readTranscriptTx reads the committed transcript and state in one transaction.
+func readTranscriptTx(tx *durable.Tx) ([]transcript.Entry, persistedState, error) {
+	state, err := readState(tx)
 	if err != nil {
 		return nil, state, err
 	}
-	entries := make([]transcript.Entry, 0, state.Count)
-	var previous string
-	for i := 1; i <= state.Count; i++ {
-		entry, err := readMessageEntry(document, i)
-		if err != nil {
-			return nil, state, err
-		}
-		// Linear records stored the message without a tree node.
-		if entry.Type == "" && entry.ID == "" && entry.Message != nil {
-			entry.ID = strconv.Itoa(i)
-			entry.Type = transcript.EntryMessage
-			entry.ParentID = previous
-		}
-		entries = append(entries, entry)
-		previous = entry.ID
+	records, err := tx.Entries(durable.RootConversationID)
+	if err != nil {
+		return nil, state, err
 	}
-	if previous != state.head() {
-		return nil, state, fmt.Errorf("transcript head %q does not match last entry %q", state.head(), previous)
+	entries, err := decodeEntries(records)
+	if err != nil {
+		return nil, state, err
+	}
+	if err := checkHead(state, entries); err != nil {
+		return nil, state, err
 	}
 	return entries, state, nil
+}
+
+// checkHead verifies the persisted head and count still match the native entries.
+func checkHead(state persistedState, entries []transcript.Entry) error {
+	if len(entries) != state.Count {
+		return fmt.Errorf("transcript count %d does not match stored entries %d", state.Count, len(entries))
+	}
+	var previous string
+	if len(entries) > 0 {
+		previous = entries[len(entries)-1].ID
+	}
+	if previous != state.head() {
+		return fmt.Errorf("transcript head %q does not match last entry %q", state.head(), previous)
+	}
+	return nil
 }
 
 func (s *Session) finishTask(tx *durable.Tx, state *persistedState, reason string) error {
@@ -369,7 +417,7 @@ func (s *Session) finishTask(tx *durable.Tx, state *persistedState, reason strin
 			status = "failed"
 		}
 	}
-	if err := recordTurnOutcome(tx, state, state.Active, status, errMsg); err != nil {
+	if err := settleTurnSubmission(tx, state.Active, status, errMsg); err != nil {
 		return err
 	}
 	if err := tx.PutDocument(stateDocument, state.idle()); err != nil {
@@ -381,55 +429,116 @@ func (s *Session) finishTask(tx *durable.Tx, state *persistedState, reason strin
 	return tx.Complete(nil)
 }
 
-func recordTurnOutcome(tx *durable.Tx, state *persistedState, genID durable.TaskID, status, errMsg string) error {
-	if genID == 0 || len(state.Turns) == 0 || !isTerminalTurnStatus(status) {
+// settleTurnSubmission records the terminal receipt of one generation on its
+// durable submission row. Only the answer entry id is persisted; the answer
+// text itself stays in the native entries table.
+func settleTurnSubmission(tx *durable.Tx, genID durable.TaskID, status, errMsg string) error {
+	if genID == 0 || !isTerminalTurnStatus(status) {
 		return nil
 	}
-	for key, rec := range state.Turns {
-		if rec.GenerationID != genID {
-			continue
-		}
-		if isTerminalTurnStatus(rec.Status) {
-			return nil
-		}
-		summary, err := extractLastAssistantText(tx.Document, state.Count, rec.UserEntryID)
-		if err != nil {
-			return err
-		}
-		rec.Status = status
-		rec.Summary = summary
-		rec.Error = errMsg
-		state.Turns[key] = rec
+	sub, err := tx.SubmissionByGeneration(genID)
+	if errors.Is(err, durable.ErrNotFound) {
 		return nil
 	}
-	return nil
+	if err != nil {
+		return err
+	}
+	if sub.Status.Terminal() {
+		return nil
+	}
+	answerEntryID, err := findAnswerEntryID(tx, sub.UserEntryID, sub.CommitSeq)
+	if err != nil {
+		return err
+	}
+	_, _, err = tx.SettleSubmission(genID, durable.SubmissionStatus(status), answerEntryID, errMsg)
+	return err
 }
 
-func extractLastAssistantText(document func(durable.DocumentDefinition) (durable.Document, error), count int, stopAtEntryID string) (string, error) {
-	for i := count; i >= 1; i-- {
-		entry, err := readMessageEntry(document, i)
-		if err != nil {
-			return "", err
+// findAnswerEntryID returns the id of the last non-empty assistant text entry
+// appended after the turn's admission commit (and stopAtEntryID), or "" when
+// the attempt produced none. It walks entries newest-first so settlement
+// touches only the current attempt.
+func findAnswerEntryID(tx *durable.Tx, stopAtEntryID string, admittedAt durable.CommitSeq) (string, error) {
+	var answerID string
+	err := tx.WalkEntriesReverse(durable.RootConversationID, func(record durable.EntryRecord) (bool, error) {
+		if admittedAt > 0 && record.CommitSeq <= admittedAt {
+			return true, nil
 		}
-		if entry.Message != nil && entry.Message.Role == "assistant" {
-			var b strings.Builder
-			for _, block := range entry.Message.Content {
-				if block.Type == "text" && block.Text != "" {
-					if b.Len() > 0 {
-						b.WriteByte('\n')
-					}
-					b.WriteString(block.Text)
-				}
-			}
-			if b.Len() > 0 {
-				return b.String(), nil
-			}
+		entry, err := decodeEntry(record)
+		if err != nil {
+			return false, err
+		}
+		if entry.Message != nil && entry.Message.Role == "assistant" && assistantText(entry) != "" {
+			answerID = entry.ID
+			return true, nil
 		}
 		if stopAtEntryID != "" && entry.ID == stopAtEntryID {
-			break
+			return true, nil
+		}
+		return false, nil
+	})
+	return answerID, err
+}
+
+// assistantText concatenates the text blocks of an assistant entry.
+func assistantText(entry transcript.Entry) string {
+	if entry.Message == nil || entry.Message.Role != "assistant" {
+		return ""
+	}
+	var b strings.Builder
+	for _, block := range entry.Message.Content {
+		if block.Type == "text" && block.Text != "" {
+			if b.Len() > 0 {
+				b.WriteByte('\n')
+			}
+			b.WriteString(block.Text)
 		}
 	}
-	return "", nil
+	return b.String()
+}
+
+func indexEntriesByID(entries []transcript.Entry) map[string]transcript.Entry {
+	if len(entries) == 0 {
+		return nil
+	}
+	byID := make(map[string]transcript.Entry, len(entries))
+	for _, entry := range entries {
+		byID[entry.ID] = entry
+	}
+	return byID
+}
+
+// submissionSummary extracts the answer text recorded for one submission from
+// a pre-indexed entry map.
+func submissionSummary(entriesByID map[string]transcript.Entry, sub durable.TurnSubmission) string {
+	if sub.AnswerEntryID == "" || len(entriesByID) == 0 {
+		return ""
+	}
+	entry, ok := entriesByID[sub.AnswerEntryID]
+	if !ok {
+		return ""
+	}
+	return assistantText(entry)
+}
+
+// submissionSummaryTx extracts the answer text of one submission via a single
+// indexed point lookup on entries, avoiding full transcript scans.
+func submissionSummaryTx(tx *durable.Tx, sub durable.TurnSubmission) (string, error) {
+	if sub.AnswerEntryID == "" {
+		return "", nil
+	}
+	record, err := tx.EntryByID(sub.ConversationID, sub.AnswerEntryID)
+	if errors.Is(err, durable.ErrNotFound) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	entry, err := decodeEntry(record)
+	if err != nil {
+		return "", err
+	}
+	return assistantText(entry), nil
 }
 
 func (s *Session) abortIfCanceled(ctx context.Context, task *durable.TaskContext, state persistedState) (bool, error) {

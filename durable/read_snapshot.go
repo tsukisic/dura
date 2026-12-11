@@ -17,6 +17,95 @@ type SnapshotMeta struct {
 	Uninitialized bool
 }
 
+// ConversationSnapshot is the single-transaction read-only view of one
+// conversation: its metadata, native entries, submissions and documents.
+type ConversationSnapshot struct {
+	Meta         SnapshotMeta
+	Conversation Conversation
+	Entries      []EntryRecord
+	Submissions  []TurnSubmission
+	Document     func(DocumentDefinition) (Document, error)
+	Task         func(TaskID) (Task, error)
+}
+
+// openReadOnly resolves path and opens one read-only SQLite transaction.
+func openReadOnly(ctx context.Context, path string) (*sql.DB, *sql.Tx, error) {
+	if path == "" {
+		return nil, nil, errors.New("durable: a database file path is required")
+	}
+	resolved, err := databasePath(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	dsn := url.URL{Scheme: "file", Path: filepath.ToSlash(resolved), RawQuery: "mode=ro&_pragma=busy_timeout%28200%29"}
+	db, err := sql.Open("sqlite", dsn.String())
+	if err != nil {
+		return nil, nil, err
+	}
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, nil, errors.Join(err, db.Close())
+	}
+	return db, tx, nil
+}
+
+// readSchemaVersion reads PRAGMA user_version and rejects every version the
+// terminal schema does not define. A zero version is an empty database.
+func readSchemaVersion(ctx context.Context, tx *sql.Tx) (int, error) {
+	var version int
+	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return 0, err
+	}
+	if version == 0 || version == schemaVersion {
+		return version, nil
+	}
+	return 0, unsupportedSchema(version)
+}
+
+func unsupportedSchema(version int) error {
+	return fmt.Errorf("%w: %d (expected %d); rebuild the session database", ErrUnsupportedSchema, version, schemaVersion)
+}
+
+// conversationWatermarkSeq reports the commit watermark of one conversation.
+// Writes to other conversations never advance it.
+func conversationWatermarkSeq(ctx context.Context, tx *sql.Tx, conversationID string) (int64, error) {
+	var watermark int64
+	err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM (
+		SELECT MAX(commit_seq) AS seq FROM entries WHERE conversation_id = ?
+		UNION ALL
+		SELECT MAX(d.commit_seq) AS seq FROM documents d
+			JOIN document_records r ON r.id = d.document_id
+			WHERE r.conversation_id = ? AND r.owner IS NULL
+	)`, conversationID, conversationID).Scan(&watermark)
+	if err != nil {
+		return 0, err
+	}
+	if watermark < 0 {
+		return 0, nil
+	}
+	return watermark, nil
+}
+
+func snapshotDocumentReader(ctx context.Context, tx *sql.Tx, conversationID string) func(DocumentDefinition) (Document, error) {
+	return func(def DocumentDefinition) (Document, error) {
+		if err := def.validate(); err != nil {
+			return Document{}, err
+		}
+		doc, err := scanDocument(tx.QueryRowContext(ctx, currentDocument, conversationID, 0, def.Key))
+		if err != nil {
+			return Document{}, err
+		}
+		return def.materialize(doc)
+	}
+}
+
+func snapshotTaskReader(ctx context.Context, tx *sql.Tx) func(TaskID) (Task, error) {
+	return func(id TaskID) (Task, error) {
+		stored, err := scanTask(tx.QueryRowContext(ctx, "SELECT "+taskColumns+" FROM tasks WHERE id = ?", id))
+		return stored.Task, err
+	}
+}
+
 // ReadSnapshot reads committed global documents in one read-only transaction.
 // It neither starts the scheduler nor acquires the runtime ownership lock.
 func ReadSnapshot(ctx context.Context, path string, read func(func(DocumentDefinition) (Document, error)) error) error {
@@ -25,34 +114,22 @@ func ReadSnapshot(ctx context.Context, path string, read func(func(DocumentDefin
 	})
 }
 
-// ReadSnapshotWithMeta reads committed global documents alongside the schema
-// version and version-projected watermark inside one read-only transaction,
-// without starting the scheduler or acquiring dura-owner.lock.
+// ReadSnapshotWithMeta reads committed root-conversation documents alongside
+// the schema version and watermark inside one read-only transaction, without
+// starting the scheduler or acquiring dura-owner.lock.
 //
 // When PRAGMA user_version == 0 (a brand-new empty SQLite file before schema
 // initialization commits), read receives SnapshotMeta{Uninitialized: true} and
 // a nil error.
 func ReadSnapshotWithMeta(ctx context.Context, path string, read func(SnapshotMeta, func(DocumentDefinition) (Document, error)) error) (err error) {
-	if path == "" {
-		return errors.New("durable: a database file path is required")
-	}
-	path, err = databasePath(path)
-	if err != nil {
-		return err
-	}
-	dsn := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: "mode=ro&_pragma=busy_timeout%28200%29"}
-	db, err := sql.Open("sqlite", dsn.String())
+	db, tx, err := openReadOnly(ctx, path)
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, db.Close()) }()
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		return err
-	}
 	defer func() { _ = tx.Rollback() }()
-	var version int
-	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+	version, err := readSchemaVersion(ctx, tx)
+	if err != nil {
 		return err
 	}
 	if version == 0 {
@@ -60,92 +137,111 @@ func ReadSnapshotWithMeta(ctx context.Context, path string, read func(SnapshotMe
 			return Document{}, ErrNotFound
 		})
 	}
-	if version < 1 || version > schemaVersion {
-		return fmt.Errorf("durable: unsupported schema version %d", version)
-	}
-	var watermarkSeq int64
-	if version == 1 || version == 2 {
-		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(revision), 0) FROM documents`).Scan(&watermarkSeq); err != nil {
-			return err
-		}
-	} else {
-		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM commits`).Scan(&watermarkSeq); err != nil {
-			return err
-		}
-	}
-	document := snapshotDocumentReader(ctx, tx, version)
-	return read(SnapshotMeta{
-		SchemaVersion: version,
-		WatermarkSeq:  watermarkSeq,
-	}, document)
-}
-
-func snapshotDocumentReader(ctx context.Context, tx *sql.Tx, version int) func(DocumentDefinition) (Document, error) {
-	return func(def DocumentDefinition) (Document, error) {
-		if err := def.validate(); err != nil {
-			return Document{}, err
-		}
-		var doc Document
-		var err error
-		if version <= 2 {
-			doc.Key = def.Key
-			var rawVal []byte
-			err = tx.QueryRowContext(ctx, `SELECT revision, version, value FROM documents
-				WHERE key = ? ORDER BY revision DESC LIMIT 1`, def.Key).Scan(&doc.Revision, &doc.Version, &rawVal)
-			doc.Value = rawVal
-			doc.StoredVersion = doc.Version
-			if errors.Is(err, sql.ErrNoRows) {
-				err = ErrNotFound
-			}
-		} else {
-			doc, err = scanDocument(tx.QueryRowContext(ctx, currentDocument, 0, def.Key))
-		}
-		if err != nil {
-			return Document{}, err
-		}
-		return def.materialize(doc)
-	}
-}
-
-// ReadSnapshotWithTasks reads committed documents and task receipts in one
-// read-only transaction, without taking ownership of the scheduler.
-func ReadSnapshotWithTasks(ctx context.Context, path string, read func(func(DocumentDefinition) (Document, error), func(TaskID) (Task, error)) error) (err error) {
-	if path == "" {
-		return errors.New("durable: a database file path is required")
-	}
-	path, err = databasePath(path)
+	watermarkSeq, err := conversationWatermarkSeq(ctx, tx, RootConversationID)
 	if err != nil {
 		return err
 	}
-	dsn := url.URL{Scheme: "file", Path: filepath.ToSlash(path), RawQuery: "mode=ro&_pragma=busy_timeout%28200%29"}
-	db, err := sql.Open("sqlite", dsn.String())
+	return read(SnapshotMeta{
+		SchemaVersion: version,
+		WatermarkSeq:  watermarkSeq,
+	}, snapshotDocumentReader(ctx, tx, RootConversationID))
+}
+
+// ReadConversationSnapshot reads one conversation's metadata, entries,
+// submissions and documents in a single read-only transaction. A database at
+// PRAGMA user_version == 0 delivers Meta.Uninitialized with a nil error.
+func ReadConversationSnapshot(ctx context.Context, path, conversationID string, read func(ConversationSnapshot) error) (err error) {
+	if conversationID == "" {
+		conversationID = RootConversationID
+	}
+	db, tx, err := openReadOnly(ctx, path)
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, db.Close()) }()
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	defer func() { _ = tx.Rollback() }()
+	version, err := readSchemaVersion(ctx, tx)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = tx.Rollback() }()
-	var version int
-	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+	if version == 0 {
+		return read(ConversationSnapshot{
+			Meta: SnapshotMeta{Uninitialized: true},
+			Document: func(DocumentDefinition) (Document, error) {
+				return Document{}, ErrNotFound
+			},
+			Task: func(TaskID) (Task, error) {
+				return Task{}, ErrNotFound
+			},
+		})
+	}
+	watermarkSeq, err := conversationWatermarkSeq(ctx, tx, conversationID)
+	if err != nil {
 		return err
 	}
-	if version < 1 || version > schemaVersion {
-		return fmt.Errorf("durable: unsupported schema version %d", version)
+	snap := ConversationSnapshot{
+		Meta:     SnapshotMeta{SchemaVersion: version, WatermarkSeq: watermarkSeq},
+		Document: snapshotDocumentReader(ctx, tx, conversationID),
+		Task:     snapshotTaskReader(ctx, tx),
 	}
-	document := snapshotDocumentReader(ctx, tx, version)
-	task := func(id TaskID) (Task, error) {
-		columns := taskColumns
-		switch {
-		case version == 1:
-			columns = baseTaskColumns + ", 0, '', 0, 0"
-		case version < 5:
-			columns = baseTaskColumns + ", cancel_requested, cancel_reason, 0, 0"
+	conv, err := scanConversation(tx.QueryRowContext(ctx, "SELECT "+conversationColumns+" FROM conversations WHERE id = ?", conversationID))
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	snap.Conversation = conv
+	entryRows, err := tx.QueryContext(ctx, "SELECT "+entryColumns+" FROM entries WHERE conversation_id = ? ORDER BY seq ASC", conversationID)
+	if err != nil {
+		return err
+	}
+	for entryRows.Next() {
+		entry, scanErr := scanEntry(entryRows)
+		if scanErr != nil {
+			_ = entryRows.Close()
+			return scanErr
 		}
-		stored, err := scanTask(tx.QueryRowContext(ctx, "SELECT "+columns+" FROM tasks WHERE id = ?", id))
-		return stored.Task, err
+		snap.Entries = append(snap.Entries, entry)
 	}
-	return read(document, task)
+	if err := errors.Join(entryRows.Err(), entryRows.Close()); err != nil {
+		return err
+	}
+	submissionRows, err := tx.QueryContext(ctx, submissionsOfConversation, conversationID)
+	if err != nil {
+		return err
+	}
+	for submissionRows.Next() {
+		sub, scanErr := scanSubmission(submissionRows)
+		if scanErr != nil {
+			_ = submissionRows.Close()
+			return scanErr
+		}
+		snap.Submissions = append(snap.Submissions, sub)
+	}
+	if err := errors.Join(submissionRows.Err(), submissionRows.Close()); err != nil {
+		return err
+	}
+	return read(snap)
+}
+
+// ReadSnapshotWithTasks reads committed root-conversation documents and task
+// receipts in one read-only transaction, without taking ownership of the
+// scheduler.
+func ReadSnapshotWithTasks(ctx context.Context, path string, read func(func(DocumentDefinition) (Document, error), func(TaskID) (Task, error)) error) (err error) {
+	db, tx, err := openReadOnly(ctx, path)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, db.Close()) }()
+	defer func() { _ = tx.Rollback() }()
+	version, err := readSchemaVersion(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if version == 0 {
+		return read(func(DocumentDefinition) (Document, error) {
+			return Document{}, ErrNotFound
+		}, func(TaskID) (Task, error) {
+			return Task{}, ErrNotFound
+		})
+	}
+	return read(snapshotDocumentReader(ctx, tx, RootConversationID), snapshotTaskReader(ctx, tx))
 }

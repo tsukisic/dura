@@ -617,7 +617,7 @@ type unroutedPrompt struct {
 
 func (s *Session) unroutedUserPrompts(ctx context.Context) (sessionID string, prompts []unroutedPrompt, err error) {
 	err = s.rt.Transaction(ctx, func(tx *durable.Tx) error {
-		entries, state, err := readTranscript(tx.Document)
+		entries, state, err := readTranscriptTx(tx)
 		if err != nil {
 			return err
 		}

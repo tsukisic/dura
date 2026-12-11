@@ -8,24 +8,29 @@ import (
 )
 
 var (
-	ErrRuntimeFailed    = errors.New("durable: runtime storage failed")
-	ErrClosed           = errors.New("durable: runtime closed")
-	ErrRunning          = errors.New("durable: scheduler is already running")
-	ErrNotFound         = errors.New("durable: record not found")
-	ErrConflict         = errors.New("durable: key already used for a different request")
-	ErrTaskDefinition   = errors.New("durable: task definition unavailable")
-	ErrPhaseEnded       = errors.New("durable: phase already ended")
-	ErrTransactionEnded = errors.New("durable: transaction already ended")
-	ErrDocumentRetired  = errors.New("durable: document retired")
-	ErrDocumentVersion  = errors.New("durable: incompatible document version")
-	ErrTaskCanceled     = errors.New("durable: task canceled")
-	ErrInvalidSleep     = errors.New("durable: invalid sleep")
-	ErrWaitCycle        = errors.New("durable: task wait cycle")
-	ErrOwnerLocked      = errors.New("durable: database owner lock is held")
+	ErrRuntimeFailed     = errors.New("durable: runtime storage failed")
+	ErrClosed            = errors.New("durable: runtime closed")
+	ErrRunning           = errors.New("durable: scheduler is already running")
+	ErrNotFound          = errors.New("durable: record not found")
+	ErrConflict          = errors.New("durable: key already used for a different request")
+	ErrTaskDefinition    = errors.New("durable: task definition unavailable")
+	ErrPhaseEnded        = errors.New("durable: phase already ended")
+	ErrTransactionEnded  = errors.New("durable: transaction already ended")
+	ErrDocumentRetired   = errors.New("durable: document retired")
+	ErrDocumentVersion   = errors.New("durable: incompatible document version")
+	ErrTaskCanceled      = errors.New("durable: task canceled")
+	ErrInvalidSleep      = errors.New("durable: invalid sleep")
+	ErrWaitCycle         = errors.New("durable: task wait cycle")
+	ErrOwnerLocked       = errors.New("durable: database owner lock is held")
+	ErrUnsupportedSchema = errors.New("durable: unsupported schema version")
 )
 
 // TaskID identifies a task in one database.
 type TaskID int64
+
+// RootConversationID is the identifier of the conversation every record
+// belongs to unless a caller explicitly names another one.
+const RootConversationID = "root"
 
 // TaskStatus describes the current phase or outcome of a task.
 type TaskStatus string
@@ -59,6 +64,7 @@ const liveTask = "status NOT IN ('completed', 'failed', 'canceled', 'faulted', '
 type Task struct {
 	ID              TaskID
 	Owner           TaskID
+	ConversationID  string
 	Kind            string
 	Version         int
 	Input           json.RawMessage
@@ -107,10 +113,11 @@ const (
 // deduplicates root submissions or children of the same parent. Child keys
 // are required.
 type Submission struct {
-	Key     string
-	Kind    string
-	Version int
-	Input   any
+	Key            string
+	ConversationID string
+	Kind           string
+	Version        int
+	Input          any
 	// Background is available for root submissions. The task and its subtree
 	// are excluded from WaitForIdle and ordinary CancelAll.
 	Background bool

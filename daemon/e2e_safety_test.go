@@ -630,50 +630,22 @@ func seedLiveSessionWithHostTools(t *testing.T, workDir, dbPath string) {
 	<-done
 }
 
-// E2E-2D: Legacy v1..v6 DB artifact inspection & ReadTranscriptSnapshot scan pass
-// without mutating PRAGMA user_version.
-func TestE2E2_LegacyV1ToV6InspectAndScan(t *testing.T) {
+// E2E-2D: Legacy DB artifacts are rejected outright by the terminal schema;
+// a v0 file stays uninitialized and the read paths never mutate user_version.
+func TestE2E2_LegacySchemasRejectedAndV0Uninitialized(t *testing.T) {
 	ctx := context.Background()
-	for ver := 1; ver <= 6; ver++ {
+	for ver := 1; ver <= 7; ver++ {
 		t.Run(fmt.Sprintf("v%d", ver), func(t *testing.T) {
 			p := filepath.Join(t.TempDir(), fmt.Sprintf("legacy_v%d.sqlite", ver))
 			db, err := sql.Open("sqlite", p)
 			if err != nil {
 				t.Fatal(err)
 			}
-			taskCols := `id INTEGER PRIMARY KEY, owner INTEGER, request_key TEXT NOT NULL,
-				kind TEXT NOT NULL, version INTEGER NOT NULL, input BLOB NOT NULL,
-				status TEXT NOT NULL, phase TEXT NOT NULL, checkpoint BLOB, park BLOB,
-				wake BLOB, result BLOB, error TEXT NOT NULL DEFAULT '', held_status TEXT NOT NULL DEFAULT ''`
-			if ver >= 2 {
-				taskCols += `, cancel_requested INTEGER NOT NULL DEFAULT 0, cancel_reason TEXT NOT NULL DEFAULT ''`
-			}
-			if ver >= 5 {
-				taskCols += `, background INTEGER NOT NULL DEFAULT 0, restarts INTEGER NOT NULL DEFAULT 0, abort_running INTEGER NOT NULL DEFAULT 0`
-			}
-			docDDL := `CREATE TABLE documents (key TEXT NOT NULL, revision INTEGER NOT NULL, version INTEGER NOT NULL, value BLOB NOT NULL, PRIMARY KEY (key, revision));
-				INSERT INTO documents (key, revision, version, value) VALUES ('dura.conversation', 1, 1, '{"count":0}');`
-			if ver >= 3 {
-				docDDL = `CREATE TABLE commits (seq INTEGER PRIMARY KEY, changes BLOB NOT NULL DEFAULT '{}');
-					INSERT INTO commits (seq, changes) VALUES (1, '{}');
-					CREATE TABLE document_records (id INTEGER PRIMARY KEY, owner INTEGER, key TEXT NOT NULL, created_at INTEGER NOT NULL, retired_at INTEGER);
-					CREATE TABLE documents (document_id INTEGER NOT NULL, revision INTEGER NOT NULL, version INTEGER NOT NULL, value BLOB NOT NULL, commit_seq INTEGER NOT NULL, PRIMARY KEY (document_id, revision));
-					INSERT INTO document_records (id, key, created_at) VALUES (1, 'dura.conversation', 1);
-					INSERT INTO documents (document_id, revision, version, value, commit_seq) VALUES (1, 1, 1, '{"count":0}', 1);`
-			}
-			ddl := fmt.Sprintf(`
-				CREATE TABLE tasks (%s);
-				CREATE TABLE tools (
-					task_id INTEGER NOT NULL, key TEXT NOT NULL, intent_id TEXT NOT NULL UNIQUE,
-					name TEXT NOT NULL, arguments BLOB NOT NULL, replay TEXT NOT NULL,
-					status TEXT NOT NULL, result BLOB, error TEXT NOT NULL DEFAULT '',
-					PRIMARY KEY (task_id, key)
-				);
-				%s
+			if _, err := db.Exec(fmt.Sprintf(`
+				CREATE TABLE tasks (id INTEGER PRIMARY KEY, request_key TEXT NOT NULL);
 				PRAGMA user_version = %d;
-			`, taskCols, docDDL, ver)
-			if _, err := db.Exec(ddl); err != nil {
-				t.Fatalf("create v%d fixture: %v", ver, err)
+			`, ver)); err != nil {
+				t.Fatal(err)
 			}
 			_ = db.Close()
 
@@ -681,24 +653,13 @@ func TestE2E2_LegacyV1ToV6InspectAndScan(t *testing.T) {
 			if err != nil {
 				t.Fatalf("AcquireOwnership v%d: %v", ver, err)
 			}
-			raw, err := owner.InspectRaw(ctx)
+			_, err = owner.InspectRaw(ctx)
 			_ = owner.Close()
-			if err != nil {
-				t.Fatalf("InspectRaw v%d: %v", ver, err)
+			if !errors.Is(err, durable.ErrUnsupportedSchema) {
+				t.Fatalf("InspectRaw v%d error = %v, want ErrUnsupportedSchema", ver, err)
 			}
-			if raw.SchemaVersion != ver {
-				t.Fatalf("v%d SchemaVersion = %d", ver, raw.SchemaVersion)
-			}
-			verdict := daemon.CheckRecoverySafety(ctx, daemon.SafetyCheckInput{SessionDB: p, Raw: raw})
-			if !verdict.Safe {
-				t.Fatalf("v%d CheckRecoverySafety unexpected unsafe: %+v", ver, verdict)
-			}
-			snap, err := durablesession.ReadTranscriptSnapshot(ctx, p)
-			if err != nil {
-				t.Fatalf("ReadTranscriptSnapshot v%d: %v", ver, err)
-			}
-			if snap.SchemaVersion != ver || snap.Uninitialized {
-				t.Fatalf("v%d ReadTranscriptSnapshot = %+v", ver, snap)
+			if _, err := durablesession.ReadTranscriptSnapshot(ctx, p); !errors.Is(err, durable.ErrUnsupportedSchema) {
+				t.Fatalf("ReadTranscriptSnapshot v%d error = %v, want ErrUnsupportedSchema", ver, err)
 			}
 			// Verify PRAGMA user_version was untouched.
 			db2, _ := sql.Open("sqlite", p)
@@ -710,6 +671,25 @@ func TestE2E2_LegacyV1ToV6InspectAndScan(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("v0", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "empty_v0.sqlite")
+		db, err := sql.Open("sqlite", p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`CREATE TABLE dummy (x INT)`); err != nil {
+			t.Fatal(err)
+		}
+		_ = db.Close()
+		snap, err := durablesession.ReadTranscriptSnapshot(ctx, p)
+		if err != nil {
+			t.Fatalf("ReadTranscriptSnapshot v0: %v", err)
+		}
+		if !snap.Uninitialized || snap.SchemaVersion != 0 {
+			t.Fatalf("v0 snapshot = %+v, want Uninitialized", snap)
+		}
+	})
 }
 
 func mustReadFile(t *testing.T, path string) string {

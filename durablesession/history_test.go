@@ -38,11 +38,17 @@ func historyTexts(messages []agent.Message) []string {
 	return texts
 }
 
-func TestLegacyLinearHistoryForkAndCompactReopen(t *testing.T) {
+func TestNativeEntriesHistoryForkAndCompactReopen(t *testing.T) {
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "session.sqlite")
+	seeded := []transcript.Entry{
+		{ID: "1", Type: transcript.EntryMessage, Time: time.Now().UTC(),
+			Message: &agent.Message{Role: "user", Content: []agent.Block{{Type: "text", Text: "old question"}}}},
+		{ID: "2", ParentID: "1", Type: transcript.EntryMessage, Time: time.Now().UTC(),
+			StopReason: "stop", Usage: &agent.Usage{Output: 8},
+			Message: &agent.Message{Role: "assistant", Content: []agent.Block{{Type: "text", Text: "old answer"}}}},
+	}
 	legacy := []agent.Message{textMessage("user", "old question"), textMessage("assistant", "old answer")}
-	seedLinearHistory(t, ctx, path, legacy)
 	var requests []agent.Request
 	config := sdk.Config{Model: "test", Provider: historyProvider(func(_ context.Context, r agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
 		requests = append(requests, r)
@@ -51,13 +57,16 @@ func TestLegacyLinearHistoryForkAndCompactReopen(t *testing.T) {
 		}
 		return historyReply("new answer"), nil
 	})}
+	if err := SeedTranscript(ctx, path, config, seeded); err != nil {
+		t.Fatal(err)
+	}
 	s := openHistoryTest(t, path, config)
 	if s.Head() != "2" || !reflect.DeepEqual(s.Messages(), legacy) {
-		t.Fatalf("legacy restore head=%q messages=%+v", s.Head(), s.Messages())
+		t.Fatalf("native restore head=%q messages=%+v", s.Head(), s.Messages())
 	}
 	entries := s.Entries()
 	if entries[0].ID != "1" || entries[1].ParentID != "1" || entries[1].StopReason != "stop" || entries[1].Usage.Output != 8 {
-		t.Fatalf("legacy entry metadata = %+v", entries)
+		t.Fatalf("native entry metadata = %+v", entries)
 	}
 	if err := s.Fork(ctx, "1"); err != nil {
 		t.Fatal(err)
@@ -223,33 +232,6 @@ func TestNavigateTreeRejectsChangedSQLiteHead(t *testing.T) {
 	state, err := s.readTaskState(ctx)
 	if err != nil || state.head() != "other-head" || state.Count != 2 || state.NextModel != "queued" {
 		t.Fatalf("SQLite state after conflict = %+v, error = %v", state, err)
-	}
-}
-
-func seedLinearHistory(t *testing.T, ctx context.Context, path string, messages []agent.Message) {
-	t.Helper()
-	rt, err := durable.Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	err = rt.Transaction(ctx, func(tx *durable.Tx) error {
-		for i, message := range messages {
-			record := struct {
-				Message    agent.Message `json:"message"`
-				StopReason string        `json:"stopReason"`
-				Usage      agent.Usage   `json:"usage"`
-			}{message, "stop", agent.Usage{Output: 8}}
-			if err := tx.PutDocument(messageDocument(i+1), record); err != nil {
-				return err
-			}
-		}
-		return tx.PutDocument(stateDocument, map[string]int{"count": len(messages)})
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := rt.Close(); err != nil {
-		t.Fatal(err)
 	}
 }
 
@@ -538,5 +520,54 @@ func TestAppendRecalledContextOnUserLeafAndForkFromConflict(t *testing.T) {
 	afterSnap := s.TranscriptStateSnapshot()
 	if afterSnap.ActiveBranchID == snap.ActiveBranchID {
 		t.Fatalf("expected ActiveBranchID to change after ForkFrom, still %q", afterSnap.ActiveBranchID)
+	}
+}
+
+func TestOpenRejectsDivergedEntriesAndStateHead(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "diverged.sqlite")
+	cfg := sdk.Config{
+		Model: "fixture",
+		Provider: historyProvider(func(_ context.Context, _ agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
+			return historyReply("ok"), nil
+		}),
+	}
+	e1 := transcript.MessageEntry(textMessage("user", "hello"))
+	e1.ID = "e1"
+	if err := SeedTranscript(ctx, path, cfg, []transcript.Entry{e1}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Append an entry directly to native entries without advancing stateDocument.
+	rt, err := durable.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e2 := transcript.MessageEntry(textMessage("assistant", "rogue"))
+	e2.ID = "e2"
+	e2.ParentID = "e1"
+	raw, err := json.Marshal(e2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Transaction(ctx, func(tx *durable.Tx) error {
+		_, err := tx.AppendEntry(durable.RootConversationID, durable.EntryRecord{
+			ID: e2.ID, ParentID: e2.ParentID, Type: string(e2.Type), Data: raw,
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := Open(ctx, path, cfg)
+	if err == nil {
+		if closeErr := s.Close(); closeErr != nil {
+			t.Errorf("close unexpected session: %v", closeErr)
+		}
+		t.Fatal("Open succeeded despite entries/stateDocument divergence, want error")
 	}
 }

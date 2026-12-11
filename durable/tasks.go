@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-const baseTaskColumns = "id, coalesce(owner, 0), kind, version, input, status, phase, checkpoint, park, wake, result, error, held_status"
+const baseTaskColumns = "id, coalesce(owner, 0), conversation_id, kind, version, input, status, phase, checkpoint, park, wake, result, error, held_status"
 const taskColumns = baseTaskColumns + ", cancel_requested, cancel_reason, background, restarts"
 
 type storedTask struct {
@@ -25,7 +25,7 @@ type storedTask struct {
 func scanTask(row interface{ Scan(...any) error }) (storedTask, error) {
 	var task storedTask
 	var input, checkpoint, parked, wake, result []byte
-	err := row.Scan(&task.ID, &task.Owner, &task.Kind, &task.Version, &input,
+	err := row.Scan(&task.ID, &task.Owner, &task.ConversationID, &task.Kind, &task.Version, &input,
 		&task.Status, &task.Phase, &checkpoint, &parked, &wake, &result, &task.Error, &task.heldStatus,
 		&task.CancelRequested, &task.CancelReason, &task.Background, &task.Restarts)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -76,6 +76,10 @@ func (tx *Tx) submit(owner TaskID, request Submission) (TaskID, error) {
 	if owner != 0 && request.Background {
 		return 0, errors.New("durable: only root tasks can be submitted in the background")
 	}
+	conversationID, err := tx.resolveConversation(owner, request.ConversationID)
+	if err != nil {
+		return 0, err
+	}
 	input, err := json.Marshal(request.Input)
 	if err != nil {
 		return 0, err
@@ -87,7 +91,8 @@ func (tx *Tx) submit(owner TaskID, request Submission) (TaskID, error) {
 		var original []byte
 		var background bool
 		err := tx.row(`SELECT id, kind, version, input, background FROM tasks
-			WHERE coalesce(owner, 0) = ? AND request_key = ? AND request_key <> ''`, owner, request.Key).
+			WHERE conversation_id = ? AND coalesce(owner, 0) = ? AND request_key = ? AND request_key <> ''`,
+			conversationID, owner, request.Key).
 			Scan(&id, &kind, &version, &original, &background)
 		switch {
 		case err == nil:
@@ -107,14 +112,37 @@ func (tx *Tx) submit(owner TaskID, request Submission) (TaskID, error) {
 	if owner != 0 {
 		ownerValue = owner
 	}
-	result, err := tx.exec(`INSERT INTO tasks (owner, request_key, kind, version, input, status, phase, background)
-		VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)`,
-		ownerValue, request.Key, request.Kind, request.Version, input, def.InitialPhase, request.Background)
+	result, err := tx.exec(`INSERT INTO tasks (owner, conversation_id, request_key, kind, version, input, status, phase, background)
+		VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+		ownerValue, conversationID, request.Key, request.Kind, request.Version, input, def.InitialPhase, request.Background)
 	if err != nil {
 		return 0, err
 	}
 	id, err := result.LastInsertId()
 	return TaskID(id), err
+}
+
+// resolveConversation defaults a submission to the root conversation, and lets
+// a child inherit its owner's conversation when the caller names none.
+func (tx *Tx) resolveConversation(owner TaskID, requested string) (string, error) {
+	if requested != "" {
+		return requested, nil
+	}
+	if owner == 0 {
+		return RootConversationID, nil
+	}
+	var inherited string
+	err := tx.row("SELECT conversation_id FROM tasks WHERE id = ?", owner).Scan(&inherited)
+	if errors.Is(err, sql.ErrNoRows) {
+		return RootConversationID, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if inherited == "" {
+		return RootConversationID, nil
+	}
+	return inherited, nil
 }
 
 // Submission inputs ignore object member order. Preserve number literals

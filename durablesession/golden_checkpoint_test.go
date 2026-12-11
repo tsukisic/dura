@@ -3,9 +3,7 @@ package durablesession
 import (
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/json"
-	"os"
 	"path/filepath"
 	"reflect"
 	"sync"
@@ -459,20 +457,28 @@ func TestGoldenBe31570ReopenRecovery(t *testing.T) {
 		}
 	})
 
-	t.Run("legacy_linear_transcript_reopen", func(t *testing.T) {
+	t.Run("native_entries_transcript_reopen", func(t *testing.T) {
 		ctx := t.Context()
-		path := filepath.Join(t.TempDir(), "legacy-linear.sqlite")
-		seedLinearHistory(t, ctx, path, []agent.Message{
-			textMessage("user", "linear q1"),
-			textMessage("assistant", "linear a1"),
-		})
+		path := filepath.Join(t.TempDir(), "native-entries.sqlite")
+		seed := []transcript.Entry{
+			{ID: "n1", Type: transcript.EntryMessage, Message: &agent.Message{Role: "user", Content: []agent.Block{{Type: "text", Text: "linear q1"}}}},
+			{ID: "n2", ParentID: "n1", Type: transcript.EntryMessage, Message: &agent.Message{Role: "assistant", Content: []agent.Block{{Type: "text", Text: "linear a1"}}}},
+		}
+		if err := SeedTranscript(ctx, path, sdk.Config{
+			Model: "test-model",
+			Provider: historyProvider(func(_ context.Context, _ agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
+				return historyReply("linear a2"), nil
+			}),
+		}, seed); err != nil {
+			t.Fatal(err)
+		}
 
 		entries, err := ReadTranscript(ctx, path)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(entries) != 2 || entries[0].ID != "1" || entries[1].ID != "2" || entries[1].ParentID != "1" {
-			t.Fatalf("legacy linear ReadTranscript = %+v", entries)
+		if len(entries) != 2 || entries[0].ID != "n1" || entries[1].ID != "n2" || entries[1].ParentID != "n1" {
+			t.Fatalf("native ReadTranscript = %+v", entries)
 		}
 
 		s, err := Open(ctx, path, sdk.Config{
@@ -492,158 +498,6 @@ func TestGoldenBe31570ReopenRecovery(t *testing.T) {
 			"user:linear q1", "assistant:linear a1", "user:linear q2", "assistant:linear a2",
 		}; !reflect.DeepEqual(got, want) {
 			t.Fatalf("final history = %v, want %v", got, want)
-		}
-	})
-}
-
-func materializeSQLFixture(t *testing.T, fixtureName string) string {
-	t.Helper()
-	raw, err := os.ReadFile(filepath.Join("testdata", fixtureName))
-	if err != nil {
-		t.Fatalf("read fixture %s: %v", fixtureName, err)
-	}
-	path := filepath.Join(t.TempDir(), fixtureName+".sqlite")
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatalf("open sqlite %s: %v", path, err)
-	}
-	if _, err := db.Exec(string(raw)); err != nil {
-		_ = db.Close()
-		t.Fatalf("exec fixture %s: %v", fixtureName, err)
-	}
-	if err := db.Close(); err != nil {
-		t.Fatalf("close fixture %s: %v", fixtureName, err)
-	}
-	return path
-}
-
-type be31570StepTool struct {
-	mu    sync.Mutex
-	calls []string
-}
-
-func (t *be31570StepTool) Spec() agent.ToolSpec {
-	return agent.ToolSpec{
-		Name:        "step",
-		Description: "step",
-		Parameters:  json.RawMessage(`{"type":"object","properties":{"n":{"type":"integer"}}}`),
-	}
-}
-func (t *be31570StepTool) DurableToolVersion() string         { return "golden-step/v1" }
-func (t *be31570StepTool) ReplayPolicy() durable.ReplayPolicy { return durable.ReplaySafe }
-func (t *be31570StepTool) Execute(_ context.Context, args json.RawMessage, _ func(string)) ([]agent.Block, error) {
-	t.mu.Lock()
-	t.calls = append(t.calls, string(args))
-	t.mu.Unlock()
-	return []agent.Block{{Type: "text", Text: "ok:" + string(args)}}, nil
-}
-
-type be31570BlockTool struct {
-	mu    sync.Mutex
-	calls int
-}
-
-func (t *be31570BlockTool) Spec() agent.ToolSpec {
-	return agent.ToolSpec{
-		Name:        "block",
-		Description: "blocks",
-		Parameters:  json.RawMessage(`{"type":"object"}`),
-	}
-}
-func (t *be31570BlockTool) DurableToolVersion() string         { return "golden-block/v1" }
-func (t *be31570BlockTool) ReplayPolicy() durable.ReplayPolicy { return durable.ReplaySafe }
-func (t *be31570BlockTool) Execute(_ context.Context, _ json.RawMessage, _ func(string)) ([]agent.Block, error) {
-	t.mu.Lock()
-	t.calls++
-	t.mu.Unlock()
-	return []agent.Block{{Type: "text", Text: "block-done"}}, nil
-}
-
-// TestGoldenBe31570CommittedFixtures reopens and resumes authentic SQLite state
-// dumped directly from baseline commit be31570 (zero circular construction from
-// current code).
-func TestGoldenBe31570CommittedFixtures(t *testing.T) {
-	t.Run("deferred", func(t *testing.T) {
-		ctx := t.Context()
-		path := materializeSQLFixture(t, "be31570_deferred.sql")
-		p := &goldenDeferredProvider{complete: true}
-		s, err := Open(ctx, path, sdk.Config{Model: "def-model", Provider: p})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer s.Close()
-		if err := s.Resume(ctx); err != nil {
-			t.Fatal(err)
-		}
-		p.mu.Lock()
-		polled := p.polledToken
-		p.mu.Unlock()
-		if polled != "golden-def-tok" {
-			t.Fatalf("polled token = %q, want golden-def-tok", polled)
-		}
-		if got, want := historyTexts(s.Messages()), []string{"user:slow job", "assistant:deferred-final-answer"}; !reflect.DeepEqual(got, want) {
-			t.Fatalf("deferred history = %v, want %v", got, want)
-		}
-	})
-
-	t.Run("legacy_next_tool", func(t *testing.T) {
-		ctx := t.Context()
-		path := materializeSQLFixture(t, "be31570_legacy_next_tool.sql")
-		tool := &be31570StepTool{}
-		s, err := Open(ctx, path, sdk.Config{
-			Model: "test-model",
-			Tools: []agent.Tool{tool},
-			Provider: historyProvider(func(_ context.Context, _ agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
-				return historyReply("legacy-fixture-done"), nil
-			}),
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer s.Close()
-		if err := s.Resume(ctx); err != nil {
-			t.Fatal(err)
-		}
-		tool.mu.Lock()
-		gotCalls := append([]string(nil), tool.calls...)
-		tool.mu.Unlock()
-		if want := []string{`{"n":1}`, `{"n":2}`}; !reflect.DeepEqual(gotCalls, want) {
-			t.Fatalf("remaining tool calls = %v, want %v", gotCalls, want)
-		}
-		entries := s.Entries()
-		if len(entries) != 6 || entries[3].ID != "req-be31570-tool-1" || entries[4].ID != "req-be31570-tool-2" || entries[5].Message.Content[0].Text != "legacy-fixture-done" {
-			t.Fatalf("unexpected resumed legacy entries (len=%d)", len(entries))
-		}
-	})
-
-	t.Run("modern_tool_tasks_partial", func(t *testing.T) {
-		ctx := t.Context()
-		path := materializeSQLFixture(t, "be31570_modern_tool_tasks.sql")
-		step := &be31570StepTool{}
-		block := &be31570BlockTool{}
-		s, err := Open(ctx, path, sdk.Config{
-			Model: "test-model",
-			Tools: []agent.Tool{step, block},
-			Provider: historyProvider(func(_ context.Context, _ agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
-				return historyReply("modern-fixture-done"), nil
-			}),
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer s.Close()
-		if err := s.Resume(ctx); err != nil {
-			t.Fatal(err)
-		}
-		block.mu.Lock()
-		blockCalls := block.calls
-		block.mu.Unlock()
-		if blockCalls != 1 {
-			t.Fatalf("block tool calls = %d, want 1", blockCalls)
-		}
-		msgs := s.Messages()
-		if last := msgs[len(msgs)-1].Content[0].Text; last != "modern-fixture-done" {
-			t.Fatalf("final assistant = %q, want modern-fixture-done", last)
 		}
 	})
 }

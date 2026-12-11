@@ -34,22 +34,25 @@ type ToolRecovery struct {
 
 // ToolCall identifies one logical effect, scoped by its key within the task.
 type ToolCall struct {
-	Key       string
-	Name      string
-	Arguments any
-	Replay    ReplayPolicy
-	Recovery  *ToolRecovery
+	Key           string
+	Name          string
+	Arguments     any
+	Replay        ReplayPolicy
+	Recovery      *ToolRecovery
+	CanonicalPath string
 }
 
 // ToolIntent contains the durable operation ID and the original arguments.
 type ToolIntent struct {
-	ID          string
-	TaskID      TaskID
-	Key         string
-	Name        string
-	Arguments   json.RawMessage
-	Replay      ReplayPolicy
-	SnapshotRef string
+	ID             string
+	TaskID         TaskID
+	ConversationID string
+	Key            string
+	Name           string
+	Arguments      json.RawMessage
+	Replay         ReplayPolicy
+	SnapshotRef    string
+	CanonicalPath  string
 }
 
 // ToolFunc runs the effect outside SQLite. Use the intent ID as an external
@@ -297,17 +300,23 @@ func (t *TaskContext) toolExists(ctx context.Context, key string) (bool, error) 
 func (t *TaskContext) prepareTool(ctx, executeCtx context.Context, call ToolCall, args []byte, snapshotRef string, settle func(*Tx) error) (ToolOutcome, bool, error) {
 	var fresh bool
 	outcome := ToolOutcome{
-		Intent: ToolIntent{TaskID: t.task.ID, Key: call.Key},
+		Intent: ToolIntent{TaskID: t.task.ID, Key: call.Key, CanonicalPath: call.CanonicalPath},
 	}
 	err := t.runtime.Transaction(ctx, func(tx *Tx) error {
 		if err := tx.requireRunning(t.task.ID); err != nil {
 			return err
 		}
+		conversationID, err := tx.toolConversation(t.task.ID)
+		if err != nil {
+			return err
+		}
+		outcome.Intent.ConversationID = conversationID
 		intent := &outcome.Intent
 		var arguments, result []byte
-		err := tx.row(`SELECT intent_id, name, arguments, replay, status, result, error, snapshot_ref
+		err = tx.row(`SELECT intent_id, name, arguments, replay, status, result, error, snapshot_ref, canonical_path
 			FROM tools WHERE task_id = ? AND key = ?`, intent.TaskID, intent.Key).
-			Scan(&intent.ID, &intent.Name, &arguments, &intent.Replay, &outcome.Status, &result, &outcome.Error, &intent.SnapshotRef)
+			Scan(&intent.ID, &intent.Name, &arguments, &intent.Replay, &outcome.Status, &result, &outcome.Error,
+				&intent.SnapshotRef, &intent.CanonicalPath)
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
 			if executeCtx.Err() != nil {
@@ -324,8 +333,10 @@ func (t *TaskContext) prepareTool(ctx, executeCtx context.Context, call ToolCall
 			intent.Replay = call.Replay
 			intent.SnapshotRef = snapshotRef
 			outcome.Status = toolIntent
-			_, err := tx.exec(`INSERT INTO tools (task_id, key, intent_id, name, arguments, replay, status, snapshot_ref)
-				VALUES (?, ?, ?, ?, ?, ?, 'intent', ?)`, intent.TaskID, intent.Key, intent.ID, intent.Name, args, intent.Replay, intent.SnapshotRef)
+			_, err := tx.exec(`INSERT INTO tools (task_id, key, conversation_id, intent_id, name, arguments, replay, status, snapshot_ref, canonical_path)
+				VALUES (?, ?, ?, ?, ?, ?, ?, 'intent', ?, ?)`,
+				intent.TaskID, intent.Key, conversationID, intent.ID, intent.Name, args, intent.Replay,
+				intent.SnapshotRef, intent.CanonicalPath)
 			return err
 		case err != nil:
 			return err
@@ -353,6 +364,18 @@ func (t *TaskContext) prepareTool(ctx, executeCtx context.Context, call ToolCall
 		return ToolOutcome{}, false, err
 	}
 	return outcome, fresh, nil
+}
+
+// toolConversation resolves the conversation a task's tool records belong to.
+func (tx *Tx) toolConversation(id TaskID) (string, error) {
+	var conversationID string
+	if err := tx.row("SELECT conversation_id FROM tasks WHERE id = ?", id).Scan(&conversationID); err != nil {
+		return "", err
+	}
+	if conversationID == "" {
+		return RootConversationID, nil
+	}
+	return conversationID, nil
 }
 
 func (tx *Tx) settleToolOutcome(outcome ToolOutcome, settle func(*Tx) error) error {
@@ -399,7 +422,7 @@ func (tx *Tx) ActiveToolIntents() ([]ToolIntent, error) {
 	if err := tx.check(); err != nil {
 		return nil, err
 	}
-	rows, err := tx.query(`SELECT task_id, key, intent_id, name, arguments, replay, snapshot_ref
+	rows, err := tx.query(`SELECT task_id, key, conversation_id, intent_id, name, arguments, replay, snapshot_ref, canonical_path
 		FROM tools WHERE status = 'intent' AND snapshot_ref != ''`)
 	if err != nil {
 		return nil, err
@@ -411,7 +434,8 @@ func (tx *Tx) ActiveToolIntents() ([]ToolIntent, error) {
 			intent ToolIntent
 			args   []byte
 		)
-		if err := rows.Scan(&intent.TaskID, &intent.Key, &intent.ID, &intent.Name, &args, &intent.Replay, &intent.SnapshotRef); err != nil {
+		if err := rows.Scan(&intent.TaskID, &intent.Key, &intent.ConversationID, &intent.ID, &intent.Name,
+			&args, &intent.Replay, &intent.SnapshotRef, &intent.CanonicalPath); err != nil {
 			return nil, err
 		}
 		intent.Arguments = bytes.Clone(args)
