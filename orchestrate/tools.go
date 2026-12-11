@@ -402,11 +402,8 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 	var (
 		assign   TurnAssignment
 		admitted bool
-		matKeys  []string
 	)
-	unlockLeases := m.lockSessionLeases(root)
 	txErr := root.Transaction(ctx, func(tx *durable.Tx) error {
-		matKeys = nil
 		state, err := readTreeStateTx(tx)
 		if err != nil {
 			return err
@@ -441,17 +438,6 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 		}
 
 		now := root.Now()
-		if isWritableSubagentMode(mode) {
-			leasePath := writeLeasePathForSubagent(cfg, mode, workDir)
-			if err := m.checkMemoryLeaseConflict(root, id, leasePath); err != nil {
-				return err
-			}
-			if err := acquireWriteLeaseLocked(&state, id, id, leasePath, false, now); err != nil {
-				return err
-			}
-			matKeys = m.stageMemoryIntentLeases(root, &state)
-		}
-
 		turnKey := subagentTurnKey(id, 1)
 		var notifyTaskID durable.TaskID
 		var notifyKey string
@@ -470,6 +456,19 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 		})
 		if err != nil {
 			return err
+		}
+		if isWritableSubagentMode(mode) {
+			leasePath := writeLeasePathForSubagent(cfg, mode, workDir)
+			if err := acquireWriteLeaseTx(tx, durable.WriteLease{
+				LeaseKey:       id,
+				ConversationID: id,
+				TaskID:         receipt.Submission.GenerationID,
+				Scope:          "subagent",
+				Path:           leasePath,
+				CreatedAt:      now.UnixNano(),
+			}); err != nil {
+				return err
+			}
 		}
 
 		state.Agents[id] = SubagentRecord{
@@ -496,10 +495,6 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 		admitted = true
 		return writeTreeStateTx(tx, state)
 	})
-	if txErr == nil && len(matKeys) > 0 {
-		m.deleteMemoryLeases(root, matKeys...)
-	}
-	unlockLeases()
 	if txErr != nil {
 		return durabletool.ToolExecution{}, txErr
 	}
@@ -604,11 +599,8 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 	var (
 		assign   TurnAssignment
 		admitted bool
-		matKeys  []string
 	)
-	unlockLeases := m.lockSessionLeases(root)
 	txErr := root.Transaction(ctx, func(tx *durable.Tx) error {
-		matKeys = nil
 		state, err := readTreeStateTx(tx)
 		if err != nil {
 			return err
@@ -641,17 +633,6 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 		}
 
 		now := root.Now()
-		if isWritableSubagentMode(rec.Mode) {
-			leasePath := writeLeasePathForSubagent(cfg, rec.Mode, rec.WorkDir)
-			if err := m.checkMemoryLeaseConflict(root, rec.ID, leasePath); err != nil {
-				return err
-			}
-			if err := acquireWriteLeaseLocked(&state, rec.ID, rec.ID, leasePath, false, now); err != nil {
-				return err
-			}
-			matKeys = m.stageMemoryIntentLeases(root, &state)
-		}
-
 		nextTurn := max(rec.LastTurn, rec.ActiveTurn) + 1
 		turnKey := subagentTurnKey(rec.ID, nextTurn)
 		var notifyTaskID durable.TaskID
@@ -672,6 +653,19 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 		if err != nil {
 			return err
 		}
+		if isWritableSubagentMode(rec.Mode) {
+			leasePath := writeLeasePathForSubagent(cfg, rec.Mode, rec.WorkDir)
+			if err := acquireWriteLeaseTx(tx, durable.WriteLease{
+				LeaseKey:       rec.ID,
+				ConversationID: rec.ID,
+				TaskID:         receipt.Submission.GenerationID,
+				Scope:          "subagent",
+				Path:           leasePath,
+				CreatedAt:      now.UnixNano(),
+			}); err != nil {
+				return err
+			}
+		}
 
 		rec.Running = true
 		rec.ActiveTurn = nextTurn
@@ -690,10 +684,6 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 		admitted = true
 		return writeTreeStateTx(tx, state)
 	})
-	if txErr == nil && len(matKeys) > 0 {
-		m.deleteMemoryLeases(root, matKeys...)
-	}
-	unlockLeases()
 	if txErr != nil {
 		return durabletool.ToolExecution{}, txErr
 	}

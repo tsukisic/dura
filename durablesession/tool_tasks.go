@@ -333,7 +333,14 @@ func (s *Session) enterExecute(ctx context.Context, task *durable.TaskContext, p
 		if prep.snapshot.Phase == toolParkedPhase {
 			point.Wake = prep.snapshot.Wake
 		}
+		var leaseConflict error
 		if err := task.Commit(ctx, func(tx *durable.Tx) error {
+			if !s.isChild() && intent.CanonicalPath != "" {
+				if err := tx.CheckWriteLeaseConflict(s.conversationID(), intent.CanonicalPath); err != nil {
+					leaseConflict = err
+					return err
+				}
+			}
 			if err := tx.RecordIntent(toolExecutePhase, point); err != nil {
 				return err
 			}
@@ -343,6 +350,9 @@ func (s *Session) enterExecute(ctx context.Context, task *durable.TaskContext, p
 			return s.startToolProgressTx(tx, intent.TaskID, input.RequestID, input.Index)
 		}); err != nil {
 			cleanupPreImage(context.WithoutCancel(ctx), recovery, intent.SnapshotRef)
+			if leaseConflict != nil {
+				return s.failToolTask(ctx, task, input, leaseConflict.Error())
+			}
 			return err
 		}
 	}

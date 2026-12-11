@@ -552,6 +552,59 @@ func (f *subagentOnlySessionFactory) BuildToolCatalog(_ context.Context, params 
 	return tm.Tools(), nil, nil
 }
 
+func (f *subagentOnlySessionFactory) BuildToolCandidate(ctx context.Context, name string, params daemon.SessionOpenParams, childConvIDs []string, raw durable.RawInspection) (daemon.ToolCandidate, func() error, error) {
+	var closers []func() error
+	closeAll := func() error {
+		var errs []error
+		for i := len(closers) - 1; i >= 0; i-- {
+			errs = append(errs, closers[i]())
+		}
+		return errors.Join(errs...)
+	}
+	cfg := orchestrate.TreeConfig{
+		Provider:   f.prov,
+		Model:      params.Model,
+		WorkDir:    params.CWD,
+		ParentMode: "host",
+		MaxDepth:   1,
+	}
+	if len(childConvIDs) > 0 {
+		tmpDir, err := os.MkdirTemp("", "e2e-fp-journal-*")
+		if err != nil {
+			return daemon.ToolCandidate{}, nil, err
+		}
+		closers = append(closers, func() error { return os.RemoveAll(tmpDir) })
+		cfg.StateDir = tmpDir
+	}
+	tm := orchestrate.NewTreeManager(cfg)
+	cand := daemon.ToolCandidate{Name: name, Tools: tm.Tools()}
+	if len(childConvIDs) == 0 {
+		return cand, nil, nil
+	}
+	state, _, err := orchestrate.DecodeTreeStateFromDocuments(raw.Documents)
+	if err != nil {
+		_ = closeAll()
+		return daemon.ToolCandidate{}, nil, err
+	}
+	cand.ChildTools = make(map[string][]agent.Tool, len(childConvIDs))
+	for _, cid := range childConvIDs {
+		rec, ok := state.Agents[cid]
+		if !ok {
+			continue
+		}
+		ct, closer, err := tm.BuildChildToolCatalog(ctx, rec)
+		if err != nil {
+			_ = closeAll()
+			return daemon.ToolCandidate{}, nil, err
+		}
+		if closer != nil {
+			closers = append(closers, closer)
+		}
+		cand.ChildTools[cid] = ct
+	}
+	return cand, closeAll, nil
+}
+
 func (f *subagentOnlySessionFactory) OpenSession(ctx context.Context, params daemon.SessionOpenParams) (daemon.ManagedSession, error) {
 	tm := orchestrate.NewTreeManager(orchestrate.TreeConfig{
 		Provider:   f.prov,

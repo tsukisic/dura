@@ -303,7 +303,7 @@ type guardedSubagentFileTool struct {
 
 func wrapSubagentJournalTools(tools []agent.Tool, backend *confinedSubagentBackend, journal *filejournal.Journal) []agent.Tool {
 	if journal != nil && backend != nil {
-		journal.SetTargetValidator(backend.validateAbsolutePath)
+		journal = journal.Scoped(backend.Root(), backend.validateAbsolutePath)
 	}
 	wrapped := filejournal.Wrap(tools, journal)
 	out := make([]agent.Tool, len(wrapped))
@@ -382,6 +382,21 @@ func (t guardedSubagentFileTool) DurableToolVersion() string {
 
 func (t guardedSubagentFileTool) Execute(ctx context.Context, args json.RawMessage, update func(string)) ([]agent.Block, error) {
 	return t.inner.Execute(ctx, args, update)
+}
+
+func appendToolVersion(inner agent.Tool, suffix string) string {
+	if v, ok := inner.(interface{ DurableToolVersion() string }); ok {
+		return v.DurableToolVersion() + suffix
+	}
+	return "1" + suffix
+}
+
+func decodeToolPathArg(raw json.RawMessage) (string, error) {
+	var args struct {
+		Path string `json:"path"`
+	}
+	err := json.Unmarshal(raw, &args)
+	return args.Path, err
 }
 
 func validateChildWorkDir(parentWorkDir, requested string) (string, error) {

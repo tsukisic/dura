@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -43,7 +42,8 @@ type TreeConfig struct {
 	ExtraChildTools          []agent.Tool
 	Trace                    *trace.Recorder
 	Hooks                    durablesession.HookMiddleware
-	StateDir                 string // fallback journal dir when root session is in-memory
+	Journal                  *filejournal.Journal // shared root journal for writable subagents
+	StateDir                 string               // fallback root journal dir when Journal is nil and session is in-memory
 	SandboxRunnerFactory     func(policy codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error)
 	EnableSandboxedSubagents bool
 	EnableV3Roles            bool // enables SchemaVersion 3 ("explorer" / "worker")
@@ -85,17 +85,11 @@ type TreeManager struct {
 	cfg              TreeConfig
 	rootSession      *durablesession.Session
 	sessionDetachers map[*durablesession.Session]func()
-	tempStateDirs    map[*durablesession.Session]string
-
-	leaseMu         sync.Mutex
-	sessionLeaseMus map[*durablesession.Session]*sync.Mutex
-	memoryLeases    map[*durablesession.Session]map[string]WriteLease
+	sharedJournal    *filejournal.Journal
 
 	notifiedMu    sync.Mutex
 	notifiedStops map[string]bool
 	settledMeta   map[string]settledChildMeta
-
-	testAfterLeaseTxCallback func()
 }
 
 type settledChildMeta struct {
@@ -135,9 +129,6 @@ func NewTreeManager(cfg TreeConfig) *TreeManager {
 	return &TreeManager{
 		cfg:              cfg,
 		sessionDetachers: make(map[*durablesession.Session]func()),
-		tempStateDirs:    make(map[*durablesession.Session]string),
-		sessionLeaseMus:  make(map[*durablesession.Session]*sync.Mutex),
-		memoryLeases:     make(map[*durablesession.Session]map[string]WriteLease),
 		notifiedStops:    make(map[string]bool),
 		settledMeta:      make(map[string]settledChildMeta),
 	}
@@ -165,17 +156,12 @@ func (m *TreeManager) AttachSession(s *durablesession.Session) error {
 	if m.sessionDetachers == nil {
 		m.sessionDetachers = make(map[*durablesession.Session]func())
 	}
-	if m.tempStateDirs == nil {
-		m.tempStateDirs = make(map[*durablesession.Session]string)
-	}
 	if prevDetach, exists := m.sessionDetachers[root]; exists && prevDetach != nil {
 		prevDetach()
 	}
 	m.rootSession = root
 	detach := root.RegisterHooks(durablesession.SubagentHooks{
 		OnClose: func() {
-			m.clearMemoryLeasesForSession(root)
-			m.cleanupTempStateDir(root)
 			m.mu.Lock()
 			if fn := m.sessionDetachers[root]; fn != nil {
 				delete(m.sessionDetachers, root)
@@ -183,13 +169,14 @@ func (m *TreeManager) AttachSession(s *durablesession.Session) error {
 			}
 			if m.rootSession == root {
 				m.rootSession = nil
+				m.sharedJournal = nil
 			}
 			m.mu.Unlock()
 		},
 	})
 	m.sessionDetachers[root] = detach
 	m.mu.Unlock()
-	return m.reconcileRootLeases(context.Background(), root)
+	return nil
 }
 
 // UpdateConfig dynamically updates provider, model, parent mode, workDir, and MCP tools.
@@ -247,6 +234,16 @@ func (m *TreeManager) SetTrace(rec *trace.Recorder) {
 	}
 }
 
+// SetJournal updates the shared root FileJournal used by writable subagents.
+func (m *TreeManager) SetJournal(j *filejournal.Journal) {
+	m.mu.Lock()
+	m.cfg.Journal = j
+	if j != nil {
+		m.sharedJournal = nil
+	}
+	m.mu.Unlock()
+}
+
 // SetHooks updates the hook middleware inherited by writable subagents (PreToolUse policy)
 // and used for SubagentStop notifications.
 func (m *TreeManager) SetHooks(hooks durablesession.HookMiddleware) {
@@ -298,55 +295,46 @@ func (m *TreeManager) sessionForScope(scope callerScope) *durablesession.Session
 	return m.session()
 }
 
-func (m *TreeManager) subagentJournalDir(root *durablesession.Session, agentID string) (string, error) {
-	var rootPath string
-	if root != nil {
-		rootPath = root.Path()
+func (m *TreeManager) rootJournal(root *durablesession.Session, cfg TreeConfig) (*filejournal.Journal, error) {
+	if cfg.Journal != nil {
+		return cfg.Journal, nil
 	}
-	if strings.TrimSpace(rootPath) != "" {
-		abs, err := filepath.Abs(rootPath)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.cfg.Journal != nil {
+		return m.cfg.Journal, nil
+	}
+	if m.sharedJournal != nil {
+		return m.sharedJournal, nil
+	}
+	var journalDir string
+	if root != nil && strings.TrimSpace(root.Path()) != "" {
+		abs, err := filepath.Abs(root.Path())
 		if err != nil {
-			return "", err
+			return nil, err
 		}
-		dir := filepath.Dir(abs)
 		base := filepath.Base(abs)
 		stem := strings.TrimSuffix(base, filepath.Ext(base))
-		return filepath.Join(dir, stem+".subagents", agentID+".journal"), nil
-	}
-	m.mu.Lock()
-	stateDir := m.cfg.StateDir
-	if stateDir == "" {
-		if m.tempStateDirs == nil {
-			m.tempStateDirs = make(map[*durablesession.Session]string)
+		journalDir = filepath.Join(filepath.Dir(abs), stem+".journal")
+	} else if strings.TrimSpace(cfg.StateDir) != "" {
+		abs, err := filepath.Abs(cfg.StateDir)
+		if err != nil {
+			return nil, err
 		}
-		dir := m.tempStateDirs[root]
-		if dir == "" {
-			var err error
-			dir, err = os.MkdirTemp("", "dura-subagents-*")
-			if err != nil {
-				m.mu.Unlock()
-				return "", err
-			}
-			m.tempStateDirs[root] = dir
-		}
-		stateDir = dir
+		journalDir = abs
+	} else {
+		return nil, errors.New("orchestrate: writable subagent requires shared root journal or persisted session")
 	}
-	m.mu.Unlock()
-	abs, err := filepath.Abs(stateDir)
+	workDir := strings.TrimSpace(cfg.WorkDir)
+	if workDir == "" && root != nil {
+		workDir = strings.TrimSpace(root.CWD())
+	}
+	j, err := filejournal.Open(workDir, journalDir)
 	if err != nil {
-		return "", err
+		return nil, fmt.Errorf("orchestrate: open shared root file journal: %w", err)
 	}
-	return filepath.Join(abs, "session.subagents", agentID+".journal"), nil
-}
-
-func (m *TreeManager) cleanupTempStateDir(root *durablesession.Session) {
-	m.mu.Lock()
-	dir := m.tempStateDirs[root]
-	delete(m.tempStateDirs, root)
-	m.mu.Unlock()
-	if dir != "" {
-		_ = os.RemoveAll(dir)
-	}
+	m.sharedJournal = j
+	return j, nil
 }
 
 // Tools returns the 5 durable tree subagent tools bound to the root session (depth 0).
@@ -510,7 +498,9 @@ func (m *TreeManager) onChildSettleTx(tx *durable.Tx, sub durable.TurnSubmission
 	}
 	rec.UpdatedAt = now
 	state.Agents[rec.ID] = rec
-	delete(state.WriteLeases, rec.ID)
+	if err := tx.DeleteWriteLeasesByConversation(rec.ID); err != nil {
+		return err
+	}
 
 	if err := writeTreeStateTx(tx, state); err != nil {
 		return err
@@ -673,6 +663,12 @@ func filterChildBuiltinNames(desired []string, cfg TreeConfig) []string {
 	return out
 }
 
+// BuildChildToolCatalog constructs the live tool catalog for rec using the same
+// builder as resolveChild, without requiring an attached live session.
+func (m *TreeManager) BuildChildToolCatalog(ctx context.Context, rec SubagentRecord) ([]agent.Tool, func() error, error) {
+	return m.buildChildToolsWithCloser(ctx, nil, rec, m.config())
+}
+
 func (m *TreeManager) buildChildToolsWithCloser(ctx context.Context, root *durablesession.Session, rec SubagentRecord, cfg TreeConfig) ([]agent.Tool, func() error, error) {
 	var (
 		tools  []agent.Tool
@@ -715,13 +711,9 @@ func (m *TreeManager) buildChildToolsWithCloser(ctx context.Context, root *durab
 			if err != nil {
 				return nil, nil, err
 			}
-			journalDir, err := m.subagentJournalDir(root, rec.ID)
+			j, err := m.rootJournal(root, cfg)
 			if err != nil {
 				return nil, nil, err
-			}
-			j, err := filejournal.Open(rec.WorkDir, journalDir)
-			if err != nil {
-				return nil, nil, fmt.Errorf("orchestrate: open subagent file journal: %w", err)
 			}
 			tools = append(tools, wrapSubagentJournalTools(built, backend, j)...)
 		}
@@ -729,11 +721,11 @@ func (m *TreeManager) buildChildToolsWithCloser(ctx context.Context, root *durab
 		if err := checkSubagentModeAllowedWithConfig(callerCheckMode, cfg, rec.Mode, true, true); err != nil {
 			return nil, nil, err
 		}
-		journalDir, err := m.subagentJournalDir(root, rec.ID)
+		j, err := m.rootJournal(root, cfg)
 		if err != nil {
 			return nil, nil, err
 		}
-		policy := buildSubagentSandboxPolicy(root, rec, journalDir)
+		policy := buildSubagentSandboxPolicy(root, rec, j.StateDir())
 		policy.AllowNetwork = cfg.ParentNetworkAccess
 		policy.ReadableRoots = slices.Clone(cfg.ParentReadableRoots)
 		sbxBackend := effectiveParentSandboxBackend(cfg)
@@ -775,11 +767,6 @@ func (m *TreeManager) buildChildToolsWithCloser(ctx context.Context, root *durab
 				_ = backend.Close()
 				return nil, nil, err
 			}
-			j, err := filejournal.Open(rec.WorkDir, journalDir)
-			if err != nil {
-				_ = backend.Close()
-				return nil, nil, fmt.Errorf("orchestrate: open subagent file journal: %w", err)
-			}
 			tools = append(tools, wrapSubagentJournalTools(built, backend, j)...)
 		}
 		closer = backend.Close
@@ -787,7 +774,7 @@ func (m *TreeManager) buildChildToolsWithCloser(ctx context.Context, root *durab
 		if err := checkSubagentModeAllowedWithConfig(callerCheckMode, cfg, rec.Mode, true, true); err != nil {
 			return nil, nil, err
 		}
-		journalDir, err := m.subagentJournalDir(root, rec.ID)
+		j, err := m.rootJournal(root, cfg)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -800,7 +787,7 @@ func (m *TreeManager) buildChildToolsWithCloser(ctx context.Context, root *durab
 		switch parentSbxMode {
 		case "workspace-write":
 			policy := codingtools.WorkspaceWriteSandboxPolicy(rec.WorkDir, cfg.ParentNetworkAccess, cfg.ParentReadableRoots)
-			appendSubagentProtectedPaths(&policy, root, journalDir)
+			appendSubagentProtectedPaths(&policy, root, j.StateDir())
 			sbxBackend := effectiveParentSandboxBackend(cfg)
 			if sbxBackend == "docker" {
 				policy.DockerImageRef = strings.TrimSpace(cfg.ParentSandboxImage)
@@ -834,11 +821,6 @@ func (m *TreeManager) buildChildToolsWithCloser(ctx context.Context, root *durab
 					_ = backend.Close()
 					return nil, nil, err
 				}
-				j, err := filejournal.Open(rec.WorkDir, journalDir)
-				if err != nil {
-					_ = backend.Close()
-					return nil, nil, fmt.Errorf("orchestrate: open subagent file journal: %w", err)
-				}
 				tools = append(tools, wrapSubagentJournalTools(built, backend, j)...)
 			}
 			closer = backend.Close
@@ -860,10 +842,6 @@ func (m *TreeManager) buildChildToolsWithCloser(ctx context.Context, root *durab
 				built, err := codingtools.NewWithBackend(backend, nonBash)
 				if err != nil {
 					return nil, nil, err
-				}
-				j, err := filejournal.Open(rec.WorkDir, journalDir)
-				if err != nil {
-					return nil, nil, fmt.Errorf("orchestrate: open subagent file journal: %w", err)
 				}
 				tools = append(tools, wrapSubagentJournalTools(built, backend, j)...)
 			}
@@ -968,7 +946,6 @@ func (m *TreeManager) cancelSubtreeOnSession(ctx context.Context, root *durables
 			}
 			rec.UpdatedAt = now
 			state.Agents[id] = rec
-			delete(state.WriteLeases, id)
 		}
 		return writeTreeStateTx(tx, state)
 	}); err != nil {
@@ -1056,7 +1033,6 @@ func (m *TreeManager) cancelAllActiveForSession(ctx context.Context, root *durab
 			}
 			rec.UpdatedAt = now
 			state.Agents[id] = rec
-			delete(state.WriteLeases, id)
 			changed = true
 		}
 		if !changed {

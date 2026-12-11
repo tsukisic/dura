@@ -37,8 +37,18 @@ func ToolIntentFromContext(ctx context.Context) (durable.ToolIntent, bool) {
 // match the persisted tool fingerprints pinned in a recovered durable task.
 var ErrToolFingerprintMismatch = errors.New("durablesession: recovered tool fingerprint mismatch")
 
-// VerifyRecoveredToolFingerprints checks the bindings required by live work.
+// VerifyRecoveredToolFingerprints checks the bindings required by live work
+// for the root conversation.
 func VerifyRecoveredToolFingerprints(tasks []durable.Task, liveTools []agent.Tool, checkLatestWhenIdle bool) error {
+	return VerifyConversationToolFingerprints(tasks, durable.RootConversationID, liveTools, checkLatestWhenIdle)
+}
+
+// VerifyConversationToolFingerprints checks the tool bindings required by live
+// work for a single conversation ID within a shared durable database.
+func VerifyConversationToolFingerprints(tasks []durable.Task, convID string, liveTools []agent.Tool, checkLatestWhenIdle bool) error {
+	if convID == "" {
+		convID = durable.RootConversationID
+	}
 	bindings, _, err := bindCatalog(liveTools)
 	if err != nil {
 		return err
@@ -49,7 +59,11 @@ func VerifyRecoveredToolFingerprints(tasks []durable.Task, liveTools []agent.Too
 		if task.Kind != generationKind {
 			continue
 		}
-		if task.ConversationID != "" && task.ConversationID != durable.RootConversationID {
+		taskConv := task.ConversationID
+		if taskConv == "" {
+			taskConv = durable.RootConversationID
+		}
+		if taskConv != convID {
 			continue
 		}
 		if latest == nil || latest.ID < task.ID {
