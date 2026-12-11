@@ -284,9 +284,10 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 
 	activePol, pendingPol := decodeRunPolicies(run)
 	hasLiveTasks := len(raw.LiveTasks) > 0
+	hasPendingChildIntents := len(childConversationsNeedingFingerprint(raw)) > 0
 	hasPendingMode := hasPendingPolicySwitch(run)
 	requireFPCheck := false
-	if (hasLiveTasks || hasPendingMode) && !run.EphemeralMCPBound && raw.Exists && !raw.Uninitialized {
+	if (hasLiveTasks || hasPendingChildIntents || hasPendingMode) && !run.EphemeralMCPBound && raw.Exists && !raw.Uninitialized {
 		requireFPCheck = true
 		activeCand, activeCloser, err := d.buildToolCandidate(ctx, "active", SessionOpenParams{
 			SessionID:           run.SessionID,

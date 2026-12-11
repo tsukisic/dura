@@ -199,7 +199,10 @@ func childConversationsNeedingFingerprint(raw durable.RawInspection) []string {
 		}
 	}
 	for _, tool := range raw.Tools {
-		if (tool.Status == durable.ToolIntentStatus || tool.Status == durable.ToolInterrupted) &&
+		// Interrupted tools already carry a terminal receipt; their replay risk is
+		// handled by the ReplayUnsafe acknowledgement check, not by rebuilding a
+		// (possibly deleted) child workspace's tool catalog.
+		if tool.Status == durable.ToolIntentStatus &&
 			tool.ConversationID != "" && tool.ConversationID != durable.RootConversationID {
 			need[tool.ConversationID] = true
 		}
