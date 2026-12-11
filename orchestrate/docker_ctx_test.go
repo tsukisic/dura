@@ -37,6 +37,7 @@ func TestBuildChildToolsDockerSandboxContextCancellation(t *testing.T) {
 
 			mgr := NewTreeManager(TreeConfig{
 				WorkDir:              canonWork,
+				StateDir:             t.TempDir(),
 				ParentMode:           "workspace-write",
 				ParentSandboxMode:    "workspace-write",
 				ParentSandboxBackend: "docker",
@@ -45,11 +46,10 @@ func TestBuildChildToolsDockerSandboxContextCancellation(t *testing.T) {
 				SchemaVersion:        3,
 			})
 			rec := SubagentRecord{
-				ID:         "child-" + mode,
-				Depth:      1,
-				Mode:       mode,
-				WorkDir:    canonWork,
-				JournalDir: filepath.Join(t.TempDir(), "journal"),
+				ID:      "child-" + mode,
+				Depth:   1,
+				Mode:    mode,
+				WorkDir: canonWork,
 			}
 
 			cancelCtx, cancel := context.WithCancel(t.Context())

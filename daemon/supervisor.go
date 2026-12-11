@@ -2,13 +2,11 @@ package daemon
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -16,7 +14,6 @@ import (
 	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/durablesession"
 	"github.com/tsukisic/dura/internal/policy"
-	"github.com/tsukisic/dura/orchestrate"
 	"github.com/tsukisic/dura/provider"
 	"github.com/tsukisic/dura/sdk"
 )
@@ -847,92 +844,13 @@ func (d *Daemon) Approve(ctx context.Context, req ApproveRequest) (SupervisedRun
 	return updated, nil
 }
 
-type journalInspectOwner interface {
-	InspectRaw(ctx context.Context) (durable.RawInspection, error)
-	Close() error
-}
-
-func unfreezeRunJournals(ctx context.Context, run SupervisedRun, unfrozenDirs *[]string) error {
-	return unfreezeRunJournalsWithAcquire(ctx, run, unfrozenDirs, func(dbPath string) (journalInspectOwner, error) {
-		return durable.AcquireOwnership(dbPath)
-	})
-}
-
-func unfreezeRunJournalsWithAcquire(
-	ctx context.Context,
-	run SupervisedRun,
-	unfrozenDirs *[]string,
-	acquire func(string) (journalInspectOwner, error),
-) (retErr error) {
+func unfreezeRunJournals(_ context.Context, run SupervisedRun, unfrozenDirs *[]string) error {
 	if jDir := strings.TrimSpace(run.JournalDir); jDir != "" {
 		frozenPath := filepath.Join(jDir, "frozen")
 		if err := os.Remove(frozenPath); err == nil {
 			*unfrozenDirs = append(*unfrozenDirs, jDir)
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("remove frozen marker %s: %w", frozenPath, err)
-		}
-	}
-	// Also inspect subagent records in session_db so child_journal_frozen unfreezes
-	// the actual frozen child journal directory checked by NewChildPreOpenGuard.
-	if strings.TrimSpace(run.SessionDB) == "" {
-		if run.Reason == "child_journal_frozen" {
-			return fmt.Errorf("cannot unfreeze child journal for %q: session_db is empty", run.SessionID)
-		}
-		return nil
-	}
-	owner, lockErr := acquire(run.SessionDB)
-	if lockErr != nil {
-		if run.Reason == "child_journal_frozen" {
-			return fmt.Errorf("acquire session ownership to unfreeze child journal: %w", lockErr)
-		}
-		return nil
-	}
-	defer func() {
-		if closeErr := owner.Close(); closeErr != nil {
-			retErr = errors.Join(retErr, fmt.Errorf("release session ownership after unfreezing journals for %q: %w", run.SessionID, closeErr))
-		}
-	}()
-
-	raw, inspErr := owner.InspectRaw(ctx)
-	if inspErr != nil {
-		if run.Reason == "child_journal_frozen" {
-			return fmt.Errorf("inspect session db to unfreeze child journal: %w", inspErr)
-		}
-		return nil
-	}
-	subDoc, ok := raw.Document(orchestrate.SubagentsDocument.Key)
-	if !ok || len(subDoc.Value) == 0 {
-		if run.Reason == "child_journal_frozen" {
-			return fmt.Errorf("cannot locate frozen child journal for %q: subagents document missing", run.SessionID)
-		}
-		return nil
-	}
-	var tree orchestrate.SubagentTreeState
-	if err := json.Unmarshal(subDoc.Value, &tree); err != nil {
-		if run.Reason == "child_journal_frozen" {
-			return fmt.Errorf("decode subagents document to unfreeze child journal: %w", err)
-		}
-		return nil
-	}
-	ids := make([]string, 0, len(tree.Agents))
-	for id := range tree.Agents {
-		ids = append(ids, id)
-	}
-	slices.Sort(ids)
-	for _, id := range ids {
-		rec := tree.Agents[id]
-		if rec.Mode == "readonly" || rec.Mode == "explorer" {
-			continue
-		}
-		childJDir := strings.TrimSpace(rec.JournalDir)
-		if childJDir == "" {
-			continue
-		}
-		frozenPath := filepath.Join(childJDir, "frozen")
-		if err := os.Remove(frozenPath); err == nil {
-			*unfrozenDirs = append(*unfrozenDirs, childJDir)
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("remove child frozen marker %s: %w", frozenPath, err)
 		}
 	}
 	return nil

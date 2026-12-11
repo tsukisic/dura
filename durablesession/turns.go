@@ -802,8 +802,18 @@ type SessionSnapshot struct {
 // InspectSnapshot reads committed state, live progress, and tool statistics from a
 // durable session database without acquiring the exclusive .dura-owner.lock.
 func InspectSnapshot(ctx context.Context, path string) (SessionSnapshot, error) {
+	return InspectConversationSnapshot(ctx, path, durable.RootConversationID)
+}
+
+// InspectConversationSnapshot reads committed state, live progress, and tool
+// statistics for one conversation (root or subagent) in the session database
+// without acquiring the exclusive .dura-owner.lock.
+func InspectConversationSnapshot(ctx context.Context, path, convID string) (SessionSnapshot, error) {
+	if convID == "" {
+		convID = durable.RootConversationID
+	}
 	var snap SessionSnapshot
-	err := durable.ReadConversationSnapshot(ctx, path, durable.RootConversationID, func(view durable.ConversationSnapshot) error {
+	err := durable.ReadConversationSnapshot(ctx, path, convID, func(view durable.ConversationSnapshot) error {
 		if view.Meta.Uninitialized {
 			return nil
 		}

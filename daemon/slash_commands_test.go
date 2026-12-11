@@ -18,11 +18,9 @@ import (
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/codingtools"
 	"github.com/tsukisic/dura/daemon"
-	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/durablesession"
 	"github.com/tsukisic/dura/internal/policy"
 	"github.com/tsukisic/dura/memory"
-	"github.com/tsukisic/dura/orchestrate"
 )
 
 type slashACPClient struct {
@@ -1003,64 +1001,6 @@ func TestACPSlashCommandsDaemonApproveGuardsAndChildJournalUnfreeze(t *testing.T
 		t.Fatalf("rejected approve mutated non-needs_attention run: %+v", stillCompleted)
 	}
 
-	// 2. child_journal_frozen must unfreeze the child subagent's journal directory (not only parent).
-	parentDB := filepath.Join(workDir, "parent-child-frozen.sqlite")
-	parentJDir := filepath.Join(workDir, "parent-j")
-	childJDir := filepath.Join(workDir, "child-j")
-	for _, dir := range []string{parentJDir, childJDir} {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	childFrozen := filepath.Join(childJDir, "frozen")
-	if err := os.WriteFile(childFrozen, []byte("child checksum mismatch"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	// Write a real durable session DB containing dura.subagents pointing to childJDir.
-	rt, err := durable.Open(parentDB)
-	if err != nil {
-		t.Fatalf("durable.Open: %v", err)
-	}
-	treeState := orchestrate.SubagentTreeState{
-		Agents: map[string]orchestrate.SubagentRecord{
-			"child-1": {
-				ID:         "child-1",
-				Mode:       "workspace-write",
-				DBPath:     filepath.Join(workDir, "child-1.sqlite"),
-				JournalDir: childJDir,
-			},
-		},
-	}
-	if err := rt.Transaction(ctx, func(tx *durable.Tx) error {
-		return tx.PutDocument(orchestrate.SubagentsDocument, treeState)
-	}); err != nil {
-		_ = rt.Close()
-		t.Fatalf("PutDocument(SubagentsDocument): %v", err)
-	}
-	_ = rt.Close()
-
-	if err := d.Store().UpsertSupervisedRun(ctx, daemon.SupervisedRun{
-		SessionID:  "sess-child-frozen",
-		SessionDB:  parentDB,
-		JournalDir: parentJDir,
-		CWD:        workDir,
-		Source:     "acp",
-		State:      daemon.RunStateActive,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := d.Store().TransitionNeedsAttention(ctx, "sess-child-frozen", "child_journal_frozen", "child checksum mismatch"); err != nil {
-		t.Fatal(err)
-	}
-
-	apResp, apText, _ := c.promptText(sessionID, "/daemon approve sess-child-frozen resume")
-	if apResp["error"] != nil || !strings.Contains(apText, "action=unfreeze") {
-		t.Fatalf("/daemon approve child_journal_frozen resume failed: resp=%v text=%q", apResp, apText)
-	}
-	if _, statErr := os.Stat(childFrozen); !os.IsNotExist(statErr) {
-		t.Fatalf("expected child frozen marker %s removed, statErr=%v", childFrozen, statErr)
-	}
 }
 
 func TestACPSlashCommandsBtwCancelDuringPeerTurnAndRecallFallbackCap(t *testing.T) {

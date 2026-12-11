@@ -238,11 +238,12 @@ func (s *Session) flushLiveSnapshot(ctx context.Context, snapEpoch uint64, snap 
 		rev     int64
 		commit  durable.CommitSeq
 	)
+	convID := s.conversationID()
 	err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
 		// Reading liveDocument first forces any earlier conflicting commitJob
 		// in the same commitGroup to publish and run its AfterCommit epoch bump
 		// before we evaluate snapEpoch.
-		if _, err := tx.Document(liveDocument); err != nil && !errors.Is(err, durable.ErrNotFound) {
+		if _, err := tx.ConversationDocument(convID, liveDocument); err != nil && !errors.Is(err, durable.ErrNotFound) {
 			return err
 		}
 		s.live.mu.Lock()
@@ -251,10 +252,10 @@ func (s *Session) flushLiveSnapshot(ctx context.Context, snapEpoch uint64, snap 
 		if stale {
 			return nil
 		}
-		if err := tx.PutDocument(liveDocument, snap); err != nil {
+		if err := tx.PutConversationDocument(convID, liveDocument, snap); err != nil {
 			return err
 		}
-		updated, err := tx.Document(liveDocument)
+		updated, err := tx.ConversationDocument(convID, liveDocument)
 		if err != nil {
 			return err
 		}
@@ -320,6 +321,20 @@ func (s *Session) stopLiveProgress() error {
 		cancel()
 	}
 	return flushErr
+}
+
+func (s *Session) stopLiveProgressNoFlush() {
+	s.live.mu.Lock()
+	s.live.closed = true
+	if s.live.timer != nil {
+		s.live.timer.Stop()
+		s.live.timer = nil
+	}
+	cancel := s.live.cancel
+	s.live.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 func (s *Session) flushLiveProgress() {
@@ -438,7 +453,8 @@ func (s *Session) editProgressTx(tx *durable.Tx, edit func(*Progress) bool) erro
 }
 
 func (s *Session) editProgressSlotTx(tx *durable.Tx, touchedRequestID string, touchedIndex int, edit func(*Progress) bool) error {
-	doc, err := tx.Document(liveDocument)
+	convID := s.conversationID()
+	doc, err := tx.ConversationDocument(convID, liveDocument)
 	var progress Progress
 	switch {
 	case errors.Is(err, durable.ErrNotFound):
@@ -452,10 +468,10 @@ func (s *Session) editProgressSlotTx(tx *durable.Tx, touchedRequestID string, to
 		}
 	}
 	if edit(&progress) {
-		if err := tx.PutDocument(liveDocument, progress); err != nil {
+		if err := tx.PutConversationDocument(convID, liveDocument, progress); err != nil {
 			return err
 		}
-		updated, err := tx.Document(liveDocument)
+		updated, err := tx.ConversationDocument(convID, liveDocument)
 		if err != nil {
 			return err
 		}

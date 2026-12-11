@@ -258,8 +258,8 @@ func TestP0_2_DowngradeToReadOnlyBlocksSendSubagentToHostChild(t *testing.T) {
 	}
 
 	// Also verify buildChildTools refuses host tools when downgraded to readonly.
-	if _, err := mgr.buildChildTools(t.Context(), s.SubagentHost(), SubagentRecord{
-		ID: "worker-w", Mode: "host", WorkDir: workDir, JournalDir: filepath.Join(t.TempDir(), "j"),
+	if _, err := mgr.buildChildTools(t.Context(), s, SubagentRecord{
+		ID: "worker-w", Mode: "host", WorkDir: workDir,
 	}, mgr.config()); err == nil {
 		t.Fatal("buildChildTools must refuse host tools when parent is downgraded to readonly")
 	}
@@ -445,9 +445,12 @@ func TestP1_Tree_2_SessionSwitchIsolatesHostBindings(t *testing.T) {
 	releaseDriver := make(chan struct{})
 
 	var rootStep atomic.Int32
+	var pauseOnce sync.Once
 	prov := rfMockProvider{fn: func(ctx context.Context, _ agent.Request) (agent.Reply, error) {
 		id := agent.IdentityFromContext(ctx)
 		if id.AgentID == "sub-a" {
+			pauseOnce.Do(func() { close(driverPaused) })
+			<-releaseDriver
 			return agent.Reply{StopReason: "stop", Content: []agent.Block{{Type: "text", Text: "done-in-A"}}}, nil
 		}
 		if rootStep.Add(1) == 1 {
@@ -470,12 +473,6 @@ func TestP1_Tree_2_SessionSwitchIsolatesHostBindings(t *testing.T) {
 		WorkDir:    workDir,
 		ParentMode: "readonly",
 		MaxDepth:   1,
-		TestHook: func(event, agentID string, _ int) {
-			if event == "driver_after_child_turn" && agentID == "sub-a" {
-				close(driverPaused)
-				<-releaseDriver
-			}
-		},
 	})
 
 	sA, err := durablesession.OpenWithOptions(ctx, dbA, sdk.Config{
@@ -597,40 +594,18 @@ func TestP1_Tree_4_ReservedRootNamespaceRejected(t *testing.T) {
 }
 
 // TestP1_Tree_5_DriverUnrecoverableFailureCleansRunningAndLease verifies P1-Tree-5:
-// When a host driver fails unrecoverably (e.g. child DB open failure or child parks on
-// non-nested external signal without nested waiters), root DB atomically clears Running=false,
-// sets LastStatus="failed", releases WriteLease, and fails the driver task.
+// When a host child turn fails unrecoverably, root DB atomically clears Running=false,
+// sets LastStatus="failed", and releases WriteLease.
 func TestP1_Tree_5_DriverUnrecoverableFailureCleansRunningAndLease(t *testing.T) {
 	ctx := context.Background()
 	workDir := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "fail-clean.sqlite")
 
-	// External durable tool that parks on an external signal (NOT a nested subagent waiter).
-	externalParkTool := durabletool.ToolRegistration{
-		Definition: agent.ToolSpec{
-			Name:       "ext_park",
-			Parameters: json.RawMessage(`{"type":"object","properties":{}}`),
-		},
-		Replay:  durable.ReplaySafe,
-		Version: "1/ext_park",
-		Run: func(_ context.Context, _ durabletool.ToolInvocation) (durabletool.ToolExecution, error) {
-			return durabletool.ToolExecution{
-				Park: &durabletool.ToolPark{
-					Checkpoint: json.RawMessage(`{}`),
-					Signals:    []string{"external-only"},
-				},
-			}, nil
-		},
-	}
-
 	var rootStep atomic.Int32
 	prov := rfMockProvider{fn: func(ctx context.Context, _ agent.Request) (agent.Reply, error) {
 		id := agent.IdentityFromContext(ctx)
 		if id.AgentID == "bad-park" {
-			return agent.Reply{
-				StopReason: "tool_use",
-				Content:    []agent.Block{{Type: "tool_call", ID: "c-ext", Name: "ext_park", Arguments: json.RawMessage(`{}`)}},
-			}, nil
+			return agent.Reply{}, errors.New("child provider fatal error")
 		}
 		if rootStep.Add(1) == 1 {
 			return agent.Reply{
@@ -639,7 +614,7 @@ func TestP1_Tree_5_DriverUnrecoverableFailureCleansRunningAndLease(t *testing.T)
 					Type:      "tool_call",
 					ID:        "sp-bad",
 					Name:      "spawn_subagent",
-					Arguments: json.RawMessage(`{"id":"bad-park","mode":"host","prompt":"park externally","wait":true}`),
+					Arguments: json.RawMessage(`{"id":"bad-park","mode":"host","prompt":"fail","wait":true}`),
 				}},
 			}, nil
 		}
@@ -647,12 +622,11 @@ func TestP1_Tree_5_DriverUnrecoverableFailureCleansRunningAndLease(t *testing.T)
 	}}
 
 	mgr := NewTreeManager(TreeConfig{
-		Provider:        prov,
-		Model:           "m",
-		WorkDir:         workDir,
-		ParentMode:      "host",
-		MaxDepth:        1,
-		ExtraChildTools: []agent.Tool{externalParkTool},
+		Provider:   prov,
+		Model:      "m",
+		WorkDir:    workDir,
+		ParentMode: "host",
+		MaxDepth:   1,
 	})
 	s, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
 		Provider: prov, Model: "m", CWD: workDir, Tools: mgr.Tools(),

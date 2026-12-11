@@ -221,7 +221,11 @@ func TestE2E1SubprocessHelper(t *testing.T) {
 		})
 
 	case "window1_subagent":
-		prov := &scriptedProvider{handler: func(call int, req agent.Request) (agent.Reply, error) {
+		prov := &ctxScriptedProvider{fn: func(callCtx context.Context, req agent.Request) (agent.Reply, error) {
+			if agent.IdentityFromContext(callCtx).AgentID == "worker-1" {
+				fmt.Println("READY_FOR_SIGKILL")
+				select {}
+			}
 			return agent.Reply{
 				Content: []agent.Block{{
 					Type:      "tool_call",
@@ -238,12 +242,6 @@ func TestE2E1SubprocessHelper(t *testing.T) {
 			WorkDir:    workDir,
 			ParentMode: "host",
 			MaxDepth:   1,
-			TestHook: func(event, agentID string, turn int) {
-				if event == "driver_before_child_open" {
-					fmt.Println("READY_FOR_SIGKILL")
-					select {} // block before child DB is created!
-				}
-			},
 		})
 		s, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
 			CWD:      workDir,
@@ -491,9 +489,13 @@ func TestE2E1_SIGKILLWindow1FirstSubagentDispatch(t *testing.T) {
 		return ok && r.State == daemon.RunStateCompleted
 	})
 
-	// Child DB must now exist and root must have zero needs_attention incidents.
-	if _, statErr := os.Stat(childDB); statErr != nil {
-		t.Fatalf("expected child DB created on recovery, got %v", statErr)
+	// Same-DB subagents never create a child SQLite DB; verify worker-1 completed in root DB.
+	if _, statErr := os.Stat(childDB); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected no separate child SQLite DB, statErr=%v", statErr)
+	}
+	insp, inspErr := orchestrate.InspectTree(ctx, dbPath, "worker-1")
+	if inspErr != nil || len(insp) != 1 || insp[0].LastStatus != "completed" || insp[0].Running {
+		t.Fatalf("expected worker-1 completed in root DB, got %+v err=%v", insp, inspErr)
 	}
 	run, ok, err := d.Store().GetSupervisedRun(ctx, "s-window1")
 	if err != nil || !ok || run.IncidentSeq != 0 {
@@ -541,24 +543,22 @@ type subagentOnlySessionFactory struct {
 
 func (f *subagentOnlySessionFactory) BuildToolCatalog(_ context.Context, params daemon.SessionOpenParams) ([]agent.Tool, func() error, error) {
 	tm := orchestrate.NewTreeManager(orchestrate.TreeConfig{
-		Provider:          f.prov,
-		Model:             params.Model,
-		WorkDir:           params.CWD,
-		ParentMode:        "host",
-		MaxDepth:          1,
-		ChildPreOpenGuard: daemon.NewChildPreOpenGuard(params.AcknowledgedIntents),
+		Provider:   f.prov,
+		Model:      params.Model,
+		WorkDir:    params.CWD,
+		ParentMode: "host",
+		MaxDepth:   1,
 	})
 	return tm.Tools(), nil, nil
 }
 
 func (f *subagentOnlySessionFactory) OpenSession(ctx context.Context, params daemon.SessionOpenParams) (daemon.ManagedSession, error) {
 	tm := orchestrate.NewTreeManager(orchestrate.TreeConfig{
-		Provider:          f.prov,
-		Model:             params.Model,
-		WorkDir:           params.CWD,
-		ParentMode:        "host",
-		MaxDepth:          1,
-		ChildPreOpenGuard: daemon.NewChildPreOpenGuard(params.AcknowledgedIntents),
+		Provider:   f.prov,
+		Model:      params.Model,
+		WorkDir:    params.CWD,
+		ParentMode: "host",
+		MaxDepth:   1,
 	})
 	cfg := sdk.Config{
 		CWD:      params.CWD,

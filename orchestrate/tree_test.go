@@ -317,6 +317,9 @@ func TestMaxDepth2MaxConcurrency1NestedWaitAndSignalRecovery(t *testing.T) {
 		switch id.AgentID {
 		case "grand":
 			grandCalls.Add(1)
+			closeOnce.Do(func() {
+				close(grandCompletedBeforeInterrupt)
+			})
 			return stopTextReply("GRAND-RESULT-777"), nil
 		case "child":
 			if childSteps.Add(1) == 1 {
@@ -353,13 +356,6 @@ func TestMaxDepth2MaxConcurrency1NestedWaitAndSignalRecovery(t *testing.T) {
 		WorkDir:    workDir,
 		ParentMode: "readonly",
 		MaxDepth:   2,
-		TestHook: func(event, agentID string, turn int) {
-			if event == "driver_after_child_turn" && agentID == "grand" {
-				closeOnce.Do(func() {
-					close(grandCompletedBeforeInterrupt)
-				})
-			}
-		},
 	})
 	s1, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
 		Provider: prov,
@@ -601,14 +597,15 @@ func TestUnifiedWriteDirectoryLeasesAliasesAndFileJournalRecovery(t *testing.T) 
 	if err != nil {
 		t.Fatalf("spawn writerB: %v", err)
 	}
-	var resA, resB subagentOutcomeItem
-	_ = json.Unmarshal(execA.Result.StructuredOutput, &resA)
-	_ = json.Unmarshal(execB.Result.StructuredOutput, &resB)
-	if _, err := s.SubagentHost().WaitDriverTask(ctx, resA.TaskID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.SubagentHost().WaitDriverTask(ctx, resB.TaskID); err != nil {
-		t.Fatal(err)
+	_, _ = execA, execB
+	waitWriters := time.Now().Add(5 * time.Second)
+	for time.Now().Before(waitWriters) {
+		infoA, errA := mgr.Inspect(ctx, "writerA")
+		infoB, errB := mgr.Inspect(ctx, "writerB")
+		if errA == nil && errB == nil && len(infoA) == 1 && len(infoB) == 1 && !infoA[0].Running && !infoB[0].Running {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
 	}
 	if sawBashOnHostChild.Load() {
 		t.Fatal("host subagent must NOT receive bash tool")

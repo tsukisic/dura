@@ -196,7 +196,7 @@ func (s *Session) prepare(ctx context.Context, task *durable.TaskContext) error 
 
 	var aborted bool
 	err = task.Commit(ctx, func(tx *durable.Tx) error {
-		state, err := readState(tx)
+		state, err := s.readStateTx(tx)
 		if err != nil {
 			return err
 		}
@@ -213,7 +213,7 @@ func (s *Session) prepare(ctx context.Context, task *durable.TaskContext) error 
 			}
 			state.ActivePromptContext = request.PromptContext
 			state.PromptContextEntryID = request.PromptContextEntryID
-			if err := tx.PutDocument(stateDocument, state); err != nil {
+			if err := s.putStateTx(tx, state); err != nil {
 				return err
 			}
 		} else if request.PromptContext == "" && state.ActivePromptContext != "" {
@@ -270,6 +270,19 @@ func (s *Session) generate(ctx context.Context, task *durable.TaskContext) error
 		agent.EstimateInputTokens(modelRequest) >= s.autoCompaction.BackgroundThresholdTokens {
 		return s.startBackgroundCompaction(ctx, task, request)
 	}
+	var releaseSlot func()
+	if s.isChild() && s.slotAcquire != nil {
+		release, slotErr := s.slotAcquire(ctx)
+		if slotErr != nil {
+			return slotErr
+		}
+		releaseSlot = release
+		defer func() {
+			if releaseSlot != nil {
+				releaseSlot()
+			}
+		}()
+	}
 	request.InFlight = true
 	if err := task.Commit(ctx, func(tx *durable.Tx) error {
 		if err := tx.RecordIntent(phaseModel, request); err != nil {
@@ -284,7 +297,7 @@ func (s *Session) generate(ctx context.Context, task *durable.TaskContext) error
 			return
 		}
 		s.mu.Lock()
-		aborted := s.active.aborted
+		aborted := s.active != nil && s.active.aborted
 		s.mu.Unlock()
 		if aborted {
 			return
@@ -323,6 +336,10 @@ func (s *Session) generate(ctx context.Context, task *durable.TaskContext) error
 		s.emit(agent.Event{Type: agent.EventMessageDelta, Block: &block})
 		return ctx.Err()
 	})
+	if releaseSlot != nil {
+		releaseSlot()
+		releaseSlot = nil
+	}
 	request.InFlight = false
 	if err := ctx.Err(); err != nil {
 		return err
@@ -436,11 +453,11 @@ func (s *Session) completeModel(ctx context.Context, task *durable.TaskContext, 
 		}
 	}
 	if err := task.Commit(ctx, func(tx *durable.Tx) error {
-		state, err := readState(tx)
+		state, err := s.readStateTx(tx)
 		if err != nil {
 			return err
 		}
-		if err := appendEntry(tx, &state, &entry); err != nil {
+		if err := s.appendEntryTx(tx, &state, &entry); err != nil {
 			return err
 		}
 		turn.AssistantIndex = state.Count
@@ -469,14 +486,14 @@ func (s *Session) failModelWith(ctx context.Context, task *durable.TaskContext, 
 		failure.Message = reason.Error()
 	}
 	s.mu.Lock()
-	ended := s.active.modelAttemptEnded
+	ended := s.active != nil && s.active.modelAttemptEnded
 	s.mu.Unlock()
 	if !ended {
 		s.emit(agent.Event{Type: agent.EventTurnEnd, Error: reason.Error()})
 	}
 	status := "failed"
 	err := task.Commit(ctx, func(tx *durable.Tx) error {
-		state, err := readState(tx)
+		state, err := s.readStateTx(tx)
 		if err != nil {
 			return err
 		}
@@ -499,6 +516,9 @@ func (s *Session) failModelWith(ctx context.Context, task *durable.TaskContext, 
 func (s *Session) setModelAttemptEnded(ended bool) (wasEnded bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.active == nil {
+		return false
+	}
 	wasEnded = s.active.modelAttemptEnded
 	s.active.modelAttemptEnded = ended
 	return wasEnded
@@ -518,7 +538,10 @@ func (s *Session) advance(ctx context.Context, task *durable.TaskContext) error 
 	}
 	s.releasePin()
 	s.mu.Lock()
-	assistant := s.entries[turn.AssistantIndex-1]
+	var assistant transcript.Entry
+	if turn.AssistantIndex > 0 && turn.AssistantIndex <= len(s.entries) {
+		assistant = s.entries[turn.AssistantIndex-1]
+	}
 	s.mu.Unlock()
 	s.emit(agent.Event{
 		Type: agent.EventTurnEnd, EntryID: assistant.ID, Message: assistant.Message,
@@ -531,7 +554,7 @@ func (s *Session) advance(ctx context.Context, task *durable.TaskContext) error 
 	var finishedStatus string
 	var finishedErr string
 	err = task.Commit(ctx, func(tx *durable.Tx) error {
-		state, err := readState(tx)
+		state, err := s.readStateTx(tx)
 		if err != nil {
 			return err
 		}
@@ -540,8 +563,9 @@ func (s *Session) advance(ctx context.Context, task *durable.TaskContext) error 
 			finishedErr = context.Canceled.Error()
 			return s.finishTask(tx, &state, context.Canceled.Error())
 		}
+		state.TurnCount++
 		if turn.Handoff != nil {
-			entry, err := appendHandoff(tx, &state, *turn.Handoff, s.rt.Now())
+			entry, err := s.appendHandoff(tx, &state, *turn.Handoff, s.rt.Now())
 			if err != nil {
 				return err
 			}
@@ -555,23 +579,36 @@ func (s *Session) advance(ctx context.Context, task *durable.TaskContext) error 
 		}
 		steering, followUp := s.controls.QueueModes()
 		var inputs []agent.Message
+		continueLoop := false
 		switch {
 		case len(state.Steer) > 0:
 			inputs = takeQueuedMessages(&state.Steer, steering)
+			continueLoop = true
 		case len(turn.Calls) > 0 && !turn.Terminate:
-			return tx.Checkpoint(phasePrepare, true)
+			continueLoop = true
 		case len(state.FollowUp) > 0:
 			inputs = takeQueuedMessages(&state.FollowUp, followUp)
+			continueLoop = true
 		default:
 			finishedStatus = "completed"
 			return s.finishTask(tx, &state, "")
 		}
+		if continueLoop && s.maxTurns > 0 && state.TurnCount >= s.maxTurns {
+			finishedStatus = "failed"
+			finishedErr = fmt.Sprintf("orchestrate: subagent %s exceeded maxTurns (%d)", s.conversationID(), s.maxTurns)
+			return s.finishTask(tx, &state, finishedErr)
+		}
 		for _, input := range inputs {
 			entry := transcript.MessageEntry(input)
-			if err := appendEntry(tx, &state, &entry); err != nil {
+			if err := s.appendEntryTx(tx, &state, &entry); err != nil {
 				return err
 			}
 			entries = append(entries, entry)
+		}
+		if len(inputs) == 0 {
+			if err := s.putStateTx(tx, state); err != nil {
+				return err
+			}
 		}
 		return tx.Checkpoint(phasePrepare, true)
 	})

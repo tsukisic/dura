@@ -49,6 +49,9 @@ func VerifyRecoveredToolFingerprints(tasks []durable.Task, liveTools []agent.Too
 		if task.Kind != generationKind {
 			continue
 		}
+		if task.ConversationID != "" && task.ConversationID != durable.RootConversationID {
+			continue
+		}
 		if latest == nil || latest.ID < task.ID {
 			latest = &task
 		}
