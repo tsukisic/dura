@@ -79,34 +79,21 @@ func piFixture(t *testing.T, root string) string {
 	)
 }
 
-func claudeFixture(t *testing.T, root string) string {
-	t.Helper()
-	return writeSessionFile(t, root, "claude/-Users-me-repo/session-01a2ff.jsonl",
-		`{"type":"summary","sessionId":"01a2ff","summary":"x"}`,
-		`{"type":"user","sessionId":"01a2ff","cwd":"`+root+`/repo","timestamp":"2026-11-27T06:00:00Z","message":{"role":"user","content":"把超时改成 5 秒"}}`,
-		`{"type":"assistant","sessionId":"01a2ff","timestamp":"2026-11-27T06:00:05Z","message":{"role":"assistant","content":[{"type":"text","text":"先读文件"},{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"`+root+`/repo/set.go"}}]}}`,
-		`{"type":"user","sessionId":"01a2ff","timestamp":"2026-11-27T06:00:06Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":[{"type":"text","text":"Error: file does not exist"}]}]}}`,
-		`{"type":"assistant","sessionId":"01a2ff","timestamp":"2026-11-27T06:00:08Z","message":{"role":"assistant","content":[{"type":"text","text":"改成读取 config.go"}]}}`,
-	)
-}
-
 func fixtureRoots(root string) *SessionSourceRoots {
 	return &SessionSourceRoots{
 		Codex:               []string{filepath.Join(root, "codex")},
 		Antigravity:         []string{filepath.Join(root, "antigravity")},
 		AntigravityProvider: []string{filepath.Join(root, "t3provider")},
 		Pi:                  []string{filepath.Join(root, "pi")},
-		ClaudeCode:          []string{filepath.Join(root, "claude")},
 	}
 }
 
-func TestSessionReadersParseAllFourHarnesses(t *testing.T) {
+func TestSessionReadersParseJSONLClients(t *testing.T) {
 	engine, _, memRoot := sessionEngine(t)
 	root := t.TempDir()
 	codex := codexFixture(t, root)
 	antigravity := antigravityFixture(t, root, "0e9801a6-dda9-4156-a133-e779d86fd6f4")
 	pi := piFixture(t, root)
-	claude := claudeFixture(t, root)
 	// A T3 provider brain directory: the reader must find it through the
 	// provider root, which is how T3 Codex keeps T3 Gemini conversations.
 	t3 := writeSessionFile(t, root, "t3provider/abc123hash/antigravity-acp/brain/11111111-2222-3333-4444-555555555555/.system_generated/logs/transcript_full.jsonl",
@@ -192,20 +179,6 @@ func TestSessionReadersParseAllFourHarnesses(t *testing.T) {
 				t.Fatalf("pi error turn: %+v", transcript.Turns[1])
 			}
 		}},
-		{agent: "claude-code", path: claude, wantTurns: 3, check: func(t *testing.T, transcript SessionTranscript) {
-			if transcript.SessionID != "01a2ff" {
-				t.Fatalf("claude session id: %q", transcript.SessionID)
-			}
-			if transcript.Turns[0].Text != "把超时改成 5 秒" {
-				t.Fatalf("claude user text: %+v", transcript.Turns[0])
-			}
-			if transcript.Turns[1].ToolNames[0] != "Read" {
-				t.Fatalf("claude tool: %+v", transcript.Turns[1])
-			}
-			if !strings.Contains(transcript.Turns[1].ErrorSnippet, "does not exist") {
-				t.Fatalf("claude tool error: %+v", transcript.Turns[1])
-			}
-		}},
 		{agent: "antigravity", path: t3, wantTurns: 1, check: func(t *testing.T, transcript SessionTranscript) {
 			if transcript.SessionID != "11111111-2222-3333-4444-555555555555" {
 				t.Fatalf("t3 brain id: %q", transcript.SessionID)
@@ -237,7 +210,7 @@ func TestSessionReadersParseAllFourHarnesses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if report.Scanned != 5 {
+	if report.Scanned != 4 {
 		t.Fatalf("scan did not reach every fixture: %+v", report.Sessions)
 	}
 	if report.Events == 0 {
@@ -561,9 +534,10 @@ func TestSessionScopeMatchesExplicitMemory(t *testing.T) {
 	root := t.TempDir()
 	repo := filepath.Join(root, "repo")
 	writeGitRepo(t, repo, "git@github.com:owner/repo.git")
-	path := writeSessionFile(t, root, "claude/x/s.jsonl",
-		`{"type":"user","sessionId":"s","cwd":"`+repo+`","timestamp":"2026-11-27T00:00:00Z","message":{"role":"user","content":"一条真实需求"}}`)
-	transcript, err := readSession("claude-code", path, 0)
+	path := writeSessionFile(t, root, "pi/x/s.jsonl",
+		`{"type":"session","id":"s","cwd":"`+repo+`","timestamp":"2026-11-27T00:00:00Z"}`,
+		`{"type":"message","timestamp":"2026-11-27T00:00:01Z","message":{"role":"user","content":"一条真实需求"}}`)
+	transcript, err := readSession("pi", path, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -608,10 +582,9 @@ func TestSessionSourceRootsDefaults(t *testing.T) {
 		filepath.Join(home, ".codex", "sessions"),
 		filepath.Join(home, ".pi", "agent", "sessions"),
 		filepath.Join(home, ".dura", "sessions"),
-		filepath.Join(home, ".claude", "projects"),
 	} {
 		if !containsPath(roots.Codex, want) && !containsPath(roots.Pi, want) &&
-			!containsPath(roots.Dura, want) && !containsPath(roots.ClaudeCode, want) {
+			!containsPath(roots.Dura, want) {
 			t.Fatalf("missing source root %s in %+v", want, roots)
 		}
 	}

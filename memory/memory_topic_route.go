@@ -11,7 +11,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-	"unicode/utf8"
 )
 
 const (
@@ -145,8 +144,7 @@ func (e *MemoryEngine) RouteTopics(ctx context.Context, in TopicRouteInput) (Top
 			selected = append(selected, card)
 			hits = append(hits, TopicRouteHit{Slug: card.Slug, Title: card.Title, ReadKey: card.ReadKey, Score: result.Scores[card.Slug], Source: "jev"})
 		}
-		maxBytes, maxRunes := hookRouteBudget(in.Host)
-		admitted, hits, context := formatRoutedTopicsContext(selected, hits, maxBytes, maxRunes)
+		admitted, hits, context := formatRoutedTopicsContext(selected, hits, topicRouteInjectBytes)
 		result.Hits, result.AdditionalContext = hits, context
 		result.ShouldInject = len(admitted) != 0
 		for _, card := range admitted {
@@ -418,7 +416,7 @@ func formatTopicStateBlock(card MemoryTopicCard, limitBytes int) string {
 	return b.String()
 }
 
-func formatRoutedTopicsContext(cards []MemoryTopicCard, hits []TopicRouteHit, maxBytes, maxRunes int) ([]MemoryTopicCard, []TopicRouteHit, string) {
+func formatRoutedTopicsContext(cards []MemoryTopicCard, hits []TopicRouteHit, maxBytes int) ([]MemoryTopicCard, []TopicRouteHit, string) {
 	if len(cards) == 0 {
 		return nil, nil, ""
 	}
@@ -428,14 +426,9 @@ func formatRoutedTopicsContext(cards []MemoryTopicCard, hits []TopicRouteHit, ma
 	const header = "<dura-memory>\n以下是根据当前提问按需补注的相关主题档案（本会话内冻结，后续轮次不再重复注入）：\n"
 	const footer = "\n需要下钻某主题详档或原始来龙去脉时用 memory_recall（query 检索，target 读取全文）。\n</dura-memory>"
 	byteBudget := maxBytes - len(footer)
-	runeBudget := 0
-	if maxRunes > 0 {
-		runeBudget = maxRunes - utf8.RuneCountInString(footer)
-	}
 
 	var b strings.Builder
 	b.WriteString(header)
-	curRunes := utf8.RuneCountInString(header)
 	var admitted []MemoryTopicCard
 	var admittedHits []TopicRouteHit
 	for i, card := range cards {
@@ -447,15 +440,10 @@ func formatRoutedTopicsContext(cards []MemoryTopicCard, hits []TopicRouteHit, ma
 		hit := hits[i]
 		fmt.Fprintf(&sec, "\n### %s（%s · 主题路由 %.2f）\n\n%s\n", card.Title, card.ReadKey, hit.Score, body)
 		secText := sec.String()
-		secRunes := utf8.RuneCountInString(secText)
 		if b.Len()+len(secText) > byteBudget {
 			continue
 		}
-		if maxRunes > 0 && curRunes+secRunes > runeBudget {
-			continue
-		}
 		b.WriteString(secText)
-		curRunes += secRunes
 		admitted = append(admitted, card)
 		admittedHits = append(admittedHits, hit)
 	}

@@ -10,7 +10,6 @@ import (
 	"syscall"
 	"testing"
 	"time"
-	"unicode/utf8"
 )
 
 func TestParseTopicMapBulletHandlesNestedParensAndHealsCorruptedColons(t *testing.T) {
@@ -167,7 +166,7 @@ func TestSessionScanSkipsDelegatedSubagentSessions(t *testing.T) {
 	}
 }
 
-func TestClaudeSessionStartTrimsPrimaryTopicInsteadOfDroppingToZero(t *testing.T) {
+func TestSessionStartTrimsPrimaryTopicAtByteBudget(t *testing.T) {
 	summary := "# Memory Summary\n\n## User Profile\n" + strings.Repeat("这是常驻全局记忆总览文本用于测试预算边界。", 220) + "\n"
 	var cardBody strings.Builder
 	cardBody.WriteString("# TriAxis 研究主线\n\n")
@@ -186,15 +185,16 @@ func TestClaudeSessionStartTrimsPrimaryTopicInsteadOfDroppingToZero(t *testing.T
 		},
 	}
 
-	rendered, injected := renderSessionContext(result, hookContextBytes, claudeHookMaxRunes)
-	if runes := utf8.RuneCountInString(rendered); runes > claudeHookMaxRunes {
-		t.Fatalf("rendered runes %d exceeded claudeHookMaxRunes %d", runes, claudeHookMaxRunes)
+	const budget = hookContextBytes
+	rendered, injected := renderSessionContext(result, budget)
+	if len(rendered) > budget {
+		t.Fatalf("rendered bytes %d exceeded budget %d", len(rendered), budget)
 	}
 	if len(injected) != 1 || injected[0] != "research-triaxis" {
 		t.Fatalf("expected primary topic research-triaxis to be injected (trimmed), got %v", injected)
 	}
 	if !strings.Contains(rendered, "## 章节 1") || !strings.Contains(rendered, `memory_recall(target="topics/research-triaxis.md")`) {
-		t.Fatalf("expected trimmed primary topic with trace pointer, got:\n%s", rendered)
+		t.Fatalf("expected trimmed primary topic with read key, got:\n%s", rendered)
 	}
 	if !strings.Contains(rendered, "topics/toolchain-ops.md") {
 		t.Fatalf("expected omitted related topic note not to be swallowed, got:\n%s", rendered)

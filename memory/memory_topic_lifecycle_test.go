@@ -16,7 +16,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-	"unicode/utf8"
 )
 
 func TestTopicArchiveRestoreAndReadFallback(t *testing.T) {
@@ -821,7 +820,7 @@ func TestConcurrentMergeDetectsStaleSnapshotWithoutOverwriting(t *testing.T) {
 	}
 }
 
-func TestSessionBudgetRecordsOnlyAdmittedCardsPreservesAlwaysAndRespectsHostLimits(t *testing.T) {
+func TestSessionBudgetRecordsOnlyAdmittedCardsAndPreservesAlways(t *testing.T) {
 	engine, _, memRoot := sessionEngine(t)
 	if err := os.MkdirAll(filepath.Join(memRoot, "core"), 0o700); err != nil {
 		t.Fatal(err)
@@ -918,41 +917,6 @@ func TestSessionBudgetRecordsOnlyAdmittedCardsPreservesAlwaysAndRespectsHostLimi
 	}
 	if fullRes.ShouldInject || jevCalls.Load() != 1 {
 		t.Fatalf("expected all-card scoring and no 6th card, got res=%+v calls=%d", fullRes, jevCalls.Load())
-	}
-
-	// P1-5: Claude Code 10,000-rune limit: 2 ASCII cards of 6,000 runes each -> only 1 whole card admitted with intact tail.
-	if _, err := engine.writeTopicCard(MemoryTopicCard{
-		Slug: "ascii-a", Title: "ASCII A", Body: "# ASCII A\n\n" + strings.Repeat("a", 5800) + " END_ASCII_A",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := engine.writeTopicCard(MemoryTopicCard{
-		Slug: "ascii-b", Title: "ASCII B", Body: "# ASCII B\n\n" + strings.Repeat("b", 5800) + " END_ASCII_B",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	claudeRes, err := engine.RouteTopics(context.Background(), TopicRouteInput{
-		SessionID: "sess-claude-rune",
-		Host:      hookHostClaude,
-		Scope:     "global",
-		Prompt:    "check ascii cards",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !claudeRes.ShouldInject {
-		t.Fatal("expected at least 1 card admitted for Claude")
-	}
-	if runes := utf8.RuneCountInString(claudeRes.AdditionalContext); runes > 10000 {
-		t.Fatalf("Claude additionalContext exceeded 10,000 runes: %d", runes)
-	}
-	for _, hit := range claudeRes.Hits {
-		if hit.Slug == "ascii-a" && !strings.Contains(claudeRes.AdditionalContext, "END_ASCII_A") {
-			t.Fatal("admitted card ascii-a tail was truncated")
-		}
-		if hit.Slug == "ascii-b" && !strings.Contains(claudeRes.AdditionalContext, "END_ASCII_B") {
-			t.Fatal("admitted card ascii-b tail was truncated")
-		}
 	}
 
 	// P1-8: Old hook config without --route-topics keeps static cards on ambiguous directory.

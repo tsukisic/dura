@@ -105,8 +105,6 @@ type SessionSourceRoots struct {
 	Pi []string
 	// Dura holds native Dura durable SQLite session roots (*.sqlite).
 	Dura []string
-	// ClaudeCode is ~/.claude/projects.
-	ClaudeCode []string
 }
 
 // DefaultSessionSourceRoots is the real machine layout. A missing directory is
@@ -137,7 +135,6 @@ func DefaultSessionSourceRoots() (SessionSourceRoots, error) {
 		AntigravityProvider: []string{t3Provider},
 		Pi:                  []string{filepath.Join(home, ".pi", "agent", "sessions")},
 		Dura:                []string{filepath.Join(home, ".dura", "sessions")},
-		ClaudeCode:          []string{filepath.Join(home, ".claude", "projects")},
 	}, nil
 }
 
@@ -241,7 +238,7 @@ type sessionSource struct {
 }
 
 // sessionSources enumerates every transcript under the roots. Roots that do not
-// exist are skipped: a machine without Claude Code is not an error.
+// exist are skipped so a missing client does not break scans.
 func (r SessionSourceRoots) sessionSources() ([]sessionSource, error) {
 	var sources []sessionSource
 	appendWalk := func(roots []string, agent string, match func(path string, entry fs.DirEntry) bool) error {
@@ -278,7 +275,6 @@ func (r SessionSourceRoots) sessionSources() ([]sessionSource, error) {
 	}{
 		{r.Codex, "codex", "rollout-"},
 		{r.Pi, "pi", ""},
-		{r.ClaudeCode, "claude-code", ""},
 	}
 	for _, spec := range walkSpecs {
 		if err := appendWalk(spec.roots, spec.agent, func(path string, entry fs.DirEntry) bool {
@@ -1075,15 +1071,7 @@ func readSessionMeta(agent, path string) (sessionMeta, error) {
 		if json.Unmarshal(line, &header) == nil && header.Type == "session" {
 			return sessionMeta{sessionID: header.ID, cwd: strings.TrimSpace(header.Cwd)}, nil
 		}
-	case "claude-code":
-		var header struct {
-			SessionID string `json:"sessionId"`
-			Cwd       string `json:"cwd"`
-			Timestamp string `json:"timestamp"`
-		}
-		if json.Unmarshal(line, &header) == nil {
-			return sessionMeta{sessionID: header.SessionID, cwd: strings.TrimSpace(header.Cwd)}, nil
-		}
+
 	}
 	return sessionMeta{}, nil
 }
@@ -1206,12 +1194,7 @@ type sessionLineHandler func(line []byte, b *turnBuilder, transcript *SessionTra
 var sessionLineHandlers = map[string]sessionLineHandler{
 	"codex":       parseCodexLine,
 	"antigravity": parseAntigravityLine,
-	"pi": func(line []byte, b *turnBuilder, _ *SessionTranscript) error {
-		return parseMessageSessionLine("pi", "Pi", line, b)
-	},
-	"claude-code": func(line []byte, b *turnBuilder, _ *SessionTranscript) error {
-		return parseMessageSessionLine("claude-code", "Claude Code", line, b)
-	},
+	"pi":          parsePiLine,
 }
 
 // ---- Codex / T3 Codex -------------------------------------------------------
@@ -1432,25 +1415,18 @@ func antigravityCwd(text string) string {
 	return ""
 }
 
-// ---- Pi / Claude Code ------------------------------------------------------
+// ---- Pi ------------------------------------------------------
 
-func parseMessageSessionLine(agent, label string, line []byte, builder *turnBuilder) error {
+func parsePiLine(line []byte, builder *turnBuilder, _ *SessionTranscript) error {
 	var record struct {
 		Type      string          `json:"type"`
 		Timestamp string          `json:"timestamp"`
 		Message   json.RawMessage `json:"message"`
 	}
 	if err := json.Unmarshal(line, &record); err != nil {
-		return fmt.Errorf("无法解析 %s 会话行：%w", label, err)
+		return fmt.Errorf("无法解析 Pi 会话行：%w", err)
 	}
-	if len(record.Message) == 0 {
-		return nil
-	}
-	if agent == "claude-code" {
-		if record.Type != "user" && record.Type != "assistant" {
-			return nil
-		}
-	} else if record.Type != "message" {
+	if record.Type != "message" || len(record.Message) == 0 {
 		return nil
 	}
 	var message struct {
@@ -1459,44 +1435,27 @@ func parseMessageSessionLine(agent, label string, line []byte, builder *turnBuil
 		IsError bool            `json:"isError"`
 	}
 	if err := json.Unmarshal(record.Message, &message); err != nil {
-		return fmt.Errorf("无法解析 %s 消息：%w", label, err)
+		return fmt.Errorf("无法解析 Pi 消息：%w", err)
 	}
 	at := parseSessionTime(record.Timestamp)
 	parsed := extractMessageContent(message.Content)
-	role := message.Role
-	if agent == "claude-code" && role == "" {
-		role = record.Type
-	}
-	switch role {
+	switch message.Role {
 	case "user":
 		if strings.TrimSpace(parsed.text) != "" {
 			builder.add("user", parsed.text, at)
 		}
-		if agent == "claude-code" {
-			for _, result := range parsed.toolResults {
-				if result.isError {
-					builder.addError("tool", result.text, filesFor(parsed.files, result.text), at)
-				}
-			}
-		}
 	case "assistant":
 		builder.addAssistant(parsed.text, parsed.names, parsed.files, at)
 	case "toolResult":
-		if agent == "pi" {
-			if message.IsError || errorSnippet(parsed.text) != "" {
-				snippet := errorSnippet(parsed.text)
-				if snippet == "" {
-					snippet = parsed.text
-				}
-				builder.addError("tool", snippet, parsed.files, at)
-			}
+		snippet := errorSnippet(parsed.text)
+		if message.IsError && snippet == "" {
+			snippet = parsed.text
+		}
+		if snippet != "" {
+			builder.addError("tool", snippet, parsed.files, at)
 		}
 	}
 	return nil
-}
-
-func filesFor(files []string, text string) []string {
-	return dedupeStrings(append(slices.Clone(files), pathsFromText(text)...))
 }
 
 // ---- shared content block extractors ---------------------------------------
@@ -1507,21 +1466,12 @@ type contentBlock struct {
 	Name      string          `json:"name"`
 	Args      json.RawMessage `json:"args"`
 	Arguments json.RawMessage `json:"arguments"`
-	Input     json.RawMessage `json:"input"`
-	Content   json.RawMessage `json:"content"`
-	IsError   bool            `json:"is_error"`
-}
-
-type claudeToolResult struct {
-	text    string
-	isError bool
 }
 
 type parsedContent struct {
-	text        string
-	names       []string
-	files       []string
-	toolResults []claudeToolResult
+	text  string
+	names []string
+	files []string
 }
 
 func parseContentBlocks(raw json.RawMessage) (string, []contentBlock) {
@@ -1543,42 +1493,31 @@ func parseContentBlocks(raw json.RawMessage) (string, []contentBlock) {
 	return "", blocks
 }
 
-// extractMessageContent splits a Pi / Dura / Claude Code message content union
-// into prose, tool names, touched paths and Claude tool_result blocks.
+// extractMessageContent reads Pi prose, tool names and referenced paths.
 func extractMessageContent(raw json.RawMessage) parsedContent {
 	text, blocks := parseContentBlocks(raw)
 	if len(blocks) == 0 {
 		return parsedContent{text: text}
 	}
 	var parts, names, files []string
-	var results []claudeToolResult
 	for _, item := range blocks {
 		switch item.Type {
 		case "text":
 			if item.Text != "" {
 				parts = append(parts, item.Text)
 			}
-		case "toolCall", "tool_call", "tool_use":
+		case "toolCall", "tool_call":
 			if item.Name != "" {
 				names = append(names, item.Name)
 			}
-			files = append(files, pathsFromText(string(item.Arguments)+" "+string(item.Input))...)
-		case "tool_result":
-			body := contentText(item.Content)
-			if body == "" {
-				body = item.Text
-			}
-			results = append(results, claudeToolResult{
-				text:    body,
-				isError: item.IsError || errorSnippet(body) != "",
-			})
+			files = append(files, pathsFromText(string(item.Arguments))...)
+
 		}
 	}
 	return parsedContent{
-		text:        strings.Join(parts, "\n"),
-		names:       dedupeStrings(names),
-		files:       dedupeStrings(files),
-		toolResults: results,
+		text:  strings.Join(parts, "\n"),
+		names: dedupeStrings(names),
+		files: dedupeStrings(files),
 	}
 }
 
@@ -1602,7 +1541,7 @@ func extractToolCalls(raw json.RawMessage) ([]string, []string) {
 }
 
 // contentText reads the OpenAI-style content union: a plain string or an array
-// of {type, text} parts. It is the one shape Codex and Claude Code share.
+// of {type, text} parts.
 func contentText(raw json.RawMessage) string {
 	text, blocks := parseContentBlocks(raw)
 	if len(blocks) == 0 {
