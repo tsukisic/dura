@@ -644,14 +644,16 @@ func ReadSavedModelFromRaw(raw durable.RawInspection) string {
 
 // SessionSnapshot is a lock-free read-only WAL snapshot of a persisted durable session.
 type SessionSnapshot struct {
-	ActiveTaskID durable.TaskID
-	ActiveStatus durable.TaskStatus
-	ActivePhase  string
-	EntryCount   int
-	ToolCalls    int
-	ActiveTools  []string
-	Turns        map[string]TurnRecord
-	Progress     Progress
+	ActiveTaskID       durable.TaskID
+	ActiveStatus       durable.TaskStatus
+	ActivePhase        string
+	ActiveCancelReason string
+	LatestTurnKey      string
+	EntryCount         int
+	ToolCalls          int
+	ActiveTools        []string
+	Turns              map[string]TurnRecord
+	Progress           Progress
 }
 
 // InspectSnapshot reads committed state, recovery progress, and tool statistics from a
@@ -664,11 +666,20 @@ func InspectSnapshot(ctx context.Context, path string) (SessionSnapshot, error) 
 // statistics for one conversation (root or subagent) in the session database
 // without acquiring the exclusive .dura-owner.lock.
 func InspectConversationSnapshot(ctx context.Context, path, convID string) (SessionSnapshot, error) {
-	if convID == "" {
-		convID = durable.RootConversationID
-	}
+	return inspectConversationSnapshot(ctx, path, convID, durable.ReadConversationSnapshot)
+}
+
+// InspectRecentConversationSnapshot projects progress and the last two turns
+// from one WAL snapshot for subagent inspection.
+func InspectRecentConversationSnapshot(ctx context.Context, path, convID string) (SessionSnapshot, error) {
+	return inspectConversationSnapshot(ctx, path, convID, durable.ReadRecentConversationSnapshot)
+}
+
+func inspectConversationSnapshot(ctx context.Context, path, convID string,
+	read func(context.Context, string, string, func(durable.ConversationSnapshot) error) error,
+) (SessionSnapshot, error) {
 	var snap SessionSnapshot
-	err := durable.ReadConversationSnapshot(ctx, path, convID, func(view durable.ConversationSnapshot) error {
+	err := read(ctx, path, convID, func(view durable.ConversationSnapshot) error {
 		if view.Meta.Uninitialized {
 			return nil
 		}
@@ -683,6 +694,7 @@ func InspectConversationSnapshot(ctx context.Context, path, convID string) (Sess
 		snap.ActiveTaskID = state.Active
 		snap.EntryCount = state.Count
 		if len(view.Submissions) > 0 {
+			snap.LatestTurnKey = view.Submissions[len(view.Submissions)-1].TurnKey
 			entriesByID := indexEntriesByID(entries)
 			snap.Turns = make(map[string]TurnRecord, len(view.Submissions))
 			for _, sub := range view.Submissions {
@@ -699,6 +711,7 @@ func InspectConversationSnapshot(ctx context.Context, path, convID string) (Sess
 				return err
 			}
 			snap.ActiveStatus, snap.ActivePhase = task.Status, task.Phase
+			snap.ActiveCancelReason = task.CancelReason
 			if task.Kind == generationKind && !task.Status.Terminal() && task.Phase == phaseToolTasks {
 				tools, err := toolRoundProgress(task, view.Task)
 				if err != nil {

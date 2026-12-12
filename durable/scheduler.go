@@ -16,25 +16,32 @@ import (
 // Run drives the scheduler until ctx ends, Close stops it, or a storage
 // operation fails. Application failures are recorded on the affected tasks.
 func (r *Runtime) Run(ctx context.Context) error {
-	return r.run(ctx, scheduleAll, false, nil)
+	return r.run(ctx, scheduleAll, false, nil, nil)
 }
 
 // RunUntilIdle runs all currently ready phases and returns when the remaining
 // tasks are parked or have unavailable definitions.
 func (r *Runtime) RunUntilIdle(ctx context.Context) error {
-	return r.run(ctx, scheduleAll, true, nil)
+	return r.run(ctx, scheduleAll, true, nil, nil)
 }
 
 // RunBackground drives background roots and their descendants until canceled.
 // It can run alongside RunForegroundUntilIdle.
 func (r *Runtime) RunBackground(ctx context.Context) error {
-	return r.run(ctx, scheduleBackground, false, nil)
+	return r.run(ctx, scheduleBackground, false, nil, nil)
 }
 
 // RunForegroundUntilIdle drives foreground work until it is parked. Timed
 // sleeps for the listed task kinds keep the scheduler running until due.
 func (r *Runtime) RunForegroundUntilIdle(ctx context.Context, waitForTimedKinds ...string) error {
-	return r.run(ctx, scheduleForeground, true, waitForTimedKinds)
+	return r.run(ctx, scheduleForeground, true, waitForTimedKinds, nil)
+}
+
+// RunForegroundUntilBlocked drives foreground work and reports why id stopped.
+func (r *Runtime) RunForegroundUntilBlocked(ctx context.Context, id TaskID, waitForTimedKinds ...string) (ForegroundStop, error) {
+	stop := ForegroundStop{Task: Task{ID: id}}
+	err := r.run(ctx, scheduleForeground, true, waitForTimedKinds, &stop)
+	return stop, err
 }
 
 type scheduleScope uint8
@@ -49,7 +56,7 @@ func (scope scheduleScope) includes(background bool) bool {
 	return scope == scheduleAll || (scope == scheduleBackground) == background
 }
 
-func (r *Runtime) run(ctx context.Context, scope scheduleScope, untilIdle bool, timedKinds []string) (runErr error) {
+func (r *Runtime) run(ctx context.Context, scope scheduleScope, untilIdle bool, timedKinds []string, stop *ForegroundStop) (runErr error) {
 	r.mu.Lock()
 	run := &r.foregroundRun
 	if scope == scheduleBackground {
@@ -104,7 +111,7 @@ func (r *Runtime) run(ctx context.Context, scope scheduleScope, untilIdle bool, 
 		if err != nil {
 			return err
 		}
-		task, worked, deadline, timedWait, err := r.reserve(ctx, last, scope, timedKinds)
+		task, worked, deadline, timedWait, err := r.reserve(ctx, last, scope, timedKinds, stop)
 		if err != nil {
 			return err
 		}
@@ -148,6 +155,9 @@ func (r *Runtime) run(ctx context.Context, scope scheduleScope, untilIdle bool, 
 			case <-changed:
 				continue
 			default:
+			}
+			if stop != nil && stop.Reason == ForegroundInternal {
+				stop.Changed = changed
 			}
 			return nil
 		}
@@ -204,7 +214,7 @@ func awaitWork(ctx context.Context, changed <-chan struct{}, deadline time.Time)
 	}
 }
 
-func (r *Runtime) reserve(ctx context.Context, last TaskID, scope scheduleScope, timedKinds []string) (*TaskContext, bool, time.Time, bool, error) {
+func (r *Runtime) reserve(ctx context.Context, last TaskID, scope scheduleScope, timedKinds []string, stop *ForegroundStop) (*TaskContext, bool, time.Time, bool, error) {
 	var task *TaskContext
 	var deadline time.Time
 	var worked, timedWait bool
@@ -237,27 +247,31 @@ func (r *Runtime) reserve(ctx context.Context, last TaskID, scope scheduleScope,
 			if active[row.ID] || !scope.includes(background[row.ID]) {
 				continue
 			}
-			if row.Status == Completing {
-				live, err := tx.hasLiveChildren(row.ID)
-				if err != nil {
-					return err
-				}
-				if !live {
-					worked = true
-					return tx.settle(row.Task, row.heldStatus, row.Result, row.Error)
+			aborting := row.CancelRequested
+			def, blocked := r.resolveDefinition(row.Kind, row.Version)
+			canDispatch := background[row.ID] || !foregroundExclusive && (!foregroundBusy || def.Concurrent)
+			if !canDispatch && !aborting && row.Status != Completing && !r.restartExhausted(row) {
+				continue
+			}
+			ready, wake, err := tx.reservationReady(row, now, blocked)
+			if err != nil {
+				return err
+			}
+			if !ready {
+				until := row.park.Until
+				if !aborting && row.Status != Completing && blocked == "" && !until.IsZero() {
+					timedWait = timedWait || slices.Contains(timedKinds, row.Kind)
+					if deadline.IsZero() || until.Before(deadline) {
+						deadline = until
+					}
 				}
 				continue
 			}
-			aborting := row.CancelRequested
-			def, blocked := r.resolveDefinition(row.Kind, row.Version)
+			if row.Status == Completing {
+				worked = true
+				return tx.settle(row.Task, row.heldStatus, row.Result, row.Error)
+			}
 			if aborting {
-				live, err := tx.hasLiveChildren(row.ID)
-				if err != nil {
-					return err
-				}
-				if live {
-					continue
-				}
 				if blocked != "" {
 					worked = true
 					return tx.settle(row.Task, Orphaned, nil, string(blocked))
@@ -267,26 +281,14 @@ func (r *Runtime) reserve(ctx context.Context, last TaskID, scope scheduleScope,
 					return tx.settle(row.Task, Canceled, nil, row.CancelReason)
 				}
 			}
-			if r.restartLimit > 0 && row.Restarts >= r.restartLimit {
+			if r.restartExhausted(row) {
 				worked = true
 				return tx.fault(row, def, "restart_limit")
 			}
-			if blocked != "" || (!background[row.ID] && (foregroundExclusive || (foregroundBusy && !def.Concurrent))) {
+			if !canDispatch {
 				continue
 			}
 			if !aborting {
-				ready, wake, err := tx.ready(row, now)
-				if err != nil {
-					return err
-				}
-				if !ready {
-					until := row.park.Until
-					timedWait = timedWait || (!until.IsZero() && slices.Contains(timedKinds, row.Kind))
-					if !until.IsZero() && (deadline.IsZero() || until.Before(deadline)) {
-						deadline = until
-					}
-					continue
-				}
 				if row.Status == Sleeping || isGated(row) {
 					if err := tx.recordParkedWake(row, wake); err != nil {
 						return err
@@ -312,6 +314,10 @@ func (r *Runtime) reserve(ctx context.Context, last TaskID, scope scheduleScope,
 			}
 			worked = true
 			return nil
+		}
+		if stop != nil && !foregroundBusy && !timedWait {
+			*stop, err = tx.foregroundStop(stop.Task.ID, candidates, background, active, now)
+			return err
 		}
 		return nil
 	})
@@ -373,6 +379,24 @@ func (tx *Tx) resetRunningScope(crashed bool, scope scheduleScope) error {
 		tx.dirty = true
 	}
 	return rows.Err()
+}
+
+func (r *Runtime) restartExhausted(row storedTask) bool {
+	return r.restartLimit > 0 && row.Restarts >= r.restartLimit
+}
+
+func (tx *Tx) reservationReady(row storedTask, now time.Time, blocked TaskGraphBlocked) (bool, *Wake, error) {
+	switch {
+	case row.Status == Completing || row.CancelRequested:
+		live, err := tx.hasLiveChildren(row.ID)
+		return !live && err == nil, nil, err
+	case tx.runtime.restartExhausted(row):
+		return true, nil, nil
+	case blocked != "":
+		return false, nil, nil
+	default:
+		return tx.ready(row, now)
+	}
 }
 
 func (tx *Tx) ready(task storedTask, now time.Time) (bool, *Wake, error) {

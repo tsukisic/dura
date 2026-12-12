@@ -61,7 +61,9 @@ func (f fakeReadOnlyMCPTool) Execute(context.Context, json.RawMessage, func(stri
 }
 
 func TestSendSubagentMultiTurnMemoryAndWaitAny(t *testing.T) {
-	ctx := context.Background()
+	t.Setenv("HOME", t.TempDir())
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
 	workDir := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "root.sqlite")
 	tracePath := filepath.Join(t.TempDir(), "trace.jsonl")
@@ -95,6 +97,12 @@ func TestSendSubagentMultiTurnMemoryAndWaitAny(t *testing.T) {
 			}
 			if userCount == 1 {
 				return stopTextReply("remembered SECRET-42"), nil
+			}
+			snapshot, err := InspectTree(ctx, dbPath, "alpha")
+			if err != nil || len(snapshot) != 1 || !snapshot[0].Running ||
+				snapshot[0].ActiveTurn != 2 || snapshot[0].LastTurn != 1 ||
+				snapshot[0].LastStatus != "completed" || snapshot[0].LastSummary != "remembe\n[truncated]" {
+				t.Errorf("inspect while turn 2 runs: %+v, %v", snapshot, err)
 			}
 			if sawSecret {
 				sawTurn1InTurn2.Store(true)
@@ -137,12 +145,13 @@ func TestSendSubagentMultiTurnMemoryAndWaitAny(t *testing.T) {
 	})
 
 	mgr := NewTreeManager(TreeConfig{
-		Provider:   prov,
-		Model:      "m",
-		WorkDir:    workDir,
-		ParentMode: "host",
-		MaxDepth:   1,
-		Trace:      rec,
+		Provider:       prov,
+		Model:          "m",
+		WorkDir:        workDir,
+		ParentMode:     "host",
+		MaxDepth:       1,
+		MaxOutputBytes: 19,
+		Trace:          rec,
 	})
 	s, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
 		Provider: prov,

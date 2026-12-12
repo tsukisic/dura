@@ -200,7 +200,17 @@ func ReadSnapshotWithMeta(ctx context.Context, path string, read func(SnapshotMe
 // ReadConversationSnapshot reads one conversation's metadata, entries,
 // submissions and documents in a single read-only transaction. A database at
 // PRAGMA user_version == 0 delivers Meta.Uninitialized with a nil error.
-func ReadConversationSnapshot(ctx context.Context, path, conversationID string, read func(ConversationSnapshot) error) (err error) {
+func ReadConversationSnapshot(ctx context.Context, path, conversationID string, read func(ConversationSnapshot) error) error {
+	return readConversationSnapshot(ctx, path, conversationID, submissionsOfConversation, read)
+}
+
+// ReadRecentConversationSnapshot loads at most the last two admissions in admission order.
+func ReadRecentConversationSnapshot(ctx context.Context, path, conversationID string, read func(ConversationSnapshot) error) error {
+	return readConversationSnapshot(ctx, path, conversationID, "SELECT * FROM (SELECT "+submissionColumns+
+		" FROM submissions WHERE conversation_id = ? ORDER BY id DESC LIMIT 2) ORDER BY id ASC", read)
+}
+
+func readConversationSnapshot(ctx context.Context, path, conversationID, submissionQuery string, read func(ConversationSnapshot) error) (err error) {
 	if conversationID == "" {
 		conversationID = RootConversationID
 	}
@@ -254,7 +264,7 @@ func ReadConversationSnapshot(ctx context.Context, path, conversationID string, 
 	if err := errors.Join(entryRows.Err(), entryRows.Close()); err != nil {
 		return err
 	}
-	submissionRows, err := tx.QueryContext(ctx, submissionsOfConversation, conversationID)
+	submissionRows, err := tx.QueryContext(ctx, submissionQuery, conversationID)
 	if err != nil {
 		return err
 	}

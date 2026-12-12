@@ -304,3 +304,59 @@ func TestWaitFailFastCancelsOtherOwnedDependencies(t *testing.T) {
 		}
 	}
 }
+
+func TestForegroundStopTracksOnlyEffectiveDependencies(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	r := openRuntime(t, filepath.Join(t.TempDir(), "foreground.sqlite"))
+	register(t, r, dependencySleeper(), durable.TaskDefinition{
+		Kind: "background", Version: 1, InitialPhase: "finish",
+		Phases: map[string]durable.PhaseFunc{"finish": finishTask},
+		OnTerminal: func(tx *durable.Tx, task durable.Task) error {
+			_, _, err := tx.SettleSubmission(task.ID, durable.SubmissionCompleted, "", "")
+			return err
+		},
+	})
+	waiter := submitDependencyTask(t, ctx, r, "work")
+	dep, err := r.Submit(ctx, durable.Submission{Kind: "background", Version: 1, Background: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	subscribe := func(key string) {
+		t.Helper()
+		if err := r.Transaction(ctx, func(tx *durable.Tx) error {
+			_, err := tx.PutSubmission(durable.TurnSubmission{
+				TurnKey: "background-turn", GenerationID: dep, NotifyTaskID: waiter, NotifyKey: key,
+			})
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	subscribe("unused")
+	stop, err := r.RunForegroundUntilBlocked(ctx, waiter)
+	if err != nil || stop.Reason != durable.ForegroundExternal || stop.Task.Status != durable.Sleeping || stop.Changed != nil {
+		t.Fatalf("unrelated background work changed external park: %+v, %v", stop, err)
+	}
+	subscribe("ready")
+	stop, err = r.RunForegroundUntilBlocked(ctx, waiter)
+	if err != nil || stop.Reason != durable.ForegroundInternal || stop.Changed == nil {
+		t.Fatalf("expected internal wait with subscription: %+v, %v", stop, err)
+	}
+
+	// Complete the dependency before consuming Changed. The foreground retry
+	// must see the already-persisted signal and finish without another update.
+	if err := r.RunUntilIdle(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-stop.Changed:
+	default:
+		t.Fatal("lost the completion notification")
+	}
+	stop, err = r.RunForegroundUntilBlocked(ctx, waiter)
+	if err != nil || stop.Reason != durable.ForegroundTerminal || stop.Task.Status != durable.Completed {
+		t.Fatalf("expected completed target: %+v, %v", stop, err)
+	}
+}

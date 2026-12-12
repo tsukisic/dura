@@ -472,18 +472,13 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 		}
 
 		state.Agents[id] = SubagentRecord{
-			ID:           id,
-			ParentID:     callerID,
-			Depth:        callerDepth + 1,
-			Mode:         mode,
-			WorkDir:      workDir,
-			Running:      true,
-			Cancelled:    false,
-			ActiveTurn:   1,
-			ActiveTaskID: receipt.Submission.GenerationID,
-			ActiveKey:    turnKey,
-			CreatedAt:    now,
-			UpdatedAt:    now,
+			ID:        id,
+			ParentID:  callerID,
+			Depth:     callerDepth + 1,
+			Mode:      mode,
+			WorkDir:   workDir,
+			CreatedAt: now,
+			UpdatedAt: now,
 		}
 		assign = TurnAssignment{
 			AgentID:      id,
@@ -491,6 +486,7 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 			TurnKey:      turnKey,
 			GenerationID: receipt.Submission.GenerationID,
 		}
+		state.MaxOutputBytes = cfg.MaxOutputBytes
 		state.OpDedup[opKey] = assign
 		admitted = true
 		return writeTreeStateTx(tx, state)
@@ -522,13 +518,7 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 		})
 	}
 
-	target := WaitTarget{
-		AgentID:      assign.AgentID,
-		Turn:         assign.Turn,
-		TurnKey:      assign.TurnKey,
-		GenerationID: assign.GenerationID,
-	}
-	return m.parkOrReturnSingleTarget(ctx, root, inv.TaskID, target)
+	return m.parkOrReturnSingleTarget(ctx, root, inv.TaskID, WaitTarget(assign))
 }
 
 func (m *TreeManager) sendTool(scope callerScope) durabletool.DurableTool {
@@ -625,15 +615,19 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 		if rec.Cancelled {
 			return fmt.Errorf("orchestrate: subagent %q is canceled", args.ID)
 		}
-		if rec.Running {
-			return fmt.Errorf("orchestrate: subagent %q is already running turn %d", args.ID, rec.ActiveTurn)
+		view, err := readTurnViewTx(tx, rec)
+		if err != nil {
+			return err
+		}
+		if view.running() {
+			return fmt.Errorf("orchestrate: subagent %q is already running turn %d", args.ID, view.Turn)
 		}
 		if err := checkSubagentModeAllowedWithConfig(callerMode, cfg, rec.Mode, true, true); err != nil {
 			return err
 		}
 
 		now := root.Now()
-		nextTurn := max(rec.LastTurn, rec.ActiveTurn) + 1
+		nextTurn := view.Turn + 1
 		turnKey := subagentTurnKey(rec.ID, nextTurn)
 		var notifyTaskID durable.TaskID
 		var notifyKey string
@@ -667,10 +661,6 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 			}
 		}
 
-		rec.Running = true
-		rec.ActiveTurn = nextTurn
-		rec.ActiveTaskID = receipt.Submission.GenerationID
-		rec.ActiveKey = turnKey
 		rec.UpdatedAt = now
 		state.Agents[rec.ID] = rec
 
@@ -680,6 +670,7 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 			TurnKey:      turnKey,
 			GenerationID: receipt.Submission.GenerationID,
 		}
+		state.MaxOutputBytes = cfg.MaxOutputBytes
 		state.OpDedup[opKey] = assign
 		admitted = true
 		return writeTreeStateTx(tx, state)
@@ -711,13 +702,7 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 		})
 	}
 
-	target := WaitTarget{
-		AgentID:      assign.AgentID,
-		Turn:         assign.Turn,
-		TurnKey:      assign.TurnKey,
-		GenerationID: assign.GenerationID,
-	}
-	return m.parkOrReturnSingleTarget(ctx, root, inv.TaskID, target)
+	return m.parkOrReturnSingleTarget(ctx, root, inv.TaskID, WaitTarget(assign))
 }
 
 func (m *TreeManager) waitTool(scope callerScope) durabletool.DurableTool {
@@ -840,41 +825,11 @@ func (m *TreeManager) execWait(ctx context.Context, scope callerScope, inv durab
 			if rec.ParentID != callerID {
 				return fmt.Errorf("orchestrate: subagent %q is not a direct child of caller", id)
 			}
-			if rec.Running && rec.ActiveKey != "" {
-				targets = append(targets, WaitTarget{
-					AgentID:      id,
-					Turn:         rec.ActiveTurn,
-					TurnKey:      rec.ActiveKey,
-					GenerationID: rec.ActiveTaskID,
-				})
-				continue
+			view, err := readTurnViewTx(tx, rec)
+			if err != nil {
+				return err
 			}
-			// Check if a submission exists even if rec.Running was already flipped.
-			if sub, subErr := tx.LatestSubmission(id); subErr == nil && !sub.Status.Terminal() {
-				turn := parseSubagentTurnNumber(sub.TurnKey)
-				if turn <= 0 {
-					turn = rec.ActiveTurn
-				}
-				targets = append(targets, WaitTarget{
-					AgentID:      id,
-					Turn:         turn,
-					TurnKey:      sub.TurnKey,
-					GenerationID: sub.GenerationID,
-				})
-				continue
-			}
-			status := rec.LastStatus
-			if status == "" && rec.Cancelled {
-				status = "canceled"
-			}
-			targets = append(targets, WaitTarget{
-				AgentID:        id,
-				Turn:           rec.LastTurn,
-				AlreadySettled: true,
-				Status:         status,
-				Summary:        rec.LastSummary,
-				Error:          rec.LastError,
-			})
+			targets = append(targets, view.WaitTarget)
 		}
 		return nil
 	}); err != nil {
@@ -928,24 +883,11 @@ func (m *TreeManager) evaluateOrParkWait(ctx context.Context, root *durablesessi
 				settled++
 				continue
 			}
-			sigKey := subagentSignalKey(toolTaskID, target.AgentID, target.TurnKey)
-			if target.TurnKey != "" {
-				sub, subErr := tx.SubscribeSubmission(target.AgentID, target.TurnKey, toolTaskID, sigKey)
-				if subErr != nil {
-					return subErr
-				}
-				if sub.Status.Terminal() {
-					// Settled concurrently; re-resolve cleanly.
-					item, _, err = resolveWaitTargetTx(tx, state, target, m.config().MaxOutputBytes)
-					if err != nil {
-						return err
-					}
-					items[len(items)-1] = item
-					settled++
-					continue
-				}
+			key := subagentSignalKey(toolTaskID, target.AgentID, target.TurnKey)
+			if _, err := tx.SubscribeSubmission(target.AgentID, target.TurnKey, toolTaskID, key); err != nil {
+				return err
 			}
-			pendingSignals = append(pendingSignals, sigKey)
+			pendingSignals = append(pendingSignals, key)
 		}
 		return nil
 	}); err != nil {
@@ -1009,15 +951,9 @@ func (m *TreeManager) parkOrReturnSingleTarget(ctx context.Context, root *durabl
 		if err != nil {
 			return err
 		}
-		if !isTerminal && target.TurnKey != "" {
-			sub, subErr := tx.SubscribeSubmission(target.AgentID, target.TurnKey, toolTaskID, sigKey)
-			if subErr != nil {
-				return subErr
-			}
-			if sub.Status.Terminal() {
-				item, isTerminal, err = resolveWaitTargetTx(tx, state, target, m.config().MaxOutputBytes)
-				return err
-			}
+		if !isTerminal {
+			_, err := tx.SubscribeSubmission(target.AgentID, target.TurnKey, toolTaskID, sigKey)
+			return err
 		}
 		return nil
 	}); err != nil {
@@ -1054,71 +990,38 @@ func (m *TreeManager) resumeSingleTargetWake(ctx context.Context, root *durables
 }
 
 func resolveWaitTargetTx(tx *durable.Tx, state SubagentTreeState, target WaitTarget, maxOutputBytes int) (subagentOutcomeItem, bool, error) {
-	if target.AlreadySettled {
-		return subagentOutcomeItem{
-			SubagentID: target.AgentID,
-			TaskID:     target.GenerationID,
-			Turn:       target.Turn,
-			Status:     target.Status,
-			Summary:    target.Summary,
-			Error:      target.Error,
-		}, true, nil
+	rec, ok := state.Agents[target.AgentID]
+	if !ok {
+		return subagentOutcomeItem{}, false, fmt.Errorf("orchestrate: subagent %q not found", target.AgentID)
 	}
-	rec := state.Agents[target.AgentID]
-	if target.TurnKey != "" {
-		sub, err := tx.SubmissionByKey(target.AgentID, target.TurnKey)
-		if err == nil {
-			if sub.Status.Terminal() {
-				summary, sumErr := durablesession.SubmissionSummaryTx(tx, sub)
-				if sumErr != nil {
-					return subagentOutcomeItem{}, false, sumErr
-				}
-				return subagentOutcomeItem{
-					SubagentID: target.AgentID,
-					TaskID:     sub.GenerationID,
-					Turn:       target.Turn,
-					Status:     string(sub.Status),
-					Summary:    truncateSummary(summary, maxOutputBytes),
-					Error:      sub.Error,
-				}, true, nil
-			}
-			// Check if the record was already marked canceled synchronously by cancel_subagent.
-			if rec.Cancelled && !rec.Running {
-				return subagentOutcomeItem{
-					SubagentID: target.AgentID,
-					TaskID:     sub.GenerationID,
-					Turn:       target.Turn,
-					Status:     "canceled",
-					Error:      rec.LastError,
-				}, true, nil
-			}
-			return subagentOutcomeItem{
-				SubagentID: target.AgentID,
-				TaskID:     sub.GenerationID,
-				Turn:       target.Turn,
-				Status:     "running",
-			}, false, nil
+	sub, err := tx.SubmissionByKey(target.AgentID, target.TurnKey)
+	if err != nil {
+		return subagentOutcomeItem{}, false, err
+	}
+	key, err := turnTarget(sub)
+	if err != nil {
+		return subagentOutcomeItem{}, false, err
+	}
+	if key != target {
+		return subagentOutcomeItem{}, false, fmt.Errorf("orchestrate: subagent wait target changed for %q", target.TurnKey)
+	}
+	item := subagentOutcomeItem{SubagentID: target.AgentID, TaskID: target.GenerationID, Turn: target.Turn, Status: string(sub.Status), Error: sub.Error}
+	if sub.Status.Terminal() {
+		summary, err := durablesession.SubmissionSummaryTx(tx, sub)
+		item.Summary = truncateSummary(summary, maxOutputBytes)
+		return item, true, err
+	}
+	if rec.Cancelled {
+		task, err := tx.GetTask(sub.GenerationID)
+		if err != nil {
+			return item, false, err
 		}
-		if !errors.Is(err, durable.ErrNotFound) {
-			return subagentOutcomeItem{}, false, err
+		if task.CancelRequested {
+			item.Status, item.Error = "canceled", task.CancelReason
+			return item, true, nil
 		}
 	}
-	status := rec.LastStatus
-	if status == "" {
-		if rec.Cancelled {
-			status = "canceled"
-		} else {
-			status = "running"
-		}
-	}
-	return subagentOutcomeItem{
-		SubagentID: target.AgentID,
-		TaskID:     target.GenerationID,
-		Turn:       target.Turn,
-		Status:     status,
-		Summary:    rec.LastSummary,
-		Error:      rec.LastError,
-	}, isTerminalOutcomeStatus(status), nil
+	return item, false, nil
 }
 
 func (m *TreeManager) inspectTool(scope callerScope) durabletool.DurableTool {

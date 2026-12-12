@@ -162,12 +162,15 @@ func TestPromptWithKeyPreservesParkedPinOnDedupAndBusy(t *testing.T) {
 // When a foreground generation waits on a subscribed child submission and the
 // background scheduler exits with an error, Prompt must return that error immediately rather than hanging.
 func TestForegroundWaitObservesBackgroundSchedulerExit(t *testing.T) {
-	ctx := context.Background()
+	t.Setenv("HOME", t.TempDir())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	dbPath := filepath.Join(t.TempDir(), "bg-exit.sqlite")
 
 	bgErr := errors.New("synthetic background scheduler crash")
 
 	var root *Session
+	waiter := make(chan durable.TaskID, 1)
 	spawnWaitTool := durabletool.ToolRegistration{
 		Definition: agent.ToolSpec{
 			Name:       "spawn_subagent",
@@ -192,6 +195,7 @@ func TestForegroundWaitObservesBackgroundSchedulerExit(t *testing.T) {
 				return durabletool.ToolExecution{}, err
 			}
 			root.EnsureBackgroundScheduler()
+			waiter <- inv.TaskID
 			return durabletool.ToolExecution{
 				Park: &durabletool.ToolPark{
 					Checkpoint: json.RawMessage(`{}`),
@@ -229,20 +233,53 @@ func TestForegroundWaitObservesBackgroundSchedulerExit(t *testing.T) {
 	defer s.Close()
 	root = s
 
-	// Inject a failing background scheduler that exits quickly with bgErr.
+	// Hold the background runner until the foreground tool has committed its park.
+	exit := make(chan struct{})
 	s.mu.Lock()
-	s.runBackground = func(context.Context) error {
-		time.Sleep(30 * time.Millisecond)
-		return bgErr
+	s.runBackground = func(ctx context.Context) error {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-exit:
+			return bgErr
+		}
 	}
 	s.mu.Unlock()
 
-	pCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	start := time.Now()
-	err = s.Prompt(pCtx, "wait on background child")
-	if !errors.Is(err, bgErr) {
-		t.Fatalf("expected foreground wait to surface background error %v, got %v (elapsed=%v)", bgErr, err, time.Since(start))
+	result := make(chan error, 1)
+	go func() { result <- s.Prompt(ctx, "wait on background child") }()
+	var id durable.TaskID
+	select {
+	case id = <-waiter:
+	case err := <-result:
+		t.Fatalf("prompt ended before child admission: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for {
+		task, err := s.rt.GetTask(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if task.Status == durable.Sleeping {
+			break
+		}
+		select {
+		case <-tick.C:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	close(exit)
+	select {
+	case err := <-result:
+		if !errors.Is(err, bgErr) {
+			t.Fatalf("expected background error %v, got %v", bgErr, err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
 	}
 }
 

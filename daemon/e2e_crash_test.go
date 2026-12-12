@@ -400,6 +400,7 @@ func TestE2E1_SIGKILLReplayContainedAutoResume(t *testing.T) {
 // (ActiveTurn=1, LastTurn=0, child DB not yet created) -> NOT misclassified as corrupted,
 // recovers cleanly to completion.
 func TestE2E1_SIGKILLWindow1FirstSubagentDispatch(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	ctx := context.Background()
 	root := shortTempDir(t)
 	dataDir := filepath.Join(root, "data")
@@ -581,14 +582,14 @@ func (f *subagentOnlySessionFactory) BuildToolCandidate(ctx context.Context, nam
 	if len(childConvIDs) == 0 {
 		return cand, nil, nil
 	}
-	state, _, err := orchestrate.DecodeTreeStateFromDocuments(raw.Documents)
+	records, err := orchestrate.DecodeSubagentRecords(raw.Documents)
 	if err != nil {
 		_ = closeAll()
 		return daemon.ToolCandidate{}, nil, err
 	}
 	cand.ChildTools = make(map[string][]agent.Tool, len(childConvIDs))
 	for _, cid := range childConvIDs {
-		rec, ok := state.Agents[cid]
+		rec, ok := records[cid]
 		if !ok {
 			continue
 		}

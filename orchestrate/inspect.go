@@ -45,15 +45,48 @@ func (m *TreeManager) inspectSession(ctx context.Context, root *durablesession.S
 	if rootPath := root.Path(); rootPath != "" {
 		return InspectTree(ctx, rootPath, filterID)
 	}
-	var state SubagentTreeState
-	if err := root.Transaction(ctx, func(tx *durable.Tx) error {
-		var err error
-		state, err = readTreeStateTx(tx)
+	var out []AgentInspection
+	err := root.Transaction(ctx, func(tx *durable.Tx) error {
+		state, err := readTreeStateTx(tx)
+		if err != nil {
+			return err
+		}
+		out, err = inspectState(state, filterID, func(rec SubagentRecord, item *AgentInspection) error {
+			view, err := readTurnViewTx(tx, rec)
+			if err != nil {
+				return err
+			}
+			sub := view.Submission
+			var cancelReason string
+			if view.running() && rec.Cancelled {
+				task, err := tx.GetTask(sub.GenerationID)
+				if err != nil {
+					return err
+				}
+				cancelReason = task.CancelReason
+			}
+			if item.projectTurn(view.Turn, sub.Status, cancelReason) {
+				sub, err = tx.SubmissionByKey(rec.ID, subagentTurnKey(rec.ID, item.LastTurn))
+				if err != nil {
+					return err
+				}
+			}
+			if item.LastTurn != 0 && item.LastStatus == "" {
+				if !sub.Status.Terminal() {
+					return fmt.Errorf("orchestrate: missing settled turn %q", sub.TurnKey)
+				}
+				summary, err := durablesession.SubmissionSummaryTx(tx, sub)
+				if err != nil {
+					return err
+				}
+				item.LastStatus, item.LastError = string(sub.Status), sub.Error
+				item.LastSummary = truncateSummary(summary, state.MaxOutputBytes)
+			}
+			return nil
+		})
 		return err
-	}); err != nil {
-		return nil, err
-	}
-	return inspectState(ctx, "", state, filterID)
+	})
+	return out, err
 }
 
 // InspectTree reads the subagent tree from rootPath and each child conversation's
@@ -74,10 +107,50 @@ func InspectTree(ctx context.Context, rootPath, filterID string) ([]AgentInspect
 	if err != nil {
 		return nil, err
 	}
-	return inspectState(ctx, rootPath, state, filterID)
+	return inspectState(state, filterID, func(rec SubagentRecord, item *AgentInspection) error {
+		snap, err := durablesession.InspectRecentConversationSnapshot(ctx, rootPath, rec.ID)
+		if err != nil {
+			return err
+		}
+		key := snap.LatestTurnKey
+		latest := snap.Turns[key]
+		target, err := turnTarget(durable.TurnSubmission{ConversationID: rec.ID, TurnKey: key, GenerationID: latest.GenerationID})
+		if err != nil {
+			return err
+		}
+		if item.projectTurn(target.Turn, durable.SubmissionStatus(latest.Status), snap.ActiveCancelReason) {
+			key = subagentTurnKey(rec.ID, item.LastTurn)
+		}
+		if item.LastTurn != 0 && item.LastStatus == "" {
+			last, ok := snap.Turns[key]
+			if !ok || !durable.SubmissionStatus(last.Status).Terminal() {
+				return fmt.Errorf("orchestrate: missing settled turn %q", key)
+			}
+			item.LastStatus, item.LastError = last.Status, last.Error
+			item.LastSummary = truncateSummary(last.Summary, state.MaxOutputBytes)
+		}
+		item.EntryCount, item.ToolCalls, item.ActiveTools = snap.EntryCount, snap.ToolCalls, snap.ActiveTools
+		if snap.ActivePhase != "" {
+			item.Phase = snap.ActivePhase
+		}
+		return nil
+	})
 }
 
-func inspectState(ctx context.Context, rootPath string, state SubagentTreeState, filterID string) ([]AgentInspection, error) {
+func (item *AgentInspection) projectTurn(turn int, status durable.SubmissionStatus, cancelReason string) (usePrevious bool) {
+	item.Phase, item.ActiveTurn, item.LastTurn = "idle", turn, turn
+	if status.Terminal() {
+		return false
+	}
+	if item.Cancelled && cancelReason != "" {
+		item.LastStatus, item.LastError = "canceled", cancelReason
+		return false
+	}
+	item.Running, item.Phase, item.LastTurn = true, "running", turn-1
+	return item.LastTurn > 0
+}
+
+func inspectState(state SubagentTreeState, filterID string, project func(SubagentRecord, *AgentInspection) error) ([]AgentInspection, error) {
 	filterID = strings.TrimSpace(filterID)
 	var records []SubagentRecord
 	if filterID != "" {
@@ -106,42 +179,10 @@ func inspectState(ctx context.Context, rootPath string, state SubagentTreeState,
 
 	out := make([]AgentInspection, 0, len(records))
 	for _, rec := range records {
-		item := AgentInspection{
-			ID:          rec.ID,
-			ParentID:    rec.ParentID,
-			Depth:       rec.Depth,
-			Mode:        rec.Mode,
-			WorkDir:     rec.WorkDir,
-			Running:     rec.Running,
-			Cancelled:   rec.Cancelled,
-			ActiveTurn:  rec.ActiveTurn,
-			LastTurn:    rec.LastTurn,
-			LastStatus:  rec.LastStatus,
-			LastSummary: rec.LastSummary,
-			LastError:   rec.LastError,
-		}
-		if rootPath != "" {
-			snap, err := durablesession.InspectConversationSnapshot(ctx, rootPath, rec.ID)
-			if err == nil {
-				item.EntryCount = snap.EntryCount
-				item.ToolCalls = snap.ToolCalls
-				item.ActiveTools = snap.ActiveTools
-				if snap.ActivePhase != "" {
-					item.Phase = snap.ActivePhase
-				} else if rec.Running {
-					item.Phase = "running"
-				} else {
-					item.Phase = "idle"
-				}
-			} else if rec.Running {
-				item.Phase = "running"
-			} else {
-				item.Phase = "idle"
-			}
-		} else if rec.Running {
-			item.Phase = "running"
-		} else {
-			item.Phase = "idle"
+		item := AgentInspection{ID: rec.ID, ParentID: rec.ParentID, Depth: rec.Depth,
+			Mode: rec.Mode, WorkDir: rec.WorkDir, Cancelled: rec.Cancelled}
+		if err := project(rec, &item); err != nil {
+			return nil, fmt.Errorf("inspect subagent %q: %w", rec.ID, err)
 		}
 		out = append(out, item)
 	}

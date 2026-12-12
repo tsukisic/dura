@@ -23,11 +23,11 @@ func (s *Session) SessionStatus(ctx context.Context) (sdk.SessionStatus, error) 
 		if task.Kind == generationKind && !task.Status.Terminal() {
 			status.GenerationID = int64(task.ID)
 			if !s.Busy() {
-				runnable, err := tx.HasRunnableConversation(s.conversationID(), task.ID)
+				reason, err := tx.GenerationStop(task.ID)
 				if err != nil {
 					return err
 				}
-				status.Parked = !runnable
+				status.Parked = reason == durable.ForegroundExternal || reason == durable.ForegroundTimed
 			}
 		}
 		progress, err = s.progressTx(tx, task)

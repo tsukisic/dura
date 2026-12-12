@@ -704,14 +704,14 @@ func (f *StandardSessionFactory) BuildToolCandidate(
 	if len(childConvIDs) == 0 {
 		return cand, closeAll, nil
 	}
-	state, _, err := orchestrate.DecodeTreeStateFromDocuments(raw.Documents)
+	records, err := orchestrate.DecodeSubagentRecords(raw.Documents)
 	if err != nil {
 		return ToolCandidate{}, nil, errors.Join(err, closeAll())
 	}
 	cand.ChildTools = make(map[string][]agent.Tool, len(childConvIDs))
 	journal := rt.cand.Journal
 	for _, cid := range childConvIDs {
-		rec, ok := state.Agents[cid]
+		rec, ok := records[cid]
 		if !ok {
 			continue
 		}

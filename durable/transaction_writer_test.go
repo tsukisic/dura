@@ -413,7 +413,7 @@ func TestTerminalCallbackUsesLiveTransactionAndRollsBackItsJob(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	phase, _, _, _, err := r.reserve(ctx, 0, scheduleAll, nil)
+	phase, _, _, _, err := r.reserve(ctx, 0, scheduleAll, nil, nil)
 	if err != nil || phase == nil {
 		t.Fatalf("reserve: %v, %v", phase, err)
 	}

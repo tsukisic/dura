@@ -458,7 +458,7 @@ func (m *TreeManager) resolveChild(ctx context.Context, root *durablesession.Ses
 	}, nil
 }
 
-// onChildSettleTx updates SubagentTreeState and releases write leases inside the
+// onChildSettleTx releases write leases and records cancellation inside the
 // exact transaction that settles a child conversation's submission. For unwaited
 // background subagents (NotifyTaskID == 0), it also enqueues a FollowUpKeep
 // notification into the parent conversation.
@@ -469,40 +469,26 @@ func (m *TreeManager) onChildSettleTx(tx *durable.Tx, sub durable.TurnSubmission
 	}
 	rec, ok := state.Agents[sub.ConversationID]
 	if !ok {
-		return nil
+		return fmt.Errorf("orchestrate: subagent %q not found at settlement", sub.ConversationID)
 	}
+	target, err := turnTarget(sub)
+	if err != nil {
+		return err
+	}
+	turn := target.Turn
 	cfg := m.config()
-	turn := parseSubagentTurnNumber(sub.TurnKey)
-	if turn <= 0 {
-		turn = rec.ActiveTurn
-	}
 	truncated := truncateSummary(summary, cfg.MaxOutputBytes)
 	status := string(sub.Status)
-	now := time.Now().UTC()
-	if root := m.session(); root != nil {
-		now = root.Now()
-	}
 
-	rec.Running = false
-	if sub.Status == durable.SubmissionCanceled {
-		rec.Cancelled = true
-	}
-	if turn >= rec.LastTurn {
-		rec.LastTurn = turn
-		rec.LastStatus = status
-		rec.LastSummary = truncated
-		rec.LastError = sub.Error
-	}
-	if rec.ActiveTaskID == sub.GenerationID || rec.ActiveKey == sub.TurnKey {
-		rec.ActiveTaskID = 0
-		rec.ActiveKey = ""
-	}
-	rec.UpdatedAt = now
-	state.Agents[rec.ID] = rec
 	if err := tx.DeleteWriteLeasesByConversation(rec.ID); err != nil {
 		return err
 	}
-
+	rec.Cancelled = rec.Cancelled || sub.Status == durable.SubmissionCanceled
+	rec.UpdatedAt = time.Now().UTC()
+	if root := m.session(); root != nil {
+		rec.UpdatedAt = root.Now()
+	}
+	state.Agents[rec.ID] = rec
 	if err := writeTreeStateTx(tx, state); err != nil {
 		return err
 	}
@@ -906,93 +892,7 @@ func (m *TreeManager) cancelSubtreeOnSession(ctx context.Context, root *durables
 	if root == nil {
 		return nil, errors.New("orchestrate: tree manager not attached")
 	}
-	if callerAgentID != "" && callerAgentID == targetID {
-		return nil, fmt.Errorf("orchestrate: subagent %q cannot cancel itself", callerAgentID)
-	}
-	if reason == "" {
-		reason = "canceled"
-	}
-	type canceledStop struct {
-		agentID  string
-		parentID string
-		turn     int
-		workDir  string
-	}
-	var (
-		ids      []string
-		parents  = make(map[string]string)
-		stops    []canceledStop
-		notFound bool
-		authErr  error
-	)
-	now := root.Now()
-	if err := root.Transaction(ctx, func(tx *durable.Tx) error {
-		state, err := readTreeStateTx(tx)
-		if err != nil {
-			return err
-		}
-		if _, ok := state.Agents[targetID]; !ok {
-			notFound = true
-			return nil
-		}
-		if callerAgentID != "" && !isStrictDescendant(state.Agents, callerAgentID, targetID) {
-			authErr = fmt.Errorf("orchestrate: subagent %q is not authorized to cancel %q (not a descendant)", callerAgentID, targetID)
-			return nil
-		}
-		ids = collectSubtreeIDs(state.Agents, targetID)
-		if _, err := tx.CancelConversationSubtree(targetID, reason, true); err != nil {
-			return err
-		}
-		for _, id := range ids {
-			rec := state.Agents[id]
-			parents[id] = rec.ParentID
-			rec.Cancelled = true
-			rec.Running = false
-			rec.ActiveTaskID = 0
-			rec.ActiveKey = ""
-			if rec.ActiveTurn > rec.LastTurn || (rec.ActiveTurn == rec.LastTurn && rec.LastStatus == "") {
-				rec.LastTurn = rec.ActiveTurn
-				rec.LastStatus = "canceled"
-				rec.LastError = reason
-				stops = append(stops, canceledStop{
-					agentID:  id,
-					parentID: rec.ParentID,
-					turn:     rec.LastTurn,
-					workDir:  rec.WorkDir,
-				})
-			}
-			rec.UpdatedAt = now
-			state.Agents[id] = rec
-		}
-		return writeTreeStateTx(tx, state)
-	}); err != nil {
-		return nil, err
-	}
-	if notFound {
-		return nil, fmt.Errorf("orchestrate: subagent %q not found", targetID)
-	}
-	if authErr != nil {
-		return nil, authErr
-	}
-
-	root.EnsureBackgroundScheduler()
-	for _, id := range ids {
-		_ = root.CloseChild(id)
-		parentLabel := parentLabelFor(parents[id])
-		m.recordTrace(trace.Event{
-			Kind:          "subagent_cancel",
-			TraceID:       m.traceIDForSession(root, ""),
-			AgentID:       id,
-			ParentAgentID: parentLabel,
-			Phase:         "cancel",
-			Status:        "canceled",
-			Engine:        string(EngineDurable),
-		})
-	}
-	for _, st := range stops {
-		m.notifySubagentStopForSession(root, st.agentID, parentLabelFor(st.parentID), st.turn, "canceled", "", reason, st.workDir, m.traceIDForSession(root, ""))
-	}
-	return ids, nil
+	return m.cancelTree(ctx, root, callerAgentID, targetID, reason, false)
 }
 
 // CancelAllActive cancels every currently active subagent (both foreground and
@@ -1005,70 +905,94 @@ func (m *TreeManager) cancelAllActiveForSession(ctx context.Context, root *durab
 	if root == nil {
 		return nil
 	}
+	_, err := m.cancelTree(ctx, root, "", durable.RootConversationID, reason, true)
+	return err
+}
+
+func (m *TreeManager) cancelTree(ctx context.Context, root *durablesession.Session, callerID, targetID, reason string, activeOnly bool) ([]string, error) {
+	if callerID != "" && callerID == targetID {
+		return nil, fmt.Errorf("orchestrate: subagent %q cannot cancel itself", callerID)
+	}
 	if reason == "" {
 		reason = "canceled"
 	}
-	type canceledStop struct {
-		agentID  string
-		parentID string
-		turn     int
-		workDir  string
+	type canceledAgent struct {
+		rec  SubagentRecord
+		turn int
 	}
-	var (
-		canceledIDs []string
-		stops       []canceledStop
-	)
-	now := root.Now()
+	var canceled []canceledAgent
 	if err := root.Transaction(ctx, func(tx *durable.Tx) error {
-		if _, err := tx.CancelConversationSubtree(durable.RootConversationID, reason, false); err != nil {
-			return err
-		}
 		state, err := readTreeStateTx(tx)
 		if err != nil {
 			return err
 		}
-		changed := false
-		for id, rec := range state.Agents {
-			if !rec.Running && rec.ActiveTaskID == 0 {
+		var ids []string
+		if activeOnly {
+			for id := range state.Agents {
+				ids = append(ids, id)
+			}
+		} else {
+			if _, ok := state.Agents[targetID]; !ok {
+				return fmt.Errorf("orchestrate: subagent %q not found", targetID)
+			}
+			if callerID != "" && !isStrictDescendant(state.Agents, callerID, targetID) {
+				return fmt.Errorf("orchestrate: subagent %q is not authorized to cancel %q (not a descendant)", callerID, targetID)
+			}
+			ids = collectSubtreeIDs(state.Agents, targetID)
+		}
+		if _, err := tx.CancelConversationSubtree(targetID, reason, !activeOnly); err != nil {
+			return err
+		}
+		now := root.Now()
+		for _, id := range ids {
+			rec := state.Agents[id]
+			view, err := readTurnViewTx(tx, rec)
+			if err != nil {
+				return err
+			}
+			running := view.running() && !rec.Cancelled
+			if activeOnly && !running {
 				continue
 			}
-			canceledIDs = append(canceledIDs, id)
-			rec.Cancelled = true
-			rec.Running = false
-			rec.ActiveTaskID = 0
-			rec.ActiveKey = ""
-			if rec.ActiveTurn > rec.LastTurn || (rec.ActiveTurn == rec.LastTurn && rec.LastStatus == "") {
-				rec.LastTurn = rec.ActiveTurn
-				rec.LastStatus = "canceled"
-				rec.LastError = reason
-				stops = append(stops, canceledStop{
-					agentID:  id,
-					parentID: rec.ParentID,
-					turn:     rec.LastTurn,
-					workDir:  rec.WorkDir,
-				})
+			item := canceledAgent{rec: rec}
+			if running {
+				item.turn = view.Turn
 			}
-			rec.UpdatedAt = now
+			canceled = append(canceled, item)
+			rec.Cancelled, rec.UpdatedAt = true, now
 			state.Agents[id] = rec
-			changed = true
 		}
-		if !changed {
+		if len(canceled) == 0 {
 			return nil
 		}
 		return writeTreeStateTx(tx, state)
 	}); err != nil {
-		return err
+		return nil, err
 	}
-	if len(canceledIDs) > 0 {
-		root.EnsureBackgroundScheduler()
-		for _, id := range canceledIDs {
-			_ = root.CloseChild(id)
+	if len(canceled) == 0 {
+		return nil, nil
+	}
+	root.EnsureBackgroundScheduler()
+	var ids []string
+	traceID := m.traceIDForSession(root, "")
+	for _, item := range canceled {
+		rec := item.rec
+		ids = append(ids, rec.ID)
+		if err := root.CloseChild(rec.ID); err != nil {
+			slog.Warn("orchestrate: close canceled child", "conversation_id", rec.ID, "error", err)
 		}
-		for _, st := range stops {
-			m.notifySubagentStopForSession(root, st.agentID, parentLabelFor(st.parentID), st.turn, "canceled", "", reason, st.workDir, m.traceIDForSession(root, ""))
+		parentLabel := parentLabelFor(rec.ParentID)
+		if !activeOnly {
+			m.recordTrace(trace.Event{
+				Kind: "subagent_cancel", TraceID: traceID, AgentID: rec.ID, ParentAgentID: parentLabel,
+				Phase: "cancel", Status: "canceled", Engine: string(EngineDurable),
+			})
+		}
+		if item.turn != 0 {
+			m.notifySubagentStopForSession(root, rec.ID, parentLabel, item.turn, "canceled", "", reason, rec.WorkDir, traceID)
 		}
 	}
-	return nil
+	return ids, nil
 }
 
 func (m *TreeManager) traceIDForSession(root *durablesession.Session, explicit string) string {
