@@ -16,6 +16,41 @@ import (
 	"github.com/tsukisic/dura/sdk/durabletool"
 )
 
+type followUpBarrierFactory struct {
+	*daemon.StandardSessionFactory
+	committed chan struct{}
+	release   chan struct{}
+}
+
+func (f followUpBarrierFactory) OpenSession(ctx context.Context, params daemon.SessionOpenParams) (daemon.ManagedSession, error) {
+	session, err := f.StandardSessionFactory.OpenSession(ctx, params)
+	if err != nil {
+		return nil, err
+	}
+	return followUpBarrierSession{ManagedSession: session, committed: f.committed, release: f.release}, nil
+}
+
+type followUpBarrierSession struct {
+	daemon.ManagedSession
+	committed chan struct{}
+	release   chan struct{}
+}
+
+func (s followUpBarrierSession) FollowUpMessage(msg agent.Message) error {
+	if err := s.ManagedSession.(interface{ FollowUpMessage(agent.Message) error }).FollowUpMessage(msg); err != nil {
+		return err
+	}
+	close(s.committed)
+	<-s.release
+	return nil
+}
+
+func (s followUpBarrierSession) ResumeWithQueuedTurn(ctx context.Context, beforeDrive func(context.Context, string) error) error {
+	return s.ManagedSession.(interface {
+		ResumeWithQueuedTurn(context.Context, func(context.Context, string) error) error
+	}).ResumeWithQueuedTurn(ctx, beforeDrive)
+}
+
 func TestACPFollowUpKeepsOwnSupervisedReceiptAcrossRestart(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -26,6 +61,8 @@ func TestACPFollowUpKeepsOwnSupervisedReceiptAcrossRestart(t *testing.T) {
 	t.Setenv("DURA_DATA_DIR", dataDir)
 	t.Setenv("DURA_MEMORY_DIR", t.TempDir())
 	entered, release := make(chan struct{}), make(chan struct{})
+	committed, returnFollowUp := make(chan struct{}), make(chan struct{})
+	defer close(returnFollowUp)
 	prov := &cwScriptedProvider{cw: 128000, fn: func(ctx context.Context, req agent.Request) (agent.Reply, error) {
 		switch lastPromptText(req) {
 		case "first":
@@ -61,7 +98,7 @@ func TestACPFollowUpKeepsOwnSupervisedReceiptAcrossRestart(t *testing.T) {
 		})
 		d, err := daemon.Start(ctx, daemon.Config{
 			DataDir: dataDir, HomeDir: home, DefaultCWD: root, Model: "test-model", DefaultSandboxMode: "danger-full-access",
-			SessionFactory: factory, DisableMemoryLoops: true, TickInterval: time.Hour,
+			SessionFactory: followUpBarrierFactory{factory, committed, returnFollowUp}, DisableMemoryLoops: true, TickInterval: time.Hour,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -94,12 +131,23 @@ func TestACPFollowUpKeepsOwnSupervisedReceiptAcrossRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := handle.(acp.FollowUpQueuer).FollowUp(ctx, text("second")); err != nil {
-		t.Fatal(err)
+	followUpDone := make(chan error, 1)
+	go func() { followUpDone <- handle.(acp.FollowUpQueuer).FollowUp(ctx, text("second")) }()
+	select {
+	case <-committed:
+	case err := <-followUpDone:
+		t.Fatalf("enqueue before commit: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
 	}
 	close(release)
-	if err := <-promptDone; !errors.Is(err, sdk.ErrSessionParked) {
-		t.Fatalf("follow-up result = %v, want parked", err)
+	select {
+	case err := <-promptDone:
+		if !errors.Is(err, sdk.ErrSessionParked) {
+			t.Fatalf("follow-up result = %v, want parked while enqueue caller is still blocked", err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
 	}
 	parked, _, err := first.Store().GetSupervisedRun(ctx, handle.ID())
 	if err != nil || parked.State != daemon.RunStateParked || parked.ActiveAttemptKey == "" || parked.ActiveAttemptKey == initial.ActiveAttemptKey {

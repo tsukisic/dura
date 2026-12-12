@@ -558,9 +558,18 @@ func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTermi
 		run.PendingPolicyJSON = ""
 	}
 
+	// A crash after settling the original ACP receipt can leave an accepted
+	// follow-up in the inbox before its generation is admitted.
+	queuedACP := run.Source == "acp" && !terminalBgOnly && run.State != RunStateBackoff &&
+		rootActive == 0 && stateErr == nil && slices.ContainsFunc(raw.Submissions, func(sub durable.TurnSubmission) bool {
+		return sub.ConversationID == durable.RootConversationID && sub.Kind == durable.SubmissionKindInput && sub.Status == durable.SubmissionQueued
+	}) && slices.ContainsFunc(raw.Submissions, func(sub durable.TurnSubmission) bool {
+		return sub.IsPrimary && sub.ConversationID == durable.RootConversationID && sub.TurnKey == run.ActiveAttemptKey && sub.Status == durable.SubmissionCompleted
+	})
+
 	// An interrupted interactive turn must be driven by an attached ACP
 	// client. Leave the kernel checkpoint available for explicit resume.
-	if hasLiveRoot && isSupervisedRunLive(run.State) && run.ApprovalMode == approvalModeAsk && !rootAborted {
+	if (hasLiveRoot || queuedACP) && isSupervisedRunLive(run.State) && run.ApprovalMode == approvalModeAsk && !rootAborted {
 		const reason = "acp_client_required"
 		if run.State != RunStateParked || run.Reason != reason {
 			if err := d.store.TransitionParked(ctx, run.SessionID, reason, time.Time{}); err != nil {
@@ -610,14 +619,14 @@ func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTermi
 
 	// Independent background work cannot supply the outcome of the root turn.
 	// A due retry still needs foreground admission when only background tasks live.
-	backgroundOnly := hasLiveTasks && !hasLiveRoot && stateErr == nil
+	backgroundOnly := hasLiveTasks && !hasLiveRoot && !queuedACP && stateErr == nil
 	if backgroundOnly && run.Source == "queue" && run.State == RunStateActive &&
 		!slices.ContainsFunc(raw.Submissions, func(sub durable.TurnSubmission) bool {
 			return sub.IsPrimary && sub.ConversationID == durable.RootConversationID && sub.TurnKey == run.ActiveAttemptKey
 		}) {
 		return
 	}
-	if hasLiveTasks && (!backgroundOnly || run.State != RunStateBackoff) {
+	if queuedACP || (hasLiveTasks && (!backgroundOnly || run.State != RunStateBackoff)) {
 		sess, openErr := d.factory.OpenSession(ctx, SessionOpenParams{
 			SessionID:           run.SessionID,
 			SessionDB:           run.SessionDB,
