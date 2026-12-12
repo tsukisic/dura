@@ -1020,6 +1020,13 @@ func (s *standardManagedSession) Resume(ctx context.Context) error {
 	return s.ds.Resume(ctx)
 }
 
+func (s *standardManagedSession) ResumeWithQueuedTurn(ctx context.Context, beforeDrive func(context.Context, string) error) error {
+	if err := s.checkTainted(); err != nil {
+		return err
+	}
+	return s.ds.ResumeWithQueuedTurn(ctx, beforeDrive)
+}
+
 func (s *standardManagedSession) WaitForBackgroundIdle(ctx context.Context) error {
 	return s.ds.WaitForBackgroundIdle(ctx)
 }

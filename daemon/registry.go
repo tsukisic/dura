@@ -778,6 +778,13 @@ func (r *SessionRegistry) OpenSession(ctx context.Context, connID string, req ac
 		}
 	}
 
+	if hasRun {
+		run, err = r.daemon.recoverACPRoot(ctx, run, raw)
+		if err != nil {
+			return nil, errors.Join(err, owner.Close())
+		}
+	}
+
 	additionalDirs, err := policy.NormalizeReadableRoots(resolvedCWD, req.AdditionalDirectories)
 	if err != nil {
 		_ = owner.Close()
@@ -832,25 +839,13 @@ func (r *SessionRegistry) OpenSession(ctx context.Context, connID string, req ac
 	r.sessions[id] = entry
 	r.mu.Unlock()
 
-	state := RunStateIdle
-	if hasRun && run.State != "" {
-		state = run.State
-	}
 	snapVer, snapJSON := extractPolicySnapshot(sess)
-	if err := r.daemon.store.UpsertSupervisedRun(ctx, SupervisedRun{
-		SessionID:               id,
-		SessionDB:               path,
-		JournalDir:              journalDir,
-		CWD:                     resolvedCWD,
-		Source:                  "acp",
-		State:                   state,
-		Model:                   sess.Model(),
-		ActiveExecMode:          sess.ExecMode(),
-		ActiveSandboxPolicyJSON: sess.SandboxPolicyJSON(),
-		PolicySnapshotVersion:   snapVer,
-		ActivePolicyJSON:        snapJSON,
-		EphemeralMCPBound:       ephemeralMCP,
-	}); err != nil {
+	run.SessionID, run.SessionDB, run.JournalDir, run.CWD = id, path, journalDir, resolvedCWD
+	run.Source, run.Model = "acp", sess.Model()
+	run.ActiveExecMode, run.ActiveSandboxPolicyJSON = sess.ExecMode(), sess.SandboxPolicyJSON()
+	run.PolicySnapshotVersion, run.ActivePolicyJSON = snapVer, snapJSON
+	run.EphemeralMCPBound = ephemeralMCP
+	if err := r.daemon.store.UpsertSupervisedRun(ctx, run); err != nil {
 		r.daemon.recordPersistError(ctx, "acp", "UpsertSupervisedRun", id, err, nil)
 	}
 	return &connSessionHandle{
@@ -1446,7 +1441,7 @@ func (h *connSessionHandle) drainQueuedFollowUps(turnCtx, driveCtx context.Conte
 		if pending == 0 {
 			return nil
 		}
-		if err := h.entry.session.Resume(driveCtx); err != nil {
+		if err := h.registry.daemon.resumeACPTurn(driveCtx, h.entry.session, h.ID(), "", h.entry.ephemeralMCP); err != nil {
 			if !errors.Is(err, context.Canceled) && !errors.Is(err, sdk.ErrSessionParked) {
 				h.registry.daemon.recordPersistError(driveCtx, "acp", "FollowUpDrain", h.entry.sessionID, err, map[string]any{"queued": pending})
 			}
@@ -1474,9 +1469,7 @@ func (h *connSessionHandle) ResumeTurn(ctx context.Context) error {
 		driveCtx := context.WithoutCancel(turnCtx)
 		stopAbort := context.AfterFunc(turnCtx, h.entry.session.Abort)
 		defer stopAbort()
-		resumeErr := h.entry.session.Resume(driveCtx)
-		daemon.handleTurnResult(driveCtx, h.ID(), run.ActiveAttemptKey, resumeErr)
-		return resumeErr
+		return daemon.resumeACPTurn(driveCtx, h.entry.session, h.ID(), run.ActiveAttemptKey, run.EphemeralMCPBound)
 	})
 }
 

@@ -124,6 +124,58 @@ func (d *Daemon) handleTurnResult(ctx context.Context, sessionID, attemptKey str
 	}
 }
 
+// resumeACPTurn updates the mirror for each admitted follow-up before it can run.
+// The session DB stays authoritative if the process dies between admission and
+// the mirror write.
+func (d *Daemon) resumeACPTurn(ctx context.Context, sess ManagedSession, sessionID, key string, ephemeralMCP bool) error {
+	var err, mirrorErr error
+	if queued, ok := sess.(interface {
+		ResumeWithQueuedTurn(context.Context, func(context.Context, string) error) error
+	}); ok {
+		err = queued.ResumeWithQueuedTurn(ctx, func(ctx context.Context, nextKey string) error {
+			mirrorErr = d.store.MarkTurnActive(ctx, sessionID, nextKey, nextKey, ephemeralMCP)
+			if mirrorErr != nil {
+				d.recordPersistError(ctx, "acp", "MarkTurnActive", sessionID, mirrorErr, map[string]any{"turnKey": nextKey})
+				return mirrorErr
+			}
+			key = nextKey
+			return nil
+		})
+	} else {
+		err = sess.Resume(ctx)
+	}
+	if ctx.Err() == nil && mirrorErr == nil && key != "" {
+		d.handleTurnResult(ctx, sessionID, key, err)
+	}
+	return err
+}
+
+func (d *Daemon) recoverACPRoot(ctx context.Context, run SupervisedRun, raw durable.RawInspection) (SupervisedRun, error) {
+	if run.Source != "acp" || run.State == RunStateNeedsAttention {
+		return run, nil
+	}
+	active, _, err := durablesession.ReadGenerationStateFromRaw(raw)
+	if err != nil || active == 0 {
+		return run, err
+	}
+	for _, sub := range raw.Submissions {
+		if !sub.IsPrimary || sub.ConversationID != durable.RootConversationID || sub.GenerationID != active || sub.Status.Terminal() {
+			continue
+		}
+		if isSupervisedRunLive(run.State) && run.ActiveAttemptKey == sub.TurnKey {
+			break
+		}
+		if err := d.store.MarkTurnActive(ctx, run.SessionID, sub.TurnKey, sub.TurnKey, run.EphemeralMCPBound); err != nil {
+			return run, err
+		}
+		run.State, run.Reason = RunStateActive, ""
+		run.BaseTurnKey, run.ActiveAttemptKey = sub.TurnKey, sub.TurnKey
+		run.NextRetryAt, run.LastError, run.AttemptCount = "", "", 0
+		break
+	}
+	return run, nil
+}
+
 func (d *Daemon) needsAttention(ctx context.Context, sessionID, reason, message string) {
 	if _, _, err := d.store.TransitionNeedsAttention(ctx, sessionID, reason, message); err != nil {
 		d.recordPersistError(ctx, "supervisor", "TransitionNeedsAttention", sessionID, err, map[string]any{"reason": reason})
@@ -340,6 +392,13 @@ func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTermi
 		d.store.RecordEvent(ctx, "supervisor", "inspect_error", run.SessionID, "InspectRaw failed", err.Error(), nil)
 		return
 	}
+	run, err = d.recoverACPRoot(ctx, run, raw)
+	if err != nil {
+		d.recordPersistError(ctx, "supervisor", "RecoverACPRoot", run.SessionID, err, nil)
+		return
+	}
+	terminalBgOnly = !isSupervisedRunLive(run.State) && !hasPendingPolicySwitch(run)
+
 	if terminalBgOnly && len(raw.LiveTasks) == 0 {
 		d.terminalBgChecked.Store(checkedKey, struct{}{})
 		return
@@ -585,9 +644,16 @@ func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTermi
 			d.handoffBackgroundSession(ctx, run.SessionID, "", sess)
 			return
 		}
-		resumeErr := sess.Resume(ctx)
-		if ctx.Err() == nil {
-			d.handleTurnResult(ctx, run.SessionID, run.ActiveAttemptKey, resumeErr)
+		if run.Source == "acp" {
+			if err := d.resumeACPTurn(ctx, sess, run.SessionID, run.ActiveAttemptKey, run.EphemeralMCPBound); err != nil &&
+				!errors.Is(err, sdk.ErrSessionParked) && ctx.Err() == nil {
+				d.store.RecordEvent(ctx, "supervisor", "resume_error", run.SessionID, "ACP resume failed", err.Error(), nil)
+			}
+		} else {
+			resumeErr := sess.Resume(ctx)
+			if ctx.Err() == nil {
+				d.handleTurnResult(ctx, run.SessionID, run.ActiveAttemptKey, resumeErr)
+			}
 		}
 		if err := sess.Close(); err != nil {
 			d.recordPersistError(ctx, "supervisor", "CloseSession", run.SessionID, err, nil)
