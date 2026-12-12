@@ -125,10 +125,18 @@ func (d *Daemon) handleTurnResult(ctx context.Context, sessionID, attemptKey str
 	}
 }
 
-// resumeACPTurn updates the mirror for each admitted follow-up before it can run.
-// The session DB stays authoritative if the process dies between admission and
-// the mirror write.
 func (d *Daemon) resumeACPTurn(ctx context.Context, sess ManagedSession, sessionID, key string, ephemeralMCP bool) error {
+	key, err := d.driveACPTurn(ctx, sess, sessionID, key, ephemeralMCP)
+	if key != "" && ctx.Err() == nil {
+		d.handleTurnResult(ctx, sessionID, key, err)
+	}
+	return err
+}
+
+// driveACPTurn publishes each admitted follow-up before it can run and returns
+// the turn key to settle. The session DB remains authoritative if publishing
+// the new key fails, in which case the caller must not settle an older turn.
+func (d *Daemon) driveACPTurn(ctx context.Context, sess ManagedSession, sessionID, key string, ephemeralMCP bool) (string, error) {
 	var err, mirrorErr error
 	if queued, ok := sess.(interface {
 		ResumeWithQueuedTurn(context.Context, func(context.Context, string) error) error
@@ -145,10 +153,25 @@ func (d *Daemon) resumeACPTurn(ctx context.Context, sess ManagedSession, session
 	} else {
 		err = sess.Resume(ctx)
 	}
-	if ctx.Err() == nil && mirrorErr == nil && key != "" {
-		d.handleTurnResult(ctx, sessionID, key, err)
+	if mirrorErr != nil {
+		key = ""
 	}
-	return err
+	return key, err
+}
+
+// finishRecoveredTurn completes the ownership handoff before publishing the
+// recovered outcome. Keep ACP attachment serialized across both operations.
+func (d *Daemon) finishRecoveredTurn(ctx context.Context, sess ManagedSession, run SupervisedRun, key string, turnErr error) {
+	lock := d.registry.sessionLock(run.SessionID)
+	lock.Lock()
+	defer lock.Unlock()
+	if err := sess.Close(); err != nil {
+		d.recordPersistError(ctx, "supervisor", "CloseSession", run.SessionID, err, nil)
+		return
+	}
+	if (key != "" || run.Source != "acp") && ctx.Err() == nil {
+		d.handleTurnResult(ctx, run.SessionID, key, turnErr)
+	}
 }
 
 func (d *Daemon) recoverACPRoot(ctx context.Context, run SupervisedRun, raw durable.RawInspection) (SupervisedRun, error) {
@@ -350,12 +373,11 @@ func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTermi
 	run = fresh
 	checkedKey := terminalBgCheckKey(run)
 
-	// Serialize idle/terminal policy reconciliation and interactive recovery
-	// with ACP attachment. In ask mode the parked row can become visible
-	// before the inspection OwnerHandle is released. Keep the registry lock
-	// until after that release so session/resume can take ownership immediately.
+	// Serialize inspection of ACP sessions and idle/terminal policy recovery
+	// with attachment. Keep the registry lock until the inspection owner is
+	// released or handed to a managed session that will drive the turn.
 	unlockAttachment := func() {}
-	if !isSupervisedRunLive(run.State) || run.ApprovalMode == approvalModeAsk {
+	if !isSupervisedRunLive(run.State) || run.Source == "acp" {
 		idMu := d.registry.sessionLock(run.SessionID)
 		idMu.Lock()
 		unlockAttachment = sync.OnceFunc(idMu.Unlock)
@@ -663,20 +685,17 @@ func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTermi
 		// The live session now owns the DB. ACP attach should not wait for
 		// model execution under the registry lock.
 		unlockAttachment()
+		key := run.ActiveAttemptKey
+		var resumeErr error
 		if run.Source == "acp" {
-			if err := d.resumeACPTurn(ctx, sess, run.SessionID, run.ActiveAttemptKey, run.EphemeralMCPBound); err != nil &&
-				!errors.Is(err, sdk.ErrSessionParked) && ctx.Err() == nil {
-				d.store.RecordEvent(ctx, "supervisor", "resume_error", run.SessionID, "ACP resume failed", err.Error(), nil)
+			key, resumeErr = d.driveACPTurn(ctx, sess, run.SessionID, key, run.EphemeralMCPBound)
+			if resumeErr != nil && !errors.Is(resumeErr, sdk.ErrSessionParked) && ctx.Err() == nil {
+				d.store.RecordEvent(ctx, "supervisor", "resume_error", run.SessionID, "ACP resume failed", resumeErr.Error(), nil)
 			}
 		} else {
-			resumeErr := sess.Resume(ctx)
-			if ctx.Err() == nil {
-				d.handleTurnResult(ctx, run.SessionID, run.ActiveAttemptKey, resumeErr)
-			}
+			resumeErr = sess.Resume(ctx)
 		}
-		if err := sess.Close(); err != nil {
-			d.recordPersistError(ctx, "supervisor", "CloseSession", run.SessionID, err, nil)
-		}
+		d.finishRecoveredTurn(ctx, sess, run, key, resumeErr)
 		return
 	}
 
@@ -718,12 +737,7 @@ func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTermi
 		})
 		unlockAttachment()
 		retryErr := sess.RetryFailedTurn(ctx, run.BaseTurnKey, nextAttemptKey)
-		if ctx.Err() == nil {
-			d.handleTurnResult(ctx, run.SessionID, nextAttemptKey, retryErr)
-		}
-		if err := sess.Close(); err != nil {
-			d.recordPersistError(ctx, "supervisor", "CloseSession", run.SessionID, err, nil)
-		}
+		d.finishRecoveredTurn(ctx, sess, run, nextAttemptKey, retryErr)
 		return
 	}
 

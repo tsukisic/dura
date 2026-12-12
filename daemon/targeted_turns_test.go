@@ -267,9 +267,10 @@ func newTurnReconcileFixture(t *testing.T) (*Daemon, QueueEvent, SupervisedRun) 
 }
 
 type recoveryTestFactory struct {
-	config  sdk.Config
-	closer  func() error
-	session *durablesession.Session
+	config      sdk.Config
+	closer      func() error
+	beforeClose func()
+	session     *durablesession.Session
 }
 
 func (f *recoveryTestFactory) BuildToolCatalog(context.Context, SessionOpenParams) ([]agent.Tool, func() error, error) {
@@ -296,10 +297,33 @@ func (f *recoveryTestFactory) OpenSession(ctx context.Context, params SessionOpe
 		return nil, err
 	}
 	f.session = s
-	return &standardManagedSession{ds: s}, nil
+	managed := &standardManagedSession{ds: s}
+	if f.beforeClose != nil {
+		return recoverySessionCloseProbe{ManagedSession: managed, beforeClose: f.beforeClose}, nil
+	}
+	return managed, nil
 }
 
-func TestSupervisorInteractiveTriageSerializesACPAttachment(t *testing.T) {
+type recoverySessionCloseProbe struct {
+	ManagedSession
+	beforeClose func()
+}
+
+func (s recoverySessionCloseProbe) Close() error {
+	s.beforeClose()
+	return s.ManagedSession.Close()
+}
+
+func TestSupervisorRecoverySerializesACPAttachment(t *testing.T) {
+	for _, mode := range []string{approvalModeAsk, approvalModeAuto} {
+		t.Run(mode, func(t *testing.T) {
+			checkACPRecoveryHandoff(t, mode)
+		})
+	}
+}
+
+func checkACPRecoveryHandoff(t *testing.T, mode string) {
+	t.Helper()
 	t.Setenv("HOME", t.TempDir())
 	ctx := t.Context()
 	d, _, run := newTurnReconcileFixture(t)
@@ -329,25 +353,45 @@ func TestSupervisorInteractiveTriageSerializesACPAttachment(t *testing.T) {
 	if err := d.store.UpsertSupervisedRun(ctx, run); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.store.SetApprovalMode(ctx, run.SessionID, approvalModeAsk); err != nil {
+	if err := d.store.SetApprovalMode(ctx, run.SessionID, mode); err != nil {
 		t.Fatal(err)
 	}
 
-	checked := false
-	factory := &recoveryTestFactory{config: config, closer: func() error {
-		checked = true
+	checkAttachmentLock := func() {
 		lock := d.registry.sessionLock(run.SessionID)
 		if lock.TryLock() {
 			lock.Unlock()
 			t.Error("ACP attachment could enter while the supervisor still owns the database")
 		}
-		return nil
-	}}
+	}
+	triaged, closed := false, false
+	factory := &recoveryTestFactory{
+		config: config,
+		closer: func() error {
+			triaged = true
+			checkAttachmentLock()
+			return nil
+		},
+		beforeClose: func() {
+			closed = true
+			checkAttachmentLock()
+			current, found, err := d.store.GetSupervisedRun(ctx, run.SessionID)
+			if err != nil || !found || current.State != RunStateActive {
+				t.Errorf("session closed after publishing outcome: state=%s found=%t err=%v", current.State, found, err)
+			}
+		},
+	}
 	d.factory, d.registry = factory, newSessionRegistry(d, factory)
 	d.reconcileOneRun(ctx, run)
+	wantReason := "acp_client_required"
+	if mode == approvalModeAuto {
+		wantReason = "session_parked"
+	}
 	parked, ok, err := d.store.GetSupervisedRun(ctx, run.SessionID)
-	if !checked || err != nil || !ok || parked.State != RunStateParked || parked.Reason != "acp_client_required" {
-		t.Fatalf("interactive handoff: triaged=%v run=%+v found=%t err=%v", checked, parked, ok, err)
+	if !triaged || closed != (mode == approvalModeAuto) || err != nil || !ok ||
+		parked.State != RunStateParked || parked.Reason != wantReason {
+		t.Fatalf("recovery handoff: triaged=%v closed=%v state=%s/%s found=%t err=%v",
+			triaged, closed, parked.State, parked.Reason, ok, err)
 	}
 	owner, err := durable.AcquireOwnership(run.SessionDB)
 	if err != nil {
