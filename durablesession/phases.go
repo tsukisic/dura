@@ -271,7 +271,7 @@ func (s *Session) generate(ctx context.Context, task *durable.TaskContext) error
 		if err := tx.RecordIntent(phaseModel, request); err != nil {
 			return err
 		}
-		return s.startAssistantProgressTx(tx, request.ID)
+		return s.startAssistantProgressTx(tx, request)
 	}); err != nil {
 		return err
 	}
@@ -295,6 +295,7 @@ func (s *Session) generate(ctx context.Context, task *durable.TaskContext) error
 			if current.Status != durable.Running || current.Phase != phaseModel || current.CancelRequested {
 				return nil
 			}
+			s.clearAssistantProgress(tx, request.ID)
 			return tx.UpdateRunningCheckpoint(task.Task().ID, phaseModel, cleared)
 		})
 		if err != nil && !errors.Is(err, durable.ErrClosed) && !errors.Is(err, context.Canceled) {
@@ -313,7 +314,7 @@ func (s *Session) generate(ctx context.Context, task *durable.TaskContext) error
 			return err
 		}
 		emitted = true
-		if err := s.appendAssistantProgress(ctx, task, request.ID, block); err != nil {
+		if err := s.appendAssistantProgress(ctx, request.ID, block); err != nil {
 			return err
 		}
 		s.emit(agent.Event{Type: agent.EventMessageDelta, Block: &block})
@@ -396,9 +397,6 @@ func (s *Session) completeModel(ctx context.Context, task *durable.TaskContext, 
 		}
 	}
 	if s.controls.AutoCompaction() && agent.IsContextOverflow(err) && !request.OverflowRetried {
-		if err := task.Commit(ctx, s.clearAssistantProgress); err != nil {
-			return err
-		}
 		if err := s.startModelCompaction(ctx, task, request, "overflow", 1, err); err != nil {
 			return err
 		}
@@ -438,9 +436,7 @@ func (s *Session) completeModel(ctx context.Context, task *durable.TaskContext, 
 			return err
 		}
 		turn.AssistantIndex = state.Count
-		if err := s.startToolRoundProgress(tx, turn); err != nil {
-			return err
-		}
+		s.clearAssistantProgress(tx, request.ID)
 		if len(calls) > 0 {
 			// Every call runs as its own durable tool task.
 			return waitToolTasks(tx, &turn)
@@ -478,7 +474,7 @@ func (s *Session) failModelWith(ctx context.Context, task *durable.TaskContext, 
 			status = "canceled"
 		}
 		if failure.Code != "" {
-			if err := s.setRunFailureTx(tx, failure); err != nil {
+			if err := setRunFailureTx(tx, s.conversationID(), failure); err != nil {
 				return err
 			}
 		}

@@ -38,6 +38,7 @@ func (s *Session) startModelCompaction(
 		if err != nil {
 			return err
 		}
+		s.clearAssistantProgress(tx, request.ID)
 		return tx.Wait(phaseCompaction, wait, wait.TaskID)
 	})
 }

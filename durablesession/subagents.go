@@ -237,6 +237,9 @@ func (s *Session) SubmitChildTurnTx(tx *durable.Tx, req ChildTurnRequest) (Child
 		return ChildTurnReceipt{}, err
 	}
 
+	if err := root.clearConversationProgress(tx, req.ConversationID, true); err != nil {
+		return ChildTurnReceipt{}, err
+	}
 	state.Active = genID
 	state.Aborted = false
 	state.TurnCount = 0
@@ -299,7 +302,7 @@ func (s *Session) publishChildEntry(convID string, entry transcript.Entry) {
 	}
 }
 
-func (s *Session) resolveSession(ctx context.Context, convID string) (*Session, error) {
+func (s *Session) resolveSession(ctx context.Context, convID string) (resolved *Session, err error) {
 	root := s.Root()
 	if convID == "" || convID == durable.RootConversationID {
 		return root, nil
@@ -393,7 +396,12 @@ func (s *Session) resolveSession(ctx context.Context, convID string) (*Session, 
 		baseModel:       spec.Config.Model,
 		system:          spec.Config.System,
 	}
-	child.live.init(context.Background(), defaultProgressFlushInterval)
+	child.lifeCtx, child.cancelLife = context.WithCancel(context.WithoutCancel(root.lifeCtx))
+	defer func() {
+		if resolved == nil {
+			child.cancelLife()
+		}
+	}()
 	if _, err := child.SetTools(spec.Config.Tools); err != nil {
 		if spec.Close != nil {
 			_ = spec.Close()
@@ -450,7 +458,7 @@ func (s *Session) CloseChild(convID string) error {
 	if child == nil {
 		return nil
 	}
-	child.stopLiveProgressNoFlush()
+	child.cancelLife()
 	child.releasePin()
 	if child.childCloser != nil {
 		return child.childCloser()
@@ -470,9 +478,7 @@ func (s *Session) CloseAllChildren() error {
 	root.childrenMu.Unlock()
 	var errs []error
 	for _, child := range children {
-		if err := child.stopLiveProgress(); err != nil {
-			errs = append(errs, err)
-		}
+		child.cancelLife()
 		child.releasePin()
 		if child.childCloser != nil {
 			if err := child.childCloser(); err != nil {

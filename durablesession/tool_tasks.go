@@ -224,12 +224,6 @@ func (s *Session) parkOnGate(ctx context.Context, task *durable.TaskContext, pre
 		return s.failToolTaskMeta(ctx, task, prep.input, "beforeTool approval expired", toolExecMeta{PreToolDenied: true})
 	}
 	return task.Commit(ctx, func(tx *durable.Tx) error {
-		if err := s.editToolProgressTx(tx, prep.input.RequestID, prep.input.Index, func(tool *ToolProgress) bool {
-			tool.TaskID, tool.Status = prep.snapshot.ID, ToolSleeping
-			return true
-		}); err != nil {
-			return err
-		}
 		return tx.Sleep(toolCallPhase, prep.point, until, sleep.Signals...)
 	})
 }
@@ -310,7 +304,8 @@ func (s *Session) enterExecute(ctx context.Context, task *durable.TaskContext, p
 			}
 		}
 		if err := task.Commit(ctx, func(tx *durable.Tx) error {
-			return s.startToolProgressTx(tx, intent.TaskID, input.RequestID, input.Index)
+			s.startToolProgressTx(tx, intent.TaskID, input.RequestID, input.Index)
+			return nil
 		}); err != nil {
 			return err
 		}
@@ -347,7 +342,8 @@ func (s *Session) enterExecute(ctx context.Context, task *durable.TaskContext, p
 			if _, err := tx.RecordToolIntent(intent); err != nil {
 				return err
 			}
-			return s.startToolProgressTx(tx, intent.TaskID, input.RequestID, input.Index)
+			s.startToolProgressTx(tx, intent.TaskID, input.RequestID, input.Index)
+			return nil
 		}); err != nil {
 			cleanupPreImage(context.WithoutCancel(ctx), recovery, intent.SnapshotRef)
 			if leaseConflict != nil {
@@ -403,7 +399,7 @@ func (s *Session) enterExecute(ctx context.Context, task *durable.TaskContext, p
 				return errors.Join(err, fmt.Errorf("rollback pre-image: %w", rbErr))
 			}
 		}
-		if rewindErr := s.rewindRolledBack(ctx, recovery, intent, point); rewindErr != nil {
+		if rewindErr := s.rewindRolledBack(ctx, recovery, intent, input, point); rewindErr != nil {
 			err = errors.Join(err, fmt.Errorf("rewind rolled-back intent: %w", rewindErr))
 		}
 	}
@@ -415,13 +411,14 @@ func (s *Session) enterExecute(ctx context.Context, task *durable.TaskContext, p
 // It drops the unsettled intent and returns the task to the call phase, so a
 // later recovery never re-applies the stale pre-image over writes made after
 // the lock is released.
-func (s *Session) rewindRolledBack(ctx context.Context, recovery *durable.ToolRecovery, intent durable.ToolIntent, point toolCheckpoint) error {
+func (s *Session) rewindRolledBack(ctx context.Context, recovery *durable.ToolRecovery, intent durable.ToolIntent, input toolTaskInput, point toolCheckpoint) error {
 	point.IntentID, point.Replay, point.CanonicalPath, point.PinnedFingerprint = "", "", "", ""
 	cleanupCtx := context.WithoutCancel(ctx)
 	if err := s.rt.Transaction(cleanupCtx, func(tx *durable.Tx) error {
 		if err := tx.DeleteToolIntent(intent.TaskID, intent.Key); err != nil {
 			return err
 		}
+		s.clearToolProgress(tx, input.RequestID, input.Index)
 		return tx.UpdateRunningCheckpoint(intent.TaskID, toolCallPhase, point)
 	}); err != nil {
 		return err
@@ -443,7 +440,8 @@ func (s *Session) finishEffect(ctx context.Context, task *durable.TaskContext, p
 		if err := tx.SettleToolIntent(intent.TaskID, intent.Key, status, raw, reason); err != nil {
 			return err
 		}
-		return s.setToolProgressStatus(tx, prep.input.RequestID, prep.input.Index, ToolDone)
+		s.clearToolProgress(tx, prep.input.RequestID, prep.input.Index)
+		return nil
 	}
 	if status == durable.ToolFailed || (status == durable.ToolInterrupted && ctx.Err() == nil) {
 		err = task.Commit(ctx, func(tx *durable.Tx) error {
@@ -624,9 +622,7 @@ func (s *Session) parkTool(ctx context.Context, task *durable.TaskContext, prep 
 			if err := tx.DeleteToolIntent(prep.snapshot.ID, toolIntentKey(input)); err != nil && !errors.Is(err, durable.ErrNotFound) {
 				return err
 			}
-			if err := s.setToolProgressStatus(tx, input.RequestID, input.Index, ToolSleeping); err != nil {
-				return err
-			}
+			s.clearToolProgress(tx, input.RequestID, input.Index)
 			return tx.Sleep(toolParkedPhase, point, park.Until, park.Signals...)
 		})
 	}
@@ -654,9 +650,7 @@ func (s *Session) parkTool(ctx context.Context, task *durable.TaskContext, prep 
 		if err := tx.DeleteToolIntent(prep.snapshot.ID, toolIntentKey(input)); err != nil && !errors.Is(err, durable.ErrNotFound) {
 			return err
 		}
-		if err := s.setToolProgressStatus(tx, input.RequestID, input.Index, ToolWaiting); err != nil {
-			return err
-		}
+		s.clearToolProgress(tx, input.RequestID, input.Index)
 		return tx.WaitTasks(toolParkedPhase, point, policy, park.On...)
 	})
 }
@@ -718,9 +712,7 @@ func (s *Session) abortToolTask(ctx context.Context, task *durable.TaskContext) 
 				return err
 			}
 		}
-		if err := s.setToolProgressStatus(tx, input.RequestID, input.Index, ToolDone); err != nil {
-			return err
-		}
+		s.clearToolProgress(tx, input.RequestID, input.Index)
 		return tx.Abort(receipt)
 	})
 	if err == nil {
@@ -796,9 +788,7 @@ func (s *Session) settleToolTaskMeta(ctx context.Context, task *durable.TaskCont
 		Skipped:       meta.Skipped,
 	}
 	err := task.Commit(ctx, func(tx *durable.Tx) error {
-		if err := s.setToolProgressStatus(tx, input.RequestID, input.Index, ToolDone); err != nil {
-			return err
-		}
+		s.clearToolProgress(tx, input.RequestID, input.Index)
 		switch status {
 		case durable.Failed:
 			return tx.Fail(result.Output[0].Text, receipt)

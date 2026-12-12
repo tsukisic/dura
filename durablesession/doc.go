@@ -42,9 +42,8 @@
 //
 // Events use agent.Event and are delivered synchronously during an operation.
 // Progress exposes the current assistant partial and tool output from an
-// in-memory buffer flushed periodically to SQLite. Each stored progress
-// snapshot replaces the preceding one. A reopened session marks recovered
-// partials as interrupted and resumes from its committed transcript.
+// session-local buffer. A reopened session resumes from its committed
+// transcript and task checkpoints.
 // Message-end events follow the SQLite commit.
 // A listener may inspect state, queue input, update configuration, or call
 // Abort. Start or close operations outside callbacks.

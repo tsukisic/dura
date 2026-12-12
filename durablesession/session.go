@@ -71,6 +71,8 @@ type Session struct {
 	transcriptMu    sync.Mutex
 	turnAdmissionMu sync.Mutex
 	live            liveProgressState
+	lifeCtx         context.Context
+	cancelLife      context.CancelFunc
 	notify          notifyDispatcher
 	closeOnce       sync.Once
 	closeErr        error
@@ -113,7 +115,7 @@ func executionControls(config sdk.Config) (*sdk.Controls, error) {
 	return config.ExecutionControls()
 }
 
-func openSession(ctx context.Context, path string, config sdk.Config, opts Options, openRuntime func() (*durable.Runtime, error)) (*Session, error) {
+func openSession(ctx context.Context, path string, config sdk.Config, opts Options, openRuntime func() (*durable.Runtime, error)) (opened *Session, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -130,7 +132,6 @@ func openSession(ctx context.Context, path string, config sdk.Config, opts Optio
 		onChildSettleTx: opts.OnChildSettleTx,
 		onChildSettled:  opts.OnChildSettled,
 	}
-	s.live.init(ctx, opts.ProgressFlushInterval)
 	if _, err := s.SetTools(config.Tools); err != nil {
 		return nil, err
 	}
@@ -139,6 +140,13 @@ func openSession(ctx context.Context, path string, config sdk.Config, opts Optio
 		return nil, err
 	}
 	s.rt = rt
+	// The Open deadline governs startup only. Gates also wake after Open returns.
+	s.lifeCtx, s.cancelLife = context.WithCancel(context.WithoutCancel(ctx))
+	defer func() {
+		if opened == nil {
+			s.cancelLife()
+		}
+	}()
 	err = rt.Register(durable.TaskDefinition{
 		Kind: generationKind, Version: schemaVersion, InitialPhase: phasePrepare,
 		Phases: map[string]durable.PhaseFunc{
@@ -178,9 +186,6 @@ func openSession(ctx context.Context, path string, config sdk.Config, opts Optio
 		s.sessionHookApplied = state.SessionHookApplied
 	}
 	if err != nil {
-		return nil, errors.Join(err, rt.Close())
-	}
-	if err := s.restoreProgress(ctx); err != nil {
 		return nil, errors.Join(err, rt.Close())
 	}
 	projection, err := transcript.NewTree(ctx, s.entries)
@@ -254,7 +259,7 @@ func (s *Session) closeSession(retainOwner bool) (*durable.OwnerHandle, error) {
 			<-active.done
 		}
 		<-inputDone
-		liveCloseErr := s.stopLiveProgress()
+		s.cancelLife()
 		s.releasePin()
 		var rtCloseErr error
 		if retainOwner {
@@ -262,7 +267,7 @@ func (s *Session) closeSession(retainOwner bool) (*durable.OwnerHandle, error) {
 		} else {
 			rtCloseErr = s.rt.Close()
 		}
-		s.closeErr = errors.Join(liveCloseErr, rtCloseErr)
+		s.closeErr = rtCloseErr
 		if bg != nil {
 			<-bg.done
 			if bg.err != nil && !errors.Is(bg.err, context.Canceled) && !errors.Is(bg.err, durable.ErrClosed) {

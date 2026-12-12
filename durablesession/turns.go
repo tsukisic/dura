@@ -838,13 +838,13 @@ type SessionSnapshot struct {
 	Progress     Progress
 }
 
-// InspectSnapshot reads committed state, live progress, and tool statistics from a
+// InspectSnapshot reads committed state, recovery progress, and tool statistics from a
 // durable session database without acquiring the exclusive .dura-owner.lock.
 func InspectSnapshot(ctx context.Context, path string) (SessionSnapshot, error) {
 	return InspectConversationSnapshot(ctx, path, durable.RootConversationID)
 }
 
-// InspectConversationSnapshot reads committed state, live progress, and tool
+// InspectConversationSnapshot reads committed state, recovery progress, and tool
 // statistics for one conversation (root or subagent) in the session database
 // without acquiring the exclusive .dura-owner.lock.
 func InspectConversationSnapshot(ctx context.Context, path, convID string) (SessionSnapshot, error) {
@@ -873,26 +873,27 @@ func InspectConversationSnapshot(ctx context.Context, path, convID string) (Sess
 				snap.Turns[sub.TurnKey] = turnRecordOf(sub, submissionSummary(entriesByID, sub))
 			}
 		}
+		snap.Progress, err = readProgress(view.Document)
+		if err != nil {
+			return err
+		}
 		if state.Active != 0 {
 			task, err := view.Task(state.Active)
-			if err == nil {
-				snap.ActiveStatus = task.Status
-				snap.ActivePhase = task.Phase
-			} else if !errors.Is(err, durable.ErrNotFound) {
+			if err != nil && !errors.Is(err, durable.ErrNotFound) {
 				return err
 			}
-		}
-		if liveDoc, err := view.Document(liveDocument); err == nil {
-			if progress, decErr := decodeProgress(liveDoc); decErr == nil {
-				snap.Progress = progress
-				for _, t := range progress.Tools {
-					if t.Status != ToolDone {
-						snap.ActiveTools = append(snap.ActiveTools, t.Name)
+			snap.ActiveStatus, snap.ActivePhase = task.Status, task.Phase
+			if task.Kind == generationKind && !task.Status.Terminal() && task.Phase == phaseToolTasks {
+				tools, err := toolRoundProgress(task, view.Task)
+				if err != nil {
+					return err
+				}
+				for _, tool := range tools {
+					if tool.Status != ToolDone {
+						snap.ActiveTools = append(snap.ActiveTools, tool.Name)
 					}
 				}
 			}
-		} else if !errors.Is(err, durable.ErrNotFound) {
-			return err
 		}
 		for _, entry := range entries {
 			if entry.Message != nil && entry.Message.Role == "assistant" {

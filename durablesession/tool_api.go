@@ -28,8 +28,7 @@ type Options struct {
 	Trace *trace.Recorder
 	// TestHook is an optional synchronization/fault-injection callback for tests.
 	TestHook func(event string) error
-	// ProgressFlushInterval overrides the periodic SQLite flush interval for
-	// streaming live progress (defaults to 1s when <= 0).
+	// Deprecated: Progress is held in memory. This option is ignored.
 	ProgressFlushInterval time.Duration
 	// ChildResolver lazily constructs a child conversation's Session view when
 	// a phase executes for a non-root ConversationID.
