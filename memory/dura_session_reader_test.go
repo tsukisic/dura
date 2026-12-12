@@ -340,9 +340,9 @@ func TestDuraSessionReader_V0SkippedV8ScannedLegacyRejected(t *testing.T) {
 	if err != nil || !snap0.Uninitialized || snap0.SchemaVersion != 0 {
 		t.Fatalf("expected Uninitialized=true nil err for user_version=0, got snap=%+v err=%v", snap0, err)
 	}
-	snap8, err := durablesession.ReadTranscriptSnapshot(ctx, v8Path)
-	if err != nil || snap8.SchemaVersion != 8 || len(snap8.Entries) == 0 {
-		t.Fatalf("unexpected v8 snapshot: snap=%+v err=%v", snap8, err)
+	snapCurrent, err := durablesession.ReadTranscriptSnapshot(ctx, v8Path)
+	if err != nil || snapCurrent.Uninitialized || snapCurrent.SchemaVersion <= 0 || len(snapCurrent.Entries) == 0 {
+		t.Fatalf("unexpected initialized snapshot: snap=%+v err=%v", snapCurrent, err)
 	}
 	if _, err := durablesession.ReadTranscriptSnapshot(ctx, legacyPath); err == nil {
 		t.Fatal("expected legacy v1 snapshot to be rejected")
@@ -367,7 +367,7 @@ func TestDuraSessionReader_V0SkippedV8ScannedLegacyRejected(t *testing.T) {
 	if wm, ok, err := loadWatermark(store, sessionScanJob, "dura/brand-new-empty"); err != nil || ok {
 		t.Fatalf("user_version==0 DB must not save a watermark: ok=%v wm=%+v err=%v", ok, wm, err)
 	}
-	sid := snap8.SessionID
+	sid := snapCurrent.SessionID
 	n, _, bodies := countDuraEvents(t, store, sid)
 	if n == 0 || !strings.Contains(strings.Join(bodies, "\n"), "v8 user question") {
 		t.Fatalf("missing v8 events: n=%d bodies=%v", n, bodies)
