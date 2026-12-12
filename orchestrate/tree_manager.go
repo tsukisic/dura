@@ -553,8 +553,10 @@ func (m *TreeManager) onChildSettled(sub durable.TurnSubmission, summary string)
 	traceID := m.traceIDForSession(root, "")
 	status := string(sub.Status)
 
-	m.recordTrace(trace.Event{
+	m.recordTrace(root, trace.Event{
 		Kind:          "subagent_complete",
+		TaskID:        int64(sub.GenerationID),
+		StepID:        sub.TurnKey,
 		TraceID:       traceID,
 		AgentID:       sub.ConversationID,
 		ParentAgentID: parentLabel,
@@ -1079,7 +1081,7 @@ func (m *TreeManager) cancelTree(ctx context.Context, root *durablesession.Sessi
 		}
 		parentLabel := parentLabelFor(rec.ParentID)
 		if !activeOnly {
-			m.recordTrace(trace.Event{
+			m.recordTrace(root, trace.Event{
 				Kind: "subagent_cancel", TraceID: traceID, AgentID: rec.ID, ParentAgentID: parentLabel,
 				Phase: "cancel", Status: "canceled", Engine: string(EngineDurable),
 			})
@@ -1101,10 +1103,19 @@ func (m *TreeManager) traceIDForSession(root *durablesession.Session, explicit s
 	return ""
 }
 
-func (m *TreeManager) recordTrace(ev trace.Event) {
+func (m *TreeManager) recordTrace(root *durablesession.Session, ev trace.Event) {
 	cfg := m.config()
-	if cfg.Trace != nil {
-		_ = cfg.Trace.Record(ev)
+	if cfg.Trace == nil {
+		return
+	}
+	if root != nil {
+		ev.SessionID = root.SessionID()
+	}
+	if ev.ConversationID == "" {
+		ev.ConversationID = ev.AgentID
+	}
+	if err := cfg.Trace.Record(ev); err != nil {
+		slog.Warn("orchestrate: record trace", "kind", ev.Kind, "conversation_id", ev.ConversationID, "error", err)
 	}
 }
 
@@ -1202,7 +1213,7 @@ func (m *TreeManager) notifySubagentStopForSession(root *durablesession.Session,
 			err := hooks.SubagentStop(notifyCtx, ev)
 			dur := time.Since(started).Milliseconds()
 			if err != nil {
-				m.recordTrace(trace.Event{
+				m.recordTrace(root, trace.Event{
 					Kind:          "hook_degraded",
 					Phase:         "SubagentStop",
 					TraceID:       traceID,
@@ -1215,7 +1226,7 @@ func (m *TreeManager) notifySubagentStopForSession(root *durablesession.Session,
 				})
 				return
 			}
-			m.recordTrace(trace.Event{
+			m.recordTrace(root, trace.Event{
 				Kind:          "hook_run",
 				Phase:         "SubagentStop",
 				TraceID:       traceID,

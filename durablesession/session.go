@@ -506,7 +506,7 @@ func (s *Session) abortParked(id durable.TaskID) {
 	})
 	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, durable.ErrClosed) {
 		slog.Warn("durablesession: parked abort failed", "task_id", id, "error", err)
-		s.recordHookTrace(trace.Event{
+		trace.RecordEvent(s.observeStep(ctx, id, trace.Event{}), nil, trace.Event{
 			Kind:      "parked_abort_error",
 			Phase:     "abort",
 			Status:    "error",

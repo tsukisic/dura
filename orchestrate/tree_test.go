@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,6 +19,7 @@ import (
 	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/durablesession"
 	"github.com/tsukisic/dura/filejournal"
+	"github.com/tsukisic/dura/internal/inspect"
 	"github.com/tsukisic/dura/sdk"
 	"github.com/tsukisic/dura/sdk/durabletool"
 	"github.com/tsukisic/dura/trace"
@@ -711,7 +713,8 @@ func TestUnifiedWriteDirectoryLeasesAliasesAndFileJournalRecovery(t *testing.T) 
 }
 
 func TestCancelAbortCloseResumeAndLockFreeInspect(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
+	t.Setenv("HOME", t.TempDir())
 	workDir := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "lifecycle.sqlite")
 	tracePath := filepath.Join(t.TempDir(), "trace.jsonl")
@@ -747,6 +750,10 @@ func TestCancelAbortCloseResumeAndLockFreeInspect(t *testing.T) {
 		Tools:    mgr1.Tools(),
 	}, mgr1.SessionOptions())
 	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s1.Prompt(ctx, "start root conversation"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -911,12 +918,18 @@ func TestCancelAbortCloseResumeAndLockFreeInspect(t *testing.T) {
 		_ = mgr4.ReleaseWriteLease(ctx, lk)
 	}
 
-	// Confirm subagent_cancel trace event was written.
-	_ = rec.Close()
-	events, err := trace.ReadFile(tracePath, trace.Filter{Kind: "subagent_cancel"})
-	if err != nil || len(events) == 0 {
-		t.Fatalf("expected subagent_cancel trace events, got %d err=%v", len(events), err)
+	report, err := inspect.Build(ctx, dbPath, tracePath)
+	if err != nil {
+		t.Fatal(err)
 	}
+	for _, conversation := range report.Conversations {
+		if conversation.ID == "c-cancel" && slices.ContainsFunc(conversation.Events, func(ev trace.Event) bool {
+			return ev.Kind == "subagent_cancel" && ev.SessionID == report.SessionID && ev.ConversationID == conversation.ID
+		}) {
+			return
+		}
+	}
+	t.Fatal("inspect did not attach the cancellation to c-cancel")
 }
 
 func TestCancelVsCompleteRaceConsistency(t *testing.T) {

@@ -145,7 +145,8 @@ func (s *Session) prepare(ctx context.Context, task *durable.TaskContext) error 
 		if len(prompts) > 0 {
 			var contexts []string
 			for _, item := range prompts {
-				text, err := s.runContextHook(ctx, "BeforePrompt", "", "", func(ctx context.Context) (string, error) {
+				hookCtx := s.observeStep(ctx, snapshot.ID, trace.Event{StepID: item.EntryID})
+				text, err := s.runContextHook(hookCtx, "BeforePrompt", "", "", func(ctx context.Context) (string, error) {
 					res, hookErr := hooks.BeforePrompt(ctx, BeforePromptEvent{
 						SessionID: sid,
 						EventID:   item.EntryID,

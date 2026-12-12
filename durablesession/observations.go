@@ -13,14 +13,14 @@ func (s *Session) observeStep(ctx context.Context, taskID durable.TaskID, ev tra
 	if rec == nil {
 		return ctx
 	}
-	root := s.Root()
-	root.mu.Lock()
-	ev.SessionID = root.sessionID
-	root.mu.Unlock()
-	id := agent.IdentityFromContext(s.identityContext(ctx))
+	return trace.WithStep(ctx, rec, s.observationStep(agent.IdentityFromContext(s.identityContext(ctx)), taskID, ev))
+}
+
+func (s *Session) observationStep(id agent.RequestIdentity, taskID durable.TaskID, ev trace.Event) trace.Event {
+	ev.SessionID = s.Root().SessionID()
 	ev.TraceID, ev.AgentID, ev.ParentAgentID = id.TraceID, id.AgentID, id.ParentAgentID
 	ev.ConversationID, ev.TaskID = s.conversationID(), int64(taskID)
-	return trace.WithStep(ctx, rec, ev)
+	return ev
 }
 
 func (s *Session) observeTool(ctx context.Context, taskID durable.TaskID, input toolTaskInput) context.Context {

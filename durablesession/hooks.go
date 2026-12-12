@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -71,13 +72,9 @@ const (
 )
 
 type notifyJob struct {
-	phase         string
-	status        string
-	traceID       string
-	agentID       string
-	parentAgentID string
-	traceRec      *trace.Recorder
-	run           func(ctx context.Context) error
+	step     trace.Event
+	traceRec *trace.Recorder
+	run      func(ctx context.Context) error
 }
 
 type notifyDispatcher struct {
@@ -90,27 +87,16 @@ type notifyDispatcher struct {
 	cancel  context.CancelFunc
 }
 
-func recordNotifyTrace(rec *trace.Recorder, ev trace.Event) {
-	if rec == nil {
+func recordNotifyDropped(job notifyJob, errKind string) {
+	if job.traceRec == nil {
 		return
 	}
-	if ev.AgentID == "" {
-		ev.AgentID = "root"
+	ev := job.step
+	ev.Kind = string(HookTraceNotifyDropped)
+	ev.Disposition, ev.ErrorKind = string(HookDispositionDropped), errKind
+	if err := job.traceRec.Record(ev); err != nil {
+		slog.Warn("durablesession: record dropped hook", "phase", ev.Phase, "error", err)
 	}
-	_ = rec.Record(ev)
-}
-
-func recordNotifyDropped(job notifyJob, errKind string) {
-	recordNotifyTrace(job.traceRec, trace.Event{
-		Kind:          string(HookTraceNotifyDropped),
-		Phase:         job.phase,
-		TraceID:       job.traceID,
-		AgentID:       job.agentID,
-		ParentAgentID: job.parentAgentID,
-		Disposition:   string(HookDispositionDropped),
-		Status:        job.status,
-		ErrorKind:     errKind,
-	})
 }
 
 func (d *notifyDispatcher) enqueue(job notifyJob) bool {
@@ -166,33 +152,17 @@ func (d *notifyDispatcher) loop(baseCtx context.Context) {
 func (d *notifyDispatcher) execJob(baseCtx context.Context, job notifyJob) {
 	ctx, cancel := context.WithTimeout(baseCtx, defaultNotifyHookTimeout)
 	defer cancel()
+	ctx = trace.WithStep(ctx, job.traceRec, job.step)
 	started := time.Now()
 	err := job.run(ctx)
-	dur := time.Since(started).Milliseconds()
+	ev := job.step
+	ev.DurationMS = time.Since(started).Milliseconds()
 	if err != nil {
-		recordNotifyTrace(job.traceRec, trace.Event{
-			Kind:          string(HookTraceDegraded),
-			Phase:         job.phase,
-			TraceID:       job.traceID,
-			AgentID:       job.agentID,
-			ParentAgentID: job.parentAgentID,
-			Disposition:   string(FailOpen),
-			Status:        job.status,
-			DurationMS:    dur,
-			ErrorKind:     classifyHookError(err),
-		})
-		return
+		ev.Kind, ev.Disposition, ev.ErrorKind = string(HookTraceDegraded), string(FailOpen), classifyHookError(err)
+	} else {
+		ev.Kind, ev.Disposition = string(HookTraceRun), string(HookDispositionNotified)
 	}
-	recordNotifyTrace(job.traceRec, trace.Event{
-		Kind:          string(HookTraceRun),
-		Phase:         job.phase,
-		TraceID:       job.traceID,
-		AgentID:       job.agentID,
-		ParentAgentID: job.parentAgentID,
-		Disposition:   string(HookDispositionNotified),
-		Status:        job.status,
-		DurationMS:    dur,
-	})
+	trace.RecordEvent(ctx, nil, ev)
 }
 
 func (d *notifyDispatcher) close(drainTimeout time.Duration) {
@@ -478,22 +448,8 @@ func (s *Session) currentTrace() *trace.Recorder {
 	return s.traceRec
 }
 
-func (s *Session) recordHookTrace(ev trace.Event) {
-	rec := s.currentTrace()
-	if rec == nil {
-		return
-	}
-	if ev.TraceID == "" {
-		ev.TraceID = s.TraceID()
-	}
-	if ev.AgentID == "" {
-		ev.AgentID = "root"
-	}
-	_ = rec.Record(ev)
-}
-
-func (s *Session) recordHookOutcome(phase, toolName, toolCallID string, kind HookTraceKind, disp HookDisposition, status string, durMS int64, errKind string) {
-	s.recordHookTrace(trace.Event{
+func recordHookOutcome(ctx context.Context, phase, toolName, toolCallID string, kind HookTraceKind, disp HookDisposition, status string, durMS int64, errKind string) {
+	trace.RecordEvent(ctx, nil, trace.Event{
 		Kind:        string(kind),
 		Phase:       phase,
 		ToolName:    toolName,
@@ -513,7 +469,7 @@ func (s *Session) runContextHook(ctx context.Context, phase, toolName, toolCallI
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
-		s.recordHookOutcome(phase, toolName, toolCallID, HookTraceDegraded, HookDisposition(FailOpen), "error", dur, classifyHookError(hookErr))
+		recordHookOutcome(ctx, phase, toolName, toolCallID, HookTraceDegraded, HookDisposition(FailOpen), "error", dur, classifyHookError(hookErr))
 		return "", nil
 	}
 	trimmed := strings.TrimSpace(text)
@@ -521,7 +477,7 @@ func (s *Session) runContextHook(ctx context.Context, phase, toolName, toolCallI
 	if trimmed != "" {
 		disp = HookDispositionInjected
 	}
-	s.recordHookOutcome(phase, toolName, toolCallID, HookTraceRun, disp, "ok", dur, "")
+	recordHookOutcome(ctx, phase, toolName, toolCallID, HookTraceRun, disp, "ok", dur, "")
 	return trimmed, nil
 }
 
@@ -607,7 +563,8 @@ func (s *Session) ensureSessionStartHook(ctx context.Context) error {
 		CWD:       s.cwd,
 		TraceID:   s.TraceID(),
 	}
-	injected, err := s.runContextHook(ctx, "SessionStart", "", "", func(ctx context.Context) (string, error) {
+	hookCtx := s.observeStep(ctx, 0, trace.Event{StepID: ev.EventID})
+	injected, err := s.runContextHook(hookCtx, "SessionStart", "", "", func(ctx context.Context) (string, error) {
 		res, hookErr := hooks.SessionStart(ctx, ev)
 		return res.AdditionalContext, hookErr
 	})
@@ -777,7 +734,7 @@ func (s *Session) evalPreToolUse(ctx context.Context, in preToolGateInput) (preT
 		eval.Decision = PreToolDeny
 		eval.Reason = reason
 		eval.EffectiveArguments = nil
-		s.recordHookOutcome("PreToolUse", in.ToolName, in.CallID, HookTraceDeny, disp, "denied", dur, errKind)
+		recordHookOutcome(ctx, "PreToolUse", in.ToolName, in.CallID, HookTraceDeny, disp, "denied", dur, errKind)
 	}
 
 	if hookErr != nil {
@@ -794,7 +751,7 @@ func (s *Session) evalPreToolUse(ctx context.Context, in preToolGateInput) (preT
 			policy = FailOpen
 		}
 		errKind := classifyHookError(hookErr)
-		s.recordHookOutcome("PreToolUse", in.ToolName, in.CallID, HookTraceDegraded, HookDisposition(policy), "error", dur, errKind)
+		recordHookOutcome(ctx, "PreToolUse", in.ToolName, in.CallID, HookTraceDegraded, HookDisposition(policy), "error", dur, errKind)
 		if policy == FailClosed {
 			denyPreTool(fmt.Sprintf("PreToolUse hook failed (fail-closed): %v", hookErr), HookDispositionFailClosed, errKind)
 		}
@@ -806,7 +763,7 @@ func (s *Session) evalPreToolUse(ctx context.Context, in preToolGateInput) (preT
 		denyPreTool(reason, HookDispositionDeny, "")
 	} else if res.Sleep != nil {
 		eval.Sleep = res.Sleep
-		s.recordHookOutcome("PreToolUse", in.ToolName, in.CallID, HookTraceRun, HookDispositionSleep, "sleep", dur, "")
+		recordHookOutcome(ctx, "PreToolUse", in.ToolName, in.CallID, HookTraceRun, HookDispositionSleep, "sleep", dur, "")
 	} else {
 		disp := HookDispositionAllow
 		if trimmed := bytes.TrimSpace(res.UpdatedInput); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
@@ -821,7 +778,7 @@ func (s *Session) evalPreToolUse(ctx context.Context, in preToolGateInput) (preT
 			}
 		}
 		if eval.Decision == PreToolAllow {
-			s.recordHookOutcome("PreToolUse", in.ToolName, in.CallID, HookTraceRun, disp, "ok", dur, "")
+			recordHookOutcome(ctx, "PreToolUse", in.ToolName, in.CallID, HookTraceRun, disp, "ok", dur, "")
 		}
 	}
 	return eval, nil
@@ -833,6 +790,7 @@ func toolArgsDigest(raw json.RawMessage) string {
 }
 
 type postToolItem struct {
+	TaskID        durable.TaskID
 	EventID       string
 	CallID        string
 	ToolName      string
@@ -865,7 +823,10 @@ func (s *Session) runPostToolHooks(ctx context.Context, items []postToolItem) ([
 			errText = extractToolErrorText(item.Message)
 		}
 		respJSON := marshalToolResponse(item.Message, errText)
-		text, err := s.runContextHook(ctx, "PostToolUse", item.ToolName, item.CallID, func(ctx context.Context) (string, error) {
+		hookCtx := s.observeStep(ctx, item.TaskID, trace.Event{
+			StepID: item.EventID, ToolCallID: item.CallID, ToolName: item.ToolName,
+		})
+		text, err := s.runContextHook(hookCtx, "PostToolUse", item.ToolName, item.CallID, func(ctx context.Context) (string, error) {
 			res, hookErr := hooks.PostToolUse(ctx, PostToolUseEvent{
 				SessionID:    sid,
 				EventID:      item.EventID,
@@ -915,10 +876,8 @@ func (s *Session) turnEndNotification(genTaskID durable.TaskID, status, errMsg s
 		TraceID:      traceID,
 	}
 	return &notifyJob{
-		phase:    "TurnEnd",
-		status:   status,
-		traceID:  traceID,
-		agentID:  ev.AgentID,
+		step: s.observationStep(agent.RequestIdentity{AgentID: ev.AgentID, TraceID: ev.TraceID},
+			genTaskID, trace.Event{Phase: "TurnEnd", Status: status, StepID: ev.EventID}),
 		traceRec: s.currentTrace(),
 		run: func(ctx context.Context) error {
 			identity := agent.RequestIdentity{AgentID: ev.AgentID, TraceID: ev.TraceID}
@@ -951,13 +910,14 @@ func (s *Session) NotifySubagentStopWithHooks(_ context.Context, hooks HookMiddl
 	if ev.EventID == "" {
 		ev.EventID = fmt.Sprintf("%s:turn:%d:%s", ev.SubagentID, ev.Turn, ev.Status)
 	}
-	s.Root().notify.enqueue(notifyJob{
-		phase:         "SubagentStop",
-		status:        ev.Status,
-		traceID:       ev.TraceID,
-		agentID:       ev.SubagentID,
-		parentAgentID: ev.ParentAgentID,
-		traceRec:      s.currentTrace(),
+	root := s.Root()
+	root.notify.enqueue(notifyJob{
+		step: trace.Event{
+			SessionID: root.SessionID(), ConversationID: ev.SubagentID, StepID: ev.EventID,
+			TraceID: ev.TraceID, AgentID: ev.SubagentID, ParentAgentID: ev.ParentAgentID,
+			Phase: "SubagentStop", Status: ev.Status,
+		},
+		traceRec: s.currentTrace(),
 		run: func(ctx context.Context) error {
 			return hooks.SubagentStop(ctx, ev)
 		},

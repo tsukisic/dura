@@ -421,7 +421,7 @@ func (s *Session) reportToolProgress(ctx context.Context, requestID string, inde
 	if err := s.appendToolProgress(ctx, requestID, index, update); err != nil &&
 		!errors.Is(err, context.Canceled) && !errors.Is(err, durable.ErrClosed) {
 		slog.Warn("durablesession: tool progress update failed", "tool", block.Name, "call_id", block.ID, "error", err)
-		s.recordHookTrace(trace.Event{
+		trace.RecordEvent(ctx, s.currentTrace(), trace.Event{
 			Kind:       "live_progress_error",
 			Phase:      "tool_progress",
 			ToolName:   block.Name,

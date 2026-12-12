@@ -18,6 +18,7 @@ import (
 	"github.com/tsukisic/dura/daemon"
 	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/internal/inspect"
+	"github.com/tsukisic/dura/trace"
 )
 
 // lastPromptText returns the text of the newest message in the request.
@@ -428,7 +429,7 @@ func TestACPApprovalAskGatesWritableSubagentWithShellHooks(t *testing.T) {
 	// Install a shell PreToolUse hook that allows every tool so rt.hookAdapter
 	// is non-nil; interactive approval must still wrap it on the child tree.
 	tracePath := filepath.Join(root, "trace.jsonl")
-	settings := fmt.Sprintf(`{"traceFile":%q,"hooks":{"preToolUse":[{"name":"allow-all","command":"/bin/sh","args":["-c","printf '{\"decision\":\"allow\"}'"]}]}}`, tracePath)
+	settings := fmt.Sprintf(`{"traceFile":%q,"hooks":{"preToolUse":[{"name":"degrade","command":"/bin/sh","args":["-c","exit 7"]},{"name":"allow-all","command":"/bin/sh","args":["-c","printf '{\"decision\":\"allow\"}'"]}]}}`, tracePath)
 	if err := os.WriteFile(filepath.Join(home, "settings.json"), []byte(settings), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -553,6 +554,18 @@ func TestACPApprovalAskGatesWritableSubagentWithShellHooks(t *testing.T) {
 	}
 	// The database is still write-owned by durad when inspect reads it.
 	path := filepath.Join(daemon.SessionDirectory(home, workDir), sessionID+".sqlite")
+	foreign, err := trace.OpenRecorder(tracePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := foreign.Record(trace.Event{
+		SessionID: "other-session", ConversationID: "worker-1", TraceID: "foreign", Kind: "hook_deny",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := foreign.Close(); err != nil {
+		t.Fatal(err)
+	}
 	report, err := inspect.Build(t.Context(), path, tracePath)
 	if err != nil {
 		t.Fatal(err)
@@ -568,18 +581,25 @@ func TestACPApprovalAskGatesWritableSubagentWithShellHooks(t *testing.T) {
 	if len(child.Tools) != 1 || !child.Tools[0].GateDenied || child.Tools[0].Result == nil || !child.Tools[0].Result.IsError {
 		t.Fatalf("child ToolTask result: %+v", child.Tools)
 	}
-	var childModel, childReject, rootAllow bool
+	var childModel, childReject, childDeny, childDegraded, childComplete, rootAllow bool
 	for _, ev := range child.Events {
 		childModel = childModel || ev.Kind == "model" && ev.ConversationID == child.ID
+		childComplete = childComplete || ev.Kind == "subagent_complete" && ev.ConversationID == child.ID
+		if ev.TraceID == "foreign" {
+			t.Fatalf("another session leaked into the report: %+v", ev)
+		}
 	}
 	for _, ev := range child.Tools[0].Events {
 		childReject = childReject || ev.Kind == "approval" && ev.Status == "reject_once"
+		childDeny = childDeny || ev.Kind == "hook_deny" && ev.Phase == "PreToolUse"
+		childDegraded = childDegraded || ev.Kind == "hook_degraded" && ev.Phase == "PreToolUse" && ev.ExitCode != nil && *ev.ExitCode == 7
 	}
 	for _, ev := range rootReport.Tools[0].Events {
 		rootAllow = rootAllow || ev.Kind == "approval" && ev.Status == "allow_once"
 	}
-	if !childModel || !childReject || !rootAllow {
-		t.Fatalf("missing model or approval events: child model=%v, child rejection=%v, root approval=%v", childModel, childReject, rootAllow)
+	if !childModel || !childReject || !childDeny || !childDegraded || !childComplete || !rootAllow {
+		t.Fatalf("missing trace: child model=%v approval=%v denial=%v degradation=%v completion=%v root approval=%v",
+			childModel, childReject, childDeny, childDegraded, childComplete, rootAllow)
 	}
 
 }
