@@ -267,7 +267,17 @@ func placeInbox(ctx context.Context, tx *durable.Tx, convID string, state *persi
 	}
 	switch opts.Boundary {
 	case boundaryTurnAdvance:
-		res.HasWork = state.hasQueuedInput() || opts.ContinueTools
+		if convID == durable.RootConversationID {
+			// Steering is absorbed by the running generation; a queued root
+			// follow-up is a separate generation so that its later failure can
+			// never re-settle the answer this generation already produced.
+			res.HasWork = state.hasInboxMode(inboxSteer) || opts.ContinueTools
+		} else {
+			// A child follow-up carries the [subagent_result] of the delegation the
+			// parent is currently waiting for, so it stays inside this generation
+			// (bounded by MaxTurns).
+			res.HasWork = state.hasQueuedInput() || opts.ContinueTools
+		}
 		if !res.HasWork {
 			return res, nil
 		}
@@ -283,7 +293,9 @@ func placeInbox(ctx context.Context, tx *durable.Tx, convID string, state *persi
 	mode, count := inboxFollowUp, opts.FollowUpMode
 	if state.hasInboxMode(inboxSteer) {
 		mode, count = inboxSteer, opts.SteeringMode
-	} else if opts.Boundary == boundaryTurnAdvance && opts.ContinueTools {
+	} else if opts.Boundary == boundaryTurnAdvance && (opts.ContinueTools || convID == durable.RootConversationID) {
+		// Keep the root follow-up queued; the next generation admits it through
+		// boundaryAdmitQueued with its own primary receipt.
 		return res, nil
 	}
 	state.Inbox = slices.DeleteFunc(state.Inbox, func(item inboxItem) bool {

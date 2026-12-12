@@ -7,7 +7,10 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1040,5 +1043,309 @@ func TestCorruptInboxDocumentFailsValidation(t *testing.T) {
 				t.Fatalf("expected corrupt inbox %s to fail validation", name)
 			}
 		})
+	}
+}
+
+// lastUserPrompt returns the text of the newest user message in a request.
+func lastUserPrompt(req agent.Request) string {
+	for i := len(req.Messages) - 1; i >= 0; i-- {
+		if msg := req.Messages[i]; msg.Role == "user" && len(msg.Content) > 0 {
+			return msg.Content[0].Text
+		}
+	}
+	return ""
+}
+
+// followUpSeparatingProvider blocks the first answered turn until release is
+// closed, answers it with answer, and fails the turn anchored on failOn.
+func followUpSeparatingProvider(entered, release chan struct{}, answer, failOn string) agent.Provider {
+	var once sync.Once
+	return terminalRecoveryProvider(func(ctx context.Context, req agent.Request) (agent.Reply, error) {
+		if prompt := lastUserPrompt(req); prompt == failOn {
+			return agent.Reply{}, fmt.Errorf("provider failed for %q", prompt)
+		}
+		once.Do(func() { close(entered) })
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return agent.Reply{}, ctx.Err()
+		}
+		return agent.Reply{StopReason: "stop", Content: []agent.Block{{Type: "text", Text: answer}}}, nil
+	})
+}
+
+func awaitTestSignal(t *testing.T, ctx context.Context, ch <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+}
+
+func readRootSubmissions(t *testing.T, ctx context.Context, s *Session) []durable.TurnSubmission {
+	t.Helper()
+	var subs []durable.TurnSubmission
+	if err := s.Transaction(ctx, func(tx *durable.Tx) error {
+		var err error
+		subs, err = tx.Submissions(durable.RootConversationID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return subs
+}
+
+func generationReceipts(t *testing.T, ctx context.Context, s *Session, gen durable.TaskID) []durable.TurnSubmission {
+	t.Helper()
+	var subs []durable.TurnSubmission
+	if err := s.Transaction(ctx, func(tx *durable.Tx) error {
+		var err error
+		subs, err = tx.GenerationSubmissions(gen)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return subs
+}
+
+func rootSubmissionSummary(t *testing.T, ctx context.Context, s *Session, sub durable.TurnSubmission) string {
+	t.Helper()
+	var summary string
+	if err := s.Transaction(ctx, func(tx *durable.Tx) error {
+		var err error
+		summary, err = submissionSummaryTx(tx, sub)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return summary
+}
+
+// TestRootFollowUpSettlesInOwnGenerationAfterCompletedPrompt verifies that a
+// follow-up queued while a root prompt runs is settled by its own generation:
+// the answer that already completed keeps its completed receipt when the
+// follow-up fails afterwards.
+func TestRootFollowUpSettlesInOwnGenerationAfterCompletedPrompt(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	entered, release := make(chan struct{}), make(chan struct{})
+	controls := sdk.NewControls(false)
+	controls.SetAutoRetry(false)
+	s, err := Open(ctx, filepath.Join(t.TempDir(), "root-followup.sqlite"), sdk.Config{
+		Model: "fixture", Controls: controls,
+		Provider: followUpSeparatingProvider(entered, release, "answer-A", "F"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+
+	done := make(chan error, 1)
+	go func() { done <- s.Prompt(ctx, "A") }()
+	awaitTestSignal(t, ctx, entered)
+	if err := s.FollowUp("F"); err != nil {
+		t.Fatal(err)
+	}
+	queue, err := s.Queue(ctx, false)
+	if err != nil || !slices.Equal(queue.FollowUp, []string{"F"}) {
+		t.Fatalf("queued follow-up = %+v, %v", queue, err)
+	}
+	close(release)
+
+	// A settles before F runs, so only F's own generation fails.
+	if err := <-done; err == nil || !strings.Contains(err.Error(), `provider failed for "F"`) {
+		t.Fatalf("prompt error = %v, want the follow-up failure", err)
+	}
+
+	subs := readRootSubmissions(t, ctx, s)
+	if len(subs) != 2 {
+		t.Fatalf("root receipts = %+v", subs)
+	}
+	prompt, followUp := subs[0], subs[1]
+	if !prompt.IsPrimary || !followUp.IsPrimary {
+		t.Fatalf("expected two primary receipts, got %+v", subs)
+	}
+	if prompt.GenerationID == 0 || followUp.GenerationID == 0 || prompt.GenerationID == followUp.GenerationID {
+		t.Fatalf("generations = %d and %d, want distinct", prompt.GenerationID, followUp.GenerationID)
+	}
+	if prompt.Status != durable.SubmissionCompleted || prompt.AnswerEntryID == "" {
+		t.Fatalf("prompt receipt = %+v", prompt)
+	}
+	if got := rootSubmissionSummary(t, ctx, s, prompt); got != "answer-A" {
+		t.Fatalf("prompt answer = %q, want answer-A", got)
+	}
+	if followUp.Status != durable.SubmissionFailed || followUp.AnswerEntryID != "" {
+		t.Fatalf("follow-up receipt = %+v", followUp)
+	}
+}
+
+// TestPromptWithKeyLeavesQueuedFollowUpForResume verifies that PromptWithKey
+// returns the completed outcome of its own generation while the queued
+// follow-up stays queued until Resume drives it in a fresh generation.
+func TestPromptWithKeyLeavesQueuedFollowUpForResume(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	entered, release := make(chan struct{}), make(chan struct{})
+	controls := sdk.NewControls(false)
+	controls.SetAutoRetry(false)
+	s, err := Open(ctx, filepath.Join(t.TempDir(), "keyed-followup.sqlite"), sdk.Config{
+		Model: "fixture", Controls: controls,
+		Provider: followUpSeparatingProvider(entered, release, "answer-A", "F"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+
+	type keyedOutcome struct {
+		outcome TurnOutcome
+		err     error
+	}
+	done := make(chan keyedOutcome, 1)
+	go func() {
+		outcome, err := s.PromptWithKey(ctx, "turn-a", "A")
+		done <- keyedOutcome{outcome: outcome, err: err}
+	}()
+	awaitTestSignal(t, ctx, entered)
+	if err := s.FollowUp("F"); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+
+	result := <-done
+	if result.err != nil || result.outcome.Status != "completed" || result.outcome.Summary != "answer-A" {
+		t.Fatalf("PromptWithKey = %+v, %v", result.outcome, result.err)
+	}
+
+	subs := readRootSubmissions(t, ctx, s)
+	if len(subs) != 2 {
+		t.Fatalf("root receipts = %+v", subs)
+	}
+	prompt, followUp := subs[0], subs[1]
+	if prompt.Status != durable.SubmissionCompleted || prompt.GenerationID == 0 || !prompt.IsPrimary {
+		t.Fatalf("prompt receipt = %+v", prompt)
+	}
+	if followUp.Status != durable.SubmissionQueued || followUp.GenerationID != 0 || followUp.IsPrimary {
+		t.Fatalf("follow-up must stay queued after PromptWithKey: %+v", followUp)
+	}
+
+	// Resume drains the queue into a new generation; its failure is its own.
+	if err := s.Resume(ctx); err == nil || !strings.Contains(err.Error(), `provider failed for "F"`) {
+		t.Fatalf("resume = %v, want the follow-up failure", err)
+	}
+	subs = readRootSubmissions(t, ctx, s)
+	if len(subs) != 2 {
+		t.Fatalf("root receipts after resume = %+v", subs)
+	}
+	promptAfter, followUpAfter := subs[0], subs[1]
+	if promptAfter.Status != durable.SubmissionCompleted || promptAfter.GenerationID != prompt.GenerationID {
+		t.Fatalf("completed prompt was re-settled: %+v", promptAfter)
+	}
+	if followUpAfter.Status != durable.SubmissionFailed || !followUpAfter.IsPrimary ||
+		followUpAfter.GenerationID == 0 || followUpAfter.GenerationID == promptAfter.GenerationID {
+		t.Fatalf("follow-up receipt after resume = %+v", followUpAfter)
+	}
+}
+
+// TestRootSteerStaysInGenerationWhileFollowUpSettlesAlone verifies that an
+// in-turn steer is absorbed by the running generation while a queued follow-up
+// still settles in its own generation.
+func TestRootSteerStaysInGenerationWhileFollowUpSettlesAlone(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	toolEntered, releaseTool := make(chan struct{}), make(chan struct{})
+	hold := rfSimpleTool{name: "hold", exec: func(ctx context.Context, _ json.RawMessage) ([]agent.Block, error) {
+		close(toolEntered)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-releaseTool:
+			return []agent.Block{{Type: "text", Text: "held"}}, nil
+		}
+	}}
+	var calls atomic.Int32
+	provider := rfProvider{fn: func(_ context.Context, req agent.Request) (agent.Reply, error) {
+		if calls.Add(1) == 1 {
+			return agent.Reply{
+				StopReason: "tool_use",
+				Content:    []agent.Block{{Type: "tool_call", ID: "c-hold", Name: "hold", Arguments: json.RawMessage(`{}`)}},
+			}, nil
+		}
+		return agent.Reply{StopReason: "stop", Content: []agent.Block{{Type: "text", Text: "answer-" + lastUserPrompt(req)}}}, nil
+	}}
+	s, err := Open(ctx, filepath.Join(t.TempDir(), "root-steer-followup.sqlite"), sdk.Config{
+		Model: "fixture", Provider: provider, Tools: []agent.Tool{hold},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+
+	done := make(chan error, 1)
+	go func() { done <- s.Prompt(ctx, "A") }()
+	awaitTestSignal(t, ctx, toolEntered)
+	if err := s.Steer("S"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FollowUp("F"); err != nil {
+		t.Fatal(err)
+	}
+	close(releaseTool)
+	if err := <-done; err != nil {
+		t.Fatalf("prompt = %v", err)
+	}
+
+	subs := readRootSubmissions(t, ctx, s)
+	if len(subs) != 3 {
+		t.Fatalf("root receipts = %+v", subs)
+	}
+	prompt, steer, followUp := subs[0], subs[1], subs[2]
+	if prompt.GenerationID == 0 || steer.GenerationID != prompt.GenerationID {
+		t.Fatalf("steer generation = %d, prompt generation = %d", steer.GenerationID, prompt.GenerationID)
+	}
+	if !prompt.IsPrimary || steer.IsPrimary || steer.PlacedEntryID == "" {
+		t.Fatalf("steer must ride the prompt generation as an attached receipt: %+v", subs)
+	}
+	if followUp.GenerationID == 0 || followUp.GenerationID == prompt.GenerationID || !followUp.IsPrimary {
+		t.Fatalf("follow-up receipt = %+v", followUp)
+	}
+
+	inTurn := generationReceipts(t, ctx, s, prompt.GenerationID)
+	if len(inTurn) != 2 {
+		t.Fatalf("generation #1 receipts = %+v", inTurn)
+	}
+	for i, sub := range inTurn {
+		if sub.Status != durable.SubmissionCompleted || sub.IsPrimary != (i == 0) || sub.PlacedEntryID == "" {
+			t.Fatalf("generation #1 receipt = %+v", inTurn)
+		}
+	}
+	if got := rootSubmissionSummary(t, ctx, s, prompt); got != "answer-S" {
+		t.Fatalf("generation #1 answer = %q, want answer-S (steer absorbed)", got)
+	}
+	alone := generationReceipts(t, ctx, s, followUp.GenerationID)
+	if len(alone) != 1 || !alone[0].IsPrimary || alone[0].Status != durable.SubmissionCompleted {
+		t.Fatalf("follow-up generation receipts = %+v", alone)
+	}
+	if got := rootSubmissionSummary(t, ctx, s, followUp); got != "answer-F" {
+		t.Fatalf("follow-up answer = %q, want answer-F", got)
 	}
 }

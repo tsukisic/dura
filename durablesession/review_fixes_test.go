@@ -521,22 +521,44 @@ func TestBeforePromptRoutesAllQueueAllEntriesInOrder(t *testing.T) {
 	mu.Unlock()
 
 	if err := s.Transaction(ctx, func(tx *durable.Tx) error {
-		primary, err := tx.LatestSubmission(durable.RootConversationID)
+		subs, err := tx.Submissions(durable.RootConversationID)
 		if err != nil {
 			return err
 		}
-		group, err := tx.GenerationSubmissions(primary.GenerationID)
-		if err != nil {
-			return err
+		if len(subs) != 5 {
+			t.Fatalf("root receipts: %+v", subs)
 		}
-		if len(group) != 5 {
-			t.Fatalf("generation receipts: %+v", group)
+		// Generation #1 carries the initial prompt plus the three steers that
+		// were absorbed mid-turn; the follow-up settles in its own generation.
+		genOne, genTwo := subs[0].GenerationID, subs[4].GenerationID
+		if genOne == 0 || genTwo == 0 || genTwo == genOne {
+			t.Fatalf("expected two distinct generations, got %d and %d", genOne, genTwo)
 		}
-		for i, sub := range group {
-			if sub.IsPrimary != (i == 0) || sub.Status != durable.SubmissionCompleted ||
-				!sub.Routed || sub.PlacedEntryID == "" || sub.CommitSeq != primary.CommitSeq {
-				t.Fatalf("in-turn receipt: %+v", sub)
+		for _, sub := range subs[:4] {
+			if sub.GenerationID != genOne {
+				t.Fatalf("steer receipt outside generation #1: %+v", sub)
 			}
+		}
+		inTurn, err := tx.GenerationSubmissions(genOne)
+		if err != nil {
+			return err
+		}
+		if len(inTurn) != 4 {
+			t.Fatalf("generation #1 receipts: %+v", inTurn)
+		}
+		for i, sub := range inTurn {
+			if sub.IsPrimary != (i == 0) || sub.Status != durable.SubmissionCompleted ||
+				!sub.Routed || sub.PlacedEntryID == "" || sub.CommitSeq != inTurn[0].CommitSeq {
+				t.Fatalf("generation #1 receipt: %+v", sub)
+			}
+		}
+		followUp, err := tx.GenerationSubmissions(genTwo)
+		if err != nil {
+			return err
+		}
+		if len(followUp) != 1 || !followUp[0].IsPrimary || followUp[0].Status != durable.SubmissionCompleted ||
+			!followUp[0].Routed || followUp[0].PlacedEntryID == "" {
+			t.Fatalf("generation #2 receipt: %+v", followUp)
 		}
 		return nil
 	}); err != nil {

@@ -574,6 +574,9 @@ func (s *Session) run(ctx context.Context, input *agent.Message) (err error) {
 	var end agent.Event
 	defer func() { err = s.endOperation(op, end, err) }()
 
+	// started tracks whether this operation already emitted EventAgentStart for
+	// the generation it is driving; the whole operation shares one start/end pair.
+	var started bool
 	if pending != 0 {
 		task, err := s.rt.GetTask(op.ctx, pending)
 		if err != nil {
@@ -586,7 +589,6 @@ func (s *Session) run(ctx context.Context, input *agent.Message) (err error) {
 			}
 			s.emit(end)
 			end = agent.Event{}
-			pending = 0
 		} else {
 			preState, stateErr := s.readTaskState(op.ctx)
 			if stateErr != nil {
@@ -594,6 +596,7 @@ func (s *Session) run(ctx context.Context, input *agent.Message) (err error) {
 			}
 			preAborted := isSessionAbortCancel(preState, task)
 			end.Type = agent.EventAgentEnd
+			started = true
 			s.emit(agent.Event{Type: agent.EventAgentStart})
 			driveErr := s.drive(op, pending)
 			if driveErr != nil {
@@ -619,41 +622,51 @@ func (s *Session) run(ctx context.Context, input *agent.Message) (err error) {
 				settledEnd.Error = driveErr.Error()
 				s.emit(settledEnd)
 				end = agent.Event{}
-				pending = 0
+				started = false
 			}
 		}
 	}
-	if input == nil {
-		if pending != 0 {
-			return nil
+	// Each admitted generation decides its own receipt: a root follow-up left in
+	// the inbox by a completed generation is never settled together with it.
+	// Drain the queue into a fresh generation per admitted batch so one failure
+	// cannot retroactively fail an answer that already completed.
+	for {
+		if input == nil {
+			hasQueued, qErr := s.hasQueuedInput(op.ctx)
+			if qErr != nil {
+				return qErr
+			}
+			if !hasQueued {
+				return nil
+			}
 		}
-		hasQueued, qErr := s.hasQueuedInput(op.ctx)
-		if qErr != nil || !hasQueued {
-			return qErr
+		if err := s.ensureSessionStartHook(op.ctx); err != nil {
+			return err
+		}
+		s.mu.Lock()
+		request := s.newRequest()
+		s.mu.Unlock()
+		id, entries, submitErr := s.submitRoot(op.ctx, input, generationStart{Request: request})
+		if submitErr != nil || id == 0 {
+			s.releasePin()
+			return submitErr
+		}
+		input = nil
+		s.mu.Lock()
+		s.pending = id
+		s.mu.Unlock()
+		if !started {
+			started = true
+			end.Type = agent.EventAgentEnd
+			s.emit(agent.Event{Type: agent.EventAgentStart})
+		}
+		for _, entry := range entries {
+			s.emitMessage(entry, entry.Message != nil && entry.Message.Role == "user", "")
+		}
+		if err := s.drive(op, id); err != nil {
+			return err
 		}
 	}
-	if err := s.ensureSessionStartHook(op.ctx); err != nil {
-		return err
-	}
-	s.mu.Lock()
-	request := s.newRequest()
-	s.mu.Unlock()
-	id, entries, err := s.submitRoot(op.ctx, input, generationStart{Request: request})
-	if err != nil || id == 0 {
-		s.releasePin()
-		return err
-	}
-	s.mu.Lock()
-	s.pending = id
-	s.mu.Unlock()
-	if pending == 0 {
-		end.Type = agent.EventAgentEnd
-		s.emit(agent.Event{Type: agent.EventAgentStart})
-	}
-	for _, entry := range entries {
-		s.emitMessage(entry, entry.Message != nil && entry.Message.Role == "user", "")
-	}
-	return s.drive(op, id)
 }
 
 // TraceID returns the persisted trace identifier for this session, if set.
