@@ -107,6 +107,7 @@ type ManagedSession interface {
 	PromptMessageWithKey(ctx context.Context, turnKey string, msg agent.Message) error
 	RetryFailedTurn(ctx context.Context, baseTurnKey, nextAttemptKey string) error
 	Resume(ctx context.Context) error
+	WaitForBackgroundIdle(ctx context.Context) error
 	Tasks(ctx context.Context) (sdk.TaskList, error)
 	SignalTask(ctx context.Context, taskID int64, key string, value json.RawMessage) (sdk.TaskSignalResult, error)
 	Abort()
@@ -293,26 +294,6 @@ func (f *StandardSessionFactory) resolveProviderAndModel(ctx context.Context, re
 	return prov, model, nil, nil
 }
 
-func defaultProtectedPaths(sessionDB, journalDir string) []string {
-	var paths []string
-	if strings.TrimSpace(sessionDB) != "" {
-		abs, _ := filepath.Abs(sessionDB)
-		stem := strings.TrimSuffix(abs, filepath.Ext(abs))
-		paths = append(paths,
-			abs,
-			abs+"-wal",
-			abs+"-shm",
-			abs+".dura-owner.lock",
-			stem+".subagents",
-		)
-	}
-	if strings.TrimSpace(journalDir) != "" {
-		abs, _ := filepath.Abs(journalDir)
-		paths = append(paths, abs)
-	}
-	return paths
-}
-
 func firstNonEmpty(vals ...string) string {
 	for _, v := range vals {
 		if trimmed := strings.TrimSpace(v); trimmed != "" {
@@ -473,12 +454,28 @@ func (f *StandardSessionFactory) buildCandidate(
 		}
 	}
 
+	var protectedPaths []string
+	if strings.TrimSpace(params.SessionDB) != "" {
+		var err error
+		protectedPaths, err = durable.DatabaseProtectedPaths(ctx, params.SessionDB)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if strings.TrimSpace(params.JournalDir) != "" {
+		journal, err := filepath.Abs(params.JournalDir)
+		if err != nil {
+			return nil, err
+		}
+		protectedPaths = append(protectedPaths, journal)
+	}
+
 	return toolruntime.Build(ctx, toolruntime.BuildRequest{
 		CWD:                 params.CWD,
 		Policy:              eff,
 		Source:              params.Source,
 		SessionID:           params.SessionID,
-		ProtectedPaths:      defaultProtectedPaths(params.SessionDB, params.JournalDir),
+		ProtectedPaths:      protectedPaths,
 		FallbackDockerImage: firstNonEmpty(params.SandboxImage, f.cfg.SandboxImage),
 		TreeManager:         treeMgr,
 		EnableSubagents:     eff.AgentsEnabled,
@@ -974,6 +971,10 @@ func (s *standardManagedSession) Resume(ctx context.Context) error {
 		return err
 	}
 	return s.ds.Resume(ctx)
+}
+
+func (s *standardManagedSession) WaitForBackgroundIdle(ctx context.Context) error {
+	return s.ds.WaitForBackgroundIdle(ctx)
 }
 
 func (s *standardManagedSession) syncTreeConfigLocked() {

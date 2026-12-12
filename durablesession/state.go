@@ -648,11 +648,8 @@ func submissionSummaryTx(tx *durable.Tx, sub durable.TurnSubmission) (string, er
 		return "", nil
 	}
 	record, err := tx.EntryByID(sub.ConversationID, sub.AnswerEntryID)
-	if errors.Is(err, durable.ErrNotFound) {
-		return "", nil
-	}
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("durable session: read answer entry %q for conversation %q turn %q: %w", sub.AnswerEntryID, sub.ConversationID, sub.TurnKey, err)
 	}
 	entry, err := decodeEntry(record)
 	if err != nil {

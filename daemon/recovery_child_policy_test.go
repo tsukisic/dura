@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -57,13 +58,22 @@ func testRecoveryChildPolicyParity(t *testing.T, configuredJournal bool) {
 		Version: policy.PolicySnapshotVersion, SandboxMode: policy.SandboxWorkspaceWrite,
 		SandboxBackend: policy.BackendOS, AgentsEnabled: true,
 	}
+	realDB, alias := filepath.Join(work, "real.sqlite"), filepath.Join(work, "alias.sqlite")
+	if err := os.WriteFile(realDB, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realDB, alias); err != nil {
+		t.Fatal(err)
+	}
 	params := SessionOpenParams{
-		SessionID: "policy-parity", SessionDB: filepath.Join(dir, "session.sqlite"), CWD: work,
+		SessionID: "policy-parity", SessionDB: alias, CWD: work,
 		Source: "acp", Model: "m", Policy: &pol,
 	}
-	journalName := "session.journal"
+	journalName := "alias.journal"
+	journalParent := work
 	if configuredJournal {
 		journalName = "real-journal"
+		journalParent = dir
 		target := filepath.Join(dir, journalName)
 		if err := os.Mkdir(target, 0o700); err != nil {
 			t.Fatal(err)
@@ -126,21 +136,38 @@ func testRecoveryChildPolicyParity(t *testing.T, configuredJournal bool) {
 		}
 	}
 	check(params, true)
-	check(params, true)
-	canonical, err := filepath.EvalSymlinks(dir)
+	if len(policies) != 4 {
+		t.Fatalf("recorded %d policies, want root and child policies for open and recovery", len(policies))
+	}
+	canonicalWork, err := filepath.EvalSymlinks(work)
 	if err != nil {
 		t.Fatal(err)
 	}
-	db := filepath.Join(canonical, "session.sqlite")
-	want := []string{db, db + "-wal", db + "-shm", db + ".dura-owner.lock", db + ".name", db + ".subagents", filepath.Join(canonical, journalName)}
-	slices.Sort(want)
-	if len(policies) != 6 {
-		t.Fatalf("recorded %d policies, want a root and child policy per catalog", len(policies))
-	}
-	for _, i := range []int{1, 3, 5} {
-		if actual := policies[i]; !slices.Equal(actual.ProtectedPaths, want) || actual.PolicyHash() != policies[1].PolicyHash() {
-			t.Errorf("child policy %d = %+v, want paths %v and hash %s", i, actual, want, policies[1].PolicyHash())
+	for i, actual := range policies {
+		if actual.PolicyHash() != policies[i%2].PolicyHash() {
+			t.Errorf("policy %d changed during recovery: %v", i, actual.ProtectedPaths)
 		}
+		if !slices.Contains(actual.ProtectedPaths, filepath.Join(canonicalWork, "alias.sqlite")) {
+			t.Errorf("policy %d omitted the database symlink itself: %v", i, actual.ProtectedPaths)
+		}
+
+		for _, db := range []string{alias, realDB} {
+			for _, suffix := range []string{"", "-wal", "-shm", ".dura-owner.lock", ".name", ".subagents"} {
+				if err := actual.CheckWrite(db + suffix); !errors.Is(err, codingtools.ErrSandboxPolicyDenied) {
+					t.Errorf("policy %d allowed %s%s: %v", i, db, suffix, err)
+				}
+			}
+		}
+		if err := actual.CheckWrite(filepath.Join(work, "normal.txt")); err != nil {
+			t.Errorf("policy %d blocks ordinary writes: %v", i, err)
+		}
+	}
+	canonical, err := filepath.EvalSymlinks(journalParent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(policies[1].ProtectedPaths, filepath.Join(canonical, journalName)) {
+		t.Errorf("child journal was left out of the protected paths: %v", policies[1].ProtectedPaths)
 	}
 	drift := params
 	network := pol

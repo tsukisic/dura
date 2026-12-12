@@ -698,6 +698,9 @@ func (s *thinManagedSession) RetryFailedTurn(ctx context.Context, base, next str
 	return s.ds.RetryFailedTurn(ctx, base, next)
 }
 func (s *thinManagedSession) Resume(ctx context.Context) error { return s.ds.Resume(ctx) }
+func (s *thinManagedSession) WaitForBackgroundIdle(ctx context.Context) error {
+	return s.ds.WaitForBackgroundIdle(ctx)
+}
 func (s *thinManagedSession) Tasks(ctx context.Context) (sdk.TaskList, error) {
 	return s.ds.Tasks(ctx)
 }

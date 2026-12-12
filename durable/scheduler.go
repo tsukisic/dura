@@ -37,7 +37,8 @@ func (r *Runtime) RunForegroundUntilIdle(ctx context.Context, waitForTimedKinds 
 	return r.run(ctx, scheduleForeground, true, waitForTimedKinds, nil)
 }
 
-// RunForegroundUntilBlocked drives foreground work and reports why id stopped.
+// RunForegroundUntilBlocked drives ready foreground work and reports why id
+// stopped. Only matching timers in the target's dependency graph keep it running.
 func (r *Runtime) RunForegroundUntilBlocked(ctx context.Context, id TaskID, waitForTimedKinds ...string) (ForegroundStop, error) {
 	stop := ForegroundStop{Task: Task{ID: id}}
 	err := r.run(ctx, scheduleForeground, true, waitForTimedKinds, &stop)
@@ -242,6 +243,11 @@ func (r *Runtime) reserve(ctx context.Context, last TaskID, scope scheduleScope,
 		r.mu.Unlock()
 		start := sort.Search(len(candidates), func(i int) bool { return candidates[i].ID > last })
 		now := r.Now()
+		type taskTimer struct {
+			until      time.Time
+			keepsAlive bool
+		}
+		var timers map[TaskID]taskTimer
 		for i := range candidates {
 			row := candidates[(start+i)%len(candidates)]
 			if active[row.ID] || !scope.includes(background[row.ID]) {
@@ -260,9 +266,15 @@ func (r *Runtime) reserve(ctx context.Context, last TaskID, scope scheduleScope,
 			if !ready {
 				until := row.park.Until
 				if !aborting && row.Status != Completing && blocked == "" && !until.IsZero() {
-					timedWait = timedWait || slices.Contains(timedKinds, row.Kind)
-					if deadline.IsZero() || until.Before(deadline) {
-						deadline = until
+					matches := slices.Contains(timedKinds, row.Kind)
+					if stop == nil {
+						timedWait = timedWait || matches
+						deadline = earlierDeadline(deadline, until)
+					} else {
+						if timers == nil {
+							timers = make(map[TaskID]taskTimer)
+						}
+						timers[row.ID] = taskTimer{until: until, keepsAlive: matches}
 					}
 				}
 				continue
@@ -315,13 +327,25 @@ func (r *Runtime) reserve(ctx context.Context, last TaskID, scope scheduleScope,
 			worked = true
 			return nil
 		}
-		if stop != nil && !foregroundBusy && !timedWait {
-			*stop, err = tx.foregroundStop(stop.Task.ID, candidates, background, active, now)
+		if stop != nil {
+			*stop, err = tx.foregroundStop(stop.Task.ID, candidates, background, active, now, func(id TaskID) {
+				if timer, ok := timers[id]; ok {
+					deadline = earlierDeadline(deadline, timer.until)
+					timedWait = timedWait || timer.keepsAlive
+				}
+			})
 			return err
 		}
 		return nil
 	})
 	return task, worked, deadline, timedWait, err
+}
+
+func earlierDeadline(deadline, until time.Time) time.Time {
+	if deadline.IsZero() || until.Before(deadline) {
+		return until
+	}
+	return deadline
 }
 
 func backgroundTasks(candidates []storedTask) map[TaskID]bool {

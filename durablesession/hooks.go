@@ -338,6 +338,7 @@ type PostToolUseResult struct {
 
 // TurnEndEvent is delivered best-effort after a generation commits a terminal state.
 type TurnEndEvent struct {
+	AgentID      string         `json:"agent_id,omitempty"`
 	SessionID    string         `json:"session_id"`
 	EventID      string         `json:"event_id"`
 	GenerationID durable.TaskID `json:"generation_id"`
@@ -908,6 +909,7 @@ func (s *Session) notifyTurnEnd(genTaskID durable.TaskID, status, errMsg string)
 	}
 	traceID := s.TraceID()
 	ev := TurnEndEvent{
+		AgentID:      s.conversationID(),
 		SessionID:    sid,
 		EventID:      fmt.Sprintf("%d:turn-end:%s", genTaskID, status),
 		GenerationID: genTaskID,
@@ -916,14 +918,15 @@ func (s *Session) notifyTurnEnd(genTaskID durable.TaskID, status, errMsg string)
 		CWD:          s.cwd,
 		TraceID:      traceID,
 	}
-	s.notify.enqueue(notifyJob{
+	s.Root().notify.enqueue(notifyJob{
 		phase:    "TurnEnd",
 		status:   status,
 		traceID:  traceID,
-		agentID:  "root",
+		agentID:  ev.AgentID,
 		traceRec: s.currentTrace(),
 		run: func(ctx context.Context) error {
-			return hooks.TurnEnd(ctx, ev)
+			identity := agent.RequestIdentity{AgentID: ev.AgentID, TraceID: ev.TraceID}
+			return hooks.TurnEnd(agent.WithIdentity(ctx, identity), ev)
 		},
 	})
 }
@@ -952,7 +955,7 @@ func (s *Session) NotifySubagentStopWithHooks(_ context.Context, hooks HookMiddl
 	if ev.EventID == "" {
 		ev.EventID = fmt.Sprintf("%s:turn:%d:%s", ev.SubagentID, ev.Turn, ev.Status)
 	}
-	s.notify.enqueue(notifyJob{
+	s.Root().notify.enqueue(notifyJob{
 		phase:         "SubagentStop",
 		status:        ev.Status,
 		traceID:       ev.TraceID,

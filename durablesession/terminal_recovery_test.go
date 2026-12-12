@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -495,4 +496,105 @@ func TestKeyedParkedAbortReplaysCommittedCancellation(t *testing.T) {
 	if len(messages) != 3 || messages[2].Role != "tool" || messages[2].ToolCallID != "parked-call" {
 		t.Fatalf("reopened tool exchange = %+v", messages)
 	}
+}
+
+func TestRetryRejectsSamePromptFromAnotherTurn(t *testing.T) {
+	for _, park := range []bool{false, true} {
+		name := "completed"
+		if park {
+			name = "running"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			ctx := t.Context()
+			calls := 0
+			cfg := sdk.Config{
+				Model: "test",
+				Tools: []agent.Tool{durabletool.ToolRegistration{
+					Definition: agent.ToolSpec{Name: "park"},
+					Run: func(context.Context, durabletool.ToolInvocation) (durabletool.ToolExecution, error) {
+						return durabletool.ToolExecution{Park: &durabletool.ToolPark{Signals: []string{"continue"}}}, nil
+					},
+				}},
+				Provider: terminalRecoveryProvider(func(context.Context, agent.Request) (agent.Reply, error) {
+					calls++
+					switch {
+					case calls == 1:
+						return agent.Reply{}, errors.New("first attempt failed")
+					case calls == 2 && park:
+						return agent.Reply{StopReason: "tool_use", Content: []agent.Block{{
+							Type: "tool_call", ID: "park", Name: "park", Arguments: json.RawMessage(`{}`),
+						}}}, nil
+					default:
+						return agent.Reply{StopReason: "stop", Content: []agent.Block{{Type: "text", Text: "answer"}}}, nil
+					}
+				}),
+			}
+			s, err := Open(ctx, filepath.Join(t.TempDir(), "retry.sqlite"), cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := s.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			base, err := s.PromptWithKey(ctx, "base", "same prompt")
+			if err != nil || base.Status != "failed" {
+				t.Fatalf("base = %+v, %v", base, err)
+			}
+			other, err := s.PromptWithKey(ctx, "other", "same prompt")
+			if park && !errors.Is(err, durabletool.ErrSessionParked) || !park && (err != nil || other.Status != "completed") {
+				t.Fatalf("other = %+v, %v", other, err)
+			}
+			if err := s.RetryFailedTurn(ctx, "base", "other"); !errors.Is(err, durable.ErrConflict) || calls != 2 {
+				t.Fatalf("retry of a different submission = %v, model calls=%d", err, calls)
+			}
+		})
+	}
+}
+
+func TestSubmissionSummaryRejectsDanglingAnswer(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "answer.sqlite")
+	rt, err := durable.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := rt.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	sub := durable.TurnSubmission{
+		ConversationID: "child", TurnKey: "turn-1", Status: durable.SubmissionCompleted, AnswerEntryID: "missing-answer",
+	}
+	check := func(err error) {
+		t.Helper()
+		if !errors.Is(err, durable.ErrNotFound) {
+			t.Fatalf("expected missing answer error, got %v", err)
+		}
+		for _, id := range []string{sub.ConversationID, sub.TurnKey, sub.AnswerEntryID} {
+			if !strings.Contains(err.Error(), id) {
+				t.Errorf("error %q omitted %q", err, id)
+			}
+		}
+	}
+	var summaryErr error
+	if err := rt.Transaction(ctx, func(tx *durable.Tx) error {
+		if err := tx.EnsureConversation(durable.Conversation{ID: sub.ConversationID, ParentID: durable.RootConversationID, Kind: "subagent", Status: "active"}); err != nil {
+			return err
+		}
+		if _, err := tx.PutSubmission(sub); err != nil {
+			return err
+		}
+		_, summaryErr = submissionSummaryTx(tx, sub)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	check(summaryErr)
+	_, _, _, err = ReadTurn(ctx, path, sub.ConversationID, sub.TurnKey)
+	check(err)
 }

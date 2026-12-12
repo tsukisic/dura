@@ -71,8 +71,8 @@ func ReadSubmissionSnapshot(ctx context.Context, path, convID, turnKey string, r
 	view.Found, view.Submission = true, sub
 	if sub.AnswerEntryID != "" {
 		view.Answer, err = scanEntry(tx.QueryRowContext(ctx, entryByID, convID, sub.AnswerEntryID))
-		if err != nil && !errors.Is(err, ErrNotFound) {
-			return err
+		if err != nil {
+			return fmt.Errorf("durable: read answer entry %q for conversation %q turn %q: %w", sub.AnswerEntryID, convID, turnKey, err)
 		}
 	}
 	return read(view)

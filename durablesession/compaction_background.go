@@ -2,12 +2,38 @@ package durablesession
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/transcript"
 )
+
+// WaitForBackgroundIdle lets a detached session continue recovery until its
+// background work settles or parks without a timer.
+func (s *Session) WaitForBackgroundIdle(ctx context.Context) error {
+	bg := s.ensureBackgroundScheduler()
+	if bg == nil {
+		return durable.ErrClosed
+	}
+	for {
+		changed, err := s.rt.BackgroundProgress(ctx)
+		if err != nil || changed == nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-bg.done:
+			if bg.err != nil {
+				return bg.err
+			}
+			return errors.New("background scheduler exited unexpectedly")
+		case <-changed:
+		}
+	}
+}
 
 func (s *Session) startBackgroundScheduler(ctx context.Context) error {
 	var start bool

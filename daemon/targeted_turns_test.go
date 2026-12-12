@@ -1,12 +1,19 @@
 package daemon
 
 import (
+	"bytes"
+	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/tsukisic/dura/agent"
 
 	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/durablesession"
@@ -133,6 +140,24 @@ func TestReconcileTerminalQueueRetriesReadErrorAndFallsBackToBaseSummary(t *test
 			return err
 		}
 		_, err := tx.PutSubmission(durable.TurnSubmission{
+			TurnKey: run.ActiveAttemptKey, Status: durable.SubmissionFailed, AnswerEntryID: "dangling-answer",
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	d.reconcileRunningEvent(ctx, ev)
+	got, ok, err = d.store.GetQueueEvent(ctx, ev.ID)
+	if err != nil || !ok || got.Status != QueueStatusRunning {
+		t.Fatalf("dangling attempt answer should defer settlement: %+v, found=%t, %v", got, ok, err)
+	}
+	events, err = d.store.ListDaemonEvents(ctx, 10, "scheduler")
+	if err != nil || len(events) != 2 || !strings.Contains(events[1].Error, "dangling-answer") {
+		t.Fatalf("expected dangling answer read error: %+v, %v", events, err)
+	}
+	if err := rt.Transaction(ctx, func(tx *durable.Tx) error {
+		_, err := tx.PutSubmission(durable.TurnSubmission{
 			TurnKey: run.ActiveAttemptKey, Status: durable.SubmissionFailed,
 		})
 		return err
@@ -229,4 +254,233 @@ func newTurnReconcileFixture(t *testing.T) (*Daemon, QueueEvent, SupervisedRun) 
 		State: RunStateActive, BaseTurnKey: ev.ID, ActiveAttemptKey: ev.ID,
 	}
 	return d, ev, run
+}
+
+type recoveryTestFactory struct {
+	config  sdk.Config
+	closer  func() error
+	session *durablesession.Session
+}
+
+func (f *recoveryTestFactory) BuildToolCatalog(context.Context, SessionOpenParams) ([]agent.Tool, func() error, error) {
+	return f.config.Tools, f.closer, nil
+}
+
+func (f *recoveryTestFactory) BuildToolCandidate(
+	_ context.Context, name string, _ SessionOpenParams, childIDs []string, _ durable.RawInspection,
+) (ToolCandidate, func() error, error) {
+	candidate := ToolCandidate{Name: name, Tools: f.config.Tools, ChildTools: make(map[string][]agent.Tool)}
+	for _, id := range childIDs {
+		candidate.ChildTools[id] = f.config.Tools
+	}
+	return candidate, f.closer, nil
+}
+
+func (f *recoveryTestFactory) OpenSession(ctx context.Context, params SessionOpenParams) (ManagedSession, error) {
+	s, err := durablesession.OpenWithOwner(ctx, params.Owner, f.config, durablesession.Options{
+		ChildResolver: func(context.Context, *durablesession.Session, string) (durablesession.ChildSpec, error) {
+			return durablesession.ChildSpec{Config: f.config}, nil
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	f.session = s
+	return &standardManagedSession{ds: s}, nil
+}
+
+func TestSupervisorSettlesRootWhileBackgroundRecovers(t *testing.T) {
+	for _, want := range []string{RunStateFailed, RunStateCanceled} {
+		for _, work := range []string{"child", "compaction"} {
+			t.Run(want+"/"+work, func(t *testing.T) {
+				t.Setenv("HOME", t.TempDir())
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				d, ev, run := newTurnReconcileFixture(t)
+				defer func() {
+					cancel()
+					d.wg.Wait()
+				}()
+				seed, config := seedRootForBackgroundRecovery(t, ctx, ev, want)
+				id := seedSleepingBackground(t, ctx, seed, work)
+				run.Model, run.ActiveExecMode = config.Model, "host"
+				factory := &recoveryTestFactory{config: config}
+				d.factory, d.registry = factory, newSessionRegistry(d, factory)
+				if err := d.store.UpsertSupervisedRun(ctx, run); err != nil {
+					t.Fatal(err)
+				}
+
+				d.reconcileOneRun(ctx, run)
+				d.reconcileRunningEvent(ctx, ev)
+				got, ok, err := d.store.GetSupervisedRun(ctx, run.SessionID)
+				if err != nil || !ok || got.State != want {
+					t.Fatalf("run = %+v, found=%t, err=%v, want %s", got, ok, err, want)
+				}
+				event, ok, err := d.store.GetQueueEvent(ctx, ev.ID)
+				if err != nil || !ok || event.Status != want {
+					t.Fatalf("event = %+v, found=%t, err=%v, want %s", event, ok, err, want)
+				}
+				turn, active, found, err := durablesession.ReadTurn(ctx, run.SessionDB, durable.RootConversationID, ev.ID)
+				if err != nil || !found || active != 0 || turn.Status != want {
+					t.Fatalf("original submission = %+v, active=%d, found=%t, err=%v", turn, active, found, err)
+				}
+				if factory.session == nil {
+					t.Fatal("background work did not reopen")
+				}
+				if err := factory.session.Transaction(ctx, func(tx *durable.Tx) error {
+					task, err := tx.GetTask(id)
+					if err != nil {
+						return err
+					}
+					if task.Status != durable.Sleeping {
+						return fmt.Errorf("background task = %+v, want sleeping", task)
+					}
+					_, err = tx.Signal(id, "continue", nil)
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+				d.wg.Wait()
+				owner, err := durable.AcquireOwnership(run.SessionDB)
+				if err != nil {
+					t.Fatal(err)
+				}
+				raw, err := owner.InspectRaw(ctx)
+				if err := errors.Join(err, owner.Close()); err != nil {
+					t.Fatal(err)
+				}
+				if !slices.ContainsFunc(raw.Tasks, func(task durable.Task) bool {
+					return task.ID == id && task.Status == durable.Completed
+				}) {
+					t.Fatalf("background task %d did not complete: %+v", id, raw.Tasks)
+				}
+			})
+		}
+	}
+}
+
+func seedRootForBackgroundRecovery(t *testing.T, ctx context.Context, ev QueueEvent, want string) (*durablesession.Session, sdk.Config) {
+	t.Helper()
+	entered := make(chan struct{})
+	failure := errors.New("test root failure")
+	prov := &recoveryPolicyProvider{fn: func(ctx context.Context, req agent.Request) (agent.Reply, error) {
+		last := req.Messages[len(req.Messages)-1]
+		if last.Role != "user" || last.Content[0].Text != ev.Prompt {
+			return stubProvider{}.Stream(ctx, req, nil)
+		}
+		if want == RunStateFailed {
+			return agent.Reply{}, failure
+		}
+		close(entered)
+		<-ctx.Done()
+		return agent.Reply{}, ctx.Err()
+	}}
+	config := sdk.Config{CWD: ev.CWD, Model: "fixture", Provider: prov}
+	s, err := durablesession.Open(ctx, ev.SessionDB, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	for _, prompt := range []string{"first history", "second history"} {
+		if err := s.Prompt(ctx, prompt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if want == RunStateCanceled {
+		done := make(chan error, 1)
+		go func() {
+			done <- s.PromptMessageWithKey(ctx, ev.ID, agent.Message{
+				Role: "user", Content: []agent.Block{{Type: "text", Text: ev.Prompt}},
+			})
+		}()
+		select {
+		case <-entered:
+			s.Abort()
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("abort returned %v", err)
+		}
+	} else if turn, err := s.PromptWithKey(ctx, ev.ID, ev.Prompt); err != nil || turn.Status != want {
+		t.Fatalf("seed root = %+v, %v", turn, err)
+	}
+	return s, config
+}
+
+func seedSleepingBackground(t *testing.T, ctx context.Context, s *durablesession.Session, work string) durable.TaskID {
+	t.Helper()
+	var id durable.TaskID
+	head := s.Head()
+	if err := s.Transaction(ctx, func(tx *durable.Tx) error {
+		if work == "child" {
+			receipt, err := s.SubmitChildTurnTx(tx, durablesession.ChildTurnRequest{
+				ConversationID: "child", TurnKey: "child-turn", Prompt: "child input",
+			})
+			id = receipt.Submission.GenerationID
+			return err
+		}
+		var err error
+		id, err = tx.Submit(durable.Submission{
+			Kind: "dura.conversation.compaction", Version: 1, Background: true,
+			Input: map[string]any{"reason": "threshold", "tail": head, "model": "fixture", "requestId": "summary", "keepLast": 1},
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Persist a timed park without depending on model backoff or wall-clock sleeps.
+	db, err := sql.Open("sqlite", s.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.ExecContext(ctx, `UPDATE tasks SET status = 'sleeping',
+		park = CAST(json_object('until', ?, 'signals', json_array('continue')) AS BLOB) WHERE id = ?`,
+		time.Now().Add(time.Hour).Format(time.RFC3339Nano), id)
+	if err := errors.Join(err, db.Close()); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func TestCandidateCloseErrorStopsSupervisorOpen(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	d, ev, run := newTurnReconcileFixture(t)
+	seed, config := seedRootForBackgroundRecovery(t, ctx, ev, RunStateFailed)
+	seedSleepingBackground(t, ctx, seed, "compaction")
+	run.Model, run.ActiveExecMode = config.Model, "host"
+	var warnings bytes.Buffer
+	d.cfg.Stderr = &warnings
+	calls := 0
+	factory := &recoveryTestFactory{config: config, closer: func() error {
+		calls++
+		return errors.Join(errors.New("backend close failed"), errors.New("catalog close failed"))
+	}}
+	d.factory, d.registry = factory, newSessionRegistry(d, factory)
+	if err := d.store.UpsertSupervisedRun(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+	d.reconcileOneRun(ctx, run)
+	if calls != 1 || factory.session != nil {
+		t.Fatalf("close calls=%d, session opened=%t", calls, factory.session != nil)
+	}
+	events, err := d.store.ListDaemonEvents(ctx, 10, "supervisor")
+	if err != nil || len(events) != 1 || events[0].Kind != "persist_error" ||
+		!strings.Contains(events[0].MetaJSON, "supervisor recovery") {
+		t.Fatalf("expected one cleanup warning for the recovery phase: %+v, %v", events, err)
+	}
+
+	for _, part := range []string{run.SessionID, "active candidate", "backend close failed", "catalog close failed"} {
+		if !strings.Contains(warnings.String(), part) {
+			t.Errorf("warning %q omitted %q", warnings.String(), part)
+		}
+	}
 }

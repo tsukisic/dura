@@ -2,6 +2,7 @@ package durable
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"slices"
 	"time"
@@ -63,7 +64,7 @@ const (
 	ForegroundTimed
 )
 
-func (tx *Tx) foregroundStop(id TaskID, candidates []storedTask, background, active map[TaskID]bool, now time.Time) (ForegroundStop, error) {
+func (tx *Tx) foregroundStop(id TaskID, candidates []storedTask, background, active map[TaskID]bool, now time.Time, visit func(TaskID)) (ForegroundStop, error) {
 	stop := ForegroundStop{Task: Task{ID: id}}
 	find := func(id TaskID) (storedTask, bool) {
 		i, ok := slices.BinarySearchFunc(candidates, id, func(row storedTask, id TaskID) int {
@@ -88,6 +89,9 @@ func (tx *Tx) foregroundStop(id TaskID, candidates []storedTask, background, act
 			return false, nil
 		}
 		seen[row.ID] = true
+		if visit != nil {
+			visit(row.ID)
+		}
 		if active[row.ID] {
 			return true, nil
 		}
@@ -97,18 +101,23 @@ func (tx *Tx) foregroundStop(id TaskID, candidates []storedTask, background, act
 			return ready, err
 		}
 		if row.Status == Completing || row.CancelRequested {
+			advances := false
 			for _, child := range candidates {
-				if child.Owner == row.ID {
-					if ready, err := canAdvance(child); ready || err != nil {
-						return ready, err
-					}
+				if child.Owner != row.ID {
+					continue
 				}
+				ready, err := canAdvance(child)
+				if err != nil || ready && visit == nil {
+					return ready, err
+				}
+				advances = advances || ready
 			}
-			return false, nil
+			return advances, nil
 		}
 		if blocked != "" {
 			return false, nil
 		}
+		advances := false
 		switch row.Status {
 		case Waiting:
 			targets, err := tx.failFastTargets(row)
@@ -117,9 +126,11 @@ func (tx *Tx) foregroundStop(id TaskID, candidates []storedTask, background, act
 			}
 			for _, depID := range row.park.waitTargets() {
 				if dep, ok := find(depID); ok {
-					if ready, err := canAdvance(dep); ready || err != nil {
+					ready, err := canAdvance(dep)
+					if err != nil || ready && visit == nil {
 						return ready, err
 					}
+					advances = advances || ready
 				}
 			}
 		case Sleeping:
@@ -143,13 +154,15 @@ func (tx *Tx) foregroundStop(id TaskID, candidates []storedTask, background, act
 					return false, err
 				}
 				if state == "" {
-					if ready, err := canAdvance(dep); ready || err != nil {
+					ready, err := canAdvance(dep)
+					if err != nil || ready && visit == nil {
 						return ready, err
 					}
+					advances = advances || ready
 				}
 			}
 		}
-		return false, nil
+		return advances, nil
 	}
 	advances, err := canAdvance(row)
 	_, blocked := tx.runtime.resolveDefinition(row.Kind, row.Version)
@@ -171,7 +184,7 @@ func (tx *Tx) GenerationStop(id TaskID) (ForegroundStopReason, error) {
 	if err != nil {
 		return ForegroundTerminal, err
 	}
-	stop, err := tx.foregroundStop(id, candidates, backgroundTasks(candidates), nil, tx.runtime.Now())
+	stop, err := tx.foregroundStop(id, candidates, backgroundTasks(candidates), nil, tx.runtime.Now(), nil)
 	return stop.Reason, err
 }
 
@@ -192,4 +205,46 @@ func (tx *Tx) HasBackgroundWork(requiredKinds ...string) (bool, error) {
 		start = start || row.Background
 	}
 	return start, nil
+}
+
+// BackgroundProgress returns a change notification while a background task
+// can run or has a timer. A nil channel means only external waits remain.
+func (r *Runtime) BackgroundProgress(ctx context.Context) (<-chan struct{}, error) {
+	changed, err := r.updates()
+	if err != nil {
+		return nil, err
+	}
+	progress := false
+	err = r.Transaction(ctx, func(tx *Tx) error {
+		candidates, err := tx.liveTasks()
+		if err != nil {
+			return err
+		}
+		background := backgroundTasks(candidates)
+		now := r.Now()
+		for _, row := range candidates {
+			if !background[row.ID] {
+				continue
+			}
+			_, blocked := r.resolveDefinition(row.Kind, row.Version)
+			ready, _, err := tx.reservationReady(row, now, blocked)
+			if err != nil {
+				return err
+			}
+			failFast, err := tx.failFastTargets(row)
+			if err != nil {
+				return err
+			}
+			if ready || len(failFast) > 0 || blocked == "" && (row.Status == Running ||
+				row.Status == Sleeping && !row.CancelRequested && !row.park.Until.IsZero()) {
+				progress = true
+				return nil
+			}
+		}
+		return nil
+	})
+	if err != nil || !progress {
+		return nil, err
+	}
+	return changed, nil
 }

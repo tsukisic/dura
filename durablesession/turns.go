@@ -408,12 +408,40 @@ func (s *Session) RetryFailedTurn(ctx context.Context, baseTurnKey, nextAttemptK
 			return err
 		}
 
+		if baseRec.Status != durable.SubmissionFailed {
+			return fmt.Errorf("durable session: base turn %q is in status %q, not failed", baseTurnKey, baseRec.Status)
+		}
+
+		if err := validateSubmissionReplay(tx, state, baseRec); err != nil {
+			return err
+		}
+
+		if baseRec.UserEntryID == "" {
+			return fmt.Errorf("durable session: base turn %q has no original user entry", baseTurnKey)
+		}
+
+		// Verify the original user message entry exists in the transcript via point lookup.
+		userRecord, err := tx.EntryByID(durable.RootConversationID, baseRec.UserEntryID)
+		if errors.Is(err, durable.ErrNotFound) {
+			return fmt.Errorf("durable session: original user entry %q for turn %q not found", baseRec.UserEntryID, baseTurnKey)
+		}
+		if err != nil {
+			return err
+		}
+		userEntry, err := decodeEntry(userRecord)
+		if err != nil {
+			return err
+		}
+		if userEntry.Message == nil || userEntry.Message.Role != "user" {
+			return fmt.Errorf("durable session: original user entry %q for turn %q not found", baseRec.UserEntryID, baseTurnKey)
+		}
+
 		// Idempotent replay of an already-admitted retry attempt.
 		nextRec, nextErr := tx.SubmissionByKey(durable.RootConversationID, nextAttemptKey)
 		switch {
 		case nextErr == nil:
-			if nextRec.InputHash != baseRec.InputHash {
-				return fmt.Errorf("%w: retry key %q input mismatch", durable.ErrConflict, nextAttemptKey)
+			if nextRec.UserEntryID != baseRec.UserEntryID || nextRec.InputHash != baseRec.InputHash {
+				return fmt.Errorf("%w: retry key %q belongs to a different input", durable.ErrConflict, nextAttemptKey)
 			}
 			if err := validateSubmissionReplay(tx, state, nextRec); err != nil {
 				return err
@@ -436,29 +464,6 @@ func (s *Session) RetryFailedTurn(ctx context.Context, baseTurnKey, nextAttemptK
 
 		if state.Active != 0 {
 			return sdk.ErrBusy
-		}
-		if baseRec.Status != durable.SubmissionFailed {
-			return fmt.Errorf("durable session: base turn %q is in status %q, not failed", baseTurnKey, baseRec.Status)
-		}
-
-		if err := validateSubmissionReplay(tx, state, baseRec); err != nil {
-			return err
-		}
-
-		// Verify the original user message entry exists in the transcript via point lookup.
-		userRecord, err := tx.EntryByID(durable.RootConversationID, baseRec.UserEntryID)
-		if errors.Is(err, durable.ErrNotFound) {
-			return fmt.Errorf("durable session: original user entry %q for turn %q not found", baseRec.UserEntryID, baseTurnKey)
-		}
-		if err != nil {
-			return err
-		}
-		userEntry, err := decodeEntry(userRecord)
-		if err != nil {
-			return err
-		}
-		if userEntry.Message == nil || userEntry.Message.Role != "user" {
-			return fmt.Errorf("durable session: original user entry %q for turn %q not found", baseRec.UserEntryID, baseTurnKey)
 		}
 
 		placements, err = placeCompactionWrites(op.ctx, tx, s.conversationID(), &state)

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -244,6 +245,33 @@ func OpenWithOptions(path string, opts Options) (*Runtime, error) {
 		return nil, errors.Join(err, owner.Close())
 	}
 	return runtime, nil
+}
+
+// DatabaseProtectedPaths lists both the requested and canonical database paths
+// and their sidecars for use in filesystem sandbox policies.
+func DatabaseProtectedPaths(ctx context.Context, path string) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	resolved, err := databasePath(absolute)
+	if err != nil {
+		return nil, err
+	}
+	names := []string{absolute}
+	if resolved != absolute {
+		names = append(names, resolved)
+	}
+	var paths []string
+	for _, name := range names {
+		stem := strings.TrimSuffix(name, filepath.Ext(name))
+		paths = append(paths, name, name+"-wal", name+"-shm", name+".dura-owner.lock",
+			name+".name", name+".subagents", stem+".subagents")
+	}
+	return paths, nil
 }
 
 // SQLite locates the WAL and the runtime locates its ownership lock beside

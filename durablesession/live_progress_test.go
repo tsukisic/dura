@@ -338,6 +338,7 @@ func TestLiveProgressCrashProcess(t *testing.T) {
 }
 
 func TestAbortedAssistantClearsProgress(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	provider := progressProvider(func(ctx context.Context, _ agent.Request, emit func(agent.Block) error) (agent.Reply, error) {
@@ -351,7 +352,11 @@ func TestAbortedAssistantClearsProgress(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = s.Close() }()
+	defer func() {
+		if err := s.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	done := make(chan error, 1)
 	go func() { done <- s.Prompt(ctx, "question") }()
 	awaitSessionProgress(t, ctx, s, func(p durablesession.Progress) bool {

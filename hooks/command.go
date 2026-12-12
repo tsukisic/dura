@@ -311,10 +311,13 @@ func (a *CommandAdapter) PostToolUse(ctx context.Context, ev durablesession.Post
 
 func (a *CommandAdapter) TurnEnd(ctx context.Context, ev durablesession.TurnEndEvent) error {
 	payload := a.basePayload(facetTurnEnd, ev.SessionID, ev.EventID, ev.CWD, ev.TraceID)
+	if ev.AgentID != "" {
+		payload["agent_id"] = ev.AgentID
+	}
 	payload["generation_id"] = ev.GenerationID
 	payload["status"] = ev.Status
 	payload["error"] = ev.Error
-	_ = a.runFacetLoop(ctx, facetTurnEnd, ev.CWD, ev.TraceID, "", "", nil, func() map[string]any { return payload }, nil)
+	_ = a.runFacetLoop(ctx, facetTurnEnd, ev.CWD, ev.TraceID, ev.AgentID, "", nil, func() map[string]any { return payload }, nil)
 	return nil
 }
 

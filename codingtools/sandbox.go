@@ -146,7 +146,7 @@ func NormalizeSandboxPolicy(p SandboxPolicy) (NormalizedSandboxPolicy, error) {
 	if len(rawWritable) == 0 {
 		rawWritable = []string{canonRoot, os.TempDir()}
 	}
-	writableRoots, err := normalizePolicyList(absRoot, canonRoot, rawWritable)
+	writableRoots, err := normalizePolicyList(absRoot, canonRoot, rawWritable, false)
 	if err != nil {
 		return NormalizedSandboxPolicy{}, fmt.Errorf("codingtools: normalize WritableRoots: %w", err)
 	}
@@ -158,19 +158,19 @@ func NormalizeSandboxPolicy(p SandboxPolicy) (NormalizedSandboxPolicy, error) {
 	if err != nil {
 		return NormalizedSandboxPolicy{}, fmt.Errorf("codingtools: normalize ReadableRoots: %w", err)
 	}
-	denyRead, err := normalizePolicyList(absRoot, canonRoot, p.DenyRead)
+	denyRead, err := normalizePolicyList(absRoot, canonRoot, p.DenyRead, false)
 	if err != nil {
 		return NormalizedSandboxPolicy{}, fmt.Errorf("codingtools: normalize DenyRead: %w", err)
 	}
-	denyWrite, err := normalizePolicyList(absRoot, canonRoot, p.DenyWrite)
+	denyWrite, err := normalizePolicyList(absRoot, canonRoot, p.DenyWrite, false)
 	if err != nil {
 		return NormalizedSandboxPolicy{}, fmt.Errorf("codingtools: normalize DenyWrite: %w", err)
 	}
-	optionalDenyWrite, err := normalizePolicyList(absRoot, canonRoot, p.OptionalDenyWrite)
+	optionalDenyWrite, err := normalizePolicyList(absRoot, canonRoot, p.OptionalDenyWrite, false)
 	if err != nil {
 		return NormalizedSandboxPolicy{}, fmt.Errorf("codingtools: normalize OptionalDenyWrite: %w", err)
 	}
-	protectedPaths, err := normalizePolicyList(absRoot, canonRoot, p.ProtectedPaths)
+	protectedPaths, err := normalizePolicyList(absRoot, canonRoot, p.ProtectedPaths, true)
 	if err != nil {
 		return NormalizedSandboxPolicy{}, fmt.Errorf("codingtools: normalize ProtectedPaths: %w", err)
 	}
@@ -190,38 +190,42 @@ func NormalizeSandboxPolicy(p SandboxPolicy) (NormalizedSandboxPolicy, error) {
 	}, nil
 }
 
-func normalizePolicyList(absRoot, canonRoot string, raw []string) ([]string, error) {
+func normalizePolicyList(absRoot, canonRoot string, raw []string, preserveFinalAlias bool) ([]string, error) {
 	if len(raw) == 0 {
 		return nil, nil
 	}
-	seen := make(map[string]struct{}, len(raw))
 	out := make([]string, 0, len(raw))
 	for _, entry := range raw {
 		trimmed := strings.TrimSpace(entry)
 		if trimmed == "" {
 			continue
 		}
-		norm, err := normalizePolicyPath(absRoot, canonRoot, trimmed)
+		clean, norm, err := normalizePolicyPath(absRoot, canonRoot, trimmed)
 		if err != nil {
 			return nil, err
 		}
-		if _, dup := seen[norm]; dup {
-			continue
-		}
-		seen[norm] = struct{}{}
 		out = append(out, norm)
+		if preserveFinalAlias && clean != norm {
+			// Protect the link itself as well as its target. Normalize the
+			// parent so the alias also matches paths used by sandbox backends.
+			parent, err := canonicalizeWithAncestor(filepath.Dir(clean), 0)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, filepath.Join(parent, filepath.Base(clean)))
+		}
 	}
 	slices.Sort(out)
-	return out, nil
+	return slices.Compact(out), nil
 }
 
-func normalizePolicyPath(absRoot, canonRoot, raw string) (string, error) {
+func normalizePolicyPath(absRoot, canonRoot, raw string) (string, string, error) {
 	p := raw
 	anchoredToRoot := false
 	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, "~\\") {
 		home, err := os.UserHomeDir()
 		if err != nil {
-			return "", fmt.Errorf("expand home for %q: %w", raw, err)
+			return "", "", fmt.Errorf("expand home for %q: %w", raw, err)
 		}
 		p = filepath.Join(home, p[1:])
 	} else if !filepath.IsAbs(p) {
@@ -236,12 +240,12 @@ func normalizePolicyPath(absRoot, canonRoot, raw string) (string, error) {
 	}
 	resolved, err := canonicalizeWithAncestor(cleanP, 0)
 	if err != nil {
-		return "", fmt.Errorf("canonicalize %q: %w", raw, err)
+		return "", "", fmt.Errorf("canonicalize %q: %w", raw, err)
 	}
 	if anchoredToRoot && !isWithinResolvedRoot(canonRoot, resolved) {
-		return "", fmt.Errorf("policy path %q resolves to %q outside sandbox root %q", raw, resolved, canonRoot)
+		return "", "", fmt.Errorf("policy path %q resolves to %q outside sandbox root %q", raw, resolved, canonRoot)
 	}
-	return resolved, nil
+	return cleanP, resolved, nil
 }
 
 // canonicalizeWithAncestor resolves symlinks along the longest existing ancestor

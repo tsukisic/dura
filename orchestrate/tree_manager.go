@@ -608,16 +608,16 @@ func defaultRootJournalDir(dbPath string) string {
 	return strings.TrimSuffix(dbPath, filepath.Ext(dbPath)) + ".journal"
 }
 
-func appendSubagentProtectedPaths(policy *codingtools.SandboxPolicy, dbPath, journalDir string) error {
+func appendSubagentProtectedPaths(ctx context.Context, policy *codingtools.SandboxPolicy, dbPath, journalDir string) error {
 	if strings.TrimSpace(dbPath) == "" {
 		return errors.New("orchestrate: child sandbox requires the session database path")
 	}
-	db, err := filepath.Abs(dbPath)
+	paths, err := durable.DatabaseProtectedPaths(ctx, dbPath)
 	if err != nil {
 		return err
 	}
 	if strings.TrimSpace(journalDir) == "" {
-		journalDir = defaultRootJournalDir(db)
+		journalDir = defaultRootJournalDir(paths[0])
 	}
 	journal, err := filepath.Abs(journalDir)
 	if err != nil {
@@ -629,12 +629,11 @@ func appendSubagentProtectedPaths(policy *codingtools.SandboxPolicy, dbPath, jou
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	policy.ProtectedPaths = append(policy.ProtectedPaths, db, db+"-wal", db+"-shm",
-		db+".dura-owner.lock", db+".name", db+".subagents", journal)
+	policy.ProtectedPaths = append(append(policy.ProtectedPaths, paths...), journal)
 	return nil
 }
 
-func protectChildSandbox(policy *codingtools.SandboxPolicy, root *durablesession.Session, cfg TreeConfig, j *filejournal.Journal) error {
+func protectChildSandbox(ctx context.Context, policy *codingtools.SandboxPolicy, root *durablesession.Session, cfg TreeConfig, j *filejournal.Journal) error {
 	db, journalDir := cfg.SessionDB, cfg.JournalDir
 	if root != nil {
 		db, journalDir = root.Path(), j.StateDir()
@@ -643,7 +642,7 @@ func protectChildSandbox(policy *codingtools.SandboxPolicy, root *durablesession
 			return nil
 		}
 	}
-	return appendSubagentProtectedPaths(policy, db, journalDir)
+	return appendSubagentProtectedPaths(ctx, policy, db, journalDir)
 }
 
 func filterChildBuiltinNames(desired []string, cfg TreeConfig) []string {
@@ -729,7 +728,7 @@ func (m *TreeManager) buildChildToolsWithCloser(ctx context.Context, root *durab
 			return nil, nil, err
 		}
 		policy := codingtools.DefaultSandboxPolicy(rec.WorkDir)
-		if err := protectChildSandbox(&policy, root, cfg, j); err != nil {
+		if err := protectChildSandbox(ctx, &policy, root, cfg, j); err != nil {
 			return nil, nil, err
 		}
 		policy.AllowNetwork = cfg.ParentNetworkAccess
@@ -790,7 +789,7 @@ func (m *TreeManager) buildChildToolsWithCloser(ctx context.Context, root *durab
 		switch parentSbxMode {
 		case "workspace-write":
 			policy := codingtools.WorkspaceWriteSandboxPolicy(rec.WorkDir, cfg.ParentNetworkAccess, cfg.ParentReadableRoots)
-			if err := protectChildSandbox(&policy, root, cfg, j); err != nil {
+			if err := protectChildSandbox(ctx, &policy, root, cfg, j); err != nil {
 				return nil, nil, err
 			}
 			sbxBackend := effectiveParentSandboxBackend(cfg)

@@ -531,24 +531,20 @@ func (s *Session) advance(ctx context.Context, task *durable.TaskContext) error 
 		if err != nil {
 			return err
 		}
-		steering, followUp := s.controls.QueueModes()
-		var inputs []agent.Message
-		continueLoop := false
-		switch {
-		case len(state.Steer) > 0:
-			inputs = takeQueuedMessages(&state.Steer, steering)
-			continueLoop = true
-		case len(turn.Calls) > 0 && !turn.Terminate:
-			continueLoop = true
-		case len(state.FollowUp) > 0:
-			inputs = takeQueuedMessages(&state.FollowUp, followUp)
-			continueLoop = true
-		default:
+		continueTools := len(turn.Calls) > 0 && !turn.Terminate
+		if len(state.Steer) == 0 && !continueTools && len(state.FollowUp) == 0 {
 			return s.finishTask(tx, &state, "")
 		}
-		if continueLoop && s.maxTurns > 0 && state.TurnCount >= s.maxTurns {
+		if s.maxTurns > 0 && state.TurnCount >= s.maxTurns {
 			finishedErr := fmt.Sprintf("orchestrate: subagent %s exceeded maxTurns (%d)", s.conversationID(), s.maxTurns)
 			return s.finishTask(tx, &state, finishedErr)
+		}
+		steering, followUp := s.controls.QueueModes()
+		var inputs []agent.Message
+		if len(state.Steer) > 0 {
+			inputs = takeQueuedMessages(&state.Steer, steering)
+		} else if !continueTools {
+			inputs = takeQueuedMessages(&state.FollowUp, followUp)
 		}
 		for _, input := range inputs {
 			entry := transcript.MessageEntry(input)
