@@ -906,10 +906,22 @@ func TestACPSlashCommandsConcurrentModeAndPendingReconcile(t *testing.T) {
 	}
 
 	// 1. Supervisor ReconcileSupervisedRuns must pick up and reconcile pending_* even on an idle run.
-	d.ReconcileSupervisedRuns(ctx)
-	runAfterSup, ok, err := d.Store().GetSupervisedRun(ctx, sessionID)
-	if err != nil || !ok {
-		t.Fatalf("GetSupervisedRun: ok=%v err=%v", ok, err)
+	// Poll in case the background supervisor loop already claimed the session slot.
+	var (
+		runAfterSup daemon.SupervisedRun
+		ok          bool
+	)
+	supDeadline := time.Now().Add(5 * time.Second)
+	for {
+		d.ReconcileSupervisedRuns(ctx)
+		runAfterSup, ok, err = d.Store().GetSupervisedRun(ctx, sessionID)
+		if err != nil || !ok {
+			t.Fatalf("GetSupervisedRun: ok=%v err=%v", ok, err)
+		}
+		if (runAfterSup.PendingExecMode == "" && runAfterSup.PendingPolicyJSON == "") || time.Now().After(supDeadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	if runAfterSup.PendingExecMode != "" || runAfterSup.PendingPolicyJSON != "" {
 		t.Fatalf("supervisor failed to reconcile pending_* on idle run: %+v", runAfterSup)
