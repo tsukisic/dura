@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/tsukisic/dura/agent"
@@ -402,6 +403,7 @@ func (s *Session) RetryFailedTurn(ctx context.Context, baseTurnKey, nextAttemptK
 		admitted, placed, err := s.admitRootTurnTx(op.ctx, tx, &state, boundaryAdmitRetry, admission{
 			submission: durable.TurnSubmission{
 				ConversationID: durable.RootConversationID, TurnKey: nextAttemptKey,
+				Kind: durable.SubmissionKindContinue, SourceEntryID: baseRec.UserEntryID,
 				InputHash: baseRec.InputHash, UserEntryID: baseRec.UserEntryID,
 			},
 			start: generationStart{Request: request}, entries: incomplete,
@@ -471,7 +473,9 @@ func ParseRawConversation(raw durable.RawInspection) (ConversationSummary, error
 		Head:      state.head(),
 		Aborted:   state.Aborted,
 	}
-	submissions := raw.ConversationSubmissions(durable.RootConversationID)
+	submissions := slices.DeleteFunc(raw.ConversationSubmissions(durable.RootConversationID), func(sub durable.TurnSubmission) bool {
+		return !sub.IsPrimary
+	})
 	if len(submissions) == 0 {
 		return summary, nil
 	}
@@ -583,13 +587,17 @@ func inspectConversationSnapshot(ctx context.Context, path, convID string,
 		}
 		snap.ActiveTaskID = state.Active
 		snap.EntryCount = state.Count
-		if len(view.Submissions) > 0 {
-			snap.LatestTurnKey = view.Submissions[len(view.Submissions)-1].TurnKey
-			entriesByID := indexEntriesByID(entries)
-			snap.Turns = make(map[string]TurnRecord, len(view.Submissions))
-			for _, sub := range view.Submissions {
-				snap.Turns[sub.TurnKey] = turnRecordOf(sub, submissionSummary(entriesByID, sub))
+		var entriesByID map[string]transcript.Entry
+		for _, sub := range view.Submissions {
+			if !sub.IsPrimary {
+				continue
 			}
+			if snap.Turns == nil {
+				entriesByID = indexEntriesByID(entries)
+				snap.Turns = make(map[string]TurnRecord)
+			}
+			snap.LatestTurnKey = sub.TurnKey
+			snap.Turns[sub.TurnKey] = turnRecordOf(sub, submissionSummary(entriesByID, sub))
 		}
 		snap.Progress, err = readProgress(view.Document)
 		if err != nil {

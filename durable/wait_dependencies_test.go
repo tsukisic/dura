@@ -334,6 +334,15 @@ func TestForegroundStopTracksOnlyEffectiveDependencies(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if err := r.Transaction(ctx, func(tx *durable.Tx) error {
+		_, err := tx.PutSubmission(durable.TurnSubmission{
+			TurnKey: "attached", Kind: durable.SubmissionKindInput, GenerationID: dep,
+			NotifyTaskID: waiter, NotifyKey: "ready",
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
 	subscribe("unused")
 	stop, err := r.RunForegroundUntilBlocked(ctx, waiter)
 	if err != nil || stop.Reason != durable.ForegroundExternal || stop.Task.Status != durable.Sleeping || stop.Changed != nil {

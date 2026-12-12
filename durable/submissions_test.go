@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 )
@@ -62,16 +63,7 @@ func TestSettleSubmissionNotifiesWaiterBeforeItSleeps(t *testing.T) {
 	if err := r.Register(submissionWaiter()); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.Register(TaskDefinition{
-		Kind: "generation", Version: 1, InitialPhase: "run",
-		Phases: map[string]PhaseFunc{
-			"run": func(ctx context.Context, task *TaskContext) error {
-				return task.Commit(ctx, func(tx *Tx) error { return tx.Complete(nil) })
-			},
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
+	registerNoopGen(t, r)
 
 	var waiter, generation TaskID
 	if err := r.Transaction(ctx, func(tx *Tx) error {
@@ -118,6 +110,164 @@ func TestSettleSubmissionNotifiesWaiterBeforeItSleeps(t *testing.T) {
 	if err != nil || got.Status != Completed {
 		t.Fatalf("waiter did not wake from the early signal: %+v, %v", got, err)
 	}
+}
+
+func TestSubmissionItemsSettleWithPrimaryReceipt(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "items.sqlite")
+	r, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := r.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	registerNoopGen(t, r)
+	if err := r.Register(submissionWaiter()); err != nil {
+		t.Fatal(err)
+	}
+	var gen, waiter TaskID
+	var primary, queued TurnSubmission
+	transact := func(fn func(*Tx) error) {
+		t.Helper()
+		if err := r.Transaction(ctx, fn); err != nil {
+			t.Fatal(err)
+		}
+	}
+	transact(func(tx *Tx) error {
+		var err error
+		waiter, err = tx.Submit(Submission{Kind: "waiter", Version: 1})
+		if err != nil {
+			return err
+		}
+		gen, err = tx.Submit(Submission{Kind: "generation", Version: 1})
+		if err != nil {
+			return err
+		}
+		for _, sub := range []TurnSubmission{
+			{TurnKey: "previous", Kind: SubmissionKindInput, IsPrimary: true, Status: SubmissionCompleted},
+			{TurnKey: "turn-1", Kind: SubmissionKindInput, IsPrimary: true, GenerationID: gen, NotifyTaskID: waiter, NotifyKey: "settled"},
+			{TurnKey: "queued", Kind: SubmissionKindInput, Status: SubmissionQueued},
+			{TurnKey: "attached", Kind: SubmissionKindInput, GenerationID: gen, NotifyTaskID: waiter, NotifyKey: "aux"},
+			{TurnKey: "write", Kind: SubmissionKindWrite, Status: SubmissionQueued},
+			{TurnKey: "stale", Kind: SubmissionKindInput, GenerationID: gen, Status: SubmissionStale},
+		} {
+			stored, err := tx.PutSubmission(sub)
+			if err != nil {
+				return err
+			}
+			switch sub.TurnKey {
+			case "turn-1":
+				primary = stored
+			case "queued":
+				queued = stored
+			}
+		}
+		return nil
+	})
+
+	transact(func(tx *Tx) error {
+		items, err := tx.QueuedSubmissions("")
+		if err != nil || len(items) != 2 || items[0].ID != queued.ID || items[1].Kind != SubmissionKindWrite {
+			t.Fatalf("queued items: %+v, %v", items, err)
+		}
+		queued.GenerationID, queued.Status, queued.PlacedEntryID, queued.Routed = gen, SubmissionRunning, "placed", true
+		got, err := tx.UpdateSubmission(queued)
+		if err != nil || got.ID != queued.ID || got.AdmittedSeq != queued.AdmittedSeq ||
+			got.CommitSeq <= got.AdmittedSeq || got.PlacedEntryID != "placed" || !got.Routed {
+			t.Fatalf("updated item: %+v, %v", got, err)
+		}
+		latest, err := tx.LatestSubmission("")
+		if err != nil || latest.ID != primary.ID {
+			t.Fatalf("latest turn: %+v, %v", latest, err)
+		}
+		if _, err := tx.SubscribeSubmission("", "attached", waiter, "aux"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("subscribed to an attached item: %v", err)
+		}
+		for _, sub := range []TurnSubmission{
+			{TurnKey: "other-primary", Kind: SubmissionKindInput, IsPrimary: true, GenerationID: gen},
+			{TurnKey: "write-primary", Kind: SubmissionKindWrite, IsPrimary: true},
+			{TurnKey: "write-with-generation", Kind: SubmissionKindWrite, GenerationID: gen},
+			{TurnKey: "stale", Kind: SubmissionKindInput, GenerationID: gen, Status: SubmissionRunning},
+		} {
+			if _, err := tx.PutSubmission(sub); err == nil {
+				t.Fatalf("invalid submission accepted: %+v", sub)
+			}
+		}
+		return nil
+	})
+
+	if err := ReadRecentConversationSnapshot(ctx, path, "", func(view ConversationSnapshot) error {
+		items := view.Submissions
+		if len(items) != 2 || items[0].TurnKey != "previous" || items[1].ID != primary.ID {
+			t.Fatalf("latest two turns: %+v", items)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	settle := func(tx *Tx) error {
+		got, changed, err := tx.SettleGenerationSubmissions(gen, SubmissionCompleted, "answer", "")
+		if err != nil || !changed || got.ID != primary.ID {
+			t.Fatalf("primary settlement: %+v, changed=%t, %v", got, changed, err)
+		}
+		items, err := tx.GenerationSubmissions(gen)
+		if err != nil || len(items) != 4 {
+			t.Fatalf("generation items: %+v, %v", items, err)
+		}
+		for _, item := range items[:3] {
+			if item.Status != SubmissionCompleted || item.AnswerEntryID != "answer" ||
+				item.CommitSeq != got.CommitSeq || item.AdmittedSeq != primary.AdmittedSeq {
+				t.Fatalf("item did not settle with primary: %+v", item)
+			}
+		}
+		if items[3].Status != SubmissionStale || items[3].CommitSeq != primary.AdmittedSeq {
+			t.Fatalf("terminal item overwritten: %+v", items[3])
+		}
+		return nil
+	}
+	rollback := errors.New("rollback generation settlement")
+	if err := r.Transaction(ctx, func(tx *Tx) error {
+		if err := settle(tx); err != nil {
+			return err
+		}
+		return rollback
+	}); !errors.Is(err, rollback) {
+		t.Fatal(err)
+	}
+	transact(func(tx *Tx) error {
+		var signals int
+		if err := tx.row("SELECT count(*) FROM signals WHERE task_id = ?", waiter).Scan(&signals); err != nil || signals != 0 {
+			t.Fatalf("signal survived rollback: %d, %v", signals, err)
+		}
+		return settle(tx)
+	})
+	transact(func(tx *Tx) error {
+		if _, changed, err := tx.SettleGenerationSubmissions(gen, SubmissionFailed, "", "again"); err != nil || changed {
+			t.Fatalf("repeated settlement: changed=%t, %v", changed, err)
+		}
+		rows, err := tx.query("SELECT key FROM signals WHERE task_id = ?", waiter)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		var keys []string
+		for rows.Next() {
+			var key string
+			if err := rows.Scan(&key); err != nil {
+				return err
+			}
+			keys = append(keys, key)
+		}
+		if !slices.Equal(keys, []string{"settled"}) {
+			t.Fatalf("settlement emitted signals %v", keys)
+		}
+		return rows.Err()
+	})
 }
 
 func TestSettleSubmissionIsIdempotentAndUnknownGenerationsAreNoOps(t *testing.T) {

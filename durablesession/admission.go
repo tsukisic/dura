@@ -20,6 +20,10 @@ type admission struct {
 // the caller has checked reentry and prepared the turn in the same transaction.
 func (s *Session) admitSubmission(tx *durable.Tx, state *persistedState, in admission) (durable.TurnSubmission, error) {
 	sub := in.submission
+	if sub.Kind == "" {
+		sub.Kind = durable.SubmissionKindInput
+	}
+	sub.IsPrimary = true
 	convID := sub.ConversationID
 	key := sub.TurnKey
 	child := convID != durable.RootConversationID
@@ -57,8 +61,11 @@ func (s *Session) admitSubmission(tx *durable.Tx, state *persistedState, in admi
 		if err := putStateConv(tx, convID, *state); err != nil {
 			return durable.TurnSubmission{}, err
 		}
-	} else if sub.UserEntryID == "" {
-		sub.UserEntryID = in.entries[len(in.entries)-1].ID
+	} else if sub.Kind == durable.SubmissionKindInput {
+		if sub.UserEntryID == "" {
+			sub.UserEntryID = in.entries[len(in.entries)-1].ID
+		}
+		sub.PlacedEntryID = sub.UserEntryID
 	}
 	sub.GenerationID, sub.Status = id, durable.SubmissionRunning
 	return tx.PutSubmission(sub)
@@ -73,7 +80,7 @@ func validateSubmission(task durable.Task, state persistedState, sub durable.Tur
 	if task.Status == durable.Failed && task.Error == context.Canceled.Error() && sub.Status == durable.SubmissionCanceled {
 		expected = durable.SubmissionCanceled
 	}
-	if task.Kind != generationKind || task.ConversationID != convID || sub.ConversationID != convID ||
+	if !sub.IsPrimary || task.Kind != generationKind || task.ConversationID != convID || sub.ConversationID != convID ||
 		sub.Status != expected || task.Status.Terminal() == (state.Active == task.ID) ||
 		(task.Status.Terminal() && sub.Error != task.Error) {
 		return fmt.Errorf("durablesession: inconsistent submission %q for generation %d: task=%s submission=%s active=%d",

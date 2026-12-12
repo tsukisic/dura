@@ -147,7 +147,7 @@ func (tx *Tx) CancelForegroundSubtree(rootConvID, reason string) ([]string, erro
 		FROM submissions s
 		JOIN tasks t ON t.id = s.notify_task_id
 		JOIN fg_convs fc ON t.conversation_id = fc.conv_id
-		WHERE s.status = 'running' AND s.notify_task_id <> 0
+		WHERE s.is_primary = 1 AND s.status = 'running' AND s.notify_task_id <> 0
 			AND t.` + liveTask + `
 	)`
 	rows, err := tx.query(fgConvs+` SELECT conv_id FROM fg_convs WHERE conv_id <> ?`, rootConvID, rootConvID)

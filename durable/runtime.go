@@ -17,10 +17,9 @@ import (
 	"modernc.org/sqlite"
 )
 
-// Version 8 is the terminal schema: conversations, entries, submissions and
-// write_leases exist alongside the v7 task/tool/document tables. Databases at
-// any other version must be rebuilt; no migration path is kept.
-const schemaVersion = 8
+// Version 9 supports one primary receipt and multiple submissions per generation.
+// Databases at any other version must be rebuilt.
+const schemaVersion = 9
 
 const schema = `
 CREATE TABLE conversations (
@@ -113,15 +112,26 @@ CREATE TABLE submissions (
 	input_hash TEXT NOT NULL DEFAULT '',
 	generation_id INTEGER NOT NULL DEFAULT 0,
 	user_entry_id TEXT NOT NULL DEFAULT '',
-	status TEXT NOT NULL DEFAULT 'running',
+	status TEXT NOT NULL DEFAULT 'running'
+		CHECK (status IN ('queued', 'running', 'completed', 'failed', 'canceled', 'stale', 'withdrawn')),
 	answer_entry_id TEXT NOT NULL DEFAULT '',
 	error TEXT NOT NULL DEFAULT '',
 	notify_task_id INTEGER NOT NULL DEFAULT 0,
 	notify_key TEXT NOT NULL DEFAULT '',
 	commit_seq INTEGER NOT NULL DEFAULT 0,
+	kind TEXT NOT NULL DEFAULT 'input' CHECK (kind IN ('input', 'continue', 'write')),
+	is_primary INTEGER NOT NULL DEFAULT 1 CHECK (is_primary IN (0, 1)),
+	placed_entry_id TEXT NOT NULL DEFAULT '',
+	source_entry_id TEXT NOT NULL DEFAULT '',
+	routed INTEGER NOT NULL DEFAULT 0 CHECK (routed IN (0, 1)),
+	admitted_seq INTEGER NOT NULL DEFAULT 0,
+	CHECK (kind <> 'write' OR (is_primary = 0 AND generation_id = 0)),
+	CHECK (kind <> 'continue' OR is_primary = 1),
 	UNIQUE (conversation_id, turn_key)
 );
-CREATE UNIQUE INDEX submission_generation ON submissions (generation_id) WHERE generation_id <> 0;
+CREATE UNIQUE INDEX submission_primary_generation ON submissions (generation_id)
+	WHERE generation_id <> 0 AND is_primary = 1;
+CREATE INDEX submission_generation_id ON submissions (generation_id) WHERE generation_id <> 0;
 CREATE INDEX submission_conversation_id ON submissions (conversation_id, id);
 
 CREATE TABLE write_leases (

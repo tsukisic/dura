@@ -145,7 +145,7 @@ func parseSubagentTurnNumber(turnKey string) int {
 func turnTarget(sub durable.TurnSubmission) (WaitTarget, error) {
 	id := sub.ConversationID
 	turn := parseSubagentTurnNumber(sub.TurnKey)
-	if turn <= 0 || sub.TurnKey != subagentTurnKey(id, turn) || sub.GenerationID == 0 {
+	if !sub.IsPrimary || turn <= 0 || sub.TurnKey != subagentTurnKey(id, turn) || sub.GenerationID == 0 {
 		return WaitTarget{}, fmt.Errorf("orchestrate: invalid turn %q for subagent %q", sub.TurnKey, id)
 	}
 	return WaitTarget{AgentID: id, Turn: turn, TurnKey: sub.TurnKey, GenerationID: sub.GenerationID}, nil

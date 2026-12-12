@@ -204,10 +204,10 @@ func ReadConversationSnapshot(ctx context.Context, path, conversationID string, 
 	return readConversationSnapshot(ctx, path, conversationID, submissionsOfConversation, read)
 }
 
-// ReadRecentConversationSnapshot loads at most the last two admissions in admission order.
+// ReadRecentConversationSnapshot loads the last two primary receipts in admission order.
 func ReadRecentConversationSnapshot(ctx context.Context, path, conversationID string, read func(ConversationSnapshot) error) error {
 	return readConversationSnapshot(ctx, path, conversationID, "SELECT * FROM (SELECT "+submissionColumns+
-		" FROM submissions WHERE conversation_id = ? ORDER BY id DESC LIMIT 2) ORDER BY id ASC", read)
+		" FROM submissions WHERE conversation_id = ? AND is_primary = 1 ORDER BY id DESC LIMIT 2) ORDER BY id ASC", read)
 }
 
 func readConversationSnapshot(ctx context.Context, path, conversationID, submissionQuery string, read func(ConversationSnapshot) error) (err error) {

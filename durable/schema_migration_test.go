@@ -45,7 +45,7 @@ func readUserVersion(t *testing.T, path string) int {
 
 func TestOpenRejectsEveryNonTerminalSchemaVersion(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	for _, version := range []int{1, 2, 3, 4, 5, 6, 7, 9, 10, 42} {
+	for _, version := range []int{1, 2, 3, 4, 5, 6, 7, 8, 10, 42} {
 		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "legacy.sqlite")
 			createVersionedDatabase(t, path, version)
@@ -69,7 +69,7 @@ func TestOpenRejectsEveryNonTerminalSchemaVersion(t *testing.T) {
 func TestReadPathsRejectEveryNonTerminalSchemaVersion(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	ctx := context.Background()
-	for _, version := range []int{1, 2, 3, 4, 5, 6, 7, 9, 10, 42} {
+	for _, version := range []int{1, 2, 3, 4, 5, 6, 7, 8, 10, 42} {
 		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "legacy.sqlite")
 			createVersionedDatabase(t, path, version)

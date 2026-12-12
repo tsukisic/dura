@@ -55,7 +55,7 @@ type RawInspection struct {
 	Documents     map[string]Document
 	Conversations []Conversation
 	Entries       []EntryRecord
-	Submissions   []TurnSubmission
+	Submissions   []TurnSubmission // All items, including non-primary submissions.
 	// Parked reports whether every live task is parked with no runnable work,
 	// and ParkUntil is the earliest deadline among them (zero when none).
 	Parked          bool

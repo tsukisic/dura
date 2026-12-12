@@ -78,6 +78,7 @@ func TestSendSubagentMultiTurnMemoryAndWaitAny(t *testing.T) {
 	var rootStep atomic.Int32
 	var waitAnyResult string
 
+	var s *durablesession.Session
 	prov := providerFunc(func(ctx context.Context, req agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
 		id := agent.IdentityFromContext(ctx)
 		switch id.AgentID {
@@ -97,6 +98,31 @@ func TestSendSubagentMultiTurnMemoryAndWaitAny(t *testing.T) {
 			}
 			if userCount == 1 {
 				return stopTextReply("remembered SECRET-42"), nil
+			}
+			if err := s.Transaction(ctx, func(tx *durable.Tx) error {
+				view, err := readTurnViewTx(tx, SubagentRecord{ID: "alpha"})
+				if err != nil {
+					return err
+				}
+				for _, sub := range []durable.TurnSubmission{
+					{TurnKey: subagentTurnKey("alpha", 3), Kind: durable.SubmissionKindInput, GenerationID: view.GenerationID},
+					{TurnKey: "write", Kind: durable.SubmissionKindWrite, Status: durable.SubmissionCompleted},
+				} {
+					sub.ConversationID = "alpha"
+					if _, err := tx.PutSubmission(sub); err != nil {
+						return err
+					}
+				}
+				after, err := readTurnViewTx(tx, SubagentRecord{ID: "alpha"})
+				if err != nil || after.WaitTarget != view.WaitTarget {
+					t.Errorf("attached items changed the wait target: %+v, %v", after.WaitTarget, err)
+				}
+				if _, err := tx.SubmissionByKey("alpha", subagentTurnKey("alpha", 3)); !errors.Is(err, durable.ErrNotFound) {
+					t.Errorf("attached item exposed as keyed turn: %v", err)
+				}
+				return nil
+			}); err != nil {
+				return agent.Reply{}, err
 			}
 			snapshot, err := InspectTree(ctx, dbPath, "alpha")
 			if err != nil || len(snapshot) != 1 || !snapshot[0].Running ||
@@ -153,7 +179,7 @@ func TestSendSubagentMultiTurnMemoryAndWaitAny(t *testing.T) {
 		MaxOutputBytes: 19,
 		Trace:          rec,
 	})
-	s, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
+	s, err = durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
 		Provider: prov,
 		Model:    "m",
 		Tools:    mgr.Tools(),

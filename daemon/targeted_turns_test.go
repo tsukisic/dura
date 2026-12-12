@@ -157,8 +157,9 @@ func TestReconcileTerminalQueueRetriesReadErrorAndFallsBackToBaseSummary(t *test
 		t.Fatalf("expected dangling answer read error: %+v, %v", events, err)
 	}
 	if err := rt.Transaction(ctx, func(tx *durable.Tx) error {
-		_, err := tx.PutSubmission(durable.TurnSubmission{
-			TurnKey: run.ActiveAttemptKey, Status: durable.SubmissionFailed,
+		_, err := tx.AppendEntry(durable.RootConversationID, durable.EntryRecord{
+			ID: "dangling-answer", Type: "message",
+			Data: []byte(`{"id":"dangling-answer","message":{"role":"assistant","content":[]}}`),
 		})
 		return err
 	}); err != nil {
@@ -206,9 +207,14 @@ func TestClassifySettledRunUsesNativeSubmissionForUnkeyedGeneration(t *testing.T
 				if len(raw.Submissions) != 1 || raw.Submissions[0].TurnKey == "" || raw.Submissions[0].Status != durable.SubmissionCompleted {
 					t.Fatalf("unkeyed generation has no completed native submission: %+v", raw.Submissions)
 				}
+				gen := raw.Submissions[0].GenerationID
 				if tc.omitSubmission {
 					raw.Submissions = nil
 				}
+				raw.Submissions = append(raw.Submissions,
+					durable.TurnSubmission{Kind: durable.SubmissionKindWrite, ConversationID: durable.RootConversationID, TurnKey: "write", Status: durable.SubmissionCompleted},
+					durable.TurnSubmission{Kind: durable.SubmissionKindInput, ConversationID: durable.RootConversationID, TurnKey: "attached", GenerationID: gen, Status: durable.SubmissionRunning},
+				)
 			}
 
 			if err := d.store.UpsertSupervisedRun(ctx, run); err != nil {

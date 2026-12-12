@@ -423,7 +423,7 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 	backgroundOnly := hasLiveTasks && !hasLiveRoot && stateErr == nil
 	if backgroundOnly && run.Source == "queue" && run.State == RunStateActive &&
 		!slices.ContainsFunc(raw.Submissions, func(sub durable.TurnSubmission) bool {
-			return sub.ConversationID == durable.RootConversationID && sub.TurnKey == run.ActiveAttemptKey
+			return sub.IsPrimary && sub.ConversationID == durable.RootConversationID && sub.TurnKey == run.ActiveAttemptKey
 		}) {
 		return
 	}
@@ -633,7 +633,7 @@ func (d *Daemon) classifySettledRun(ctx context.Context, run SupervisedRun, raw 
 	var submittedGenerations int
 	for i := range raw.Submissions {
 		sub := &raw.Submissions[i]
-		if sub.ConversationID != durable.RootConversationID {
+		if !sub.IsPrimary || sub.ConversationID != durable.RootConversationID {
 			continue
 		}
 		if sub.GenerationID != 0 {

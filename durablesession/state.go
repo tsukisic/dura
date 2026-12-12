@@ -483,7 +483,7 @@ func (s *Session) settleGenerationTx(tx *durable.Tx, task durable.Task) error {
 			}
 		}
 	}
-	answerID, err := findAnswerEntryID(tx, convID, sub.UserEntryID, sub.CommitSeq)
+	answerID, err := findAnswerEntryID(tx, convID, sub.UserEntryID, sub.AdmittedSeq)
 	if err != nil {
 		return err
 	}
@@ -502,7 +502,7 @@ func (s *Session) settleGenerationTx(tx *durable.Tx, task durable.Task) error {
 	if err := putStateConv(tx, convID, state.idle()); err != nil {
 		return err
 	}
-	settled, changed, err := tx.SettleSubmission(task.ID, status, answerID, task.Error)
+	settled, changed, err := tx.SettleGenerationSubmissions(task.ID, status, answerID, task.Error)
 	if err != nil || !changed {
 		return err
 	}

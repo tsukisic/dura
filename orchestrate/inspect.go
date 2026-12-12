@@ -114,7 +114,7 @@ func InspectTree(ctx context.Context, rootPath, filterID string) ([]AgentInspect
 		}
 		key := snap.LatestTurnKey
 		latest := snap.Turns[key]
-		target, err := turnTarget(durable.TurnSubmission{ConversationID: rec.ID, TurnKey: key, GenerationID: latest.GenerationID})
+		target, err := turnTarget(durable.TurnSubmission{ConversationID: rec.ID, TurnKey: key, GenerationID: latest.GenerationID, IsPrimary: true})
 		if err != nil {
 			return err
 		}
