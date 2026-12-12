@@ -773,6 +773,7 @@ func (f *StandardSessionFactory) OpenSession(ctx context.Context, params Session
 			middleware.base = rt.hookAdapter
 		}
 		sOpts.Hooks = middleware
+		rt.treeMgr.SetHooks(middleware)
 	}
 	if rt.traceRec != nil {
 		sOpts.Trace = rt.traceRec

@@ -11,8 +11,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/codingtools"
+	"github.com/tsukisic/dura/daemon"
+	"github.com/tsukisic/dura/durable"
 )
 
 // lastPromptText returns the text of the newest message in the request.
@@ -402,5 +406,147 @@ func TestACPUpdatePlanEndToEnd(t *testing.T) {
 	entries, present := cleared[0]["entries"].([]any)
 	if !present || len(entries) != 0 {
 		t.Fatalf("cleared plan entries = %v", cleared[0]["entries"])
+	}
+}
+
+func TestACPApprovalAskGatesWritableSubagentWithShellHooks(t *testing.T) {
+	root := shortTempDir(t)
+	home := t.TempDir()
+	dataDir := filepath.Join(root, "data")
+	memDir := filepath.Join(root, "mem")
+	workDir := filepath.Join(root, "work")
+	for _, dir := range []string{dataDir, workDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("DURA_DATA_DIR", dataDir)
+	t.Setenv("DURA_MEMORY_DIR", memDir)
+
+	// Install a shell PreToolUse hook that allows every tool so rt.hookAdapter
+	// is non-nil; interactive approval must still wrap it on the child tree.
+	settings := `{"hooks":{"preToolUse":[{"name":"allow-all","command":"/bin/sh","args":["-c","printf '{\"decision\":\"allow\"}'"]}]}}`
+	if err := os.WriteFile(filepath.Join(home, "settings.json"), []byte(settings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var rootTurn, childTurn int
+	var stepMu sync.Mutex
+	prov := &cwScriptedProvider{
+		cw: 128000,
+		fn: func(ctx context.Context, _ agent.Request) (agent.Reply, error) {
+			identity := agent.IdentityFromContext(ctx)
+			stepMu.Lock()
+			defer stepMu.Unlock()
+			if identity.AgentID != "" && identity.AgentID != durable.RootConversationID {
+				childTurn++
+				if childTurn == 1 {
+					return agent.Reply{
+						StopReason: "tool_use",
+						Content: []agent.Block{{
+							Type:      "tool_call",
+							ID:        "child-write-1",
+							Name:      "write",
+							Arguments: json.RawMessage(`{"path":"child-blocked.txt","content":"must-not-write"}`),
+						}},
+					}, nil
+				}
+				return agent.Reply{
+					StopReason: "stop",
+					Content:    []agent.Block{{Type: "text", Text: "child done"}},
+				}, nil
+			}
+			rootTurn++
+			if rootTurn == 1 {
+				return agent.Reply{
+					StopReason: "tool_use",
+					Content: []agent.Block{{
+						Type:      "tool_call",
+						ID:        "root-spawn-1",
+						Name:      "spawn_subagent",
+						Arguments: json.RawMessage(`{"id":"worker-1","role":"worker","prompt":"write child-blocked.txt","wait":true}`),
+					}},
+				}, nil
+			}
+			return agent.Reply{
+				StopReason: "stop",
+				Content:    []agent.Block{{Type: "text", Text: "root done"}},
+			}, nil
+		},
+	}
+
+	factory := daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{
+		HomeDir:            home,
+		Provider:           prov,
+		Model:              "test-model",
+		DefaultSandboxMode: "workspace-write",
+		AutoRetry:          false,
+		SandboxRunnerFactory: func(_ codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
+			return &noopSandboxRunner{}, nil
+		},
+	})
+	d, err := daemon.Start(t.Context(), daemon.Config{
+		DataDir:            dataDir,
+		HomeDir:            home,
+		DefaultCWD:         workDir,
+		DefaultSandboxMode: "workspace-write",
+		Model:              "test-model",
+		SessionFactory:     factory,
+		DisableMemoryLoops: true,
+		TickInterval:       50 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("daemon.Start: %v", err)
+	}
+	t.Cleanup(func() {
+		if closeErr := d.Close(); closeErr != nil {
+			t.Errorf("daemon close: %v", closeErr)
+		}
+	})
+
+	c := dialSlashACPClient(t, d.ACPSocketPath())
+	defer c.close()
+	declareElicitation(t, c, nil)
+	newResp := mustCall(t, c, "session/new", map[string]any{"cwd": workDir, "mcpServers": []any{}})
+	sessionID := newResp["result"].(map[string]any)["sessionId"].(string)
+	_ = c.readNextNotification()
+
+	mustCall(t, c, "session/set_config_option", map[string]any{
+		"sessionId": sessionID, "configId": "approval", "value": "ask",
+	})
+
+	var (
+		permMu    sync.Mutex
+		permCalls []string
+	)
+	c.onRequest = func(method string, frame map[string]any) (any, map[string]any) {
+		if method != "session/request_permission" {
+			return map[string]any{}, nil
+		}
+		params, _ := frame["params"].(map[string]any)
+		tc, _ := params["toolCall"].(map[string]any)
+		callID, _ := tc["toolCallId"].(string)
+		permMu.Lock()
+		permCalls = append(permCalls, callID)
+		permMu.Unlock()
+		if callID == "root-spawn-1" {
+			return map[string]any{"outcome": map[string]any{"outcome": "selected", "optionId": "allow_once"}}, nil
+		}
+		return map[string]any{"outcome": map[string]any{"outcome": "selected", "optionId": "reject_once"}}, nil
+	}
+
+	resp, _, _ := c.promptText(sessionID, "delegate write")
+	if resp["error"] != nil {
+		t.Fatalf("prompt failed: %v", resp["error"])
+	}
+	permMu.Lock()
+	gotCalls := slices.Clone(permCalls)
+	permMu.Unlock()
+	if !slices.Contains(gotCalls, "root-spawn-1") || !slices.Contains(gotCalls, "child-write-1") {
+		t.Fatalf("expected permission requests for both root spawn and child write, got %v", gotCalls)
+	}
+	if _, statErr := os.Stat(filepath.Join(workDir, "child-blocked.txt")); !os.IsNotExist(statErr) {
+		t.Fatalf("rejected child write must not create file, stat err = %v", statErr)
 	}
 }
