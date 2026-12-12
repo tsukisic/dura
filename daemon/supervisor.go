@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tsukisic/dura/agent"
@@ -349,21 +350,29 @@ func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTermi
 	run = fresh
 	checkedKey := terminalBgCheckKey(run)
 
-	// For fast pending-policy reconciliation on idle/terminal runs, serialize with
-	// SessionRegistry.OpenSession via sessionLock so concurrent session/load never
-	// hits a transient ErrOwnerLocked against in-process reconciliation.
-	if !isSupervisedRunLive(run.State) {
+	// Serialize idle/terminal policy reconciliation and interactive recovery
+	// with ACP attachment. In ask mode the parked row can become visible
+	// before the inspection OwnerHandle is released. Keep the registry lock
+	// until after that release so session/resume can take ownership immediately.
+	unlockAttachment := func() {}
+	if !isSupervisedRunLive(run.State) || run.ApprovalMode == approvalModeAsk {
 		idMu := d.registry.sessionLock(run.SessionID)
 		idMu.Lock()
-		defer idMu.Unlock()
-		// Re-check row under sessionLock in case OpenSession just reconciled it.
-		if latest, exists, gErr := d.store.GetSupervisedRun(ctx, run.SessionID); gErr == nil && exists {
-			run = latest
-			checkedKey = terminalBgCheckKey(run)
-			if (!hasPendingPolicySwitch(run) && !checkTerminalBg) || d.registry.HasOpenSession(run.SessionID) {
-				return
-			}
+		unlockAttachment = sync.OnceFunc(idMu.Unlock)
+		defer unlockAttachment()
+		if d.registry.HasOpenSession(run.SessionID) {
+			return
 		}
+		latest, exists, err := d.store.GetSupervisedRun(ctx, run.SessionID)
+		if err != nil {
+			d.recordPersistError(ctx, "supervisor", "GetSupervisedRun", run.SessionID, err, nil)
+			return
+		}
+		if !exists || (!isSupervisedRunLive(latest.State) && !hasPendingPolicySwitch(latest) && !checkTerminalBg) {
+			return
+		}
+		run = latest
+		checkedKey = terminalBgCheckKey(run)
 	}
 
 	// Acquire single exclusive OwnerHandle for triage + handover.
@@ -651,6 +660,9 @@ func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTermi
 			d.handoffBackgroundSession(ctx, run.SessionID, "", sess)
 			return
 		}
+		// The live session now owns the DB. ACP attach should not wait for
+		// model execution under the registry lock.
+		unlockAttachment()
 		if run.Source == "acp" {
 			if err := d.resumeACPTurn(ctx, sess, run.SessionID, run.ActiveAttemptKey, run.EphemeralMCPBound); err != nil &&
 				!errors.Is(err, sdk.ErrSessionParked) && ctx.Err() == nil {
@@ -704,6 +716,7 @@ func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTermi
 			"nextAttemptKey": nextAttemptKey,
 			"attemptCount":   run.AttemptCount,
 		})
+		unlockAttachment()
 		retryErr := sess.RetryFailedTurn(ctx, run.BaseTurnKey, nextAttemptKey)
 		if ctx.Err() == nil {
 			d.handleTurnResult(ctx, run.SessionID, nextAttemptKey, retryErr)

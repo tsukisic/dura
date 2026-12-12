@@ -18,6 +18,7 @@ import (
 	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/durablesession"
 	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/sdk/durabletool"
 )
 
 func TestSupervisorRejectsTerminalTaskWithRunningSubmission(t *testing.T) {
@@ -296,6 +297,65 @@ func (f *recoveryTestFactory) OpenSession(ctx context.Context, params SessionOpe
 	}
 	f.session = s
 	return &standardManagedSession{ds: s}, nil
+}
+
+func TestSupervisorInteractiveTriageSerializesACPAttachment(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx := t.Context()
+	d, _, run := newTurnReconcileFixture(t)
+	run.Source, run.Model, run.ActiveExecMode = "acp", "fixture", "host"
+	tool := durabletool.ToolRegistration{
+		Definition: agent.ToolSpec{Name: "wait"},
+		Run: func(context.Context, durabletool.ToolInvocation) (durabletool.ToolExecution, error) {
+			return durabletool.ToolExecution{Park: &durabletool.ToolPark{Signals: []string{"continue"}}}, nil
+		},
+	}
+	config := sdk.Config{
+		CWD: run.CWD, Model: run.Model, Tools: []agent.Tool{tool},
+		Provider: &recoveryPolicyProvider{fn: func(context.Context, agent.Request) (agent.Reply, error) {
+			return agent.Reply{StopReason: "tool_use", Content: []agent.Block{{
+				Type: "tool_call", ID: "wait-1", Name: "wait", Arguments: []byte("{}"),
+			}}}, nil
+		}},
+	}
+	sess, err := durablesession.Open(ctx, run.SessionDB, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, promptErr := sess.PromptWithKey(ctx, run.ActiveAttemptKey, "park for recovery")
+	if closeErr := sess.Close(); !errors.Is(promptErr, sdk.ErrSessionParked) || closeErr != nil {
+		t.Fatalf("seed parked generation: prompt=%v close=%v", promptErr, closeErr)
+	}
+	if err := d.store.UpsertSupervisedRun(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.store.SetApprovalMode(ctx, run.SessionID, approvalModeAsk); err != nil {
+		t.Fatal(err)
+	}
+
+	checked := false
+	factory := &recoveryTestFactory{config: config, closer: func() error {
+		checked = true
+		lock := d.registry.sessionLock(run.SessionID)
+		if lock.TryLock() {
+			lock.Unlock()
+			t.Error("ACP attachment could enter while the supervisor still owns the database")
+		}
+		return nil
+	}}
+	d.factory, d.registry = factory, newSessionRegistry(d, factory)
+	d.reconcileOneRun(ctx, run)
+	parked, ok, err := d.store.GetSupervisedRun(ctx, run.SessionID)
+	if !checked || err != nil || !ok || parked.State != RunStateParked || parked.Reason != "acp_client_required" {
+		t.Fatalf("interactive handoff: triaged=%v run=%+v found=%t err=%v", checked, parked, ok, err)
+	}
+	owner, err := durable.AcquireOwnership(run.SessionDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.Close(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestSupervisorSettlesRootWhileBackgroundRecovers(t *testing.T) {
