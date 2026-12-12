@@ -129,9 +129,15 @@ CREATE TABLE IF NOT EXISTS route_state (
 	injected_json TEXT NOT NULL,
 	last_prompt_hash TEXT NOT NULL,
 	degraded_noticed INTEGER NOT NULL,
-	last_event_id TEXT NOT NULL DEFAULT '',
-	last_result_json TEXT NOT NULL DEFAULT '{}',
 	updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS route_events (
+ session_id TEXT NOT NULL REFERENCES route_state(session_id) ON DELETE CASCADE,
+ scope TEXT NOT NULL,
+ event_id TEXT NOT NULL,
+ result_json TEXT NOT NULL,
+ PRIMARY KEY (session_id, scope, event_id)
 );
 `
 
@@ -158,7 +164,7 @@ func (s *Store) initSchema() (err error) {
 	var legacy int
 	if err := conn.QueryRowContext(ctx, `SELECT EXISTS (
 		SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name NOT IN
-		('events', 'watermarks', 'file_ownership', 'route_state') AND name NOT GLOB 'sqlite_*'
+		('events', 'watermarks', 'file_ownership', 'route_state', 'route_events') AND name NOT GLOB 'sqlite_*'
 	)`).Scan(&legacy); err != nil {
 		return err
 	}

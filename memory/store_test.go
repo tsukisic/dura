@@ -69,7 +69,7 @@ func TestStoreCreatesOnlyMemoryTables(t *testing.T) {
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(names, ","); got != "events,file_ownership,route_state,watermarks" {
+	if got := strings.Join(names, ","); got != "events,file_ownership,route_events,route_state,watermarks" {
 		t.Fatalf("unexpected schema: %s", got)
 	}
 }
@@ -284,7 +284,7 @@ func TestEngineOpensStoreBesideItsDataAndNeverInMemoryRoot(t *testing.T) {
 		t.Fatal("database must not live in the memory repository")
 	}
 	var tables int
-	if err := eng.store.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'`).Scan(&tables); err != nil || tables != 4 {
+	if err := eng.store.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'`).Scan(&tables); err != nil || tables != 5 {
 		t.Fatalf("tables %d err %v", tables, err)
 	}
 }

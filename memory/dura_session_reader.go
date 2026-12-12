@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/durablesession"
 	"github.com/tsukisic/dura/transcript"
 )
@@ -73,6 +74,9 @@ func (s *sessionScanner) baselineDuraSession(ctx context.Context, source session
 		return item, false, nil
 	}
 	item.SessionID = duraSessionID(snap, source.Path)
+	if err := s.pruneDuraRouteEvents(ctx, source.Path, item.SessionID); err != nil {
+		return item, false, fmt.Errorf("清理已确认的路由事件: %w", err)
+	}
 	lastTurnAt := duraLastTurnTime(snap)
 	cursorTS := stamp
 	if !lastTurnAt.IsZero() {
@@ -100,6 +104,38 @@ func (s *sessionScanner) baselineDuraSession(ctx context.Context, source session
 	return item, true, nil
 }
 
+// pruneDuraRouteEvents removes only hooks acknowledged by the durable checkpoint.
+// A transcript entry alone can already be visible before BeforePrompt commits.
+func (s *sessionScanner) pruneDuraRouteEvents(ctx context.Context, path, sessionID string) error {
+	db := s.engine.store.db
+	var pending bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM route_events WHERE session_id = ?)`,
+		sessionID).Scan(&pending); err != nil || !pending {
+		return err
+	}
+	var routed []string
+	if err := durable.ReadConversationSnapshot(ctx, path, durable.RootConversationID, func(view durable.ConversationSnapshot) error {
+		for _, sub := range view.Submissions {
+			if sub.Routed {
+				routed = append(routed, sub.UserEntryID)
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if len(routed) == 0 {
+		return nil
+	}
+	raw, err := json.Marshal(routed)
+	if err != nil {
+		return err
+	}
+	_, err = db.ExecContext(ctx, `DELETE FROM route_events WHERE session_id = ?
+  AND event_id IN (SELECT value FROM json_each(?))`, sessionID, string(raw))
+	return err
+}
+
 // scanDuraSession incrementally scans a native Dura SQLite session using
 // durablesession.ReadTranscriptSnapshot (never file size, mtime, or byte offsets).
 func (s *sessionScanner) scanDuraSession(ctx context.Context, source sessionSource) SessionScanItem {
@@ -125,6 +161,9 @@ func (s *sessionScanner) scanDuraSession(ctx context.Context, source sessionSour
 	}
 
 	item.SessionID = duraSessionID(snap, source.Path)
+	if err := s.pruneDuraRouteEvents(ctx, source.Path, item.SessionID); err != nil {
+		return failItem(fmt.Errorf("清理已确认的路由事件: %w", err), false)
+	}
 	key := "dura/" + item.SessionID
 	previous, found, err := loadWatermark(s.engine.store, sessionScanJob, key)
 	if err != nil {
