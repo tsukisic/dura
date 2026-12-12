@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS supervised_runs (
 	acknowledged_intents_json TEXT NOT NULL DEFAULT '[]',
 	model TEXT NOT NULL DEFAULT '',
 	thinking_level TEXT NOT NULL DEFAULT '',
+	approval_mode TEXT NOT NULL DEFAULT 'auto' CHECK (approval_mode IN ('auto', 'ask')),
 	active_exec_mode TEXT NOT NULL DEFAULT 'workspace-write',
 	active_sandbox_policy_json TEXT NOT NULL DEFAULT '',
 	pending_exec_mode TEXT NOT NULL DEFAULT '',
@@ -145,6 +146,7 @@ type SupervisedRun struct {
 	AcknowledgedIntentsJSON  string `json:"acknowledgedIntentsJson,omitempty"`
 	Model                    string `json:"model,omitempty"`
 	ThinkingLevel            string `json:"thinkingLevel,omitempty"`
+	ApprovalMode             string `json:"approvalMode,omitempty"`
 	ActiveExecMode           string `json:"activeExecMode"`
 	ActiveSandboxPolicyJSON  string `json:"activeSandboxPolicyJson,omitempty"`
 	PendingExecMode          string `json:"pendingExecMode,omitempty"`
@@ -333,6 +335,7 @@ func migrateTableColumns(ctx context.Context, db *sql.DB, table string, alters [
 
 func migrateDaemonPolicyColumns(ctx context.Context, db *sql.DB) error {
 	if err := migrateTableColumns(ctx, db, "supervised_runs", []columnMigration{
+		{"approval_mode", `ALTER TABLE supervised_runs ADD COLUMN approval_mode TEXT NOT NULL DEFAULT 'auto' CHECK (approval_mode IN ('auto', 'ask'))`},
 		{"policy_snapshot_version", `ALTER TABLE supervised_runs ADD COLUMN policy_snapshot_version INTEGER NOT NULL DEFAULT 0`},
 		{"active_policy_json", `ALTER TABLE supervised_runs ADD COLUMN active_policy_json TEXT NOT NULL DEFAULT ''`},
 		{"pending_policy_json", `ALTER TABLE supervised_runs ADD COLUMN pending_policy_json TEXT NOT NULL DEFAULT ''`},
@@ -374,7 +377,7 @@ func (s *Store) Path() string {
 
 const supervisedRunCols = `
 	session_id, session_db, journal_dir, cwd, source, state, reason,
-	incident_seq, acknowledged_intents_json, model, thinking_level,
+	incident_seq, acknowledged_intents_json, model, thinking_level, approval_mode,
 	active_exec_mode, active_sandbox_policy_json,
 	pending_exec_mode, pending_sandbox_policy_json,
 	policy_snapshot_version, active_policy_json, pending_policy_json,
@@ -386,7 +389,7 @@ func scanSupervisedRun(row interface{ Scan(...any) error }) (SupervisedRun, erro
 	var eph int
 	err := row.Scan(
 		&r.SessionID, &r.SessionDB, &r.JournalDir, &r.CWD, &r.Source, &r.State, &r.Reason,
-		&r.IncidentSeq, &r.AcknowledgedIntentsJSON, &r.Model, &r.ThinkingLevel,
+		&r.IncidentSeq, &r.AcknowledgedIntentsJSON, &r.Model, &r.ThinkingLevel, &r.ApprovalMode,
 		&r.ActiveExecMode, &r.ActiveSandboxPolicyJSON,
 		&r.PendingExecMode, &r.PendingSandboxPolicyJSON,
 		&r.PolicySnapshotVersion, &r.ActivePolicyJSON, &r.PendingPolicyJSON,
@@ -620,6 +623,24 @@ func (s *Store) RollbackModeSwitchPending(ctx context.Context, sessionID string)
 		formatTS(time.Now()), sessionID,
 	)
 	return err
+}
+
+// SetApprovalMode persists a session's explicit policy independently of turn state.
+func (s *Store) SetApprovalMode(ctx context.Context, sessionID, mode string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	result, err := s.db.ExecContext(ctx, "UPDATE supervised_runs SET approval_mode = ? WHERE session_id = ?", mode, sessionID)
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count == 0 {
+		return fmt.Errorf("daemon: no supervised run for approval mode update: %s", sessionID)
+	}
+	return nil
 }
 
 // UpdateModelMirror refreshes the mirrored model/thinking_level from the authoritative session DB.

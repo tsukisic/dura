@@ -58,12 +58,9 @@ type sessionEntry struct {
 	activeDriverConnID string
 	turnCancel         context.CancelFunc
 	turnDone           chan struct{}
-	// pendingFollowUps counts the user inputs queued through FollowUp while a
-	// turn was running; the driving prompt drains them into their own generations
-	// once the acknowledged turn settles.
-	pendingFollowUps int
-	deleting         bool
-	closed           bool
+
+	deleting bool
+	closed   bool
 }
 
 // SessionRegistry coordinates multi-connection ACP sessions inside durad with
@@ -346,6 +343,7 @@ func (r *SessionRegistry) CreateSession(ctx context.Context, connID string, req 
 		MCPServers:            req.MCPServers,
 		AdditionalDirectories: additionalDirs,
 		ClientCapabilities:    req.ClientCapabilities,
+		approvalStore:         r.daemon.store,
 		Owner:                 owner,
 	})
 	if err != nil {
@@ -472,6 +470,7 @@ func (r *SessionRegistry) ForkSession(ctx context.Context, connID string, req ac
 		MCPServers:            req.MCPServers,
 		AdditionalDirectories: additionalDirs,
 		ClientCapabilities:    req.ClientCapabilities,
+		approvalStore:         r.daemon.store,
 		Owner:                 owner,
 	})
 	if err != nil {
@@ -712,7 +711,10 @@ func (r *SessionRegistry) OpenSession(ctx context.Context, connID string, req ac
 		_ = owner.Close()
 		return nil, err
 	}
-	run, hasRun, _ := r.daemon.store.GetSupervisedRun(ctx, id)
+	run, hasRun, err := r.daemon.store.GetSupervisedRun(ctx, id)
+	if err != nil {
+		return nil, errors.Join(err, owner.Close())
+	}
 	cwd := req.CWD
 	if cwd == "" && hasRun && run.CWD != "" {
 		cwd = run.CWD
@@ -773,6 +775,13 @@ func (r *SessionRegistry) OpenSession(ctx context.Context, connID string, req ac
 		}
 	}
 
+	if hasRun {
+		run, err = r.daemon.recoverACPRoot(ctx, run, raw)
+		if err != nil {
+			return nil, errors.Join(err, owner.Close())
+		}
+	}
+
 	additionalDirs, err := policy.NormalizeReadableRoots(resolvedCWD, req.AdditionalDirectories)
 	if err != nil {
 		_ = owner.Close()
@@ -797,6 +806,8 @@ func (r *SessionRegistry) OpenSession(ctx context.Context, connID string, req ac
 		MCPServers:            req.MCPServers,
 		AdditionalDirectories: additionalDirs,
 		ClientCapabilities:    req.ClientCapabilities,
+		approvalStore:         r.daemon.store,
+		approvalMode:          run.ApprovalMode,
 		Policy:                activePol,
 		Owner:                 owner,
 		AcknowledgedIntents:   ackIntents,
@@ -825,25 +836,13 @@ func (r *SessionRegistry) OpenSession(ctx context.Context, connID string, req ac
 	r.sessions[id] = entry
 	r.mu.Unlock()
 
-	state := RunStateIdle
-	if hasRun && run.State != "" {
-		state = run.State
-	}
 	snapVer, snapJSON := extractPolicySnapshot(sess)
-	if err := r.daemon.store.UpsertSupervisedRun(ctx, SupervisedRun{
-		SessionID:               id,
-		SessionDB:               path,
-		JournalDir:              journalDir,
-		CWD:                     resolvedCWD,
-		Source:                  "acp",
-		State:                   state,
-		Model:                   sess.Model(),
-		ActiveExecMode:          sess.ExecMode(),
-		ActiveSandboxPolicyJSON: sess.SandboxPolicyJSON(),
-		PolicySnapshotVersion:   snapVer,
-		ActivePolicyJSON:        snapJSON,
-		EphemeralMCPBound:       ephemeralMCP,
-	}); err != nil {
+	run.SessionID, run.SessionDB, run.JournalDir, run.CWD = id, path, journalDir, resolvedCWD
+	run.Source, run.Model = "acp", sess.Model()
+	run.ActiveExecMode, run.ActiveSandboxPolicyJSON = sess.ExecMode(), sess.SandboxPolicyJSON()
+	run.PolicySnapshotVersion, run.ActivePolicyJSON = snapVer, snapJSON
+	run.EphemeralMCPBound = ephemeralMCP
+	if err := r.daemon.store.UpsertSupervisedRun(ctx, run); err != nil {
 		r.daemon.recordPersistError(ctx, "acp", "UpsertSupervisedRun", id, err, nil)
 	}
 	return &connSessionHandle{
@@ -1411,41 +1410,9 @@ func (h *connSessionHandle) FollowUp(ctx context.Context, msg agent.Message) err
 	if !ok {
 		return errors.New("daemon: session does not accept follow-up input")
 	}
-	if err := queuer.FollowUpMessage(msg); err != nil {
-		return err
-	}
-	h.entry.mu.Lock()
-	h.entry.pendingFollowUps++
-	h.entry.mu.Unlock()
-	return nil
-}
-
-// drainQueuedFollowUps drives the input queued through FollowUp while the turn
-// was running. Each drained batch settles as its own generation, so a failure
-// there can never rewrite the answer the acknowledged turn already produced.
-// The caller must still hold the driver slot.
-func (h *connSessionHandle) drainQueuedFollowUps(turnCtx, driveCtx context.Context) error {
-	for {
-		if err := turnCtx.Err(); err != nil {
-			return err
-		}
-		if err := driveCtx.Err(); err != nil {
-			return err
-		}
-		h.entry.mu.Lock()
-		pending := h.entry.pendingFollowUps
-		h.entry.pendingFollowUps = 0
-		h.entry.mu.Unlock()
-		if pending == 0 {
-			return nil
-		}
-		if err := h.entry.session.Resume(driveCtx); err != nil {
-			if !errors.Is(err, context.Canceled) && !errors.Is(err, sdk.ErrSessionParked) {
-				h.registry.daemon.recordPersistError(driveCtx, "acp", "FollowUpDrain", h.entry.sessionID, err, map[string]any{"queued": pending})
-			}
-			return err
-		}
-	}
+	// Admission and retirement serialize in the session DB. If retirement
+	// already committed, the enqueue returns ErrIdle for ACP to hand off.
+	return queuer.FollowUpMessage(msg)
 }
 
 // followUpSession is the optional capability behind connSessionHandle.FollowUp:
@@ -1467,9 +1434,7 @@ func (h *connSessionHandle) ResumeTurn(ctx context.Context) error {
 		driveCtx := context.WithoutCancel(turnCtx)
 		stopAbort := context.AfterFunc(turnCtx, h.entry.session.Abort)
 		defer stopAbort()
-		resumeErr := h.entry.session.Resume(driveCtx)
-		daemon.handleTurnResult(driveCtx, h.ID(), run.ActiveAttemptKey, resumeErr)
-		return resumeErr
+		return daemon.resumeACPTurn(driveCtx, h.entry.session, h.ID(), run.ActiveAttemptKey, run.EphemeralMCPBound)
 	})
 }
 
@@ -1554,7 +1519,6 @@ func (h *connSessionHandle) withDriverTurn(ctx context.Context, fn func(context.
 			h.entry.activeDriverConnID = ""
 			h.entry.turnCancel = nil
 			h.entry.turnDone = nil
-			h.entry.pendingFollowUps = 0
 		}
 		h.entry.mu.Unlock()
 		close(done)
@@ -1729,7 +1693,6 @@ func (h *connSessionHandle) Prompt(ctx context.Context, msg agent.Message) error
 			h.entry.activeDriverConnID = ""
 			h.entry.turnCancel = nil
 			h.entry.turnDone = nil
-			h.entry.pendingFollowUps = 0
 		}
 		h.entry.mu.Unlock()
 		close(done)
@@ -1741,7 +1704,7 @@ func (h *connSessionHandle) Prompt(ctx context.Context, msg agent.Message) error
 	// generation blocking peer connections!
 	driveCtx := h.registry.daemon.loopCtx
 	if driveCtx == nil {
-		driveCtx = context.Background()
+		driveCtx = context.WithoutCancel(turnCtx)
 	}
 	stopAbort := context.AfterFunc(turnCtx, func() {
 		sess.Abort()
@@ -1760,22 +1723,22 @@ func (h *connSessionHandle) Prompt(ctx context.Context, msg agent.Message) error
 	// Turn keys must stay unique across daemon restarts: a reused key with a
 	// different input is rejected by the kernel as a conflict.
 	turnKey := fmt.Sprintf("acp:%s:%s", h.entry.sessionID, rand.Text())
-	if err := h.registry.daemon.store.MarkTurnActive(context.Background(), h.entry.sessionID, turnKey, turnKey, ephMCP); err != nil {
-		h.registry.daemon.recordPersistError(context.Background(), "acp", "MarkTurnActive", h.entry.sessionID, err, map[string]any{"turnKey": turnKey})
+	daemon := h.registry.daemon
+	if err := daemon.store.MarkTurnActive(driveCtx, h.ID(), turnKey, turnKey, ephMCP); err != nil {
+		daemon.recordPersistError(driveCtx, "acp", "MarkTurnActive", h.ID(), err, map[string]any{"turnKey": turnKey})
+		return err
 	}
 
 	promptErr := sess.PromptMessageWithKey(driveCtx, turnKey, msg)
 	if errors.Is(promptErr, sdk.ErrBusy) {
-		// Another generation still owns the session; its own result settles the
-		// run record, so a refused prompt must not mark it failed.
+		// A refused prompt must not settle the existing generation.
 		return promptErr
 	}
-	h.registry.daemon.handleTurnResult(context.Background(), h.entry.sessionID, turnKey, promptErr)
 	if promptErr != nil || turnCtx.Err() != nil {
+		daemon.handleTurnResult(driveCtx, h.ID(), turnKey, promptErr)
 		return promptErr
 	}
-	// User input queued while this turn ran is acknowledged already; finish it
-	// in its own generation(s) before releasing the driver slot, without ever
-	// rewinding the primary turn's settled outcome above.
-	return h.drainQueuedFollowUps(turnCtx, driveCtx)
+	// Keep the mirror live until the inbox check completes or the next primary
+	// receipt replaces it, so takeover also covers the gap between generations.
+	return daemon.resumeACPTurn(driveCtx, sess, h.ID(), turnKey, ephMCP)
 }

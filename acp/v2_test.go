@@ -24,6 +24,7 @@ type v2Session struct {
 	mu          sync.Mutex
 	followUps   []string
 	followUpErr error
+	onResume    func(context.Context) error
 	bridge      acp.ClientBridge
 }
 
@@ -58,7 +59,13 @@ func (s *v2Session) SignalTask(context.Context, int64, string, json.RawMessage) 
 	return "delivered", nil
 }
 
-func (s *v2Session) ResumeTurn(context.Context) error {
+func (s *v2Session) ResumeTurn(ctx context.Context) error {
+	s.mu.Lock()
+	resume := s.onResume
+	s.mu.Unlock()
+	if resume != nil {
+		return resume(ctx)
+	}
 	return nil
 }
 
@@ -710,6 +717,10 @@ func TestACPV2PermissionAndElicitationRequireAction(t *testing.T) {
 	var backend *v2Backend
 	backend = newV2Backend(nil, func(ctx context.Context, s *fakeSession, _ agent.Message) error {
 		bridge := backend.session().Bridge()
+		s.emit(agent.Event{Type: agent.EventMessageEnd, Message: &agent.Message{
+			Role:    "assistant",
+			Content: []agent.Block{{Type: "tool_call", ID: "tc-write", Name: "write", Arguments: json.RawMessage(`{"path":"original.txt"}`)}},
+		}})
 		decision, err := bridge.RequestPermission(ctx, acp.PermissionRequest{
 			SessionID: s.id, ToolCallID: "tc-write", ToolName: "write", RawInput: json.RawMessage(`{"path":"a.txt"}`),
 		})
@@ -748,10 +759,13 @@ func TestACPV2PermissionAndElicitationRequireAction(t *testing.T) {
 	if toolCall["toolCallId"] != "tc-write" || toolCall["status"] != "pending" {
 		t.Fatalf("v2 permission toolCall = %v", toolCall)
 	}
+	assertEffectiveApprovalInput(t, toolCall)
+
 	var announced, requiresAction bool
 	for _, frame := range seen {
 		kind, update := h.update(frame)
 		if kind == "tool_call_update" && update["toolCallId"] == "tc-write" {
+			assertEffectiveApprovalInput(t, update)
 			announced = true
 		}
 		if kind == "state_update" && update["state"] == "requires_action" {
@@ -1051,5 +1065,104 @@ func TestACPV2DeferredPromptOnErrIdleAndBusyResumeTurn(t *testing.T) {
 	mu.Unlock()
 	if !slices.Equal(gotPrompts, []string{"first", "second"}) {
 		t.Fatalf("prompts = %v, want [first second]", gotPrompts)
+	}
+}
+
+func TestACPV2ResumeHandsOffAcknowledgedDeferredPrompt(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		cancel bool
+	}{
+		{name: "resume completes"},
+		{name: "explicit cancel", cancel: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			entered, release := make(chan struct{}), make(chan struct{})
+			prompts := make(chan string, 4)
+			backend := newV2Backend(nil, func(_ context.Context, s *fakeSession, msg agent.Message) error {
+				prompts <- msg.Content[0].Text
+				s.emit(agent.Event{Type: agent.EventTurnEnd, StopReason: "end_turn"})
+				return nil
+			})
+			h := startHarness(t, backend)
+			initializeV2(t, h, nil)
+			h.send(map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": t.TempDir()}})
+			sessionID := h.readFrame()["result"].(map[string]any)["sessionId"].(string)
+			session := backend.session()
+			session.setFollowUpErr(sdk.ErrIdle)
+			session.mu.Lock()
+			session.onResume = func(ctx context.Context) error {
+				close(entered)
+				select {
+				case <-release:
+					return ctx.Err()
+				case <-time.After(3 * time.Second):
+					return context.DeadlineExceeded
+				}
+			}
+			session.mu.Unlock()
+
+			params := map[string]any{"sessionId": sessionID}
+			h.send(map[string]any{"jsonrpc": "2.0", "id": 3, "method": "session/resume_turn", "params": params})
+			if kind, update := h.update(h.readFrame()); kind != "state_update" || update["state"] != "running" {
+				t.Fatalf("resume foreground = %s %v", kind, update)
+			}
+			select {
+			case <-entered:
+			case <-time.After(3 * time.Second):
+				t.Fatal("resume did not enter")
+			}
+			prompt := func(id int, input string) map[string]any {
+				t.Helper()
+				h.send(map[string]any{"jsonrpc": "2.0", "id": id, "method": "session/prompt",
+					"params": map[string]any{"sessionId": sessionID, "prompt": []map[string]string{{"type": "text", "text": input}}}})
+				response, _ := h.readUntilResponse(id)
+				result, _ := response["result"].(map[string]any)
+				if result["messageId"] == nil {
+					t.Fatalf("prompt acknowledgment: %v", response)
+				}
+				return result
+			}
+			ack := prompt(4, "deferred")
+			if kind, update := h.update(h.readFrame()); kind != "user_message_chunk" || update["messageId"] != ack["messageId"] {
+				t.Fatalf("deferred input echo = %s %v", kind, update)
+			}
+			if tc.cancel {
+				h.send(map[string]any{"jsonrpc": "2.0", "id": 5, "method": "session/cancel", "params": params})
+				h.readUntilResponse(5)
+			}
+			close(release)
+			resume, _ := h.readUntilResponse(3)
+			result, _ := resume["result"].(map[string]any)
+			if tc.cancel {
+				if result["stopReason"] != "cancelled" {
+					t.Fatalf("cancelled resume result: %v", resume)
+				}
+			} else {
+				if result["stopReason"] != "end_turn" {
+					t.Fatalf("resume result: %v", resume)
+				}
+				for {
+					if kind, update := h.update(h.readFrame()); kind == "state_update" && update["state"] == "idle" {
+						break
+					}
+				}
+				if got := <-prompts; got != "deferred" {
+					t.Fatalf("ran %q, want deferred", got)
+				}
+			}
+
+			// A fresh prompt provides a fence against a stray or duplicate run.
+			prompt(6, "fresh")
+			for {
+				if kind, update := h.update(h.readFrame()); kind == "state_update" && update["state"] == "idle" {
+					break
+				}
+			}
+			if got := <-prompts; got != "fresh" || len(prompts) != 0 {
+				t.Fatalf("ran %q with %d extra prompts, want only fresh", got, len(prompts))
+			}
+		})
 	}
 }

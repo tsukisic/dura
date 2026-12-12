@@ -506,7 +506,7 @@ func (s *Session) abortParked(id durable.TaskID) {
 	})
 	if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, durable.ErrClosed) {
 		slog.Warn("durablesession: parked abort failed", "task_id", id, "error", err)
-		s.recordHookTrace(trace.Event{
+		trace.RecordEvent(s.observeStep(ctx, id, trace.Event{}), nil, trace.Event{
 			Kind:      "parked_abort_error",
 			Phase:     "abort",
 			Status:    "error",
@@ -524,11 +524,18 @@ func (s *Session) PromptMessage(ctx context.Context, message agent.Message) erro
 		return err
 	}
 	message = transcript.CloneMessage(message)
-	return s.run(ctx, &message)
+	return s.run(ctx, &message, nil)
 }
 
 // Resume drives the saved task to completion. It succeeds immediately when idle.
-func (s *Session) Resume(ctx context.Context) error { return s.run(ctx, nil) }
+func (s *Session) Resume(ctx context.Context) error { return s.run(ctx, nil, nil) }
+
+// ResumeWithQueuedTurn resumes the active generation and drains queued input.
+// Before driving each newly admitted generation it gives the host the primary
+// turn key. A callback failure leaves the admitted generation recoverable.
+func (s *Session) ResumeWithQueuedTurn(ctx context.Context, beforeDrive func(context.Context, string) error) error {
+	return s.run(ctx, nil, beforeDrive)
+}
 
 func (s *Session) begin(ctx context.Context, requiresIdle bool) (*operation, durable.TaskID, error) {
 	s.turnAdmissionMu.Lock()
@@ -566,7 +573,7 @@ func isPlainCanceledErr(err error) bool {
 	return errors.Is(err, context.Canceled) && err.Error() == context.Canceled.Error()
 }
 
-func (s *Session) run(ctx context.Context, input *agent.Message) (err error) {
+func (s *Session) run(ctx context.Context, input *agent.Message, beforeDrive func(context.Context, string) error) (err error) {
 	op, pending, err := s.begin(ctx, false)
 	if err != nil {
 		return err
@@ -646,7 +653,8 @@ func (s *Session) run(ctx context.Context, input *agent.Message) (err error) {
 		s.mu.Lock()
 		request := s.newRequest()
 		s.mu.Unlock()
-		id, entries, submitErr := s.submitRoot(op.ctx, input, generationStart{Request: request})
+		sub, entries, submitErr := s.submitRoot(op.ctx, input, generationStart{Request: request})
+		id := sub.GenerationID
 		if submitErr != nil || id == 0 {
 			s.releasePin()
 			return submitErr
@@ -662,6 +670,11 @@ func (s *Session) run(ctx context.Context, input *agent.Message) (err error) {
 		}
 		for _, entry := range entries {
 			s.emitMessage(entry, entry.Message != nil && entry.Message.Role == "user", "")
+		}
+		if beforeDrive != nil {
+			if err := beforeDrive(op.ctx, sub.TurnKey); err != nil {
+				return err
+			}
 		}
 		if err := s.drive(op, id); err != nil {
 			return err
@@ -697,9 +710,9 @@ func (s *Session) hasQueuedInput(ctx context.Context) (bool, error) {
 	return state.hasQueuedInput(), nil
 }
 
-func (s *Session) submitRoot(ctx context.Context, message *agent.Message, start generationStart) (durable.TaskID, []transcript.Entry, error) {
+func (s *Session) submitRoot(ctx context.Context, message *agent.Message, start generationStart) (durable.TurnSubmission, []transcript.Entry, error) {
 	var (
-		id        durable.TaskID
+		admitted  durable.TurnSubmission
 		res       inboxResult
 		entries   []transcript.Entry
 		inputHash string
@@ -707,7 +720,7 @@ func (s *Session) submitRoot(ctx context.Context, message *agent.Message, start 
 	)
 	if message != nil {
 		if inputHash, err = hashTurnMessage(*message); err != nil {
-			return 0, nil, err
+			return durable.TurnSubmission{}, nil, err
 		}
 	}
 	incomplete := incompleteToolResults(s.Messages())
@@ -763,14 +776,14 @@ func (s *Session) submitRoot(ctx context.Context, message *agent.Message, start 
 		if err != nil {
 			return err
 		}
-		id = sub.GenerationID
+		admitted = sub
 		s.cacheAdmittedTx(tx, state, res.Placements, entries)
 		return nil
 	})
-	if err == nil && id != 0 {
+	if err == nil && admitted.GenerationID != 0 {
 		s.emitCompactionPlacements(res.Placements)
 	}
-	return id, entries, err
+	return admitted, entries, err
 }
 
 func (s *Session) drive(op *operation, id durable.TaskID) error {

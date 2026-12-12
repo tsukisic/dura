@@ -35,6 +35,23 @@ func Observe(ctx context.Context, kind, status string, started time.Time) {
 	o.record(e)
 }
 
+// RecordEvent attaches the current step identity to a detailed event. A
+// supplied recorder also permits standalone callers without a runtime step.
+func RecordEvent(ctx context.Context, rec *Recorder, e Event) {
+	if o, ok := ctx.Value(observerKey{}).(observer); ok {
+		if rec == nil {
+			rec = o.rec
+		}
+		step := o.step
+		e.SessionID, e.ConversationID = step.SessionID, step.ConversationID
+		e.TaskID, e.StepID, e.Attempt = step.TaskID, step.StepID, step.Attempt
+		e.TraceID, e.AgentID, e.ParentAgentID = step.TraceID, step.AgentID, step.ParentAgentID
+	}
+	if rec != nil {
+		(observer{rec: rec}).record(e)
+	}
+}
+
 // GatewayResponse records a response header even when the HTTP response
 // subsequently fails protocol decoding or is retried.
 func GatewayResponse(ctx context.Context, requestID string) {

@@ -503,7 +503,7 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 	}
 
 	if admitted {
-		m.recordTrace(trace.Event{
+		m.recordTrace(root, trace.Event{
 			Kind:          "subagent_spawn",
 			TraceID:       traceID,
 			AgentID:       assign.AgentID,
@@ -701,7 +701,7 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 	}
 
 	if admitted {
-		m.recordTrace(trace.Event{
+		m.recordTrace(root, trace.Event{
 			Kind:          "subagent_send",
 			TraceID:       traceID,
 			AgentID:       assign.AgentID,
@@ -860,14 +860,16 @@ func (m *TreeManager) execWait(ctx context.Context, scope callerScope, inv durab
 		return durabletool.ToolExecution{}, err
 	}
 
-	m.recordTrace(trace.Event{
-		Kind:          "subagent_wait",
-		TraceID:       m.traceIDForSession(root, agent.IdentityFromContext(ctx).TraceID),
-		AgentID:       strings.Join(ids, ","),
-		ParentAgentID: parentLabelFor(callerID),
-		Phase:         policy,
-		Status:        "waiting",
-		Engine:        string(EngineDurable),
+	m.recordTrace(root, trace.Event{
+		Kind:           "subagent_wait",
+		ConversationID: callerID,
+		TaskID:         int64(inv.TaskID),
+		TraceID:        m.traceIDForSession(root, agent.IdentityFromContext(ctx).TraceID),
+		AgentID:        strings.Join(ids, ","),
+		ParentAgentID:  parentLabelFor(callerID),
+		Phase:          policy,
+		Status:         "waiting",
+		Engine:         string(EngineDurable),
 	})
 
 	return m.evaluateOrParkWait(ctx, root, inv.TaskID, waitParkCheckpoint{

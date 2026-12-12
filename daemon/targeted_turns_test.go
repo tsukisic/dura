@@ -18,6 +18,7 @@ import (
 	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/durablesession"
 	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/sdk/durabletool"
 )
 
 func TestSupervisorRejectsTerminalTaskWithRunningSubmission(t *testing.T) {
@@ -266,9 +267,10 @@ func newTurnReconcileFixture(t *testing.T) (*Daemon, QueueEvent, SupervisedRun) 
 }
 
 type recoveryTestFactory struct {
-	config  sdk.Config
-	closer  func() error
-	session *durablesession.Session
+	config      sdk.Config
+	closer      func() error
+	beforeClose func()
+	session     *durablesession.Session
 }
 
 func (f *recoveryTestFactory) BuildToolCatalog(context.Context, SessionOpenParams) ([]agent.Tool, func() error, error) {
@@ -295,7 +297,109 @@ func (f *recoveryTestFactory) OpenSession(ctx context.Context, params SessionOpe
 		return nil, err
 	}
 	f.session = s
-	return &standardManagedSession{ds: s}, nil
+	managed := &standardManagedSession{ds: s}
+	if f.beforeClose != nil {
+		return recoverySessionCloseProbe{ManagedSession: managed, beforeClose: f.beforeClose}, nil
+	}
+	return managed, nil
+}
+
+type recoverySessionCloseProbe struct {
+	ManagedSession
+	beforeClose func()
+}
+
+func (s recoverySessionCloseProbe) Close() error {
+	s.beforeClose()
+	return s.ManagedSession.Close()
+}
+
+func TestSupervisorRecoverySerializesACPAttachment(t *testing.T) {
+	for _, mode := range []string{approvalModeAsk, approvalModeAuto} {
+		t.Run(mode, func(t *testing.T) {
+			checkACPRecoveryHandoff(t, mode)
+		})
+	}
+}
+
+func checkACPRecoveryHandoff(t *testing.T, mode string) {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	ctx := t.Context()
+	d, _, run := newTurnReconcileFixture(t)
+	run.Source, run.Model, run.ActiveExecMode = "acp", "fixture", "host"
+	tool := durabletool.ToolRegistration{
+		Definition: agent.ToolSpec{Name: "wait"},
+		Run: func(context.Context, durabletool.ToolInvocation) (durabletool.ToolExecution, error) {
+			return durabletool.ToolExecution{Park: &durabletool.ToolPark{Signals: []string{"continue"}}}, nil
+		},
+	}
+	config := sdk.Config{
+		CWD: run.CWD, Model: run.Model, Tools: []agent.Tool{tool},
+		Provider: &recoveryPolicyProvider{fn: func(context.Context, agent.Request) (agent.Reply, error) {
+			return agent.Reply{StopReason: "tool_use", Content: []agent.Block{{
+				Type: "tool_call", ID: "wait-1", Name: "wait", Arguments: []byte("{}"),
+			}}}, nil
+		}},
+	}
+	sess, err := durablesession.Open(ctx, run.SessionDB, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, promptErr := sess.PromptWithKey(ctx, run.ActiveAttemptKey, "park for recovery")
+	if closeErr := sess.Close(); !errors.Is(promptErr, sdk.ErrSessionParked) || closeErr != nil {
+		t.Fatalf("seed parked generation: prompt=%v close=%v", promptErr, closeErr)
+	}
+	if err := d.store.UpsertSupervisedRun(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.store.SetApprovalMode(ctx, run.SessionID, mode); err != nil {
+		t.Fatal(err)
+	}
+
+	checkAttachmentLock := func() {
+		lock := d.registry.sessionLock(run.SessionID)
+		if lock.TryLock() {
+			lock.Unlock()
+			t.Error("ACP attachment could enter while the supervisor still owns the database")
+		}
+	}
+	triaged, closed := false, false
+	factory := &recoveryTestFactory{
+		config: config,
+		closer: func() error {
+			triaged = true
+			checkAttachmentLock()
+			return nil
+		},
+		beforeClose: func() {
+			closed = true
+			checkAttachmentLock()
+			current, found, err := d.store.GetSupervisedRun(ctx, run.SessionID)
+			if err != nil || !found || current.State != RunStateActive {
+				t.Errorf("session closed after publishing outcome: state=%s found=%t err=%v", current.State, found, err)
+			}
+		},
+	}
+	d.factory, d.registry = factory, newSessionRegistry(d, factory)
+	d.reconcileOneRun(ctx, run)
+	wantReason := "acp_client_required"
+	if mode == approvalModeAuto {
+		wantReason = "session_parked"
+	}
+	parked, ok, err := d.store.GetSupervisedRun(ctx, run.SessionID)
+	if !triaged || closed != (mode == approvalModeAuto) || err != nil || !ok ||
+		parked.State != RunStateParked || parked.Reason != wantReason {
+		t.Fatalf("recovery handoff: triaged=%v closed=%v state=%s/%s found=%t err=%v",
+			triaged, closed, parked.State, parked.Reason, ok, err)
+	}
+	owner, err := durable.AcquireOwnership(run.SessionDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.Close(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestSupervisorSettlesRootWhileBackgroundRecovers(t *testing.T) {

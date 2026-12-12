@@ -74,6 +74,7 @@ func (s *Session) finishToolTasks(ctx context.Context, task *durable.TaskContext
 				msg := toolResultMessage(call.Block.ID, *receipt.Result)
 				skip := receipt.Status == durable.Canceled || meta.PreToolDenied || meta.Skipped
 				postItems = append(postItems, postToolItem{
+					TaskID:        receipt.TaskID,
 					EventID:       toolEntryID(turn.Request, index),
 					CallID:        call.Block.ID,
 					ToolName:      call.Block.Name,

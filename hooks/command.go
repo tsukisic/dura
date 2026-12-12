@@ -343,7 +343,7 @@ func (a *CommandAdapter) recordDegraded(ctx context.Context, phase, traceID, too
 	if a.trace == nil {
 		return
 	}
-	_ = a.trace.Record(trace.Event{
+	trace.RecordEvent(ctx, a.trace, trace.Event{
 		Kind:        string(durablesession.HookTraceDegraded),
 		Phase:       phase,
 		TraceID:     traceID,

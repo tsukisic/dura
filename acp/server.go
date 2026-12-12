@@ -1,6 +1,7 @@
 package acp
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -384,7 +385,11 @@ func (s *Server) handleFrame(ctx context.Context, line []byte) {
 			if req.Method == "session/prompt" {
 				result, rpcErr = s.handlePrompt(ctx, req.Params)
 			} else {
-				result, rpcErr = s.handleResumeTurn(ctx, req.Params)
+				var finish func()
+				result, rpcErr, finish = s.handleResumeTurn(ctx, req.Params)
+				if finish != nil {
+					defer finish()
+				}
 			}
 			if rpcErr != nil {
 				_ = s.transport.SendError(req.ID, rpcErr.Code, rpcErr.Message, rpcErr.Data)
@@ -1154,20 +1159,19 @@ func (s *Server) handleSessionSignalTask(ctx context.Context, params json.RawMes
 	return SessionSignalTaskResult{Result: result}, nil
 }
 
-func (s *Server) handleResumeTurn(ctx context.Context, params json.RawMessage) (PromptResult, *RPCError) {
+func (s *Server) handleResumeTurn(ctx context.Context, params json.RawMessage) (PromptResult, *RPCError, func()) {
 	var p SessionResumeTurnParams
 	if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.SessionID) == "" {
-		return PromptResult{}, &RPCError{Code: ErrCodeInvalidParams, Message: "sessionId is required"}
+		return PromptResult{}, &RPCError{Code: ErrCodeInvalidParams, Message: "sessionId is required"}, nil
 	}
 	ms, resumer, rpcErr := s.sessionResumer(p.SessionID)
 	if rpcErr != nil {
-		return PromptResult{}, rpcErr
+		return PromptResult{}, rpcErr, nil
 	}
 	turnCtx, finishTurn, rpcErr := ms.beginTurn(ctx)
 	if rpcErr != nil {
-		return PromptResult{}, rpcErr
+		return PromptResult{}, rpcErr, nil
 	}
-	defer finishTurn()
 
 	v2 := s.protocolV2()
 	if v2 {
@@ -1203,7 +1207,13 @@ func (s *Server) handleResumeTurn(ctx context.Context, params json.RawMessage) (
 			ms.setForeground(s, "idle", res.StopReason, res.Usage, nil)
 		}
 	}
-	return res, resErr
+	if v2 {
+		if next, ok := ms.popDeferredOrFinish(turnCtx); ok {
+			return res, resErr, func() { s.runPromptV2(turnCtx, ms, next, false, finishTurn) }
+		}
+	}
+	finishTurn()
+	return res, resErr, nil
 }
 
 // acceptPromptV2 acknowledges an ACP v2 session/prompt and drives the turn in
@@ -1239,7 +1249,7 @@ func (s *Server) acceptPromptV2(ctx context.Context, req inboundFrame) {
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		s.runPromptV2(turnCtx, ms, p, msg, messageID, finishTurn)
+		s.runPromptV2(turnCtx, ms, queuedPromptV2{params: p, msg: msg, messageID: messageID}, true, finishTurn)
 	}()
 }
 
@@ -1257,21 +1267,20 @@ func (s *Server) queueFollowUpV2(ctx context.Context, req inboundFrame, ms *mana
 			// The foreground turn either has not entered its durable generation
 			// yet (pipelined prompts, slash command) or just exited it. Defer on
 			// the turn slot or take ownership of a fresh turn atomically.
-			queued, turnCtx, finishTurn := ms.deferOrBeginTurn(ctx, queuedPromptV2{
-				params:    p,
-				msg:       msg,
-				messageID: messageID,
+			next := queuedPromptV2{params: p, msg: msg, messageID: messageID}
+			queued, turnCtx, finishTurn := ms.deferOrBeginTurn(ctx, next, func(queued bool) {
+				_ = s.transport.SendResponse(req.ID, PromptResultV2{MessageID: messageID})
+				if queued {
+					s.echoUserPromptV2(p.SessionID, messageID, p.Prompt)
+				}
 			})
-			_ = s.transport.SendResponse(req.ID, PromptResultV2{MessageID: messageID})
-			if queued {
-				s.echoUserPromptV2(p.SessionID, messageID, p.Prompt)
-				return
+			if !queued {
+				s.wg.Add(1)
+				go func() {
+					defer s.wg.Done()
+					s.runPromptV2(turnCtx, ms, next, true, finishTurn)
+				}()
 			}
-			s.wg.Add(1)
-			go func() {
-				defer s.wg.Done()
-				s.runPromptV2(turnCtx, ms, p, msg, messageID, finishTurn)
-			}()
 			return
 		}
 		_ = s.transport.SendError(req.ID, ErrCodeInternalError, err.Error(), nil)
@@ -1282,13 +1291,13 @@ func (s *Server) queueFollowUpV2(ctx context.Context, req inboundFrame, ms *mana
 }
 
 // runPromptV2 executes one accepted ACP v2 turn and closes its foreground state.
-func (s *Server) runPromptV2(turnCtx context.Context, ms *managedSession, p PromptParams, msg agent.Message, messageID string, finishTurn func()) {
+func (s *Server) runPromptV2(turnCtx context.Context, ms *managedSession, current queuedPromptV2, echoCurrent bool, finishTurn func()) {
 	defer finishTurn()
 
-	echoCurrent := true
-	for {
+	for turnCtx.Err() == nil {
+		p := current.params
 		if echoCurrent {
-			s.echoUserPromptV2(p.SessionID, messageID, p.Prompt)
+			s.echoUserPromptV2(p.SessionID, current.messageID, p.Prompt)
 		}
 		ms.setForeground(s, "running", "", nil, nil)
 
@@ -1297,7 +1306,7 @@ func (s *Server) runPromptV2(turnCtx context.Context, ms *managedSession, p Prom
 		ms.setStreamer(streamer)
 		unsubscribe := ms.handle.Subscribe(streamer.onEvent)
 
-		outcome := s.drivePromptV2(turnCtx, ms, p, msg, streamer)
+		outcome := s.drivePromptV2(turnCtx, ms, p, current.msg, streamer)
 		for outcome.err == nil && outcome.stopReason != "cancelled" && outcome.stopReason != "parked" && turnCtx.Err() == nil {
 			next, ok := ms.popDeferredPrompt()
 			if !ok {
@@ -1312,14 +1321,11 @@ func (s *Server) runPromptV2(turnCtx context.Context, ms *managedSession, p Prom
 		ms.setStreamer(nil)
 		ms.setForeground(s, "idle", outcome.stopReason, outcome.usage, outcome.err)
 
-		if turnCtx.Err() != nil {
-			return
-		}
-		next, ok := ms.popDeferredOrFinish()
+		next, ok := ms.popDeferredOrFinish(turnCtx)
 		if !ok {
 			return
 		}
-		p, msg, messageID, echoCurrent = next.params, next.msg, next.messageID, false
+		current, echoCurrent = next, false
 	}
 }
 
@@ -1460,14 +1466,16 @@ func (ms *managedSession) clearTurnLocked(cancelTurn context.CancelFunc, turnDon
 	close(turnDone)
 }
 
-func (ms *managedSession) deferOrBeginTurn(ctx context.Context, next queuedPromptV2) (queued bool, turnCtx context.Context, finish func()) {
+func (ms *managedSession) deferOrBeginTurn(ctx context.Context, next queuedPromptV2, acknowledge func(bool)) (queued bool, turnCtx context.Context, finish func()) {
 	ms.turnMu.Lock()
 	defer ms.turnMu.Unlock()
 	if ms.turnActive {
 		ms.deferredPrompts = append(ms.deferredPrompts, next)
+		acknowledge(true)
 		return true, nil, nil
 	}
 	turnCtx, finish = ms.beginTurnLocked(ctx)
+	acknowledge(false)
 	return false, turnCtx, finish
 }
 
@@ -1482,10 +1490,10 @@ func (ms *managedSession) popDeferredPrompt() (queuedPromptV2, bool) {
 	return next, true
 }
 
-func (ms *managedSession) popDeferredOrFinish() (queuedPromptV2, bool) {
+func (ms *managedSession) popDeferredOrFinish(ctx context.Context) (queuedPromptV2, bool) {
 	ms.turnMu.Lock()
 	defer ms.turnMu.Unlock()
-	if len(ms.deferredPrompts) > 0 {
+	if ctx.Err() == nil && len(ms.deferredPrompts) > 0 {
 		next := ms.deferredPrompts[0]
 		ms.deferredPrompts = ms.deferredPrompts[1:]
 		return next, true
@@ -2085,25 +2093,17 @@ func (ts *turnStreamer) announceToolCallPending(toolCallID, toolName string, raw
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 
-	meta, ok := ts.toolInfo[toolCallID]
-	if !ok {
-		meta = buildToolCallMeta(toolName, rawInput)
-		if meta.name == "" {
-			meta.name = toolName
-		}
-		if meta.title == "" {
-			meta.title = toolName
-		}
-		ts.toolInfo[toolCallID] = meta
-	}
-	locations = ts.toolLocations[toolCallID]
-	if toolCallID != "" && !ts.toolOpened[toolCallID] {
-		locations = toolCallLocations(ts.cwd, meta.rawInput)
-		if len(locations) > 0 {
-			ts.toolLocations[toolCallID] = locations
+	meta := buildToolCallMeta(toolName, rawInput)
+	ts.toolInfo[toolCallID] = meta
+	locations = toolCallLocations(ts.cwd, meta.rawInput)
+	if toolCallID != "" {
+		ts.toolLocations[toolCallID] = locations
+		update := ts.toolCallOpenUpdate(toolCallID, meta, locations, "pending")
+		if ts.toolOpened[toolCallID] {
+			update.SessionUpdate = "tool_call_update"
 		}
 		ts.toolOpened[toolCallID] = true
-		_ = ts.server.sendUpdate(ts.sessionID, ts.toolCallOpenUpdate(toolCallID, meta, locations, "pending"), nil)
+		_ = ts.server.sendUpdate(ts.sessionID, update, nil)
 	}
 	return meta.title, meta.kind, locations, meta.rawInput
 }
@@ -2288,7 +2288,9 @@ func buildToolCallMeta(name string, rawArgs json.RawMessage) toolCallMeta {
 		return meta
 	}
 	var parsed any
-	if err := json.Unmarshal(rawArgs, &parsed); err == nil {
+	decoder := json.NewDecoder(bytes.NewReader(rawArgs))
+	decoder.UseNumber()
+	if json.Valid(rawArgs) && decoder.Decode(&parsed) == nil {
 		meta.rawInput = parsed
 		if obj, ok := parsed.(map[string]any); ok {
 			if title := summarizeToolTitle(name, obj); title != "" {
