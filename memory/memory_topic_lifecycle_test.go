@@ -249,7 +249,7 @@ func TestStage2LifecycleMergeAndRetireFreesSlotAtomically(t *testing.T) {
 	}
 }
 
-func TestFirstTurnJevTopicRoutingAndAmbiguousSessionDefer(t *testing.T) {
+func TestIncrementalTopicRoutingAndAmbiguousSessionDefer(t *testing.T) {
 	engine, _, _ := sessionEngine(t)
 
 	for _, card := range []MemoryTopicCard{
@@ -350,7 +350,7 @@ func TestFirstTurnJevTopicRoutingAndAmbiguousSessionDefer(t *testing.T) {
 		t.Fatal("expected full card body inside Jev shared state")
 	}
 
-	// Second turn in the same session must be frozen (zero Jev calls).
+	// A new prompt can add another card. The first card stays in the score batch.
 	route2, err := engine.RouteTopics(context.Background(), TopicRouteInput{
 		SessionID: "sess-obsidian",
 		Scope:     "project:github.com/tsukisic/obsidian_lib",
@@ -359,8 +359,15 @@ func TestFirstTurnJevTopicRoutingAndAmbiguousSessionDefer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !route2.AlreadyRouted || route2.ShouldInject || jevCalls.Load() != 1 {
-		t.Fatalf("expected session frozen after first turn, got route2=%+v calls=%d", route2, jevCalls.Load())
+	if route2.AlreadyRouted || !route2.ShouldInject || len(route2.Hits) != 1 || route2.Hits[0].Slug != "toolchain-ops" || len(route2.Scores) != 4 || jevCalls.Load() != 2 {
+		t.Fatalf("expected only one newly relevant card, got route2=%+v calls=%d", route2, jevCalls.Load())
+	}
+
+	for _, prompt := range []string{"在吗", "继续", "好的", "可以", "继续,没看到回复"} {
+		route, err := engine.RouteTopics(t.Context(), TopicRouteInput{SessionID: "sess-obsidian", Scope: ctxRes.Scope, Prompt: prompt})
+		if err != nil || route.ShouldInject || len(route.Scores) != 4 {
+			t.Fatalf("low-scoring prompt %q: %+v err=%v", prompt, route, err)
+		}
 	}
 
 	// 2. Unambiguous single-repo workspace (gateway): SessionStart loads gateway,
@@ -387,12 +394,11 @@ func TestFirstTurnJevTopicRoutingAndAmbiguousSessionDefer(t *testing.T) {
 	if !gwRoute.ShouldInject || len(gwRoute.Hits) != 1 || gwRoute.Hits[0].Slug != "toolchain-ops" {
 		t.Fatalf("expected incremental toolchain-ops supplement, got %+v", gwRoute)
 	}
-	if _, scoredGateway := gwRoute.Scores["gateway"]; scoredGateway {
-		t.Fatalf("already-injected gateway card should not be re-queried by Jev: %+v", gwRoute.Scores)
+	if _, scoredGateway := gwRoute.Scores["gateway"]; !scoredGateway {
+		t.Fatalf("already-injected gateway card must still be scored by Jev: %+v", gwRoute.Scores)
 	}
 
-	// 3. Degradation fallback: when Jev is down and SessionStart deferred obsidian_lib,
-	//    first turn falls back to static cwd cards so workspace memory is not lost.
+	// A degraded route reports the cause once, without adding static cards.
 	engine.JevEndpoint = "http://127.0.0.1:1"
 	_, err = engine.ContextForSession(ContextInput{
 		Scope:                "project:github.com/tsukisic/obsidian_lib",
@@ -411,8 +417,13 @@ func TestFirstTurnJevTopicRoutingAndAmbiguousSessionDefer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !fbRoute.FallbackUsed || !fbRoute.ShouldInject || len(fbRoute.Hits) == 0 {
-		t.Fatalf("expected static fallback on Jev failure, got %+v", fbRoute)
+	if fbRoute.JevDegraded == "" || !fbRoute.ShouldInject || len(fbRoute.Hits) != 0 {
+		t.Fatalf("expected only the degradation notice, got %+v", fbRoute)
+	}
+
+	again, err := engine.RouteTopics(t.Context(), TopicRouteInput{SessionID: "sess-degraded", Scope: fbRoute.Scope, Prompt: "换个问题"})
+	if err != nil || again.JevDegraded == "" || again.ShouldInject {
+		t.Fatalf("expected degradation without a second notice: %+v err=%v", again, err)
 	}
 
 	// 4. End-to-end hook wire format for Codex UserPromptSubmit & Antigravity PreInvocation.
@@ -430,14 +441,31 @@ func TestFirstTurnJevTopicRoutingAndAmbiguousSessionDefer(t *testing.T) {
 	}
 
 	agyOut := hookDispatch(context.Background(), access,
-		hookRequest{host: hookHostAntigravity, event: hookPreInvocation, window: 50},
-		hookPayload{ConversationID: "conv-agy-hook", WorkspacePaths: []string{"/tmp"}, InvocationNum: 1, LastUserInput: "人脸镜像对齐"},
+		hookRequest{host: hookHostAntigravity, event: hookPreInvocation},
+		hookPayload{ConversationID: "conv-agy-hook", WorkspacePaths: []string{"/tmp"}, LastUserInput: "人脸镜像对齐"},
 		&stderr,
 	)
 	steps, _ := agyOut["injectSteps"].([]any)
 	if len(steps) != 1 {
 		t.Fatalf("expected 1 injectStep on agy first PreInvocation, got %#v", agyOut)
 	}
+	beforeReplay := jevCalls.Load()
+	for _, sample := range []struct {
+		req     hookRequest
+		payload hookPayload
+	}{
+		{hookRequest{host: hookHostCodex, event: hookUserPrompt}, hookPayload{SessionID: "sess-codex-hook", Cwd: "/tmp", Prompt: "代理 DNS 204 超时"}},
+		{hookRequest{host: hookHostAntigravity, event: hookPreInvocation}, hookPayload{ConversationID: "conv-agy-hook", WorkspacePaths: []string{"/tmp"}, EventID: "different-step", LastUserInput: "人脸镜像对齐"}},
+	} {
+		if out := hookDispatch(t.Context(), access, sample.req, sample.payload, &stderr); out != nil || jevCalls.Load() != beforeReplay {
+			t.Fatalf("%s prompt replay: output=%v, calls=%d", sample.req.host, out, jevCalls.Load())
+		}
+	}
+	if out := hookDispatch(t.Context(), access, hookRequest{host: hookHostAntigravity, event: hookPreInvocation},
+		hookPayload{ConversationID: "conv-agy-hook", WorkspacePaths: []string{"/tmp"}, LastUserInput: "代理 DNS 204 超时"}, &stderr); out == nil {
+		t.Fatalf("expected a card for the next Antigravity prompt: %v", out)
+	}
+
 }
 
 func TestTopicArchiveAndRestoreRejectSymlinksProtectingAppendOnlySource(t *testing.T) {
@@ -833,7 +861,7 @@ func TestSessionBudgetRecordsOnlyAdmittedCardsPreservesAlwaysAndRespectsHostLimi
 		t.Fatalf("expected pinned always:true card preserved in deferred branch, got %+v", obsCtx.Topics)
 	}
 
-	// P1-4: Only cards that actually fit in 28 KB budget get recorded in hook_windows.InjectedTopics.
+	// P1-4: Only cards that actually fit in 28 KB budget get recorded in route_state.injected_json.
 	singleCtx, err := engine.ContextForSession(ContextInput{
 		Scope:                "project:github.com/tsukisic/single",
 		SessionID:            "sess-budget",
@@ -845,15 +873,19 @@ func TestSessionBudgetRecordsOnlyAdmittedCardsPreservesAlwaysAndRespectsHostLimi
 	if len(singleCtx.InjectedTopics) >= 3 {
 		t.Fatalf("expected budget to omit at least one 9KB related card, got injected=%v", singleCtx.InjectedTopics)
 	}
-	win, err := engine.loadHookWindow("sess-budget", "project:github.com/tsukisic/single")
+	var injected []string
+	err = engine.withRouteState(t.Context(), "sess-budget", singleCtx.Scope, func(state *routeState) bool {
+		injected = state.injected
+		return false
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(win.InjectedTopics) != len(singleCtx.InjectedTopics) {
-		t.Fatalf("hook_windows recorded %v != actually injected %v", win.InjectedTopics, singleCtx.InjectedTopics)
+	if len(injected) != len(singleCtx.InjectedTopics) {
+		t.Fatalf("route_state recorded %v != actually injected %v", injected, singleCtx.InjectedTopics)
 	}
 
-	// P1-4b: When 3 cards are already injected, RouteTopics must NOT inject a 4th card or call Jev.
+	// The session can receive five cards including SessionStart.
 	var jevCalls atomic.Int32
 	jevServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		jevCalls.Add(1)
@@ -870,19 +902,22 @@ func TestSessionBudgetRecordsOnlyAdmittedCardsPreservesAlwaysAndRespectsHostLimi
 	defer jevServer.Close()
 	engine.JevEndpoint = jevServer.URL
 
-	if err := engine.recordSessionInjectedTopics("sess-full3", "global", []string{"obs-1", "obs-2", "obs-3"}); err != nil {
+	if err := engine.withRouteState(t.Context(), "sess-full5", "global", func(state *routeState) bool {
+		state.injected = []string{"obs-1", "obs-2", "obs-3", "pinned", "rel-1"}
+		return true
+	}); err != nil {
 		t.Fatal(err)
 	}
 	fullRes, err := engine.RouteTopics(context.Background(), TopicRouteInput{
-		SessionID: "sess-full3",
+		SessionID: "sess-full5",
 		Scope:     "global",
 		Prompt:    "任何问题",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fullRes.ShouldInject || jevCalls.Load() != 0 {
-		t.Fatalf("expected 0 Jev calls and no 4th card when 3 already injected, got res=%+v calls=%d", fullRes, jevCalls.Load())
+	if fullRes.ShouldInject || jevCalls.Load() != 1 {
+		t.Fatalf("expected all-card scoring and no 6th card, got res=%+v calls=%d", fullRes, jevCalls.Load())
 	}
 
 	// P1-5: Claude Code 10,000-rune limit: 2 ASCII cards of 6,000 runes each -> only 1 whole card admitted with intact tail.
@@ -943,7 +978,7 @@ func TestSessionBudgetRecordsOnlyAdmittedCardsPreservesAlwaysAndRespectsHostLimi
 	}
 }
 
-func TestConcurrentRouteTopicsClaimsOnceBatchesFullBodiesAndRejectsMalformedJev(t *testing.T) {
+func TestConcurrentRouteTopicsScoresOnceBatchesFullBodiesAndRejectsMalformedJev(t *testing.T) {
 	engine, _, _ := sessionEngine(t)
 
 	// Create 10 near-10KB cards (total ~95KB > 90KB JSON cap) with a unique needle at the very tail of card-10.
@@ -1071,7 +1106,7 @@ func TestConcurrentRouteTopicsClaimsOnceBatchesFullBodiesAndRejectsMalformedJev(
 		t.Fatalf("expected exactly 1 injection across concurrent requests, got %d (%+v)", injectedCount, results)
 	}
 
-	// P2-3: HTTP 200 with missing or wrong-type answers must degrade to static fallback instead of freezing calibrated 0.
+	// HTTP 200 with invalid answers must degrade without injecting cards.
 	badJev := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"model":   "jev-1.14.0",
@@ -1093,12 +1128,12 @@ func TestConcurrentRouteTopicsClaimsOnceBatchesFullBodiesAndRejectsMalformedJev(
 	if err != nil {
 		t.Fatal(err)
 	}
-	if badRes.JevUsed || badRes.JevDegraded == "" || !badRes.FallbackUsed || !badRes.ShouldInject {
-		t.Fatalf("expected malformed HTTP 200 Jev response to trigger static fallback, got %+v", badRes)
+	if badRes.JevUsed || badRes.JevDegraded == "" || len(badRes.Hits) != 0 || !badRes.ShouldInject {
+		t.Fatalf("expected malformed HTTP 200 Jev response to report degradation, got %+v", badRes)
 	}
 }
 
-func TestMultiArchiveVersionSelectsLatestAndConcurrentMigrationSafe(t *testing.T) {
+func TestMultiArchiveVersionSelectsLatest(t *testing.T) {
 	engine, _, _ := sessionEngine(t)
 
 	// P2-1: Archive v1 (foo.md at T1), recreate and archive v2 (foo-20261202-120500.md at T2).
@@ -1122,46 +1157,5 @@ func TestMultiArchiveVersionSelectsLatestAndConcurrentMigrationSafe(t *testing.T
 	restored, err := engine.RestoreTopicCard("foo", mustTime(t, "2026-12-02T12:10:00Z"))
 	if err != nil || !strings.Contains(restored.Body, "VERSION_TWO") {
 		t.Fatalf("expected RestoreTopicCard to restore newest archive VERSION_TWO, got card=%+v err=%v", restored, err)
-	}
-
-	// P2-4: Concurrent ensureColumn on an older database missing the new columns succeeds cleanly.
-	dbPath := filepath.Join(t.TempDir(), "legacy.db")
-	legacyStore, err := openStore(dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = legacyStore.db.Exec(`DROP TABLE hook_windows; CREATE TABLE hook_windows (
-		session_id TEXT PRIMARY KEY,
-		scope TEXT,
-		tool_count INTEGER,
-		error_count INTEGER,
-		recent_files_json TEXT,
-		recent_errors_json TEXT,
-		last_injected_json TEXT,
-		updated_at TEXT
-	);`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = legacyStore.close()
-
-	var wg sync.WaitGroup
-	openErrs := make([]error, 4)
-	for i := 0; i < 4; i++ {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			s, err := openStore(dbPath)
-			openErrs[idx] = err
-			if s != nil {
-				_ = s.close()
-			}
-		}(i)
-	}
-	wg.Wait()
-	for i, err := range openErrs {
-		if err != nil {
-			t.Fatalf("concurrent openStore[%d] failed: %v", i, err)
-		}
 	}
 }

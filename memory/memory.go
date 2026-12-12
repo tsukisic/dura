@@ -644,12 +644,6 @@ func newMemoryID() string {
 	return "m_" + hex.EncodeToString(raw[:])
 }
 
-func newClaimOwnerID() string {
-	var raw [8]byte
-	_, _ = rand.Read(raw[:])
-	return "own_" + hex.EncodeToString(raw[:])
-}
-
 func memoryFiles(files []string) []string {
 	var out []string
 	for _, file := range files {

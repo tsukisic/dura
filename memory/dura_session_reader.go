@@ -199,8 +199,8 @@ func (s *sessionScanner) scanDuraSession(ctx context.Context, source sessionSour
 	}
 	if scope == "" && s.engine != nil && s.engine.store != nil {
 		var hookScope string
-		if err := s.engine.store.db.QueryRow(
-			`SELECT COALESCE(scope, '') FROM hook_windows WHERE session_id = ? AND TRIM(COALESCE(scope, '')) != '' ORDER BY updated_at DESC LIMIT 1`,
+		if err := s.engine.store.db.QueryRowContext(ctx,
+			`SELECT scope FROM route_state WHERE session_id = ?`,
 			item.SessionID).Scan(&hookScope); err == nil && strings.TrimSpace(hookScope) != "" {
 			scope = strings.TrimSpace(hookScope)
 		}

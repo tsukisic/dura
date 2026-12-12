@@ -53,7 +53,7 @@ func TestMemoryDirsNeverCreateNestedRepository(t *testing.T) {
 
 func TestStoreCreatesAllTablesAndFTSSurvivesRebuild(t *testing.T) {
 	store, _, _ := testStore(t)
-	want := []string{"events", "revisions", "anchors", "anchors_fts", "watermarks", "file_ownership", "hook_windows", "hook_event_cache"}
+	want := []string{"events", "revisions", "anchors", "anchors_fts", "watermarks", "file_ownership", "route_state"}
 	for _, table := range want {
 		var name string
 		err := store.db.QueryRow(`SELECT name FROM sqlite_master WHERE name = ?`, table).Scan(&name)

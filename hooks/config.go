@@ -105,7 +105,7 @@ func (d Diagnostic) Error() string {
 }
 
 // ControlConfig builds an out-of-the-box Config wiring Dura's SessionStart,
-// BeforePrompt (UserPromptSubmit), and PostToolUse facets to `Control hook dura`.
+// and BeforePrompt (UserPromptSubmit) facets to `Control hook dura`.
 func ControlConfig(controlBin string, extraEnv map[string]string) Config {
 	bin := strings.TrimSpace(controlBin)
 	if bin == "" {
@@ -130,14 +130,6 @@ func ControlConfig(controlBin string, extraEnv map[string]string) Config {
 			Name:       "control-user-prompt",
 			Command:    bin,
 			Args:       []string{"hook", "dura", "user-prompt"},
-			TimeoutMS:  4000,
-			FailPolicy: string(durablesession.FailOpen),
-			Env:        envCopy(),
-		}},
-		PostToolUse: []CommandHookConfig{{
-			Name:       "control-post-tool",
-			Command:    bin,
-			Args:       []string{"hook", "dura", "post-tool"},
 			TimeoutMS:  4000,
 			FailPolicy: string(durablesession.FailOpen),
 			Env:        envCopy(),

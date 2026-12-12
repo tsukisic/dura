@@ -271,7 +271,7 @@ func TestResolveMemoryScopeOpenBotAgentDefaultsToGlobal(t *testing.T) {
 	}
 }
 
-func TestInvalidateMemoryDoesNotResurfaceInRecallOrHookCheck(t *testing.T) {
+func TestInvalidateMemoryDoesNotResurfaceInRecall(t *testing.T) {
 	engine, _, _ := sessionEngine(t)
 	repo := t.TempDir()
 	added, err := engine.AddMemory(context.Background(), MemoryAddInput{
@@ -284,7 +284,7 @@ func TestInvalidateMemoryDoesNotResurfaceInRecallOrHookCheck(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Before invalidation, both Recall and HookCheck find it.
+	// Before invalidation, Recall finds it.
 	before, err := engine.Recall(context.Background(), MemoryRecallInput{
 		Cwd:   repo,
 		Query: "unique_zombie_token_42",
@@ -296,7 +296,7 @@ func TestInvalidateMemoryDoesNotResurfaceInRecallOrHookCheck(t *testing.T) {
 	if err := engine.InvalidateMemory(context.Background(), added.ID); err != nil {
 		t.Fatal(err)
 	}
-	// After invalidation, neither Recall nor HookCheck may resurface it.
+	// After invalidation, Recall omits it.
 	after, err := engine.Recall(context.Background(), MemoryRecallInput{
 		Cwd:   repo,
 		Query: "unique_zombie_token_42",
@@ -308,20 +308,7 @@ func TestInvalidateMemoryDoesNotResurfaceInRecallOrHookCheck(t *testing.T) {
 	if len(after.Hits) != 0 {
 		t.Fatalf("invalidated memory must not resurface in Recall: %+v", after.Hits)
 	}
-	hookRes, err := engine.HookCheck(context.Background(), HookCheckInput{
-		SessionID:  "sess-invalidated",
-		Cwd:        repo,
-		ToolName:   "Bash",
-		ErrorText:  "unique_zombie_token_42",
-		Files:      []string{"zombie.go"},
-		WindowSize: 50,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if hookRes.ShouldInject || len(hookRes.Hits) != 0 {
-		t.Fatalf("invalidated memory must not resurface in HookCheck: %+v", hookRes)
-	}
+
 }
 
 func TestResolveClientCwdExpandsRelativeAndEmpty(t *testing.T) {

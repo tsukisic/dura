@@ -1,5 +1,5 @@
 {
-  "description": "Dura 记忆钩子：开局注入常驻薄核与工作区主题卡，工具调用滑窗命中历史失败轨迹时补注入当前做法。",
+  "description": "Dura 记忆钩子：开局注入总览与工作区主题卡，根据用户新消息补注相关主题卡。",
   "hooks": {
     "SessionStart": [
       {
@@ -22,22 +22,8 @@
           {
             "type": "command",
             "command": "dura hook codex user-prompt",
-            "statusMessage": "按首条提问路由 Dura 主题卡",
+            "statusMessage": "按当前提问路由 Dura 主题卡",
             "additionalContextLimit": 10000,
-            "timeout": 10
-          }
-        ]
-      }
-    ],
-    "PostToolUse": [
-      {
-        "matcher": "",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "dura hook codex post-tool --window 50",
-            "statusMessage": "检查 Dura 记忆滑窗",
-            "additionalContextLimit": 2500,
             "timeout": 10
           }
         ]

@@ -23,30 +23,6 @@
           }
         ]
       }
-    ],
-    "PostToolUse": [
-      {
-        "matcher": "",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "dura hook claude post-tool --window 50",
-            "timeout": 10
-          }
-        ]
-      }
-    ],
-    "PostToolUseFailure": [
-      {
-        "matcher": "",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "dura hook claude post-tool-failure --window 50",
-            "timeout": 10
-          }
-        ]
-      }
     ]
   }
 }

@@ -3,7 +3,6 @@ package memory
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"sort"
 	"strings"
@@ -33,10 +32,6 @@ const (
 
 type rowQuerier interface {
 	QueryRow(query string, args ...any) *sql.Row
-}
-
-type sqlCtxQuerier interface {
-	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
 // revisionRepo centralizes revision chain queries, state transitions, and
@@ -293,126 +288,4 @@ func filterSinceCursor[T any](items []T, tsOf func(T) time.Time, keyOf func(T) s
 		}
 	}
 	return kept
-}
-
-// ---- hook_event_cache SQL primitives ---------------------------------------
-// All transactional helpers receive and reuse the caller's *sql.Conn so they
-// never re-enter *sql.DB under SQLite MaxOpenConns(1).
-
-func hookCacheGet(ctx context.Context, q sqlCtxQuerier, session, eventKind, eventID string) (rawJSON, createdAt string, found bool, err error) {
-	err = q.QueryRowContext(ctx,
-		`SELECT response_json, COALESCE(created_at, '') FROM hook_event_cache
-		 WHERE session_id = ? AND event_kind = ? AND event_id = ?`,
-		session, eventKind, eventID,
-	).Scan(&rawJSON, &createdAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", "", false, nil
-	}
-	if err != nil {
-		return "", "", false, err
-	}
-	return rawJSON, createdAt, true, nil
-}
-
-func hookCachePut(ctx context.Context, conn *sql.Conn, session, eventKind, eventID, rawJSON, createdAt string) error {
-	_, err := conn.ExecContext(ctx, `INSERT OR REPLACE INTO hook_event_cache
-		(session_id, event_kind, event_id, response_json, created_at)
-		VALUES (?, ?, ?, ?, ?)`,
-		session, eventKind, eventID, rawJSON, createdAt)
-	return err
-}
-
-func hookCachePutJSON(ctx context.Context, conn *sql.Conn, session, eventKind, eventID string, value any, createdAt string) error {
-	raw, err := json.Marshal(value)
-	if err != nil {
-		return err
-	}
-	return hookCachePut(ctx, conn, session, eventKind, eventID, string(raw), createdAt)
-}
-
-func hookCacheDelete(ctx context.Context, conn *sql.Conn, session, eventKind, eventID string) error {
-	_, err := conn.ExecContext(ctx,
-		`DELETE FROM hook_event_cache WHERE session_id = ? AND event_kind = ? AND event_id = ?`,
-		session, eventKind, eventID)
-	return err
-}
-
-// hookCacheLookupRO reads a scoped cache row (and optionally falls back to a
-// legacy unprefixed row without mutating storage, preserving read-only waiter
-// semantics).
-func hookCacheLookupRO[T any](
-	ctx context.Context, db *sql.DB,
-	session, eventKind, cacheKey, rawEventID string,
-	decode func(string) (T, bool),
-) (T, bool, error) {
-	var zero T
-	if db == nil || cacheKey == "" {
-		return zero, false, nil
-	}
-	rawJSON, _, found, err := hookCacheGet(ctx, db, session, eventKind, cacheKey)
-	if err != nil {
-		return zero, false, err
-	}
-	if found {
-		if val, ok := decode(rawJSON); ok {
-			return val, true, nil
-		}
-	}
-	if rawEventID == "" || rawEventID == cacheKey {
-		return zero, false, nil
-	}
-	legacyJSON, _, found, err := hookCacheGet(ctx, db, session, eventKind, rawEventID)
-	if err != nil {
-		return zero, false, err
-	}
-	if found {
-		if val, ok := decode(legacyJSON); ok {
-			return val, true, nil
-		}
-	}
-	return zero, false, nil
-}
-
-// hookCacheGetOrMigrateLegacy checks the scoped cacheKey on conn; if absent and
-// legacyEventKind != "" (with rawEventID != "" && rawEventID != cacheKey), it
-// checks the PR #4 unprefixed row and lazily migrates it in place on the same
-// conn ONLY when decode proves scope ownership.
-func hookCacheGetOrMigrateLegacy[T any](
-	ctx context.Context, conn *sql.Conn,
-	session, eventKind, cacheKey, legacyEventKind, rawEventID, nowStr string,
-	decode func(string) (T, bool),
-) (T, bool, error) {
-	var zero T
-	if cacheKey == "" {
-		return zero, false, nil
-	}
-	rawJSON, _, found, err := hookCacheGet(ctx, conn, session, eventKind, cacheKey)
-	if err != nil {
-		return zero, false, err
-	}
-	if found {
-		if val, ok := decode(rawJSON); ok {
-			return val, true, nil
-		}
-		return zero, false, nil
-	}
-	if legacyEventKind == "" || rawEventID == "" || rawEventID == cacheKey {
-		return zero, false, nil
-	}
-	legacyJSON, legacyCreated, found, err := hookCacheGet(ctx, conn, session, legacyEventKind, rawEventID)
-	if err != nil || !found {
-		return zero, false, err
-	}
-	val, ok := decode(legacyJSON)
-	if !ok {
-		return zero, false, nil
-	}
-	if legacyCreated == "" {
-		legacyCreated = nowStr
-	}
-	if err := hookCachePut(ctx, conn, session, eventKind, cacheKey, legacyJSON, legacyCreated); err != nil {
-		return zero, false, err
-	}
-	_ = hookCacheDelete(ctx, conn, session, legacyEventKind, rawEventID)
-	return val, true, nil
 }
