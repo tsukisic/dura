@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -350,10 +351,83 @@ func TestSettleSubmissionIsIdempotentAndUnknownGenerationsAreNoOps(t *testing.T)
 	}
 }
 
-func TestSettleSubmissionSurvivesClosedNotifyTask(t *testing.T) {
+func TestSettleSubmissionSurvivesUnavailableNotifyTask(t *testing.T) {
+	cases := []struct {
+		name      string
+		cancel    bool
+		notifyID  TaskID
+		settleAs  SubmissionStatus
+		answerID  string
+		errDetail string
+	}{
+		{name: "closed_waiter", cancel: true, settleAs: SubmissionCompleted, answerID: "e1"},
+		{name: "missing_waiter", notifyID: 4242, settleAs: SubmissionCanceled, errDetail: "aborted"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			ctx := t.Context()
+			r, err := Open(filepath.Join(t.TempDir(), "submissions-"+tc.name+".sqlite"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := r.Close(); err != nil {
+					t.Errorf("close runtime: %v", err)
+				}
+			})
+			registerNoopGen(t, r)
+			if tc.cancel {
+				if err := r.Register(submissionWaiter()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var waiter, genID TaskID
+			if err := r.Transaction(ctx, func(tx *Tx) error {
+				var err error
+				waiter = tc.notifyID
+				if tc.cancel {
+					waiter, err = tx.Submit(Submission{Kind: "waiter", Version: 1})
+					if err != nil {
+						return err
+					}
+				}
+				genID, err = tx.Submit(Submission{Kind: "generation", Version: 1})
+				if err != nil {
+					return err
+				}
+				_, err = tx.PutSubmission(TurnSubmission{
+					TurnKey: "turn-1", GenerationID: genID, NotifyTaskID: waiter, NotifyKey: "settled",
+				})
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.cancel {
+				if err := r.Transaction(ctx, func(tx *Tx) error { return tx.Cancel(waiter, "stop") }); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var settled TurnSubmission
+			var changed bool
+			if err := r.Transaction(ctx, func(tx *Tx) error {
+				var err error
+				settled, changed, err = tx.SettleSubmission(genID, tc.settleAs, tc.answerID, tc.errDetail)
+				return err
+			}); err != nil {
+				t.Fatalf("unavailable notify task must not block settlement: %v", err)
+			}
+			if !changed || settled.Status != tc.settleAs {
+				t.Fatalf("unexpected settlement: changed=%v sub=%+v", changed, settled)
+			}
+		})
+	}
+}
+
+func TestSubmissionGuardsInvalidPrimaryAndSettlementStatus(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	ctx := context.Background()
-	r, err := Open(filepath.Join(t.TempDir(), "submissions-closed.sqlite"))
+	ctx := t.Context()
+	r, err := Open(filepath.Join(t.TempDir(), "submissions-guards.sqlite"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -363,102 +437,72 @@ func TestSettleSubmissionSurvivesClosedNotifyTask(t *testing.T) {
 		}
 	})
 	registerNoopGen(t, r)
-	if err := r.Register(TaskDefinition{
-		Kind: "waiter", Version: 1, InitialPhase: "park",
-		Phases: map[string]PhaseFunc{
-			"park": func(ctx context.Context, task *TaskContext) error {
-				return task.Commit(ctx, func(tx *Tx) error {
-					return tx.Sleep("finish", nil, time.Time{}, "settled")
-				})
-			},
-			"finish": func(ctx context.Context, task *TaskContext) error {
-				return task.Commit(ctx, func(tx *Tx) error { return tx.Complete(nil) })
-			},
-		},
-	}); err != nil {
+	if err := r.Register(submissionWaiter()); err != nil {
 		t.Fatal(err)
 	}
-
-	var waiter, genID TaskID
+	var gen, waiter TaskID
+	var running TurnSubmission
 	if err := r.Transaction(ctx, func(tx *Tx) error {
 		var err error
 		waiter, err = tx.Submit(Submission{Kind: "waiter", Version: 1})
 		if err != nil {
 			return err
 		}
-		genID, err = tx.Submit(Submission{Kind: "generation", Version: 1})
+		gen, err = tx.Submit(Submission{Kind: "generation", Version: 1})
 		if err != nil {
 			return err
 		}
-		_, err = tx.PutSubmission(TurnSubmission{
-			TurnKey:      "turn-1",
-			GenerationID: genID,
-			NotifyTaskID: waiter,
-			NotifyKey:    "settled",
+		running, err = tx.PutSubmission(TurnSubmission{
+			TurnKey: "turn-1", GenerationID: gen, InputHash: "hash-a", UserEntryID: "u1",
+			PlacedEntryID: "u1", NotifyTaskID: waiter, NotifyKey: "settled",
 		})
 		return err
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// Cancel the waiter so the notify signal is refused with SignalClosed.
-	if err := r.Transaction(ctx, func(tx *Tx) error { return tx.Cancel(waiter, "stop") }); err != nil {
+	if err := r.RunForegroundUntilIdle(ctx); err != nil {
 		t.Fatal(err)
 	}
-
-	var settled TurnSubmission
-	var changed bool
-	if err := r.Transaction(ctx, func(tx *Tx) error {
-		var err error
-		settled, changed, err = tx.SettleSubmission(genID, SubmissionCompleted, "e1", "")
-		return err
-	}); err != nil {
-		t.Fatalf("a closed notify task must not block settlement: %v", err)
-	}
-	if !changed || settled.Status != SubmissionCompleted {
-		t.Fatalf("unexpected settlement: changed=%v sub=%+v", changed, settled)
-	}
-}
-
-func TestSettleSubmissionSurvivesMissingNotifyTask(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	ctx := context.Background()
-	r, err := Open(filepath.Join(t.TempDir(), "submissions-missing.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := r.Close(); err != nil {
-			t.Errorf("close runtime: %v", err)
+	for _, invalid := range []TurnSubmission{
+		{TurnKey: "bad-default-queued", Status: SubmissionQueued},
+		{TurnKey: "bad-primary-stale", Kind: SubmissionKindInput, IsPrimary: true, Status: SubmissionStale},
+		{TurnKey: "bad-primary-withdrawn", Kind: SubmissionKindInput, IsPrimary: true, Status: SubmissionWithdrawn},
+		{TurnKey: "bad-attached-queued", Kind: SubmissionKindInput, GenerationID: gen, Status: SubmissionQueued},
+		{TurnKey: "turn-1", Kind: SubmissionKindInput, IsPrimary: true, GenerationID: gen, InputHash: "hash-b", UserEntryID: "u1", PlacedEntryID: "u1"},
+		{TurnKey: "turn-1", Kind: SubmissionKindInput, IsPrimary: true, GenerationID: gen, InputHash: "hash-a", UserEntryID: "u2", PlacedEntryID: "u1"},
+	} {
+		if err := r.Transaction(ctx, func(tx *Tx) error {
+			_, err := tx.PutSubmission(invalid)
+			return err
+		}); !errors.Is(err, ErrConflict) {
+			t.Fatalf("PutSubmission(%+v) = %v, want ErrConflict", invalid, err)
 		}
-	})
-	registerNoopGen(t, r)
-
-	var genID TaskID
+	}
+	for _, badStatus := range []SubmissionStatus{SubmissionStale, SubmissionWithdrawn, SubmissionQueued} {
+		if err := r.Transaction(ctx, func(tx *Tx) error {
+			_, _, err := tx.SettleGenerationSubmissions(gen, badStatus, "", "bad")
+			return err
+		}); err == nil {
+			t.Fatalf("SettleGenerationSubmissions(%q) succeeded, want error", badStatus)
+		}
+	}
 	if err := r.Transaction(ctx, func(tx *Tx) error {
-		var err error
-		genID, err = tx.Submit(Submission{Kind: "generation", Version: 1})
+		got, err := tx.SubmissionByKey(RootConversationID, "turn-1")
 		if err != nil {
 			return err
 		}
-		_, err = tx.PutSubmission(TurnSubmission{
-			TurnKey:      "turn-1",
-			GenerationID: genID,
-			NotifyTaskID: 4242,
-			NotifyKey:    "settled",
-		})
-		return err
+		if got.Status != SubmissionRunning || got.InputHash != running.InputHash || got.UserEntryID != running.UserEntryID {
+			return fmt.Errorf("failed guards mutated primary receipt: %+v", got)
+		}
+		w, err := tx.GetTask(waiter)
+		if err != nil {
+			return err
+		}
+		if w.Status != Sleeping {
+			return fmt.Errorf("failed settlement woke waiter: %+v", w)
+		}
+		return nil
 	}); err != nil {
 		t.Fatal(err)
-	}
-	var changed bool
-	if err := r.Transaction(ctx, func(tx *Tx) error {
-		var err error
-		_, changed, err = tx.SettleSubmission(genID, SubmissionCanceled, "", "aborted")
-		return err
-	}); err != nil {
-		t.Fatalf("a missing notify task must not block settlement: %v", err)
-	}
-	if !changed {
-		t.Fatal("settlement must be recorded")
 	}
 }

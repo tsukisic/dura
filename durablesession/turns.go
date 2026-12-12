@@ -340,8 +340,6 @@ func (s *Session) RetryFailedTurn(ctx context.Context, baseTurnKey, nextAttemptK
 	request, candidatePin := s.buildRequestWithID(nextAttemptKey + ":req:0")
 	s.mu.Unlock()
 
-	incomplete := incompleteToolResults(s.Messages())
-
 	txErr := s.rt.Transaction(op.ctx, func(tx *durable.Tx) error {
 		state, err := readState(tx)
 		if err != nil {
@@ -406,11 +404,19 @@ func (s *Session) RetryFailedTurn(ctx context.Context, baseTurnKey, nextAttemptK
 		if state.Active != 0 {
 			return sdk.ErrBusy
 		}
+		res, err := placeInbox(op.ctx, tx, durable.RootConversationID, &state, inboxOptions{Boundary: boundaryAdmitRetry})
+		if err != nil {
+			return err
+		}
+		incomplete, err := validateRetryContextTx(op.ctx, tx, baseRec)
+		if err != nil {
+			return err
+		}
 		routed, err := tx.UserEntryRouted(durable.RootConversationID, baseRec.UserEntryID)
 		if err != nil {
 			return err
 		}
-		admitted, placed, err := s.admitRootTurnTx(op.ctx, tx, &state, boundaryAdmitRetry, admission{
+		admitted, err := s.admitSubmission(tx, &state, admission{
 			submission: durable.TurnSubmission{
 				ConversationID: durable.RootConversationID, TurnKey: nextAttemptKey,
 				Kind: durable.SubmissionKindContinue, SourceEntryID: baseRec.UserEntryID,
@@ -422,7 +428,8 @@ func (s *Session) RetryFailedTurn(ctx context.Context, baseTurnKey, nextAttemptK
 		if err != nil {
 			return err
 		}
-		admittedID, newEntries, placements, admittedNew = admitted.GenerationID, incomplete, placed, true
+		s.cacheAdmittedTx(tx, state, res.Placements, incomplete)
+		admittedID, newEntries, placements, admittedNew = admitted.GenerationID, incomplete, res.Placements, true
 		return nil
 	})
 	if txErr != nil {
@@ -451,6 +458,59 @@ func (s *Session) RetryFailedTurn(ctx context.Context, baseTurnKey, nextAttemptK
 		return turnOutcomeError("retry", nextAttemptKey, turnOutcomeWithSummary(sub, summary), nil)
 	}
 	return fmt.Errorf("durablesession: generation %d has no terminal submission", admittedID)
+}
+
+func validateRetryContextTx(ctx context.Context, tx *durable.Tx, baseRec durable.TurnSubmission) ([]transcript.Entry, error) {
+	entries, _, err := readConversationTranscriptTx(tx, durable.RootConversationID)
+	if err != nil {
+		return nil, err
+	}
+	tree, err := transcript.NewTree(ctx, entries)
+	if err != nil {
+		return nil, err
+	}
+	activeContext := tree.Context()
+	anchorIdx := slices.IndexFunc(activeContext, func(item transcript.ContextMessage) bool {
+		return !item.Summary && item.EntryID == baseRec.UserEntryID
+	})
+	if anchorIdx < 0 {
+		return nil, fmt.Errorf("%w: original user entry %q for turn %q is no longer in the active context",
+			durable.ErrConflict, baseRec.UserEntryID, baseRec.TurnKey)
+	}
+	subs, err := tx.Submissions(durable.RootConversationID)
+	if err != nil {
+		return nil, err
+	}
+	relatedGens := make(map[durable.TaskID]bool)
+	if baseRec.GenerationID != 0 {
+		relatedGens[baseRec.GenerationID] = true
+	}
+	for _, sub := range subs {
+		if sub.GenerationID != 0 && (sub.SourceEntryID == baseRec.UserEntryID || sub.UserEntryID == baseRec.UserEntryID) {
+			relatedGens[sub.GenerationID] = true
+		}
+	}
+	allowedUsers := map[string]bool{baseRec.UserEntryID: true}
+	for _, sub := range subs {
+		if sub.GenerationID != 0 && relatedGens[sub.GenerationID] {
+			if sub.UserEntryID != "" {
+				allowedUsers[sub.UserEntryID] = true
+			}
+			if sub.PlacedEntryID != "" {
+				allowedUsers[sub.PlacedEntryID] = true
+			}
+		}
+	}
+	for _, item := range activeContext[anchorIdx+1:] {
+		if item.Summary || item.Message.Role != "user" {
+			continue
+		}
+		if !allowedUsers[item.EntryID] {
+			return nil, fmt.Errorf("%w: turn %q was superseded by a later user turn %q",
+				durable.ErrConflict, baseRec.TurnKey, item.EntryID)
+		}
+	}
+	return incompleteToolResults(tree.Messages()), nil
 }
 
 // ConversationSummary is a read-only decoded view of the persisted
@@ -587,7 +647,7 @@ func inspectConversationSnapshot(ctx context.Context, path, convID string,
 		if view.Meta.Uninitialized {
 			return nil
 		}
-		state, err := transcriptState(view.Document)
+		state, err := transcriptStateConv(convID, view.Document)
 		if err != nil {
 			return err
 		}
@@ -598,6 +658,8 @@ func inspectConversationSnapshot(ctx context.Context, path, convID string,
 		snap.ActiveTaskID = state.Active
 		snap.EntryCount = state.Count
 		var entriesByID map[string]transcript.Entry
+		var latestGen durable.TaskID
+		var latestID int64
 		for _, sub := range view.Submissions {
 			if !sub.IsPrimary {
 				continue
@@ -606,7 +668,11 @@ func inspectConversationSnapshot(ctx context.Context, path, convID string,
 				entriesByID = indexEntriesByID(entries)
 				snap.Turns = make(map[string]TurnRecord)
 			}
-			snap.LatestTurnKey = sub.TurnKey
+			if snap.LatestTurnKey == "" || sub.GenerationID > latestGen ||
+				(sub.GenerationID == latestGen && sub.ID > latestID) {
+				snap.LatestTurnKey = sub.TurnKey
+				latestGen, latestID = sub.GenerationID, sub.ID
+			}
 			snap.Turns[sub.TurnKey] = turnRecordOf(sub, submissionSummary(entriesByID, sub))
 		}
 		snap.Progress, err = readProgress(view.Document)

@@ -41,6 +41,27 @@ type inboxItem struct {
 	Write        *compactionWrite `json:"write,omitempty"`
 }
 
+func validateInboxItems(convID string, items []inboxItem) error {
+	for i, item := range items {
+		if item.SubmissionID <= 0 {
+			return fmt.Errorf("durable session: invalid inbox item %d in %q: non-positive submission id %d", i, convID, item.SubmissionID)
+		}
+		switch item.Mode {
+		case inboxSteer, inboxFollowUp:
+			if item.Input == nil || item.Write != nil {
+				return fmt.Errorf("durable session: invalid %q inbox item %d (submission %d) in %q: expected input payload only", item.Mode, i, item.SubmissionID, convID)
+			}
+		case inboxWrite:
+			if item.Write == nil || item.Input != nil || item.Write.Entry.Compaction == nil {
+				return fmt.Errorf("durable session: invalid write inbox item %d (submission %d) in %q: expected compaction write payload", i, item.SubmissionID, convID)
+			}
+		default:
+			return fmt.Errorf("durable session: unknown inbox mode %q at item %d (submission %d) in %q", item.Mode, i, item.SubmissionID, convID)
+		}
+	}
+	return nil
+}
+
 func (state *persistedState) hasInboxMode(mode inboxMode) bool {
 	return slices.ContainsFunc(state.Inbox, func(item inboxItem) bool { return item.Mode == mode })
 }

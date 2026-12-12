@@ -15,6 +15,7 @@ import (
 
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/codingtools"
+	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/durablesession"
 	"github.com/tsukisic/dura/filejournal"
 	"github.com/tsukisic/dura/hooks"
@@ -389,21 +390,11 @@ func (h *toolHost) modeSystemPrompt(res *resources.Resources, tools []agent.Tool
 	return toolruntime.AssembleSystemPrompt(res, tools, mcpMgr)
 }
 
-func (h *toolHost) sessionProtectedPaths() []string {
-	var paths []string
-	if h.target != nil && h.target.Path() != "" {
-		db := h.target.Path()
-		stem := strings.TrimSuffix(db, filepath.Ext(db))
-		paths = append(paths,
-			db,
-			db+"-wal",
-			db+"-shm",
-			db+".dura-owner.lock",
-			db+".name",
-			stem+".subagents",
-		)
+func (h *toolHost) sessionProtectedPaths(ctx context.Context) ([]string, error) {
+	if h.target == nil || h.target.Path() == "" {
+		return nil, nil
 	}
-	return paths
+	return durable.DatabaseProtectedPaths(ctx, h.target.Path())
 }
 
 func (h *toolHost) openCandidateJournal(cwd string) (*filejournal.Journal, string, bool, error) {
@@ -462,10 +453,14 @@ func (h *toolHost) buildCandidatePolicyTools(ctx context.Context, res *resources
 		mcpTools = h.runtime.mcpTools
 		treeMgr = h.runtime.treeMgr
 	}
+	protectedPaths, err := h.sessionProtectedPaths(ctx)
+	if err != nil {
+		return nil, err
+	}
 	return toolruntime.Build(ctx, toolruntime.BuildRequest{
 		CWD:               res.CWD,
 		Policy:            eff,
-		ProtectedPaths:    h.sessionProtectedPaths(),
+		ProtectedPaths:    protectedPaths,
 		ProtectJournalDir: true,
 		TreeManager:       treeMgr,
 		EnableSubagents:   enableSubagents,

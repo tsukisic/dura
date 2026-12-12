@@ -75,7 +75,7 @@ func readStateConv(tx *durable.Tx, convID string) (persistedState, error) {
 	if convID == "" {
 		convID = durable.RootConversationID
 	}
-	return transcriptState(func(def durable.DocumentDefinition) (durable.Document, error) {
+	return transcriptStateConv(convID, func(def durable.DocumentDefinition) (durable.Document, error) {
 		return tx.ConversationDocument(convID, def)
 	})
 }
@@ -96,6 +96,10 @@ func (s *Session) putStateTx(tx *durable.Tx, state persistedState) error {
 }
 
 func transcriptState(document func(durable.DocumentDefinition) (durable.Document, error)) (persistedState, error) {
+	return transcriptStateConv(durable.RootConversationID, document)
+}
+
+func transcriptStateConv(convID string, document func(durable.DocumentDefinition) (durable.Document, error)) (persistedState, error) {
 	var state persistedState
 	doc, err := document(stateDocument)
 	if errors.Is(err, durable.ErrNotFound) {
@@ -104,8 +108,13 @@ func transcriptState(document func(durable.DocumentDefinition) (durable.Document
 	if err != nil {
 		return state, err
 	}
-	err = json.Unmarshal(doc.Value, &state)
-	return state, err
+	if err := json.Unmarshal(doc.Value, &state); err != nil {
+		return persistedState{}, err
+	}
+	if err := validateInboxItems(convID, state.Inbox); err != nil {
+		return persistedState{}, err
+	}
+	return state, nil
 }
 
 // encodeEntry serializes one transcript entry for the native entries table.

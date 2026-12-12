@@ -105,6 +105,7 @@ type ManagedSession interface {
 	RetryFailedTurn(ctx context.Context, baseTurnKey, nextAttemptKey string) error
 	Resume(ctx context.Context) error
 	WaitForBackgroundIdle(ctx context.Context) error
+	HasBackgroundWork(ctx context.Context) (bool, error)
 	Tasks(ctx context.Context) (sdk.TaskList, error)
 	SignalTask(ctx context.Context, taskID int64, key string, value json.RawMessage) (sdk.TaskSignalResult, error)
 	Abort()
@@ -942,6 +943,10 @@ func (s *standardManagedSession) WaitForBackgroundIdle(ctx context.Context) erro
 	return s.ds.WaitForBackgroundIdle(ctx)
 }
 
+func (s *standardManagedSession) HasBackgroundWork(ctx context.Context) (bool, error) {
+	return s.ds.HasBackgroundWork(ctx)
+}
+
 func (s *standardManagedSession) syncTreeConfigLocked() {
 	if s.treeMgr == nil {
 		return
@@ -1253,7 +1258,7 @@ func (s *standardManagedSession) Snapshot() acp.SessionSnapshot {
 		Modes: &acp.SessionModeState{
 			CurrentModeID: curMode,
 			AvailableModes: []acp.SessionMode{
-				{ID: string(policy.SandboxWorkspaceWrite), Name: "Workspace Write", Description: "OS/container-sandboxed execution confined to workspace"},
+				{ID: string(policy.SandboxWorkspaceWrite), Name: "Workspace Write", Description: "OS-sandboxed execution confined to workspace"},
 				{ID: string(policy.SandboxReadOnly), Name: "Read-only", Description: "Restricted read-only workspace tools"},
 				{ID: string(policy.SandboxDangerFullAccess), Name: "Danger Full Access", Description: "Unrestricted host execution"},
 			},

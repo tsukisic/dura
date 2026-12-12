@@ -168,9 +168,10 @@ func hasPendingPolicySwitch(run SupervisedRun) bool {
 }
 
 // ReconcileSupervisedRuns inspects all supervised live runs in daemon.db
-// (plus any idle/terminal runs with an unreconciled pending_* mode switch),
-// performs single-lock crash safety triage, resumes live tasks, executes due
-// RetryFailedTurn backoff attempts, and classifies terminal outcomes.
+// (plus any idle/terminal runs with an unreconciled pending_* mode switch or
+// unchecked detached background tasks after restart), performs single-lock
+// crash safety triage, resumes live tasks, executes due RetryFailedTurn backoff
+// attempts, and classifies terminal outcomes.
 func (d *Daemon) ReconcileSupervisedRuns(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
@@ -180,15 +181,90 @@ func (d *Daemon) ReconcileSupervisedRuns(ctx context.Context) {
 		d.store.RecordEvent(ctx, "supervisor", "list_error", "", "failed to list supervised runs", err.Error(), nil)
 		return
 	}
+	seen := make(map[string]bool, len(runs))
 	for _, run := range runs {
 		if ctx.Err() != nil {
 			return
 		}
-		d.reconcileOneRun(ctx, run)
+		seen[run.SessionID] = true
+		d.reconcileRun(ctx, run, false)
+	}
+	allRuns, err := d.store.ListSupervisedRuns(ctx)
+	if err != nil {
+		d.store.RecordEvent(ctx, "supervisor", "list_error", "", "failed to list terminal runs for background recovery", err.Error(), nil)
+		return
+	}
+	for _, run := range allRuns {
+		if ctx.Err() != nil {
+			return
+		}
+		if seen[run.SessionID] || isSupervisedRunLive(run.State) || hasPendingPolicySwitch(run) {
+			continue
+		}
+		checkedKey := terminalBgCheckKey(run)
+		if _, done := d.terminalBgChecked.Load(checkedKey); done {
+			continue
+		}
+		if strings.TrimSpace(run.SessionDB) == "" {
+			d.terminalBgChecked.Store(checkedKey, struct{}{})
+			continue
+		}
+		if _, statErr := os.Stat(run.SessionDB); errors.Is(statErr, os.ErrNotExist) {
+			d.terminalBgChecked.Store(checkedKey, struct{}{})
+			continue
+		}
+		hasLive, liveErr := durable.HasLiveTasks(ctx, run.SessionDB)
+		if liveErr != nil {
+			if errors.Is(liveErr, os.ErrNotExist) {
+				d.terminalBgChecked.Store(checkedKey, struct{}{})
+			}
+			continue
+		}
+		if !hasLive {
+			d.terminalBgChecked.Store(checkedKey, struct{}{})
+			continue
+		}
+		d.reconcileRun(ctx, run, true)
 	}
 }
 
+func terminalBgCheckKey(run SupervisedRun) string {
+	return run.SessionID + "\x00" + run.UpdatedAt
+}
+
+func (d *Daemon) backgroundCtx(fallback context.Context) context.Context {
+	if d.loopCtx != nil {
+		return d.loopCtx
+	}
+	return fallback
+}
+
+// handoffBackgroundSession transfers an already-claimed background worker and
+// open session handle to a tracked goroutine that drives detached background
+// tasks to completion and closes the session.
+func (d *Daemon) handoffBackgroundSession(ctx context.Context, sessionID, checkedKey string, sess ManagedSession) {
+	bgCtx := d.backgroundCtx(ctx)
+	d.wg.Add(1)
+	go func() {
+		defer d.wg.Done()
+		defer d.releaseBackgroundWorker(sessionID)
+		err := sess.WaitForBackgroundIdle(bgCtx)
+		if err != nil && bgCtx.Err() == nil {
+			d.recordPersistError(bgCtx, "supervisor", "WaitForBackgroundIdle", sessionID, err, nil)
+		} else if err == nil && checkedKey != "" {
+			d.terminalBgChecked.Store(checkedKey, struct{}{})
+		}
+		if closeErr := sess.Close(); closeErr != nil {
+			d.recordPersistError(context.WithoutCancel(bgCtx), "supervisor", "CloseSession", sessionID, closeErr, nil)
+		}
+	}()
+}
+
 func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
+	d.reconcileRun(ctx, run, false)
+}
+
+func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTerminalBg bool) {
 	if d.registry.HasOpenSession(run.SessionID) {
 		return
 	}
@@ -215,10 +291,12 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 		d.recordPersistError(ctx, "supervisor", "GetSupervisedRun", run.SessionID, err, nil)
 		return
 	}
-	if !ok || (!isSupervisedRunLive(fresh.State) && !hasPendingPolicySwitch(fresh)) {
+	if !ok || (!isSupervisedRunLive(fresh.State) && !hasPendingPolicySwitch(fresh) && !checkTerminalBg) {
 		return
 	}
 	run = fresh
+	terminalBgOnly := !isSupervisedRunLive(run.State) && !hasPendingPolicySwitch(run)
+	checkedKey := terminalBgCheckKey(run)
 
 	// For fast pending-policy reconciliation on idle/terminal runs, serialize with
 	// SessionRegistry.OpenSession via sessionLock so concurrent session/load never
@@ -230,7 +308,9 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 		// Re-check row under sessionLock in case OpenSession just reconciled it.
 		if latest, exists, gErr := d.store.GetSupervisedRun(ctx, run.SessionID); gErr == nil && exists {
 			run = latest
-			if !hasPendingPolicySwitch(run) || d.registry.HasOpenSession(run.SessionID) {
+			terminalBgOnly = !isSupervisedRunLive(run.State) && !hasPendingPolicySwitch(run)
+			checkedKey = terminalBgCheckKey(run)
+			if (!hasPendingPolicySwitch(run) && !checkTerminalBg) || d.registry.HasOpenSession(run.SessionID) {
 				return
 			}
 		}
@@ -258,6 +338,10 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 	raw, err := owner.InspectRaw(ctx)
 	if err != nil {
 		d.store.RecordEvent(ctx, "supervisor", "inspect_error", run.SessionID, "InspectRaw failed", err.Error(), nil)
+		return
+	}
+	if terminalBgOnly && len(raw.LiveTasks) == 0 {
+		d.terminalBgChecked.Store(checkedKey, struct{}{})
 		return
 	}
 	rootActive, _, stateErr := durablesession.ReadGenerationStateFromRaw(raw)
@@ -293,6 +377,10 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 
 	activePol, pendingPol, err := decodeRunPolicies(run)
 	if err != nil {
+		if terminalBgOnly {
+			d.store.RecordEvent(ctx, "supervisor", "background_recovery_blocked", run.SessionID, "invalid_policy_snapshot", err.Error(), nil)
+			return
+		}
 		d.needsAttention(ctx, run.SessionID, "invalid_policy_snapshot", err.Error())
 		return
 	}
@@ -362,6 +450,13 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 		CandidateBuildErrors:    candidateBuildErrs,
 	})
 	if !verdict.Safe {
+		if terminalBgOnly {
+			d.store.RecordEvent(ctx, "supervisor", "background_recovery_blocked", run.SessionID, "blocked detached background recovery", verdict.Details, map[string]any{
+				"reason":          verdict.Reason,
+				"blockingIntents": verdict.BlockingIntents,
+			})
+			return
+		}
 		if _, _, tErr := d.store.TransitionNeedsAttention(ctx, run.SessionID, verdict.Reason, verdict.Details); tErr != nil {
 			d.recordPersistError(ctx, "supervisor", "TransitionNeedsAttention", run.SessionID, tErr, map[string]any{"reason": verdict.Reason})
 		}
@@ -404,10 +499,33 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 		run.PendingPolicyJSON = ""
 	}
 
-	// If this run was only inspected to reconcile a pending policy switch while
-	// idle/terminal (or while backoff is not yet due), stop here without mutating
-	// its lifecycle state.
+	// If this run is already terminal/idle, only take over detached background
+	// tasks (without mutating the settled root run or event_queue).
 	if !isSupervisedRunLive(run.State) {
+		if hasLiveTasks && !hasLiveRoot && stateErr == nil {
+			sess, openErr := d.factory.OpenSession(ctx, SessionOpenParams{
+				SessionID:           run.SessionID,
+				SessionDB:           run.SessionDB,
+				JournalDir:          run.JournalDir,
+				CWD:                 run.CWD,
+				Source:              run.Source,
+				ExecMode:            run.ActiveExecMode,
+				Model:               run.Model,
+				Policy:              activePol,
+				Owner:               owner,
+				AcknowledgedIntents: run.AcknowledgedIntentSet(),
+				EnableSubagents:     activePol == nil && hasSubagentDocument(raw),
+			})
+			if openErr != nil {
+				d.store.RecordEvent(ctx, "supervisor", "open_error", run.SessionID, "OpenSession for detached background recovery failed", openErr.Error(), nil)
+				return
+			}
+			owner = nil // consumed by sess
+			d.store.RecordEvent(ctx, "supervisor", "resume_background", run.SessionID, "resuming detached durable background tasks", "", map[string]any{"liveTasks": len(raw.LiveTasks)})
+			backgroundOwnsSession = true
+			d.handoffBackgroundSession(ctx, run.SessionID, checkedKey, sess)
+			return
+		}
 		closeOwner()
 		return
 	}
@@ -450,17 +568,7 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 		if backgroundOnly {
 			d.classifySettledRun(ctx, run, raw)
 			backgroundOwnsSession = true
-			d.wg.Add(1)
-			go func() {
-				defer d.wg.Done()
-				defer d.releaseBackgroundWorker(run.SessionID)
-				if err := sess.WaitForBackgroundIdle(ctx); err != nil && ctx.Err() == nil {
-					d.recordPersistError(ctx, "supervisor", "WaitForBackgroundIdle", run.SessionID, err, nil)
-				}
-				if err := sess.Close(); err != nil {
-					d.recordPersistError(ctx, "supervisor", "CloseSession", run.SessionID, err, nil)
-				}
-			}()
+			d.handoffBackgroundSession(ctx, run.SessionID, "", sess)
 			return
 		}
 		resumeErr := sess.Resume(ctx)

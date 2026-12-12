@@ -367,6 +367,90 @@ func TestSupervisorSettlesRootWhileBackgroundRecovers(t *testing.T) {
 	}
 }
 
+func TestSupervisorRestartRecoversDetachedBackgroundAfterRootSettled(t *testing.T) {
+	cases := []struct {
+		want string
+		work string
+	}{
+		{want: RunStateFailed, work: "child"},
+		{want: RunStateCanceled, work: "compaction"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.want+"/"+tc.work, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			d1, ev, run := newTurnReconcileFixture(t)
+			seed, config := seedRootForBackgroundRecovery(t, ctx, ev, tc.want)
+			id := seedSleepingBackground(t, ctx, seed, tc.work)
+			run.Model, run.ActiveExecMode = config.Model, "host"
+			f1 := &recoveryTestFactory{config: config}
+			d1.factory, d1.registry = f1, newSessionRegistry(d1, f1)
+			d1.loopCtx, d1.loopCancel = context.WithCancel(ctx)
+			if err := d1.store.UpsertSupervisedRun(ctx, run); err != nil {
+				t.Fatal(err)
+			}
+
+			// First daemon settles root and starts background recovery, then stops
+			// BEFORE the detached background task completes.
+			d1.ReconcileSupervisedRuns(ctx)
+			d1.reconcileRunningEvent(ctx, ev)
+			d1.loopCancel()
+			d1.wg.Wait()
+
+			// Second daemon restarts with the same daemon.db where supervised_runs is
+			// already terminal and has no pending policy switch.
+			f2 := &recoveryTestFactory{config: config}
+			d2 := &Daemon{
+				store:          d1.store,
+				factory:        f2,
+				activeWorkers:  make(map[string]bool),
+				activeQueueEvs: make(map[string]bool),
+			}
+			d2.registry = newSessionRegistry(d2, f2)
+			d2.loopCtx, d2.loopCancel = context.WithCancel(ctx)
+			defer func() {
+				d2.loopCancel()
+				d2.wg.Wait()
+			}()
+
+			d2.ReconcileSupervisedRuns(ctx)
+			if f2.session == nil {
+				t.Fatal("restarted daemon did not recover detached background work for settled root run")
+			}
+			if err := f2.session.Transaction(ctx, func(tx *durable.Tx) error {
+				_, err := tx.Signal(id, "continue", nil)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			d2.wg.Wait()
+
+			got, ok, err := d2.store.GetSupervisedRun(ctx, run.SessionID)
+			if err != nil || !ok || got.State != tc.want {
+				t.Fatalf("run after restart recovery = %+v, ok=%t, err=%v, want %s", got, ok, err, tc.want)
+			}
+			event, ok, err := d2.store.GetQueueEvent(ctx, ev.ID)
+			if err != nil || !ok || event.Status != tc.want {
+				t.Fatalf("event after restart recovery = %+v, ok=%t, err=%v, want %s", event, ok, err, tc.want)
+			}
+			owner, err := durable.AcquireOwnership(run.SessionDB)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, err := owner.InspectRaw(ctx)
+			if err := errors.Join(err, owner.Close()); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.ContainsFunc(raw.Tasks, func(task durable.Task) bool {
+				return task.ID == id && task.Status == durable.Completed
+			}) {
+				t.Fatalf("background task %d did not complete after restart: %+v", id, raw.Tasks)
+			}
+		})
+	}
+}
+
 func seedRootForBackgroundRecovery(t *testing.T, ctx context.Context, ev QueueEvent, want string) (*durablesession.Session, sdk.Config) {
 	t.Helper()
 	entered := make(chan struct{})

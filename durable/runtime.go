@@ -127,6 +127,8 @@ CREATE TABLE submissions (
 	admitted_seq INTEGER NOT NULL DEFAULT 0,
 	CHECK (kind <> 'write' OR (is_primary = 0 AND generation_id = 0)),
 	CHECK (kind <> 'continue' OR is_primary = 1),
+	CHECK (is_primary = 0 OR status IN ('running', 'completed', 'failed', 'canceled')),
+	CHECK (status <> 'queued' OR (is_primary = 0 AND generation_id = 0)),
 	UNIQUE (conversation_id, turn_key)
 );
 CREATE UNIQUE INDEX submission_primary_generation ON submissions (generation_id)

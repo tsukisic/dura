@@ -37,6 +37,34 @@ type SubmissionSnapshot struct {
 	Document   func(DocumentDefinition) (Document, error)
 }
 
+// HasLiveTasks reports whether any non-terminal task remains in a durable
+// session database using a read-only WAL transaction without acquiring the
+// exclusive ownership lock.
+func HasLiveTasks(ctx context.Context, path string) (hasLive bool, err error) {
+	db, tx, err := openReadOnly(ctx, path)
+	if err != nil {
+		return false, err
+	}
+	defer func() {
+		if rollbackErr := tx.Rollback(); !errors.Is(rollbackErr, sql.ErrTxDone) {
+			err = errors.Join(err, rollbackErr)
+		}
+		err = errors.Join(err, db.Close())
+	}()
+	version, err := readSchemaVersion(ctx, tx)
+	if err != nil {
+		return false, err
+	}
+	if version == 0 {
+		return false, nil
+	}
+	err = tx.QueryRowContext(ctx,
+		`SELECT EXISTS (SELECT 1 FROM tasks WHERE status NOT IN (?, ?, ?, ?))`,
+		Completed, Failed, Canceled, Orphaned,
+	).Scan(&hasLive)
+	return hasLive, err
+}
+
 // ReadSubmissionSnapshot reads a turn key and its answer in one read-only
 // transaction without acquiring the runtime ownership lock.
 func ReadSubmissionSnapshot(ctx context.Context, path, convID, turnKey string, read func(SubmissionSnapshot) error) (err error) {

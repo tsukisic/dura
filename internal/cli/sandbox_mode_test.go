@@ -374,3 +374,93 @@ func TestSwitchExecModeTurnAdmissionMutexActiveParkedCandidateFailAndIdle(t *tes
 		t.Fatalf("active candidate3 should stay open: closed=%d", candidate3.closed.Load())
 	}
 }
+
+func TestCLISymlinkSessionProtectsCanonicalSidecars(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	cwd := t.TempDir()
+	canonCWD, err := filepath.EvalSymlinks(cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	realDB := filepath.Join(canonCWD, "real.sqlite")
+	if err := os.WriteFile(realDB, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	aliasDB := filepath.Join(canonCWD, "alias.sqlite")
+	if err := os.Symlink(realDB, aliasDB); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := t.Context()
+	prov := blockingTestProvider{
+		fn: func(_ context.Context, _ agent.Request) (agent.Reply, error) {
+			return agent.Reply{StopReason: "stop"}, nil
+		},
+	}
+	reg, err := provider.LoadRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	routes := newModelRoutes(reg)
+
+	ws, err := workspace.Open(ctx, aliasDB, "durable", sdk.Config{
+		CWD: canonCWD, Provider: prov, Model: "mock/model",
+	})
+	if err != nil {
+		t.Fatalf("workspace.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := ws.Close(); err != nil {
+			t.Errorf("close workspace: %v", err)
+		}
+	})
+
+	commands := &commandSet{session: ws, routes: routes, dir: canonCWD, launchCWD: canonCWD}
+	host := &toolHost{
+		cwd:      canonCWD,
+		home:     home,
+		options:  options{offline: true, sandboxMode: string(policy.SandboxWorkspaceWrite)},
+		stderr:   io.Discard,
+		target:   ws,
+		commands: commands,
+		sandboxRunnerFactory: func(_ policy.EffectivePolicy, _ codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
+			return &cliTestRunner{kind: "os-test"}, nil
+		},
+	}
+	t.Cleanup(func() { host.close() })
+	commands.host = host
+
+	res := &resources.Resources{CWD: canonCWD, Settings: map[string]json.RawMessage{}}
+	if err := host.installExecution(ctx, res, routes, trustAllowed, "", nil); err != nil {
+		t.Fatalf("installExecution: %v", err)
+	}
+
+	assertSidecarsProtected := func(stage string) {
+		t.Helper()
+		backend := host.runtime.sandboxBackend
+		if backend == nil {
+			t.Fatalf("%s: expected active RestrictedHostBackend", stage)
+		}
+		for _, rel := range []string{
+			"alias.sqlite", "alias.sqlite-wal", "alias.sqlite-shm", "alias.sqlite.dura-owner.lock",
+			"real.sqlite", "real.sqlite-wal", "real.sqlite-shm", "real.sqlite.dura-owner.lock",
+		} {
+			if err := backend.WriteFile(ctx, rel, []byte("tamper")); err == nil {
+				t.Fatalf("%s: expected WriteFile(%q) to be blocked", stage, rel)
+			}
+		}
+		if err := backend.WriteFile(ctx, "ok.txt", []byte("ok")); err != nil {
+			t.Fatalf("%s: expected normal workspace write to succeed: %v", stage, err)
+		}
+	}
+
+	assertSidecarsProtected("initial")
+	if _, err := host.switchPolicyMode(ctx, string(policy.SandboxReadOnly)); err != nil {
+		t.Fatalf("switch to read-only: %v", err)
+	}
+	if _, err := host.switchPolicyMode(ctx, string(policy.SandboxWorkspaceWrite)); err != nil {
+		t.Fatalf("switch back to workspace-write: %v", err)
+	}
+	assertSidecarsProtected("after-mode-switch")
+}

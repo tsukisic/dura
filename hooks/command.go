@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/durablesession"
 	"github.com/tsukisic/dura/trace"
 )
@@ -317,8 +318,7 @@ func (a *CommandAdapter) TurnEnd(ctx context.Context, ev durablesession.TurnEndE
 	payload["generation_id"] = ev.GenerationID
 	payload["status"] = ev.Status
 	payload["error"] = ev.Error
-	_ = a.runFacetLoop(ctx, facetTurnEnd, ev.CWD, ev.TraceID, ev.AgentID, "", nil, func() map[string]any { return payload }, nil)
-	return nil
+	return a.runFacetLoop(ctx, facetTurnEnd, ev.CWD, ev.TraceID, "", "", nil, func() map[string]any { return payload }, nil)
 }
 
 func (a *CommandAdapter) SubagentStop(ctx context.Context, ev durablesession.SubagentStopEvent) error {
@@ -329,8 +329,7 @@ func (a *CommandAdapter) SubagentStop(ctx context.Context, ev durablesession.Sub
 	payload["status"] = ev.Status
 	payload["summary"] = ev.Summary
 	payload["error"] = ev.Error
-	_ = a.runFacetLoop(ctx, facetSubagentStop, ev.CWD, ev.TraceID, "", "", nil, func() map[string]any { return payload }, nil)
-	return nil
+	return a.runFacetLoop(ctx, facetSubagentStop, ev.CWD, ev.TraceID, "", "", nil, func() map[string]any { return payload }, nil)
 }
 
 func (a *CommandAdapter) resolveCWD(eventCWD string) string {
@@ -340,7 +339,7 @@ func (a *CommandAdapter) resolveCWD(eventCWD string) string {
 	return a.cwd
 }
 
-func (a *CommandAdapter) recordDegraded(phase, traceID, toolName, toolCallID string, policy durablesession.FailPolicy, durMS int64, exitCode *int, errKind string) {
+func (a *CommandAdapter) recordDegraded(ctx context.Context, phase, traceID, toolName, toolCallID string, policy durablesession.FailPolicy, durMS int64, exitCode *int, errKind string) {
 	if a.trace == nil {
 		return
 	}
@@ -348,6 +347,7 @@ func (a *CommandAdapter) recordDegraded(phase, traceID, toolName, toolCallID str
 		Kind:        string(durablesession.HookTraceDegraded),
 		Phase:       phase,
 		TraceID:     traceID,
+		AgentID:     agent.IdentityFromContext(ctx).AgentID,
 		ToolName:    toolName,
 		ToolCallID:  toolCallID,
 		Disposition: string(policy),
@@ -414,7 +414,7 @@ func (a *CommandAdapter) execCommand(
 			}
 		}
 		if ctx.Err() == nil {
-			a.recordDegraded(phase, traceID, toolName, toolCallID, hook.EffectiveFailPolicy(), dur, exitCode, errKind)
+			a.recordDegraded(ctx, phase, traceID, toolName, toolCallID, hook.EffectiveFailPolicy(), dur, exitCode, errKind)
 		}
 		return normalizedOutput{}, runErr
 	}
@@ -425,7 +425,7 @@ func (a *CommandAdapter) execCommand(
 	}
 	var env commandOutputEnvelope
 	if err := json.Unmarshal(rawOut, &env); err != nil {
-		a.recordDegraded(phase, traceID, toolName, toolCallID, hook.EffectiveFailPolicy(), dur, nil, "invalid_json")
+		a.recordDegraded(ctx, phase, traceID, toolName, toolCallID, hook.EffectiveFailPolicy(), dur, nil, "invalid_json")
 		return normalizedOutput{}, fmt.Errorf("hook %q returned invalid JSON: %w", hookLabel(hook), err)
 	}
 	return normalizeCommandOutput(env), nil

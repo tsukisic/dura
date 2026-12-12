@@ -118,6 +118,12 @@ type Daemon struct {
 	// once and later ticks keep skipping them until their deadline.
 	gateReevaluated sync.Map
 
+	// terminalBgChecked caches terminal supervised runs (keyed by sessionID +
+	// updatedAt) already verified to have no live background tasks in SQLite,
+	// preventing periodic full-table SQLite opens while allowing startup
+	// recovery of detached background tasks after daemon restarts.
+	terminalBgChecked sync.Map
+
 	closeOnce sync.Once
 	closeErr  error
 }

@@ -487,6 +487,25 @@ func TestRetryAndQueueAllUseNativeSubmissionsAfterReopen(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	fullSnap, err := InspectSnapshot(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recentSnap, err := InspectRecentConversationSnapshot(ctx, path, durable.RootConversationID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var latestKey string
+	if err := s.Transaction(ctx, func(tx *durable.Tx) error {
+		sub, err := tx.LatestSubmission(durable.RootConversationID)
+		latestKey = sub.TurnKey
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if fullSnap.LatestTurnKey != latestKey || recentSnap.LatestTurnKey != latestKey || fullSnap.LatestTurnKey == "later" {
+		t.Fatalf("LatestTurnKey mismatch: full=%q recent=%q latest=%q", fullSnap.LatestTurnKey, recentSnap.LatestTurnKey, latestKey)
+	}
 }
 
 func TestKeyedParkedAbortReplaysCommittedCancellation(t *testing.T) {
@@ -648,4 +667,128 @@ func TestSubmissionSummaryRejectsDanglingAnswer(t *testing.T) {
 	check(summaryErr)
 	_, _, _, err = ReadTurn(ctx, path, sub.ConversationID, sub.TurnKey)
 	check(err)
+}
+
+func TestRetryFailedTurnRejectsStaleContext(t *testing.T) {
+	cases := []string{"switched_branch", "compacted_anchor", "later_user_turn"}
+	for _, tc := range cases {
+		t.Run(tc, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			path := filepath.Join(t.TempDir(), tc+".sqlite")
+			var failPromptA bool
+			prov := terminalRecoveryProvider(func(_ context.Context, req agent.Request) (agent.Reply, error) {
+				if failPromptA {
+					return agent.Reply{}, errors.New("boom")
+				}
+				return agent.Reply{
+					StopReason: "end_turn",
+					Content:    []agent.Block{{Type: "text", Text: "ok"}},
+				}, nil
+			})
+			controls := sdk.NewControls(false)
+			controls.SetAutoRetry(false)
+			s, err := Open(ctx, path, sdk.Config{Model: "test", Provider: prov, Controls: controls})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := s.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+
+			if err := s.Prompt(ctx, "seed"); err != nil {
+				t.Fatal(err)
+			}
+			seedHead := s.Head()
+			failPromptA = true
+			out, err := s.PromptWithKey(ctx, "turn-a", "prompt-a")
+			failPromptA = false
+			if err == nil && out.Status != "failed" {
+				t.Fatalf("expected turn-a to fail, got outcome=%+v err=%v", out, err)
+			}
+
+			switch tc {
+			case "switched_branch":
+				if _, err := s.NavigateTree(ctx, seedHead, transcript.TreeOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.Prompt(ctx, "other-branch"); err != nil {
+					t.Fatal(err)
+				}
+			case "compacted_anchor":
+				if err := s.Prompt(ctx, "keep-tail"); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.Transaction(ctx, func(tx *durable.Tx) error {
+					state, err := readState(tx)
+					if err != nil {
+						return err
+					}
+					entries, _, err := readConversationTranscriptTx(tx, durable.RootConversationID)
+					if err != nil {
+						return err
+					}
+					var keepID string
+					for _, e := range entries {
+						if e.Message != nil && e.Message.Role == "user" && len(e.Message.Content) > 0 && e.Message.Content[0].Text == "keep-tail" {
+							keepID = e.ID
+						}
+					}
+					entry := transcript.Entry{
+						Type:       transcript.EntryCompaction,
+						ParentID:   state.head(),
+						Compaction: &transcript.Compaction{Summary: "summary", FirstKeptID: keepID},
+					}
+					if err := appendEntryConv(tx, durable.RootConversationID, &state, &entry); err != nil {
+						return err
+					}
+					return putStateConv(tx, durable.RootConversationID, state)
+				}); err != nil {
+					t.Fatal(err)
+				}
+			case "later_user_turn":
+				if _, err := s.PromptWithKey(ctx, "turn-b", "prompt-b"); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if err := s.RetryFailedTurn(ctx, "turn-a", "retry-fresh"); !errors.Is(err, durable.ErrConflict) {
+				t.Fatalf("RetryFailedTurn(%s) = %v, want ErrConflict", tc, err)
+			}
+		})
+	}
+}
+
+func TestCorruptInboxDocumentFailsValidation(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx := t.Context()
+	for name, raw := range map[string]string{
+		"non_positive_id": `{"inbox":[{"submissionId":0,"mode":"steer","input":{"role":"user","content":[{"type":"text","text":"x"}]}}]}`,
+		"missing_input":   `{"inbox":[{"submissionId":7,"mode":"followUp"}]}`,
+		"unknown_mode":    `{"inbox":[{"submissionId":9,"mode":"bogus"}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), name+".sqlite")
+			rt, err := durable.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := rt.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			if err := rt.Transaction(ctx, func(tx *durable.Tx) error {
+				return tx.PutConversationDocument(durable.RootConversationID, stateDocument, json.RawMessage(raw))
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := InspectSnapshot(ctx, path); err == nil {
+				t.Fatalf("expected corrupt inbox %s to fail validation", name)
+			}
+		})
+	}
 }

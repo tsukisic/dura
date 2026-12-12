@@ -52,7 +52,7 @@ type CommandResult struct {
 }
 
 // Backend abstracts confined workspace file and command execution so host-confined
-// and containerized sandboxes share the same tool surface and path-escape guards.
+// and OS-sandboxed runners share the same tool surface and path-escape guards.
 type Backend interface {
 	Root() string
 	ReadOnly() bool

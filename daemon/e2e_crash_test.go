@@ -700,6 +700,9 @@ func (s *thinManagedSession) Resume(ctx context.Context) error { return s.ds.Res
 func (s *thinManagedSession) WaitForBackgroundIdle(ctx context.Context) error {
 	return s.ds.WaitForBackgroundIdle(ctx)
 }
+func (s *thinManagedSession) HasBackgroundWork(ctx context.Context) (bool, error) {
+	return s.ds.HasBackgroundWork(ctx)
+}
 func (s *thinManagedSession) Tasks(ctx context.Context) (sdk.TaskList, error) {
 	return s.ds.Tasks(ctx)
 }

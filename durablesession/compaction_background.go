@@ -34,6 +34,17 @@ func (s *Session) WaitForBackgroundIdle(ctx context.Context) error {
 	}
 }
 
+// HasBackgroundWork reports whether any background tasks remain live in SQLite.
+func (s *Session) HasBackgroundWork(ctx context.Context) (bool, error) {
+	var has bool
+	err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
+		var err error
+		has, err = tx.HasBackgroundWork(generationKind)
+		return err
+	})
+	return has, err
+}
+
 func (s *Session) startBackgroundScheduler(ctx context.Context) error {
 	var start bool
 	if err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {

@@ -397,9 +397,16 @@ func (d *Daemon) executeQueueEvent(ctx context.Context, ev QueueEvent) {
 		Content: []agent.Block{{Type: "text", Text: ev.Prompt}},
 	}
 	promptErr := sess.PromptMessageWithKey(ctx, ev.ID, msg)
-	if err := sess.Close(); err != nil {
-		d.recordPersistError(context.WithoutCancel(ctx), "scheduler", "CloseSession", ev.SessionID, err, nil)
+	closeSess := func() {
+		if sess == nil {
+			return
+		}
+		if err := sess.Close(); err != nil {
+			d.recordPersistError(context.WithoutCancel(ctx), "scheduler", "CloseSession", ev.SessionID, err, nil)
+		}
+		sess = nil
 	}
+	defer closeSess()
 	if ctx.Err() != nil {
 		return
 	}
@@ -409,6 +416,14 @@ func (d *Daemon) executeQueueEvent(ctx context.Context, ev QueueEvent) {
 			d.store.RecordEvent(ctx, "scheduler", "test_hook_abort", ev.SessionID, "aborted after PromptMessageWithKey before queue update", hookErr.Error(), nil)
 			return
 		}
+	}
+
+	hasBg, bgErr := sess.HasBackgroundWork(ctx)
+	if bgErr != nil && ctx.Err() == nil {
+		d.recordPersistError(ctx, "scheduler", "HasBackgroundWork", ev.SessionID, bgErr, map[string]any{"eventId": ev.ID})
+	}
+	if !hasBg {
+		closeSess()
 	}
 
 	d.handleTurnResult(ctx, ev.SessionID, ev.ID, promptErr)
@@ -427,6 +442,11 @@ func (d *Daemon) executeQueueEvent(ctx context.Context, ev QueueEvent) {
 		}
 		if _, sErr := d.store.SettleQueueEvent(ctx, ev.ID, updatedRun.State, summary, updatedRun.LastError); sErr != nil {
 			d.recordPersistError(ctx, "scheduler", "SettleQueueEvent", ev.SessionID, sErr, map[string]any{"eventId": ev.ID, "status": updatedRun.State})
+		}
+		if hasBg && sess != nil && d.claimBackgroundWorker(ev.SessionID) {
+			handed := sess
+			sess = nil
+			d.handoffBackgroundSession(ctx, ev.SessionID, terminalBgCheckKey(updatedRun), handed)
 		}
 	}
 }

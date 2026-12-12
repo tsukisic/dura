@@ -38,6 +38,48 @@ func (s SubmissionStatus) Terminal() bool {
 	}
 }
 
+// TurnTerminal reports whether the status is a valid terminal outcome for a
+// generation-backed turn settlement.
+func (s SubmissionStatus) TurnTerminal() bool {
+	switch s {
+	case SubmissionCompleted, SubmissionFailed, SubmissionCanceled:
+		return true
+	default:
+		return false
+	}
+}
+
+func validateSubmission(sub TurnSubmission) error {
+	switch sub.Kind {
+	case SubmissionKindInput, SubmissionKindContinue, SubmissionKindWrite:
+	default:
+		return fmt.Errorf("%w: invalid submission kind %q", ErrConflict, sub.Kind)
+	}
+	switch sub.Status {
+	case SubmissionQueued, SubmissionRunning, SubmissionCompleted, SubmissionFailed,
+		SubmissionCanceled, SubmissionStale, SubmissionWithdrawn:
+	default:
+		return fmt.Errorf("%w: invalid submission status %q", ErrConflict, sub.Status)
+	}
+	if sub.Kind == SubmissionKindWrite && (sub.IsPrimary || sub.GenerationID != 0) {
+		return fmt.Errorf("%w: write submission %s/%s cannot be primary or attach to a generation",
+			ErrConflict, sub.ConversationID, sub.TurnKey)
+	}
+	if sub.Kind == SubmissionKindContinue && !sub.IsPrimary {
+		return fmt.Errorf("%w: continue submission %s/%s must be primary",
+			ErrConflict, sub.ConversationID, sub.TurnKey)
+	}
+	if sub.IsPrimary && sub.Status != SubmissionRunning && !sub.Status.TurnTerminal() {
+		return fmt.Errorf("%w: primary submission %s/%s cannot have status %q",
+			ErrConflict, sub.ConversationID, sub.TurnKey, sub.Status)
+	}
+	if sub.Status == SubmissionQueued && (sub.IsPrimary || sub.GenerationID != 0) {
+		return fmt.Errorf("%w: queued submission %s/%s must be non-primary and unattached",
+			ErrConflict, sub.ConversationID, sub.TurnKey)
+	}
+	return nil
+}
+
 // TurnSubmission is one item keyed inside a conversation. A generation can
 // share its primary turn receipt with additional input items.
 type TurnSubmission struct {
@@ -117,6 +159,9 @@ func (tx *Tx) PutSubmission(sub TurnSubmission) (TurnSubmission, error) {
 	if sub.Status == "" {
 		sub.Status = SubmissionRunning
 	}
+	if err := validateSubmission(sub); err != nil {
+		return TurnSubmission{}, err
+	}
 	if sub.GenerationID != 0 {
 		var taskConv string
 		err := tx.row("SELECT conversation_id FROM tasks WHERE id = ?", sub.GenerationID).Scan(&taskConv)
@@ -164,6 +209,8 @@ func (tx *Tx) PutSubmission(sub TurnSubmission) (TurnSubmission, error) {
 			))
 			AND (submissions.generation_id = 0 OR submissions.generation_id = excluded.generation_id)
 			AND (submissions.status = 'queued' OR excluded.status <> 'queued')
+			AND (submissions.input_hash = '' OR submissions.input_hash = excluded.input_hash)
+			AND (submissions.user_entry_id = '' OR submissions.user_entry_id = excluded.user_entry_id)
 			AND (submissions.placed_entry_id = '' OR submissions.placed_entry_id = excluded.placed_entry_id)
 			AND (submissions.source_entry_id = '' OR submissions.source_entry_id = excluded.source_entry_id)
 			AND submissions.routed <= excluded.routed`,
@@ -346,8 +393,8 @@ func (tx *Tx) SettleGenerationSubmissions(genID TaskID, status SubmissionStatus,
 	if genID == 0 {
 		return TurnSubmission{}, false, errors.New("durable: a submission settlement requires a generation id")
 	}
-	if !status.Terminal() {
-		return TurnSubmission{}, false, errors.New("durable: a submission settlement requires a terminal status")
+	if !status.TurnTerminal() {
+		return TurnSubmission{}, false, fmt.Errorf("durable: a generation settlement requires completed, failed, or canceled status, got %q", status)
 	}
 	sub, err := tx.SubmissionByGeneration(genID)
 	if err != nil && !errors.Is(err, ErrNotFound) {

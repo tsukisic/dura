@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/durablesession"
 	"github.com/tsukisic/dura/trace"
 )
@@ -233,5 +234,43 @@ func TestPreToolUseMatchesDeferredInnerTargetName(t *testing.T) {
 	})
 	if err != nil || allowRes.Decision != durablesession.PreToolAllow {
 		t.Fatalf("expected allow for srv__read, got res=%+v err=%v", allowRes, err)
+	}
+}
+
+func TestTurnEndDegradedTraceSeparatesAgentIDFromToolName(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	dir := t.TempDir()
+	tracePath := filepath.Join(dir, "trace.jsonl")
+	rec, err := trace.OpenRecorder(tracePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := rec.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	adapter, err := NewCommandAdapter(Config{
+		TurnEnd: []CommandHookConfig{{
+			Name:    "fail-turn-end",
+			Command: "sh",
+			Args:    []string{"-c", "exit 7"},
+		}},
+	}, WithCWD(dir), WithTrace(rec))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := agent.WithIdentity(t.Context(), agent.RequestIdentity{AgentID: "child-1", TraceID: "tr-1"})
+	if err := adapter.TurnEnd(ctx, durablesession.TurnEndEvent{
+		SessionID: "s1", EventID: "e1", AgentID: "child-1", TraceID: "tr-1", CWD: dir, Status: "completed",
+	}); err != nil {
+		t.Fatalf("TurnEnd error: %v", err)
+	}
+	events, err := trace.ReadFile(tracePath, trace.Filter{Kind: string(durablesession.HookTraceDegraded)})
+	if err != nil || len(events) != 1 {
+		t.Fatalf("degraded events = %+v, err=%v", events, err)
+	}
+	if events[0].ToolName != "" || events[0].AgentID != "child-1" {
+		t.Fatalf("want ToolName=\"\" AgentID=\"child-1\", got %+v", events[0])
 	}
 }
