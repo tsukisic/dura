@@ -224,7 +224,7 @@ func TestACPSlashCommandsAdvertiseAndModePolicyHotSwitch(t *testing.T) {
 	}
 	sessionID := newResp["result"].(map[string]any)["sessionId"].(string)
 
-	// Right after session/new response, server must push available_commands_update with all 7 commands.
+	// Right after session/new response, server must push available_commands_update with all 8 commands.
 	cmdNotif := c.readNextNotification()
 	upd := cmdNotif["params"].(map[string]any)["update"].(map[string]any)
 	if upd["sessionUpdate"] != "available_commands_update" {

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/tsukisic/dura/agent"
 )
@@ -146,12 +147,17 @@ func writeTool(ctx context.Context, cwd string, raw json.RawMessage, _ func(stri
 		return nil, err
 	}
 	target := resolvePath(cwd, path)
+	var pre filePreImage
 	err = mutateFile(ctx, target, func() error {
 		if err := os.MkdirAll(filepath.Dir(target), 0o777); err != nil {
 			return err
 		}
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		var preErr error
+		if pre, preErr = readPreImage(target); preErr != nil {
+			return preErr
 		}
 		if err := os.WriteFile(target, []byte(content), 0o666); err != nil {
 			return err
@@ -161,10 +167,44 @@ func writeTool(ctx context.Context, cwd string, raw json.RawMessage, _ func(stri
 	if err != nil {
 		return nil, err
 	}
-	return writeSuccessResult(path, content), nil
+	return writeSuccessResult(path, content, pre), nil
 }
 
-func writeSuccessResult(path, content string) []agent.Block {
+// filePreImage is the pre-write state of a write target. Content stays nil when
+// the target exists but is too large or not valid UTF-8 to embed in a preview.
+type filePreImage struct {
+	exists  bool
+	content *string
+}
+
+// readPreImage captures the current regular file at target for preview purposes.
+func readPreImage(target string) (filePreImage, error) {
+	info, err := os.Stat(target)
+	if errors.Is(err, os.ErrNotExist) {
+		return filePreImage{}, nil
+	}
+	if err != nil {
+		return filePreImage{}, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxPreviewDiffBytes {
+		return filePreImage{exists: true}, nil
+	}
+	raw, err := os.ReadFile(target)
+	if err != nil {
+		return filePreImage{}, err
+	}
+	return newPreImage(raw), nil
+}
+
+func newPreImage(raw []byte) filePreImage {
+	if len(raw) > maxPreviewDiffBytes || !utf8.Valid(raw) {
+		return filePreImage{exists: true}
+	}
+	content := strings.TrimPrefix(string(raw), "\ufeff")
+	return filePreImage{exists: true, content: &content}
+}
+
+func writeSuccessResult(path, content string, pre filePreImage) []agent.Block {
 	output := &headOutput{maxLines: maxLines}
 	for line := range strings.SplitSeq(strings.TrimSuffix(content, "\n"), "\n") {
 		output.add(line, len(line))
@@ -176,7 +216,15 @@ func writeSuccessResult(path, content string) []agent.Block {
 	if output.limitedBy != "" {
 		notice = fmt.Sprintf("[Showing first %d lines of the written file]", output.lineCount)
 	}
-	return previewResult("Successfully wrote to "+path, ToolPreview{
-		Name: "write", Path: path, Content: output.text.String(), Notice: notice,
-	})
+	preview := ToolPreview{Name: "write", Path: path, Content: output.text.String(), Notice: notice}
+	switch {
+	case !pre.exists:
+		// A new file has no pre-image; an empty NewText marks it explicitly.
+		if len(content) <= maxPreviewDiffBytes && utf8.ValidString(content) {
+			preview.NewText = &content
+		}
+	case pre.content != nil && previewTextFits(*pre.content, content):
+		preview.OldText, preview.NewText = pre.content, &content
+	}
+	return previewResult("Successfully wrote to "+path, preview)
 }

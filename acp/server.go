@@ -8,11 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"strings"
 	"sync"
 
 	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/codingtools"
 	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/transcript"
 )
 
 // ErrSessionNotFound indicates an unknown session ID.
@@ -33,12 +36,23 @@ type OpenSessionRequest struct {
 	MCPServers            []MCPServerConfig
 }
 
+// ForkSessionRequest carries inputs from ACP session/fork: the source session
+// to branch from plus the host configuration of the new session.
+type ForkSessionRequest struct {
+	SessionID             string
+	CWD                   string
+	AdditionalDirectories []string
+	MCPServers            []MCPServerConfig
+}
+
 // SessionSnapshot captures the session's current model, mode, and config metadata.
 type SessionSnapshot struct {
 	Modes         *SessionModeState
 	Models        *SessionModelState
 	ConfigOptions []SessionConfigOption
 	ContextWindow int64
+	// SessionCostUSD is the cumulative known cost; nil means unknown.
+	SessionCostUSD *float64
 }
 
 // SessionHandle represents one open agent session managed by the ACP server.
@@ -98,6 +112,12 @@ type PreMutationSessionController interface {
 // backends to enforce single-driver session/cancel arbitration.
 type CancelSessionController interface {
 	CancelSessionForConn(ctx context.Context, sessionID string) error
+}
+
+// ForkSessionController is optionally implemented by backends that can branch
+// a saved or open session into a brand new session.
+type ForkSessionController interface {
+	ForkSession(ctx context.Context, req ForkSessionRequest) (SessionHandle, error)
 }
 
 type managedSession struct {
@@ -280,6 +300,10 @@ func (s *Server) maybeAdvertiseCommands(method string, params json.RawMessage, r
 		if r, ok := result.(NewSessionResult); ok {
 			sessionID = r.SessionID
 		}
+	case "session/fork":
+		if r, ok := result.(ForkSessionResult); ok {
+			sessionID = r.SessionID
+		}
 	case "session/load", "session/resume":
 		var p SessionIDParams
 		if err := json.Unmarshal(params, &p); err == nil {
@@ -337,6 +361,8 @@ func (s *Server) dispatchRequest(ctx context.Context, method string, params json
 		return map[string]any{}, nil
 	case "session/new":
 		return s.handleNewSession(ctx, params)
+	case "session/fork":
+		return s.handleForkSession(ctx, params)
 	case "session/load":
 		return s.handleLoadSession(ctx, params)
 	case "session/resume":
@@ -381,6 +407,10 @@ func (s *Server) handleInitialize(params json.RawMessage) (InitializeResult, *RP
 	if info.Version == "" {
 		info.Version = "devel"
 	}
+	var forkCapability *struct{}
+	if _, ok := s.backend.(ForkSessionController); ok {
+		forkCapability = &struct{}{}
+	}
 	return InitializeResult{
 		ProtocolVersion: ProtocolVersion,
 		AgentInfo:       &info,
@@ -401,6 +431,7 @@ func (s *Server) handleInitialize(params json.RawMessage) (InitializeResult, *RP
 				Resume: &struct{}{},
 				Close:  &struct{}{},
 				Delete: &struct{}{},
+				Fork:   forkCapability,
 			},
 		},
 		AuthMethods: []AuthMethod{},
@@ -422,6 +453,35 @@ func (s *Server) handleNewSession(ctx context.Context, params json.RawMessage) (
 	s.putSession(handle)
 	snap := handle.Snapshot()
 	return NewSessionResult{
+		SessionID:     handle.ID(),
+		Modes:         snap.Modes,
+		Models:        snap.Models,
+		ConfigOptions: snap.ConfigOptions,
+	}, nil
+}
+
+func (s *Server) handleForkSession(ctx context.Context, params json.RawMessage) (ForkSessionResult, *RPCError) {
+	var p ForkSessionParams
+	if err := json.Unmarshal(params, &p); err != nil {
+		return ForkSessionResult{}, &RPCError{Code: ErrCodeInvalidParams, Message: "invalid session/fork params: " + err.Error()}
+	}
+	if strings.TrimSpace(p.SessionID) == "" {
+		return ForkSessionResult{}, &RPCError{Code: ErrCodeInvalidParams, Message: "sessionId is required"}
+	}
+	controller, ok := s.backend.(ForkSessionController)
+	if !ok {
+		return ForkSessionResult{}, &RPCError{Code: ErrCodeMethodNotFound, Message: "session/fork is not supported by this agent"}
+	}
+	handle, err := controller.ForkSession(ctx, ForkSessionRequest(p))
+	if err != nil {
+		if errors.Is(err, ErrSessionNotFound) {
+			return ForkSessionResult{}, &RPCError{Code: ErrCodeResourceNotFound, Message: err.Error()}
+		}
+		return ForkSessionResult{}, &RPCError{Code: ErrCodeInternalError, Message: err.Error()}
+	}
+	s.putSession(handle)
+	snap := handle.Snapshot()
+	return ForkSessionResult{
 		SessionID:     handle.ID(),
 		Modes:         snap.Modes,
 		Models:        snap.Models,
@@ -721,6 +781,13 @@ func (s *Server) handlePrompt(ctx context.Context, params json.RawMessage) (Prom
 	}
 	defer finishTurn()
 
+	// Subscribe before any work so slash commands that drive durable work (such
+	// as /compact) can stream their progress updates to the client.
+	snapshot := ms.handle.Snapshot()
+	streamer := newTurnStreamer(s, p.SessionID, snapshot.ContextWindow, ms.handle.CWD(), snapshot.SessionCostUSD)
+	unsubscribe := ms.handle.Subscribe(streamer.onEvent)
+	defer unsubscribe()
+
 	if slashHandler, ok := ms.handle.(SlashCommandHandler); ok && len(p.Prompt) == 1 && p.Prompt[0].Type == "text" {
 		if trimmed := strings.TrimSpace(p.Prompt[0].Text); strings.HasPrefix(trimmed, "/") {
 			res, handled, cmdErr := slashHandler.ExecuteSlashCommand(turnCtx, trimmed)
@@ -757,10 +824,7 @@ func (s *Server) handlePrompt(ctx context.Context, params json.RawMessage) (Prom
 		}
 	}
 
-	streamer := newTurnStreamer(s, p.SessionID, ms.handle.Snapshot().ContextWindow)
-	unsubscribe := ms.handle.Subscribe(streamer.onEvent)
 	promptErr := ms.handle.Prompt(turnCtx, msg)
-	unsubscribe()
 
 	cancelled := turnCtx.Err() != nil || errors.Is(promptErr, context.Canceled) || streamer.wasAborted()
 	if cancelled {
@@ -844,7 +908,8 @@ func (s *Server) handleResumeTurn(ctx context.Context, params json.RawMessage) (
 	}
 	defer finishTurn()
 
-	streamer := newTurnStreamer(s, p.SessionID, ms.handle.Snapshot().ContextWindow)
+	snapshot := ms.handle.Snapshot()
+	streamer := newTurnStreamer(s, p.SessionID, snapshot.ContextWindow, ms.handle.CWD(), snapshot.SessionCostUSD)
 	unsubscribe := ms.handle.Subscribe(streamer.onEvent)
 	resumeErr := resumer.ResumeTurn(turnCtx)
 	unsubscribe()
@@ -920,6 +985,7 @@ type turnStreamer struct {
 	server        *Server
 	sessionID     string
 	contextWindow int64
+	cwd           string
 
 	mu              sync.Mutex
 	currentMsgID    string
@@ -929,10 +995,17 @@ type turnStreamer struct {
 	lastStopReason  string
 	hasUsage        bool
 	totalUsage      agent.Usage
+	hasCost         bool
+	cumulativeCost  float64
+	// Compaction IDs are tracked per foreground/background scope so a background
+	// summary cannot overwrite the ID of a foreground /compact.
+	foregroundCompactionID string
+	backgroundCompactionID string
 
-	toolInfo   map[string]toolCallMeta
-	toolOutput map[string]string
-	toolOpened map[string]bool
+	toolInfo      map[string]toolCallMeta
+	toolOutput    map[string]string
+	toolOpened    map[string]bool
+	toolLocations map[string][]ToolCallLocation
 }
 
 type toolCallMeta struct {
@@ -942,15 +1015,23 @@ type toolCallMeta struct {
 	rawInput any
 }
 
-func newTurnStreamer(server *Server, sessionID string, contextWindow int64) *turnStreamer {
-	return &turnStreamer{
+func newTurnStreamer(server *Server, sessionID string, contextWindow int64, cwd string, sessionCostUSD *float64) *turnStreamer {
+	s := &turnStreamer{
 		server:        server,
 		sessionID:     sessionID,
 		contextWindow: contextWindow,
+		cwd:           cwd,
 		toolInfo:      make(map[string]toolCallMeta),
 		toolOutput:    make(map[string]string),
 		toolOpened:    make(map[string]bool),
+		toolLocations: make(map[string][]ToolCallLocation),
 	}
+	// A nil session cost means unknown; never report it as zero.
+	if sessionCostUSD != nil {
+		s.hasCost = true
+		s.cumulativeCost = *sessionCostUSD
+	}
+	return s
 }
 
 func (ts *turnStreamer) onEvent(ev agent.Event) {
@@ -1026,6 +1107,44 @@ func (ts *turnStreamer) onEvent(ev agent.Event) {
 			}
 		}
 
+	case agent.EventCompactionStart:
+		id := newCompactionID()
+		ts.setCompactionID(ev.Background, id)
+		_ = ts.server.sendUpdate(ts.sessionID, CompactionUpdateNotification{
+			SessionUpdate: "compaction_update",
+			CompactionID:  id,
+			Status:        "in_progress",
+		}, nil)
+
+	case agent.EventCompactionEnd:
+		id := ts.takeCompactionID(ev.Background)
+		if id == "" {
+			id = newCompactionID()
+		}
+		notification := CompactionUpdateNotification{
+			SessionUpdate: "compaction_update",
+			CompactionID:  id,
+			Status:        "completed",
+			Error:         ev.Error,
+		}
+		switch {
+		case ev.Aborted:
+			notification.Status = "cancelled"
+		case ev.Error != "" && strings.Contains(ev.Error, transcript.ErrNothingToCompact.Error()):
+			// A no-op compaction is not a failure; nothing was compacted.
+			notification.Status = "cancelled"
+		case ev.Error != "":
+			notification.Status = "failed"
+		}
+		if ev.Message != nil {
+			for _, block := range ev.Message.Content {
+				if block.Type == "text" && block.Text != "" {
+					notification.Summary = append(notification.Summary, ContentBlock{Type: "text", Text: block.Text})
+				}
+			}
+		}
+		_ = ts.server.sendUpdate(ts.sessionID, notification, nil)
+
 	case agent.EventToolExecutionStart:
 		id := ev.ToolCallID
 		if id == "" {
@@ -1043,6 +1162,10 @@ func (ts *turnStreamer) onEvent(ev agent.Event) {
 			meta.title = ev.ToolName
 		}
 		ts.toolOpened[id] = true
+		locations := toolCallLocations(ts.cwd, meta.rawInput)
+		if len(locations) > 0 {
+			ts.toolLocations[id] = locations
+		}
 		_ = ts.server.sendUpdate(ts.sessionID, ToolCallUpdateNotification{
 			SessionUpdate: "tool_call",
 			ToolCallID:    id,
@@ -1050,6 +1173,7 @@ func (ts *turnStreamer) onEvent(ev agent.Event) {
 			Name:          meta.name,
 			Kind:          meta.kind,
 			Status:        "in_progress",
+			Locations:     locations,
 			RawInput:      meta.rawInput,
 		}, nil)
 
@@ -1123,6 +1247,26 @@ func (ts *turnStreamer) onEvent(ev agent.Event) {
 				Content: &ContentBlock{Type: "text", Text: outputText},
 			}}
 		}
+		locations := ts.toolLocations[id]
+		var previewPath string
+		if preview, ok := decodeToolPreview(ev); ok {
+			if resolved := resolveToolLocation(ts.cwd, preview.Path, preview.StartLine); len(resolved) > 0 {
+				locations = resolved
+				previewPath = resolved[0].Path
+			} else if absPath := resolveToolPath(ts.cwd, preview.Path); absPath != "" {
+				// Keep the diff anchored even when the preview has no line number.
+				previewPath = absPath
+			}
+			mutating := preview.Name == "edit" || preview.Name == "write"
+			if status == "completed" && mutating && previewPath != "" && preview.NewText != nil {
+				content = append(content, ToolCallContent{
+					Type:    "diff",
+					Path:    previewPath,
+					OldText: preview.OldText,
+					NewText: preview.NewText,
+				})
+			}
+		}
 		var rawOutput any
 		if outputText != "" {
 			rawOutput = map[string]any{"output": outputText, "isError": status == "failed"}
@@ -1132,6 +1276,7 @@ func (ts *turnStreamer) onEvent(ev agent.Event) {
 			ToolCallID:    id,
 			Status:        status,
 			Content:       content,
+			Locations:     locations,
 			RawOutput:     rawOutput,
 		}, nil)
 
@@ -1139,22 +1284,52 @@ func (ts *turnStreamer) onEvent(ev agent.Event) {
 		if ev.StopReason != "" {
 			ts.lastStopReason = ev.StopReason
 		}
+		if ev.CostUSD != nil {
+			ts.hasCost = true
+			ts.cumulativeCost += *ev.CostUSD
+		}
 		if ev.Usage != nil {
 			ts.hasUsage = true
 			ts.totalUsage.Input += maxInt64(0, ev.Usage.Input)
 			ts.totalUsage.Output += maxInt64(0, ev.Usage.Output)
 			ts.totalUsage.CacheRead += maxInt64(0, ev.Usage.CacheRead)
 			ts.totalUsage.CacheWrite += maxInt64(0, ev.Usage.CacheWrite)
-			if ts.contextWindow > 0 {
-				used := maxInt64(0, ev.Usage.Input+ev.Usage.CacheRead+ev.Usage.CacheWrite)
-				_ = ts.server.sendUpdate(ts.sessionID, UsageUpdateNotification{
-					SessionUpdate: "usage_update",
-					Used:          used,
-					Size:          ts.contextWindow,
-				}, nil)
+		}
+		// A usage_update with zeroed used/size would mislead clients into showing
+		// an empty context window, so it is only emitted when both the window and
+		// turn usage are known.
+		if ts.contextWindow > 0 && ev.Usage != nil {
+			used := maxInt64(0, ev.Usage.Input+ev.Usage.CacheRead+ev.Usage.CacheWrite)
+			notification := UsageUpdateNotification{
+				SessionUpdate: "usage_update",
+				Used:          used,
+				Size:          ts.contextWindow,
 			}
+			if ts.hasCost {
+				notification.Cost = &UsageCost{Amount: ts.cumulativeCost, Currency: "USD"}
+			}
+			_ = ts.server.sendUpdate(ts.sessionID, notification, nil)
 		}
 	}
+}
+
+func (ts *turnStreamer) setCompactionID(background bool, id string) {
+	if background {
+		ts.backgroundCompactionID = id
+		return
+	}
+	ts.foregroundCompactionID = id
+}
+
+func (ts *turnStreamer) takeCompactionID(background bool) string {
+	if background {
+		id := ts.backgroundCompactionID
+		ts.backgroundCompactionID = ""
+		return id
+	}
+	id := ts.foregroundCompactionID
+	ts.foregroundCompactionID = ""
+	return id
 }
 
 func (ts *turnStreamer) wasAborted() bool {
@@ -1196,6 +1371,85 @@ func (ts *turnStreamer) usage() *Usage {
 		u.CachedWriteTokens = &v
 	}
 	return u
+}
+
+// decodeToolPreview reads the presentation preview attached to a tool end event.
+func decodeToolPreview(ev agent.Event) (codingtools.ToolPreview, bool) {
+	if len(ev.ToolPreview) == 0 {
+		return codingtools.ToolPreview{}, false
+	}
+	if preview, ok := codingtools.DecodeToolPreview(ev.ToolPreview, ev.ToolName); ok {
+		return preview, true
+	}
+	return codingtools.ToolPreview{}, false
+}
+
+// toolCallLocations extracts a file path and 1-based line from raw tool input.
+func toolCallLocations(cwd string, rawInput any) []ToolCallLocation {
+	args, ok := rawInput.(map[string]any)
+	if !ok {
+		return nil
+	}
+	rawPath := firstStringArg(args, "path", "file_path")
+	if rawPath == "" {
+		return nil
+	}
+	return resolveToolLocation(cwd, rawPath, firstLineArg(args, "offset", "startLine", "start_line", "line"))
+}
+
+func firstStringArg(args map[string]any, keys ...string) string {
+	for _, key := range keys {
+		if value, ok := args[key].(string); ok && strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+func firstLineArg(args map[string]any, keys ...string) int {
+	for _, key := range keys {
+		switch value := args[key].(type) {
+		case float64:
+			if line := int(value); line > 0 {
+				return line
+			}
+		case json.Number:
+			if line, err := value.Int64(); err == nil && line > 0 {
+				return int(line)
+			}
+		}
+	}
+	return 0
+}
+
+// resolveToolLocation turns a tool path into one ACP location relative to cwd.
+func resolveToolLocation(cwd, rawPath string, line int) []ToolCallLocation {
+	path := resolveToolPath(cwd, rawPath)
+	if path == "" {
+		return nil
+	}
+	location := ToolCallLocation{Path: path}
+	if line > 0 {
+		value := line
+		location.Line = &value
+	}
+	return []ToolCallLocation{location}
+}
+
+func resolveToolPath(cwd, rawPath string) string {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		return ""
+	}
+	path := filepath.Clean(trimmed)
+	if !filepath.IsAbs(path) && strings.TrimSpace(cwd) != "" {
+		path = filepath.Join(cwd, path)
+	}
+	return path
+}
+
+func newCompactionID() string {
+	return "cmp_" + strings.TrimPrefix(newShortID(), "msg_")
 }
 
 func buildToolCallMeta(name string, rawArgs json.RawMessage) toolCallMeta {

@@ -563,3 +563,37 @@ func TestOpenRejectsDivergedEntriesAndStateHead(t *testing.T) {
 		t.Fatal("Open succeeded despite entries/stateDocument divergence, want error")
 	}
 }
+
+func TestTurnEndEventCarriesReplyCost(t *testing.T) {
+	ctx := t.Context()
+	cost := 0.125
+	var events []agent.Event
+	config := sdk.Config{
+		Model: "priced",
+		Provider: historyProvider(func(_ context.Context, _ agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
+			reply := historyReply("answer")
+			reply.CostUSD = &cost
+			return reply, nil
+		}),
+	}
+	path := filepath.Join(t.TempDir(), "session.sqlite")
+	s := openHistoryTest(t, path, config)
+	s.Subscribe(func(event agent.Event) {
+		if event.Type == agent.EventTurnEnd {
+			events = append(events, event)
+		}
+	})
+	if err := s.Prompt(ctx, "question"); err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 {
+		t.Fatalf("turn end events = %d, want 1", len(events))
+	}
+	if events[0].CostUSD == nil || *events[0].CostUSD != cost {
+		t.Fatalf("turn end cost = %v, want %g", events[0].CostUSD, cost)
+	}
+	entries := s.Entries()
+	if len(entries) == 0 || len(entries[len(entries)-1].ModelUsage) != 1 || entries[len(entries)-1].ModelUsage[0].CostUSD == nil {
+		t.Fatalf("assistant entry must record the model cost: %+v", entries)
+	}
+}

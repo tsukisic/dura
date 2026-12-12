@@ -89,6 +89,7 @@ type SessionCapabilities struct {
 	Resume *struct{} `json:"resume,omitempty"`
 	Close  *struct{} `json:"close,omitempty"`
 	Delete *struct{} `json:"delete,omitempty"`
+	Fork   *struct{} `json:"fork,omitempty"`
 }
 
 // AgentCapabilities describes features supported by the ACP agent.
@@ -193,6 +194,24 @@ type NewSessionParams struct {
 
 // NewSessionResult is the response payload for "session/new".
 type NewSessionResult struct {
+	SessionID     string                `json:"sessionId"`
+	Modes         *SessionModeState     `json:"modes,omitempty"`
+	Models        *SessionModelState    `json:"models,omitempty"`
+	ConfigOptions []SessionConfigOption `json:"configOptions,omitempty"`
+}
+
+// ForkSessionParams is the request payload for "session/fork".
+type ForkSessionParams struct {
+	SessionID             string            `json:"sessionId"`
+	CWD                   string            `json:"cwd,omitempty"`
+	AdditionalDirectories []string          `json:"additionalDirectories,omitempty"`
+	MCPServers            []MCPServerConfig `json:"mcpServers,omitempty"`
+}
+
+// ForkSessionResult is the response payload for "session/fork". The new
+// session is fully usable through session/prompt, so it mirrors
+// NewSessionResult.
+type ForkSessionResult struct {
 	SessionID     string                `json:"sessionId"`
 	Modes         *SessionModeState     `json:"modes,omitempty"`
 	Models        *SessionModelState    `json:"models,omitempty"`
@@ -375,23 +394,35 @@ type MessageChunkUpdate struct {
 	Content       ContentBlock `json:"content"`
 }
 
-// ToolCallContent wraps a content block inside tool_call / tool_call_update.
+// ToolCallContent is one entry of tool_call / tool_call_update content. Type
+// "content" carries a readable block; type "diff" carries an edit preview
+// anchored at Path with the pre-image in OldText (nil for a new file).
 type ToolCallContent struct {
 	Type    string        `json:"type"`
 	Content *ContentBlock `json:"content,omitempty"`
+	Path    string        `json:"path,omitempty"`
+	OldText *string       `json:"oldText,omitempty"`
+	NewText *string       `json:"newText,omitempty"`
+}
+
+// ToolCallLocation points a tool call at a file, optionally at a 1-based line.
+type ToolCallLocation struct {
+	Path string `json:"path"`
+	Line *int   `json:"line,omitempty"`
 }
 
 // ToolCallUpdateNotification represents both "tool_call" and "tool_call_update".
 type ToolCallUpdateNotification struct {
-	SessionUpdate string            `json:"sessionUpdate"`
-	ToolCallID    string            `json:"toolCallId"`
-	Title         string            `json:"title,omitempty"`
-	Name          string            `json:"name,omitempty"`
-	Kind          string            `json:"kind,omitempty"`
-	Status        string            `json:"status,omitempty"`
-	Content       []ToolCallContent `json:"content,omitempty"`
-	RawInput      any               `json:"rawInput,omitempty"`
-	RawOutput     any               `json:"rawOutput,omitempty"`
+	SessionUpdate string             `json:"sessionUpdate"`
+	ToolCallID    string             `json:"toolCallId"`
+	Title         string             `json:"title,omitempty"`
+	Name          string             `json:"name,omitempty"`
+	Kind          string             `json:"kind,omitempty"`
+	Status        string             `json:"status,omitempty"`
+	Content       []ToolCallContent  `json:"content,omitempty"`
+	Locations     []ToolCallLocation `json:"locations,omitempty"`
+	RawInput      any                `json:"rawInput,omitempty"`
+	RawOutput     any                `json:"rawOutput,omitempty"`
 }
 
 // ConfigOptionUpdateNotification pushes updated session configOptions.
@@ -406,11 +437,29 @@ type CurrentModeUpdateNotification struct {
 	CurrentModeID string `json:"currentModeId"`
 }
 
-// UsageUpdateNotification pushes context window usage.
+// UsageCost is a monetary amount accumulated by a session.
+type UsageCost struct {
+	Amount   float64 `json:"amount"`
+	Currency string  `json:"currency"`
+}
+
+// UsageUpdateNotification pushes context window usage and, when known, the
+// cumulative session cost.
 type UsageUpdateNotification struct {
-	SessionUpdate string `json:"sessionUpdate"`
-	Used          int64  `json:"used"`
-	Size          int64  `json:"size"`
+	SessionUpdate string     `json:"sessionUpdate"`
+	Used          int64      `json:"used"`
+	Size          int64      `json:"size"`
+	Cost          *UsageCost `json:"cost,omitempty"`
+}
+
+// CompactionUpdateNotification reports one conversation compaction attempt.
+// Status is "in_progress", "completed", "failed", or "cancelled".
+type CompactionUpdateNotification struct {
+	SessionUpdate string         `json:"sessionUpdate"`
+	CompactionID  string         `json:"compactionId"`
+	Status        string         `json:"status"`
+	Summary       []ContentBlock `json:"summary,omitempty"`
+	Error         string         `json:"error,omitempty"`
 }
 
 // AvailableCommandInput describes an optional input hint for an ACP slash command.

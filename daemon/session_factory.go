@@ -783,6 +783,7 @@ type slashCommandSession interface {
 	AppendRecalledContext(ctx context.Context, query, summary string) error
 	TranscriptStateSnapshot() durablesession.TranscriptStateSnapshot
 	ForkFrom(ctx context.Context, expectedHead, entryID string) error
+	Compact(ctx context.Context, keepLast int, instructions string) error
 }
 
 type standardManagedSession struct {
@@ -839,6 +840,18 @@ func (s *standardManagedSession) ForkFrom(ctx context.Context, expectedHead, ent
 func (s *standardManagedSession) AppendRecalledContext(ctx context.Context, query, summary string) error {
 	return s.ds.AppendRecalledContext(ctx, query, summary)
 }
+
+// Compact summarizes older history and keeps keepLast recent messages.
+func (s *standardManagedSession) Compact(ctx context.Context, keepLast int, instructions string) error {
+	if err := s.checkTainted(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(instructions) == "" {
+		return s.ds.Compact(ctx, keepLast)
+	}
+	return s.ds.CompactWithInstructions(ctx, keepLast, instructions)
+}
+
 func (s *standardManagedSession) Provider() agent.Provider { return s.provider }
 func (s *standardManagedSession) Abort()                   { s.ds.Abort() }
 
@@ -1228,6 +1241,7 @@ func (s *standardManagedSession) Snapshot() acp.SessionSnapshot {
 		}
 	}
 	return acp.SessionSnapshot{
+		SessionCostUSD: sessionCostUSD(s.ds.Entries()),
 		Modes: &acp.SessionModeState{
 			CurrentModeID: curMode,
 			AvailableModes: []acp.SessionMode{
@@ -1243,6 +1257,26 @@ func (s *standardManagedSession) Snapshot() acp.SessionSnapshot {
 		ConfigOptions: configOptions,
 		ContextWindow: contextWindow,
 	}
+}
+
+// sessionCostUSD sums the known per-request costs of a transcript. It returns
+// nil when no request reported a cost, so callers never treat unknown as free.
+func sessionCostUSD(entries []transcript.Entry) *float64 {
+	known := false
+	total := 0.0
+	for _, entry := range entries {
+		for _, usage := range entry.ModelUsage {
+			if usage.CostUSD == nil {
+				continue
+			}
+			known = true
+			total += *usage.CostUSD
+		}
+	}
+	if !known {
+		return nil
+	}
+	return &total
 }
 
 func (s *standardManagedSession) Close() error {

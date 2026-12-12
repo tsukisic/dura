@@ -957,9 +957,14 @@ func backendWrite(ctx context.Context, b Backend, raw json.RawMessage) ([]agent.
 	if err != nil {
 		return nil, err
 	}
+	var pre filePreImage
 	runWrite := func() error {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		var preErr error
+		if pre, preErr = readBackendPreImage(ctx, b, boundPath); preErr != nil {
+			return preErr
 		}
 		if lw, ok := b.(lockedRelWriter); ok {
 			return lw.WriteLockedRel(ctx, boundPath, []byte(content))
@@ -977,7 +982,26 @@ func backendWrite(ctx context.Context, b Backend, raw json.RawMessage) ([]agent.
 	if err != nil {
 		return nil, err
 	}
-	return writeSuccessResult(path, content), nil
+	return writeSuccessResult(path, content, pre), nil
+}
+
+// readBackendPreImage captures the current file behind relPath for a write preview.
+func readBackendPreImage(ctx context.Context, b Backend, relPath string) (filePreImage, error) {
+	info, err := b.Stat(ctx, relPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return filePreImage{}, nil
+	}
+	if err != nil {
+		return filePreImage{}, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxPreviewDiffBytes {
+		return filePreImage{exists: true}, nil
+	}
+	raw, err := b.ReadFile(ctx, relPath)
+	if err != nil {
+		return filePreImage{}, err
+	}
+	return newPreImage(raw), nil
 }
 
 func backendEdit(ctx context.Context, b Backend, raw json.RawMessage) ([]agent.Block, error) {
@@ -989,20 +1013,21 @@ func backendEdit(ctx context.Context, b Backend, raw json.RawMessage) ([]agent.B
 	if err != nil {
 		return nil, err
 	}
-	var diff string
+	var outcome editOutcome
+	apply := func(rawContent []byte) ([]byte, error) {
+		res, applyErr := applyFileEdits(rawContent, path, edits)
+		if applyErr != nil {
+			return nil, applyErr
+		}
+		outcome = res
+		return []byte(res.Final), nil
+	}
 	runEdit := func() error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if le, ok := b.(lockedRelEditor); ok {
-			if err := le.EditLockedRel(ctx, boundPath, func(rawContent []byte) ([]byte, error) {
-				final, d, err := applyFileEdits(rawContent, path, edits)
-				if err != nil {
-					return nil, err
-				}
-				diff = d
-				return []byte(final), nil
-			}); err != nil {
+			if err := le.EditLockedRel(ctx, boundPath, apply); err != nil {
 				return fmt.Errorf("could not edit file: %s: %w", path, err)
 			}
 			return nil
@@ -1011,14 +1036,7 @@ func backendEdit(ctx context.Context, b Backend, raw json.RawMessage) ([]agent.B
 			return err
 		}
 		if editor, ok := b.(atomicFileEditor); ok {
-			if err := editor.EditFile(ctx, boundPath, func(rawContent []byte) ([]byte, error) {
-				final, d, err := applyFileEdits(rawContent, path, edits)
-				if err != nil {
-					return nil, err
-				}
-				diff = d
-				return []byte(final), nil
-			}); err != nil {
+			if err := editor.EditFile(ctx, boundPath, apply); err != nil {
 				return fmt.Errorf("could not edit file: %s: %w", path, err)
 			}
 			return nil
@@ -1027,17 +1045,16 @@ func backendEdit(ctx context.Context, b Backend, raw json.RawMessage) ([]agent.B
 		if err != nil {
 			return fmt.Errorf("could not edit file: %s: %w", path, err)
 		}
-		final, d, err := applyFileEdits(rawContent, path, edits)
+		updated, err := apply(rawContent)
 		if err != nil {
 			return err
 		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := b.WriteFile(ctx, boundPath, []byte(final)); err != nil {
+		if err := b.WriteFile(ctx, boundPath, updated); err != nil {
 			return err
 		}
-		diff = d
 		return nil
 	}
 	if _, ok := b.(authorizedWriteTargetResolver); ok {
@@ -1048,7 +1065,7 @@ func backendEdit(ctx context.Context, b Backend, raw json.RawMessage) ([]agent.B
 	if err != nil {
 		return nil, err
 	}
-	return editSuccessResult(path, len(edits), diff), nil
+	return editSuccessResult(path, len(edits), outcome), nil
 }
 
 func backendLS(ctx context.Context, b Backend, raw json.RawMessage) ([]agent.Block, error) {

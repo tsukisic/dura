@@ -31,7 +31,11 @@ const btwSystemPrompt = "You are answering a brief side question (/btw) from the
 
 const recallSystemPrompt = "You are Dura's read-only memory recall assistant. Use ONLY the provided read-only memory tools (memory_recall, memory_trace, memory_context) to find concise, high-signal facts, decisions, and pitfalls relevant to the user's query. Cite sources inline for each recalled item (e.g., memory IDs like m_..., topic card paths, or summary filenames returned by the tools). When finished, output ONLY the concise synthesized recall summary body (no <dura-memory> tags) in plain Markdown under 4000 bytes."
 
-// AvailableCommands returns the minimal 7 built-in ACP slash commands exposed
+// compactKeepLast is the number of recent messages /compact retains; it matches
+// the TUI's default so both frontends compact the same way.
+const compactKeepLast = 4
+
+// AvailableCommands returns the minimal 8 built-in ACP slash commands exposed
 // by durad sessions.
 func (h *connSessionHandle) AvailableCommands() []acp.AvailableCommand {
 	return []acp.AvailableCommand{
@@ -69,10 +73,15 @@ func (h *connSessionHandle) AvailableCommands() []acp.AvailableCommand {
 			Description: "Rewind the SQLite transcript projection branch to an earlier turn or entry",
 			Input:       &acp.AvailableCommandInput{Hint: "[n|list|<entry_id>]"},
 		},
+		{
+			Name:        "compact",
+			Description: "Compact conversation history into a summary",
+			Input:       &acp.AvailableCommandInput{Hint: "[instructions]"},
+		},
 	}
 }
 
-// ExecuteSlashCommand dispatches the 7 built-in ACP slash commands. Unrecognized
+// ExecuteSlashCommand dispatches the 8 built-in ACP slash commands. Unrecognized
 // leading-'/' inputs (such as file paths) return handled=false so they fall
 // through to the normal model prompt loop.
 func (h *connSessionHandle) ExecuteSlashCommand(ctx context.Context, cmdLine string) (acp.SlashCommandResult, bool, error) {
@@ -110,6 +119,9 @@ func (h *connSessionHandle) ExecuteSlashCommand(ctx context.Context, cmdLine str
 		return acp.SlashCommandResult{Text: text}, true, err
 	case "rewind":
 		text, err := h.cmdRewind(ctx, args)
+		return acp.SlashCommandResult{Text: text}, true, err
+	case "compact":
+		text, err := h.cmdCompact(ctx, args)
 		return acp.SlashCommandResult{Text: text}, true, err
 	default:
 		return acp.SlashCommandResult{}, false, nil
@@ -153,6 +165,27 @@ func (h *connSessionHandle) cmdMode(ctx context.Context, args string) (acp.Slash
 		Text:     "Updated policy: " + eff.FormatSummary(),
 		Snapshot: &snap,
 	}, nil
+}
+
+func (h *connSessionHandle) cmdCompact(ctx context.Context, args string) (string, error) {
+	ext, ok := h.entry.session.(slashCommandSession)
+	if !ok {
+		if err := h.requireAttached(); err != nil {
+			return "", err
+		}
+		return "", errors.New("/compact is unavailable for this session")
+	}
+	instructions := strings.TrimSpace(args)
+	err := h.withDriverTurn(ctx, func(turnCtx context.Context) error {
+		return ext.Compact(turnCtx, compactKeepLast, instructions)
+	})
+	if errors.Is(err, transcript.ErrNothingToCompact) {
+		return "Nothing to compact.", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return "Compacted conversation history.", nil
 }
 
 func (h *connSessionHandle) cmdLoop(ctx context.Context, args string) (string, error) {

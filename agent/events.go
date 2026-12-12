@@ -33,28 +33,31 @@ const (
 // Block carries incremental model output. Message on EventMessageEnd carries
 // the completed message. Error is set on failed operations and tool results.
 type Event struct {
-	Type                 EventType       `json:"type"`
-	EntryID              string          `json:"entryId,omitempty"`
-	Message              *Message        `json:"message,omitempty"`
-	Block                *Block          `json:"block,omitempty"`
-	ToolCallID           string          `json:"toolCallId,omitempty"`
-	ToolName             string          `json:"toolName,omitempty"`
-	Output               string          `json:"output,omitempty"`
-	ToolPreview          json.RawMessage `json:"-"`
-	StopReason           string          `json:"stopReason,omitempty"`
-	Usage                *Usage          `json:"usage,omitempty"`
-	Error                string          `json:"error,omitempty"`
-	Reason               string          `json:"reason,omitempty"`
-	Attempt              int             `json:"attempt,omitempty"`
-	MaxAttempts          int             `json:"maxAttempts,omitempty"`
-	DelayMS              int64           `json:"delayMs,omitempty"`
-	Source               string          `json:"source,omitempty"`
-	WillRetry            bool            `json:"willRetry,omitempty"`
-	Background           bool            `json:"background,omitempty"`
-	Aborted              bool            `json:"aborted,omitempty"`
-	FirstKeptEntryID     string          `json:"firstKeptEntryId,omitempty"`
-	TokensBefore         int             `json:"tokensBefore,omitempty"`
-	EstimatedTokensAfter int             `json:"estimatedTokensAfter,omitempty"`
+	Type        EventType       `json:"type"`
+	EntryID     string          `json:"entryId,omitempty"`
+	Message     *Message        `json:"message,omitempty"`
+	Block       *Block          `json:"block,omitempty"`
+	ToolCallID  string          `json:"toolCallId,omitempty"`
+	ToolName    string          `json:"toolName,omitempty"`
+	Output      string          `json:"output,omitempty"`
+	ToolPreview json.RawMessage `json:"-"`
+	StopReason  string          `json:"stopReason,omitempty"`
+	Usage       *Usage          `json:"usage,omitempty"`
+	// CostUSD is the cost of the model request this event reports, when known.
+	// A nil amount means unknown; a present zero is a known free request.
+	CostUSD              *float64 `json:"costUsd,omitempty"`
+	Error                string   `json:"error,omitempty"`
+	Reason               string   `json:"reason,omitempty"`
+	Attempt              int      `json:"attempt,omitempty"`
+	MaxAttempts          int      `json:"maxAttempts,omitempty"`
+	DelayMS              int64    `json:"delayMs,omitempty"`
+	Source               string   `json:"source,omitempty"`
+	WillRetry            bool     `json:"willRetry,omitempty"`
+	Background           bool     `json:"background,omitempty"`
+	Aborted              bool     `json:"aborted,omitempty"`
+	FirstKeptEntryID     string   `json:"firstKeptEntryId,omitempty"`
+	TokensBefore         int      `json:"tokensBefore,omitempty"`
+	EstimatedTokensAfter int      `json:"estimatedTokensAfter,omitempty"`
 }
 
 // ToolEndEvent describes a completed tool call. EntryID identifies the matching

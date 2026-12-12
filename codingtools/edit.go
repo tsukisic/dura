@@ -35,7 +35,7 @@ func editTool(ctx context.Context, cwd string, raw json.RawMessage, _ func(strin
 		return nil, err
 	}
 	target := resolvePath(cwd, path)
-	var diff string
+	var outcome editOutcome
 	err = mutateFile(ctx, target, func() error {
 		file, err := os.OpenFile(target, os.O_RDWR, 0)
 		if err != nil {
@@ -56,8 +56,7 @@ func editTool(ctx context.Context, cwd string, raw json.RawMessage, _ func(strin
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		var final string
-		final, diff, err = applyFileEdits(rawContent, path, edits)
+		outcome, err = applyFileEdits(rawContent, path, edits)
 		if err != nil {
 			return err
 		}
@@ -66,39 +65,71 @@ func editTool(ctx context.Context, cwd string, raw json.RawMessage, _ func(strin
 		}
 		// Use the same descriptor for matching and writing so an outside
 		// symlink change cannot redirect the write to a different file.
-		if _, err := file.WriteAt([]byte(final), 0); err != nil {
+		if _, err := file.WriteAt([]byte(outcome.Final), 0); err != nil {
 			return err
 		}
-		err = file.Truncate(int64(len(final)))
+		err = file.Truncate(int64(len(outcome.Final)))
 		return errors.Join(err, ctx.Err())
 	})
 	if err != nil {
 		return nil, err
 	}
-	return editSuccessResult(path, len(edits), diff), nil
+	return editSuccessResult(path, len(edits), outcome), nil
 }
 
-func applyFileEdits(rawContent []byte, path string, edits []editInput) (string, string, error) {
+// editOutcome is the result of applying text replacements to one file.
+type editOutcome struct {
+	// Final is the content to persist, including the original BOM when present.
+	Final string
+	Diff  string
+	// StartLine is the 1-based first changed line of the pre-edit text, or 0.
+	StartLine int
+	// Before and After are the pre/post text without the BOM.
+	Before string
+	After  string
+}
+
+func applyFileEdits(rawContent []byte, path string, edits []editInput) (editOutcome, error) {
 	if !utf8.Valid(rawContent) {
-		return "", "", fmt.Errorf("could not edit file: %s: invalid UTF-8", path)
+		return editOutcome{}, fmt.Errorf("could not edit file: %s: invalid UTF-8", path)
 	}
 	original := string(rawContent)
 	const bom = "\ufeff"
 	content := strings.TrimPrefix(original, bom)
 	changes, err := matchEdits(normalizeLineEndings(content), path, edits)
 	if err != nil {
-		return "", "", err
+		return editOutcome{}, err
 	}
 	final, spans := applyEdits(content, changes)
-	diff := editDiff(content, final, spans)
-	if content != original {
-		final = bom + final
+	outcome := editOutcome{Diff: editDiff(content, final, spans), Before: content, After: final}
+	if len(spans) > 0 {
+		outcome.StartLine = lineNumberAt(content, spans[0].oldStart)
 	}
-	return final, diff, nil
+	if content != original {
+		outcome.Final = bom + final
+	} else {
+		outcome.Final = final
+	}
+	return outcome, nil
 }
 
-func editSuccessResult(path string, count int, diff string) []agent.Block {
-	return previewResult(fmt.Sprintf("Successfully replaced %d block(s) in %s.", count, path), ToolPreview{Name: "edit", Path: path, Diff: diff})
+// lineNumberAt reports the 1-based line holding byte offset in text.
+func lineNumberAt(text string, offset int) int {
+	if offset < 0 {
+		return 0
+	}
+	if offset > len(text) {
+		offset = len(text)
+	}
+	return strings.Count(text[:offset], "\n") + 1
+}
+
+func editSuccessResult(path string, count int, outcome editOutcome) []agent.Block {
+	preview := ToolPreview{Name: "edit", Path: path, Diff: outcome.Diff, StartLine: outcome.StartLine}
+	if previewTextFits(outcome.Before, outcome.After) {
+		preview.OldText, preview.NewText = &outcome.Before, &outcome.After
+	}
+	return previewResult(fmt.Sprintf("Successfully replaced %d block(s) in %s.", count, path), preview)
 }
 
 func parseEdits(raw json.RawMessage, legacy editInput) ([]editInput, error) {

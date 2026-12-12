@@ -103,6 +103,7 @@ type turnState struct {
 	AssistantIndex int                     `json:"assistantId"`
 	StopReason     string                  `json:"stopReason"`
 	Usage          agent.Usage             `json:"usage"`
+	CostUSD        *float64                `json:"costUsd,omitempty"`
 	Calls          []agent.ModelToolCall   `json:"calls,omitempty"`
 	ToolMode       agent.ToolExecutionMode `json:"toolMode,omitempty"`
 	ToolTasks      []durable.TaskID        `json:"toolTasks,omitempty"`
@@ -415,6 +416,10 @@ func (s *Session) completeModel(ctx context.Context, task *durable.TaskContext, 
 	entry.StopReason, entry.Usage = reply.StopReason, &reply.Usage
 	entry.ModelUsage = []agent.ModelUsage{reply.AccountedUsage(request.Model)}
 	turn := turnState{Request: request, StopReason: reply.StopReason, Usage: reply.Usage, Calls: calls}
+	if reply.CostUSD != nil {
+		cost := *reply.CostUSD
+		turn.CostUSD = &cost
+	}
 	if len(calls) > 0 {
 		turn.ToolMode = agent.ToolExecutionSequential
 		if request.ToolExecution != "" {
@@ -504,7 +509,7 @@ func (s *Session) advance(ctx context.Context, task *durable.TaskContext) error 
 	s.mu.Unlock()
 	s.emit(agent.Event{
 		Type: agent.EventTurnEnd, EntryID: assistant.ID, Message: assistant.Message,
-		StopReason: turn.StopReason, Usage: &turn.Usage,
+		StopReason: turn.StopReason, Usage: &turn.Usage, CostUSD: turn.CostUSD,
 	})
 
 	var handoff *transcript.Entry

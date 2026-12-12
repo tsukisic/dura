@@ -88,7 +88,7 @@ durad approve <session.db> --action ack-interrupted|unfreeze|retry
 
 `durad` 在数据目录维护 `durad.lock`、`memory-writer.lock`、`durad.sock`、`acp.sock`、`daemon.db`、`memory.db` 与 `config.json`。在 T3 Code 等支持本地 ACP Provider 的客户端中将命令路径指向 `~/.local/bin/dura-acp` 即可自动连接 `durad`，共享模型目录（`~/.dura/models.json`）、`thought_level` 与 `workspace-write` / `read-only` / `danger-full-access` 模式切换。
 
-`dura-acp` 在 `session/new`、`session/load`、`session/resume` 后通过标准 `available_commands_update` 宣告并在 `session/prompt` 内拦截 7 个内置斜杠命令（未识别的 `/` 前缀如文件路径自动回落到常规模型对话）：
+`dura-acp` 在 `session/new`、`session/load`、`session/resume`、`session/fork` 后通过标准 `available_commands_update` 宣告并在 `session/prompt` 内拦截 8 个内置斜杠命令（未识别的 `/` 前缀如文件路径自动回落到常规模型对话）：
 
 - `/mode [read-only|workspace-write|danger-full-access] [net=on|off] [agents=on|off]`：查看当前策略或走两阶段持久化流水线热切换并推送模式/配置更新。
 - `/loop <@every <dur>|@daily [HH:MM]> <prompt>` | `/loop list` | `/loop delete <id>`：增删查 `durad` 周期调度任务（自动继承当前会话 `cwd`、模式与模型）。
@@ -97,6 +97,9 @@ durad approve <session.db> --action ack-interrupted|unfreeze|retry
 - `/context`：零模型调用输出会话元数据、四维策略、投影树条目、工具目录（内建 / Eager MCP / Deferred MCP）与上下文估算。
 - `/recall <query>`：以最小只读权限（仅 `memory_recall` / `memory_trace` / `memory_context`，最多 5 步、45s 超时、4,000 字节 UTF-8 上限）召回长期记忆并以 `<dura-memory>` 注入当前上下文。
 - `/rewind [n|list|<entry_id>]`：纯 SQLite 投影树非破坏性分支回退/跳转，保留历史分支且不回滚工作区文件。
+- `/compact [instructions]`：以前后台统一压缩流水线把较早历史折叠为摘要并保留最近 4 条消息；执行期间以 `compaction_update` 推送 `in_progress` → `completed`（含 `summary`）/ `failed` / `cancelled`。
+
+ACP 侧另外三类增量更新：`session/fork` 从已打开或已落盘会话的活动分支复制出全新会话（源会话只读不落锁，新会话立即可 `session/prompt`）；`usage_update` 在已知金额时附带会话累计 `cost: {amount, currency: "USD"}`（费用未知时不填，绝不报 0）；`tool_call`/`tool_call_update` 携带绝对路径 `locations`（可选 1-based 行号），成功 `edit`/`write` 追加 `diff` 内容块（`oldText` 为 `nil` 表示新建文件，超过 256 KiB 自动省略）。
 
 ### 4. 跨会话记忆、Hook 与 MCP 服务端
 

@@ -172,7 +172,15 @@ func (p compactionPlacement) event() agent.Event {
 		event.Error = staleCompaction
 		return event
 	}
-	event.EntryID, event.StopReason, event.Message = entry.ID, entry.StopReason, &p.messages[0]
+	event.EntryID, event.StopReason = entry.ID, entry.StopReason
+	// The background write is placed without a projected message list when it
+	// only carries the summary, so fall back to the entry's own summary text.
+	if len(p.messages) > 0 {
+		event.Message = &p.messages[0]
+	} else if entry.Compaction != nil {
+		message := entry.Compaction.Message()
+		event.Message = &message
+	}
 	event.EstimatedTokensAfter = agent.EstimateInputTokens(agent.Request{Messages: p.messages})
 	return event
 }
