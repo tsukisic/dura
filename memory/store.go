@@ -16,11 +16,8 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// The core store: one SQLite database with the 8 tables of the memory design,
-// plus the FTS5 index over anchors. Memory's readable source stays Markdown
-// under ~/.agents/memory; the database holds the versions, the match index and
-// the bookkeeping, and can be rebuilt from the Markdown.
-
+// Markdown is the memory source. SQLite tracks evidence, cursors, ownership,
+// and per-session delivery state.
 // memoryRoot is the Markdown memory root: DURA_MEMORY_DIR -> CONTROL_MEMORY_DIR
 // -> ~/.agents/memory by default, so a repository checkout of the agent
 // configuration carries it.
@@ -42,7 +39,7 @@ func memoryRoot() (string, error) {
 // creates a nested repository: ~/.agents is already one, and a second .git
 // inside memory would hide the Markdown from the outer checkout.
 func ensureMemoryDirs(root string) error {
-	for _, dir := range []string{"daily", "summaries", "core/topics", "core/projects", "proposals"} {
+	for _, dir := range []string{"daily", "summaries", "core/topics"} {
 		path := filepath.Join(root, dir)
 		if err := os.MkdirAll(path, 0700); err != nil {
 			return err
@@ -72,7 +69,7 @@ func openStore(path string) (*Store, error) {
 	// busy timeout then only covers an outside process.
 	db.SetMaxOpenConns(1)
 	store := &Store{db: db}
-	if err := store.migrate(); err != nil {
+	if err := store.initSchema(); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -104,47 +101,6 @@ CREATE TABLE IF NOT EXISTS events (
 	created_at TEXT
 );
 CREATE INDEX IF NOT EXISTS events_scope_ts ON events(scope, ts);
-
-CREATE TABLE IF NOT EXISTS revisions (
-	id TEXT PRIMARY KEY,
-	memory_id TEXT NOT NULL,
-	parent_id TEXT,
-	scope TEXT NOT NULL,
-	kind TEXT,
-	title TEXT,
-	content TEXT NOT NULL,
-	evidence_refs TEXT,
-	status TEXT NOT NULL,
-	valid_from TEXT,
-	invalid_at TEXT,
-	created_at TEXT
-);
-CREATE INDEX IF NOT EXISTS revisions_memory_status ON revisions(memory_id, status);
-CREATE INDEX IF NOT EXISTS revisions_scope_status ON revisions(scope, status);
-CREATE INDEX IF NOT EXISTS revisions_parent ON revisions(parent_id);
-
-CREATE TABLE IF NOT EXISTS anchors (
-	id TEXT PRIMARY KEY,
-	revision_id TEXT NOT NULL,
-	memory_id TEXT NOT NULL,
-	scope TEXT NOT NULL,
-	anchor_type TEXT,
-	signature TEXT NOT NULL,
-	files_json TEXT,
-	weight REAL DEFAULT 1.0,
-	created_at TEXT
-);
-CREATE INDEX IF NOT EXISTS anchors_memory ON anchors(memory_id);
-CREATE INDEX IF NOT EXISTS anchors_scope ON anchors(scope);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS anchors_fts USING fts5(
-	anchor_id UNINDEXED,
-	memory_id UNINDEXED,
-	scope,
-	signature,
-	files_json,
-	tokenize = 'unicode61'
-);
 
 CREATE TABLE IF NOT EXISTS watermarks (
 	job_id TEXT NOT NULL,
@@ -179,13 +135,13 @@ CREATE TABLE IF NOT EXISTS route_state (
 );
 `
 
-func (s *Store) migrate() error {
+func (s *Store) initSchema() (err error) {
 	ctx := context.Background()
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = conn.Close() }()
+	defer func() { err = errors.Join(err, conn.Close()) }()
 	// Use BEGIN IMMEDIATE so concurrent processes opening an older database
 	// honor busy_timeout instead of failing immediately on a DEFERRED->write
 	// lock upgrade with SQLITE_BUSY.
@@ -195,9 +151,20 @@ func (s *Store) migrate() error {
 	committed := false
 	defer func() {
 		if !committed {
-			_, _ = conn.ExecContext(ctx, "ROLLBACK")
+			_, rollbackErr := conn.ExecContext(ctx, "ROLLBACK")
+			err = errors.Join(err, rollbackErr)
 		}
 	}()
+	var legacy int
+	if err := conn.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name NOT IN
+		('events', 'watermarks', 'file_ownership', 'route_state') AND name NOT GLOB 'sqlite_*'
+	)`).Scan(&legacy); err != nil {
+		return err
+	}
+	if legacy != 0 {
+		return errors.New("记忆数据库使用旧结构，请先移走 memory.db 并保留原有 Markdown 目录")
+	}
 	if _, err := conn.ExecContext(ctx, storeSchema); err != nil {
 		return err
 	}
@@ -208,137 +175,6 @@ func (s *Store) migrate() error {
 	return nil
 }
 
-func (s *Store) RebuildAnchorsFTS() error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.Exec(`DELETE FROM anchors_fts`); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`INSERT INTO anchors_fts (anchor_id, memory_id, scope, signature, files_json)
-		SELECT id, memory_id, scope, signature, COALESCE(files_json, '') FROM anchors`); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
-// AnchorHit is one match with its BM25 score, negative: the smaller, the
-// better, as FTS5 returns it.
-type AnchorHit struct {
-	AnchorID string
-	MemoryID string
-	Scope    string
-	Rank     float64
-}
-
-// SearchAnchorsFTS matches anchors in scope, best first. The query is split
-// into words and each is quoted, so punctuation and FTS5 operators in a file
-// path or error message are data, not syntax.
-func (s *Store) SearchAnchorsFTS(scope, query string, limit int) ([]AnchorHit, error) {
-	return s.searchAnchorsFTS(scope, "", query, limit, false, false)
-}
-
-// SearchLiveAnchorsFTS matches anchors in searchScope whose targets can still
-// resolve under the caller's scope semantics, preventing dead anchors from
-// exhausting LIMIT before live anchors are reached.
-func (s *Store) SearchLiveAnchorsFTS(searchScope, callerScope, query string, limit int, allowCrossScope bool) ([]AnchorHit, error) {
-	return s.searchAnchorsFTS(searchScope, callerScope, query, limit, true, allowCrossScope)
-}
-
-func (s *Store) searchAnchorsFTS(searchScope, callerScope, query string, limit int, liveOnly, allowCrossScope bool) ([]AnchorHit, error) {
-	match := ftsQuery(query)
-	if match == "" {
-		return nil, nil
-	}
-	if limit <= 0 {
-		limit = 20
-	} else if limit > 200 {
-		limit = 200
-	}
-	args := []any{match, searchScope, searchScope}
-	sqlText := `SELECT anchors_fts.anchor_id, anchors_fts.memory_id, anchors_fts.scope, bm25(anchors_fts) AS rank
-		FROM anchors_fts`
-	where := `WHERE anchors_fts MATCH ? AND (? = '' OR anchors_fts.scope = ?)`
-	if liveOnly {
-		liveCond, liveArgs := liveAnchorSQLPredicate("a", callerScope, allowCrossScope)
-		sqlText += ` JOIN anchors a ON a.id = anchors_fts.anchor_id`
-		where += ` AND ` + liveCond
-		args = append(args, liveArgs...)
-	}
-	args = append(args, limit)
-	rows, err := s.db.Query(sqlText+` `+where+` ORDER BY rank LIMIT ?`, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var hits []AnchorHit
-	for rows.Next() {
-		var hit AnchorHit
-		if err := rows.Scan(&hit.AnchorID, &hit.MemoryID, &hit.Scope, &hit.Rank); err != nil {
-			return nil, err
-		}
-		hits = append(hits, hit)
-	}
-	return hits, rows.Err()
-}
-
-// liveAnchorSQLPredicate returns a SQL condition (and its bound arguments)
-// filtering out dead anchors whose target revision is invalidated/archived or
-// superseded without any uniquely resolvable active successor, so dead or
-// ambiguous-fork anchors cannot exhaust FTS or LIKE LIMIT slots and starve live
-// anchors ranked behind them.
-func liveAnchorSQLPredicate(alias, callerScope string, allowCrossScope bool) (string, []any) {
-	if allowCrossScope {
-		cond := `(
-			EXISTS (SELECT 1 FROM revisions r WHERE r.memory_id = ` + alias + `.memory_id AND r.status = 'active' AND r.scope IN (?, ?))
-			OR EXISTS (SELECT 1 FROM revisions r WHERE r.id = ` + alias + `.revision_id AND r.status NOT IN ('invalidated', 'archived', 'superseded'))
-			OR (
-				WITH RECURSIVE chain(id, status) AS (
-					SELECT id, status FROM revisions WHERE parent_id = ` + alias + `.revision_id
-					UNION
-					SELECT r.id, r.status FROM revisions r JOIN chain c ON r.parent_id = c.id
-				)
-				SELECT COUNT(*) FROM chain WHERE status = 'active'
-			) = 1
-		)`
-		return cond, []any{callerScope, memoryGlobalScope}
-	}
-	cond := `(
-		EXISTS (SELECT 1 FROM revisions r WHERE r.memory_id = ` + alias + `.memory_id AND r.status = 'active' AND r.scope IN (?, ?))
-		OR EXISTS (SELECT 1 FROM revisions r WHERE r.id = ` + alias + `.revision_id AND r.status NOT IN ('invalidated', 'archived', 'superseded') AND r.scope IN (?, ?))
-	)`
-	return cond, []any{callerScope, memoryGlobalScope, callerScope, memoryGlobalScope}
-}
-
-// ftsQuery turns free text into a MATCH expression of quoted words: every word
-// must appear, which keeps a noisy anchor from matching on one shared word.
-// Punctuation separates words, so a path or an FTS5 operator inside an error
-// message is data, not syntax.
-func ftsQuery(query string) string {
-	words := strings.FieldsFunc(query, func(r rune) bool {
-		return r != '_' && (r < '0' || r > '9') &&
-			(r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && r <= 0x7f
-	})
-	var quoted []string
-	for _, word := range words {
-		word = strings.TrimSpace(strings.ReplaceAll(word, `"`, ""))
-		if word == "" {
-			continue
-		}
-		quoted = append(quoted, `"`+word+`"`)
-	}
-	if len(quoted) == 0 {
-		return ""
-	}
-	return strings.Join(quoted, " AND ")
-}
-
-// SafeFS writes inside an allowlist of roots and deletes only files Dura
-// created and nobody edited since: the memory directory may sit in a user's
-// own repository, where a mistaken delete of a hand-written file is the
-// expensive failure.
 type SafeFS struct {
 	roots []string
 	store *Store

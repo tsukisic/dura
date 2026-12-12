@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -178,13 +179,12 @@ func TestStage2ThinCoreTopicCardsAndSelectiveWorkspaceLoading(t *testing.T) {
 		t.Fatal("expected traversal rejection for topics/../profile.md")
 	}
 
-	// 5. Cross-domain Recall(mode="all") finds topic cards from another workspace.
+	// 5. Cross-domain Recall finds topic cards from another workspace.
 	rec, err := engine.Recall(context.Background(), MemoryRecallInput{
 		Cwd:   t.TempDir(),
 		Query: "MeteoNet SE",
-		Mode:  "all",
 	})
-	if err != nil || len(rec.Hits) == 0 || rec.Hits[0].HeadStatus != "topic" {
+	if err != nil || !slices.ContainsFunc(rec.Hits, func(hit MemoryHit) bool { return hit.ReadKey == "topics/research-triaxis.md" }) {
 		t.Fatalf("cross-domain recall missed topic card: %+v err=%v", rec, err)
 	}
 
@@ -296,16 +296,13 @@ func TestStage1MisplacedCwdRoutesLessonToTopicScopeNotWrongRepo(t *testing.T) {
 	defer server.Close()
 	client := newChatClient(server.URL, "", "group/ds-flash")
 
-	_, _, added, _, err := engine.runStage1SessionSummaries(context.Background(), client, mustTime(t, "2026-11-28T12:00:00Z"), nil)
-	if err != nil || added != 1 {
-		t.Fatalf("stage1 run failed: added=%d err=%v", added, err)
+	files, _, err := engine.runStage1SessionSummaries(context.Background(), client, mustTime(t, "2026-11-28T12:00:00Z"), nil)
+	if err != nil || len(files) != 1 {
+		t.Fatalf("stage1 run failed: files=%v err=%v", files, err)
 	}
-	var savedScope string
-	if err := store.db.QueryRow(`SELECT scope FROM revisions ORDER BY created_at DESC LIMIT 1`).Scan(&savedScope); err != nil {
-		t.Fatal(err)
-	}
-	if savedScope != "project:github.com/tsukisic/obsidian_lib" {
-		t.Fatalf("misplaced-cwd lesson landed in %q, want obsidian_lib topic scope", savedScope)
+	doc, err := engine.Read(files[0])
+	if err != nil || !strings.Contains(doc.Content, "scope: project:github.com/tsukisic/obsidian_lib") {
+		t.Fatalf("misplaced-cwd lesson scope: %+v err=%v", doc, err)
 	}
 }
 
@@ -340,7 +337,7 @@ func TestHookSessionContextAdmitsWholeBlocksWithoutMidCardTruncation(t *testing.
 	if !strings.Contains(out, "topics/gopi.md") {
 		t.Fatalf("expected primary card gopi admitted")
 	}
-	if !strings.Contains(out, "其余关联主题卡按需用 memory_trace 读取：topics/gateway.md") {
+	if !strings.Contains(out, "其余关联主题卡按需用 memory_recall 的 target 参数读取：topics/gateway.md") {
 		t.Fatalf("expected over-budget related card omitted cleanly with pointer, got tail:\n%s", out[max(0, len(out)-400):])
 	}
 }
@@ -463,63 +460,11 @@ func TestBrokenJSONIsRejectedInStage1AndStage2(t *testing.T) {
 	}))
 	defer server.Close()
 	client := newChatClient(server.URL, "", "group/ds-flash")
-	if _, _, _, _, err := engine.runStage1SessionSummaries(context.Background(), client, mustTime(t, "2026-11-28T12:00:00Z"), nil); err == nil {
+	if _, _, err := engine.runStage1SessionSummaries(context.Background(), client, mustTime(t, "2026-11-28T12:00:00Z"), nil); err == nil {
 		t.Fatal("expected error for non-JSON Stage 1 reply")
 	}
 	if wm, ok, err := loadWatermark(store, stage1SummaryJob, "antigravity/sess-bad"); err != nil || ok {
 		t.Fatalf("broken Stage 1 reply must not advance watermark: ok=%v wm=%+v err=%v", ok, wm, err)
-	}
-}
-
-func TestStage1SupersedesMigratesMisplacedLessonScope(t *testing.T) {
-	engine, store, _ := sessionEngine(t)
-	if _, err := engine.writeTopicCard(MemoryTopicCard{
-		Slug:      "job-dsa",
-		Title:     "求职与刷题",
-		Scopes:    []string{"project:github.com/tsukisic/obsidian_lib"},
-		UpdatedAt: "2026-11-28T09:00:00Z",
-		Body:      "# 求职与刷题\n\n- Go 刷题。",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	// Historical polluted pitfall currently sitting in MediaCrawler.
-	seedMemory(t, store, "m_fmt_scan", []seedRevision{
-		{id: "r_old", scope: "project:github.com/NanmiCoder/MediaCrawler", title: "fmt.Scan 超时", status: "active",
-			content: "不要裸用 fmt.Scan", from: "2026-11-27T10:00:00Z"},
-	}, nil)
-	if _, err := store.db.Exec(`INSERT INTO events (id, source, kind, scope, session_id, ts, body, created_at)
-		VALUES ('ev_mig', 'session:antigravity', 'session_trace', 'project:github.com/NanmiCoder/MediaCrawler',
-		'sess-mig', '2026-11-28T11:00:00Z', '继续讨论 Go ACM 输入输出模板', '2026-11-28T11:00:00Z')`); err != nil {
-		t.Fatal(err)
-	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		reply := `{
-  "skip": false,
-  "topic": "Go ACM 模板修订",
-  "topic_slug": "job-dsa",
-  "belongs_to_cwd": false,
-  "domain": "learning",
-  "summary": "更新 Go ACM 模板并归到刷题主题。",
-  "reusable_knowledge": [],
-  "failures_and_lessons": [{"title":"Go ACM 模板","symptom":"fmt.Scan 超时","lesson":"统一用 bufio.NewReader + Fscan","supersedes":"m_fmt_scan"}],
-  "user_signals": []
-}`
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": reply}}},
-		})
-	}))
-	defer server.Close()
-	client := newChatClient(server.URL, "", "group/ds-flash")
-	if _, _, added, _, err := engine.runStage1SessionSummaries(context.Background(), client, mustTime(t, "2026-11-28T12:00:00Z"), nil); err != nil || added != 1 {
-		t.Fatalf("stage1 supersedes migrate failed: added=%d err=%v", added, err)
-	}
-	var newScope string
-	if err := store.db.QueryRow(`SELECT scope FROM revisions WHERE memory_id = 'm_fmt_scan' AND status = 'active'`).Scan(&newScope); err != nil {
-		t.Fatal(err)
-	}
-	if newScope != "project:github.com/tsukisic/obsidian_lib" {
-		t.Fatalf("superseded lesson stayed in %q, want obsidian_lib", newScope)
 	}
 }
 

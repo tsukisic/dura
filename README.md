@@ -95,7 +95,7 @@ durad approve <session.db> --action ack-interrupted|unfreeze|retry
 - `/daemon [status|jobs|approve <session_id> [retry|resume]]`：查看守护进程运行态与待审批任务，或直接解冻/重试 `needs_attention` 会话。
 - `/btw <question>`：基于近期对话只读快照发起单轮无工具旁路问答，不落盘、不修改会话历史。
 - `/context`：零模型调用输出会话元数据、四维策略、投影树条目、工具目录（内建 / Eager MCP / Deferred MCP）与上下文估算。
-- `/recall <query>`：以最小只读权限（仅 `memory_recall` / `memory_trace` / `memory_context`，最多 5 步、45s 超时、4,000 字节 UTF-8 上限）召回长期记忆并以 `<dura-memory>` 注入当前上下文。
+- `/recall <query>`：以最小只读权限（仅 `memory_recall` / `memory_context`，最多 5 步、45s 超时、4,000 字节 UTF-8 上限）召回长期记忆并以 `<dura-memory>` 注入当前上下文。
 - `/rewind [n|list|<entry_id>]`：纯 SQLite 投影树非破坏性分支回退/跳转，保留历史分支且不回滚工作区文件。
 - `/compact [instructions]`：以前后台统一压缩流水线把较早历史折叠为摘要并保留最近 4 条消息；执行期间以 `compaction_update` 推送 `in_progress` → `completed`（含 `summary`）/ `failed` / `cancelled`。
 
@@ -127,12 +127,11 @@ HTML 默认落在会话库旁，已有文件保留，可用 `--out -` 输出到 
 dura memory add --kind decision --title "端口约定" "本机测试网关固定监听 8080"
 dura memory recall "durad.sock 权限拒绝"
 dura memory context
-dura memory trace <revision_id>
-dura memory consolidate
-dura memory migrate-control-db --from <old-control.db> --to <memory.db> [--import-prefs <preferences.json>]
+dura memory recall --target topics/example.md
+dura memory consolidate --scan-sessions
 
-# 暴露 4 个纯记忆 MCP 工具（stdio JSON-RPC 2.0）
-# memory_add / memory_context / memory_recall / memory_trace
+# 暴露 3 个纯记忆 MCP 工具（stdio JSON-RPC 2.0）
+# memory_add / memory_context / memory_recall
 dura mcp
 
 # 供 Codex / Antigravity 等宿主调用的生命周期 Hook

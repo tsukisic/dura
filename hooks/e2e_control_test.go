@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,7 +24,6 @@ import (
 	"github.com/tsukisic/dura/orchestrate"
 	"github.com/tsukisic/dura/sdk"
 	"github.com/tsukisic/dura/trace"
-	_ "modernc.org/sqlite"
 )
 
 type e2eScriptedProvider struct {
@@ -63,13 +61,12 @@ func (f *e2eFuncTool) Execute(ctx context.Context, args json.RawMessage, _ func(
 }
 
 type memoryE2EEnv struct {
-	binPath    string
-	dataDir    string
-	memDir     string
-	workDir    string
-	scope      string
-	dbFilename string
-	envMap     map[string]string
+	binPath string
+	dataDir string
+	memDir  string
+	workDir string
+	scope   string
+	envMap  map[string]string
 }
 
 func buildDuraBinary(t *testing.T) string {
@@ -88,31 +85,7 @@ func buildDuraBinary(t *testing.T) string {
 	return binPath
 }
 
-func findExplicitControlRepoDir() (string, error) {
-	explicit := strings.TrimSpace(os.Getenv("CONTROL_REPO_DIR"))
-	if explicit == "" {
-		return "", nil
-	}
-	if _, err := os.Stat(filepath.Join(explicit, "go.mod")); err != nil {
-		return "", fmt.Errorf("explicit CONTROL_REPO_DIR %q is invalid (missing go.mod): %w", explicit, err)
-	}
-	return explicit, nil
-}
-
-func buildLegacyControlBinary(t *testing.T, repoDir string) string {
-	t.Helper()
-	t.Logf("building legacy control binary from %s", repoDir)
-	binPath := filepath.Join(t.TempDir(), "control")
-	cmd := exec.Command("go", "build", "-o", binPath, ".")
-	cmd.Dir = repoDir
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("go build legacy control binary failed: %v\n%s", err, string(out))
-	}
-	return binPath
-}
-
-func newMemoryE2EEnv(t *testing.T, binPath, dataEnvKey, memEnvKey, dbFilename string) memoryE2EEnv {
+func newMemoryE2EEnv(t *testing.T, binPath string) memoryE2EEnv {
 	t.Helper()
 	root := t.TempDir()
 	dataDir := filepath.Join(root, "data")
@@ -140,15 +113,15 @@ func newMemoryE2EEnv(t *testing.T, binPath, dataEnvKey, memEnvKey, dbFilename st
 	}
 
 	envMap := map[string]string{
-		dataEnvKey: dataDir,
-		memEnvKey:  memDir,
+		"DURA_DATA_DIR":   dataDir,
+		"DURA_MEMORY_DIR": memDir,
 	}
 
 	// Bootstrap isolated SQLite schema and memory directory layout via the real binary.
 	initCmd := exec.Command(binPath, "memory", "context", "--cwd", workDir)
 	initCmd.Env = append(os.Environ(),
-		dataEnvKey+"="+dataDir,
-		memEnvKey+"="+memDir,
+		"DURA_DATA_DIR="+dataDir,
+		"DURA_MEMORY_DIR="+memDir,
 	)
 	if out, err := initCmd.CombinedOutput(); err != nil {
 		t.Fatalf("bootstrap memory storage failed: %v\n%s", err, string(out))
@@ -177,55 +150,26 @@ func newMemoryE2EEnv(t *testing.T, binPath, dataEnvKey, memEnvKey, dbFilename st
 		t.Fatal(err)
 	}
 
-	// Seed dual-sided memory in isolated DB:
-	// v1 superseded (attached to old error anchor) -> v2 active revision ("现行新做法").
-	dbPath := filepath.Join(dataDir, dbFilename)
-	db, err := sql.Open("sqlite", dbPath)
-	if err != nil {
-		t.Fatalf("open isolated %s: %v", dbFilename, err)
-	}
-	defer db.Close()
-
-	if _, err := db.Exec(`INSERT INTO revisions
-		(id, memory_id, parent_id, scope, kind, title, content, evidence_refs, status, valid_from, created_at)
-		VALUES
-		('r_e2e_wal_v1', 'm_e2e_wal', NULL, ?, 'pitfall', '旧 WAL 锁报错', '旧做法：直接强删 wal 文件', '["daily/2026-11-20.md#v1"]', 'superseded', '2026-11-20T00:00:00Z', '2026-11-20T00:00:00Z'),
-		('r_e2e_wal_v2', 'm_e2e_wal', 'r_e2e_wal_v1', ?, 'pitfall', 'WAL 锁冲突根治', '现行新做法：单写锁序列化 checkpoint 并配置 busy_timeout', '["daily/2026-12-01.md#v2"]', 'active', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')`,
-		scope, scope); err != nil {
-		t.Fatalf("seed revisions: %v", err)
-	}
-	if _, err := db.Exec(`INSERT INTO anchors
-		(id, revision_id, memory_id, scope, anchor_type, signature, files_json, weight, created_at)
-		VALUES
-		('a_e2e_wal_err', 'r_e2e_wal_v1', 'm_e2e_wal', ?, 'error_symptom', 'e2e_old_wal_lock_symptom', '["storage/wal.go"]', 1.5, '2026-11-20T00:00:00Z')`,
-		scope); err != nil {
-		t.Fatalf("seed anchors: %v", err)
-	}
-	if _, err := db.Exec(`DELETE FROM anchors_fts`); err != nil {
-		t.Fatalf("clear anchors_fts: %v", err)
-	}
-	if _, err := db.Exec(`INSERT INTO anchors_fts (anchor_id, memory_id, scope, signature, files_json)
-		SELECT id, memory_id, scope, signature, COALESCE(files_json, '') FROM anchors`); err != nil {
-		t.Fatalf("rebuild anchors_fts: %v", err)
+	if err := os.WriteFile(filepath.Join(memDir, "daily", "2026-12-01.md"), []byte("# WAL 锁冲突\n\n现行新做法：单写锁序列化 checkpoint 并配置 busy_timeout"), 0o600); err != nil {
+		t.Fatal(err)
 	}
 
 	return memoryE2EEnv{
-		binPath:    binPath,
-		dataDir:    dataDir,
-		memDir:     memDir,
-		workDir:    workDir,
-		scope:      scope,
-		dbFilename: dbFilename,
-		envMap:     envMap,
+		binPath: binPath,
+		dataDir: dataDir,
+		memDir:  memDir,
+		workDir: workDir,
+		scope:   scope,
+		envMap:  envMap,
 	}
 }
 
-func runMemoryHookScenarios(t *testing.T, binPath, dataEnvKey, memEnvKey, dbFilename string) {
+func runMemoryHookScenarios(t *testing.T, binPath string) {
 	ctx := context.Background()
 
 	// Scenario 1: SessionStart injects thin core, and Turn 2 model request STILL includes thin core.
 	t.Run("1_SessionStart_persists_thin_core_to_turn_2", func(t *testing.T) {
-		env := newMemoryE2EEnv(t, binPath, dataEnvKey, memEnvKey, dbFilename)
+		env := newMemoryE2EEnv(t, binPath)
 		adapter, err := hooks.NewCommandAdapter(hooks.ControlConfig(env.binPath, env.envMap), hooks.WithCWD(env.workDir))
 		if err != nil {
 			t.Fatal(err)
@@ -275,7 +219,7 @@ func runMemoryHookScenarios(t *testing.T, binPath, dataEnvKey, memEnvKey, dbFile
 	// event_id, gets cached topic card, injects into actual model request, and does NOT re-trigger
 	// BeforePrompt when tool loop returns to phasePrepare.
 	t.Run("2_BeforePrompt_crash_replay_and_no_tool_loop_retrigger", func(t *testing.T) {
-		env := newMemoryE2EEnv(t, binPath, dataEnvKey, memEnvKey, dbFilename)
+		env := newMemoryE2EEnv(t, binPath)
 		var jevCalls atomic.Int32
 		jev := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			jevCalls.Add(1)
@@ -411,7 +355,7 @@ func runMemoryHookScenarios(t *testing.T, binPath, dataEnvKey, memEnvKey, dbFile
 	// Scenario 3: PreToolUse (failPolicy="closed") denies dangerous tool args + timeout fail-closed,
 	// generates single error receipt, underlying tool never executes, tool fingerprint unchanged.
 	t.Run("3_PreToolUse_fail_closed_policy_and_fingerprint", func(t *testing.T) {
-		env := newMemoryE2EEnv(t, binPath, dataEnvKey, memEnvKey, dbFilename)
+		env := newMemoryE2EEnv(t, binPath)
 		tracePath := filepath.Join(t.TempDir(), "s3-trace.jsonl")
 		rec, err := trace.OpenRecorder(tracePath)
 		if err != nil {
@@ -510,7 +454,7 @@ func runMemoryHookScenarios(t *testing.T, binPath, dataEnvKey, memEnvKey, dbFile
 	// Scenario 6: Real subagent execution via orchestrate.TreeManager -> SubagentStop command hook receives
 	// accurate subagent_id, turn, status, and event_id.
 	t.Run("6_Real_subagent_SubagentStop_notification", func(t *testing.T) {
-		env := newMemoryE2EEnv(t, binPath, dataEnvKey, memEnvKey, dbFilename)
+		env := newMemoryE2EEnv(t, binPath)
 		stopLog := filepath.Join(t.TempDir(), "subagent-stops.jsonl")
 
 		cfg := hooks.ControlConfig(env.binPath, env.envMap)
@@ -614,24 +558,24 @@ func runMemoryHookScenarios(t *testing.T, binPath, dataEnvKey, memEnvKey, dbFile
 	})
 }
 
-// TestDualBinaryDuraMemoryE2E builds dura's own binary (`./cmd/dura`) and runs
+// TestDuraMemoryE2E builds dura's own binary (`./cmd/dura`) and runs
 // the remaining hook scenarios plus live `dura mcp` verification. It is 100%
 // self-contained and NEVER skipped.
-func TestDualBinaryDuraMemoryE2E(t *testing.T) {
+func TestDuraMemoryE2E(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping slow subprocess/e2e test in -short mode")
 	}
 	duraBin := buildDuraBinary(t)
-	runMemoryHookScenarios(t, duraBin, "DURA_DATA_DIR", "DURA_MEMORY_DIR", "memory.db")
+	runMemoryHookScenarios(t, duraBin)
 
-	t.Run("7_Dura_MCP_stdio_4_tools_roundtrip", func(t *testing.T) {
-		env := newMemoryE2EEnv(t, duraBin, "DURA_DATA_DIR", "DURA_MEMORY_DIR", "memory.db")
+	t.Run("7_Dura_MCP_stdio_3_tools_roundtrip", func(t *testing.T) {
+		env := newMemoryE2EEnv(t, duraBin)
 		requests := strings.Join([]string{
 			`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
 			`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`,
 			fmt.Sprintf(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"memory_add","arguments":{"text":"Dura MCP E2E 结论","title":"E2E_MCP_FACT","kind":"fact","cwd":%q}}}`, env.workDir),
 			fmt.Sprintf(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"memory_context","arguments":{"cwd":%q}}}`, env.workDir),
-			fmt.Sprintf(`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"memory_recall","arguments":{"query":"e2e_old_wal_lock_symptom","cwd":%q,"mode":"all"}}}`, env.workDir),
+			fmt.Sprintf(`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"memory_recall","arguments":{"query":"WAL busy_timeout","cwd":%q}}}`, env.workDir),
 		}, "\n") + "\n"
 
 		cmd := exec.Command(duraBin, "mcp")
@@ -649,74 +593,13 @@ func TestDualBinaryDuraMemoryE2E(t *testing.T) {
 		out := stdout.String()
 		for _, want := range []string{
 			`"dura-memory"`,
-			`"memory_add"`, `"memory_context"`, `"memory_recall"`, `"memory_trace"`,
+			`"memory_add"`, `"memory_context"`, `"memory_recall"`,
 			`payloadRef`,
-			"E2E_MCP_FACT",
 			"现行新做法：单写锁序列化 checkpoint 并配置 busy_timeout",
 		} {
 			if !strings.Contains(out, want) {
 				t.Fatalf("dura mcp output missing %q:\n%s", want, out)
 			}
-		}
-	})
-}
-
-// TestLegacyControlCompatibility verifies backward compatibility and live DB
-// migration against an explicit legacy Control 2.0 checkout when
-// CONTROL_REPO_DIR is supplied (failing loudly if CONTROL_REPO_DIR is invalid).
-func TestLegacyControlCompatibility(t *testing.T) {
-	repoDir, err := findExplicitControlRepoDir()
-	if err != nil {
-		t.Fatalf("%v", err)
-	}
-	if repoDir == "" {
-		t.Skip("CONTROL_REPO_DIR not set; skipping explicit legacy Control 2.0 compatibility test")
-	}
-	controlBin := buildLegacyControlBinary(t, repoDir)
-	duraBin := buildDuraBinary(t)
-
-	// 1. All 6 scenarios remain compatible with legacy Control binary.
-	runMemoryHookScenarios(t, controlBin, "CONTROL_DATA_DIR", "CONTROL_MEMORY_DIR", "control.db")
-
-	// 2. Verify `dura memory migrate-control-db` cleanly migrates a real Control DB + preferences.json.
-	t.Run("Migrate_legacy_control_db_and_prefs", func(t *testing.T) {
-		legacyEnv := newMemoryE2EEnv(t, controlBin, "CONTROL_DATA_DIR", "CONTROL_MEMORY_DIR", "control.db")
-		prefsPath := filepath.Join(legacyEnv.dataDir, "preferences.json")
-		if err := os.WriteFile(prefsPath, []byte(`{"agentModel":"compat/model","consolidateHours":6,"consolidateScanSessions":true,"watchCheckMinutes":30}`), 0o600); err != nil {
-			t.Fatal(err)
-		}
-
-		duraDataDir := filepath.Join(t.TempDir(), "dura-data")
-		duraDB := filepath.Join(duraDataDir, "memory.db")
-		migCmd := exec.Command(duraBin, "memory", "migrate-control-db",
-			"--from", filepath.Join(legacyEnv.dataDir, "control.db"),
-			"--to", duraDB,
-			"--import-prefs", prefsPath,
-		)
-		migCmd.Env = append(os.Environ(),
-			"DURA_DATA_DIR="+duraDataDir,
-			"DURA_MEMORY_DIR="+legacyEnv.memDir,
-		)
-		out, err := migCmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("dura memory migrate-control-db failed: %v\n%s", err, string(out))
-		}
-		if !strings.Contains(string(out), `"integrityOK": true`) || !strings.Contains(string(out), `"prefsImported": true`) {
-			t.Fatalf("unexpected migration output:\n%s", string(out))
-		}
-
-		// Verify Dura binary can immediately recall the migrated dual-sided memory!
-		recallCmd := exec.Command(duraBin, "memory", "recall", "--query", "e2e_old_wal_lock_symptom", "--cwd", legacyEnv.workDir, "--mode", "all")
-		recallCmd.Env = append(os.Environ(),
-			"DURA_DATA_DIR="+duraDataDir,
-			"DURA_MEMORY_DIR="+legacyEnv.memDir,
-		)
-		recallOut, err := recallCmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("dura memory recall after migration failed: %v\n%s", err, string(recallOut))
-		}
-		if !strings.Contains(string(recallOut), "现行新做法：单写锁序列化 checkpoint 并配置 busy_timeout") {
-			t.Fatalf("migrated memory not recalled by dura binary:\n%s", string(recallOut))
 		}
 	})
 }

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -80,12 +82,10 @@ func injectSteps(t *testing.T, out string) string {
 
 func TestHookSessionStartUsesEachHostSchema(t *testing.T) {
 	fixture := newHookFixture(t)
-	seedMemory(t, fixture.store, "m_head", []seedRevision{
-		{id: "h1", scope: fixture.scope, title: "构建顺序", status: "active",
-			content: "先清了 build cache 再跑 go build ./...", from: "2026-11-27T01:00:00Z"},
-	}, nil)
+	if err := os.WriteFile(filepath.Join(fixture.engine.root, memorySummaryFile), []byte("# 总览\n\n- 当前做法：保持 WAL 注入测试。"), 0600); err != nil {
+		t.Fatal(err)
+	}
 
-	// Claude Code sends cwd + session_id and reads additionalContext.
 	out, stderr := runHook(t, []string{"claude", "session-start"},
 		`{"session_id":"s-1","cwd":"`+fixture.workspace+`","hook_event_name":"SessionStart","source":"startup"}`)
 	if stderr != "" {
@@ -95,21 +95,21 @@ func TestHookSessionStartUsesEachHostSchema(t *testing.T) {
 	if !ok || output["hookEventName"] != "SessionStart" {
 		t.Fatalf("claude session-start: %q", out)
 	}
-	if text, _ := output["additionalContext"].(string); !strings.Contains(text, "清了 build cache") ||
+	if text, _ := output["additionalContext"].(string); !strings.Contains(text, "保持 WAL 注入测试") ||
 		!strings.Contains(text, "<dura-memory>") || !strings.Contains(text, "</dura-memory>") {
 		t.Fatalf("claude context: %q", text)
 	}
 
 	// Codex sends the same shape and gets the same shape back.
 	out, _ = runHook(t, []string{"codex", "session-start"}, `{"session_id":"s-2","cwd":"`+fixture.workspace+`"}`)
-	if text := additionalContext(t, out); !strings.Contains(text, "清了 build cache") {
+	if text := additionalContext(t, out); !strings.Contains(text, "保持 WAL 注入测试") {
 		t.Fatalf("codex context: %q", text)
 	}
 
 	// Antigravity sends workspacePaths and wants injectSteps.
 	out, _ = runHook(t, []string{"agy", "session-start"},
 		`{"conversationId":"c-1","workspacePaths":["`+fixture.workspace+`"]}`)
-	if text := injectSteps(t, out); !strings.Contains(text, "清了 build cache") {
+	if text := injectSteps(t, out); !strings.Contains(text, "保持 WAL 注入测试") {
 		t.Fatalf("agy context: %q", text)
 	}
 }

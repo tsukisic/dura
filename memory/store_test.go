@@ -40,7 +40,7 @@ func testStore(t *testing.T) (*Store, *SafeFS, string) {
 
 func TestMemoryDirsNeverCreateNestedRepository(t *testing.T) {
 	_, _, root := testStore(t)
-	for _, dir := range []string{"daily", "core/projects", "proposals"} {
+	for _, dir := range []string{"daily", "summaries", "core/topics"} {
 		info, err := os.Stat(filepath.Join(root, dir))
 		if err != nil || !info.IsDir() {
 			t.Fatalf("missing %s: %v", dir, err)
@@ -51,56 +51,26 @@ func TestMemoryDirsNeverCreateNestedRepository(t *testing.T) {
 	}
 }
 
-func TestStoreCreatesAllTablesAndFTSSurvivesRebuild(t *testing.T) {
+func TestStoreCreatesOnlyMemoryTables(t *testing.T) {
 	store, _, _ := testStore(t)
-	want := []string{"events", "revisions", "anchors", "anchors_fts", "watermarks", "file_ownership", "route_state"}
-	for _, table := range want {
-		var name string
-		err := store.db.QueryRow(`SELECT name FROM sqlite_master WHERE name = ?`, table).Scan(&name)
-		if err != nil {
-			t.Fatalf("table %s: %v", table, err)
-		}
+	rows, err := store.db.QueryContext(t.Context(), "SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")
+	if err != nil {
+		t.Fatal(err)
 	}
-	now := time.Now().UTC().Format(time.RFC3339)
-	for i, anchor := range []struct{ id, memory, scope, signature, files string }{
-		{"a1", "m1", "github.com/x/y", "store.go panic nil map on reload", `["store.go"]`},
-		{"a2", "m2", "github.com/x/y", "fts rebuild wipes anchors index", `["store.go"]`},
-		{"a3", "m3", "github.com/other/z", "unrelated migration note", `["app.go"]`},
-	} {
-		if _, err := store.db.Exec(`INSERT INTO anchors (id, revision_id, memory_id, scope, anchor_type, signature, files_json, weight, created_at)
-			VALUES (?, ?, ?, ?, 'failure', ?, ?, 1.0, ?)`, anchor.id, "r"+string(rune('1'+i)), anchor.memory, anchor.scope, anchor.signature, anchor.files, now); err != nil {
+	defer rows.Close()
+	var names []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
 			t.Fatal(err)
 		}
+		names = append(names, name)
 	}
-	if err := store.RebuildAnchorsFTS(); err != nil {
+	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
-	hits, err := store.SearchAnchorsFTS("github.com/x/y", "panic store.go", 5)
-	if err != nil || len(hits) != 1 || hits[0].AnchorID != "a1" || hits[0].MemoryID != "m1" {
-		t.Fatalf("hits=%+v err=%v", hits, err)
-	}
-	// Rebuilding twice must not duplicate rows, and must pick up a change.
-	if _, err := store.db.Exec(`UPDATE anchors SET signature = 'fts rebuild wipes anchors index' WHERE id = 'a3'`); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.RebuildAnchorsFTS(); err != nil {
-		t.Fatal(err)
-	}
-	var count int
-	if err := store.db.QueryRow(`SELECT COUNT(*) FROM anchors_fts`).Scan(&count); err != nil || count != 3 {
-		t.Fatalf("fts rows = %d, err = %v", count, err)
-	}
-	hits, err = store.SearchAnchorsFTS("github.com/x/y", "rebuild anchors", 5)
-	if err != nil || len(hits) != 1 || hits[0].AnchorID != "a2" {
-		t.Fatalf("scoped hits=%+v err=%v", hits, err)
-	}
-	// The scope filter is what keeps one project's failures out of another's.
-	if hits, err := store.SearchAnchorsFTS("github.com/other/z", "panic store.go", 5); err != nil || len(hits) != 0 {
-		t.Fatalf("scope leak: %+v %v", hits, err)
-	}
-	// An empty scope searches every project.
-	if hits, err := store.SearchAnchorsFTS("", "panic store.go", 5); err != nil || len(hits) != 1 || hits[0].AnchorID != "a1" {
-		t.Fatalf("global hits: %+v %v", hits, err)
+	if got := strings.Join(names, ","); got != "events,file_ownership,route_state,watermarks" {
+		t.Fatalf("unexpected schema: %s", got)
 	}
 }
 
@@ -188,7 +158,7 @@ func TestSafeFSWritesRecordOwnershipAndRefusesForeignDeletes(t *testing.T) {
 		t.Fatalf("foreign file: %v", err)
 	}
 	// …unless it is empty.
-	empty := filepath.Join(root, "proposals", "empty.md")
+	empty := filepath.Join(root, "summaries", "empty.md")
 	if err := os.WriteFile(empty, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -314,7 +284,7 @@ func TestEngineOpensStoreBesideItsDataAndNeverInMemoryRoot(t *testing.T) {
 		t.Fatal("database must not live in the memory repository")
 	}
 	var tables int
-	if err := eng.store.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'`).Scan(&tables); err != nil || tables < 8 {
+	if err := eng.store.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'`).Scan(&tables); err != nil || tables != 4 {
 		t.Fatalf("tables %d err %v", tables, err)
 	}
 }
@@ -345,80 +315,25 @@ func TestOpenStoreHandlesSpaceInPath(t *testing.T) {
 	}
 }
 
-// TestOpenLegacyMemoryDBWithWatchersAndInboxTables verifies that opening an
-// existing memory.db containing retired watchers and inbox tables succeeds
-// cleanly without error.
-func TestOpenLegacyMemoryDBWithWatchersAndInboxTables(t *testing.T) {
-	ctx := t.Context()
+func TestOpenRejectsLegacyMemoryDatabase(t *testing.T) {
 	root := t.TempDir()
-	homeDir := filepath.Join(root, "home")
-	dataDir := filepath.Join(root, "data")
-	memDir := filepath.Join(root, "memory")
-	t.Setenv("HOME", homeDir)
-	t.Setenv(dataDirEnv, dataDir)
-	t.Setenv(duraMemoryEnv, memDir)
-	if err := os.MkdirAll(dataDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	dbPath := DefaultDBPath(dataDir)
-	rawDB, err := sql.Open("sqlite", dbPath)
+	t.Setenv("HOME", root)
+	dbPath := filepath.Join(root, "memory.db")
+	raw, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	legacyDDL := `
-CREATE TABLE watchers (
-	id TEXT PRIMARY KEY,
-	kind TEXT NOT NULL,
-	scope TEXT,
-	name TEXT,
-	spec_json TEXT NOT NULL,
-	state_json TEXT,
-	enabled INTEGER DEFAULT 1,
-	once INTEGER DEFAULT 0,
-	cooldown_sec INTEGER DEFAULT 0,
-	last_fired_at TEXT,
-	created_at TEXT
-);
-CREATE TABLE inbox (
-	id TEXT PRIMARY KEY,
-	source TEXT,
-	scope TEXT,
-	title TEXT NOT NULL,
-	body TEXT,
-	payload_json TEXT,
-	status TEXT NOT NULL,
-	created_at TEXT,
-	acked_at TEXT
-);
-CREATE INDEX inbox_status_created ON inbox(status, created_at);
-INSERT INTO watchers (id, kind, scope, name, spec_json, enabled, created_at) VALUES ('w_old', 'notify', 'global', 'old', '{"condition":"done"}', 1, '2026-12-01T00:00:00Z');
-INSERT INTO inbox (id, source, scope, title, body, payload_json, status, created_at) VALUES ('i_old', 'control', 'global', 'old item', 'body', '{}', 'pending', '2026-12-01T00:00:00Z');
-`
-	if _, err := rawDB.ExecContext(ctx, legacyDDL); err != nil {
-		_ = rawDB.Close()
-		t.Fatalf("seed legacy tables: %v", err)
-	}
-	if err := rawDB.Close(); err != nil {
+	_, err = raw.ExecContext(t.Context(), "CREATE TABLE revisions (id TEXT PRIMARY KEY)")
+	if err := errors.Join(err, raw.Close()); err != nil {
 		t.Fatal(err)
 	}
-
-	eng, err := Open(Config{DataDir: dataDir, MemoryDir: memDir})
-	if err != nil {
-		t.Fatalf("Open legacy memory.db failed: %v", err)
+	eng, err := Open(Config{DataDir: root, MemoryDir: filepath.Join(root, "markdown"), DBPath: dbPath})
+	if err == nil {
+		t.Cleanup(func() { _ = eng.Close() })
+		t.Fatal("legacy schema accepted")
 	}
-	defer eng.Close()
-
-	res, err := eng.AddMemory(ctx, MemoryAddInput{
-		Text:  "legacy db still writable",
-		Scope: "global",
-		Kind:  "fact",
-	})
-	if err != nil || res.ID == "" {
-		t.Fatalf("AddMemory on legacy db: res=%+v err=%v", res, err)
-	}
-	snap := eng.StatusSnapshot()
-	if snap.ActiveRevisions != 1 {
-		t.Fatalf("StatusSnapshot ActiveRevisions=%d, want 1", snap.ActiveRevisions)
+	if !strings.Contains(err.Error(), "请先移走 memory.db") {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }
 

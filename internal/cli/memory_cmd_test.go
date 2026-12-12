@@ -72,26 +72,16 @@ func TestDuraMemoryHookMCPCLIDispatch(t *testing.T) {
 		t.Fatalf("dura hook codex session-start failed: err=%v out=%q", err, stdout)
 	}
 
-	// 3. `dura mcp` exposes all 4 pure memory tools over JSON-RPC stdio.
+	// 3. `dura mcp` exposes all 3 memory tools over JSON-RPC stdio.
 	mcpReq := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}` + "\n" +
 		`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}` + "\n"
 	stdout, _, err = runCmd("dura", []string{"mcp"}, mcpReq)
 	if err != nil {
 		t.Fatalf("dura mcp failed: %v", err)
 	}
-	for _, want := range []string{`"dura-memory"`, `"memory_add"`, `"memory_context"`, `"memory_recall"`, `"memory_trace"`} {
+	for _, want := range []string{`"dura-memory"`, `"memory_add"`, `"memory_context"`, `"memory_recall"`} {
 		if !strings.Contains(stdout, want) {
 			t.Fatalf("dura mcp output missing %s: %s", want, stdout)
 		}
-	}
-
-	// 4. `dura memory migrate-control-db` migrates our isolated DB to a new path.
-	migratedDB := filepath.Join(t.TempDir(), "migrated.db")
-	stdout, _, err = runCmd("dura", []string{"memory", "migrate-control-db", "--from", filepath.Join(dataDir, "memory.db"), "--to", migratedDB}, "")
-	if err != nil || !strings.Contains(stdout, `"integrityOK": true`) {
-		t.Fatalf("dura memory migrate-control-db failed: err=%v out=%s", err, stdout)
-	}
-	if _, err := os.Stat(migratedDB); err != nil {
-		t.Fatalf("expected migrated DB to exist: %v", err)
 	}
 }

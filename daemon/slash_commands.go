@@ -29,7 +29,7 @@ const (
 
 const btwSystemPrompt = "You are answering a brief side question (/btw) from the user based on the recent conversation context. Answer directly and concisely without invoking tools or modifying session state."
 
-const recallSystemPrompt = "You are Dura's read-only memory recall assistant. Use ONLY the provided read-only memory tools (memory_recall, memory_trace, memory_context) to find concise, high-signal facts, decisions, and pitfalls relevant to the user's query. Cite sources inline for each recalled item (e.g., memory IDs like m_..., topic card paths, or summary filenames returned by the tools). When finished, output ONLY the concise synthesized recall summary body (no <dura-memory> tags) in plain Markdown under 4000 bytes."
+const recallSystemPrompt = "You are Dura's read-only memory recall assistant. Use ONLY the provided read-only memory tools (memory_recall, memory_context) to find concise, high-signal facts, decisions, and pitfalls relevant to the user's query. Cite sources inline for each recalled item (e.g., read keys such as topic card paths, summary filenames, or daily notes returned by the tools). When finished, output ONLY the concise synthesized recall summary body (no <dura-memory> tags) in plain Markdown under 4000 bytes."
 
 // compactKeepLast is the number of recent messages /compact retains; it matches
 // the TUI's default so both frontends compact the same way.

@@ -100,7 +100,7 @@ func (s *mcpSession) call(name string, arguments any) map[string]any {
 	return value
 }
 
-func TestMCPListsExactlyFourTools(t *testing.T) {
+func TestMCPListsExactlyThreeTools(t *testing.T) {
 	session := newMCPSession(t)
 	reply := session.rpc("tools/list", nil, false)
 	result, ok := reply["result"].(map[string]any)
@@ -108,7 +108,7 @@ func TestMCPListsExactlyFourTools(t *testing.T) {
 		t.Fatalf("tools/list: %+v", reply)
 	}
 	tools, _ := result["tools"].([]any)
-	want := []string{"memory_add", "memory_context", "memory_recall", "memory_trace"}
+	want := []string{"memory_add", "memory_context", "memory_recall"}
 	if len(tools) != len(want) {
 		t.Fatalf("tool count %d, want %d: %+v", len(tools), len(want), tools)
 	}
@@ -208,41 +208,18 @@ func TestMCPWriteAndReadPathEndToEnd(t *testing.T) {
 		t.Fatalf("memory_context: %+v", contextResult)
 	}
 
-	// The seeded memory proves the double index: an English failure signature
-	// resolves to the active revision.
-	seedMemory(t, session.engine.store, "m_mcp", []seedRevision{
-		{id: "mc1", scope: added["scope"].(string), title: "缓存", status: "superseded",
-			content: "用惰性 map", from: "2026-11-27T01:00:00Z"},
-		{id: "mc2", parent: "mc1", scope: added["scope"].(string), title: "缓存", status: "active",
-			content: "在构造函数里初始化 map", from: "2026-11-27T02:00:00Z"},
-	}, []MemoryAnchor{{ID: "a_mcp", RevisionID: "mc1", Scope: added["scope"].(string),
-		Type: "failed_hypothesis", Signature: "nil map panic in cache.go",
-		Files: []string{"cache.go"}, Weight: 1.4}})
-	recalled := session.call("memory_recall", map[string]any{
-		"query": "nil map panic", "files": []string{"cache.go"}, "cwd": repo})
+	recalled := session.call("memory_recall", map[string]any{"query": "派生索引", "cwd": repo})
 	hits, _ := recalled["hits"].([]any)
 	if len(hits) != 1 {
 		t.Fatalf("memory_recall: %+v", recalled)
 	}
 	hit, _ := hits[0].(map[string]any)
-	if hit["headRevisionId"] != "mc2" || hit["matchedRevisionId"] != "mc1" {
-		t.Fatalf("recall resolved wrong revision: %+v", hit)
+	if hit["readKey"] != added["path"] {
+		t.Fatalf("unexpected read key: %+v", hit)
 	}
-	if hint, _ := hit["promptHint"].(string); !strings.Contains(hint, "构造函数") {
-		t.Fatalf("prompt hint: %q", hint)
-	}
-
-	trace := session.call("memory_trace", map[string]any{"memory_id": "m_mcp"})
-	revisions, _ := trace["revisions"].([]any)
-	if len(revisions) != 2 {
-		t.Fatalf("memory_trace: %+v", trace)
-	}
-	if read := session.call("memory_trace", map[string]any{"target": added["path"].(string)}); !strings.Contains(read["content"].(string), "派生索引") {
-		t.Fatalf("memory_trace read: %+v", read)
-	}
-	// A bare target that is a memory id is read as one and reports the chain.
-	if chain := session.call("memory_trace", map[string]any{"target": "m_mcp"}); len(chain["revisions"].([]any)) != 2 {
-		t.Fatalf("memory_trace by target: %+v", chain)
+	doc := session.call("memory_recall", map[string]any{"target": hit["readKey"]})
+	if body, _ := doc["content"].(string); !strings.Contains(body, "派生索引") {
+		t.Fatalf("memory_recall target: %+v", doc)
 	}
 }
 

@@ -694,7 +694,7 @@ func TestACPSlashCommandsRecallMinimalPrivilegeBoundsAndInjection(t *testing.T) 
 	for i, toolList := range observedTools {
 		sorted := slices.Clone(toolList)
 		slices.Sort(sorted)
-		want := []string{"memory_context", "memory_recall", "memory_trace"}
+		want := []string{"memory_context", "memory_recall"}
 		if !slices.Equal(sorted, want) {
 			t.Fatalf("recall step %d exposed tools %v, want strictly %v", i, sorted, want)
 		}
