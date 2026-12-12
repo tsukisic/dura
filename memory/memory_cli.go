@@ -89,7 +89,7 @@ func runMemoryCommand(ctx context.Context, args []string, stdout, stderr io.Writ
 			flags.StringVar(&in.Kind, "kind", "note", "记忆类型：note、decision、fact、preference、failure、success、task、hint")
 			bindCwdScopeFlags(flags, &in.Cwd, &in.Scope)
 			flags.StringVar(&in.Source, "source", "cli", "来源标记")
-			flags.StringVar(&in.Origin, "origin", "", "调用方名称，如 claude-code、codex")
+			flags.StringVar(&in.Origin, "origin", "", "调用方名称，如 codex 或 dura")
 			flags.StringVar(&in.Session, "session", "", "上游会话 id")
 			flags.IntVar(&in.Turn, "turn", 0, "会话轮次")
 			var files string
@@ -155,7 +155,7 @@ func runMemoryCommand(ctx context.Context, args []string, stdout, stderr io.Writ
 			var in ConsolidateInput
 			var quiet int
 			var quietSet bool
-			flags.BoolVar(&in.ScanSessions, "scan-sessions", false, "先扫描四大家原生会话，再整理（首次自动跳过历史旧会话）")
+			flags.BoolVar(&in.ScanSessions, "scan-sessions", false, "先扫描已支持的原生会话，再整理（首次自动跳过历史旧会话）")
 			flags.BoolVar(&in.IncludeExisting, "include-existing", false, "配合 --scan-sessions：包含首次扫描前已存在的历史会话")
 			flags.BoolVar(&in.RebuildSummary, "rebuild-summary", false, "忽略 Stage 2 水位线，基于已有总览与全部近期会话档案重编薄核与主题卡")
 			flags.BoolVar(&in.DryRun, "dry-run", false, "只报告会读到哪些证据，不调模型也不写盘")

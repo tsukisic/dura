@@ -86,23 +86,16 @@ func TestHookSessionStartUsesEachHostSchema(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	out, stderr := runHook(t, []string{"claude", "session-start"},
-		`{"session_id":"s-1","cwd":"`+fixture.workspace+`","hook_event_name":"SessionStart","source":"startup"}`)
+	out, stderr := runHook(t, []string{"codex", "session-start"}, `{"session_id":"s-2","cwd":"`+fixture.workspace+`"}`)
 	if stderr != "" {
-		t.Fatalf("claude stderr: %q", stderr)
+		t.Fatalf("codex stderr: %q", stderr)
 	}
 	output, ok := hookJSON(t, out)["hookSpecificOutput"].(map[string]any)
 	if !ok || output["hookEventName"] != "SessionStart" {
-		t.Fatalf("claude session-start: %q", out)
+		t.Fatalf("codex session-start: %q", out)
 	}
-	if text, _ := output["additionalContext"].(string); !strings.Contains(text, "保持 WAL 注入测试") ||
+	if text := additionalContext(t, out); !strings.Contains(text, "保持 WAL 注入测试") ||
 		!strings.Contains(text, "<dura-memory>") || !strings.Contains(text, "</dura-memory>") {
-		t.Fatalf("claude context: %q", text)
-	}
-
-	// Codex sends the same shape and gets the same shape back.
-	out, _ = runHook(t, []string{"codex", "session-start"}, `{"session_id":"s-2","cwd":"`+fixture.workspace+`"}`)
-	if text := additionalContext(t, out); !strings.Contains(text, "保持 WAL 注入测试") {
 		t.Fatalf("codex context: %q", text)
 	}
 
@@ -116,7 +109,7 @@ func TestHookSessionStartUsesEachHostSchema(t *testing.T) {
 
 func TestHookSessionStartStaysQuietWithoutMemory(t *testing.T) {
 	newHookFixture(t)
-	for _, host := range []string{"claude", "codex", "agy"} {
+	for _, host := range []string{"dura", "codex", "agy"} {
 		out, stderr := runHook(t, []string{host, "session-start"}, `{"session_id":"empty","cwd":"/tmp"}`)
 		if out != "{}" {
 			t.Fatalf("%s injected without memory: %q (stderr %q)", host, out, stderr)
@@ -132,11 +125,11 @@ func TestHookAlwaysAnswersJSONAndExitsZero(t *testing.T) {
 		stdin string
 	}{
 		{"unknown host", []string{"pi", "session-start"}, `{}`},
-		{"unknown event", []string{"claude", "on-think"}, `{}`},
-		{"one argument", []string{"claude"}, `{}`},
-		{"empty stdin", []string{"claude", "session-start"}, ""},
-		{"not json", []string{"claude", "session-start"}, "hello"},
-		{"unknown flag", []string{"claude", "session-start", "--nope"}, `{}`},
+		{"unknown event", []string{"codex", "on-think"}, `{}`},
+		{"one argument", []string{"codex"}, `{}`},
+		{"empty stdin", []string{"codex", "session-start"}, ""},
+		{"not json", []string{"codex", "session-start"}, "hello"},
+		{"unknown flag", []string{"codex", "session-start", "--nope"}, `{}`},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -153,7 +146,7 @@ func TestHookHelpPrintsUsageAndStaysQuiet(t *testing.T) {
 	if err := runHookCommand(context.Background(), []string{"-h"}, strings.NewReader(""), &stdout, new(bytes.Buffer)); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(stdout.String(), "dura hook <claude|codex|agy|dura>") {
+	if !strings.Contains(stdout.String(), "dura hook <codex|agy|dura>") {
 		t.Fatalf("usage: %q", stdout.String())
 	}
 }
@@ -169,7 +162,7 @@ func TestHookBudgetStaysInsideATurn(t *testing.T) {
 // their schema, so the adapter declines instead.
 func TestHookPreInvocationIsAntigravityOnly(t *testing.T) {
 	newHookFixture(t)
-	for _, host := range []string{"claude", "codex"} {
+	for _, host := range []string{"dura", "codex"} {
 		out, stderr := runHook(t, []string{host, "pre-invocation"}, `{"session_id":"s","cwd":"/tmp"}`)
 		if out != "{}" {
 			t.Fatalf("%s pre-invocation answered %q", host, out)

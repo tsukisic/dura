@@ -34,14 +34,13 @@ type MemoryContextResult struct {
 }
 
 // ContextInput configures facet A lookup. Hook SessionStart passes SessionID,
-// Host, and DeferAmbiguousTopics so multi-topic directories (e.g. obsidian_lib)
+// and DeferAmbiguousTopics so multi-topic directories (e.g. obsidian_lib)
 // or global workspaces wait for first-turn Jev routing instead of dumping
 // unrelated cards at session start.
 type ContextInput struct {
 	Cwd                  string `json:"cwd,omitempty"`
 	Scope                string `json:"scope,omitempty"`
 	SessionID            string `json:"sessionId,omitempty"`
-	Host                 string `json:"host,omitempty"`
 	DeferAmbiguousTopics bool   `json:"deferAmbiguousTopics,omitempty"`
 }
 
@@ -99,8 +98,7 @@ func (e *MemoryEngine) ContextForSessionWithContext(ctx context.Context, in Cont
 	// Compute the exact subset of topic cards that fit within the host's
 	// SessionStart budget so route_state only records cards the model actually
 	// received (never cards omitted due to byte/rune budget).
-	maxBytes, maxRunes := hookSessionBudget(in.Host)
-	_, injectedSlugs := renderSessionContext(result, maxBytes, maxRunes)
+	_, injectedSlugs := renderSessionContext(result, hookContextBytes)
 	result.InjectedTopics = injectedSlugs
 
 	if session := strings.TrimSpace(in.SessionID); session != "" && e.store != nil {
