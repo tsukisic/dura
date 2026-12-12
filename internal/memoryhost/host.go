@@ -106,7 +106,11 @@ func (h *Host) StatusSnapshot(ctx context.Context) (json.RawMessage, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return json.Marshal(h.engine.StatusSnapshot())
+	status, err := h.engine.StatusSnapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(status)
 }
 
 func (h *Host) ReadOnlyTools(defaultCWD string) []agent.Tool {

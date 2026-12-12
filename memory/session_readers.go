@@ -192,12 +192,12 @@ type watermark struct {
 	UpdatedAt         string
 }
 
-func loadWatermark(store *Store, jobID, key string) (watermark, bool, error) {
+func loadWatermark(ctx context.Context, store *Store, jobID, key string) (watermark, bool, error) {
 	if store == nil {
 		return watermark{}, false, nil
 	}
 	row := watermark{JobID: jobID, Key: key}
-	err := store.db.QueryRow(`SELECT COALESCE(cursor_ts, ''), COALESCE(cursor_offset, 0),
+	err := store.db.QueryRowContext(ctx, `SELECT COALESCE(cursor_ts, ''), COALESCE(cursor_offset, 0),
 			COALESCE(prefix_fingerprint, ''), status, COALESCE(retry_count, 0),
 			COALESCE(last_error, ''), COALESCE(updated_at, '')
 		FROM watermarks WHERE job_id = ? AND key = ?`, jobID, key).
@@ -212,11 +212,11 @@ func loadWatermark(store *Store, jobID, key string) (watermark, bool, error) {
 	return row, true, nil
 }
 
-func saveWatermark(store *Store, row watermark) error {
+func saveWatermark(ctx context.Context, store *Store, row watermark) error {
 	if store == nil {
 		return nil
 	}
-	_, err := store.db.Exec(`INSERT INTO watermarks
+	_, err := store.db.ExecContext(ctx, `INSERT INTO watermarks
 			(job_id, key, cursor_ts, cursor_offset, prefix_fingerprint, status, retry_count, last_error, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(job_id, key) DO UPDATE SET cursor_ts = excluded.cursor_ts,
@@ -226,6 +226,24 @@ func saveWatermark(store *Store, row watermark) error {
 		row.JobID, row.Key, row.CursorTS, row.CursorOffset, row.PrefixFingerprint,
 		row.Status, row.RetryCount, row.LastError, row.UpdatedAt)
 	return err
+}
+
+// recordWatermarkFailure updates retry metadata while preserving the last
+// successful cursor, including when another scan advanced it in the meantime.
+func recordWatermarkFailure(ctx context.Context, store *Store, jobID, key, status string, cause error, now time.Time) error {
+	if store == nil {
+		return nil
+	}
+	_, err := store.db.ExecContext(ctx, `INSERT INTO watermarks (job_id, key, status, retry_count, last_error, updated_at)
+  VALUES (?, ?, ?, 1, ?, ?)
+  ON CONFLICT(job_id, key) DO UPDATE SET status = excluded.status,
+   retry_count = COALESCE(watermarks.retry_count, 0) + 1, last_error = excluded.last_error,
+   updated_at = excluded.updated_at`, jobID, key, status, truncateBytes(oneLineText(cause.Error()), 500),
+		now.UTC().Format(time.RFC3339))
+	if err != nil {
+		return fmt.Errorf("记录 %s/%s 的失败状态: %w", jobID, key, err)
+	}
+	return nil
 }
 
 // sessionSource is one file to read, with the agent whose schema it follows.
@@ -398,7 +416,11 @@ func (s *sessionScanner) scan(ctx context.Context) (SessionScanReport, error) {
 		return report, err
 	}
 	if s.baselineOnFirstRun && !s.force {
-		if _, found, err := loadWatermark(s.engine.store, sessionScanJob, sessionBaselineKey); err == nil && !found {
+		_, found, err := loadWatermark(ctx, s.engine.store, sessionScanJob, sessionBaselineKey)
+		if err != nil {
+			return report, fmt.Errorf("读取会话扫描基线: %w", err)
+		}
+		if !found {
 			return s.establishBaseline(ctx, sources)
 		}
 	}
@@ -463,7 +485,7 @@ func (s *sessionScanner) establishBaseline(ctx context.Context, sources []sessio
 		}
 		key := source.Agent + "/" + item.SessionID
 		cursorTS := info.ModTime().UTC().Format(time.RFC3339)
-		if err := saveWatermark(s.engine.store, watermark{
+		if err := saveWatermark(ctx, s.engine.store, watermark{
 			JobID:             sessionScanJob,
 			Key:               key,
 			CursorOffset:      info.Size(),
@@ -478,7 +500,7 @@ func (s *sessionScanner) establishBaseline(ctx context.Context, sources []sessio
 		report.SkippedBaseline++
 		report.Sessions = append(report.Sessions, item)
 	}
-	if err := saveWatermark(s.engine.store, watermark{
+	if err := saveWatermark(ctx, s.engine.store, watermark{
 		JobID:     sessionScanJob,
 		Key:       sessionBaselineKey,
 		CursorTS:  stamp,
@@ -551,27 +573,27 @@ func (s *sessionScanner) scanFile(ctx context.Context, source sessionSource) Ses
 	if source.Agent == "dura" {
 		return s.scanDuraSession(ctx, source)
 	}
-	item := SessionScanItem{Agent: source.Agent, Path: source.Path}
+	item := SessionScanItem{Agent: source.Agent, Path: source.Path, SessionID: sessionIDForPath(source.Agent, source.Path)}
 	failItem := func(err error, record bool) SessionScanItem {
 		item.Status = sessionStatusRetry
-		item.Error = err.Error()
 		if record {
-			s.fail(source, err, item)
+			err = errors.Join(err, recordWatermarkFailure(ctx, s.engine.store, sessionScanJob,
+				item.Agent+"/"+item.SessionID, sessionStatusRetry, err, s.now))
 		}
+		item.Error = err.Error()
 		return item
 	}
 	info, err := os.Stat(source.Path)
 	if err != nil {
 		return failItem(err, true)
 	}
-	item.SessionID = sessionIDForPath(source.Agent, source.Path)
 	size := info.Size()
 	fingerprint, err := prefixFingerprint(source.Path)
 	if err != nil {
 		return failItem(err, true)
 	}
 	key := source.Agent + "/" + item.SessionID
-	previous, found, err := loadWatermark(s.engine.store, sessionScanJob, key)
+	previous, found, err := loadWatermark(ctx, s.engine.store, sessionScanJob, key)
 	if err != nil {
 		return failItem(err, false)
 	}
@@ -594,7 +616,7 @@ func (s *sessionScanner) scanFile(ctx context.Context, source sessionSource) Ses
 			Status:            sessionStatusDelegated,
 			UpdatedAt:         s.now.UTC().Format(time.RFC3339),
 		}
-		if err := saveWatermark(s.engine.store, next); err != nil {
+		if err := saveWatermark(ctx, s.engine.store, next); err != nil {
 			return failItem(err, false)
 		}
 		item.Status = sessionStatusDelegated
@@ -629,7 +651,7 @@ func (s *sessionScanner) scanFile(ctx context.Context, source sessionSource) Ses
 			Status:            sessionStatusDelegated,
 			UpdatedAt:         s.now.UTC().Format(time.RFC3339),
 		}
-		if err := saveWatermark(s.engine.store, next); err != nil {
+		if err := saveWatermark(ctx, s.engine.store, next); err != nil {
 			return failItem(err, false)
 		}
 		item.Status = sessionStatusDelegated
@@ -663,7 +685,7 @@ func (s *sessionScanner) scanFile(ctx context.Context, source sessionSource) Ses
 		CursorTS: lastTurnAt.UTC().Format(time.RFC3339), PrefixFingerprint: fingerprint,
 		Status: sessionStatusOK, UpdatedAt: s.now.UTC().Format(time.RFC3339)}
 	if s.filterTransient && isTransientSessionPath(transcript.Cwd, transcript.Scope) {
-		if err := saveWatermark(s.engine.store, next); err != nil {
+		if err := saveWatermark(ctx, s.engine.store, next); err != nil {
 			return failItem(err, false)
 		}
 		item.Status = sessionStatusTransient
@@ -677,27 +699,11 @@ func (s *sessionScanner) scanFile(ctx context.Context, source sessionSource) Ses
 		}
 		item.Events = events
 	}
-	if err := saveWatermark(s.engine.store, next); err != nil {
+	if err := saveWatermark(ctx, s.engine.store, next); err != nil {
 		return failItem(err, false)
 	}
 	item.Status = sessionStatusScanned
 	return item
-}
-
-// fail records a retryable failure. It never writes ok: the next scan must try
-// the file again, up to the retry limit.
-func (s *sessionScanner) fail(source sessionSource, cause error, item SessionScanItem) {
-	key := source.Agent + "/" + item.SessionID
-	previous, found, err := loadWatermark(s.engine.store, sessionScanJob, key)
-	if err != nil || !found {
-		previous = watermark{JobID: sessionScanJob, Key: key}
-	}
-	previous.Status = sessionStatusRetry
-	previous.RetryCount++
-	previous.LastError = truncateBytes(oneLineText(cause.Error()), 500)
-	previous.CursorOffset = 0
-	previous.UpdatedAt = s.now.UTC().Format(time.RFC3339)
-	_ = saveWatermark(s.engine.store, previous)
 }
 
 // writeEvents turns new turns into journal events. Each event is one chunk of
@@ -733,7 +739,7 @@ func (s *sessionScanner) writeEvents(ctx context.Context, transcript SessionTran
 		}
 		repo := strings.TrimPrefix(scope, "project:")
 		repo = strings.TrimPrefix(repo, "dir:")
-		result, err := s.engine.store.db.Exec(`INSERT OR IGNORE INTO events
+		result, err := s.engine.store.db.ExecContext(ctx, `INSERT OR IGNORE INTO events
 				(id, source, kind, scope, repo, cwd, branch, commit_sha, session_id, turn_seq, ts, payload_ref, body, created_at)
 			VALUES (?, ?, 'transcript', ?, ?, ?, '', '', ?, ?, ?, ?, ?, ?)`,
 			id, "session:"+transcript.Agent, scope, repo, transcript.Cwd,
@@ -743,9 +749,11 @@ func (s *sessionScanner) writeEvents(ctx context.Context, transcript SessionTran
 		}
 		// The id already existed when an overlapping read saw this span, so the
 		// report counts only what was actually written.
-		if affected, err := result.RowsAffected(); err == nil && affected > 0 {
-			written++
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return written, err
 		}
+		written += int(affected)
 	}
 	return written, nil
 }

@@ -70,8 +70,7 @@ func openStore(path string) (*Store, error) {
 	db.SetMaxOpenConns(1)
 	store := &Store{db: db}
 	if err := store.initSchema(); err != nil {
-		_ = db.Close()
-		return nil, err
+		return nil, errors.Join(err, db.Close())
 	}
 	return store, nil
 }
@@ -129,9 +128,15 @@ CREATE TABLE IF NOT EXISTS route_state (
 	injected_json TEXT NOT NULL,
 	last_prompt_hash TEXT NOT NULL,
 	degraded_noticed INTEGER NOT NULL,
-	last_event_id TEXT NOT NULL DEFAULT '',
-	last_result_json TEXT NOT NULL DEFAULT '{}',
 	updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS route_events (
+ session_id TEXT NOT NULL REFERENCES route_state(session_id) ON DELETE CASCADE,
+ scope TEXT NOT NULL,
+ event_id TEXT NOT NULL,
+ result_json TEXT NOT NULL,
+ PRIMARY KEY (session_id, scope, event_id)
 );
 `
 
@@ -158,7 +163,7 @@ func (s *Store) initSchema() (err error) {
 	var legacy int
 	if err := conn.QueryRowContext(ctx, `SELECT EXISTS (
 		SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name NOT IN
-		('events', 'watermarks', 'file_ownership', 'route_state') AND name NOT GLOB 'sqlite_*'
+		('events', 'watermarks', 'file_ownership', 'route_state', 'route_events') AND name NOT GLOB 'sqlite_*'
 	)`).Scan(&legacy); err != nil {
 		return err
 	}
@@ -168,11 +173,36 @@ func (s *Store) initSchema() (err error) {
 	if _, err := conn.ExecContext(ctx, storeSchema); err != nil {
 		return err
 	}
+	if err := migrateLastRouteResult(ctx, conn); err != nil {
+		return fmt.Errorf("迁移会话路由回执: %w", err)
+	}
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
 		return err
 	}
 	committed = true
 	return nil
+}
+
+// migrateLastRouteResult runs inside the schema transaction. Use the scope from
+// the saved result because later session-start hooks can update route_state.scope.
+func migrateLastRouteResult(ctx context.Context, conn *sql.Conn) error {
+	var legacy bool
+	if err := conn.QueryRowContext(ctx, `SELECT EXISTS (
+   SELECT 1 FROM pragma_table_info('route_state') WHERE name = 'last_event_id'
+ )`).Scan(&legacy); err != nil || !legacy {
+		return err
+	}
+	// Removing the old fields in the same transaction keeps a receipt that was
+	// acknowledged and pruned from being restored on the next open.
+	_, err := conn.ExecContext(ctx, `
+  INSERT INTO route_events (session_id, scope, event_id, result_json)
+  SELECT session_id, json_extract(last_result_json, '$.scope'), last_event_id, last_result_json
+  FROM route_state WHERE last_event_id <> ''
+  ON CONFLICT(session_id, scope, event_id) DO NOTHING;
+  ALTER TABLE route_state DROP COLUMN last_event_id;
+  ALTER TABLE route_state DROP COLUMN last_result_json;
+ `)
+	return err
 }
 
 type SafeFS struct {
@@ -506,8 +536,7 @@ func openMemory(memRoot, dbPath string) (*Store, *SafeFS, error) {
 	}
 	files, err := newSafeFS(store, memRoot)
 	if err != nil {
-		_ = store.close()
-		return nil, nil, err
+		return nil, nil, errors.Join(err, store.close())
 	}
 	return store, files, nil
 }

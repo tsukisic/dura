@@ -189,7 +189,7 @@ func TestStage2ThinCoreTopicCardsAndSelectiveWorkspaceLoading(t *testing.T) {
 	}
 
 	// 6. Watermark status is ok with zero error.
-	wm, ok, err := loadWatermark(store, stage2SummaryJob, stage2SummaryKey)
+	wm, ok, err := loadWatermark(t.Context(), store, stage2SummaryJob, stage2SummaryKey)
 	if err != nil || !ok || wm.Status != sessionStatusOK || wm.LastError != "" {
 		t.Fatalf("unexpected stage2 watermark: ok=%v wm=%+v err=%v", ok, wm, err)
 	}
@@ -251,7 +251,7 @@ func TestStage2NeverSilentlyTruncatesOverHardBudget(t *testing.T) {
 	if string(data) != existingContent {
 		t.Fatalf("over-budget run overwrote existing summary: len=%d", len(data))
 	}
-	wm, ok, err := loadWatermark(store, stage2SummaryJob, stage2SummaryKey)
+	wm, ok, err := loadWatermark(t.Context(), store, stage2SummaryJob, stage2SummaryKey)
 	if err != nil || !ok || wm.Status != "error" || wm.CursorTS != "" || !strings.Contains(wm.LastError, "超出硬上限") {
 		t.Fatalf("expected error watermark without advancing cursor, got ok=%v wm=%+v err=%v", ok, wm, err)
 	}
@@ -463,7 +463,7 @@ func TestBrokenJSONIsRejectedInStage1AndStage2(t *testing.T) {
 	if _, _, err := engine.runStage1SessionSummaries(context.Background(), client, mustTime(t, "2026-11-28T12:00:00Z"), nil); err == nil {
 		t.Fatal("expected error for non-JSON Stage 1 reply")
 	}
-	if wm, ok, err := loadWatermark(store, stage1SummaryJob, "antigravity/sess-bad"); err != nil || ok {
+	if wm, ok, err := loadWatermark(t.Context(), store, stage1SummaryJob, "antigravity/sess-bad"); err != nil || ok {
 		t.Fatalf("broken Stage 1 reply must not advance watermark: ok=%v wm=%+v err=%v", ok, wm, err)
 	}
 }
@@ -595,7 +595,7 @@ func TestStage2ActivityDigestLightCouplingAndPagination(t *testing.T) {
 	if len(stage2BPrompts) != 1 || !strings.Contains(stage2BPrompts[0], "浏览器刷力扣第 98 题") {
 		t.Fatalf("Stage 2B prompt missing routed activity digest:\n%s", strings.Join(stage2BPrompts, "\n---\n"))
 	}
-	wm, ok, err := loadWatermark(store, stage2SummaryJob, stage2ActivityKey)
+	wm, ok, err := loadWatermark(t.Context(), store, stage2SummaryJob, stage2ActivityKey)
 	if err != nil || !ok || wm.CursorTS == "" || wm.PrefixFingerprint == "" {
 		t.Fatalf("expected activity digest watermark to advance: ok=%v wm=%+v err=%v", ok, wm, err)
 	}

@@ -248,7 +248,7 @@ func TestSessionScanDoubleKeyWatermark(t *testing.T) {
 	if report.SkippedActive != 1 || report.Scanned != 0 || report.Events != 0 {
 		t.Fatalf("active session read: %+v", report)
 	}
-	if row, ok, _ := loadWatermark(store, sessionScanJob, "codex/0199aabb-ccdd-eeff-0011-223344556677"); ok && row.Status == sessionStatusOK {
+	if row, ok, _ := loadWatermark(t.Context(), store, sessionScanJob, "codex/0199aabb-ccdd-eeff-0011-223344556677"); ok && row.Status == sessionStatusOK {
 		t.Fatalf("active session marked ok: %+v", row)
 	}
 
@@ -263,7 +263,7 @@ func TestSessionScanDoubleKeyWatermark(t *testing.T) {
 		t.Fatalf("first read: %+v", report)
 	}
 	key := "codex/0199aabb-ccdd-eeff-0011-223344556677"
-	first, ok, err := loadWatermark(store, sessionScanJob, key)
+	first, ok, err := loadWatermark(t.Context(), store, sessionScanJob, key)
 	if err != nil || !ok {
 		t.Fatalf("watermark: %v %+v", err, first)
 	}
@@ -297,7 +297,7 @@ func TestSessionScanDoubleKeyWatermark(t *testing.T) {
 	if report.Scanned != 1 || report.Events != 1 {
 		t.Fatalf("tail read: %+v", report)
 	}
-	second, _, _ := loadWatermark(store, sessionScanJob, key)
+	second, _, _ := loadWatermark(t.Context(), store, sessionScanJob, key)
 	if second.CursorOffset <= first.CursorOffset {
 		t.Fatalf("cursor did not advance: %d -> %d", first.CursorOffset, second.CursorOffset)
 	}
@@ -348,7 +348,7 @@ func TestSessionScanDoubleKeyWatermark(t *testing.T) {
 	if !found {
 		t.Fatal("rewritten content not ingested")
 	}
-	third, _, _ := loadWatermark(store, sessionScanJob, key)
+	third, _, _ := loadWatermark(t.Context(), store, sessionScanJob, key)
 	if third.PrefixFingerprint == first.PrefixFingerprint {
 		t.Fatal("fingerprint did not change with the rewrite")
 	}
@@ -380,7 +380,7 @@ func TestSessionScanFailureIsRetryable(t *testing.T) {
 	if report.Retryable != 1 {
 		t.Fatalf("broken line not reported: %+v", report.Sessions)
 	}
-	row, ok, err := loadWatermark(store, sessionScanJob, "pi/broken")
+	row, ok, err := loadWatermark(t.Context(), store, sessionScanJob, "pi/broken")
 	if err != nil || !ok {
 		t.Fatalf("watermark: %v", err)
 	}
@@ -401,7 +401,7 @@ func TestSessionScanFailureIsRetryable(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	row, _, _ = loadWatermark(store, sessionScanJob, "pi/broken")
+	row, _, _ = loadWatermark(t.Context(), store, sessionScanJob, "pi/broken")
 	if row.Status != sessionStatusRetry || row.RetryCount != 3 {
 		t.Fatalf("retry did not grow: %+v", row)
 	}
@@ -421,7 +421,7 @@ func TestSessionScanFailureIsRetryable(t *testing.T) {
 	if report.Scanned != 1 {
 		t.Fatalf("retry did not read the fixed file: %+v", report.Sessions)
 	}
-	row, _, _ = loadWatermark(store, sessionScanJob, "pi/broken")
+	row, _, _ = loadWatermark(t.Context(), store, sessionScanJob, "pi/broken")
 	if row.Status != sessionStatusOK {
 		t.Fatalf("fixed file not ok: %+v", row)
 	}
@@ -441,7 +441,7 @@ func TestSessionScanFailureIsRetryable(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	row, _, _ = loadWatermark(store, sessionScanJob, "pi/broken")
+	row, _, _ = loadWatermark(t.Context(), store, sessionScanJob, "pi/broken")
 	if row.Status == sessionStatusOK {
 		t.Fatalf("a failing file was marked ok: %+v", row)
 	}
@@ -460,6 +460,60 @@ func TestSessionScanFailureIsRetryable(t *testing.T) {
 
 // TestSessionScanTornTailWaits keeps a half-written last line for the next
 // scan: reading it as corruption would make every live session a failure.
+func TestSessionScanReportsWatermarkFailuresWithoutReplacingCursor(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	engine, store, _ := sessionEngine(t)
+	ctx := t.Context()
+	root := t.TempDir()
+	path := writeSessionFile(t, root, "pi/broken.jsonl", "invalid JSON")
+	key := "pi/" + sessionIDForPath("pi", path)
+	initial := watermark{
+		JobID: sessionScanJob, Key: key, Status: sessionStatusOK, CursorTS: "2026-11-01T00:00:00Z",
+		CursorOffset: 42, PrefixFingerprint: "previous", RetryCount: 2,
+	}
+	if err := saveWatermark(ctx, store, initial); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `UPDATE watermarks SET cursor_offset = 'corrupt' WHERE key = ?`, key); err != nil {
+		t.Fatal(err)
+	}
+	scanner := sessionScanner{engine: engine, now: time.Now()}
+	source := sessionSource{Agent: "pi", Path: path}
+	item := scanner.scanFile(ctx, source)
+	if item.Status != sessionStatusRetry || !strings.Contains(item.Error, "corrupt") {
+		t.Fatalf("watermark read failure missing from scan: %+v", item)
+	}
+	var cursor string
+	if err := store.db.QueryRowContext(ctx, `SELECT cursor_offset FROM watermarks WHERE key = ?`, key).Scan(&cursor); err != nil || cursor != "corrupt" {
+		t.Fatalf("read failure changed old cursor: %q, %v", cursor, err)
+	}
+	if err := saveWatermark(ctx, store, initial); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `CREATE TRIGGER deny_watermark_update BEFORE UPDATE ON watermarks
+    BEGIN SELECT RAISE(ABORT, 'write rejected by test'); END`); err != nil {
+		t.Fatal(err)
+	}
+	item = scanner.scanFile(ctx, source)
+	if item.Status != sessionStatusRetry || !strings.Contains(item.Error, "write rejected by test") ||
+		!strings.Contains(item.Error, "invalid character") {
+		t.Fatalf("scan report must include parse and recording failures: %+v", item)
+	}
+	wm, found, err := loadWatermark(ctx, store, sessionScanJob, key)
+	if err != nil || !found || wm != initial {
+		t.Fatalf("write failure changed the watermark: %+v, %v", wm, err)
+	}
+	if _, err := store.db.ExecContext(ctx, `DROP TRIGGER deny_watermark_update`); err != nil {
+		t.Fatal(err)
+	}
+	item = scanner.scanFile(ctx, source)
+	wm, found, err = loadWatermark(ctx, store, sessionScanJob, key)
+	if err != nil || !found || wm.Status != sessionStatusRetry || wm.RetryCount != initial.RetryCount+1 ||
+		wm.CursorOffset != initial.CursorOffset || wm.CursorTS != initial.CursorTS || wm.PrefixFingerprint != initial.PrefixFingerprint {
+		t.Fatalf("retry must update failure metadata while preserving cursor: item=%+v wm=%+v err=%v", item, wm, err)
+	}
+}
+
 func TestSessionScanTornTailWaits(t *testing.T) {
 	engine, store, _ := sessionEngine(t)
 	root := t.TempDir()
@@ -480,7 +534,7 @@ func TestSessionScanTornTailWaits(t *testing.T) {
 	if report.Scanned != 1 || report.Retryable != 0 {
 		t.Fatalf("torn tail treated as failure: %+v", report.Sessions)
 	}
-	row, _, _ := loadWatermark(store, sessionScanJob, "pi/torn")
+	row, _, _ := loadWatermark(t.Context(), store, sessionScanJob, "pi/torn")
 	if row.CursorOffset != int64(len(head)) {
 		t.Fatalf("cursor consumed the torn line: %+v", row)
 	}

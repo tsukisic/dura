@@ -73,29 +73,30 @@ func (e *MemoryEngine) RouteTopics(ctx context.Context, in TopicRouteInput) (Top
 	eventID := strings.TrimSpace(in.EventID)
 	replayable := in.Host == hookHostDura && eventID != ""
 	if persist {
-		// Dura must be able to retry after a crash before scoring finishes.
-		// Other hosts only need to suppress repeated prompt hooks.
 		if in.Host == hookHostAntigravity {
 			eventID = ""
 		}
-		hash := fmt.Sprintf("%x", sha256.Sum256([]byte(eventID+"\x00"+prompt)))
-		var replayed bool
-		err := e.withRouteState(ctx, session, scope.Scope, func(state *routeState) bool {
-			if replayable {
-				if state.lastEventID == eventID && state.lastResult.Scope == scope.Scope {
-					result, replayed = state.lastResult, true
+		if !replayable {
+			hash := fmt.Sprintf("%x", sha256.Sum256([]byte(eventID+"\x00"+prompt)))
+			err := e.withRouteState(ctx, session, scope.Scope, func(state *routeState) bool {
+				if state.lastPromptHash == hash {
+					result.AlreadyRouted = true
+					return false
 				}
-				return false
+				state.lastPromptHash = hash
+				return true
+			})
+			if err != nil || result.AlreadyRouted {
+				return result, err
 			}
-			if state.lastPromptHash == hash {
-				result.AlreadyRouted = true
-				return false
+		} else {
+			cached, err := readRouteEvent(ctx, e.store.db, session, scope.Scope, eventID)
+			if err != nil {
+				return result, err
 			}
-			state.lastPromptHash = hash
-			return true
-		})
-		if err != nil || replayed || result.AlreadyRouted {
-			return result, err
+			if cached != nil {
+				return *cached, nil
+			}
 		}
 	}
 
@@ -153,16 +154,19 @@ func (e *MemoryEngine) RouteTopics(ctx context.Context, in TopicRouteInput) (Top
 		return result.ShouldInject
 	}
 	if persist {
-		if err := e.withRouteState(ctx, session, scope.Scope, func(state *routeState) bool {
-			if !replayable {
-				return finish(state)
+		if !replayable {
+			if err := e.withRouteState(ctx, session, scope.Scope, finish); err != nil {
+				return TopicRouteResult{}, err
 			}
-			if state.lastEventID == eventID && state.lastResult.Scope == scope.Scope {
-				result = state.lastResult
+			return result, nil
+		}
+		if err := e.withRouteEvent(ctx, session, scope.Scope, eventID, func(state *routeState) bool {
+			if state.eventResult != nil {
+				result = *state.eventResult
 				return false
 			}
 			finish(state)
-			state.lastEventID, state.lastResult = eventID, result
+			state.eventResult = &result
 			return true
 		}); err != nil {
 			return TopicRouteResult{}, err
@@ -176,14 +180,17 @@ func (e *MemoryEngine) RouteTopics(ctx context.Context, in TopicRouteInput) (Top
 type routeState struct {
 	injected        []string
 	lastPromptHash  string
-	lastEventID     string
-	lastResult      TopicRouteResult
+	eventResult     *TopicRouteResult
 	degradedNoticed bool
 }
 
 // withRouteState serializes the read and write of one session across processes.
 // The transaction is only held for local work, never across a Jev request.
-func (e *MemoryEngine) withRouteState(ctx context.Context, session, scope string, update func(*routeState) bool) (err error) {
+func (e *MemoryEngine) withRouteState(ctx context.Context, session, scope string, update func(*routeState) bool) error {
+	return e.withRouteEvent(ctx, session, scope, "", update)
+}
+
+func (e *MemoryEngine) withRouteEvent(ctx context.Context, session, scope, eventID string, update func(*routeState) bool) (err error) {
 	conn, err := e.store.db.Conn(ctx)
 	if err != nil {
 		return err
@@ -201,18 +208,19 @@ func (e *MemoryEngine) withRouteState(ctx context.Context, session, scope string
 	}()
 
 	state := routeState{}
-	raw, lastResult := "[]", "{}"
-	err = conn.QueryRowContext(ctx, `SELECT injected_json, last_prompt_hash, degraded_noticed, last_event_id, last_result_json
-		FROM route_state WHERE session_id = ?`, session).Scan(&raw, &state.lastPromptHash, &state.degradedNoticed, &state.lastEventID, &lastResult)
+	raw := "[]"
+	err = conn.QueryRowContext(ctx, `SELECT injected_json, last_prompt_hash, degraded_noticed
+		FROM route_state WHERE session_id = ?`, session).Scan(&raw, &state.lastPromptHash, &state.degradedNoticed)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
 	if err = json.Unmarshal([]byte(raw), &state.injected); err != nil {
 		return fmt.Errorf("读取会话 %s 的已注入主题卡：%w", session, err)
 	}
-	if state.lastEventID != "" {
-		if err = json.Unmarshal([]byte(lastResult), &state.lastResult); err != nil {
-			return fmt.Errorf("读取会话 %s 的最近主题路由结果：%w", session, err)
+	if eventID != "" {
+		state.eventResult, err = readRouteEvent(ctx, conn, session, scope, eventID)
+		if err != nil {
+			return err
 		}
 	}
 	if update(&state) {
@@ -220,24 +228,48 @@ func (e *MemoryEngine) withRouteState(ctx context.Context, session, scope string
 		if err != nil {
 			return err
 		}
-		lastResult, err := json.Marshal(state.lastResult)
+		_, err = conn.ExecContext(ctx, `INSERT INTO route_state
+   (session_id, scope, injected_json, last_prompt_hash, degraded_noticed, updated_at)
+   VALUES (?, ?, ?, ?, ?, ?)
+   ON CONFLICT(session_id) DO UPDATE SET scope = excluded.scope, injected_json = excluded.injected_json,
+    last_prompt_hash = excluded.last_prompt_hash, degraded_noticed = excluded.degraded_noticed, updated_at = excluded.updated_at`,
+			session, scope, string(raw), state.lastPromptHash, state.degradedNoticed, e.now().UTC().Format(time.RFC3339Nano))
 		if err != nil {
 			return err
 		}
-		_, err = conn.ExecContext(ctx, `INSERT INTO route_state
-			(session_id, scope, injected_json, last_prompt_hash, degraded_noticed, last_event_id, last_result_json, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT(session_id) DO UPDATE SET scope = excluded.scope, injected_json = excluded.injected_json,
-				last_prompt_hash = excluded.last_prompt_hash, degraded_noticed = excluded.degraded_noticed, last_event_id = excluded.last_event_id,
-				last_result_json = excluded.last_result_json, updated_at = excluded.updated_at`,
-			session, scope, string(raw), state.lastPromptHash, state.degradedNoticed, state.lastEventID, string(lastResult), e.now().UTC().Format(time.RFC3339Nano))
-		if err != nil {
-			return err
+		if eventID != "" {
+			result, err := json.Marshal(state.eventResult)
+			if err != nil {
+				return err
+			}
+			if _, err := conn.ExecContext(ctx, `INSERT INTO route_events (session_id, scope, event_id, result_json)
+    VALUES (?, ?, ?, ?)`, session, scope, eventID, string(result)); err != nil {
+				return err
+			}
 		}
 	}
 	_, err = conn.ExecContext(ctx, "COMMIT")
 	committed = err == nil
 	return err
+}
+
+func readRouteEvent(ctx context.Context, queryer interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, session, scope, eventID string) (*TopicRouteResult, error) {
+	var raw string
+	err := queryer.QueryRowContext(ctx, `SELECT result_json FROM route_events
+  WHERE session_id = ? AND scope = ? AND event_id = ?`, session, scope, eventID).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var result TopicRouteResult
+	if err := json.Unmarshal([]byte(raw), &result); err != nil {
+		return nil, fmt.Errorf("读取会话 %s 的主题路由事件 %s: %w", session, eventID, err)
+	}
+	return &result, nil
 }
 
 type topicRouteBatch struct {

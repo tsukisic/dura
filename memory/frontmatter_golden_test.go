@@ -177,7 +177,7 @@ func TestFrontmatterGoldenSummaryMarkdownRoundTrip(t *testing.T) {
 		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		meta, err := engine.readSummaryMeta(path)
+		meta, err := engine.readSummaryMeta(t.Context(), filepath.Base(path))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -186,9 +186,9 @@ func TestFrontmatterGoldenSummaryMarkdownRoundTrip(t *testing.T) {
 			meta.TopicSlug != "control-refactor" || meta.UpdatedAt != "2026-12-03T11:00:00Z" {
 			t.Fatalf("unexpected session summary meta: %+v", meta)
 		}
-		existing, ok := engine.findExistingSessionSummary("codex", "sess-golden-1")
-		if !ok || len(existing.LessonLines) != 1 {
-			t.Fatalf("unexpected existing session summary: ok=%v %+v", ok, existing)
+		existing, err := engine.findExistingSessionSummary(t.Context(), "codex", "sess-golden-1")
+		if err != nil || existing == nil || len(existing.LessonLines) != 1 {
+			t.Fatalf("unexpected existing session summary: err=%v %+v", err, existing)
 		}
 	})
 }

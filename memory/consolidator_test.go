@@ -121,7 +121,7 @@ func TestConsolidateOnceRespectsSchedule(t *testing.T) {
 	}
 	engine2.UpdateConfig(Config{ConsolidateHours: 6, APIBaseURL: "http://127.0.0.1:1/v1"})
 	_, _ = engine2.runScheduledConsolidate(context.Background(), ConsolidateInput{})
-	if row, ok, _ := loadWatermark(store2, consolidateJob, consolidateExplicit); ok && row.CursorTS != "" {
+	if row, ok, _ := loadWatermark(t.Context(), store2, consolidateJob, consolidateExplicit); ok && row.CursorTS != "" {
 		t.Fatalf("a failed pass advanced the watermark: %+v", row)
 	}
 }

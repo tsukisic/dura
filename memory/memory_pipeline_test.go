@@ -3,6 +3,7 @@ package memory
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -226,6 +227,117 @@ func TestSessionScanFallsBackToRouteScope(t *testing.T) {
 	}
 }
 
+func TestStage2RejectsUnreadableSummaryAndRetriesWithSnapshot(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	engine, store, root := sessionEngine(t)
+	ctx := t.Context()
+	now := mustTime(t, "2026-11-27T12:00:00Z")
+	dir := filepath.Join(root, memorySummariesDir)
+	path := filepath.Join(dir, "evidence.md")
+	outside := filepath.Join(t.TempDir(), "fixture.md")
+	if err := os.WriteFile(outside, []byte("isolated fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.findExistingSessionSummary(ctx, "codex", "evidence"); !errors.Is(err, errSymlinkPath) {
+		t.Fatalf("Stage 1 prior must reject symbolic links: %v", err)
+	}
+	oldTS := "2026-11-27T09:00:00Z"
+	if err := saveTimeKeyCursor(t.Context(), store, stage2SummaryJob, stage2SummariesKey, oldTS, "old.md", oldTS); err != nil {
+		t.Fatal(err)
+	}
+	updated, calls, err := engine.runStage2MemorySummary(ctx, nil, now, nil)
+	if !errors.Is(err, errSymlinkPath) || updated || calls != 0 {
+		t.Fatalf("Stage 2 read failure: updated=%v calls=%d err=%v", updated, calls, err)
+	}
+	wm, found, err := loadWatermark(t.Context(), store, stage2SummaryJob, stage2SummariesKey)
+	if err != nil || !found || wm.CursorTS != oldTS {
+		t.Fatalf("summary cursor changed: %+v, %v", wm, err)
+	}
+	if err := os.Rename(path, filepath.Join(dir, "rejected-link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.ListSessionSummaries(ctx, 0); !errors.Is(err, errNotRegular) {
+		t.Fatalf("summary directory entry accepted as Markdown: %v", err)
+	}
+	if err := os.Rename(path, filepath.Join(dir, "rejected-directory")); err != nil {
+		t.Fatal(err)
+	}
+	stamp := "2026-11-27T10:00:00Z"
+	if err := os.WriteFile(path, []byte("---\nupdated_at: "+stamp+"\n---\n\noriginal summary evidence"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var observed atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ Messages []ChatMessage }
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Messages) < 2 ||
+			!strings.Contains(req.Messages[1].Content, "original summary evidence") {
+			t.Errorf("stage request missing collected evidence: %v", err)
+		}
+		if observed.Add(1) == 1 {
+			if err := json.NewEncoder(w).Encode(map[string]any{"choices": []map[string]any{
+				{"message": map[string]any{"content": `{"update_summary":true,"topic_updates":[]}`}},
+			}}); err != nil {
+				t.Error(err)
+			}
+			return
+		}
+		writeBoardToolCallsSSE(w,
+			testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Profile", "body": "- restored"}},
+			testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Preferences", "body": "- restored"}},
+			testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "General Tips", "body": "- restored"}},
+			testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "Topic Map", "body": "- restored"}},
+			testToolCallSpec{Name: "finish"},
+		)
+	}))
+	defer server.Close()
+	updated, calls, err = engine.runStage2MemorySummary(ctx, newChatClient(server.URL, "", "stub"), now, func(_, _ int, scope string) {
+		if strings.HasPrefix(scope, "规划") {
+			if err := os.Rename(path, filepath.Join(dir, "collected-evidence")); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	if err != nil || !updated || calls != 2 || observed.Load() != 2 {
+		t.Fatalf("retry did not use captured evidence: updated=%v calls=%d err=%v", updated, calls, err)
+	}
+	wm, found, err = loadWatermark(t.Context(), store, stage2SummaryJob, stage2SummariesKey)
+	if err != nil || !found || wm.CursorTS != stamp {
+		t.Fatalf("summary cursor did not advance on successful retry: %+v, %v", wm, err)
+	}
+}
+
+func TestStage2ReportsBothEvidenceErrorAndFailedRetryWrite(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	engine, store, root := sessionEngine(t)
+	ctx := t.Context()
+	now := mustTime(t, "2026-11-27T12:00:00Z")
+	initial := watermark{JobID: stage2SummaryJob, Key: stage2SummaryKey, Status: sessionStatusOK, CursorTS: "2026-11-27T09:00:00Z"}
+	if err := saveWatermark(ctx, store, initial); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, memorySummariesDir, "bad.md"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `CREATE TRIGGER deny_watermark_update BEFORE UPDATE ON watermarks
+    BEGIN SELECT RAISE(ABORT, 'write rejected by test'); END`); err != nil {
+		t.Fatal(err)
+	}
+	updated, calls, err := engine.runStage2MemorySummary(ctx, nil, now, nil)
+	if updated || calls != 0 || !errors.Is(err, errNotRegular) || !strings.Contains(err.Error(), "write rejected by test") {
+		t.Fatalf("expected both errors: updated=%v calls=%d err=%v", updated, calls, err)
+	}
+	wm, found, err := loadWatermark(ctx, store, stage2SummaryJob, stage2SummaryKey)
+	if err != nil || !found || wm != initial {
+		t.Fatalf("failed write changed watermark: %+v, %v", wm, err)
+	}
+}
+
 func TestStage2CompactsWhenOverBudget(t *testing.T) {
 	engine, store, memRoot := sessionEngine(t)
 	if _, err := store.db.Exec(`INSERT INTO events (id, source, kind, scope, ts, body, created_at)
@@ -321,8 +433,112 @@ func TestStage2TruncatedReplyDoesNotOverwriteSummaryOrWatermark(t *testing.T) {
 	if string(data) != existingContent {
 		t.Fatalf("truncated reply overwrote memory_summary.md: %q", string(data))
 	}
-	if wm, ok, err := loadWatermark(store, stage2SummaryJob, stage2SummaryKey); err != nil || (ok && wm.CursorTS != "") {
+	if wm, ok, err := loadWatermark(t.Context(), store, stage2SummaryJob, stage2SummaryKey); err != nil || (ok && wm.CursorTS != "") {
 		t.Fatalf("truncated reply advanced stage2 watermark: ok=%v wm=%+v err=%v", ok, wm, err)
+	}
+}
+
+func TestStage1ConsumesLateEventsByIngestOrder(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	engine, store, _ := sessionEngine(t)
+	ctx := t.Context()
+	stamp := "2026-11-27T10:00:00Z"
+	now := mustTime(t, "2026-11-27T11:00:00Z")
+	insert := func(ctx context.Context, id, ts, body string) error {
+		_, err := store.db.ExecContext(ctx, `INSERT OR IGNORE INTO events (id, source, session_id, ts, body)
+     VALUES (?, 'session:dura', 's1', ?, ?)`, id, ts, body)
+		return err
+	}
+	if err := insert(ctx, "first", stamp, "first scan"); err != nil {
+		t.Fatal(err)
+	}
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ Messages []ChatMessage }
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Messages) != 2 {
+			t.Errorf("invalid Stage 1 request: %v", err)
+			return
+		}
+		text := req.Messages[1].Content
+		switch requests.Add(1) {
+		case 1:
+			if !strings.Contains(text, "first scan") {
+				t.Error("missing first scan")
+			}
+			// Both events commit after this batch was read.
+			if err := insert(r.Context(), "same", stamp, "same second entry"); err != nil {
+				t.Error(err)
+			}
+			if err := insert(r.Context(), "branch", "2026-11-27T09:00:00Z", "older branch entry"); err != nil {
+				t.Error(err)
+			}
+		case 2:
+			older, same := strings.Index(text, "older branch entry"), strings.Index(text, "same second entry")
+			if older < 0 || same <= older || strings.Contains(text, "first scan") {
+				t.Error("late evidence missing, out of timestamp order, or includes previously consumed evidence")
+			}
+		default:
+			t.Error("unexpected repeat model request")
+		}
+		if err := json.NewEncoder(w).Encode(map[string]any{"choices": []map[string]any{
+			{"message": map[string]any{"content": `{"skip":true}`}},
+		}}); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer server.Close()
+	client := newChatClient(server.URL, "", "stub")
+	for i, want := range []int{1, 1, 0} {
+		if i == 2 {
+			if err := insert(ctx, "branch", "2026-11-27T09:00:00Z", "older branch entry"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, calls, err := engine.runStage1SessionSummaries(ctx, client, now, nil)
+		if calls != want || err != nil {
+			t.Fatalf("pass %d: calls=%d want=%d err=%v", i, calls, want, err)
+		}
+	}
+}
+
+func TestStage1SummaryFilesKeepSessionIdentity(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	engine, _, root := sessionEngine(t)
+	ctx := t.Context()
+	now := mustTime(t, "2026-11-27T10:00:00Z")
+	first := stage1SessionBatch{Agent: "codex", SessionID: "01234567-first"}
+	second := stage1SessionBatch{Agent: "codex", SessionID: "01234567-second"}
+	out := stage1SessionOutput{Topic: "同一主题", Summary: "first session"}
+	firstPath, err := engine.writeStage1SummaryFile(ctx, first, out, "", nil, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out.Summary = "second session"
+	secondPath, err := engine.writeStage1SummaryFile(ctx, second, out, "", nil, now)
+	if err != nil || firstPath == secondPath {
+		t.Fatalf("colliding sessions: first=%q second=%q err=%v", firstPath, secondPath, err)
+	}
+
+	for _, batch := range []stage1SessionBatch{first, second} {
+		prior, err := engine.findExistingSessionSummary(ctx, batch.Agent, batch.SessionID)
+		if err != nil || prior == nil {
+			t.Fatalf("missing prior for %s: %v", batch.SessionID, err)
+		}
+		out.Summary = "follow-up for " + batch.SessionID
+		path, err := engine.writeStage1SummaryFile(ctx, batch, out, "", prior, now.Add(time.Hour))
+		if err != nil || path != prior.RelPath {
+			t.Fatalf("follow-up for %s changed file: %q, %v", batch.SessionID, path, err)
+		}
+	}
+	if _, err := engine.writeStage1SummaryFile(ctx, second, out, "", &existingSessionSummary{RelPath: firstPath}, now); err == nil {
+		t.Fatal("accepted update of a different session's archive")
+	}
+	for i, path := range []string{firstPath, secondPath} {
+		data, err := os.ReadFile(filepath.Join(root, path))
+		id := []string{first.SessionID, second.SessionID}[i]
+		if err != nil || !strings.Contains(string(data), "follow-up for "+id) {
+			t.Fatalf("wrong Markdown for %s: %s, %v", id, data, err)
+		}
 	}
 }
 
@@ -415,9 +631,9 @@ func TestStage1FollowUpMergesInPlaceWithoutDuplicatingPitfalls(t *testing.T) {
 		t.Fatalf("first pass unexpected report: %+v", first)
 	}
 	firstPath := first.SummaryFiles[0]
-	prior, ok := engine.findExistingSessionSummary("antigravity", "sess-merge-01")
-	if !ok || len(prior.LessonLines) != 2 {
-		t.Fatalf("expected 2 lesson lines from first pass: ok=%v prior=%+v", ok, prior)
+	prior, err := engine.findExistingSessionSummary(t.Context(), "antigravity", "sess-merge-01")
+	if err != nil || prior == nil || len(prior.LessonLines) != 2 {
+		t.Fatalf("expected 2 lesson lines from first pass: err=%v prior=%+v", err, prior)
 	}
 
 	// Append follow-up turns for the SAME session, now with resolved project scope.
@@ -528,10 +744,10 @@ func TestConsolidatorSchedulePersistsAcrossRestartAndBacksOff(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got := engine.lastConsolidateRun(true); !got.IsZero() {
+	if got, err := engine.lastConsolidateRun(t.Context(), true); err != nil || !got.IsZero() {
 		t.Fatalf("non-scan run should not advance last_scan_run, got %v", got)
 	}
-	if got := engine.lastConsolidateRun(false); !got.Equal(t0) {
+	if got, err := engine.lastConsolidateRun(t.Context(), false); err != nil || !got.Equal(t0) {
 		t.Fatalf("non-scan run should advance explicit watermark: got %v want %v", got, t0)
 	}
 
@@ -544,7 +760,10 @@ func TestConsolidatorSchedulePersistsAcrossRestartAndBacksOff(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	persisted := engine.lastConsolidateRun(true)
+	persisted, err := engine.lastConsolidateRun(t.Context(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !persisted.Equal(t1) {
 		t.Fatalf("lastConsolidateRun(true)=%v want %v", persisted, t1)
 	}

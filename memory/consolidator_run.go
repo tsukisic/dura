@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"time"
 )
 
@@ -112,7 +113,7 @@ func (e *MemoryEngine) Consolidate(ctx context.Context, opts ConsolidateOptions)
 		key = consolidateLastScanRun
 	}
 	stamp := now.UTC().Format(time.RFC3339)
-	return report, saveWatermark(e.store, watermark{
+	return report, saveWatermark(ctx, e.store, watermark{
 		JobID: consolidateJob, Key: key, CursorTS: stamp, Status: sessionStatusOK, UpdatedAt: stamp,
 	})
 }
@@ -179,19 +180,22 @@ func (s *consolidateScheduler) recordFailure(now time.Time) {
 
 // lastConsolidateRun reads the persisted timestamp of the last full
 // consolidation run so restarting durad does not reset the schedule timer.
-func (e *MemoryEngine) lastConsolidateRun(scanSessions bool) time.Time {
+func (e *MemoryEngine) lastConsolidateRun(ctx context.Context, scanSessions bool) (time.Time, error) {
 	if e == nil || e.store == nil {
-		return time.Time{}
+		return time.Time{}, nil
 	}
 	key := consolidateExplicit
 	if scanSessions {
 		key = consolidateLastScanRun
 	}
-	wm, ok, err := loadWatermark(e.store, consolidateJob, key)
-	if err != nil || !ok {
-		return time.Time{}
+	wm, ok, err := loadWatermark(ctx, e.store, consolidateJob, key)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("读取整理水位 %s: %w", key, err)
 	}
-	return parseSessionTime(wm.CursorTS)
+	if !ok {
+		return time.Time{}, nil
+	}
+	return parseSessionTime(wm.CursorTS), nil
 }
 
 // RunConsolidatorLoop runs the deterministic periodic consolidator loop with
@@ -208,8 +212,7 @@ func (e *MemoryEngine) RunConsolidatorLoop(ctx context.Context) {
 	}
 	timer := time.NewTicker(tick)
 	defer timer.Stop()
-	initialCfg := e.Config()
-	sched := newConsolidateScheduler(e.lastConsolidateRun(initialCfg.ConsolidateScanSessions))
+	sched := newConsolidateScheduler(time.Time{})
 
 	for {
 		select {
@@ -221,7 +224,15 @@ func (e *MemoryEngine) RunConsolidatorLoop(ctx context.Context) {
 			if interval == 0 {
 				continue
 			}
-			persistedLast := e.lastConsolidateRun(cfg.ConsolidateScanSessions)
+			persistedLast, err := e.lastConsolidateRun(ctx, cfg.ConsolidateScanSessions)
+			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				slog.Warn("读取整理调度状态失败", "error", err)
+				e.emitEvent("consolidator", "watermark_error", "读取整理调度状态失败", err)
+				continue
+			}
 			if !sched.due(now, persistedLast, interval) {
 				continue
 			}

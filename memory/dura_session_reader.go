@@ -5,11 +5,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/durablesession"
 	"github.com/tsukisic/dura/transcript"
 )
@@ -73,6 +75,9 @@ func (s *sessionScanner) baselineDuraSession(ctx context.Context, source session
 		return item, false, nil
 	}
 	item.SessionID = duraSessionID(snap, source.Path)
+	if err := s.pruneDuraRouteEvents(ctx, source.Path, item.SessionID); err != nil {
+		return item, false, fmt.Errorf("清理已确认的路由事件: %w", err)
+	}
 	lastTurnAt := duraLastTurnTime(snap)
 	cursorTS := stamp
 	if !lastTurnAt.IsZero() {
@@ -85,7 +90,7 @@ func (s *sessionScanner) baselineDuraSession(ctx context.Context, source session
 		ActiveBranchID: snap.ActiveBranchID,
 	}
 	key := "dura/" + item.SessionID
-	if err := saveWatermark(s.engine.store, watermark{
+	if err := saveWatermark(ctx, s.engine.store, watermark{
 		JobID:             sessionScanJob,
 		Key:               key,
 		CursorOffset:      snap.WatermarkSeq,
@@ -100,16 +105,49 @@ func (s *sessionScanner) baselineDuraSession(ctx context.Context, source session
 	return item, true, nil
 }
 
+// pruneDuraRouteEvents removes only hooks acknowledged by the durable checkpoint.
+// A transcript entry alone can already be visible before BeforePrompt commits.
+func (s *sessionScanner) pruneDuraRouteEvents(ctx context.Context, path, sessionID string) error {
+	db := s.engine.store.db
+	var pending bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM route_events WHERE session_id = ?)`,
+		sessionID).Scan(&pending); err != nil || !pending {
+		return err
+	}
+	var routed []string
+	if err := durable.ReadConversationSnapshot(ctx, path, durable.RootConversationID, func(view durable.ConversationSnapshot) error {
+		for _, sub := range view.Submissions {
+			if sub.Routed {
+				routed = append(routed, sub.UserEntryID)
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if len(routed) == 0 {
+		return nil
+	}
+	raw, err := json.Marshal(routed)
+	if err != nil {
+		return err
+	}
+	_, err = db.ExecContext(ctx, `DELETE FROM route_events WHERE session_id = ?
+  AND event_id IN (SELECT value FROM json_each(?))`, sessionID, string(raw))
+	return err
+}
+
 // scanDuraSession incrementally scans a native Dura SQLite session using
 // durablesession.ReadTranscriptSnapshot (never file size, mtime, or byte offsets).
 func (s *sessionScanner) scanDuraSession(ctx context.Context, source sessionSource) SessionScanItem {
 	item := SessionScanItem{Agent: "dura", Path: source.Path, SessionID: sessionIDForPath("dura", source.Path)}
 	failItem := func(err error, record bool) SessionScanItem {
 		item.Status = sessionStatusRetry
-		item.Error = err.Error()
 		if record {
-			s.fail(source, err, item)
+			err = errors.Join(err, recordWatermarkFailure(ctx, s.engine.store, sessionScanJob,
+				item.Agent+"/"+item.SessionID, sessionStatusRetry, err, s.now))
 		}
+		item.Error = err.Error()
 		return item
 	}
 
@@ -125,8 +163,11 @@ func (s *sessionScanner) scanDuraSession(ctx context.Context, source sessionSour
 	}
 
 	item.SessionID = duraSessionID(snap, source.Path)
+	if err := s.pruneDuraRouteEvents(ctx, source.Path, item.SessionID); err != nil {
+		return failItem(fmt.Errorf("清理已确认的路由事件: %w", err), false)
+	}
 	key := "dura/" + item.SessionID
-	previous, found, err := loadWatermark(s.engine.store, sessionScanJob, key)
+	previous, found, err := loadWatermark(ctx, s.engine.store, sessionScanJob, key)
 	if err != nil {
 		return failItem(err, false)
 	}
@@ -156,7 +197,7 @@ func (s *sessionScanner) scanDuraSession(ctx context.Context, source sessionSour
 		if !lastTurnAt.IsZero() {
 			cursorTS = lastTurnAt.UTC().Format(time.RFC3339)
 		}
-		if err := saveWatermark(s.engine.store, watermark{
+		if err := saveWatermark(ctx, s.engine.store, watermark{
 			JobID:             sessionScanJob,
 			Key:               key,
 			CursorOffset:      snap.WatermarkSeq,
@@ -232,7 +273,7 @@ func (s *sessionScanner) scanDuraSession(ctx context.Context, source sessionSour
 
 	if isDelegatedDuraBranch(activeBranch) {
 		nextWM.Status = sessionStatusDelegated
-		if err := saveWatermark(s.engine.store, nextWM); err != nil {
+		if err := saveWatermark(ctx, s.engine.store, nextWM); err != nil {
 			return failItem(err, false)
 		}
 		item.Status = sessionStatusDelegated
@@ -240,7 +281,7 @@ func (s *sessionScanner) scanDuraSession(ctx context.Context, source sessionSour
 	}
 
 	if s.filterTransient && isTransientSessionPath(cwd, scope) {
-		if err := saveWatermark(s.engine.store, nextWM); err != nil {
+		if err := saveWatermark(ctx, s.engine.store, nextWM); err != nil {
 			return failItem(err, false)
 		}
 		item.Status = sessionStatusTransient
@@ -258,7 +299,7 @@ func (s *sessionScanner) scanDuraSession(ctx context.Context, source sessionSour
 		}
 		item.Events = events
 	}
-	if err := saveWatermark(s.engine.store, nextWM); err != nil {
+	if err := saveWatermark(ctx, s.engine.store, nextWM); err != nil {
 		return failItem(err, false)
 	}
 	item.Status = sessionStatusScanned
@@ -487,9 +528,11 @@ func (s *sessionScanner) writeDuraEvents(ctx context.Context, sessionID, cwd, sc
 		if err != nil {
 			return written, err
 		}
-		if affected, err := res.RowsAffected(); err == nil && affected > 0 {
-			written++
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return written, err
 		}
+		written += int(affected)
 	}
 	return written, nil
 }

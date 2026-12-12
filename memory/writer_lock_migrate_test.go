@@ -1,12 +1,15 @@
 package memory
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -165,5 +168,27 @@ func TestFileActivitySummaryReader(t *testing.T) {
 	}
 	if got[0].Text != "MD_BODY_PREFERRED" || got[0].Title != "Markdown Title Wins" {
 		t.Fatalf("expected Markdown summary to win, got %+v", got[0])
+	}
+}
+
+func TestOfflineMemoryCloseLogsUnlockFailure(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	lock, err := AcquireWriterLock(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Closing the descriptor underneath the lock forces LOCK_UN to fail.
+	if err := lock.file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var output bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&output, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+	access := &memoryAccess{lock: lock}
+	access.close()
+	if logs := output.String(); !strings.Contains(logs, "level=WARN") ||
+		!strings.Contains(logs, lock.Path()) || !strings.Contains(logs, "bad file descriptor") {
+		t.Fatalf("missing structured unlock failure: %q", logs)
 	}
 }

@@ -396,9 +396,9 @@ func (e *MemoryEngine) UpdateConfig(cfg Config) {
 }
 
 // StatusSnapshot returns current configuration, activity flags, and store counts.
-func (e *MemoryEngine) StatusSnapshot() StatusSnapshot {
+func (e *MemoryEngine) StatusSnapshot(ctx context.Context) (StatusSnapshot, error) {
 	if e == nil {
-		return StatusSnapshot{}
+		return StatusSnapshot{}, nil
 	}
 	cfg := e.Config()
 	model := strings.TrimSpace(cfg.AgentModel)
@@ -416,6 +416,10 @@ func (e *MemoryEngine) StatusSnapshot() StatusSnapshot {
 	if jev == "" {
 		jev = jevEndpointOf(baseURL)
 	}
+	last, err := e.lastConsolidateRun(ctx, cfg.ConsolidateScanSessions)
+	if err != nil {
+		return StatusSnapshot{}, err
+	}
 	snap := StatusSnapshot{
 		DataDir:                 cfg.DataDir,
 		MemoryDir:               e.root,
@@ -427,9 +431,9 @@ func (e *MemoryEngine) StatusSnapshot() StatusSnapshot {
 		ConsolidateHours:        cfg.ConsolidateHours,
 		ConsolidateScanSessions: cfg.ConsolidateScanSessions,
 		Consolidating:           e.consolidating.Load(),
-		LastConsolidateAt:       e.lastConsolidateRun(cfg.ConsolidateScanSessions),
+		LastConsolidateAt:       last,
 	}
-	return snap
+	return snap, nil
 }
 
 func (e *MemoryEngine) readActivitySummaries(ctx context.Context) ([]Summary, error) {

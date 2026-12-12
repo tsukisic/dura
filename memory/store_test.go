@@ -69,8 +69,68 @@ func TestStoreCreatesOnlyMemoryTables(t *testing.T) {
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(names, ","); got != "events,file_ownership,route_state,watermarks" {
+	if got := strings.Join(names, ","); got != "events,file_ownership,route_events,route_state,watermarks" {
 		t.Fatalf("unexpected schema: %s", got)
+	}
+}
+
+func TestStoreUpgradePreservesPendingRouteResult(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	path := filepath.Join(home, "memory.db")
+	ctx := t.Context()
+	old, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = old.Close() })
+	if _, err := old.ExecContext(ctx, `
+  CREATE TABLE route_state (
+   session_id TEXT NOT NULL PRIMARY KEY, scope TEXT NOT NULL, injected_json TEXT NOT NULL,
+   last_prompt_hash TEXT NOT NULL, degraded_noticed INTEGER NOT NULL,
+   last_event_id TEXT NOT NULL DEFAULT '', last_result_json TEXT NOT NULL DEFAULT '{}',
+   updated_at TEXT NOT NULL
+  );
+  INSERT INTO route_state VALUES
+   ('pending', 'dir:/later-scope', '["runtime"]', '', 0, 'entry-1',
+    '{"sessionId":"pending","scope":"global","shouldInject":true,"additionalContext":"original card body"}', ''),
+   ('never-routed', 'global', '[]', '', 0, '', '{}', '');
+ `); err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err := openStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.close() })
+	engine := newMemoryEngine(store, nil, home, Config{})
+	result, err := engine.RouteTopics(ctx, TopicRouteInput{
+		Host: hookHostDura, SessionID: "pending", Scope: memoryGlobalScope, EventID: "entry-1", Prompt: "replayed input",
+	})
+	if err != nil || !result.ShouldInject || result.AdditionalContext != "original card body" {
+		t.Fatalf("upgrade lost the previous hook result: %+v, %v", result, err)
+	}
+	var eventCount int
+	if err := store.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM route_events").Scan(&eventCount); err != nil || eventCount != 1 {
+		t.Fatalf("upgraded route events = %d, err=%v", eventCount, err)
+	}
+	if _, err := store.db.ExecContext(ctx, "DELETE FROM route_events WHERE session_id = 'pending' AND event_id = 'entry-1'"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := openStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reopened.close() })
+	cached, err := readRouteEvent(ctx, reopened.db, "pending", memoryGlobalScope, "entry-1")
+	if err != nil || cached != nil {
+		t.Fatalf("reopen restored an acknowledged result: %+v, %v", cached, err)
 	}
 }
 
@@ -284,7 +344,7 @@ func TestEngineOpensStoreBesideItsDataAndNeverInMemoryRoot(t *testing.T) {
 		t.Fatal("database must not live in the memory repository")
 	}
 	var tables int
-	if err := eng.store.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'`).Scan(&tables); err != nil || tables != 4 {
+	if err := eng.store.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'`).Scan(&tables); err != nil || tables != 5 {
 		t.Fatalf("tables %d err %v", tables, err)
 	}
 }

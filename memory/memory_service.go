@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -156,18 +157,18 @@ func openMemoryAccess() (*memoryAccess, error) {
 	// Re-probe durad.sock while holding memory-writer.lock to close any race
 	// window where durad became reachable before we obtained the lock.
 	if socket, ok := runningSocketIn(root); ok {
-		_ = lock.Release()
+		if err := lock.Release(); err != nil {
+			return nil, fmt.Errorf("释放离线记忆写锁: %w", err)
+		}
 		return &memoryAccess{socket: socket}, nil
 	}
 	memRoot, err := memoryRoot()
 	if err != nil {
-		_ = lock.Release()
-		return nil, err
+		return nil, errors.Join(err, lock.Release())
 	}
 	cfg, err := LoadConfig(root)
 	if err != nil {
-		_ = lock.Release()
-		return nil, err
+		return nil, errors.Join(err, lock.Release())
 	}
 	cfg.DataDir = root
 	cfg.MemoryDir = memRoot
@@ -182,8 +183,7 @@ func openMemoryAccess() (*memoryAccess, error) {
 	}
 	store, files, err := openMemory(memRoot, cfg.DBPath)
 	if err != nil {
-		_ = lock.Release()
-		return nil, err
+		return nil, errors.Join(err, lock.Release())
 	}
 	engine := newMemoryEngine(store, files, memRoot, cfg)
 	return &memoryAccess{engine: engine, store: store, lock: lock}, nil
@@ -194,11 +194,15 @@ func (m *memoryAccess) close() {
 		return
 	}
 	if m.store != nil {
-		_ = m.store.close()
+		if err := m.store.close(); err != nil {
+			slog.Warn("关闭离线记忆数据库失败", "error", err)
+		}
 		m.store = nil
 	}
 	if m.lock != nil {
-		_ = m.lock.Release()
+		if err := m.lock.Release(); err != nil {
+			slog.Warn("释放离线记忆写锁失败", "path", m.lock.Path(), "error", err)
+		}
 		m.lock = nil
 	}
 }

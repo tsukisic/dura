@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,12 +17,15 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/durablesession"
 	"github.com/tsukisic/dura/hooks"
+	"github.com/tsukisic/dura/memory"
 	"github.com/tsukisic/dura/orchestrate"
 	"github.com/tsukisic/dura/sdk"
 	"github.com/tsukisic/dura/trace"
@@ -115,6 +120,23 @@ func newMemoryE2EEnv(t *testing.T, binPath string) memoryE2EEnv {
 	envMap := map[string]string{
 		"DURA_DATA_DIR":   dataDir,
 		"DURA_MEMORY_DIR": memDir,
+	}
+
+	// Each command hook has an isolated local endpoint. Scenarios that need a
+	// positive score replace this configuration with their own stub.
+	jev := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if _, err := io.WriteString(w, `{"model":"jev-test","answers":{"dura-runtime":{"type":"noul","noul":0.05},"dura-journal":{"type":"noul","noul":0.05}}}`); err != nil {
+			t.Error(err)
+		}
+	}))
+	t.Cleanup(jev.Close)
+	config, err := json.Marshal(map[string]string{"jevEndpoint": jev.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dataDir, "config.json"), config, 0o600); err != nil {
+		t.Fatal(err)
 	}
 
 	// Bootstrap isolated SQLite schema and memory directory layout via the real binary.
@@ -558,6 +580,184 @@ func runMemoryHookScenarios(t *testing.T, binPath string) {
 	})
 }
 
+func testQueueAllRouteReplay(t *testing.T, duraBin string) {
+	t.Setenv("HOME", t.TempDir())
+	env := newMemoryE2EEnv(t, duraBin)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	var jevCalls atomic.Int32
+	jev := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		jevCalls.Add(1)
+		alpha, beta := 0.05, 0.05
+		switch {
+		case bytes.Contains(body, []byte("queue-alpha")):
+			alpha = 0.95
+		case bytes.Contains(body, []byte("queue-beta")):
+			beta = 0.95
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if _, err := fmt.Fprintf(w, `{"model":"jev-test","answers":{"dura-runtime":{"type":"noul","noul":%g},"dura-journal":{"type":"noul","noul":%g}}}`, alpha, beta); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer jev.Close()
+	cfgData, err := json.Marshal(map[string]string{"jevEndpoint": jev.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(env.dataDir, "config.json"), cfgData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "queue.sqlite")
+	testBin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(ctx, testBin, "-test.run=^TestQueueAllRouteCrashChild$")
+	cmd.Env = append(os.Environ(),
+		"DURA_E2E_CRASH_DB="+dbPath, "DURA_E2E_CRASH_BIN="+duraBin, "DURA_E2E_CRASH_CWD="+env.workDir,
+		"DURA_DATA_DIR="+env.dataDir, "DURA_MEMORY_DIR="+env.memDir,
+	)
+	output, err := cmd.CombinedOutput()
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL || ctx.Err() != nil {
+		t.Fatalf("child did not crash at the checkpoint: %v\n%s", err, output)
+	}
+	if calls := jevCalls.Load(); calls != 3 {
+		t.Fatalf("expected initial prompt and two queued routes before the crash, got %d", calls)
+	}
+
+	eng, err := memory.Open(memory.Config{DataDir: env.dataDir, MemoryDir: env.memDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+	db, err := sql.Open("sqlite", filepath.Join(env.dataDir, "memory.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	scanAndCount := func(want int) {
+		t.Helper()
+		report, err := eng.ScanSessions(ctx, memory.SessionScanOptions{Roots: &memory.SessionSourceRoots{Dura: []string{dir}}})
+		if err != nil || len(report.Sessions) != 1 || report.Retryable != 0 {
+			t.Fatalf("scan after route: %+v, %v", report, err)
+		}
+		var count int
+		if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM route_events").Scan(&count); err != nil || count != want {
+			t.Fatalf("route replay records: got %d, want %d, err=%v", count, want, err)
+		}
+	}
+	scanAndCount(2)
+
+	adapter, err := hooks.NewCommandAdapter(hooks.ControlConfig(duraBin, env.envMap), hooks.WithCWD(env.workDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var modelCalls atomic.Int32
+	provider := &e2eScriptedProvider{handler: func(req agent.Request) agent.Reply {
+		modelCalls.Add(1)
+		var joined strings.Builder
+		for _, msg := range req.Messages {
+			for _, block := range msg.Content {
+				joined.WriteString(block.Text)
+			}
+		}
+		for _, marker := range []string{"E2E_TOPIC_CARD_ALPHA", "E2E_TOPIC_CARD_BETA"} {
+			if count := strings.Count(joined.String(), marker); count != 1 {
+				t.Errorf("recovered model request contains %s %d times", marker, count)
+			}
+		}
+		return agent.Reply{StopReason: "stop", Content: []agent.Block{{Type: "text", Text: "done"}}}
+	}}
+	cfg := sdk.Config{Provider: provider, Model: "mock-llm", CWD: env.workDir}
+	session, err := durablesession.OpenWithOptions(ctx, dbPath, cfg, durablesession.Options{Hooks: adapter})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	if err := session.Resume(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if modelCalls.Load() != 1 || jevCalls.Load() != 3 {
+		t.Fatalf("replay should deliver one model request and reuse both scores: model=%d Jev=%d", modelCalls.Load(), jevCalls.Load())
+	}
+	scanAndCount(0)
+}
+
+func TestQueueAllRouteCrashChild(t *testing.T) {
+	dbPath := os.Getenv("DURA_E2E_CRASH_DB")
+	if dbPath == "" {
+		t.Skip("subprocess helper")
+	}
+	ctx := t.Context()
+	cwd := os.Getenv("DURA_E2E_CRASH_CWD")
+	adapter, err := hooks.NewCommandAdapter(hooks.ControlConfig(os.Getenv("DURA_E2E_CRASH_BIN"), nil), hooks.WithCWD(cwd))
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	tool := &e2eFuncTool{
+		spec:   agent.ToolSpec{Name: "hold", Parameters: json.RawMessage(`{"type":"object"}`)},
+		policy: durable.ReplaySafe,
+		run: func(ctx context.Context, _ json.RawMessage) ([]agent.Block, error) {
+			close(entered)
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-release:
+				return []agent.Block{{Type: "text", Text: "held"}}, nil
+			}
+		},
+	}
+	provider := &e2eScriptedProvider{handler: func(_ agent.Request) agent.Reply {
+		return agent.Reply{StopReason: "tool_use", Content: []agent.Block{{Type: "tool_call", ID: "hold", Name: "hold", Arguments: json.RawMessage(`{}`)}}}
+	}}
+	var prepares int
+	cfg := sdk.Config{Provider: provider, Model: "mock-llm", CWD: cwd, Tools: []agent.Tool{tool}}
+	session, err := durablesession.OpenWithOptions(ctx, dbPath, cfg, durablesession.Options{
+		Hooks: adapter,
+		TestHook: func(event string) error {
+			if event == "prepare_after_before_prompt" {
+				prepares++
+				if prepares == 2 {
+					return syscall.Kill(os.Getpid(), syscall.SIGKILL)
+				}
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	if err := session.Controls().SetQueueMode(true, sdk.QueueAll); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- session.Prompt(ctx, "initial") }()
+	select {
+	case err := <-done:
+		t.Fatalf("initial turn ended before entering tool: %v", err)
+	case <-entered:
+	}
+	for _, prompt := range []string{"queue-alpha", "queue-beta"} {
+		if err := session.Steer(prompt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	close(release)
+	t.Fatalf("turn returned before the crash hook: %v", <-done)
+}
+
 // TestDuraMemoryE2E builds dura's own binary (`./cmd/dura`) and runs
 // the remaining hook scenarios plus live `dura mcp` verification. It is 100%
 // self-contained and NEVER skipped.
@@ -566,6 +766,10 @@ func TestDuraMemoryE2E(t *testing.T) {
 		t.Skip("skipping slow subprocess/e2e test in -short mode")
 	}
 	duraBin := buildDuraBinary(t)
+	t.Setenv("HOME", t.TempDir())
+	t.Run("QueueAll_BeforePrompt_SIGKILL_replay", func(t *testing.T) {
+		testQueueAllRouteReplay(t, duraBin)
+	})
 	runMemoryHookScenarios(t, duraBin)
 
 	t.Run("7_Dura_MCP_stdio_3_tools_roundtrip", func(t *testing.T) {
