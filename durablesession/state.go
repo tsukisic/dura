@@ -442,6 +442,7 @@ func generationSubmissionStatus(task durable.Task, aborted bool) durable.Submiss
 }
 
 func (s *Session) settleGenerationTx(tx *durable.Tx, task durable.Task) error {
+	s = s.Root()
 	convID := task.ConversationID
 	state, err := readStateConv(tx, convID)
 	if err != nil {
@@ -528,17 +529,19 @@ func (s *Session) settleGenerationTx(tx *durable.Tx, task durable.Task) error {
 		}
 	}
 	tx.AfterCommit(func() {
-		// The child callback may close and evict the loaded projection.
+		// Capture the notification before the child callback can evict it.
+		var notification *notifyJob
 		target := s.loadedConversation(convID)
 		if target != nil {
 			target.cacheCommittedMessages(missing, !child)
 			target.cacheCompactionPlacements(placements)
+			notification = target.turnEndNotification(task.ID, string(status), task.Error)
 		}
 		if child && s.onChildSettled != nil {
 			s.onChildSettled(settled, summary)
 		}
-		if target != nil {
-			target.notifyTurnEnd(task.ID, string(status), task.Error)
+		if notification != nil {
+			s.notify.enqueue(*notification)
 		}
 	})
 	return nil

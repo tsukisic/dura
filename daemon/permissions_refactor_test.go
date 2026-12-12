@@ -45,7 +45,6 @@ func TestRecoveryPrecheckEmptyCandidatesNeedsAttention(t *testing.T) {
 	ctx := context.Background()
 	root := shortTempDir(t)
 	dataDir := filepath.Join(root, "data")
-	memDir := filepath.Join(root, "mem")
 	workDir := filepath.Join(root, "work")
 	if err := os.MkdirAll(workDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -71,14 +70,12 @@ func TestRecoveryPrecheckEmptyCandidatesNeedsAttention(t *testing.T) {
 	seedLiveSessionWithHostTools(t, workDir, liveDB)
 
 	d, err := daemon.Start(ctx, daemon.Config{
-		DataDir:            dataDir,
-		MemoryDir:          memDir,
-		HomeDir:            filepath.Join(root, "home"),
-		DefaultCWD:         workDir,
-		Model:              "test-model",
-		SessionFactory:     &failingCatalogFactory{buildErr: errors.New("OS sandbox unavailable")},
-		DisableMemoryLoops: true,
-		TickInterval:       25 * time.Millisecond,
+		DataDir:        dataDir,
+		HomeDir:        filepath.Join(root, "home"),
+		DefaultCWD:     workDir,
+		Model:          "test-model",
+		SessionFactory: &failingCatalogFactory{buildErr: errors.New("OS sandbox unavailable")},
+		TickInterval:   25 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -237,7 +234,7 @@ func TestDaemonACPAdditionalDirectoriesAndPeerCompatibility(t *testing.T) {
 	ctx := context.Background()
 	root := shortTempDir(t)
 	dataDir := filepath.Join(root, "data")
-	memDir := filepath.Join(root, "mem")
+
 	homeDir := filepath.Join(root, "home")
 	workDir := filepath.Join(root, "work")
 	extraDir := filepath.Join(root, "extra-docs")
@@ -295,14 +292,12 @@ func TestDaemonACPAdditionalDirectoriesAndPeerCompatibility(t *testing.T) {
 		AutoRetry: false,
 	})
 	d, err := daemon.Start(ctx, daemon.Config{
-		DataDir:            dataDir,
-		MemoryDir:          memDir,
-		HomeDir:            homeDir,
-		DefaultCWD:         workDir,
-		Model:              "test-model",
-		SessionFactory:     factory,
-		DisableMemoryLoops: true,
-		TickInterval:       25 * time.Millisecond,
+		DataDir:        dataDir,
+		HomeDir:        homeDir,
+		DefaultCWD:     workDir,
+		Model:          "test-model",
+		SessionFactory: factory,
+		TickInterval:   25 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -408,7 +403,7 @@ func TestDaemonUnifiedUserSettingsAndQueueIsolation(t *testing.T) {
 	ctx := context.Background()
 	root := shortTempDir(t)
 	dataDir := filepath.Join(root, "data")
-	memDir := filepath.Join(root, "mem")
+
 	homeDir := filepath.Join(root, "home")
 	workDir := filepath.Join(root, "work")
 	for _, dir := range []string{homeDir, workDir} {
@@ -481,14 +476,12 @@ func TestDaemonUnifiedUserSettingsAndQueueIsolation(t *testing.T) {
 		},
 	})
 	d, err := daemon.Start(ctx, daemon.Config{
-		DataDir:            dataDir,
-		MemoryDir:          memDir,
-		HomeDir:            homeDir,
-		DefaultCWD:         workDir,
-		Model:              "test-model",
-		SessionFactory:     factory,
-		DisableMemoryLoops: true,
-		TickInterval:       25 * time.Millisecond,
+		DataDir:        dataDir,
+		HomeDir:        homeDir,
+		DefaultCWD:     workDir,
+		Model:          "test-model",
+		SessionFactory: factory,
+		TickInterval:   25 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatal(err)

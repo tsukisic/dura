@@ -131,7 +131,7 @@ func TestE2E3_Transient429RetriesInlineOnACP(t *testing.T) {
 		return http.StatusOK, "acp-retry-succeeded"
 	})
 	daemonInstance, err := daemon.Start(ctx, daemon.Config{
-		DataDir: filepath.Join(root, "data"), MemoryDir: filepath.Join(root, "mem"),
+		DataDir: filepath.Join(root, "data"),
 		HomeDir: filepath.Join(root, "home"), DefaultCWD: root,
 		DefaultSandboxMode: "danger-full-access",
 		API:                "openai-completions", BaseURL: srv.URL + "/v1", APIKey: "test-key", Model: "fake-model",
@@ -174,7 +174,7 @@ func TestE2E3_Transient503RetryAcrossRestart_QueuePath(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	root := shortTempDir(t)
 	dataDir := filepath.Join(root, "data")
-	memDir := filepath.Join(root, "mem")
+
 	homeDir := filepath.Join(root, "home")
 	workDir := filepath.Join(root, "work")
 	if err := os.MkdirAll(workDir, 0o700); err != nil {
@@ -189,16 +189,14 @@ func TestE2E3_Transient503RetryAcrossRestart_QueuePath(t *testing.T) {
 	})
 
 	cfg := daemon.Config{
-		DataDir:            dataDir,
-		MemoryDir:          memDir,
-		HomeDir:            homeDir,
-		DefaultCWD:         workDir,
-		API:                "openai-completions",
-		BaseURL:            srv.URL + "/v1",
-		APIKey:             "test-key",
-		Model:              "fake-model",
-		DisableMemoryLoops: true,
-		TickInterval:       25 * time.Millisecond,
+		DataDir:      dataDir,
+		HomeDir:      homeDir,
+		DefaultCWD:   workDir,
+		API:          "openai-completions",
+		BaseURL:      srv.URL + "/v1",
+		APIKey:       "test-key",
+		Model:        "fake-model",
+		TickInterval: 25 * time.Millisecond,
 	}
 
 	d1, err := daemon.Start(ctx, cfg)
@@ -277,7 +275,7 @@ func TestE2E3_Permanent401ImmediateNeedsAttention(t *testing.T) {
 	ctx := context.Background()
 	root := shortTempDir(t)
 	dataDir := filepath.Join(root, "data")
-	memDir := filepath.Join(root, "mem")
+
 	homeDir := filepath.Join(root, "home")
 	workDir := filepath.Join(root, "work")
 	if err := os.MkdirAll(workDir, 0o700); err != nil {
@@ -289,16 +287,14 @@ func TestE2E3_Permanent401ImmediateNeedsAttention(t *testing.T) {
 	})
 
 	d, err := daemon.Start(ctx, daemon.Config{
-		DataDir:            dataDir,
-		MemoryDir:          memDir,
-		HomeDir:            homeDir,
-		DefaultCWD:         workDir,
-		API:                "openai-completions",
-		BaseURL:            srv.URL + "/v1",
-		APIKey:             "bad-key",
-		Model:              "fake-model",
-		DisableMemoryLoops: true,
-		TickInterval:       25 * time.Millisecond,
+		DataDir:      dataDir,
+		HomeDir:      homeDir,
+		DefaultCWD:   workDir,
+		API:          "openai-completions",
+		BaseURL:      srv.URL + "/v1",
+		APIKey:       "bad-key",
+		Model:        "fake-model",
+		TickInterval: 25 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("daemon.Start: %v", err)

@@ -258,7 +258,7 @@ func TestP0_2_DowngradeToReadOnlyBlocksSendSubagentToHostChild(t *testing.T) {
 	}
 
 	// Also verify buildChildTools refuses host tools when downgraded to readonly.
-	if _, err := mgr.buildChildTools(t.Context(), s, SubagentRecord{
+	if _, err := buildTestChildTools(t, mgr, t.Context(), s, SubagentRecord{
 		ID: "worker-w", Mode: "host", WorkDir: workDir,
 	}, mgr.config()); err == nil {
 		t.Fatal("buildChildTools must refuse host tools when parent is downgraded to readonly")
@@ -581,7 +581,7 @@ func TestP1_Tree_3_ParentJournalPrepareHoldsLeaseUntilCleanup(t *testing.T) {
 	}
 
 	// Step 2: While parent intent is unsettled, child host spawn on workDir MUST fail!
-	spawnTool := mgr.spawnTool(callerScope{})
+	spawnTool := mgr.spawnTool(callerScope{}, mgr.config().effectiveSchemaVersion())
 	_, spawnErr := spawnTool.ExecuteDurable(ctx, durabletool.ToolInvocation{
 		TaskID:    100,
 		Arguments: json.RawMessage(`{"id":"child-conflict","mode":"host","prompt":"write"}`),

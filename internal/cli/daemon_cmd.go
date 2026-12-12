@@ -13,8 +13,8 @@ import (
 	"time"
 
 	"github.com/tsukisic/dura/daemon"
+	"github.com/tsukisic/dura/internal/memoryhost"
 	"github.com/tsukisic/dura/internal/policy"
-	"github.com/tsukisic/dura/memory"
 )
 
 func isDaemonExecutableName(execName string) bool {
@@ -53,7 +53,7 @@ func resolveDaemonDataDir(override string) (string, error) {
 	if strings.TrimSpace(override) != "" {
 		return filepath.Abs(strings.TrimSpace(override))
 	}
-	return memory.DefaultDataDir()
+	return daemon.DefaultDataDir()
 }
 
 func daemonRunCommand(ctx context.Context, args []string, out, stderr io.Writer) error {
@@ -124,7 +124,7 @@ func daemonRunCommand(ctx context.Context, args []string, out, stderr io.Writer)
 	cwd, _ := os.Getwd()
 	dCfg := daemon.Config{
 		DataDir:            resolvedData,
-		MemoryDir:          memoryDir,
+		OpenMemoryHost:     memoryhost.Opener(memoryhost.Options{MemoryDir: memoryDir}),
 		HomeDir:            homeDir,
 		SessionDir:         sessionDir,
 		DefaultCWD:         cwd,
@@ -186,7 +186,7 @@ func daemonStatusCommand(ctx context.Context, args []string, out, stderr io.Writ
 	_, _ = fmt.Fprintf(out, "  acp:          sessions=%d conns=%d\n", status.OpenACPSessions, status.ActiveACPConns)
 	_, _ = fmt.Fprintf(out, "  runs:         total=%d counts=%v\n", len(status.SupervisedRuns), status.RunCounts)
 	_, _ = fmt.Fprintf(out, "  scheduler:    jobs=%d queue=%v\n", status.ScheduledJobs, status.QueueCounts)
-	_, _ = fmt.Fprintf(out, "  memory:       revisions=%d\n", status.Memory.ActiveRevisions)
+	_, _ = fmt.Fprintf(out, "  memory:       revisions=%d\n", status.MemoryActiveRevisions())
 	return nil
 }
 

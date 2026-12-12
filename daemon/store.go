@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -238,6 +239,13 @@ type Store struct {
 
 // OpenStore opens or creates <path> (daemon.db) with WAL mode and 0600 permissions.
 func OpenStore(path string) (*Store, error) {
+	return openStore(context.Background(), path)
+}
+
+func openStore(ctx context.Context, path string) (*Store, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if strings.TrimSpace(path) == "" {
 		return nil, errors.New("daemon: daemon.db path is required")
 	}
@@ -253,8 +261,9 @@ func OpenStore(path string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	_ = f.Close()
-	_ = os.Chmod(abs, 0o600)
+	if err := errors.Join(f.Close(), os.Chmod(abs, 0o600)); err != nil {
+		return nil, err
+	}
 
 	sqlitePath := filepath.ToSlash(abs)
 	if !strings.HasPrefix(sqlitePath, "/") {
@@ -275,13 +284,11 @@ func OpenStore(path string) (*Store, error) {
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
-	if _, err := db.Exec(daemonSchema); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("daemon: initialize schema: %w", err)
+	if _, err := db.ExecContext(ctx, daemonSchema); err != nil {
+		return nil, errors.Join(fmt.Errorf("daemon: initialize schema: %w", err), db.Close())
 	}
-	if err := migrateDaemonPolicyColumns(db); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("daemon: migrate policy columns: %w", err)
+	if err := migrateDaemonPolicyColumns(ctx, db); err != nil {
+		return nil, errors.Join(fmt.Errorf("daemon: migrate policy columns: %w", err), db.Close())
 	}
 	return &Store{path: abs, db: db}, nil
 }
@@ -291,8 +298,8 @@ type columnMigration struct {
 	ddl string
 }
 
-func migrateTableColumns(db *sql.DB, table string, alters []columnMigration) error {
-	rows, err := db.Query(`PRAGMA table_info(` + table + `)`)
+func migrateTableColumns(ctx context.Context, db *sql.DB, table string, alters []columnMigration) error {
+	rows, err := db.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
 	if err != nil {
 		return err
 	}
@@ -306,8 +313,7 @@ func migrateTableColumns(db *sql.DB, table string, alters []columnMigration) err
 			pk         int
 		)
 		if err := rows.Scan(&cid, &name, &ctyp, &notNull, &dflt, &pk); err != nil {
-			_ = rows.Close()
-			return err
+			return errors.Join(err, rows.Close())
 		}
 		switch name {
 		case "active_sandbox_image_ref", "pending_sandbox_image_ref", "sandbox_image":
@@ -322,27 +328,27 @@ func migrateTableColumns(db *sql.DB, table string, alters []columnMigration) err
 		if existing[a.col] {
 			continue
 		}
-		if _, err := db.Exec(a.ddl); err != nil {
+		if _, err := db.ExecContext(ctx, a.ddl); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func migrateDaemonPolicyColumns(db *sql.DB) error {
-	if err := migrateTableColumns(db, "supervised_runs", []columnMigration{
+func migrateDaemonPolicyColumns(ctx context.Context, db *sql.DB) error {
+	if err := migrateTableColumns(ctx, db, "supervised_runs", []columnMigration{
 		{"policy_snapshot_version", `ALTER TABLE supervised_runs ADD COLUMN policy_snapshot_version INTEGER NOT NULL DEFAULT 0`},
 		{"active_policy_json", `ALTER TABLE supervised_runs ADD COLUMN active_policy_json TEXT NOT NULL DEFAULT ''`},
 		{"pending_policy_json", `ALTER TABLE supervised_runs ADD COLUMN pending_policy_json TEXT NOT NULL DEFAULT ''`},
 	}); err != nil {
 		return err
 	}
-	if err := migrateTableColumns(db, "scheduled_jobs", []columnMigration{
+	if err := migrateTableColumns(ctx, db, "scheduled_jobs", []columnMigration{
 		{"policy_json", `ALTER TABLE scheduled_jobs ADD COLUMN policy_json TEXT NOT NULL DEFAULT ''`},
 	}); err != nil {
 		return err
 	}
-	return migrateTableColumns(db, "event_queue", []columnMigration{
+	return migrateTableColumns(ctx, db, "event_queue", []columnMigration{
 		{"policy_json", `ALTER TABLE event_queue ADD COLUMN policy_json TEXT NOT NULL DEFAULT ''`},
 	})
 }
@@ -1123,11 +1129,13 @@ func (s *Store) RecordEvent(ctx context.Context, component, kind, sessionID, mes
 			metaJSON = string(b)
 		}
 	}
-	_, _ = s.db.ExecContext(ctx, `
+	if _, err := s.db.ExecContext(ctx, `
 		INSERT INTO daemon_events (at, component, kind, session_id, message, error, meta_json)
 		VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		formatTS(time.Now()), component, kind, sessionID, message, errMsg, metaJSON,
-	)
+	); err != nil {
+		slog.Warn("daemon: record event", "component", component, "kind", kind, "session_id", sessionID, "error", err)
+	}
 }
 
 // ListDaemonEvents returns the newest tail daemon_events (oldest-to-newest order).

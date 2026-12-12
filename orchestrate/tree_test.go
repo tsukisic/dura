@@ -323,7 +323,7 @@ func TestMaxDepth1HardBlockAndReadOnlyParentDeniesHostChild(t *testing.T) {
 	}
 
 	// Also verify direct execSpawn depth enforcement when depth+1 > MaxDepth.
-	deepTool := mgr.spawnTool(callerScope{agentID: "ro-child", depth: 1, mode: "readonly", workDir: workDir})
+	deepTool := mgr.spawnTool(callerScope{agentID: "ro-child", depth: 1, mode: "readonly", workDir: workDir}, mgr.config().effectiveSchemaVersion())
 	if _, err := deepTool.ExecuteDurable(ctx, durabletool.ToolInvocation{
 		TaskID:    999,
 		Arguments: json.RawMessage(`{"id":"grand","prompt":"forbidden"}`),
@@ -571,7 +571,7 @@ func TestUnifiedWriteDirectoryLeasesAliasesAndFileJournalRecovery(t *testing.T) 
 	if err != nil {
 		t.Fatalf("parent AcquireWriteLease: %v", err)
 	}
-	spawnTool := mgr.spawnTool(callerScope{})
+	spawnTool := mgr.spawnTool(callerScope{}, mgr.config().effectiveSchemaVersion())
 	if _, err := spawnTool.ExecuteDurable(ctx, durabletool.ToolInvocation{
 		TaskID:    100,
 		Arguments: json.RawMessage(`{"id":"conflict1","prompt":"hi","mode":"host","work_dir":"dirA"}`),
@@ -750,7 +750,7 @@ func TestCancelAbortCloseResumeAndLockFreeInspect(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	spawnTool := mgr1.spawnTool(callerScope{})
+	spawnTool := mgr1.spawnTool(callerScope{}, mgr1.config().effectiveSchemaVersion())
 	if _, err := spawnTool.ExecuteDurable(ctx, durabletool.ToolInvocation{
 		TaskID:    201,
 		Arguments: json.RawMessage(`{"id":"c-cancel","prompt":"block forever","mode":"host","wait":false}`),
@@ -937,7 +937,7 @@ func TestCancelVsCompleteRaceConsistency(t *testing.T) {
 	}
 	defer s.Close()
 
-	spawnTool := mgr.spawnTool(callerScope{})
+	spawnTool := mgr.spawnTool(callerScope{}, mgr.config().effectiveSchemaVersion())
 	for i := 1; i <= 5; i++ {
 		id := fmt.Sprintf("race-%d", i)
 		if _, err := spawnTool.ExecuteDurable(ctx, durabletool.ToolInvocation{
@@ -961,4 +961,17 @@ func TestCancelVsCompleteRaceConsistency(t *testing.T) {
 			t.Fatalf("unexpected terminal status for %s: %+v", id, info[0])
 		}
 	}
+}
+
+func buildTestChildTools(t *testing.T, mgr *TreeManager, ctx context.Context, root *durablesession.Session, rec SubagentRecord, cfg TreeConfig) ([]agent.Tool, error) {
+	t.Helper()
+	tools, closeTools, err := mgr.buildChildToolsWithCloser(ctx, root, rec, cfg)
+	if closeTools != nil {
+		t.Cleanup(func() {
+			if err := closeTools(); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	return tools, err
 }

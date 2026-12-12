@@ -262,10 +262,10 @@ func (s *Session) SubmitChildTurnTx(tx *durable.Tx, req ChildTurnRequest) (Child
 // loadedConversation returns an existing projection without resolving a
 // provider or opening a transaction.
 func (s *Session) loadedConversation(convID string) *Session {
-	if convID == s.conversationID() {
-		return s
-	}
 	root := s.Root()
+	if convID == "" || convID == durable.RootConversationID {
+		return root
+	}
 	root.childrenMu.Lock()
 	defer root.childrenMu.Unlock()
 	return root.children[convID]
@@ -382,14 +382,20 @@ func (s *Session) resolveSession(ctx context.Context, convID string) (resolved *
 
 // CloseChild closes and evicts a cached child Session view (if any).
 func (s *Session) CloseChild(convID string) error {
+	return s.evictChild(convID, nil)
+}
+
+// An individual projection can close itself without evicting its replacement.
+func (s *Session) evictChild(convID string, expected *Session) error {
 	root := s.Root()
 	root.childrenMu.Lock()
 	child := root.children[convID]
-	delete(root.children, convID)
-	root.childrenMu.Unlock()
-	if child == nil {
+	if child == nil || (expected != nil && child != expected) {
+		root.childrenMu.Unlock()
 		return nil
 	}
+	delete(root.children, convID)
+	root.childrenMu.Unlock()
 	return child.closeChildResources()
 }
 

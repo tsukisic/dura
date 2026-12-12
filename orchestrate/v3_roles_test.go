@@ -75,7 +75,7 @@ func TestV3RolesWorkerInheritsWorkspaceWriteNetworkAndToolCeiling(t *testing.T) 
 	})
 
 	// 1. Spawn tool exposes v3 schema with explorer/worker.
-	spawn := mgr.spawnTool(callerScope{})
+	spawn := mgr.spawnTool(callerScope{}, mgr.config().effectiveSchemaVersion())
 	if ver := spawn.(durablesession.ToolVersion).DurableToolVersion(); ver != "3/tree/spawn_subagent" {
 		t.Fatalf("v3 version = %q, want 3/tree/spawn_subagent", ver)
 	}
@@ -191,7 +191,7 @@ func TestV3RolesWorkerInheritsWorkspaceWriteNetworkAndToolCeiling(t *testing.T) 
 		EnableV3Roles:      true,
 		SchemaVersion:      3,
 	})
-	dfaExplorerTools, err := mgr.buildChildTools(t.Context(), nil, SubagentRecord{
+	dfaExplorerTools, err := buildTestChildTools(t, mgr, t.Context(), nil, SubagentRecord{
 		ID:      "exp-dfa",
 		Depth:   1,
 		Mode:    "explorer",
@@ -209,7 +209,7 @@ func TestV3RolesWorkerInheritsWorkspaceWriteNetworkAndToolCeiling(t *testing.T) 
 			t.Fatalf("danger-full-access explorer missing %q: %v", want, dfaExpNames)
 		}
 	}
-	hostChildTools, err := mgr.buildChildTools(t.Context(), nil, SubagentRecord{
+	hostChildTools, err := buildTestChildTools(t, mgr, t.Context(), nil, SubagentRecord{
 		ID:      "host-nobash",
 		Depth:   1,
 		Mode:    "host",

@@ -508,7 +508,7 @@ func TestPR3a_ParentAbortCancelsForegroundKeepsBackgroundAndCancelAllCancelsAll(
 	}
 
 	// Part B: CancelAllActive cancels background subagent too!
-	spawnTool := mgr.spawnTool(callerScope{})
+	spawnTool := mgr.spawnTool(callerScope{}, mgr.config().effectiveSchemaVersion())
 	if _, err := spawnTool.ExecuteDurable(ctx, durabletool.ToolInvocation{
 		TaskID:    901,
 		Arguments: json.RawMessage(`{"id":"bg-all","prompt":"block","wait":false}`),

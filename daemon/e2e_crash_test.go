@@ -270,7 +270,6 @@ func TestE2E1_SIGKILLReplayContainedAutoResume(t *testing.T) {
 	ctx := context.Background()
 	root := shortTempDir(t)
 	dataDir := filepath.Join(root, "data")
-	memDir := filepath.Join(root, "mem")
 	workDir := filepath.Join(root, "work")
 	if err := os.MkdirAll(workDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -356,13 +355,11 @@ func TestE2E1_SIGKILLReplayContainedAutoResume(t *testing.T) {
 	}
 
 	d, err := daemon.Start(ctx, daemon.Config{
-		DataDir:            dataDir,
-		MemoryDir:          memDir,
-		HomeDir:            filepath.Join(root, "home"),
-		DefaultCWD:         workDir,
-		SessionFactory:     factory,
-		DisableMemoryLoops: true,
-		TickInterval:       25 * time.Millisecond,
+		DataDir:        dataDir,
+		HomeDir:        filepath.Join(root, "home"),
+		DefaultCWD:     workDir,
+		SessionFactory: factory,
+		TickInterval:   25 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("daemon.Start: %v", err)
@@ -404,7 +401,6 @@ func TestE2E1_SIGKILLWindow1FirstSubagentDispatch(t *testing.T) {
 	ctx := context.Background()
 	root := shortTempDir(t)
 	dataDir := filepath.Join(root, "data")
-	memDir := filepath.Join(root, "mem")
 	workDir := filepath.Join(root, "work")
 	if err := os.MkdirAll(workDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -472,13 +468,11 @@ func TestE2E1_SIGKILLWindow1FirstSubagentDispatch(t *testing.T) {
 	factory := &subagentOnlySessionFactory{prov: prov}
 
 	d, err := daemon.Start(ctx, daemon.Config{
-		DataDir:            dataDir,
-		MemoryDir:          memDir,
-		HomeDir:            filepath.Join(root, "home"),
-		DefaultCWD:         workDir,
-		SessionFactory:     factory,
-		DisableMemoryLoops: true,
-		TickInterval:       25 * time.Millisecond,
+		DataDir:        dataDir,
+		HomeDir:        filepath.Join(root, "home"),
+		DefaultCWD:     workDir,
+		SessionFactory: factory,
+		TickInterval:   25 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("daemon.Start: %v", err)

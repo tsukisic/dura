@@ -2,6 +2,7 @@ package daemon_test
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"net"
@@ -19,6 +20,7 @@ import (
 	"github.com/tsukisic/dura/codingtools"
 	"github.com/tsukisic/dura/daemon"
 	"github.com/tsukisic/dura/durablesession"
+	"github.com/tsukisic/dura/internal/memoryhost"
 	"github.com/tsukisic/dura/internal/policy"
 	"github.com/tsukisic/dura/memory"
 )
@@ -94,6 +96,16 @@ func (c *slashACPClient) readNextNotification() map[string]any {
 	return frame
 }
 
+func (c *slashACPClient) newSession(cwd string) string {
+	c.t.Helper()
+	resp, _ := c.call("session/new", map[string]any{"cwd": cwd, "mcpServers": []any{}})
+	if resp["error"] != nil {
+		c.t.Fatalf("session/new: %v", resp["error"])
+	}
+	_ = c.readNextNotification()
+	return resp["result"].(map[string]any)["sessionId"].(string)
+}
+
 func (c *slashACPClient) promptText(sessionID, text string) (map[string]any, string, []map[string]any) {
 	c.t.Helper()
 	resp, notifs := c.call("session/prompt", map[string]any{
@@ -132,14 +144,14 @@ func (p *cwScriptedProvider) Stream(ctx context.Context, req agent.Request, emit
 
 func (p *cwScriptedProvider) ModelContextWindow(string) int { return p.cw }
 
-func startSlashTestDaemon(t *testing.T, prov agent.Provider, defaultMode string) (*daemon.Daemon, string) {
+func startSlashTestDaemon(t *testing.T, prov agent.Provider, defaultMode string, withMemory bool) (*daemon.Daemon, string) {
 	t.Helper()
 	root := shortTempDir(t)
-	home := filepath.Join(root, "home")
+	home := t.TempDir()
 	dataDir := filepath.Join(root, "data")
 	memDir := filepath.Join(root, "mem")
 	workDir := filepath.Join(root, "work")
-	for _, dir := range []string{home, dataDir, memDir, workDir} {
+	for _, dir := range []string{dataDir, workDir} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -147,6 +159,10 @@ func startSlashTestDaemon(t *testing.T, prov agent.Provider, defaultMode string)
 	t.Setenv("HOME", home)
 	t.Setenv("DURA_DATA_DIR", dataDir)
 	t.Setenv("DURA_MEMORY_DIR", memDir)
+	var openMemoryHost func(context.Context, string) (daemon.MemoryHost, error)
+	if withMemory {
+		openMemoryHost = memoryhost.Opener(memoryhost.Options{MemoryDir: memDir})
+	}
 
 	factory := daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{
 		HomeDir:            home,
@@ -158,9 +174,9 @@ func startSlashTestDaemon(t *testing.T, prov agent.Provider, defaultMode string)
 			return &noopSandboxRunner{}, nil
 		},
 	})
-	d, err := daemon.Start(context.Background(), daemon.Config{
+	d, err := daemon.Start(t.Context(), daemon.Config{
 		DataDir:            dataDir,
-		MemoryDir:          memDir,
+		OpenMemoryHost:     openMemoryHost,
 		HomeDir:            home,
 		DefaultCWD:         workDir,
 		DefaultSandboxMode: defaultMode,
@@ -172,28 +188,28 @@ func startSlashTestDaemon(t *testing.T, prov agent.Provider, defaultMode string)
 	if err != nil {
 		t.Fatalf("daemon.Start: %v", err)
 	}
-	t.Cleanup(func() { _ = d.Close() })
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	return d, workDir
 }
 
 func TestACPSlashCommandsAdvertiseAndModePolicyHotSwitch(t *testing.T) {
-	var seenToolNames [][]string
+	var seenTools []agent.ToolSpec
 	var mu sync.Mutex
 	prov := &cwScriptedProvider{
 		cw: 128000,
 		fn: func(_ context.Context, req agent.Request) (agent.Reply, error) {
-			names := make([]string, 0, len(req.Tools))
-			for _, tl := range req.Tools {
-				names = append(names, tl.Name)
-			}
 			mu.Lock()
-			seenToolNames = append(seenToolNames, names)
+			seenTools = slices.Clone(req.Tools)
 			mu.Unlock()
 			return agent.Reply{Content: []agent.Block{{Type: "text", Text: "ok"}}, StopReason: "stop"}, nil
 		},
 	}
 
-	d, workDir := startSlashTestDaemon(t, prov, "workspace-write")
+	d, workDir := startSlashTestDaemon(t, prov, "workspace-write", false)
 	c := dialSlashACPClient(t, d.ACPSocketPath())
 	defer c.close()
 
@@ -278,16 +294,16 @@ func TestACPSlashCommandsAdvertiseAndModePolicyHotSwitch(t *testing.T) {
 		t.Fatalf("persisted policy = %+v, want read-only net=true agents=false", persistedPol)
 	}
 
-	// Verify agents=off actually removed spawn_agent from the next model turn's tool catalog.
+	// Verify agents=off actually removed spawn_subagent from the next model turn's tool catalog.
 	pResp, _, _ := c.promptText(sessionID, "ping")
 	if pResp["error"] != nil {
 		t.Fatalf("ping prompt failed: %v", pResp["error"])
 	}
 	mu.Lock()
-	lastTools := seenToolNames[len(seenToolNames)-1]
+	lastTools := seenTools
 	mu.Unlock()
-	if slices.Contains(lastTools, "spawn_agent") {
-		t.Fatalf("expected spawn_agent removed when agents=off, got tools %v", lastTools)
+	if slices.ContainsFunc(lastTools, func(spec agent.ToolSpec) bool { return spec.Name == "spawn_subagent" }) {
+		t.Fatalf("expected spawn_subagent removed when agents=off, got tools %v", lastTools)
 	}
 
 	// 3. Invalid/retired mode token returns RPC error without mutating policy.
@@ -295,6 +311,21 @@ func TestACPSlashCommandsAdvertiseAndModePolicyHotSwitch(t *testing.T) {
 	if errResp["error"] == nil {
 		t.Fatalf("expected RPC error for retired /mode host, got %v", errResp)
 	}
+
+	if resp, _, _ := c.promptText(sessionID, "/mode agents=on"); resp["error"] != nil {
+		t.Fatalf("enable agents: %v", resp)
+	}
+	if resp, _, _ := c.promptText(sessionID, "check agent roles"); resp["error"] != nil {
+		t.Fatalf("prompt with agents enabled: %v", resp)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, spec := range seenTools {
+		if spec.Name == "spawn_subagent" && bytes.Contains(spec.Parameters, []byte(`"role"`)) {
+			return
+		}
+	}
+	t.Fatalf("agents=on did not install the current spawn_subagent schema: %v", seenTools)
 }
 
 func TestACPSlashCommandsLoopAndDaemonApprove(t *testing.T) {
@@ -304,14 +335,12 @@ func TestACPSlashCommandsLoopAndDaemonApprove(t *testing.T) {
 			return agent.Reply{Content: []agent.Block{{Type: "text", Text: "ok"}}, StopReason: "stop"}, nil
 		},
 	}
-	d, workDir := startSlashTestDaemon(t, prov, "workspace-write")
+	d, workDir := startSlashTestDaemon(t, prov, "workspace-write", false)
 	c := dialSlashACPClient(t, d.ACPSocketPath())
 	defer c.close()
 
 	_, _ = c.call("initialize", map[string]any{"protocolVersion": 1})
-	newResp, _ := c.call("session/new", map[string]any{"cwd": workDir, "mcpServers": []any{}})
-	sessionID := newResp["result"].(map[string]any)["sessionId"].(string)
-	_ = c.readNextNotification() // available_commands_update
+	sessionID := c.newSession(workDir)
 
 	// 1. /loop add -> list -> /daemon jobs -> delete -> list
 	addResp, addText, _ := c.promptText(sessionID, "/loop @every 10m run nightly health check")
@@ -436,14 +465,12 @@ func TestACPSlashCommandsBtwAndContext(t *testing.T) {
 		},
 	}
 
-	d, workDir := startSlashTestDaemon(t, prov, "workspace-write")
+	d, workDir := startSlashTestDaemon(t, prov, "workspace-write", false)
 	c := dialSlashACPClient(t, d.ACPSocketPath())
 	defer c.close()
 
 	_, _ = c.call("initialize", map[string]any{"protocolVersion": 1})
-	newResp, _ := c.call("session/new", map[string]any{"cwd": workDir, "mcpServers": []any{}})
-	sessionID := newResp["result"].(map[string]any)["sessionId"].(string)
-	_ = c.readNextNotification()
+	sessionID := c.newSession(workDir)
 
 	// Normal turn to seed transcript.
 	resp, _, _ := c.promptText(sessionID, "Remember we use port 8080")
@@ -579,9 +606,9 @@ func TestACPSlashCommandsRecallMinimalPrivilegeBoundsAndInjection(t *testing.T) 
 		},
 	}
 
-	d, workDir := startSlashTestDaemon(t, prov, "workspace-write")
+	d, workDir := startSlashTestDaemon(t, prov, "workspace-write", true)
 	// Seed a real memory in the isolated daemon MemoryEngine.
-	if _, err := d.MemoryEngine().AddMemory(context.Background(), memory.MemoryAddInput{
+	if _, err := d.MemoryHost().(*memoryhost.Host).Engine().AddMemory(context.Background(), memory.MemoryAddInput{
 		Text:  "Local test gateway port is fixed at 8080 (本机测试网关固定监听 8080 端口，禁止改端口).",
 		Title: "gateway port 8080 convention",
 		Kind:  "decision",
@@ -595,9 +622,7 @@ func TestACPSlashCommandsRecallMinimalPrivilegeBoundsAndInjection(t *testing.T) 
 	defer c.close()
 
 	_, _ = c.call("initialize", map[string]any{"protocolVersion": 1})
-	newResp, _ := c.call("session/new", map[string]any{"cwd": workDir, "mcpServers": []any{}})
-	sessionID := newResp["result"].(map[string]any)["sessionId"].(string)
-	_ = c.readNextNotification()
+	sessionID := c.newSession(workDir)
 
 	// 1. Run /recall gateway port.
 	recResp, recText, _ := c.promptText(sessionID, "/recall gateway port")
@@ -682,7 +707,7 @@ func TestACPSlashCommandsRewindNonDestructiveProjectionTree(t *testing.T) {
 		},
 	}
 
-	d, workDir := startSlashTestDaemon(t, prov, "workspace-write")
+	d, workDir := startSlashTestDaemon(t, prov, "workspace-write", false)
 	keepFile := filepath.Join(workDir, "keep.txt")
 	if err := os.WriteFile(keepFile, []byte("untouched"), 0o600); err != nil {
 		t.Fatal(err)
@@ -692,9 +717,7 @@ func TestACPSlashCommandsRewindNonDestructiveProjectionTree(t *testing.T) {
 	defer c.close()
 
 	_, _ = c.call("initialize", map[string]any{"protocolVersion": 1})
-	newResp, _ := c.call("session/new", map[string]any{"cwd": workDir, "mcpServers": []any{}})
-	sessionID := newResp["result"].(map[string]any)["sessionId"].(string)
-	_ = c.readNextNotification()
+	sessionID := c.newSession(workDir)
 
 	for _, prompt := range []string{"turn-1", "turn-2", "turn-3"} {
 		r, _, _ := c.promptText(sessionID, prompt)
@@ -776,7 +799,7 @@ func TestACPSlashCommandsConcurrentModeAndPendingReconcile(t *testing.T) {
 			return agent.Reply{Content: []agent.Block{{Type: "text", Text: "ok"}}, StopReason: "stop"}, nil
 		},
 	}
-	d, workDir := startSlashTestDaemon(t, prov, "workspace-write")
+	d, workDir := startSlashTestDaemon(t, prov, "workspace-write", false)
 
 	cA := dialSlashACPClient(t, d.ACPSocketPath())
 	defer cA.close()
@@ -785,9 +808,7 @@ func TestACPSlashCommandsConcurrentModeAndPendingReconcile(t *testing.T) {
 
 	_, _ = cA.call("initialize", map[string]any{"protocolVersion": 1})
 	_, _ = cB.call("initialize", map[string]any{"protocolVersion": 1})
-	newResp, _ := cA.call("session/new", map[string]any{"cwd": workDir, "mcpServers": []any{}})
-	sessionID := newResp["result"].(map[string]any)["sessionId"].(string)
-	_ = cA.readNextNotification()
+	sessionID := cA.newSession(workDir)
 
 	loadResp, _ := cB.call("session/load", map[string]any{"sessionId": sessionID, "cwd": workDir, "mcpServers": []any{}})
 	if loadResp["error"] != nil {
@@ -892,14 +913,12 @@ func TestACPSlashCommandsLoopPolicyInheritanceOnExecution(t *testing.T) {
 		},
 	}
 
-	d, workDir := startSlashTestDaemon(t, prov, "workspace-write")
+	d, workDir := startSlashTestDaemon(t, prov, "workspace-write", false)
 	c := dialSlashACPClient(t, d.ACPSocketPath())
 	defer c.close()
 
 	_, _ = c.call("initialize", map[string]any{"protocolVersion": 1})
-	newResp, _ := c.call("session/new", map[string]any{"cwd": workDir, "mcpServers": []any{}})
-	sessionID := newResp["result"].(map[string]any)["sessionId"].(string)
-	_ = c.readNextNotification()
+	sessionID := c.newSession(workDir)
 
 	// Switch session to read-only + net=on + agents=off, then schedule a /loop job.
 	swResp, _, _ := c.promptText(sessionID, "/mode read-only net=on agents=off")
@@ -969,14 +988,12 @@ func TestACPSlashCommandsDaemonApproveGuardsAndChildJournalUnfreeze(t *testing.T
 			return agent.Reply{Content: []agent.Block{{Type: "text", Text: "ok"}}, StopReason: "stop"}, nil
 		},
 	}
-	d, workDir := startSlashTestDaemon(t, prov, "workspace-write")
+	d, workDir := startSlashTestDaemon(t, prov, "workspace-write", false)
 	c := dialSlashACPClient(t, d.ACPSocketPath())
 	defer c.close()
 
 	_, _ = c.call("initialize", map[string]any{"protocolVersion": 1})
-	newResp, _ := c.call("session/new", map[string]any{"cwd": workDir, "mcpServers": []any{}})
-	sessionID := newResp["result"].(map[string]any)["sessionId"].(string)
-	_ = c.readNextNotification()
+	sessionID := c.newSession(workDir)
 
 	ctx := context.Background()
 	// 1. Approving a non-needs_attention run (idle/completed/active) must be rejected without mutating state.
@@ -1035,7 +1052,7 @@ func TestACPSlashCommandsBtwCancelDuringPeerTurnAndRecallFallbackCap(t *testing.
 		},
 	}
 
-	d, workDir := startSlashTestDaemon(t, prov, "workspace-write")
+	d, workDir := startSlashTestDaemon(t, prov, "workspace-write", true)
 	cA := dialSlashACPClient(t, d.ACPSocketPath())
 	defer cA.close()
 	cB := dialSlashACPClient(t, d.ACPSocketPath())
@@ -1043,9 +1060,7 @@ func TestACPSlashCommandsBtwCancelDuringPeerTurnAndRecallFallbackCap(t *testing.
 
 	_, _ = cA.call("initialize", map[string]any{"protocolVersion": 1})
 	_, _ = cB.call("initialize", map[string]any{"protocolVersion": 1})
-	newResp, _ := cA.call("session/new", map[string]any{"cwd": workDir, "mcpServers": []any{}})
-	sessionID := newResp["result"].(map[string]any)["sessionId"].(string)
-	_ = cA.readNextNotification()
+	sessionID := cA.newSession(workDir)
 	_, _ = cB.call("session/load", map[string]any{"sessionId": sessionID, "cwd": workDir, "mcpServers": []any{}})
 	_ = cB.readNextNotification()
 

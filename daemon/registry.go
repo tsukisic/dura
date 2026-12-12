@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -142,7 +141,7 @@ func (r *SessionRegistry) OpenSessionCount() (sessions, connections int) {
 }
 
 // CloseAll closes all open ACP sessions during daemon shutdown.
-func (r *SessionRegistry) CloseAll() {
+func (r *SessionRegistry) CloseAll() error {
 	r.mu.Lock()
 	entries := make([]*sessionEntry, 0, len(r.sessions))
 	for id, e := range r.sessions {
@@ -151,6 +150,7 @@ func (r *SessionRegistry) CloseAll() {
 	}
 	r.mu.Unlock()
 
+	var errs []error
 	for _, e := range entries {
 		e.mu.Lock()
 		e.closed = true
@@ -179,10 +179,11 @@ func (r *SessionRegistry) CloseAll() {
 		}
 		if sess != nil {
 			if err := sess.Close(); err != nil {
-				slog.Warn("daemon: close ACP session", "session_id", e.sessionID, "error", err)
+				errs = append(errs, fmt.Errorf("close ACP session %s: %w", e.sessionID, err))
 			}
 		}
 	}
+	return errors.Join(errs...)
 }
 
 func (r *SessionRegistry) sessionsRootDir() string {

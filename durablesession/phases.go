@@ -539,11 +539,15 @@ func (s *Session) advance(ctx context.Context, task *durable.TaskContext) error 
 		if handoff != nil || len(res.Placements) > 0 || len(res.Entries) > 0 {
 			h, placements, entries := handoff, res.Placements, res.Entries
 			tx.AfterCommit(func() {
-				if h != nil {
-					s.cacheHandoff(*h)
+				target := s.loadedConversation(s.conversationID())
+				if target == nil {
+					return
 				}
-				s.cacheCompactionPlacements(placements)
-				s.cacheCommittedMessages(entries, false)
+				if h != nil {
+					target.cacheHandoff(*h)
+				}
+				target.cacheCompactionPlacements(placements)
+				target.cacheCommittedMessages(entries, false)
 			})
 		}
 		if !res.HasWork {

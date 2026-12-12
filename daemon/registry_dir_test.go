@@ -67,14 +67,12 @@ func TestSessionDirectoryNormalizationAndRegistryLookup(t *testing.T) {
 	// 3. Registry creates session under unified bucket, finds by ID without cwd,
 	//    and ListSessions filters by metadata CWD (including symlink alias).
 	d, err := daemon.Start(ctx, daemon.Config{
-		DataDir:            filepath.Join(root, "data"),
-		MemoryDir:          filepath.Join(root, "mem"),
-		HomeDir:            home,
-		DefaultCWD:         dirA,
-		Model:              "test-model",
-		SessionFactory:     daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{Provider: dirTestProvider{}, Model: "test-model", DefaultSandboxMode: "danger-full-access"}),
-		DisableMemoryLoops: true,
-		TickInterval:       25 * time.Millisecond,
+		DataDir:        filepath.Join(root, "data"),
+		HomeDir:        home,
+		DefaultCWD:     dirA,
+		Model:          "test-model",
+		SessionFactory: daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{Provider: dirTestProvider{}, Model: "test-model", DefaultSandboxMode: "danger-full-access"}),
+		TickInterval:   25 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -126,15 +124,13 @@ func TestSessionDirectoryNormalizationAndRegistryLookup(t *testing.T) {
 	// 4. Explicit SessionDir keeps flat layout (no per-CWD subdirectory).
 	flatDir := filepath.Join(root, "flat-sessions")
 	dFlat, err := daemon.Start(ctx, daemon.Config{
-		DataDir:            filepath.Join(root, "data-flat"),
-		MemoryDir:          filepath.Join(root, "mem-flat"),
-		HomeDir:            filepath.Join(root, "home-flat"),
-		SessionDir:         flatDir,
-		DefaultCWD:         dirA,
-		Model:              "test-model",
-		SessionFactory:     daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{Provider: dirTestProvider{}, Model: "test-model", DefaultSandboxMode: "danger-full-access"}),
-		DisableMemoryLoops: true,
-		TickInterval:       25 * time.Millisecond,
+		DataDir:        filepath.Join(root, "data-flat"),
+		HomeDir:        filepath.Join(root, "home-flat"),
+		SessionDir:     flatDir,
+		DefaultCWD:     dirA,
+		Model:          "test-model",
+		SessionFactory: daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{Provider: dirTestProvider{}, Model: "test-model", DefaultSandboxMode: "danger-full-access"}),
+		TickInterval:   25 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -166,14 +162,12 @@ func TestDeleteSessionRemovesEmptyBucketDirAndPreservesNonEmptyDir(t *testing.T)
 	}
 
 	d, err := daemon.Start(ctx, daemon.Config{
-		DataDir:            filepath.Join(root, "data"),
-		MemoryDir:          filepath.Join(root, "mem"),
-		HomeDir:            home,
-		DefaultCWD:         workSingle,
-		Model:              "test-model",
-		SessionFactory:     daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{Provider: dirTestProvider{}, Model: "test-model", DefaultSandboxMode: "danger-full-access"}),
-		DisableMemoryLoops: true,
-		TickInterval:       25 * time.Millisecond,
+		DataDir:        filepath.Join(root, "data"),
+		HomeDir:        home,
+		DefaultCWD:     workSingle,
+		Model:          "test-model",
+		SessionFactory: daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{Provider: dirTestProvider{}, Model: "test-model", DefaultSandboxMode: "danger-full-access"}),
+		TickInterval:   25 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -238,15 +232,13 @@ func TestDeleteSessionRemovesEmptyBucketDirAndPreservesNonEmptyDir(t *testing.T)
 	// Case 3: Flat SessionDir root MUST NOT be removed even when empty.
 	flatDir := filepath.Join(root, "flat-sessions")
 	dFlat, err := daemon.Start(ctx, daemon.Config{
-		DataDir:            filepath.Join(root, "data-flat"),
-		MemoryDir:          filepath.Join(root, "mem-flat"),
-		HomeDir:            filepath.Join(root, "home-flat"),
-		SessionDir:         flatDir,
-		DefaultCWD:         workSingle,
-		Model:              "test-model",
-		SessionFactory:     daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{Provider: dirTestProvider{}, Model: "test-model", DefaultSandboxMode: "danger-full-access"}),
-		DisableMemoryLoops: true,
-		TickInterval:       25 * time.Millisecond,
+		DataDir:        filepath.Join(root, "data-flat"),
+		HomeDir:        filepath.Join(root, "home-flat"),
+		SessionDir:     flatDir,
+		DefaultCWD:     workSingle,
+		Model:          "test-model",
+		SessionFactory: daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{Provider: dirTestProvider{}, Model: "test-model", DefaultSandboxMode: "danger-full-access"}),
+		TickInterval:   25 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -277,14 +269,12 @@ func TestDeleteSessionDirSafetyAndConcurrentCreateDelete(t *testing.T) {
 	}
 
 	d, err := daemon.Start(ctx, daemon.Config{
-		DataDir:            filepath.Join(root, "data"),
-		MemoryDir:          filepath.Join(root, "mem"),
-		HomeDir:            home,
-		DefaultCWD:         work,
-		Model:              "test-model",
-		SessionFactory:     daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{Provider: dirTestProvider{}, Model: "test-model", DefaultSandboxMode: "danger-full-access"}),
-		DisableMemoryLoops: true,
-		TickInterval:       25 * time.Millisecond,
+		DataDir:        filepath.Join(root, "data"),
+		HomeDir:        home,
+		DefaultCWD:     work,
+		Model:          "test-model",
+		SessionFactory: daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{Provider: dirTestProvider{}, Model: "test-model", DefaultSandboxMode: "danger-full-access"}),
+		TickInterval:   25 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatal(err)

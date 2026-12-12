@@ -134,7 +134,6 @@ func TestCLIACPAdditionalDirectoriesAndModeAliases(t *testing.T) {
 	root := shortCLITempDir(t)
 	homeDir := filepath.Join(root, "home")
 	dataDir := filepath.Join(root, "data")
-	memDir := filepath.Join(root, "mem")
 	workDir := filepath.Join(root, "work")
 	extraDir := filepath.Join(root, "extra")
 	for _, dir := range []string{homeDir, workDir, extraDir} {
@@ -210,14 +209,12 @@ func TestCLIACPAdditionalDirectoriesAndModeAliases(t *testing.T) {
 	}
 
 	d, err := daemon.Start(ctx, daemon.Config{
-		DataDir:            dataDir,
-		MemoryDir:          memDir,
-		HomeDir:            homeDir,
-		DefaultCWD:         workDir,
-		Model:              "local/mock-model",
-		SessionFactory:     factory,
-		DisableMemoryLoops: true,
-		TickInterval:       25 * time.Millisecond,
+		DataDir:        dataDir,
+		HomeDir:        homeDir,
+		DefaultCWD:     workDir,
+		Model:          "local/mock-model",
+		SessionFactory: factory,
+		TickInterval:   25 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("daemon.Start: %v", err)

@@ -102,14 +102,12 @@ func TestSandboxModeAndACPModes(t *testing.T) {
 		t.Fatal(err)
 	}
 	d, err := daemon.Start(ctx, daemon.Config{
-		DataDir:            filepath.Join(root, "data"),
-		MemoryDir:          filepath.Join(root, "mem"),
-		HomeDir:            filepath.Join(root, "home"),
-		DefaultCWD:         cwd,
-		Model:              "mock/model",
-		SessionFactory:     daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{Provider: simpleTestProvider{}, Model: "mock/model"}),
-		DisableMemoryLoops: true,
-		TickInterval:       25 * time.Millisecond,
+		DataDir:        filepath.Join(root, "data"),
+		HomeDir:        filepath.Join(root, "home"),
+		DefaultCWD:     cwd,
+		Model:          "mock/model",
+		SessionFactory: daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{Provider: simpleTestProvider{}, Model: "mock/model"}),
+		TickInterval:   25 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatal(err)

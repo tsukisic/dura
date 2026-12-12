@@ -45,7 +45,7 @@ func TestSubagentSchemaVersioningAndPermissionCeilings(t *testing.T) {
 
 	// 1. Default TreeConfig preserves v1 schema (["readonly","host"], Version "1/tree/spawn_subagent").
 	mgrV1 := NewTreeManager(TreeConfig{WorkDir: workDir, ParentMode: "host"})
-	spawnV1 := mgrV1.spawnTool(callerScope{})
+	spawnV1 := mgrV1.spawnTool(callerScope{}, mgrV1.config().effectiveSchemaVersion())
 	if ver := spawnV1.(durablesession.ToolVersion).DurableToolVersion(); ver != "1/tree/spawn_subagent" {
 		t.Fatalf("v1 version = %q, want 1/tree/spawn_subagent", ver)
 	}
@@ -55,7 +55,7 @@ func TestSubagentSchemaVersioningAndPermissionCeilings(t *testing.T) {
 
 	// 2. EnableSandboxedSubagents: true (or SchemaVersion: 2) emits v2 schema with "sandbox".
 	mgrV2 := NewTreeManager(TreeConfig{WorkDir: workDir, ParentMode: "sandbox", EnableSandboxedSubagents: true})
-	spawnV2 := mgrV2.spawnTool(callerScope{})
+	spawnV2 := mgrV2.spawnTool(callerScope{}, mgrV2.config().effectiveSchemaVersion())
 	if ver := spawnV2.(durablesession.ToolVersion).DurableToolVersion(); ver != "2/tree/spawn_subagent" {
 		t.Fatalf("v2 version = %q, want 2/tree/spawn_subagent", ver)
 	}
@@ -217,7 +217,7 @@ func TestSandboxParentVsSubagentWriteLeasesAndBashEditSameTurnRetention(t *testi
 	}
 
 	// 2. Second sandbox subagent targeting same directory MUST also be rejected by WriteLeases!
-	spawnTool := mgr.spawnTool(callerScope{})
+	spawnTool := mgr.spawnTool(callerScope{}, mgr.config().effectiveSchemaVersion())
 	_, secondErr := spawnTool.ExecuteDurable(ctx, durabletool.ToolInvocation{
 		TaskID:    999,
 		Arguments: json.RawMessage(`{"id":"sbx-worker-2","prompt":"conflict","mode":"sandbox","wait":false}`),

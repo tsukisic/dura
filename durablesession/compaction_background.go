@@ -149,13 +149,9 @@ func (s *Session) settleBackgroundCompaction(
 		if len(res.Placements) > 0 {
 			placements := res.Placements
 			tx.AfterCommit(func() {
-				if s.isChild() {
-					if target := s.Root().loadedConversation(s.conversationID()); target != nil {
-						target.cacheCompactionPlacements(placements)
-					}
-					return
+				if target := s.loadedConversation(s.conversationID()); target != nil {
+					target.cacheCompactionPlacements(placements)
 				}
-				s.cacheCompactionPlacements(placements)
 			})
 		}
 		return tx.Complete(compactionResult{SubmissionID: id})
@@ -165,6 +161,17 @@ func (s *Session) settleBackgroundCompaction(
 		s.emitCompactionPlacements(res.Placements)
 	}
 	return err
+}
+
+// Background work can outlive the projection that started it.
+func (s *Session) emitCompactionEvent(event agent.Event) {
+	if event.Background {
+		if target := s.loadedConversation(s.conversationID()); target != nil {
+			target.emit(event)
+		}
+		return
+	}
+	s.emit(event)
 }
 
 func (s *Session) acquireBackgroundProvider() (agent.Provider, func()) {

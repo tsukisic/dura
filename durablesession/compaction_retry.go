@@ -39,7 +39,7 @@ func (s *Session) scheduleSummaryRetry(
 		return tx.Sleep(phaseSummaryRetry, point, point.Until)
 	})
 	if err == nil {
-		s.emit(agent.Event{
+		s.emitCompactionEvent(agent.Event{
 			Type: agent.EventSummaryRetryScheduled, Background: task.Task().Background, Reason: input.Reason, Error: reason.Error(),
 			Attempt: point.Attempt, MaxAttempts: sdk.MaxModelRetries, DelayMS: delay.Milliseconds(),
 		})
@@ -61,8 +61,8 @@ func (s *Session) resumeSummaryRetry(ctx context.Context, task *durable.TaskCont
 			return err
 		}
 		if task.Task().Background {
-			s.emit(agent.Event{Type: agent.EventSummaryRetryFinished, Reason: input.Reason, Error: point.Failure, Attempt: point.Attempt, Background: true})
-			s.emit(agent.Event{Type: agent.EventCompactionEnd, Reason: input.Reason, Error: point.Failure, Background: true})
+			s.emitCompactionEvent(agent.Event{Type: agent.EventSummaryRetryFinished, Reason: input.Reason, Error: point.Failure, Attempt: point.Attempt, Background: true})
+			s.emitCompactionEvent(agent.Event{Type: agent.EventCompactionEnd, Reason: input.Reason, Error: point.Failure, Background: true})
 		}
 		return nil
 	}

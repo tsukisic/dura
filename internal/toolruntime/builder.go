@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -62,7 +63,7 @@ type Candidate struct {
 	JournalOwned      bool
 
 	cleanupOnce sync.Once
-	committed   bool
+	cleanupErr  error
 }
 
 // TakeResources transfers ownership of candidate resources to the caller on
@@ -71,7 +72,6 @@ func (c *Candidate) TakeResources() (backend *codingtools.RestrictedHostBackend,
 	if c == nil {
 		return nil, nil, "", false
 	}
-	c.committed = true
 	backend = c.SandboxBackend
 	journal = c.Journal
 	journalTempDir = c.JournalTempDir
@@ -83,26 +83,28 @@ func (c *Candidate) TakeResources() (backend *codingtools.RestrictedHostBackend,
 	return backend, journal, journalTempDir, journalOwned
 }
 
-// Cleanup releases candidate resources if ownership was not transferred via
-// TakeResources. Safe to call multiple times.
+// Cleanup releases uncommitted resources and logs any close failure.
 func (c *Candidate) Cleanup() {
+	if err := c.Close(); err != nil {
+		slog.Warn("toolruntime: close candidate", "error", err)
+	}
+}
+
+// Close releases uncommitted resources and returns all cleanup errors.
+func (c *Candidate) Close() error {
 	if c == nil {
-		return
+		return nil
 	}
 	c.cleanupOnce.Do(func() {
-		if c.committed {
-			return
+		backend, _, tempDir, owned := c.TakeResources()
+		if backend != nil {
+			c.cleanupErr = backend.Close()
 		}
-		if c.SandboxBackend != nil {
-			_ = c.SandboxBackend.Close()
-			c.SandboxBackend = nil
-		}
-		if c.JournalOwned && c.JournalTempDir != "" {
-			_ = os.RemoveAll(c.JournalTempDir)
-			c.JournalTempDir = ""
-			c.JournalOwned = false
+		if owned && tempDir != "" {
+			c.cleanupErr = errors.Join(c.cleanupErr, os.RemoveAll(tempDir))
 		}
 	})
+	return c.cleanupErr
 }
 
 // ReservedBuiltinToolNames lists built-in coding, subagent, and deferred MCP
@@ -162,24 +164,32 @@ func SyncTreeManager(
 	treeMgr.UpdateRuntimePolicy(TreeRuntimePolicy(eff, allowedBuiltins))
 }
 
+// ResolveCWD resolves the absolute working directory used for policy and tools.
+func ResolveCWD(cwd string) (string, error) {
+	if strings.TrimSpace(cwd) == "" {
+		return os.Getwd()
+	}
+	return filepath.Abs(cwd)
+}
+
 // Build prepares a candidate tool catalog and backend/journal resources for
 // req.Policy without mutating any live session state.
-func Build(ctx context.Context, req BuildRequest) (*Candidate, error) {
-	cwd := strings.TrimSpace(req.CWD)
-	if cwd == "" {
-		var err error
-		cwd, err = os.Getwd()
-		if err != nil {
-			return nil, err
-		}
+func Build(ctx context.Context, req BuildRequest) (_ *Candidate, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	cwd, err := filepath.Abs(cwd)
+	cwd, err := ResolveCWD(req.CWD)
 	if err != nil {
 		return nil, err
 	}
 
 	eff := req.Policy
 	cand := &Candidate{Policy: eff}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, cand.Close())
+		}
+	}()
 	if eff.ToolFilter.NoTools {
 		return cand, nil
 	}
@@ -229,19 +239,13 @@ func Build(ctx context.Context, req BuildRequest) (*Candidate, error) {
 			}
 			if req.OpenJournal != nil {
 				j, tempDir, owned, err := req.OpenJournal(cwd)
+				cand.Journal, cand.JournalTempDir, cand.JournalOwned = j, tempDir, owned
 				if err != nil {
-					cand.Cleanup()
 					return nil, err
 				}
 				if j != nil {
-					cand.Journal = j
-					cand.JournalTempDir = tempDir
-					cand.JournalOwned = owned
 					base = filejournal.Wrap(base, j)
 				}
-			}
-			if req.TreeManager != nil {
-				base = orchestrate.WrapParentTools(base, req.TreeManager, cwd)
 			}
 			tools = append(tools, base...)
 		}
@@ -249,19 +253,15 @@ func Build(ctx context.Context, req BuildRequest) (*Candidate, error) {
 	case policy.SandboxWorkspaceWrite:
 		if req.OpenJournal != nil {
 			j, tempDir, owned, err := req.OpenJournal(cwd)
+			cand.Journal, cand.JournalTempDir, cand.JournalOwned = j, tempDir, owned
 			if err != nil {
-				cand.Cleanup()
 				return nil, err
 			}
-			cand.Journal = j
-			cand.JournalTempDir = tempDir
-			cand.JournalOwned = owned
 		}
 
 		sbPolicy := buildWorkspaceWriteSandboxPolicy(cwd, eff, req.ProtectedPaths, cand.Journal, req.ProtectJournalDir)
 		norm, err := codingtools.NormalizeSandboxPolicy(sbPolicy)
 		if err != nil {
-			cand.Cleanup()
 			return nil, err
 		}
 		var runner codingtools.CommandRunner
@@ -271,7 +271,9 @@ func Build(ctx context.Context, req BuildRequest) (*Candidate, error) {
 			runner, err = codingtools.NewOSSandboxRunner(norm)
 		}
 		if err != nil {
-			cand.Cleanup()
+			if runner != nil {
+				err = errors.Join(err, runner.Close())
+			}
 			return nil, err
 		}
 		sb, err := codingtools.NewRestrictedHostBackendWithSandbox(cwd, false, runner, sbPolicy)
@@ -279,37 +281,33 @@ func Build(ctx context.Context, req BuildRequest) (*Candidate, error) {
 			if runner != nil {
 				err = errors.Join(err, runner.Close())
 			}
-			cand.Cleanup()
+
 			return nil, err
 		}
 		cand.SandboxBackend = sb
-		if b, mErr := json.Marshal(sb.SandboxPolicy()); mErr == nil {
-			cand.SandboxPolicyJSON = string(b)
+		rawPolicy, err := json.Marshal(sb.SandboxPolicy())
+		if err != nil {
+			return nil, err
 		}
+		cand.SandboxPolicyJSON = string(rawPolicy)
 
 		allExec, err := codingtools.ToolNames(codingtools.ModeExecute)
 		if err != nil {
-			cand.Cleanup()
 			return nil, err
 		}
 		names, err := policy.FilterBuiltinToolNames(allExec, allExec, eff.ToolFilter)
 		if err != nil {
-			cand.Cleanup()
 			return nil, err
 		}
 		cand.AllowedBuiltins = names
 		if len(names) > 0 {
 			base, err := codingtools.NewWithBackend(sb, names)
 			if err != nil {
-				cand.Cleanup()
 				return nil, err
 			}
 			if cand.Journal != nil {
 				cand.Journal.SetTargetValidator(sb.ResolveAuthorizedWriteTarget)
 				base = filejournal.Wrap(base, cand.Journal)
-			}
-			if req.TreeManager != nil {
-				base = orchestrate.WrapParentTools(base, req.TreeManager, cwd)
 			}
 			tools = append(tools, base...)
 		}
@@ -318,6 +316,9 @@ func Build(ctx context.Context, req BuildRequest) (*Candidate, error) {
 		return nil, fmt.Errorf("toolruntime: unsupported sandbox mode %q", eff.SandboxMode)
 	}
 
+	if req.TreeManager != nil && eff.SandboxMode != policy.SandboxReadOnly {
+		tools = orchestrate.WrapParentTools(tools, req.TreeManager, cwd)
+	}
 	effectiveMCP := mcpclient.ApplyDeferredProxy(
 		req.MCPTools,
 		eff.SandboxMode == policy.SandboxReadOnly,
@@ -327,8 +328,14 @@ func Build(ctx context.Context, req BuildRequest) (*Candidate, error) {
 	if len(req.ExtraTools) > 0 {
 		tools = append(tools, req.ExtraTools...)
 	}
-	if (eff.AgentsEnabled || req.EnableSubagents) && req.TreeManager != nil {
-		tools = append(tools, req.TreeManager.Tools()...)
+	if req.TreeManager != nil {
+		switch {
+		case eff.AgentsEnabled:
+			runtimePolicy := TreeRuntimePolicy(eff, cand.AllowedBuiltins)
+			tools = append(tools, req.TreeManager.ToolsForSchema(runtimePolicy.SchemaVersion)...)
+		case req.EnableSubagents:
+			tools = append(tools, req.TreeManager.Tools()...)
+		}
 	}
 	cand.Tools = tools
 	return cand, nil

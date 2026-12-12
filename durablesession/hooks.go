@@ -887,10 +887,10 @@ func (s *Session) runPostToolHooks(ctx context.Context, items []postToolItem) ([
 	return contexts, nil
 }
 
-func (s *Session) notifyTurnEnd(genTaskID durable.TaskID, status, errMsg string) {
+func (s *Session) turnEndNotification(genTaskID durable.TaskID, status, errMsg string) *notifyJob {
 	hooks := s.currentHooks()
 	if hooks == nil {
-		return
+		return nil
 	}
 	sid := s.SessionID()
 	if sid == "" {
@@ -907,7 +907,7 @@ func (s *Session) notifyTurnEnd(genTaskID durable.TaskID, status, errMsg string)
 		CWD:          s.cwd,
 		TraceID:      traceID,
 	}
-	s.Root().notify.enqueue(notifyJob{
+	return &notifyJob{
 		phase:    "TurnEnd",
 		status:   status,
 		traceID:  traceID,
@@ -917,7 +917,7 @@ func (s *Session) notifyTurnEnd(genTaskID durable.TaskID, status, errMsg string)
 			identity := agent.RequestIdentity{AgentID: ev.AgentID, TraceID: ev.TraceID}
 			return hooks.TurnEnd(agent.WithIdentity(ctx, identity), ev)
 		},
-	})
+	}
 }
 
 // NotifySubagentStop enqueues a bounded best-effort SubagentStop hook event on

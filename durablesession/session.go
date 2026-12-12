@@ -29,6 +29,8 @@ type conversationExecution struct {
 	transcriptMu       sync.Mutex
 }
 
+// Session projects one conversation. Only the root owns the runtime, child
+// registry, notification dispatcher, and background scheduler.
 type Session struct {
 	conversationExecution
 	rt              *durable.Runtime
@@ -216,6 +218,9 @@ func openSession(ctx context.Context, path string, config sdk.Config, opts Optio
 
 // Close suspends an active generation, waits for it, and closes SQLite.
 func (s *Session) Close() error {
+	if s.isChild() {
+		return s.evictChild(s.conversationID(), s)
+	}
 	_, err := s.closeSession(false)
 	return err
 }
@@ -224,6 +229,9 @@ func (s *Session) Close() error {
 // closes SQLite while retaining the exact .dura-owner.lock FD as a fresh
 // unconsumed *durable.OwnerHandle (zero cross-process unlock gap).
 func (s *Session) CloseRetainingOwnership() (*durable.OwnerHandle, error) {
+	if s.isChild() {
+		return nil, errors.New("durablesession: only the root session owns the runtime")
+	}
 	return s.closeSession(true)
 }
 

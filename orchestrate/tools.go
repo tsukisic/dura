@@ -27,9 +27,9 @@ func ReservedSubagentToolNames() []string {
 	}
 }
 
-func (m *TreeManager) toolsForCaller(scope callerScope) []agent.Tool {
+func (m *TreeManager) toolsForCaller(scope callerScope, schemaVersion int) []agent.Tool {
 	return []agent.Tool{
-		m.spawnTool(scope),
+		m.spawnTool(scope, schemaVersion),
 		m.sendTool(scope),
 		m.waitTool(scope),
 		m.inspectTool(scope),
@@ -208,8 +208,16 @@ func checkSubagentModeAllowed(callerMode string, poolCeiling codingtools.Mode, t
 	}
 }
 
+func rootPolicyMode(cfg TreeConfig) string {
+	if cfg.ParentSandboxMode != "" {
+		return cfg.ParentSandboxMode
+	}
+	return cfg.ParentMode
+}
+
 func checkSubagentModeAllowedWithConfig(callerMode string, cfg TreeConfig, targetMode string, allowSandbox, allowV3 bool) error {
-	if effectiveParentSandboxMode(cfg) == "" {
+	parentSandbox := effectiveParentSandboxMode(cfg)
+	if parentSandbox == "" {
 		return fmt.Errorf("orchestrate: unsupported parent mode %q (sandbox mode %q)", cfg.ParentMode, cfg.ParentSandboxMode)
 	}
 	switch targetMode {
@@ -225,7 +233,7 @@ func checkSubagentModeAllowedWithConfig(callerMode string, cfg TreeConfig, targe
 		if isReadOnlySubagentMode(callerMode) {
 			return fmt.Errorf("orchestrate: %s parent cannot spawn a worker subagent or resume a writable turn", callerMode)
 		}
-		if effectiveParentSandboxMode(cfg) == "read-only" {
+		if parentSandbox == "read-only" {
 			return errors.New("orchestrate: read-only parent cannot spawn a worker subagent or resume a writable turn")
 		}
 		if poolModeCeiling(cfg.Pool) == codingtools.ModeReadOnly {
@@ -233,11 +241,7 @@ func checkSubagentModeAllowedWithConfig(callerMode string, cfg TreeConfig, targe
 		}
 		return nil
 	default:
-		rootParent := cfg.ParentMode
-		if cfg.ParentSandboxMode != "" {
-			rootParent = cfg.ParentSandboxMode
-		}
-		return checkSubagentModeAllowed(effectiveWriteCallerMode(callerMode, rootParent), poolModeCeiling(cfg.Pool), targetMode, allowSandbox)
+		return checkSubagentModeAllowed(effectiveWriteCallerMode(callerMode, rootPolicyMode(cfg)), poolModeCeiling(cfg.Pool), targetMode, allowSandbox)
 	}
 }
 
@@ -245,8 +249,7 @@ func subagentSignalKey(taskID durable.TaskID, agentID, turnKey string) string {
 	return fmt.Sprintf("sub:%d:%s:%s", taskID, agentID, turnKey)
 }
 
-func (m *TreeManager) spawnTool(scope callerScope) durabletool.DurableTool {
-	cfg := m.config()
+func (m *TreeManager) spawnTool(scope callerScope, schemaVersion int) durabletool.DurableTool {
 	params := json.RawMessage(`{
 				"type": "object",
 				"properties": {
@@ -259,7 +262,7 @@ func (m *TreeManager) spawnTool(scope callerScope) durabletool.DurableTool {
 				"required": ["prompt"]
 			}`)
 	version := "1/tree/spawn_subagent"
-	switch cfg.effectiveSchemaVersion() {
+	switch schemaVersion {
 	case 2:
 		params = json.RawMessage(`{
 				"type": "object",
@@ -319,8 +322,6 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 	if root == nil {
 		return durabletool.ToolExecution{}, errors.New("orchestrate: tree manager not attached to a root session")
 	}
-	callerID, callerDepth, callerMode, callerWorkDir := m.resolveCaller(scope)
-
 	if len(inv.Checkpoint) > 0 && inv.Wake != nil {
 		return m.resumeSingleTargetWake(ctx, root, inv, "spawn")
 	}
@@ -340,6 +341,8 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 		return durabletool.ToolExecution{}, errors.New("orchestrate: spawn_subagent prompt must not be empty")
 	}
 	cfg := m.config()
+	callerID, callerDepth := scope.agentID, scope.depth
+	callerMode, callerWorkDir := scope.policyContext(cfg)
 	schemaVer := cfg.effectiveSchemaVersion()
 	sandboxEnabled := schemaVer >= 2
 	v3Enabled := schemaVer >= 3
@@ -558,8 +561,9 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 	if root == nil {
 		return durabletool.ToolExecution{}, errors.New("orchestrate: tree manager not attached to a root session")
 	}
-	callerID, _, callerMode, _ := m.resolveCaller(scope)
+	callerID := scope.agentID
 	cfg := m.config()
+	callerMode, _ := scope.policyContext(cfg)
 
 	if len(inv.Checkpoint) > 0 && inv.Wake != nil {
 		return m.resumeSingleTargetWake(ctx, root, inv, "send")
@@ -764,7 +768,7 @@ func (m *TreeManager) execWait(ctx context.Context, scope callerScope, inv durab
 	if root == nil {
 		return durabletool.ToolExecution{}, errors.New("orchestrate: tree manager not attached to a root session")
 	}
-	callerID, _, _, _ := m.resolveCaller(scope)
+	callerID := scope.agentID
 
 	// Waking from prior park: evaluate pinned targets; return if satisfied, else re-park on remaining signals.
 	if len(inv.Checkpoint) > 0 && inv.Wake != nil {

@@ -247,10 +247,14 @@ func (s *Session) startAssistantProgressTx(tx *durable.Tx, request requestState)
 		return err
 	}
 	tx.AfterCommit(func() {
-		s.live.mu.Lock()
-		defer s.live.mu.Unlock()
-		if s.lifeCtx.Err() == nil {
-			s.live.assistant = &AssistantProgress{
+		target := s.loadedConversation(s.conversationID())
+		if target == nil {
+			return
+		}
+		target.live.mu.Lock()
+		defer target.live.mu.Unlock()
+		if target.lifeCtx.Err() == nil {
+			target.live.assistant = &AssistantProgress{
 				RequestID: request.ID, Attempt: request.Attempt + 1, Message: agent.Message{Role: "assistant"},
 			}
 		}
@@ -291,10 +295,14 @@ func (s *Session) appendAssistantProgress(ctx context.Context, requestID string,
 
 func (s *Session) clearAssistantProgress(tx *durable.Tx, requestID string) {
 	tx.AfterCommit(func() {
-		s.live.mu.Lock()
-		defer s.live.mu.Unlock()
-		if s.live.assistant != nil && s.live.assistant.RequestID == requestID {
-			s.live.assistant = nil
+		target := s.loadedConversation(s.conversationID())
+		if target == nil {
+			return
+		}
+		target.live.mu.Lock()
+		defer target.live.mu.Unlock()
+		if target.live.assistant != nil && target.live.assistant.RequestID == requestID {
+			target.live.assistant = nil
 		}
 	})
 }
@@ -350,15 +358,19 @@ func toolRoundProgress(task durable.Task, getTask func(durable.TaskID) (durable.
 
 func (s *Session) startToolProgressTx(tx *durable.Tx, taskID durable.TaskID, requestID string, index int) {
 	tx.AfterCommit(func() {
-		s.live.mu.Lock()
-		defer s.live.mu.Unlock()
-		if s.lifeCtx.Err() != nil {
+		target := s.loadedConversation(s.conversationID())
+		if target == nil {
 			return
 		}
-		if s.live.tools == nil {
-			s.live.tools = make(map[toolProgressSlot]ToolProgress)
+		target.live.mu.Lock()
+		defer target.live.mu.Unlock()
+		if target.lifeCtx.Err() != nil {
+			return
 		}
-		s.live.tools[toolProgressSlot{requestID, index}] = ToolProgress{TaskID: taskID}
+		if target.live.tools == nil {
+			target.live.tools = make(map[toolProgressSlot]ToolProgress)
+		}
+		target.live.tools[toolProgressSlot{requestID, index}] = ToolProgress{TaskID: taskID}
 	})
 }
 
@@ -395,9 +407,13 @@ func (s *Session) appendToolProgress(ctx context.Context, requestID string, inde
 
 func (s *Session) clearToolProgress(tx *durable.Tx, requestID string, index int) {
 	tx.AfterCommit(func() {
-		s.live.mu.Lock()
-		delete(s.live.tools, toolProgressSlot{requestID, index})
-		s.live.mu.Unlock()
+		target := s.loadedConversation(s.conversationID())
+		if target == nil {
+			return
+		}
+		target.live.mu.Lock()
+		delete(target.live.tools, toolProgressSlot{requestID, index})
+		target.live.mu.Unlock()
 	})
 }
 

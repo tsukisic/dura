@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,7 +16,6 @@ import (
 	"time"
 
 	"github.com/tsukisic/dura/acp"
-	"github.com/tsukisic/dura/memory"
 )
 
 const (
@@ -27,6 +27,18 @@ const (
 
 // ErrDaemonAlreadyRunning indicates another durad instance holds durad.lock.
 var ErrDaemonAlreadyRunning = errors.New("daemon: durad.lock is held by another process")
+
+// DefaultDataDir resolves DURA_DATA_DIR or the platform configuration directory.
+func DefaultDataDir() (string, error) {
+	if dir := strings.TrimSpace(os.Getenv("DURA_DATA_DIR")); dir != "" {
+		return dir, nil
+	}
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "dura"), nil
+}
 
 // DefaultDaemonSocketPath returns <dataDir>/durad.sock.
 func DefaultDaemonSocketPath(dataDir string) string {
@@ -47,7 +59,6 @@ type TestHooks struct {
 // Config configures a durad Daemon instance.
 type Config struct {
 	DataDir              string
-	MemoryDir            string
 	HomeDir              string
 	SessionDir           string
 	DefaultCWD           string
@@ -58,7 +69,7 @@ type Config struct {
 	API                  string
 	BaseURL              string
 	APIKey               string
-	MemoryConfig         *memory.Config
+	OpenMemoryHost       func(ctx context.Context, dataDir string) (MemoryHost, error)
 	SessionFactory       SessionFactory
 	DisableMemoryLoops   bool
 	TickInterval         time.Duration
@@ -68,20 +79,31 @@ type Config struct {
 
 // StatusResponse is the JSON payload returned by GET /daemon/status.
 type StatusResponse struct {
-	PID             int                   `json:"pid"`
-	StartedAt       string                `json:"startedAt"`
-	DataDir         string                `json:"dataDir"`
-	DaemonSocket    string                `json:"daemonSocket"`
-	ACPSocket       string                `json:"acpSocket"`
-	DaemonDB        string                `json:"daemonDb"`
-	WriterLockHeld  bool                  `json:"writerLockHeld"`
-	OpenACPSessions int                   `json:"openAcpSessions"`
-	ActiveACPConns  int                   `json:"activeAcpConns"`
-	SupervisedRuns  []SupervisedRun       `json:"supervisedRuns"`
-	RunCounts       map[string]int        `json:"runCounts"`
-	ScheduledJobs   int                   `json:"scheduledJobs"`
-	QueueCounts     map[string]int        `json:"queueCounts"`
-	Memory          memory.StatusSnapshot `json:"memory"`
+	PID             int             `json:"pid"`
+	StartedAt       string          `json:"startedAt"`
+	DataDir         string          `json:"dataDir"`
+	DaemonSocket    string          `json:"daemonSocket"`
+	ACPSocket       string          `json:"acpSocket"`
+	DaemonDB        string          `json:"daemonDb"`
+	WriterLockHeld  bool            `json:"writerLockHeld"`
+	OpenACPSessions int             `json:"openAcpSessions"`
+	ActiveACPConns  int             `json:"activeAcpConns"`
+	SupervisedRuns  []SupervisedRun `json:"supervisedRuns"`
+	RunCounts       map[string]int  `json:"runCounts"`
+	ScheduledJobs   int             `json:"scheduledJobs"`
+	QueueCounts     map[string]int  `json:"queueCounts"`
+	Memory          json.RawMessage `json:"memory,omitempty"`
+}
+
+// MemoryActiveRevisions is the revision count reported by the optional host.
+func (s StatusResponse) MemoryActiveRevisions() int {
+	var status struct {
+		ActiveRevisions int `json:"activeRevisions"`
+	}
+	if err := json.Unmarshal(s.Memory, &status); err != nil {
+		return 0
+	}
+	return status.ActiveRevisions
 }
 
 // Daemon is the durad background supervisor, scheduler, memory host,
@@ -90,16 +112,14 @@ type Daemon struct {
 	cfg       Config
 	startedAt time.Time
 
-	daemonLock   *os.File
-	writerLock   *memory.WriterLock
-	memoryEngine *memory.Engine
-	store        *Store
-	factory      SessionFactory
-	registry     *SessionRegistry
+	daemonLock *os.File
+	memoryHost MemoryHost
+	store      *Store
+	factory    SessionFactory
+	registry   *SessionRegistry
 
-	httpListener net.Listener
-	httpServer   *http.Server
-	acpListener  net.Listener
+	httpServer  *http.Server
+	acpListener net.Listener
 
 	loopCtx    context.Context
 	loopCancel context.CancelFunc
@@ -128,12 +148,14 @@ type Daemon struct {
 	closeErr  error
 }
 
-// Start acquires durad.lock and memory-writer.lock (in strict order BEFORE
-// opening memory.db), opens memory.Engine and daemon.db, binds 0600 durad.sock
-// and acp.sock, and starts all background loops.
-func Start(ctx context.Context, cfg Config) (*Daemon, error) {
+// Start acquires durad.lock, opens the optional memory host and daemon store,
+// then binds the Unix sockets and starts the background loops.
+func Start(ctx context.Context, cfg Config) (_ *Daemon, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if strings.TrimSpace(cfg.DataDir) == "" {
-		dir, err := memory.DefaultDataDir()
+		dir, err := DefaultDataDir()
 		if err != nil {
 			return nil, err
 		}
@@ -149,7 +171,10 @@ func Start(ctx context.Context, cfg Config) (*Daemon, error) {
 	}
 	if strings.TrimSpace(cfg.HomeDir) == "" {
 		if env := strings.TrimSpace(os.Getenv("DURA_HOME")); env != "" {
-			cfg.HomeDir, _ = filepath.Abs(env)
+			cfg.HomeDir, err = filepath.Abs(env)
+			if err != nil {
+				return nil, err
+			}
 		} else if home, err := os.UserHomeDir(); err == nil {
 			cfg.HomeDir = filepath.Join(home, ".dura")
 		} else {
@@ -163,55 +188,40 @@ func Start(ctx context.Context, cfg Config) (*Daemon, error) {
 		cfg.TickInterval = time.Second
 	}
 
-	// Step 1: Acquire single-instance <dataDir>/durad.lock.
 	daemonLock, err := acquireDaemonLock(filepath.Join(cfg.DataDir, DaemonLockFilename))
 	if err != nil {
 		return nil, err
 	}
-	cleanup := func(e error) (*Daemon, error) {
-		_ = releaseDaemonLock(daemonLock)
-		return nil, e
-	}
-
-	// Step 2: Acquire <dataDir>/memory-writer.lock BEFORE memory.OpenFromDataDir!
-	writerLock, err := memory.AcquireWriterLock(cfg.DataDir)
-	if err != nil {
-		return cleanup(fmt.Errorf("daemon: acquire memory-writer.lock: %w", err))
-	}
-
-	// Step 3: Open memory.Engine.
-	var memEngine *memory.Engine
-	if cfg.MemoryConfig != nil {
-		mc := *cfg.MemoryConfig
-		mc.DataDir = cfg.DataDir
-		if mc.MemoryDir == "" && cfg.MemoryDir != "" {
-			mc.MemoryDir = cfg.MemoryDir
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, releaseDaemonLock(daemonLock))
 		}
-		memEngine, err = memory.Open(mc)
-	} else if strings.TrimSpace(cfg.MemoryDir) != "" {
-		loaded, loadErr := memory.LoadConfig(cfg.DataDir)
-		if loadErr != nil {
-			_ = writerLock.Release()
-			return cleanup(loadErr)
+	}()
+
+	var memoryHost MemoryHost
+	if cfg.OpenMemoryHost != nil {
+		memoryHost, err = cfg.OpenMemoryHost(ctx, cfg.DataDir)
+		if memoryHost != nil {
+			defer func() {
+				if err != nil {
+					err = errors.Join(err, memoryHost.Close())
+				}
+			}()
 		}
-		loaded.DataDir = cfg.DataDir
-		loaded.MemoryDir = cfg.MemoryDir
-		memEngine, err = memory.Open(loaded)
-	} else {
-		memEngine, err = memory.OpenFromDataDir(cfg.DataDir)
-	}
-	if err != nil {
-		_ = writerLock.Release()
-		return cleanup(fmt.Errorf("daemon: open memory engine: %w", err))
+		if err != nil {
+			return nil, err
+		}
 	}
 
-	// Step 4: Open <dataDir>/daemon.db (SQLite WAL, 0600).
-	store, err := OpenStore(filepath.Join(cfg.DataDir, DaemonDBFilename))
+	store, err := openStore(ctx, filepath.Join(cfg.DataDir, DaemonDBFilename))
 	if err != nil {
-		_ = memEngine.Close()
-		_ = writerLock.Release()
-		return cleanup(fmt.Errorf("daemon: open daemon.db: %w", err))
+		return nil, fmt.Errorf("daemon: open daemon.db: %w", err)
 	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, store.Close())
+		}
+	}()
 
 	factory := cfg.SessionFactory
 	if factory == nil {
@@ -232,36 +242,26 @@ func Start(ctx context.Context, cfg Config) (*Daemon, error) {
 		factory = NewStandardSessionFactory(fCfg)
 	}
 
-	// Step 5: Bind 0600 Unix domain sockets (durad.sock + acp.sock).
 	duradSock := DefaultDaemonSocketPath(cfg.DataDir)
 	acpSock := DefaultACPSocketPath(cfg.DataDir)
-	httpLis, err := listenUnix0600(duradSock)
+	httpLis, err := listenUnix0600(ctx, duradSock)
 	if err != nil {
-		_ = store.Close()
-		_ = memEngine.Close()
-		_ = writerLock.Release()
-		return cleanup(fmt.Errorf("daemon: listen %s: %w", duradSock, err))
+		return nil, fmt.Errorf("daemon: listen %s: %w", duradSock, err)
 	}
-	acpLis, err := listenUnix0600(acpSock)
+	acpLis, err := listenUnix0600(ctx, acpSock)
 	if err != nil {
-		_ = httpLis.Close()
-		_ = os.Remove(duradSock)
-		_ = store.Close()
-		_ = memEngine.Close()
-		_ = writerLock.Release()
-		return cleanup(fmt.Errorf("daemon: listen %s: %w", acpSock, err))
+		return nil, errors.Join(fmt.Errorf("daemon: listen %s: %w", acpSock, err), httpLis.Close(), removeSocket(duradSock))
 	}
 
-	loopCtx, loopCancel := context.WithCancel(context.Background())
+	// Run owns the daemon lifetime after setup.
+	loopCtx, loopCancel := context.WithCancel(context.WithoutCancel(ctx))
 	d := &Daemon{
 		cfg:            cfg,
 		startedAt:      time.Now().UTC(),
 		daemonLock:     daemonLock,
-		writerLock:     writerLock,
-		memoryEngine:   memEngine,
+		memoryHost:     memoryHost,
 		store:          store,
 		factory:        factory,
-		httpListener:   httpLis,
 		acpListener:    acpLis,
 		loopCtx:        loopCtx,
 		loopCancel:     loopCancel,
@@ -271,19 +271,13 @@ func Start(ctx context.Context, cfg Config) (*Daemon, error) {
 	}
 	d.registry = newSessionRegistry(d, factory)
 
-	// Bridge memory engine operational events into daemon_events.
-	curMemCfg := memEngine.Config()
-	prevOnEvent := curMemCfg.OnEvent
-	curMemCfg.OnEvent = func(rec memory.EventRecord) {
-		if prevOnEvent != nil {
-			prevOnEvent(rec)
-		}
-		d.store.RecordEvent(context.Background(), rec.Component, rec.Kind, "", rec.Message, rec.Err, nil)
-	}
-	memEngine.UpdateConfig(curMemCfg)
-
 	mux := http.NewServeMux()
-	memEngine.RegisterHTTPHandlers(mux)
+	if memoryHost != nil {
+		memoryHost.SetEventSink(func(rec MemoryEvent) {
+			d.store.RecordEvent(context.WithoutCancel(loopCtx), rec.Component, rec.Kind, "", rec.Message, rec.Err, nil)
+		})
+		memoryHost.RegisterHTTPHandlers(mux)
+	}
 	d.registerDaemonHTTPHandlers(mux)
 	d.httpServer = &http.Server{
 		Handler:           mux,
@@ -303,7 +297,7 @@ func Start(ctx context.Context, cfg Config) (*Daemon, error) {
 	go func() {
 		defer d.wg.Done()
 		if err := d.httpServer.Serve(httpLis); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
-			d.store.RecordEvent(context.Background(), "http", "serve_error", "", "durad.sock server error", err.Error(), nil)
+			d.store.RecordEvent(context.WithoutCancel(loopCtx), "http", "serve_error", "", "durad.sock server error", err.Error(), nil)
 		}
 	}()
 
@@ -314,12 +308,12 @@ func Start(ctx context.Context, cfg Config) (*Daemon, error) {
 		d.serveACP(acpLis)
 	}()
 
-	// Launch background memory consolidation loop (held inside writerLock lifetime!).
-	if !cfg.DisableMemoryLoops {
+	// The memory host stays open until the background loop has drained.
+	if memoryHost != nil && !cfg.DisableMemoryLoops {
 		d.wg.Add(1)
 		go func() {
 			defer d.wg.Done()
-			memEngine.RunConsolidatorLoop(loopCtx)
+			memoryHost.RunBackgroundLoop(loopCtx)
 		}()
 	}
 
@@ -346,8 +340,8 @@ func (d *Daemon) Run(ctx context.Context) error {
 // Store returns the underlying daemon.db Store.
 func (d *Daemon) Store() *Store { return d.store }
 
-// MemoryEngine returns the hosted memory.Engine.
-func (d *Daemon) MemoryEngine() *memory.Engine { return d.memoryEngine }
+// MemoryHost returns the optional hosted memory service.
+func (d *Daemon) MemoryHost() MemoryHost { return d.memoryHost }
 
 // Registry returns the multi-connection ACP SessionRegistry.
 func (d *Daemon) Registry() *SessionRegistry { return d.registry }
@@ -384,6 +378,15 @@ func (d *Daemon) Status(ctx context.Context) (StatusResponse, error) {
 		queueCounts[ev.Status]++
 	}
 	openSess, activeConns := d.registry.OpenSessionCount()
+	var memoryStatus json.RawMessage
+	var writerLockHeld bool
+	if d.memoryHost != nil {
+		memoryStatus, err = d.memoryHost.StatusSnapshot()
+		if err != nil {
+			return StatusResponse{}, fmt.Errorf("daemon: read memory status: %w", err)
+		}
+		writerLockHeld = d.memoryHost.WriterLockHeld()
+	}
 	return StatusResponse{
 		PID:             os.Getpid(),
 		StartedAt:       formatTS(d.startedAt),
@@ -391,72 +394,44 @@ func (d *Daemon) Status(ctx context.Context) (StatusResponse, error) {
 		DaemonSocket:    d.DaemonSocketPath(),
 		ACPSocket:       d.ACPSocketPath(),
 		DaemonDB:        d.store.Path(),
-		WriterLockHeld:  d.writerLock != nil,
+		WriterLockHeld:  writerLockHeld,
 		OpenACPSessions: openSess,
 		ActiveACPConns:  activeConns,
 		SupervisedRuns:  runs,
 		RunCounts:       runCounts,
 		ScheduledJobs:   len(jobs),
 		QueueCounts:     queueCounts,
-		Memory:          d.memoryEngine.StatusSnapshot(),
+		Memory:          memoryStatus,
 	}, nil
 }
 
-// Close gracefully stops listeners, cancels background loops, drains all
-// goroutines, closes memory.Engine and daemon.db, removes sockets, and ONLY
-// THEN releases memory-writer.lock and durad.lock.
+// Close drains daemon work before closing the memory host and store.
 func (d *Daemon) Close() error {
 	if d == nil {
 		return nil
 	}
 	d.closeOnce.Do(func() {
-		var errs []error
-		d.store.RecordEvent(context.Background(), "daemon", "stopping", "", "durad shutting down", "", nil)
+		cleanupCtx := context.WithoutCancel(d.loopCtx)
+		d.store.RecordEvent(cleanupCtx, "daemon", "stopping", "", "durad shutting down", "", nil)
 
-		// 1. Stop accepting new connections and cancel all loops.
 		d.loopCancel()
-		if d.acpListener != nil {
-			_ = d.acpListener.Close()
+		acpCloseErr := d.acpListener.Close()
+		connCloseErr := d.closeActiveACPConns()
+		shutCtx, cancel := context.WithTimeout(cleanupCtx, 5*time.Second)
+		httpCloseErr := d.httpServer.Shutdown(shutCtx)
+		cancel()
+		if httpCloseErr != nil {
+			httpCloseErr = errors.Join(httpCloseErr, d.httpServer.Close())
 		}
-		d.closeActiveACPConns()
-		if d.httpServer != nil {
-			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			errs = append(errs, d.httpServer.Shutdown(shutCtx))
-			cancel()
-		}
-
-		// 2. Drain all background loops (consolidator, supervisor, scheduler, ACP handlers).
 		d.wg.Wait()
+		registryCloseErr := d.registry.CloseAll()
 
-		// 3. Close any remaining open ACP sessions.
-		if d.registry != nil {
-			d.registry.CloseAll()
+		errs := []error{acpCloseErr, connCloseErr, httpCloseErr, registryCloseErr,
+			removeSocket(d.DaemonSocketPath()), removeSocket(d.ACPSocketPath())}
+		if d.memoryHost != nil {
+			errs = append(errs, d.memoryHost.Close())
 		}
-
-		// 4. Close memory.Engine and daemon.db BEFORE releasing memory-writer.lock!
-		if d.memoryEngine != nil {
-			errs = append(errs, d.memoryEngine.Close())
-		}
-		if d.store != nil {
-			errs = append(errs, d.store.Close())
-		}
-
-		// 5. Remove socket files.
-		_ = os.Remove(DefaultDaemonSocketPath(d.cfg.DataDir))
-		_ = os.Remove(DefaultACPSocketPath(d.cfg.DataDir))
-
-		// 6. Release memory-writer.lock ONLY AFTER background loops drained and engine.Close() completed!
-		if d.writerLock != nil {
-			errs = append(errs, d.writerLock.Release())
-			d.writerLock = nil
-		}
-
-		// 7. Release durad.lock last.
-		if d.daemonLock != nil {
-			errs = append(errs, releaseDaemonLock(d.daemonLock))
-			d.daemonLock = nil
-		}
-		d.closeErr = errors.Join(errs...)
+		d.closeErr = errors.Join(append(errs, d.store.Close(), releaseDaemonLock(d.daemonLock))...)
 	})
 	return d.closeErr
 }
@@ -470,23 +445,38 @@ func (d *Daemon) serveACP(lis net.Listener) {
 			}
 			continue
 		}
-		d.trackACPConn(conn)
+		if !d.trackACPConn(conn) {
+			if err := conn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+				d.recordPersistError(d.loopCtx, "acp", "close_connection", "", err, nil)
+			}
+			return
+		}
 		d.wg.Add(1)
 		go func(c net.Conn) {
 			defer d.wg.Done()
 			defer d.untrackACPConn(c)
-			defer func() { _ = c.Close() }()
+			defer func() {
+				if err := c.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+					d.recordPersistError(d.loopCtx, "acp", "close_connection", "", err, nil)
+				}
+			}()
 			backend := d.registry.NewConnBackend()
 			srv := acp.NewServer(backend, c, c, d.cfg.Stderr)
-			_ = srv.Serve(d.loopCtx)
+			if err := srv.Serve(d.loopCtx); err != nil && d.loopCtx.Err() == nil {
+				d.store.RecordEvent(d.loopCtx, "acp", "serve_error", "", "acp.sock connection error", err.Error(), nil)
+			}
 		}(conn)
 	}
 }
 
-func (d *Daemon) trackACPConn(c net.Conn) {
+func (d *Daemon) trackACPConn(c net.Conn) bool {
 	d.acpConnMu.Lock()
+	defer d.acpConnMu.Unlock()
+	if d.loopCtx.Err() != nil {
+		return false
+	}
 	d.acpConns[c] = struct{}{}
-	d.acpConnMu.Unlock()
+	return true
 }
 
 func (d *Daemon) untrackACPConn(c net.Conn) {
@@ -495,16 +485,20 @@ func (d *Daemon) untrackACPConn(c net.Conn) {
 	d.acpConnMu.Unlock()
 }
 
-func (d *Daemon) closeActiveACPConns() {
+func (d *Daemon) closeActiveACPConns() error {
 	d.acpConnMu.Lock()
 	conns := make([]net.Conn, 0, len(d.acpConns))
 	for c := range d.acpConns {
 		conns = append(conns, c)
 	}
 	d.acpConnMu.Unlock()
+	var errs []error
 	for _, c := range conns {
-		_ = c.Close()
+		if err := c.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			errs = append(errs, err)
+		}
 	}
+	return errors.Join(errs...)
 }
 
 func (d *Daemon) recordPersistError(ctx context.Context, component, op, sessionID string, err error, meta map[string]any) {
@@ -587,41 +581,54 @@ func acquireDaemonLock(path string) (*os.File, error) {
 		if errors.Is(err, syscall.EINTR) {
 			continue
 		}
-		_ = f.Close()
+		closeErr := f.Close()
 		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
-			return nil, fmt.Errorf("%s: %w", path, ErrDaemonAlreadyRunning)
+			return nil, errors.Join(fmt.Errorf("%s: %w", path, ErrDaemonAlreadyRunning), closeErr)
 		}
-		return nil, fmt.Errorf("daemon: flock %s: %w", path, err)
+		return nil, errors.Join(fmt.Errorf("daemon: flock %s: %w", path, err), closeErr)
 	}
-	_ = f.Truncate(0)
-	_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
+	if err := f.Truncate(0); err != nil {
+		return nil, errors.Join(err, releaseDaemonLock(f))
+	}
+	if _, err := fmt.Fprintf(f, "%d\n", os.Getpid()); err != nil {
+		return nil, errors.Join(err, releaseDaemonLock(f))
+	}
 	return f, nil
 }
 
 func releaseDaemonLock(f *os.File) error {
-	if f == nil {
-		return nil
+	opened, openedErr := f.Stat()
+	current, currentErr := os.Stat(f.Name())
+	switch {
+	case errors.Is(currentErr, os.ErrNotExist):
+		currentErr = nil
+	case openedErr == nil && currentErr == nil && os.SameFile(opened, current):
+		currentErr = os.Remove(f.Name())
 	}
-	opened, err1 := f.Stat()
-	current, err2 := os.Stat(f.Name())
-	if err1 == nil && err2 == nil && os.SameFile(opened, current) {
-		_ = os.Remove(f.Name())
-	}
-	return errors.Join(syscall.Flock(int(f.Fd()), syscall.LOCK_UN), f.Close())
+	return errors.Join(openedErr, currentErr, syscall.Flock(int(f.Fd()), syscall.LOCK_UN), f.Close())
 }
 
-func listenUnix0600(sockPath string) (net.Listener, error) {
-	if err := os.Remove(sockPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+func removeSocket(sockPath string) error {
+	err := os.Remove(sockPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+func listenUnix0600(ctx context.Context, sockPath string) (*net.UnixListener, error) {
+	if err := removeSocket(sockPath); err != nil {
 		return nil, err
 	}
-	lis, err := net.Listen("unix", sockPath)
+	var config net.ListenConfig
+	lis, err := config.Listen(ctx, "unix", sockPath)
 	if err != nil {
 		return nil, err
 	}
+	unix := lis.(*net.UnixListener)
+	unix.SetUnlinkOnClose(false)
 	if err := os.Chmod(sockPath, 0o600); err != nil {
-		_ = lis.Close()
-		_ = os.Remove(sockPath)
-		return nil, err
+		return nil, errors.Join(err, unix.Close(), removeSocket(sockPath))
 	}
-	return lis, nil
+	return unix, nil
 }

@@ -335,21 +335,24 @@ func (m *TreeManager) rootJournal(root *durablesession.Session, cfg TreeConfig) 
 
 // Tools returns the 5 durable tree subagent tools bound to the root session (depth 0).
 func (m *TreeManager) Tools() []agent.Tool {
-	return m.toolsForCaller(callerScope{agentID: "", depth: 0})
+	return m.ToolsForSchema(m.config().effectiveSchemaVersion())
+}
+
+// ToolsForSchema renders a root catalog for a prepared policy without changing
+// the policy used at execution time.
+func (m *TreeManager) ToolsForSchema(schemaVersion int) []agent.Tool {
+	return m.toolsForCaller(callerScope{}, schemaVersion)
 }
 
 type callerScope struct {
 	agentID     string // "" for root
 	depth       int
-	mode        string // empty means read from current TreeConfig.ParentMode
+	mode        string // empty means inherit the current root mode
 	workDir     string // empty means read from current TreeConfig.WorkDir
 	rootSession *durablesession.Session
 }
 
-func (m *TreeManager) resolveCaller(scope callerScope) (agentID string, depth int, mode, workDir string) {
-	cfg := m.config()
-	agentID = scope.agentID
-	depth = scope.depth
+func (scope callerScope) policyContext(cfg TreeConfig) (mode, workDir string) {
 	mode = scope.mode
 	if mode == "" {
 		mode = cfg.ParentMode
@@ -358,7 +361,7 @@ func (m *TreeManager) resolveCaller(scope callerScope) (agentID string, depth in
 	if workDir == "" {
 		workDir = cfg.WorkDir
 	}
-	return agentID, depth, mode, workDir
+	return mode, workDir
 }
 
 func (m *TreeManager) acquirePoolSlot(ctx context.Context) (func(), error) {
@@ -409,13 +412,6 @@ func (m *TreeManager) resolveChild(ctx context.Context, root *durablesession.Ses
 	}
 
 	cfg := m.config()
-	callerCheckMode := cfg.ParentMode
-	if cfg.ParentSandboxMode != "" {
-		callerCheckMode = cfg.ParentSandboxMode
-	}
-	if err := checkSubagentModeAllowedWithConfig(callerCheckMode, cfg, rec.Mode, true, true); err != nil {
-		return durablesession.ChildSpec{}, err
-	}
 	if cfg.Provider == nil || strings.TrimSpace(cfg.Model) == "" {
 		return durablesession.ChildSpec{}, fmt.Errorf("orchestrate: subagent %q requires provider and model", convID)
 	}
@@ -586,11 +582,6 @@ func lastAssistantText(messages []agent.Message, limit int) (string, bool) {
 	return "", false
 }
 
-func (m *TreeManager) buildChildTools(ctx context.Context, root *durablesession.Session, rec SubagentRecord, cfg TreeConfig) ([]agent.Tool, error) {
-	tools, _, err := m.buildChildToolsWithCloser(ctx, root, rec, cfg)
-	return tools, err
-}
-
 func defaultRootJournalDir(dbPath string) string {
 	return strings.TrimSuffix(dbPath, filepath.Ext(dbPath)) + ".journal"
 }
@@ -663,9 +654,8 @@ func (m *TreeManager) buildChildToolsWithCloser(ctx context.Context, root *durab
 		tools  []agent.Tool
 		closer func() error
 	)
-	callerCheckMode := cfg.ParentMode
-	if cfg.ParentSandboxMode != "" {
-		callerCheckMode = cfg.ParentSandboxMode
+	if err := checkSubagentModeAllowedWithConfig(cfg.ParentMode, cfg, rec.Mode, true, true); err != nil {
+		return nil, nil, err
 	}
 	switch rec.Mode {
 	case "readonly", "explorer":
@@ -687,9 +677,6 @@ func (m *TreeManager) buildChildToolsWithCloser(ctx context.Context, root *durab
 		}
 		tools = append(tools, mcpclient.ApplyDeferredProxy(cfg.MCPTools, true, mcpclient.DeferredOptions{})...)
 	case "host":
-		if err := checkSubagentModeAllowedWithConfig(callerCheckMode, cfg, rec.Mode, true, true); err != nil {
-			return nil, nil, err
-		}
 		backend, err := newConfinedSubagentBackendWithReadableRoots(rec.WorkDir, false, cfg.ParentReadableRoots)
 		if err != nil {
 			return nil, nil, err
@@ -706,57 +693,7 @@ func (m *TreeManager) buildChildToolsWithCloser(ctx context.Context, root *durab
 			}
 			tools = append(tools, wrapSubagentJournalTools(built, backend, j)...)
 		}
-	case "sandbox":
-		if err := checkSubagentModeAllowedWithConfig(callerCheckMode, cfg, rec.Mode, true, true); err != nil {
-			return nil, nil, err
-		}
-		j, err := m.rootJournal(root, cfg)
-		if err != nil {
-			return nil, nil, err
-		}
-		policy := codingtools.DefaultSandboxPolicy(rec.WorkDir)
-		if err := protectChildSandbox(ctx, &policy, root, cfg, j); err != nil {
-			return nil, nil, err
-		}
-		policy.AllowNetwork = cfg.ParentNetworkAccess
-		policy.ReadableRoots = slices.Clone(cfg.ParentReadableRoots)
-		norm, err := codingtools.NormalizeSandboxPolicy(policy)
-		if err != nil {
-			return nil, nil, err
-		}
-		var runner codingtools.CommandRunner
-		if cfg.SandboxRunnerFactory != nil {
-			runner, err = cfg.SandboxRunnerFactory(norm)
-		} else {
-			runner, err = codingtools.NewOSSandboxRunner(norm)
-		}
-		if err != nil {
-			return nil, nil, err
-		}
-		backend, err := newSandboxedSubagentBackend(rec.WorkDir, runner, policy)
-		if err != nil {
-			if runner != nil {
-				err = errors.Join(err, runner.Close())
-			}
-			return nil, nil, err
-		}
-		names, err := codingtools.ToolNames(codingtools.ModeExecute)
-		if err != nil {
-			return nil, nil, errors.Join(err, backend.Close())
-		}
-		names = filterChildBuiltinNames(names, cfg)
-		if len(names) > 0 {
-			built, err := codingtools.NewWithBackend(backend, names)
-			if err != nil {
-				return nil, nil, errors.Join(err, backend.Close())
-			}
-			tools = append(tools, wrapSubagentJournalTools(built, backend, j)...)
-		}
-		closer = backend.Close
-	case "worker":
-		if err := checkSubagentModeAllowedWithConfig(callerCheckMode, cfg, rec.Mode, true, true); err != nil {
-			return nil, nil, err
-		}
+	case "sandbox", "worker":
 		j, err := m.rootJournal(root, cfg)
 		if err != nil {
 			return nil, nil, err
@@ -766,73 +703,17 @@ func (m *TreeManager) buildChildToolsWithCloser(ctx context.Context, root *durab
 			return nil, nil, err
 		}
 		names := filterChildBuiltinNames(allExecNames, cfg)
-		parentSbxMode := effectiveParentSandboxMode(cfg)
-		switch parentSbxMode {
-		case "workspace-write":
-			policy := codingtools.WorkspaceWriteSandboxPolicy(rec.WorkDir, cfg.ParentNetworkAccess, cfg.ParentReadableRoots)
-			if err := protectChildSandbox(ctx, &policy, root, cfg, j); err != nil {
-				return nil, nil, err
-			}
-			norm, err := codingtools.NormalizeSandboxPolicy(policy)
-			if err != nil {
-				return nil, nil, err
-			}
-			var runner codingtools.CommandRunner
-			if cfg.SandboxRunnerFactory != nil {
-				runner, err = cfg.SandboxRunnerFactory(norm)
-			} else {
-				runner, err = codingtools.NewOSSandboxRunner(norm)
-			}
-			if err != nil {
-				return nil, nil, err
-			}
-			backend, err := newSandboxedSubagentBackend(rec.WorkDir, runner, policy)
-			if err != nil {
-				if runner != nil {
-					err = errors.Join(err, runner.Close())
-				}
-				return nil, nil, err
-			}
-			if len(names) > 0 {
-				built, err := codingtools.NewWithBackend(backend, names)
-				if err != nil {
-					return nil, nil, errors.Join(err, backend.Close())
-				}
-				tools = append(tools, wrapSubagentJournalTools(built, backend, j)...)
-			}
-			closer = backend.Close
-		case "danger-full-access":
-			backend, err := newConfinedSubagentBackendWithReadableRoots(rec.WorkDir, false, cfg.ParentReadableRoots)
-			if err != nil {
-				return nil, nil, err
-			}
-			var nonBash []string
-			hasBash := false
-			for _, n := range names {
-				if n == "bash" {
-					hasBash = true
-					continue
-				}
-				nonBash = append(nonBash, n)
-			}
-			if len(nonBash) > 0 {
-				built, err := codingtools.NewWithBackend(backend, nonBash)
-				if err != nil {
-					return nil, nil, err
-				}
-				tools = append(tools, wrapSubagentJournalTools(built, backend, j)...)
-			}
-			if hasBash {
-				hostBash, err := codingtools.New(rec.WorkDir, []string{"bash"})
-				if err != nil {
-					return nil, nil, err
-				}
-				tools = append(tools, hostBash...)
-			}
-		default:
-			return nil, nil, fmt.Errorf("orchestrate: %s parent cannot run worker subagent", parentSbxMode)
+		if rec.Mode == "worker" && effectiveParentSandboxMode(cfg) == "danger-full-access" {
+			tools, err = buildHostWorkerTools(rec, cfg, j, names)
+		} else {
+			tools, closer, err = buildSandboxedChildTools(ctx, root, rec, cfg, j, names)
 		}
-		tools = append(tools, mcpclient.ApplyDeferredProxy(cfg.MCPTools, false, mcpclient.DeferredOptions{})...)
+		if err != nil {
+			return nil, nil, err
+		}
+		if rec.Mode == "worker" {
+			tools = append(tools, mcpclient.ApplyDeferredProxy(cfg.MCPTools, false, mcpclient.DeferredOptions{})...)
+		}
 	default:
 		return nil, nil, fmt.Errorf("orchestrate: unsupported subagent mode %q", rec.Mode)
 	}
@@ -846,9 +727,77 @@ func (m *TreeManager) buildChildToolsWithCloser(ctx context.Context, root *durab
 			mode:        rec.Mode,
 			workDir:     rec.WorkDir,
 			rootSession: root,
-		})...)
+		}, cfg.effectiveSchemaVersion())...)
 	}
 	return tools, closer, nil
+}
+
+func buildSandboxedChildTools(ctx context.Context, root *durablesession.Session, rec SubagentRecord, cfg TreeConfig, j *filejournal.Journal, names []string) ([]agent.Tool, func() error, error) {
+	var sandbox codingtools.SandboxPolicy
+	if rec.Mode == "sandbox" {
+		sandbox = codingtools.DefaultSandboxPolicy(rec.WorkDir)
+		sandbox.AllowNetwork = cfg.ParentNetworkAccess
+		sandbox.ReadableRoots = slices.Clone(cfg.ParentReadableRoots)
+	} else {
+		sandbox = codingtools.WorkspaceWriteSandboxPolicy(rec.WorkDir, cfg.ParentNetworkAccess, cfg.ParentReadableRoots)
+	}
+	if err := protectChildSandbox(ctx, &sandbox, root, cfg, j); err != nil {
+		return nil, nil, err
+	}
+	norm, err := codingtools.NormalizeSandboxPolicy(sandbox)
+	if err != nil {
+		return nil, nil, err
+	}
+	runnerFactory := cfg.SandboxRunnerFactory
+	if runnerFactory == nil {
+		runnerFactory = codingtools.NewOSSandboxRunner
+	}
+	runner, err := runnerFactory(norm)
+	if err != nil {
+		if runner != nil {
+			err = errors.Join(err, runner.Close())
+		}
+		return nil, nil, err
+	}
+	backend, err := newSandboxedSubagentBackend(rec.WorkDir, runner, sandbox)
+	if err != nil {
+		if runner != nil {
+			err = errors.Join(err, runner.Close())
+		}
+		return nil, nil, err
+	}
+	if len(names) == 0 {
+		return nil, backend.Close, nil
+	}
+	tools, err := codingtools.NewWithBackend(backend, names)
+	if err != nil {
+		return nil, nil, errors.Join(err, backend.Close())
+	}
+	return wrapSubagentJournalTools(tools, backend, j), backend.Close, nil
+}
+
+func buildHostWorkerTools(rec SubagentRecord, cfg TreeConfig, j *filejournal.Journal, names []string) ([]agent.Tool, error) {
+	backend, err := newConfinedSubagentBackendWithReadableRoots(rec.WorkDir, false, cfg.ParentReadableRoots)
+	if err != nil {
+		return nil, err
+	}
+	files := slices.DeleteFunc(names, func(name string) bool { return name == "bash" })
+	var tools []agent.Tool
+	if len(files) > 0 {
+		built, err := codingtools.NewWithBackend(backend, files)
+		if err != nil {
+			return nil, err
+		}
+		tools = wrapSubagentJournalTools(built, backend, j)
+	}
+	if subagentHasUnsandboxedBash(cfg, rec.Mode) {
+		bash, err := codingtools.New(rec.WorkDir, []string{"bash"})
+		if err != nil {
+			return nil, err
+		}
+		tools = append(tools, bash...)
+	}
+	return tools, nil
 }
 
 // CancelSubtree durably cancels targetID and all of its descendants from the root scope.

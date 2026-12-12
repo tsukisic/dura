@@ -322,7 +322,7 @@ func (s *Session) cacheCompactionPlacements(placements []compactionPlacement) {
 
 func (s *Session) emitCompactionPlacements(placements []compactionPlacement) {
 	for _, p := range placements {
-		s.emit(p.event())
+		s.emitCompactionEvent(p.event())
 	}
 }
 

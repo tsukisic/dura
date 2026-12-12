@@ -139,7 +139,6 @@ func TestE2E2_ReplayUnsafeSIGKILLAndIntentApprove(t *testing.T) {
 	ctx := context.Background()
 	root := shortTempDir(t)
 	dataDir := filepath.Join(root, "data")
-	memDir := filepath.Join(root, "mem")
 	workDir := filepath.Join(root, "work")
 	if err := os.MkdirAll(workDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -195,13 +194,11 @@ func TestE2E2_ReplayUnsafeSIGKILLAndIntentApprove(t *testing.T) {
 	}}
 	tool := &unsafeSideEffectTool{name: "unsafe_fire", version: "v1", logFile: logFile}
 	d, err := daemon.Start(ctx, daemon.Config{
-		DataDir:            dataDir,
-		MemoryDir:          memDir,
-		HomeDir:            filepath.Join(root, "home"),
-		DefaultCWD:         workDir,
-		SessionFactory:     &customToolSessionFactory{prov: prov, tools: []agent.Tool{tool}},
-		DisableMemoryLoops: true,
-		TickInterval:       25 * time.Millisecond,
+		DataDir:        dataDir,
+		HomeDir:        filepath.Join(root, "home"),
+		DefaultCWD:     workDir,
+		SessionFactory: &customToolSessionFactory{prov: prov, tools: []agent.Tool{tool}},
+		TickInterval:   25 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("daemon.Start: %v", err)
@@ -260,13 +257,11 @@ func TestE2E2_ReplayUnsafeSIGKILLAndIntentApprove(t *testing.T) {
 	_ = reStore.Close()
 
 	d2, err := daemon.Start(ctx, daemon.Config{
-		DataDir:            dataDir,
-		MemoryDir:          memDir,
-		HomeDir:            filepath.Join(root, "home"),
-		DefaultCWD:         workDir,
-		SessionFactory:     &customToolSessionFactory{prov: prov, tools: []agent.Tool{tool}},
-		DisableMemoryLoops: true,
-		TickInterval:       25 * time.Millisecond,
+		DataDir:        dataDir,
+		HomeDir:        filepath.Join(root, "home"),
+		DefaultCWD:     workDir,
+		SessionFactory: &customToolSessionFactory{prov: prov, tools: []agent.Tool{tool}},
+		TickInterval:   25 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("daemon.Start #2: %v", err)
@@ -286,7 +281,6 @@ func TestE2E2_FailedCanceledEphemeralMCPAndFingerprintMismatch(t *testing.T) {
 	ctx := context.Background()
 	root := shortTempDir(t)
 	dataDir := filepath.Join(root, "data")
-	memDir := filepath.Join(root, "mem")
 	workDir := filepath.Join(root, "work")
 	if err := os.MkdirAll(workDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -357,13 +351,11 @@ func TestE2E2_FailedCanceledEphemeralMCPAndFingerprintMismatch(t *testing.T) {
 	// Factory exposes version "v2" while liveDB2 was pinned with "v1" -> guaranteed tool_fingerprint_mismatch!
 	v2Tool := &unsafeSideEffectTool{name: "unsafe_fire", version: "v2", logFile: filepath.Join(root, "unused.log")}
 	d, err := daemon.Start(ctx, daemon.Config{
-		DataDir:            dataDir,
-		MemoryDir:          memDir,
-		HomeDir:            filepath.Join(root, "home"),
-		DefaultCWD:         workDir,
-		SessionFactory:     &customToolSessionFactory{prov: okProv, tools: []agent.Tool{v2Tool}},
-		DisableMemoryLoops: true,
-		TickInterval:       25 * time.Millisecond,
+		DataDir:        dataDir,
+		HomeDir:        filepath.Join(root, "home"),
+		DefaultCWD:     workDir,
+		SessionFactory: &customToolSessionFactory{prov: okProv, tools: []agent.Tool{v2Tool}},
+		TickInterval:   25 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -407,7 +399,6 @@ func TestE2E2_PendingModeSwitchAndRecoveryPromotion(t *testing.T) {
 	ctx := context.Background()
 	root := shortTempDir(t)
 	dataDir := filepath.Join(root, "data")
-	memDir := filepath.Join(root, "mem")
 	workDir := filepath.Join(root, "work")
 	if err := os.MkdirAll(workDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -423,14 +414,12 @@ func TestE2E2_PendingModeSwitchAndRecoveryPromotion(t *testing.T) {
 		AutoRetry:          false,
 	})
 	d, err := daemon.Start(ctx, daemon.Config{
-		DataDir:            dataDir,
-		MemoryDir:          memDir,
-		HomeDir:            filepath.Join(root, "home"),
-		DefaultCWD:         workDir,
-		Model:              "test-model",
-		SessionFactory:     factory,
-		DisableMemoryLoops: true,
-		TickInterval:       25 * time.Millisecond,
+		DataDir:        dataDir,
+		HomeDir:        filepath.Join(root, "home"),
+		DefaultCWD:     workDir,
+		Model:          "test-model",
+		SessionFactory: factory,
+		TickInterval:   25 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatal(err)

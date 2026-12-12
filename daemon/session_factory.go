@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -404,22 +405,17 @@ func (f *StandardSessionFactory) buildCandidate(
 	extraTools = append(extraTools, f.cfg.ExtraTools...)
 	extraTools = append(extraTools, params.ExtraTools...)
 
+	// Protect the persisted path in both catalogs. The fingerprint journal is
+	// only used to construct wrappers and must stay out of the sandbox identity.
 	var openJournal toolruntime.JournalOpener
-	if createJournal {
+	if strings.TrimSpace(params.JournalDir) != "" {
 		openJournal = func(dir string) (*filejournal.Journal, string, bool, error) {
-			if strings.TrimSpace(params.JournalDir) == "" {
-				return nil, "", false, nil
-			}
-			j, err := filejournal.Open(dir, params.JournalDir)
-			if err != nil {
+			if err := ctx.Err(); err != nil {
 				return nil, "", false, err
 			}
-			return j, "", false, nil
-		}
-	} else {
-		openJournal = func(dir string) (*filejournal.Journal, string, bool, error) {
-			if eff.SandboxMode == policy.SandboxDangerFullAccess && strings.TrimSpace(params.JournalDir) == "" {
-				return nil, "", false, nil
+			if createJournal {
+				j, err := filejournal.Open(dir, params.JournalDir)
+				return j, "", false, err
 			}
 			j, tempDir, err := openFingerprintJournal(ctx, dir)
 			return j, tempDir, err == nil, err
@@ -492,18 +488,11 @@ type preparedRuntime struct {
 	hookAdapter        *hooks.CommandAdapter
 	traceRec           *trace.Recorder
 	system             string
-	explicitSystem     bool
 }
 
 func (r *preparedRuntime) closeResources(ctx context.Context) error {
 	var errs []error
-	backend, _, tempDir, owned := r.cand.TakeResources()
-	if backend != nil {
-		errs = append(errs, backend.Close())
-	}
-	if owned && tempDir != "" {
-		errs = append(errs, os.RemoveAll(tempDir))
-	}
+	errs = append(errs, r.cand.Close())
 	if r.traceRec != nil {
 		errs = append(errs, r.traceRec.Close())
 		r.traceRec = nil
@@ -522,11 +511,7 @@ func (f *StandardSessionFactory) prepareRuntime(ctx context.Context, params Sess
 	if err != nil {
 		return nil, err
 	}
-	cwd := params.CWD
-	if strings.TrimSpace(cwd) == "" {
-		cwd, _ = os.Getwd()
-	}
-	cwd, err = filepath.Abs(cwd)
+	cwd, err := toolruntime.ResolveCWD(params.CWD)
 	if err != nil {
 		return nil, err
 	}
@@ -597,17 +582,9 @@ func (f *StandardSessionFactory) prepareRuntime(ctx context.Context, params Sess
 	treeMgr.SetJournal(cand.Journal)
 	treeMgr.UpdateRuntimePolicy(toolruntime.TreeRuntimePolicy(eff, cand.AllowedBuiltins))
 
-	system := params.System
-	if system == "" {
-		system = f.cfg.System
-	}
-	explicitSystem := system != ""
+	var system string
 	if createJournal {
-		if !explicitSystem {
-			system = f.assembleSystemPrompt(cwd, resolved.ProjectTrusted, cand.Tools, mcpMgr)
-		} else {
-			system = mcpclient.WithDeferredCatalog(system, cand.Tools)
-		}
+		system = f.renderSystemPrompt(params, resolved.ProjectTrusted, cand.Tools, mcpMgr)
 	}
 
 	return &preparedRuntime{
@@ -625,14 +602,20 @@ func (f *StandardSessionFactory) prepareRuntime(ctx context.Context, params Sess
 		hookAdapter:        hookAdapter,
 		traceRec:           traceRec,
 		system:             system,
-		explicitSystem:     explicitSystem,
 	}, nil
 }
 
-func (f *StandardSessionFactory) assembleSystemPrompt(cwd string, projectTrusted bool, tools []agent.Tool, mcpMgr *mcpclient.Manager) string {
+func (f *StandardSessionFactory) renderSystemPrompt(params SessionOpenParams, projectTrusted bool, tools []agent.Tool, mcpMgr *mcpclient.Manager) string {
+	system := params.System
+	if system == "" {
+		system = f.cfg.System
+	}
+	if system != "" {
+		return mcpclient.WithDeferredCatalog(system, tools)
+	}
 	var res *resources.Resources
 	if strings.TrimSpace(f.cfg.HomeDir) != "" {
-		if loaded, err := resources.LoadWithOptions(cwd, f.cfg.HomeDir, projectTrusted, resources.LoadOptions{}); err == nil {
+		if loaded, err := resources.LoadWithOptions(params.CWD, f.cfg.HomeDir, projectTrusted, resources.LoadOptions{}); err == nil {
 			res = loaded
 		}
 	}
@@ -640,8 +623,8 @@ func (f *StandardSessionFactory) assembleSystemPrompt(cwd string, projectTrusted
 }
 
 // BuildToolCatalog constructs a candidate live tool catalog for fingerprint
-// verification using the exact same runtime builder as OpenSession, without
-// creating journal directories on disk.
+// verification using the exact same runtime builder as OpenSession, using a temporary journal
+// when the live tools are journaled.
 func (f *StandardSessionFactory) BuildToolCatalog(ctx context.Context, params SessionOpenParams) ([]agent.Tool, func() error, error) {
 	rt, err := f.prepareRuntime(ctx, params, false)
 	if err != nil {
@@ -750,11 +733,13 @@ func (f *StandardSessionFactory) OpenSession(ctx context.Context, params Session
 
 	// Ensure transcript metadata (CWD / ID) is persisted on newly created DBs.
 	if params.SessionDB != "" {
-		_ = ds.SetTranscriptMetadata(ctx, transcript.TranscriptMetadata{
+		if err := ds.SetTranscriptMetadata(ctx, transcript.TranscriptMetadata{
 			ID:        params.SessionID,
 			CWD:       rt.cwd,
 			Timestamp: time.Now().UTC(),
-		})
+		}); err != nil {
+			return nil, errors.Join(err, ds.Close(), rt.closeResources(ctx))
+		}
 	}
 
 	backend, journal, _, _ := rt.cand.TakeResources()
@@ -767,7 +752,6 @@ func (f *StandardSessionFactory) OpenSession(ctx context.Context, params Session
 		provider:           rt.prov,
 		registry:           rt.registry,
 		system:             rt.system,
-		explicitSystem:     rt.explicitSystem,
 		projectTrusted:     rt.resolved.ProjectTrusted,
 		ds:                 ds,
 		treeMgr:            rt.treeMgr,
@@ -807,7 +791,6 @@ type standardManagedSession struct {
 	provider       agent.Provider
 	registry       *provider.Registry
 	system         string
-	explicitSystem bool
 	projectTrusted bool
 	ds             *durablesession.Session
 	setExecutionFn func(agent.Provider, string, []agent.Tool) (<-chan struct{}, error)
@@ -1032,23 +1015,11 @@ func (s *standardManagedSession) preparePolicyCandidate(ctx context.Context, nex
 	if err != nil {
 		return nil, err
 	}
-	candParams := s.params
-	candParams.ExecMode = nextPol.StoredModeString()
-	candParams.EnableSubagents = nextPol.AgentsEnabled
-	cand, err := s.factory.buildCandidate(ctx, candParams, nextPol, s.treeMgr, s.mcpTools, true)
+	cand, err := s.factory.buildCandidate(ctx, s.params, nextPol, s.treeMgr, s.mcpTools, true)
 	if err != nil {
 		return nil, err
 	}
-	var nextSystem string
-	if !s.explicitSystem {
-		nextSystem = s.factory.assembleSystemPrompt(s.cwd, s.projectTrusted, cand.Tools, s.mcpMgr)
-	} else {
-		baseSys := s.params.System
-		if baseSys == "" {
-			baseSys = s.factory.cfg.System
-		}
-		nextSystem = mcpclient.WithDeferredCatalog(baseSys, cand.Tools)
-	}
+	nextSystem := s.factory.renderSystemPrompt(s.params, s.projectTrusted, cand.Tools, s.mcpMgr)
 	return &PreparedModeSwitch{
 		Mode:                 nextPol.StoredModeString(),
 		SandboxPolicyJSON:    cand.SandboxPolicyJSON,
@@ -1153,7 +1124,9 @@ func (s *standardManagedSession) CommitModeSwitch(
 			}
 		}
 		if oldBackend != nil {
-			_ = oldBackend.Close()
+			if err := oldBackend.Close(); err != nil {
+				slog.Warn("daemon: close previous execution backend", "session_id", s.id, "error", err)
+			}
 		}
 		return nil
 	})
@@ -1270,60 +1243,35 @@ func (s *standardManagedSession) Snapshot() acp.SessionSnapshot {
 }
 
 func (s *standardManagedSession) Close() error {
-	s.closeOnce.Do(func() {
-		var errs []error
-		errs = append(errs, s.ds.Close())
-		s.mu.Lock()
-		b := s.backend
-		s.backend = nil
-		extras := s.extraBackends
-		s.extraBackends = nil
-		s.mu.Unlock()
-		if b != nil {
-			errs = append(errs, b.Close())
-		}
-		for _, eb := range extras {
-			if eb != nil {
-				errs = append(errs, eb.Close())
-			}
-		}
-		if s.mcpMgr != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			errs = append(errs, s.mcpMgr.Close(ctx))
-			cancel()
-		}
-		if s.traceRec != nil {
-			errs = append(errs, s.traceRec.Close())
-		}
-		s.closeErr = errors.Join(errs...)
-	})
-	return s.closeErr
+	_, err := s.close(false)
+	return err
 }
 
 func (s *standardManagedSession) CloseRetainingOwnership() (*durable.OwnerHandle, error) {
-	var (
-		retained *durable.OwnerHandle
-		didRun   bool
-	)
+	return s.close(true)
+}
+
+func (s *standardManagedSession) close(retainOwner bool) (*durable.OwnerHandle, error) {
+	var retained *durable.OwnerHandle
+	var didRun bool
 	s.closeOnce.Do(func() {
 		didRun = true
 		var errs []error
-		var retErr error
-		retained, retErr = s.ds.CloseRetainingOwnership()
-		errs = append(errs, retErr)
+		if retainOwner {
+			var err error
+			retained, err = s.ds.CloseRetainingOwnership()
+			errs = append(errs, err)
+		} else {
+			errs = append(errs, s.ds.Close())
+		}
 		s.mu.Lock()
-		b := s.backend
+		backend, extras := s.backend, s.extraBackends
 		s.backend = nil
-		extras := s.extraBackends
 		s.extraBackends = nil
 		s.mu.Unlock()
-		if b != nil {
-			errs = append(errs, b.Close())
-		}
-		for _, eb := range extras {
-			if eb != nil {
-				errs = append(errs, eb.Close())
-			}
+		errs = append(errs, backend.Close())
+		for _, extra := range extras {
+			errs = append(errs, extra.Close())
 		}
 		if s.mcpMgr != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -1335,7 +1283,7 @@ func (s *standardManagedSession) CloseRetainingOwnership() (*durable.OwnerHandle
 		}
 		s.closeErr = errors.Join(errs...)
 	})
-	if !didRun {
+	if retainOwner && !didRun {
 		return nil, durable.ErrClosed
 	}
 	return retained, s.closeErr
