@@ -2,7 +2,6 @@ package durablesession
 
 import (
 	"context"
-	"errors"
 	"log/slog"
 
 	"github.com/tsukisic/dura/durable"
@@ -16,52 +15,26 @@ func (s *Session) SessionStatus(ctx context.Context) (sdk.SessionStatus, error) 
 	status := sdk.SessionStatus{Engine: "durable"}
 	var progress Progress
 	err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
-		state, err := readState(tx)
-		if err != nil || state.Active == 0 {
-			if err != nil {
-				return err
-			}
-			// An idle session still surfaces the last persisted run failure.
-			doc, docErr := tx.Document(liveDocument)
-			if errors.Is(docErr, durable.ErrNotFound) {
-				return nil
-			}
-			if docErr != nil {
-				return docErr
-			}
-			progress, docErr = decodeProgress(doc)
-			return docErr
-		}
-		status.HasPending = true
-		task, err := tx.GetTask(state.Active)
-		if err != nil || task.Kind != generationKind || task.Status.Terminal() {
-			return err
-		}
-		status.GenerationID = int64(state.Active)
-		if !s.Busy() {
-			runnable, err := tx.HasRunnableForeground()
-			if err != nil {
-				return err
-			}
-			status.Parked = !runnable
-		}
-		doc, err := tx.Document(liveDocument)
-		if errors.Is(err, durable.ErrNotFound) {
-			return nil
-		}
+		task, err := s.activeProgressTask(tx)
 		if err != nil {
 			return err
 		}
-		progress, err = decodeProgress(doc)
+		status.HasPending = task.ID != 0
+		if task.Kind == generationKind && !task.Status.Terminal() {
+			status.GenerationID = int64(task.ID)
+			if !s.Busy() {
+				reason, err := tx.GenerationStop(task.ID)
+				if err != nil {
+					return err
+				}
+				status.Parked = reason == durable.ForegroundExternal || reason == durable.ForegroundTimed
+			}
+		}
+		progress, err = s.progressTx(tx, task)
 		return err
 	})
 	if err != nil {
 		return sdk.SessionStatus{}, err
-	}
-	if status.HasPending {
-		if live, ok := s.liveActiveSnapshot(); ok {
-			progress = live
-		}
 	}
 	status.Progress = sessionProgress(progress)
 	return status, nil
@@ -71,8 +44,7 @@ func sessionProgress(progress Progress) *sdk.SessionProgress {
 	if progress.Assistant == nil && len(progress.Tools) == 0 && progress.Retry == nil && progress.RunFailure == nil {
 		return nil
 	}
-	// decodeProgress unmarshals a fresh message, including nested blocks and
-	// raw JSON. The caller owns that message and the projected tool slice.
+	// The caller owns the detached assistant message and projected tools.
 	snapshot := &sdk.SessionProgress{}
 	if assistant := progress.Assistant; assistant != nil {
 		snapshot.Assistant = &sdk.AssistantProgress{

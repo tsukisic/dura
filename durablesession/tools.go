@@ -237,7 +237,7 @@ func (s *Session) wakeGates() {
 	if s.rt == nil {
 		return
 	}
-	if err := s.rt.WakeGatedTasks(s.live.ctx, toolTaskKind, toolCallPhase); err != nil && !errors.Is(err, durable.ErrClosed) {
+	if err := s.rt.WakeGatedTasks(s.lifeCtx, toolTaskKind, toolCallPhase); err != nil && !errors.Is(err, durable.ErrClosed) && !errors.Is(err, context.Canceled) {
 		slog.Warn("durablesession: wake tool gates", "error", err)
 	}
 }

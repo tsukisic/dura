@@ -171,9 +171,8 @@ func TestGoldenToolFingerprintsRunAndExec(t *testing.T) {
 		treeMgr: treeMgr,
 		runtime: &modeRuntime{
 			effPolicy: &policy.EffectivePolicy{
-				Version:        policy.PolicySnapshotVersion,
-				SandboxMode:    policy.SandboxDangerFullAccess,
-				SandboxBackend: policy.BackendOS,
+				Version:     policy.PolicySnapshotVersion,
+				SandboxMode: policy.SandboxDangerFullAccess,
 			},
 			subagents: true,
 			pool:      pool,

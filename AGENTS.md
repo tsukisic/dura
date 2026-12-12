@@ -13,7 +13,7 @@ Dura 是一个用 Go 编写的可恢复 Agent 运行时与本机常驻守护进�
 ### 内部实现包（顶层布局保持稳定，但按内部实现维护，可随重构演进）
 - `cmd/dura`、`internal/cli`、`internal/policy`、`internal/toolruntime`：多入口分发、CLI/ACP 代理、统一权限快照与工具装配。
 - `daemon`、`acp`：单写者守护进程（`durad`）、ACP v1 服务端、监督器与调度器。
-- `agent`、`codingtools`、`filejournal`、`orchestrate`：Agent 循环、内建编码工具与 OS/Docker 沙箱、受控文件前置日志、树形子代理编排。
+- `agent`、`codingtools`、`filejournal`、`orchestrate`：Agent 循环、内建编码工具与 OS 沙箱、受控文件前置日志、树形子代理编排。
 - `memory`、`mcpclient`、`hooks`、`provider`、`resources`、`workspace`、`trace`、`transcript`：跨会话记忆引擎、外部 MCP 客户端、生命周期 Hook、模型协议适配、工作区与导出支撑。
 
 > 架构冻结期不将顶层包大挪进 `internal/`；改动公开面签名或持久格式时必须同步核对调用方与恢复兼容性。

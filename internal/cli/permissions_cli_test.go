@@ -24,12 +24,12 @@ func TestCLIStandardSandboxFlagsAndCrossModeToolFiltering(t *testing.T) {
 	cwd := t.TempDir()
 	home := t.TempDir()
 
-	// 1. Parse --sandbox, --sandbox-backend, --network-access and reject retired --exec-mode.
-	opts, err := parseOptions([]string{"--sandbox", "workspace-write", "--sandbox-backend", "os", "--network-access"}, io.Discard)
+	// 1. Parse --sandbox and --network-access and reject retired --exec-mode.
+	opts, err := parseOptions([]string{"--sandbox", "workspace-write", "--network-access"}, io.Discard)
 	if err != nil {
 		t.Fatalf("parseOptions standard flags: %v", err)
 	}
-	if opts.sandboxMode != "workspace-write" || opts.sandboxBackend != "os" || !opts.networkAccess || !opts.networkAccessExplicit {
+	if opts.sandboxMode != "workspace-write" || !opts.networkAccess || !opts.networkAccessExplicit {
 		t.Fatalf("unexpected parsed options: %+v", opts)
 	}
 	if _, err := parseOptions([]string{"--exec-mode", "host"}, io.Discard); err == nil {
@@ -134,7 +134,6 @@ func TestCLIACPAdditionalDirectoriesAndModeAliases(t *testing.T) {
 	root := shortCLITempDir(t)
 	homeDir := filepath.Join(root, "home")
 	dataDir := filepath.Join(root, "data")
-	memDir := filepath.Join(root, "mem")
 	workDir := filepath.Join(root, "work")
 	extraDir := filepath.Join(root, "extra")
 	for _, dir := range []string{homeDir, workDir, extraDir} {
@@ -210,14 +209,12 @@ func TestCLIACPAdditionalDirectoriesAndModeAliases(t *testing.T) {
 	}
 
 	d, err := daemon.Start(ctx, daemon.Config{
-		DataDir:            dataDir,
-		MemoryDir:          memDir,
-		HomeDir:            homeDir,
-		DefaultCWD:         workDir,
-		Model:              "local/mock-model",
-		SessionFactory:     factory,
-		DisableMemoryLoops: true,
-		TickInterval:       25 * time.Millisecond,
+		DataDir:        dataDir,
+		HomeDir:        homeDir,
+		DefaultCWD:     workDir,
+		Model:          "local/mock-model",
+		SessionFactory: factory,
+		TickInterval:   25 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("daemon.Start: %v", err)

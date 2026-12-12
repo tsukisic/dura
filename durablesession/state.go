@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/transcript"
 )
@@ -39,99 +38,26 @@ type TurnOutcome struct {
 	Error        string         `json:"error,omitempty"`
 }
 
-func isTerminalTurnStatus(status string) bool {
-	switch status {
-	case "completed", "failed", "canceled":
-		return true
-	default:
-		return false
-	}
-}
-
-// QueueOnAbortKeep marks a queued inbox message to survive explicit Abort().
-const QueueOnAbortKeep = "keep"
-
-// QueuedMessage is a persisted Steer or FollowUp entry in the durable inbox.
-// It embeds agent.Message so JSON remains flat and compatible with v7
-// []agent.Message readers in both upgrade and rollback directions.
-type QueuedMessage struct {
-	agent.Message
-	OnAbort string `json:"onAbort,omitempty"`
-}
-
-func (q *QueuedMessage) UnmarshalJSON(data []byte) error {
-	type flatQueuedMessage struct {
-		agent.Message
-		OnAbort string `json:"onAbort,omitempty"`
-	}
-	var flat flatQueuedMessage
-	if err := json.Unmarshal(data, &flat); err != nil {
-		return err
-	}
-	if flat.Role != "" || len(flat.Content) > 0 || flat.ToolCallID != "" {
-		q.Message = flat.Message
-		q.OnAbort = flat.OnAbort
-		return nil
-	}
-	var nested struct {
-		Message *agent.Message `json:"message"`
-		OnAbort string         `json:"onAbort"`
-	}
-	if err := json.Unmarshal(data, &nested); err != nil {
-		return err
-	}
-	if nested.Message != nil {
-		q.Message = *nested.Message
-		q.OnAbort = nested.OnAbort
-		return nil
-	}
-	q.Message = flat.Message
-	q.OnAbort = flat.OnAbort
-	return nil
-}
-
-func pruneAbortedQueue(queue []QueuedMessage) []QueuedMessage {
-	if len(queue) == 0 {
-		return nil
-	}
-	var kept []QueuedMessage
-	for _, item := range queue {
-		if item.OnAbort == QueueOnAbortKeep {
-			kept = append(kept, item)
-		}
-	}
-	return kept
-}
-
-func queuedToMessages(queue []QueuedMessage) []agent.Message {
-	if len(queue) == 0 {
-		return nil
-	}
-	msgs := make([]agent.Message, len(queue))
-	for i, item := range queue {
-		msgs[i] = item.Message
-	}
-	return msgs
-}
-
 type persistedState struct {
-	Active               durable.TaskID    `json:"active,omitempty"`
-	TraceID              string            `json:"traceId,omitempty"`
-	SessionID            string            `json:"sessionId,omitempty"`
-	SessionHookApplied   bool              `json:"sessionHookApplied,omitempty"`
-	SessionContext       string            `json:"sessionContext,omitempty"`
-	ActivePromptContext  string            `json:"activePromptContext,omitempty"`
-	PromptContextEntryID string            `json:"promptContextEntryId,omitempty"`
-	RoutedUserEntries    map[string]bool   `json:"routedUserEntries,omitempty"`
-	NextModel            string            `json:"nextModel,omitempty"` // selection awaiting a transcript entry
-	Count                int               `json:"count"`
-	Head                 string            `json:"head,omitempty"`
-	Steer                []QueuedMessage   `json:"steer,omitempty"`
-	FollowUp             []QueuedMessage   `json:"followUp,omitempty"`
-	LastToolTasks        []durable.TaskID  `json:"lastToolTasks,omitempty"`
-	CompactionWrites     []compactionWrite `json:"compactionWrites,omitempty"`
-	Aborted              bool              `json:"aborted,omitempty"`
-	TurnCount            int               `json:"turnCount,omitempty"`
+	Inbox                []inboxItem    `json:"inbox,omitempty"`
+	Active               durable.TaskID `json:"active,omitempty"`
+	TraceID              string         `json:"traceId,omitempty"`
+	SessionID            string         `json:"sessionId,omitempty"`
+	SessionHookApplied   bool           `json:"sessionHookApplied,omitempty"`
+	SessionContext       string         `json:"sessionContext,omitempty"`
+	ActivePromptContext  string         `json:"activePromptContext,omitempty"`
+	PromptContextEntryID string         `json:"promptContextEntryId,omitempty"`
+	// Retained* preserves the BeforePrompt injection of a generation that failed
+	// so RetryFailedTurn can replay the same <prompt_context> in the next
+	// generation without re-running the hook for the already-routed user entry.
+	RetainedPromptContext        string           `json:"retainedPromptContext,omitempty"`
+	RetainedPromptContextEntryID string           `json:"retainedPromptContextEntryId,omitempty"`
+	NextModel                    string           `json:"nextModel,omitempty"` // selection awaiting a transcript entry
+	Count                        int              `json:"count"`
+	Head                         string           `json:"head,omitempty"`
+	LastToolTasks                []durable.TaskID `json:"lastToolTasks,omitempty"`
+	Aborted                      bool             `json:"aborted,omitempty"`
+	TurnCount                    int              `json:"turnCount,omitempty"`
 }
 
 func (state persistedState) head() string {
@@ -139,20 +65,11 @@ func (state persistedState) head() string {
 }
 
 func (state persistedState) idle() persistedState {
-	return persistedState{
-		TraceID:            state.TraceID,
-		SessionID:          state.SessionID,
-		SessionHookApplied: state.SessionHookApplied,
-		SessionContext:     state.SessionContext,
-		RoutedUserEntries:  state.RoutedUserEntries,
-		Count:              state.Count,
-		Head:               state.Head,
-		NextModel:          state.NextModel,
-		Steer:              state.Steer,
-		FollowUp:           state.FollowUp,
-		LastToolTasks:      state.LastToolTasks,
-		CompactionWrites:   state.CompactionWrites,
-	}
+	state.Active = 0
+	state.Aborted = false
+	state.TurnCount = 0
+	state.ActivePromptContext, state.PromptContextEntryID = "", ""
+	return state
 }
 
 func readState(tx *durable.Tx) (persistedState, error) {
@@ -163,7 +80,7 @@ func readStateConv(tx *durable.Tx, convID string) (persistedState, error) {
 	if convID == "" {
 		convID = durable.RootConversationID
 	}
-	return transcriptState(func(def durable.DocumentDefinition) (durable.Document, error) {
+	return transcriptStateConv(convID, func(def durable.DocumentDefinition) (durable.Document, error) {
 		return tx.ConversationDocument(convID, def)
 	})
 }
@@ -184,6 +101,10 @@ func (s *Session) putStateTx(tx *durable.Tx, state persistedState) error {
 }
 
 func transcriptState(document func(durable.DocumentDefinition) (durable.Document, error)) (persistedState, error) {
+	return transcriptStateConv(durable.RootConversationID, document)
+}
+
+func transcriptStateConv(convID string, document func(durable.DocumentDefinition) (durable.Document, error)) (persistedState, error) {
 	var state persistedState
 	doc, err := document(stateDocument)
 	if errors.Is(err, durable.ErrNotFound) {
@@ -192,8 +113,13 @@ func transcriptState(document func(durable.DocumentDefinition) (durable.Document
 	if err != nil {
 		return state, err
 	}
-	err = json.Unmarshal(doc.Value, &state)
-	return state, err
+	if err := json.Unmarshal(doc.Value, &state); err != nil {
+		return persistedState{}, err
+	}
+	if err := validateInboxItems(convID, state.Inbox); err != nil {
+		return persistedState{}, err
+	}
+	return state, nil
 }
 
 // encodeEntry serializes one transcript entry for the native entries table.
@@ -258,19 +184,67 @@ func (s *Session) appendEntryTx(tx *durable.Tx, state *persistedState, entry *tr
 	return appendEntryConv(tx, s.conversationID(), state, entry)
 }
 
-func restore(ctx context.Context, rt *durable.Runtime) ([]transcript.Entry, persistedState, error) {
-	return restoreConversation(ctx, rt, durable.RootConversationID)
-}
-
-func restoreConversation(ctx context.Context, rt *durable.Runtime, convID string) ([]transcript.Entry, persistedState, error) {
-	var entries []transcript.Entry
-	var state persistedState
-	err := rt.Transaction(ctx, func(tx *durable.Tx) error {
-		var err error
-		entries, state, err = readConversationTranscriptTx(tx, convID)
-		return err
+// restoreConversation initializes a projection before other writes to its
+// conversation can publish, including when a background summary survives reopen.
+func (s *Session) restoreConversation(ctx context.Context) error {
+	convID := s.conversationID()
+	return s.rt.Transaction(ctx, func(tx *durable.Tx) error {
+		entries, state, err := readConversationTranscriptTx(tx, convID)
+		if err != nil {
+			return err
+		}
+		if state.Active == 0 {
+			res, err := placeInbox(ctx, tx, convID, &state, inboxOptions{Boundary: boundaryRestore})
+			if err != nil {
+				return err
+			}
+			for _, placement := range res.Placements {
+				if placement.messages != nil {
+					entries = append(entries, placement.write.Entry)
+				}
+			}
+		} else {
+			task, err := tx.GetTask(state.Active)
+			if err != nil {
+				return err
+			}
+			if task.Kind == generationKind {
+				if task.Status.Terminal() || task.Version != schemaVersion {
+					return fmt.Errorf("durablesession: active generation %d has status %s and version %d", task.ID, task.Status, task.Version)
+				}
+				sub, err := tx.SubmissionByGeneration(task.ID)
+				if err != nil {
+					return fmt.Errorf("durablesession: read active generation %d submission: %w", task.ID, err)
+				}
+				if err := validateSubmission(task, state, sub, convID); err != nil {
+					return err
+				}
+			}
+		}
+		projection, err := transcript.NewTree(ctx, entries)
+		if err != nil {
+			return err
+		}
+		s.entries, s.messages, s.pending = entries, projection.Messages(), state.Active
+		s.traceID, s.sessionID = state.TraceID, state.SessionID
+		s.sessionContext, s.sessionHookApplied = state.SessionContext, state.SessionHookApplied
+		s.model = s.branchModel()
+		if state.NextModel != "" {
+			s.model = state.NextModel
+		}
+		if s.isChild() {
+			root := s.Root()
+			if s.traceID == "" {
+				s.traceID = root.TraceID()
+			}
+			tx.AfterCommit(func() {
+				root.childrenMu.Lock()
+				defer root.childrenMu.Unlock()
+				root.children[convID] = s
+			})
+		}
+		return nil
 	})
-	return entries, state, err
 }
 
 // TranscriptSnapshot is an atomic read-only view of a saved Dura session
@@ -407,11 +381,6 @@ func ReadSavedModel(ctx context.Context, path string, recoverPending bool) (mode
 	return model, err
 }
 
-// readTranscriptTx reads the committed transcript and state in one transaction.
-func readTranscriptTx(tx *durable.Tx) ([]transcript.Entry, persistedState, error) {
-	return readConversationTranscriptTx(tx, durable.RootConversationID)
-}
-
 func readConversationTranscriptTx(tx *durable.Tx, convID string) ([]transcript.Entry, persistedState, error) {
 	if convID == "" {
 		convID = durable.RootConversationID
@@ -450,24 +419,7 @@ func checkHead(state persistedState, entries []transcript.Entry) error {
 }
 
 func (s *Session) finishTask(tx *durable.Tx, state *persistedState, reason string) error {
-	if err := s.clearLiveProgressTx(tx); err != nil {
-		return err
-	}
-	status := "completed"
-	errMsg := reason
-	if reason != "" {
-		if state.Aborted && reason == context.Canceled.Error() {
-			status = "canceled"
-			state.Steer = pruneAbortedQueue(state.Steer)
-			state.FollowUp = pruneAbortedQueue(state.FollowUp)
-		} else {
-			status = "failed"
-		}
-	}
-	if err := s.settleTurnSubmissionTx(tx, state.Active, status, errMsg); err != nil {
-		return err
-	}
-	if err := s.putStateTx(tx, state.idle()); err != nil {
+	if err := s.putStateTx(tx, *state); err != nil {
 		return err
 	}
 	if reason != "" {
@@ -476,117 +428,137 @@ func (s *Session) finishTask(tx *durable.Tx, state *persistedState, reason strin
 	return tx.Complete(nil)
 }
 
-// onGenerationFault records why a generation faulted inside the same
-// transaction that settles it, and retires the generation's live state.
-func (s *Session) onGenerationFault(tx *durable.Tx, task durable.Task, reason string) error {
+func generationSubmissionStatus(task durable.Task, aborted bool) durable.SubmissionStatus {
+	switch task.Status {
+	case durable.Completed:
+		return durable.SubmissionCompleted
+	case durable.Canceled:
+		return durable.SubmissionCanceled
+	case durable.Failed:
+		if aborted && task.Error == context.Canceled.Error() {
+			return durable.SubmissionCanceled
+		}
+		return durable.SubmissionFailed
+	case durable.Faulted, durable.Orphaned:
+		return durable.SubmissionFailed
+	default:
+		return durable.SubmissionRunning
+	}
+}
+
+func (s *Session) settleGenerationTx(tx *durable.Tx, task durable.Task) error {
+	s = s.Root()
 	convID := task.ConversationID
-	if convID == "" {
-		convID = s.conversationID()
-	}
 	state, err := readStateConv(tx, convID)
-	if err != nil || state.Active != task.ID {
-		return err
-	}
-	code := "task_faulted"
-	if reason == "restart_limit" {
-		code = "restart_limit"
-	}
-	if err := s.setRunFailureConvTx(tx, convID, RunFailure{
-		// A faulted task blocks automatic recovery until a human acknowledges it.
-		Code: code, Category: "runtime", Recoverable: false, Message: reason,
-	}); err != nil {
-		return err
-	}
-	if err := s.clearLiveProgressConvTx(tx, convID); err != nil {
-		return err
-	}
-	if convID != durable.RootConversationID {
-		if err := s.Root().settleChildSubmissionByConvTx(tx, task.ID, "failed", reason); err != nil {
-			return err
-		}
-	} else if err := settleTurnSubmission(tx, task.ID, "failed", reason); err != nil {
-		return err
-	}
-	return putStateConv(tx, convID, state.idle())
-}
-
-func (s *Session) settleChildSubmissionByConvTx(tx *durable.Tx, genID durable.TaskID, status, errMsg string) error {
-	settled, ok, err := settleTurnSubmissionWithResult(tx, genID, status, errMsg)
-	if err != nil || !ok {
-		return err
-	}
-	summary, err := submissionSummaryTx(tx, settled)
 	if err != nil {
 		return err
 	}
-	if s.onChildSettleTx != nil {
-		if err := s.onChildSettleTx(tx, settled, summary); err != nil {
+	sub, err := tx.SubmissionByGeneration(task.ID)
+	if err != nil {
+		return fmt.Errorf("durablesession: read submission for generation %d: %w", task.ID, err)
+	}
+	if state.Active != task.ID || sub.ConversationID != convID || sub.Status != durable.SubmissionRunning {
+		return fmt.Errorf("durablesession: cannot settle generation %d in %q: active=%d submission conversation=%q status=%s",
+			task.ID, convID, state.Active, sub.ConversationID, sub.Status)
+	}
+	status := generationSubmissionStatus(task, state.Aborted)
+	if status == durable.SubmissionCanceled {
+		if err := withdrawQueuedInputs(tx, convID, &state, "aborted"); err != nil {
 			return err
 		}
 	}
-	if s.onChildSettled != nil {
-		cb := s.onChildSettled
-		subCopy := settled
-		sumCopy := summary
-		tx.AfterCommit(func() {
-			cb(subCopy, sumCopy)
-		})
+	if task.Status == durable.Faulted {
+		code := "task_faulted"
+		if task.Error == "restart_limit" {
+			code = task.Error
+		}
+		if err := setRunFailureTx(tx, convID, RunFailure{
+			Code: code, Category: "runtime", Recoverable: false, Message: task.Error,
+		}); err != nil {
+			return err
+		}
 	}
+
+	var missing []transcript.Entry
+	if status != durable.SubmissionCompleted {
+		entries, _, err := readConversationTranscriptTx(tx, convID)
+		if err != nil {
+			return err
+		}
+		// The writer has accepted this commit even if the phase is canceled.
+		tree, err := transcript.NewTree(context.WithoutCancel(s.lifeCtx), entries)
+		if err != nil {
+			return err
+		}
+		missing = incompleteToolResults(tree.Messages())
+		for i := range missing {
+			if err := appendEntryConv(tx, convID, &state, &missing[i]); err != nil {
+				return err
+			}
+		}
+	}
+	answerID, err := findAnswerEntryID(tx, convID, sub.UserEntryID, sub.AdmittedSeq)
+	if err != nil {
+		return err
+	}
+	if err := s.clearConversationProgress(tx, convID, false); err != nil {
+		return err
+	}
+	child := convID != durable.RootConversationID
+	var placements []compactionPlacement
+	if child {
+		res, err := placeInbox(context.WithoutCancel(s.lifeCtx), tx, convID, &state, inboxOptions{Boundary: boundaryChildSettle})
+		if err != nil {
+			return err
+		}
+		placements = res.Placements
+	}
+	// An incomplete generation keeps its BeforePrompt injection so a later
+	// RetryFailedTurn (even after a canceled retry attempt) can replay it;
+	// completion or any fresh admission clears it.
+	next := state.idle()
+	if status != durable.SubmissionCompleted {
+		next.RetainedPromptContext, next.RetainedPromptContextEntryID = state.ActivePromptContext, state.PromptContextEntryID
+	} else {
+		next.RetainedPromptContext, next.RetainedPromptContextEntryID = "", ""
+	}
+	if err := putStateConv(tx, convID, next); err != nil {
+		return err
+	}
+	settled, changed, err := tx.SettleGenerationSubmissions(task.ID, status, answerID, task.Error)
+	if err != nil || !changed {
+		return err
+	}
+
+	var summary string
+	if child && (s.onChildSettleTx != nil || s.onChildSettled != nil) {
+		summary, err = submissionSummaryTx(tx, settled)
+		if err != nil {
+			return err
+		}
+		if s.onChildSettleTx != nil {
+			if err := s.onChildSettleTx(tx, settled, summary); err != nil {
+				return err
+			}
+		}
+	}
+	tx.AfterCommit(func() {
+		// Capture the notification before the child callback can evict it.
+		var notification *notifyJob
+		target := s.loadedConversation(convID)
+		if target != nil {
+			target.cacheCommittedMessages(missing, !child)
+			target.cacheCompactionPlacements(placements)
+			notification = target.turnEndNotification(task.ID, string(status), task.Error)
+		}
+		if child && s.onChildSettled != nil {
+			s.onChildSettled(settled, summary)
+		}
+		if notification != nil {
+			s.notify.enqueue(*notification)
+		}
+	})
 	return nil
-}
-
-func (s *Session) settleTurnSubmissionTx(tx *durable.Tx, genID durable.TaskID, status, errMsg string) error {
-	settled, ok, err := settleTurnSubmissionWithResult(tx, genID, status, errMsg)
-	if err != nil || !ok || !s.isChild() {
-		return err
-	}
-	summary, err := submissionSummaryTx(tx, settled)
-	if err != nil {
-		return err
-	}
-	if s.onChildSettleTx != nil {
-		if err := s.onChildSettleTx(tx, settled, summary); err != nil {
-			return err
-		}
-	}
-	if s.onChildSettled != nil {
-		cb := s.onChildSettled
-		subCopy := settled
-		sumCopy := summary
-		tx.AfterCommit(func() {
-			cb(subCopy, sumCopy)
-		})
-	}
-	return nil
-}
-
-// settleTurnSubmission records the terminal receipt of one generation on its
-// durable submission row. Only the answer entry id is persisted; the answer
-// text itself stays in the native entries table.
-func settleTurnSubmission(tx *durable.Tx, genID durable.TaskID, status, errMsg string) error {
-	_, _, err := settleTurnSubmissionWithResult(tx, genID, status, errMsg)
-	return err
-}
-
-func settleTurnSubmissionWithResult(tx *durable.Tx, genID durable.TaskID, status, errMsg string) (durable.TurnSubmission, bool, error) {
-	if genID == 0 || !isTerminalTurnStatus(status) {
-		return durable.TurnSubmission{}, false, nil
-	}
-	sub, err := tx.SubmissionByGeneration(genID)
-	if errors.Is(err, durable.ErrNotFound) {
-		return durable.TurnSubmission{}, false, nil
-	}
-	if err != nil {
-		return durable.TurnSubmission{}, false, err
-	}
-	if sub.Status.Terminal() {
-		return sub, false, nil
-	}
-	answerEntryID, err := findAnswerEntryID(tx, sub.ConversationID, sub.UserEntryID, sub.CommitSeq)
-	if err != nil {
-		return durable.TurnSubmission{}, false, err
-	}
-	return tx.SettleSubmission(genID, durable.SubmissionStatus(status), answerEntryID, errMsg)
 }
 
 // findAnswerEntryID returns the id of the last non-empty assistant text entry
@@ -666,11 +638,8 @@ func submissionSummaryTx(tx *durable.Tx, sub durable.TurnSubmission) (string, er
 		return "", nil
 	}
 	record, err := tx.EntryByID(sub.ConversationID, sub.AnswerEntryID)
-	if errors.Is(err, durable.ErrNotFound) {
-		return "", nil
-	}
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("durable session: read answer entry %q for conversation %q turn %q: %w", sub.AnswerEntryID, sub.ConversationID, sub.TurnKey, err)
 	}
 	entry, err := decodeEntry(record)
 	if err != nil {
@@ -700,9 +669,6 @@ func (s *Session) abortIfCanceled(ctx context.Context, task *durable.TaskContext
 		settled = true
 		return s.finishTask(tx, &current, context.Canceled.Error())
 	})
-	if err == nil && settled {
-		s.notifyTurnEnd(task.Task().ID, "canceled", context.Canceled.Error())
-	}
 	return settled, err
 }
 

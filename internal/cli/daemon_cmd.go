@@ -13,8 +13,8 @@ import (
 	"time"
 
 	"github.com/tsukisic/dura/daemon"
+	"github.com/tsukisic/dura/internal/memoryhost"
 	"github.com/tsukisic/dura/internal/policy"
-	"github.com/tsukisic/dura/memory"
 )
 
 func isDaemonExecutableName(execName string) bool {
@@ -53,38 +53,34 @@ func resolveDaemonDataDir(override string) (string, error) {
 	if strings.TrimSpace(override) != "" {
 		return filepath.Abs(strings.TrimSpace(override))
 	}
-	return memory.DefaultDataDir()
+	return daemon.DefaultDataDir()
 }
 
 func daemonRunCommand(ctx context.Context, args []string, out, stderr io.Writer) error {
 	fs := flag.NewFlagSet("durad", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var (
-		dataDir        string
-		memoryDir      string
-		homeDir        string
-		sessionDir     string
-		sandboxMode    string
-		sandboxBackend string
-		networkAccess  bool
-		subagents      bool
-		sandboxImage   string
-		model          string
-		api            string
-		baseURL        string
-		apiKey         string
-		tick           time.Duration
-		version        bool
+		dataDir       string
+		memoryDir     string
+		homeDir       string
+		sessionDir    string
+		sandboxMode   string
+		networkAccess bool
+		subagents     bool
+		model         string
+		api           string
+		baseURL       string
+		apiKey        string
+		tick          time.Duration
+		version       bool
 	)
 	fs.StringVar(&dataDir, "data-dir", "", "Dura data directory (default DURA_DATA_DIR or user config dir)")
 	fs.StringVar(&memoryDir, "memory-dir", "", "Markdown memory directory override")
 	fs.StringVar(&homeDir, "home", "", "Dura home directory override")
 	fs.StringVar(&sessionDir, "session-dir", "", "sessions directory override")
 	fs.StringVar(&sandboxMode, "sandbox", "", "default ACP sandbox mode (workspace-write, read-only, danger-full-access)")
-	fs.StringVar(&sandboxBackend, "sandbox-backend", "", "default sandbox backend (os, docker)")
 	fs.BoolVar(&networkAccess, "network-access", false, "allow network access inside workspace-write sandbox")
 	fs.BoolVar(&subagents, "subagents", false, "override default subagents enabled state")
-	fs.StringVar(&sandboxImage, "sandbox-image", os.Getenv("DURA_SANDBOX_IMAGE"), "Docker image for docker sandbox")
 	fs.StringVar(&model, "model", os.Getenv("DURA_MODEL"), "default model selector")
 	fs.StringVar(&api, "api", os.Getenv("DURA_API"), "provider API (openai-completions or openai-responses)")
 	fs.StringVar(&baseURL, "base-url", os.Getenv("DURA_BASE_URL"), "provider base URL")
@@ -110,13 +106,11 @@ func daemonRunCommand(ctx context.Context, args []string, out, stderr io.Writer)
 		_, err := fmt.Fprintln(out, "durad", duraBuildVersion())
 		return err
 	}
+	if err := rejectRetiredSandboxEnvironment(); err != nil {
+		return err
+	}
 	if strings.TrimSpace(sandboxMode) != "" {
 		if _, err := policy.ParseSandboxMode(sandboxMode); err != nil {
-			return err
-		}
-	}
-	if strings.TrimSpace(sandboxBackend) != "" {
-		if _, err := policy.ParseSandboxBackend(sandboxBackend); err != nil {
 			return err
 		}
 	}
@@ -129,21 +123,18 @@ func daemonRunCommand(ctx context.Context, args []string, out, stderr io.Writer)
 	}
 	cwd, _ := os.Getwd()
 	dCfg := daemon.Config{
-		DataDir:                resolvedData,
-		MemoryDir:              memoryDir,
-		HomeDir:                homeDir,
-		SessionDir:             sessionDir,
-		DefaultCWD:             cwd,
-		DefaultSandboxMode:     sandboxMode,
-		DefaultSandboxBackend:  sandboxBackend,
-		DefaultSandboxImage:    sandboxImage,
-		Model:                  model,
-		API:                    api,
-		BaseURL:                baseURL,
-		APIKey:                 apiKey,
-		TickInterval:           tick,
-		Stderr:                 stderr,
-		OrphanContainerCleanup: daemon.DefaultOrphanContainerCleanup,
+		DataDir:            resolvedData,
+		OpenMemoryHost:     memoryhost.Opener(memoryhost.Options{MemoryDir: memoryDir}),
+		HomeDir:            homeDir,
+		SessionDir:         sessionDir,
+		DefaultCWD:         cwd,
+		DefaultSandboxMode: sandboxMode,
+		Model:              model,
+		API:                api,
+		BaseURL:            baseURL,
+		APIKey:             apiKey,
+		TickInterval:       tick,
+		Stderr:             stderr,
 	}
 	if networkAccessExplicit {
 		v := networkAccess
@@ -195,7 +186,7 @@ func daemonStatusCommand(ctx context.Context, args []string, out, stderr io.Writ
 	_, _ = fmt.Fprintf(out, "  acp:          sessions=%d conns=%d\n", status.OpenACPSessions, status.ActiveACPConns)
 	_, _ = fmt.Fprintf(out, "  runs:         total=%d counts=%v\n", len(status.SupervisedRuns), status.RunCounts)
 	_, _ = fmt.Fprintf(out, "  scheduler:    jobs=%d queue=%v\n", status.ScheduledJobs, status.QueueCounts)
-	_, _ = fmt.Fprintf(out, "  memory:       revisions=%d\n", status.Memory.ActiveRevisions)
+	_, _ = fmt.Fprintf(out, "  memory:       revisions=%d\n", status.MemoryActiveRevisions())
 	return nil
 }
 

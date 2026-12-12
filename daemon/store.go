@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -33,10 +34,8 @@ CREATE TABLE IF NOT EXISTS supervised_runs (
 	thinking_level TEXT NOT NULL DEFAULT '',
 	active_exec_mode TEXT NOT NULL DEFAULT 'workspace-write',
 	active_sandbox_policy_json TEXT NOT NULL DEFAULT '',
-	active_sandbox_image_ref TEXT NOT NULL DEFAULT '',
 	pending_exec_mode TEXT NOT NULL DEFAULT '',
 	pending_sandbox_policy_json TEXT NOT NULL DEFAULT '',
-	pending_sandbox_image_ref TEXT NOT NULL DEFAULT '',
 	policy_snapshot_version INTEGER NOT NULL DEFAULT 0,
 	active_policy_json TEXT NOT NULL DEFAULT '',
 	pending_policy_json TEXT NOT NULL DEFAULT '',
@@ -57,7 +56,6 @@ CREATE TABLE IF NOT EXISTS scheduled_jobs (
 	cwd TEXT NOT NULL,
 	prompt TEXT NOT NULL,
 	exec_mode TEXT NOT NULL DEFAULT 'workspace-write',
-	sandbox_image TEXT NOT NULL DEFAULT '',
 	model TEXT NOT NULL DEFAULT '',
 	policy_json TEXT NOT NULL DEFAULT '',
 	enabled INTEGER NOT NULL DEFAULT 1,
@@ -73,7 +71,6 @@ CREATE TABLE IF NOT EXISTS event_queue (
 	cwd TEXT NOT NULL,
 	prompt TEXT NOT NULL,
 	exec_mode TEXT NOT NULL DEFAULT 'workspace-write',
-	sandbox_image TEXT NOT NULL DEFAULT '',
 	model TEXT NOT NULL DEFAULT '',
 	policy_json TEXT NOT NULL DEFAULT '',
 	status TEXT NOT NULL DEFAULT 'queued',
@@ -150,10 +147,8 @@ type SupervisedRun struct {
 	ThinkingLevel            string `json:"thinkingLevel,omitempty"`
 	ActiveExecMode           string `json:"activeExecMode"`
 	ActiveSandboxPolicyJSON  string `json:"activeSandboxPolicyJson,omitempty"`
-	ActiveSandboxImageRef    string `json:"activeSandboxImageRef,omitempty"`
 	PendingExecMode          string `json:"pendingExecMode,omitempty"`
 	PendingSandboxPolicyJSON string `json:"pendingSandboxPolicyJson,omitempty"`
-	PendingSandboxImageRef   string `json:"pendingSandboxImageRef,omitempty"`
 	PolicySnapshotVersion    int    `json:"policySnapshotVersion,omitempty"`
 	ActivePolicyJSON         string `json:"activePolicyJson,omitempty"`
 	PendingPolicyJSON        string `json:"pendingPolicyJson,omitempty"`
@@ -187,20 +182,19 @@ func (r SupervisedRun) AcknowledgedIntentSet() map[string]bool {
 
 // ScheduledJob mirrors one row in daemon.db's scheduled_jobs table.
 type ScheduledJob struct {
-	ID           string `json:"id"`
-	Name         string `json:"name,omitempty"`
-	Schedule     string `json:"schedule"`
-	CWD          string `json:"cwd"`
-	Prompt       string `json:"prompt"`
-	ExecMode     string `json:"execMode"`
-	SandboxImage string `json:"sandboxImage,omitempty"`
-	Model        string `json:"model,omitempty"`
-	PolicyJSON   string `json:"policyJson,omitempty"`
-	Enabled      bool   `json:"enabled"`
-	NextRunAt    string `json:"nextRunAt"`
-	LastRunAt    string `json:"lastRunAt,omitempty"`
-	CreatedAt    string `json:"createdAt"`
-	UpdatedAt    string `json:"updatedAt"`
+	ID         string `json:"id"`
+	Name       string `json:"name,omitempty"`
+	Schedule   string `json:"schedule"`
+	CWD        string `json:"cwd"`
+	Prompt     string `json:"prompt"`
+	ExecMode   string `json:"execMode"`
+	Model      string `json:"model,omitempty"`
+	PolicyJSON string `json:"policyJson,omitempty"`
+	Enabled    bool   `json:"enabled"`
+	NextRunAt  string `json:"nextRunAt"`
+	LastRunAt  string `json:"lastRunAt,omitempty"`
+	CreatedAt  string `json:"createdAt"`
+	UpdatedAt  string `json:"updatedAt"`
 }
 
 // QueueEvent mirrors one row in daemon.db's event_queue table.
@@ -210,7 +204,6 @@ type QueueEvent struct {
 	CWD              string `json:"cwd"`
 	Prompt           string `json:"prompt"`
 	ExecMode         string `json:"execMode"`
-	SandboxImage     string `json:"sandboxImage,omitempty"`
 	Model            string `json:"model,omitempty"`
 	PolicyJSON       string `json:"policyJson,omitempty"`
 	Status           string `json:"status"`
@@ -245,7 +238,10 @@ type Store struct {
 }
 
 // OpenStore opens or creates <path> (daemon.db) with WAL mode and 0600 permissions.
-func OpenStore(path string) (*Store, error) {
+func OpenStore(ctx context.Context, path string) (*Store, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if strings.TrimSpace(path) == "" {
 		return nil, errors.New("daemon: daemon.db path is required")
 	}
@@ -261,8 +257,9 @@ func OpenStore(path string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	_ = f.Close()
-	_ = os.Chmod(abs, 0o600)
+	if err := errors.Join(f.Close(), os.Chmod(abs, 0o600)); err != nil {
+		return nil, err
+	}
 
 	sqlitePath := filepath.ToSlash(abs)
 	if !strings.HasPrefix(sqlitePath, "/") {
@@ -283,13 +280,11 @@ func OpenStore(path string) (*Store, error) {
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
-	if _, err := db.Exec(daemonSchema); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("daemon: initialize schema: %w", err)
+	if _, err := db.ExecContext(ctx, daemonSchema); err != nil {
+		return nil, errors.Join(fmt.Errorf("daemon: initialize schema: %w", err), db.Close())
 	}
-	if err := migrateDaemonPolicyColumns(db); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("daemon: migrate policy columns: %w", err)
+	if err := migrateDaemonPolicyColumns(ctx, db); err != nil {
+		return nil, errors.Join(fmt.Errorf("daemon: migrate policy columns: %w", err), db.Close())
 	}
 	return &Store{path: abs, db: db}, nil
 }
@@ -299,8 +294,8 @@ type columnMigration struct {
 	ddl string
 }
 
-func migrateTableColumns(db *sql.DB, table string, alters []columnMigration) error {
-	rows, err := db.Query(`PRAGMA table_info(` + table + `)`)
+func migrateTableColumns(ctx context.Context, db *sql.DB, table string, alters []columnMigration) error {
+	rows, err := db.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
 	if err != nil {
 		return err
 	}
@@ -314,39 +309,42 @@ func migrateTableColumns(db *sql.DB, table string, alters []columnMigration) err
 			pk         int
 		)
 		if err := rows.Scan(&cid, &name, &ctyp, &notNull, &dflt, &pk); err != nil {
-			_ = rows.Close()
-			return err
+			return errors.Join(err, rows.Close())
+		}
+		switch name {
+		case "active_sandbox_image_ref", "pending_sandbox_image_ref", "sandbox_image":
+			return errors.Join(fmt.Errorf("daemon.db table %s contains retired column %q; use a new daemon.db", table, name), rows.Close())
 		}
 		existing[name] = true
 	}
-	if err := rows.Close(); err != nil {
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return err
 	}
 	for _, a := range alters {
 		if existing[a.col] {
 			continue
 		}
-		if _, err := db.Exec(a.ddl); err != nil {
+		if _, err := db.ExecContext(ctx, a.ddl); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func migrateDaemonPolicyColumns(db *sql.DB) error {
-	if err := migrateTableColumns(db, "supervised_runs", []columnMigration{
+func migrateDaemonPolicyColumns(ctx context.Context, db *sql.DB) error {
+	if err := migrateTableColumns(ctx, db, "supervised_runs", []columnMigration{
 		{"policy_snapshot_version", `ALTER TABLE supervised_runs ADD COLUMN policy_snapshot_version INTEGER NOT NULL DEFAULT 0`},
 		{"active_policy_json", `ALTER TABLE supervised_runs ADD COLUMN active_policy_json TEXT NOT NULL DEFAULT ''`},
 		{"pending_policy_json", `ALTER TABLE supervised_runs ADD COLUMN pending_policy_json TEXT NOT NULL DEFAULT ''`},
 	}); err != nil {
 		return err
 	}
-	if err := migrateTableColumns(db, "scheduled_jobs", []columnMigration{
+	if err := migrateTableColumns(ctx, db, "scheduled_jobs", []columnMigration{
 		{"policy_json", `ALTER TABLE scheduled_jobs ADD COLUMN policy_json TEXT NOT NULL DEFAULT ''`},
 	}); err != nil {
 		return err
 	}
-	return migrateTableColumns(db, "event_queue", []columnMigration{
+	return migrateTableColumns(ctx, db, "event_queue", []columnMigration{
 		{"policy_json", `ALTER TABLE event_queue ADD COLUMN policy_json TEXT NOT NULL DEFAULT ''`},
 	})
 }
@@ -377,8 +375,8 @@ func (s *Store) Path() string {
 const supervisedRunCols = `
 	session_id, session_db, journal_dir, cwd, source, state, reason,
 	incident_seq, acknowledged_intents_json, model, thinking_level,
-	active_exec_mode, active_sandbox_policy_json, active_sandbox_image_ref,
-	pending_exec_mode, pending_sandbox_policy_json, pending_sandbox_image_ref,
+	active_exec_mode, active_sandbox_policy_json,
+	pending_exec_mode, pending_sandbox_policy_json,
 	policy_snapshot_version, active_policy_json, pending_policy_json,
 	base_turn_key, active_attempt_key, attempt_count, next_retry_at,
 	ephemeral_mcp_bound, last_error, created_at, updated_at`
@@ -389,8 +387,8 @@ func scanSupervisedRun(row interface{ Scan(...any) error }) (SupervisedRun, erro
 	err := row.Scan(
 		&r.SessionID, &r.SessionDB, &r.JournalDir, &r.CWD, &r.Source, &r.State, &r.Reason,
 		&r.IncidentSeq, &r.AcknowledgedIntentsJSON, &r.Model, &r.ThinkingLevel,
-		&r.ActiveExecMode, &r.ActiveSandboxPolicyJSON, &r.ActiveSandboxImageRef,
-		&r.PendingExecMode, &r.PendingSandboxPolicyJSON, &r.PendingSandboxImageRef,
+		&r.ActiveExecMode, &r.ActiveSandboxPolicyJSON,
+		&r.PendingExecMode, &r.PendingSandboxPolicyJSON,
 		&r.PolicySnapshotVersion, &r.ActivePolicyJSON, &r.PendingPolicyJSON,
 		&r.BaseTurnKey, &r.ActiveAttemptKey, &r.AttemptCount, &r.NextRetryAt,
 		&eph, &r.LastError, &r.CreatedAt, &r.UpdatedAt,
@@ -438,12 +436,12 @@ func (s *Store) UpsertSupervisedRun(ctx context.Context, r SupervisedRun) error 
 		INSERT INTO supervised_runs (
 			session_id, session_db, journal_dir, cwd, source, state, reason,
 			incident_seq, acknowledged_intents_json, model, thinking_level,
-			active_exec_mode, active_sandbox_policy_json, active_sandbox_image_ref,
-			pending_exec_mode, pending_sandbox_policy_json, pending_sandbox_image_ref,
+			active_exec_mode, active_sandbox_policy_json,
+			pending_exec_mode, pending_sandbox_policy_json,
 			policy_snapshot_version, active_policy_json, pending_policy_json,
 			base_turn_key, active_attempt_key, attempt_count, next_retry_at,
 			ephemeral_mcp_bound, last_error, created_at, updated_at
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(session_id) DO UPDATE SET
 			session_db = excluded.session_db,
 			journal_dir = excluded.journal_dir,
@@ -455,10 +453,8 @@ func (s *Store) UpsertSupervisedRun(ctx context.Context, r SupervisedRun) error 
 			thinking_level = CASE WHEN excluded.thinking_level <> '' THEN excluded.thinking_level ELSE supervised_runs.thinking_level END,
 			active_exec_mode = excluded.active_exec_mode,
 			active_sandbox_policy_json = excluded.active_sandbox_policy_json,
-			active_sandbox_image_ref = excluded.active_sandbox_image_ref,
 			pending_exec_mode = excluded.pending_exec_mode,
 			pending_sandbox_policy_json = excluded.pending_sandbox_policy_json,
-			pending_sandbox_image_ref = excluded.pending_sandbox_image_ref,
 			policy_snapshot_version = excluded.policy_snapshot_version,
 			active_policy_json = excluded.active_policy_json,
 			pending_policy_json = excluded.pending_policy_json,
@@ -471,8 +467,8 @@ func (s *Store) UpsertSupervisedRun(ctx context.Context, r SupervisedRun) error 
 			updated_at = excluded.updated_at`,
 		r.SessionID, r.SessionDB, r.JournalDir, r.CWD, r.Source, r.State, r.Reason,
 		r.IncidentSeq, r.AcknowledgedIntentsJSON, r.Model, r.ThinkingLevel,
-		r.ActiveExecMode, r.ActiveSandboxPolicyJSON, r.ActiveSandboxImageRef,
-		r.PendingExecMode, r.PendingSandboxPolicyJSON, r.PendingSandboxImageRef,
+		r.ActiveExecMode, r.ActiveSandboxPolicyJSON,
+		r.PendingExecMode, r.PendingSandboxPolicyJSON,
 		r.PolicySnapshotVersion, r.ActivePolicyJSON, r.PendingPolicyJSON,
 		r.BaseTurnKey, r.ActiveAttemptKey, r.AttemptCount, r.NextRetryAt,
 		boolToInt(r.EphemeralMCPBound), r.LastError, r.CreatedAt, r.UpdatedAt,
@@ -579,21 +575,16 @@ func (s *Store) DeleteSupervisedRun(ctx context.Context, sessionID string) error
 	return err
 }
 
-// BeginModeSwitchPending writes pending_* columns without touching active_*.
-func (s *Store) BeginModeSwitchPending(ctx context.Context, sessionID, mode, policyJSON, imageRef string) error {
-	return s.BeginModeSwitchPendingWithPolicy(ctx, sessionID, mode, policyJSON, imageRef, "")
-}
-
 // BeginModeSwitchPendingWithPolicy writes pending_* columns including the
 // versioned effective policy snapshot JSON without touching active_*.
-func (s *Store) BeginModeSwitchPendingWithPolicy(ctx context.Context, sessionID, mode, sandboxPolicyJSON, imageRef, pendingPolicyJSON string) error {
+func (s *Store) BeginModeSwitchPendingWithPolicy(ctx context.Context, sessionID, mode, sandboxPolicyJSON, pendingPolicyJSON string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE supervised_runs
-		SET pending_exec_mode = ?, pending_sandbox_policy_json = ?, pending_sandbox_image_ref = ?, pending_policy_json = ?, updated_at = ?
+		SET pending_exec_mode = ?, pending_sandbox_policy_json = ?, pending_policy_json = ?, updated_at = ?
 		WHERE session_id = ?`,
-		mode, sandboxPolicyJSON, imageRef, pendingPolicyJSON, formatTS(time.Now()), sessionID,
+		mode, sandboxPolicyJSON, pendingPolicyJSON, formatTS(time.Now()), sessionID,
 	)
 	return err
 }
@@ -606,16 +597,14 @@ func (s *Store) CommitModeSwitchPending(ctx context.Context, sessionID string) e
 		UPDATE supervised_runs
 		SET active_exec_mode = CASE WHEN pending_exec_mode <> '' THEN pending_exec_mode ELSE active_exec_mode END,
 		    active_sandbox_policy_json = CASE WHEN pending_exec_mode <> '' THEN pending_sandbox_policy_json ELSE active_sandbox_policy_json END,
-		    active_sandbox_image_ref = CASE WHEN pending_exec_mode <> '' THEN pending_sandbox_image_ref ELSE active_sandbox_image_ref END,
 		    active_policy_json = CASE WHEN pending_policy_json <> '' THEN pending_policy_json ELSE active_policy_json END,
-		    policy_snapshot_version = CASE WHEN pending_policy_json <> '' THEN 1 ELSE policy_snapshot_version END,
+		    policy_snapshot_version = CASE WHEN pending_policy_json <> '' THEN ? ELSE policy_snapshot_version END,
 		    pending_exec_mode = '',
 		    pending_sandbox_policy_json = '',
-		    pending_sandbox_image_ref = '',
 		    pending_policy_json = '',
 		    updated_at = ?
 		WHERE session_id = ?`,
-		formatTS(time.Now()), sessionID,
+		policy.PolicySnapshotVersion, formatTS(time.Now()), sessionID,
 	)
 	return err
 }
@@ -626,7 +615,7 @@ func (s *Store) RollbackModeSwitchPending(ctx context.Context, sessionID string)
 	defer s.mu.Unlock()
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE supervised_runs
-		SET pending_exec_mode = '', pending_sandbox_policy_json = '', pending_sandbox_image_ref = '', pending_policy_json = '', updated_at = ?
+		SET pending_exec_mode = '', pending_sandbox_policy_json = '', pending_policy_json = '', updated_at = ?
 		WHERE session_id = ?`,
 		formatTS(time.Now()), sessionID,
 	)
@@ -822,21 +811,20 @@ func (s *Store) AddScheduledJob(ctx context.Context, job ScheduledJob) (Schedule
 	job.UpdatedAt = formatTS(now)
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO scheduled_jobs (
-			id, name, schedule, cwd, prompt, exec_mode, sandbox_image, model, policy_json, enabled, next_run_at, last_run_at, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			id, name, schedule, cwd, prompt, exec_mode, model, policy_json, enabled, next_run_at, last_run_at, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
 			schedule = excluded.schedule,
 			cwd = excluded.cwd,
 			prompt = excluded.prompt,
 			exec_mode = excluded.exec_mode,
-			sandbox_image = excluded.sandbox_image,
 			model = excluded.model,
 			policy_json = excluded.policy_json,
 			enabled = excluded.enabled,
 			next_run_at = excluded.next_run_at,
 			updated_at = excluded.updated_at`,
-		job.ID, job.Name, job.Schedule, job.CWD, job.Prompt, job.ExecMode, job.SandboxImage,
+		job.ID, job.Name, job.Schedule, job.CWD, job.Prompt, job.ExecMode,
 		job.Model, job.PolicyJSON, boolToInt(job.Enabled), job.NextRunAt, job.LastRunAt, job.CreatedAt, job.UpdatedAt,
 	)
 	return job, err
@@ -847,7 +835,7 @@ func (s *Store) ListScheduledJobs(ctx context.Context) ([]ScheduledJob, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, name, schedule, cwd, prompt, exec_mode, sandbox_image, model, policy_json, enabled, next_run_at, last_run_at, created_at, updated_at
+		SELECT id, name, schedule, cwd, prompt, exec_mode, model, policy_json, enabled, next_run_at, last_run_at, created_at, updated_at
 		FROM scheduled_jobs ORDER BY created_at ASC`)
 	if err != nil {
 		return nil, err
@@ -857,7 +845,7 @@ func (s *Store) ListScheduledJobs(ctx context.Context) ([]ScheduledJob, error) {
 	for rows.Next() {
 		var j ScheduledJob
 		var en int
-		if err := rows.Scan(&j.ID, &j.Name, &j.Schedule, &j.CWD, &j.Prompt, &j.ExecMode, &j.SandboxImage, &j.Model, &j.PolicyJSON, &en, &j.NextRunAt, &j.LastRunAt, &j.CreatedAt, &j.UpdatedAt); err != nil {
+		if err := rows.Scan(&j.ID, &j.Name, &j.Schedule, &j.CWD, &j.Prompt, &j.ExecMode, &j.Model, &j.PolicyJSON, &en, &j.NextRunAt, &j.LastRunAt, &j.CreatedAt, &j.UpdatedAt); err != nil {
 			return nil, err
 		}
 		j.Enabled = en != 0
@@ -891,7 +879,7 @@ func (s *Store) AdvanceDueJobs(ctx context.Context, now time.Time, computeNext f
 
 	nowStr := formatTS(now)
 	rows, err := tx.QueryContext(ctx, `
-		SELECT id, name, schedule, cwd, prompt, exec_mode, sandbox_image, model, policy_json, next_run_at
+		SELECT id, name, schedule, cwd, prompt, exec_mode, model, policy_json, next_run_at
 		FROM scheduled_jobs
 		WHERE enabled != 0 AND next_run_at <= ?
 		ORDER BY next_run_at ASC`, nowStr)
@@ -899,12 +887,12 @@ func (s *Store) AdvanceDueJobs(ctx context.Context, now time.Time, computeNext f
 		return 0, err
 	}
 	type dueJob struct {
-		id, name, schedule, cwd, prompt, execMode, sandboxImage, model, policyJSON, nextRunAt string
+		id, name, schedule, cwd, prompt, execMode, model, policyJSON, nextRunAt string
 	}
 	var due []dueJob
 	for rows.Next() {
 		var d dueJob
-		if err := rows.Scan(&d.id, &d.name, &d.schedule, &d.cwd, &d.prompt, &d.execMode, &d.sandboxImage, &d.model, &d.policyJSON, &d.nextRunAt); err != nil {
+		if err := rows.Scan(&d.id, &d.name, &d.schedule, &d.cwd, &d.prompt, &d.execMode, &d.model, &d.policyJSON, &d.nextRunAt); err != nil {
 			_ = rows.Close()
 			return 0, err
 		}
@@ -923,9 +911,9 @@ func (s *Store) AdvanceDueJobs(ctx context.Context, now time.Time, computeNext f
 		eventID := fmt.Sprintf("job:%s:%s", j.id, j.nextRunAt)
 		res, err := tx.ExecContext(ctx, `
 			INSERT OR IGNORE INTO event_queue (
-				id, job_id, cwd, prompt, exec_mode, sandbox_image, model, policy_json, status, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			eventID, j.id, j.cwd, j.prompt, execMode, j.sandboxImage, j.model, j.policyJSON, QueueStatusQueued, nowStr, nowStr,
+				id, job_id, cwd, prompt, exec_mode, model, policy_json, status, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			eventID, j.id, j.cwd, j.prompt, execMode, j.model, j.policyJSON, QueueStatusQueued, nowStr, nowStr,
 		)
 		if err != nil {
 			return 0, err
@@ -961,9 +949,9 @@ func (s *Store) EnqueueEvent(ctx context.Context, ev QueueEvent) (bool, error) {
 	ev.UpdatedAt = now
 	res, err := s.db.ExecContext(ctx, `
 		INSERT OR IGNORE INTO event_queue (
-			id, job_id, cwd, prompt, exec_mode, sandbox_image, model, policy_json, status, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		ev.ID, ev.JobID, ev.CWD, ev.Prompt, ev.ExecMode, ev.SandboxImage, ev.Model, ev.PolicyJSON, QueueStatusQueued, ev.CreatedAt, ev.UpdatedAt,
+			id, job_id, cwd, prompt, exec_mode, model, policy_json, status, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		ev.ID, ev.JobID, ev.CWD, ev.Prompt, ev.ExecMode, ev.Model, ev.PolicyJSON, QueueStatusQueued, ev.CreatedAt, ev.UpdatedAt,
 	)
 	if err != nil {
 		return false, err
@@ -973,14 +961,14 @@ func (s *Store) EnqueueEvent(ctx context.Context, ev QueueEvent) (bool, error) {
 }
 
 const queueEventCols = `
-	id, job_id, cwd, prompt, exec_mode, sandbox_image, model, policy_json, status,
+	id, job_id, cwd, prompt, exec_mode, model, policy_json, status,
 	session_id, session_db, journal_dir, active_attempt_key, result_summary, error,
 	created_at, updated_at, settled_at`
 
 func scanQueueEvent(row interface{ Scan(...any) error }) (QueueEvent, error) {
 	var e QueueEvent
 	err := row.Scan(
-		&e.ID, &e.JobID, &e.CWD, &e.Prompt, &e.ExecMode, &e.SandboxImage, &e.Model, &e.PolicyJSON, &e.Status,
+		&e.ID, &e.JobID, &e.CWD, &e.Prompt, &e.ExecMode, &e.Model, &e.PolicyJSON, &e.Status,
 		&e.SessionID, &e.SessionDB, &e.JournalDir, &e.ActiveAttemptKey, &e.ResultSummary, &e.Error,
 		&e.CreatedAt, &e.UpdatedAt, &e.SettledAt,
 	)
@@ -1137,11 +1125,13 @@ func (s *Store) RecordEvent(ctx context.Context, component, kind, sessionID, mes
 			metaJSON = string(b)
 		}
 	}
-	_, _ = s.db.ExecContext(ctx, `
+	if _, err := s.db.ExecContext(ctx, `
 		INSERT INTO daemon_events (at, component, kind, session_id, message, error, meta_json)
 		VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		formatTS(time.Now()), component, kind, sessionID, message, errMsg, metaJSON,
-	)
+	); err != nil {
+		slog.Warn("daemon: record event", "component", component, "kind", kind, "session_id", sessionID, "error", err)
+	}
 }
 
 // ListDaemonEvents returns the newest tail daemon_events (oldest-to-newest order).

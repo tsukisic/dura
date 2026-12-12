@@ -61,7 +61,9 @@ func (f fakeReadOnlyMCPTool) Execute(context.Context, json.RawMessage, func(stri
 }
 
 func TestSendSubagentMultiTurnMemoryAndWaitAny(t *testing.T) {
-	ctx := context.Background()
+	t.Setenv("HOME", t.TempDir())
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
 	workDir := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "root.sqlite")
 	tracePath := filepath.Join(t.TempDir(), "trace.jsonl")
@@ -76,6 +78,7 @@ func TestSendSubagentMultiTurnMemoryAndWaitAny(t *testing.T) {
 	var rootStep atomic.Int32
 	var waitAnyResult string
 
+	var s *durablesession.Session
 	prov := providerFunc(func(ctx context.Context, req agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
 		id := agent.IdentityFromContext(ctx)
 		switch id.AgentID {
@@ -95,6 +98,37 @@ func TestSendSubagentMultiTurnMemoryAndWaitAny(t *testing.T) {
 			}
 			if userCount == 1 {
 				return stopTextReply("remembered SECRET-42"), nil
+			}
+			if err := s.Transaction(ctx, func(tx *durable.Tx) error {
+				view, err := readTurnViewTx(tx, SubagentRecord{ID: "alpha"})
+				if err != nil {
+					return err
+				}
+				for _, sub := range []durable.TurnSubmission{
+					{TurnKey: subagentTurnKey("alpha", 3), Kind: durable.SubmissionKindInput, GenerationID: view.GenerationID},
+					{TurnKey: "write", Kind: durable.SubmissionKindWrite, Status: durable.SubmissionCompleted},
+				} {
+					sub.ConversationID = "alpha"
+					if _, err := tx.PutSubmission(sub); err != nil {
+						return err
+					}
+				}
+				after, err := readTurnViewTx(tx, SubagentRecord{ID: "alpha"})
+				if err != nil || after.WaitTarget != view.WaitTarget {
+					t.Errorf("attached items changed the wait target: %+v, %v", after.WaitTarget, err)
+				}
+				if _, err := tx.SubmissionByKey("alpha", subagentTurnKey("alpha", 3)); !errors.Is(err, durable.ErrNotFound) {
+					t.Errorf("attached item exposed as keyed turn: %v", err)
+				}
+				return nil
+			}); err != nil {
+				return agent.Reply{}, err
+			}
+			snapshot, err := InspectTree(ctx, dbPath, "alpha")
+			if err != nil || len(snapshot) != 1 || !snapshot[0].Running ||
+				snapshot[0].ActiveTurn != 2 || snapshot[0].LastTurn != 1 ||
+				snapshot[0].LastStatus != "completed" || snapshot[0].LastSummary != "remembe\n[truncated]" {
+				t.Errorf("inspect while turn 2 runs: %+v, %v", snapshot, err)
 			}
 			if sawSecret {
 				sawTurn1InTurn2.Store(true)
@@ -137,14 +171,15 @@ func TestSendSubagentMultiTurnMemoryAndWaitAny(t *testing.T) {
 	})
 
 	mgr := NewTreeManager(TreeConfig{
-		Provider:   prov,
-		Model:      "m",
-		WorkDir:    workDir,
-		ParentMode: "host",
-		MaxDepth:   1,
-		Trace:      rec,
+		Provider:       prov,
+		Model:          "m",
+		WorkDir:        workDir,
+		ParentMode:     "host",
+		MaxDepth:       1,
+		MaxOutputBytes: 19,
+		Trace:          rec,
 	})
-	s, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
+	s, err = durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
 		Provider: prov,
 		Model:    "m",
 		Tools:    mgr.Tools(),
@@ -288,7 +323,7 @@ func TestMaxDepth1HardBlockAndReadOnlyParentDeniesHostChild(t *testing.T) {
 	}
 
 	// Also verify direct execSpawn depth enforcement when depth+1 > MaxDepth.
-	deepTool := mgr.spawnTool(callerScope{agentID: "ro-child", depth: 1, mode: "readonly", workDir: workDir})
+	deepTool := mgr.spawnTool(callerScope{agentID: "ro-child", depth: 1, mode: "readonly", workDir: workDir}, mgr.config().effectiveSchemaVersion())
 	if _, err := deepTool.ExecuteDurable(ctx, durabletool.ToolInvocation{
 		TaskID:    999,
 		Arguments: json.RawMessage(`{"id":"grand","prompt":"forbidden"}`),
@@ -536,7 +571,7 @@ func TestUnifiedWriteDirectoryLeasesAliasesAndFileJournalRecovery(t *testing.T) 
 	if err != nil {
 		t.Fatalf("parent AcquireWriteLease: %v", err)
 	}
-	spawnTool := mgr.spawnTool(callerScope{})
+	spawnTool := mgr.spawnTool(callerScope{}, mgr.config().effectiveSchemaVersion())
 	if _, err := spawnTool.ExecuteDurable(ctx, durabletool.ToolInvocation{
 		TaskID:    100,
 		Arguments: json.RawMessage(`{"id":"conflict1","prompt":"hi","mode":"host","work_dir":"dirA"}`),
@@ -715,7 +750,7 @@ func TestCancelAbortCloseResumeAndLockFreeInspect(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	spawnTool := mgr1.spawnTool(callerScope{})
+	spawnTool := mgr1.spawnTool(callerScope{}, mgr1.config().effectiveSchemaVersion())
 	if _, err := spawnTool.ExecuteDurable(ctx, durabletool.ToolInvocation{
 		TaskID:    201,
 		Arguments: json.RawMessage(`{"id":"c-cancel","prompt":"block forever","mode":"host","wait":false}`),
@@ -902,7 +937,7 @@ func TestCancelVsCompleteRaceConsistency(t *testing.T) {
 	}
 	defer s.Close()
 
-	spawnTool := mgr.spawnTool(callerScope{})
+	spawnTool := mgr.spawnTool(callerScope{}, mgr.config().effectiveSchemaVersion())
 	for i := 1; i <= 5; i++ {
 		id := fmt.Sprintf("race-%d", i)
 		if _, err := spawnTool.ExecuteDurable(ctx, durabletool.ToolInvocation{
@@ -926,4 +961,17 @@ func TestCancelVsCompleteRaceConsistency(t *testing.T) {
 			t.Fatalf("unexpected terminal status for %s: %+v", id, info[0])
 		}
 	}
+}
+
+func buildTestChildTools(t *testing.T, mgr *TreeManager, ctx context.Context, root *durablesession.Session, rec SubagentRecord, cfg TreeConfig) ([]agent.Tool, error) {
+	t.Helper()
+	tools, closeTools, err := mgr.buildChildToolsWithCloser(ctx, root, rec, cfg)
+	if closeTools != nil {
+		t.Cleanup(func() {
+			if err := closeTools(); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	return tools, err
 }

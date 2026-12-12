@@ -93,9 +93,9 @@ func (t *TaskContext) CommitToolResult(result any, write func(*Tx) error) error 
 			return err
 		}
 		if reason != "" {
-			return tx.settle(t.task.ID, Canceled, data, reason)
+			return tx.settle(t.task, Canceled, data, reason)
 		}
-		return tx.settle(t.task.ID, Completed, data, "")
+		return tx.settle(t.task, Completed, data, "")
 	})
 	if err == nil {
 		t.committed = true

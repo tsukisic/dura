@@ -39,7 +39,8 @@ func (t v3FakeMCPTool) Execute(_ context.Context, _ json.RawMessage, _ func(stri
 	return []agent.Block{{Type: "text", Text: "mcp:" + t.name}}, nil
 }
 
-func TestV3RolesWorkerInheritsWorkspaceWriteNetworkBackendAndToolCeiling(t *testing.T) {
+func TestV3RolesWorkerInheritsWorkspaceWriteNetworkAndToolCeiling(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	workDir := t.TempDir()
 	canonWork, err := filepath.EvalSymlinks(workDir)
 	if err != nil {
@@ -54,15 +55,15 @@ func TestV3RolesWorkerInheritsWorkspaceWriteNetworkBackendAndToolCeiling(t *test
 
 	var capturedPolicy codingtools.NormalizedSandboxPolicy
 	mgr := NewTreeManager(TreeConfig{
-		WorkDir:              canonWork,
-		StateDir:             journalDir,
-		ParentMode:           "workspace-write",
-		ParentSandboxMode:    "workspace-write",
-		ParentSandboxBackend: "docker",
-		ParentNetworkAccess:  true,
-		ParentSandboxImage:   "alpine:3.21",
-		ParentReadableRoots:  []string{canonExtra},
-		EnableV3Roles:        true,
+		WorkDir:             canonWork,
+		StateDir:            journalDir,
+		SessionDB:           filepath.Join(t.TempDir(), "session.sqlite"),
+		JournalDir:          journalDir,
+		ParentMode:          "workspace-write",
+		ParentSandboxMode:   "workspace-write",
+		ParentNetworkAccess: true,
+		ParentReadableRoots: []string{canonExtra},
+		EnableV3Roles:       true,
 		MCPTools: []agent.Tool{
 			v3FakeMCPTool{name: "ro_mcp", readOnly: true},
 			v3FakeMCPTool{name: "rw_mcp", readOnly: false},
@@ -74,7 +75,7 @@ func TestV3RolesWorkerInheritsWorkspaceWriteNetworkBackendAndToolCeiling(t *test
 	})
 
 	// 1. Spawn tool exposes v3 schema with explorer/worker.
-	spawn := mgr.spawnTool(callerScope{})
+	spawn := mgr.spawnTool(callerScope{}, mgr.config().effectiveSchemaVersion())
 	if ver := spawn.(durablesession.ToolVersion).DurableToolVersion(); ver != "3/tree/spawn_subagent" {
 		t.Fatalf("v3 version = %q, want 3/tree/spawn_subagent", ver)
 	}
@@ -111,7 +112,7 @@ func TestV3RolesWorkerInheritsWorkspaceWriteNetworkBackendAndToolCeiling(t *test
 		}
 	}
 
-	// 3. worker under workspace-write inherits networkAccess=true, docker image, readableRoots, and OptionalDenyWrite.
+	// 3. worker under workspace-write inherits networkAccess=true, readableRoots, and OptionalDenyWrite.
 	workerTools, workerCloser, err := mgr.buildChildToolsWithCloser(t.Context(), nil, SubagentRecord{
 		ID:      "wrk-1",
 		Depth:   1,
@@ -126,9 +127,6 @@ func TestV3RolesWorkerInheritsWorkspaceWriteNetworkBackendAndToolCeiling(t *test
 	}
 	if !capturedPolicy.AllowNetwork {
 		t.Fatalf("worker did not inherit ParentNetworkAccess=true")
-	}
-	if capturedPolicy.DockerImageRef != "alpine:3.21" {
-		t.Fatalf("worker DockerImageRef = %q, want alpine:3.21", capturedPolicy.DockerImageRef)
 	}
 	if !slices.Contains(capturedPolicy.ReadableRoots, canonExtra) {
 		t.Fatalf("worker did not inherit ReadableRoots %q: %v", canonExtra, capturedPolicy.ReadableRoots)
@@ -148,13 +146,12 @@ func TestV3RolesWorkerInheritsWorkspaceWriteNetworkBackendAndToolCeiling(t *test
 
 	// 4. Parent tool filter ceiling: if parent excluded bash, worker must NOT regain bash!
 	mgr.UpdateRuntimePolicy(TreeRuntimePolicy{
-		ParentMode:           "workspace-write",
-		ParentSandboxMode:    "workspace-write",
-		ParentSandboxBackend: "os",
-		ParentNetworkAccess:  true,
-		ParentAllowedTools:   []string{"read", "write", "edit", "grep"},
-		EnableV3Roles:        true,
-		SchemaVersion:        3,
+		ParentMode:          "workspace-write",
+		ParentSandboxMode:   "workspace-write",
+		ParentNetworkAccess: true,
+		ParentAllowedTools:  []string{"read", "write", "edit", "grep"},
+		EnableV3Roles:       true,
+		SchemaVersion:       3,
 	})
 	filteredTools, filteredCloser, err := mgr.buildChildToolsWithCloser(t.Context(), nil, SubagentRecord{
 		ID:      "wrk-nobash",
@@ -194,7 +191,7 @@ func TestV3RolesWorkerInheritsWorkspaceWriteNetworkBackendAndToolCeiling(t *test
 		EnableV3Roles:      true,
 		SchemaVersion:      3,
 	})
-	dfaExplorerTools, err := mgr.buildChildTools(t.Context(), nil, SubagentRecord{
+	dfaExplorerTools, err := buildTestChildTools(t, mgr, t.Context(), nil, SubagentRecord{
 		ID:      "exp-dfa",
 		Depth:   1,
 		Mode:    "explorer",
@@ -212,7 +209,7 @@ func TestV3RolesWorkerInheritsWorkspaceWriteNetworkBackendAndToolCeiling(t *test
 			t.Fatalf("danger-full-access explorer missing %q: %v", want, dfaExpNames)
 		}
 	}
-	hostChildTools, err := mgr.buildChildTools(t.Context(), nil, SubagentRecord{
+	hostChildTools, err := buildTestChildTools(t, mgr, t.Context(), nil, SubagentRecord{
 		ID:      "host-nobash",
 		Depth:   1,
 		Mode:    "host",
@@ -423,14 +420,22 @@ func TestChildSubagentsApplyDeferredMCPProxy(t *testing.T) {
 		})
 	}
 
+	prov := providerFunc(func(context.Context, agent.Request, func(agent.Block) error) (agent.Reply, error) {
+		return stopTextReply("done"), nil
+	})
+	parentTools := mcpclient.ApplyDeferredProxy(largeMCP, false, mcpclient.DeferredOptions{})
+	parentSystem := mcpclient.WithDeferredCatalog("Keep this instruction.", parentTools)
 	mgr := NewTreeManager(TreeConfig{
-		WorkDir:              canonWork,
-		StateDir:             t.TempDir(),
-		ParentMode:           "workspace-write",
-		ParentSandboxMode:    "workspace-write",
-		ParentSandboxBackend: "os",
-		EnableV3Roles:        true,
-		MCPTools:             largeMCP,
+		Provider:          prov,
+		Model:             "test-model",
+		System:            parentSystem,
+		WorkDir:           canonWork,
+		StateDir:          t.TempDir(),
+		SessionDB:         filepath.Join(t.TempDir(), "session.sqlite"),
+		ParentMode:        "workspace-write",
+		ParentSandboxMode: "workspace-write",
+		EnableV3Roles:     true,
+		MCPTools:          largeMCP,
 		SandboxRunnerFactory: func(codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
 			return &fakeChildSandboxRunner{}, nil
 		},
@@ -438,18 +443,32 @@ func TestChildSubagentsApplyDeferredMCPProxy(t *testing.T) {
 	cfg := mgr.config()
 
 	// 1. explorer receives read-only deferred proxy exposing ONLY the 2 read-only tools.
-	expTools, expCloser, err := mgr.buildChildToolsWithCloser(t.Context(), nil, SubagentRecord{
-		ID:      "exp-defer",
-		Depth:   1,
-		Mode:    "explorer",
-		WorkDir: canonWork,
-	}, cfg)
+	root, err := durablesession.OpenWithOptions(t.Context(), cfg.SessionDB, sdk.Config{
+		Provider: prov, Model: "test-model", CWD: canonWork,
+	}, mgr.SessionOptions())
 	if err != nil {
-		t.Fatalf("buildChildTools explorer: %v", err)
+		t.Fatal(err)
 	}
-	if expCloser != nil {
-		defer expCloser()
+	defer root.Close()
+	explorer := SubagentRecord{ID: "exp-defer", Depth: 1, Mode: "explorer", WorkDir: canonWork}
+	if err := root.Transaction(t.Context(), func(tx *durable.Tx) error {
+		return writeTreeStateTx(tx, SubagentTreeState{Agents: map[string]SubagentRecord{explorer.ID: explorer}})
+	}); err != nil {
+		t.Fatal(err)
 	}
+	child, err := mgr.resolveChild(t.Context(), root, explorer.ID)
+	if err != nil {
+		t.Fatalf("resolveChild explorer: %v", err)
+	}
+	if child.Close != nil {
+		defer child.Close()
+	}
+	childPrompt := child.Config.System
+	if strings.Contains(childPrompt, "op_05") || !strings.Contains(childPrompt, "op_01, op_02") ||
+		!strings.Contains(childPrompt, "Keep this instruction.") || strings.Count(childPrompt, "<deferred_mcp_tools>") != 1 {
+		t.Fatalf("explorer inherited the wrong deferred catalog:\n%s", childPrompt)
+	}
+	expTools := child.Config.Tools
 	var expCall agent.Tool
 	for _, tl := range expTools {
 		if tl.Spec().Name == "mega__op_01" {

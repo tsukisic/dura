@@ -2,34 +2,61 @@ package durablesession
 
 import (
 	"context"
-	"fmt"
-	"slices"
+	"errors"
 
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/transcript"
 )
 
-func (s *Session) startBackgroundScheduler(ctx context.Context) error {
-	// Restart existing background work (compaction, subagent drivers, etc.)
-	// even when automatic compaction is disabled.
-	if s.autoCompaction.BackgroundThresholdTokens == 0 {
-		graph, err := s.rt.TaskGraph(ctx)
-		if err != nil {
+// WaitForBackgroundIdle lets a detached session continue recovery until its
+// background work settles or parks without a timer.
+func (s *Session) WaitForBackgroundIdle(ctx context.Context) error {
+	bg := s.ensureBackgroundScheduler()
+	if bg == nil {
+		return durable.ErrClosed
+	}
+	for {
+		changed, err := s.rt.BackgroundProgress(ctx)
+		if err != nil || changed == nil {
 			return err
 		}
-		found := false
-		for _, node := range graph.Tasks {
-			if node.Background {
-				found = true
-				break
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-bg.done:
+			if bg.err != nil {
+				return bg.err
 			}
-		}
-		if !found {
-			return nil
+			return errors.New("background scheduler exited unexpectedly")
+		case <-changed:
 		}
 	}
-	s.ensureBackgroundScheduler()
+}
+
+// HasBackgroundWork reports whether any background tasks remain live in SQLite.
+func (s *Session) HasBackgroundWork(ctx context.Context) (bool, error) {
+	var has bool
+	err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
+		var err error
+		has, err = tx.HasBackgroundWork(generationKind)
+		return err
+	})
+	return has, err
+}
+
+func (s *Session) startBackgroundScheduler(ctx context.Context) error {
+	var start bool
+	if err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
+		var err error
+		start, err = tx.HasBackgroundWork(generationKind)
+		return err
+	}); err != nil {
+		return err
+	}
+	if start || s.autoCompaction.BackgroundThresholdTokens > 0 {
+		s.ensureBackgroundScheduler()
+	}
 	return nil
 }
 
@@ -38,32 +65,13 @@ type backgroundRunner struct {
 	err  error
 }
 
-// ensureBackgroundScheduler idempotently starts the single background scheduler
-// for this Session. Runtime.Close stops it and drains active background workers.
-// Multiple waiters (foreground wait loops and Close) can observe done/err safely.
+// ensureBackgroundScheduler shares one runner and its exit status across conversations.
 func (s *Session) ensureBackgroundScheduler() *backgroundRunner {
+	s = s.Root()
 	s.mu.Lock()
-	if s.closed {
-		bg := s.bg
-		s.mu.Unlock()
-		return bg
-	}
-	if s.bg != nil {
-		select {
-		case <-s.bg.done:
-			// If the previous background loop exited with an error, expose it to
-			// waiters rather than spinning in a tight restart loop; if it exited
-			// cleanly while the session is still open, allow a fresh restart.
-			if s.bg.err != nil {
-				bg := s.bg
-				s.mu.Unlock()
-				return bg
-			}
-		default:
-			bg := s.bg
-			s.mu.Unlock()
-			return bg
-		}
+	defer s.mu.Unlock()
+	if s.closed || s.bg != nil {
+		return s.bg
 	}
 	runner := s.runBackground
 	if runner == nil {
@@ -71,9 +79,8 @@ func (s *Session) ensureBackgroundScheduler() *backgroundRunner {
 	}
 	bg := &backgroundRunner{done: make(chan struct{})}
 	s.bg = bg
-	s.mu.Unlock()
 	go func() {
-		bg.err = runner(context.Background())
+		bg.err = runner(s.lifeCtx)
 		close(bg.done)
 	}()
 	return bg
@@ -82,13 +89,14 @@ func (s *Session) ensureBackgroundScheduler() *backgroundRunner {
 func (s *Session) startBackgroundCompaction(ctx context.Context, task *durable.TaskContext, request requestState) error {
 	ctx = transcript.WithCompactionReason(ctx, "threshold")
 	err := task.Commit(ctx, func(tx *durable.Tx) error {
-		state, err := readState(tx)
+		state, err := s.readStateTx(tx)
 		if err != nil {
 			return err
 		}
 		input := newCompactionInput(ctx, request, state.head(), s.autoCompaction.Retain())
 		submission := input.submission(request.ID + ":background-compaction")
 		submission.Background = true
+		submission.ConversationID = s.conversationID()
 		if _, err := tx.Submit(submission); err != nil {
 			return err
 		}
@@ -101,152 +109,69 @@ func (s *Session) startBackgroundCompaction(ctx context.Context, task *durable.T
 	return err
 }
 
-type compactionWrite struct {
-	TaskID durable.TaskID   `json:"taskId"`
-	Tail   string           `json:"tail"`
-	Reason string           `json:"reason"`
-	Entry  transcript.Entry `json:"entry"`
-}
-
-type compactionPlacement struct {
-	write    compactionWrite
-	messages []agent.Message
-}
-
-func (p compactionPlacement) event() agent.Event {
-	entry := p.write.Entry
-	event := agent.Event{Type: agent.EventCompactionEnd, Reason: p.write.Reason, Background: true, Usage: entry.Usage}
-	if p.messages == nil {
-		event.Error = "compaction selection is stale"
-		return event
-	}
-	event.EntryID, event.StopReason, event.Message = entry.ID, entry.StopReason, &p.messages[0]
-	event.EstimatedTokensAfter = agent.EstimateInputTokens(agent.Request{Messages: p.messages})
-	return event
-}
-
 func (s *Session) settleBackgroundCompaction(
 	ctx context.Context, task *durable.TaskContext, input compactionInput, entry *transcript.Entry, reason error, usage agent.Usage,
 ) error {
 	s.transcriptMu.Lock()
-	var placements []compactionPlacement
+	var res inboxResult
 	s.mu.Lock()
 	idle := s.active == nil && !s.closed
 	s.mu.Unlock()
 	id := task.Task().ID
 	err := task.Commit(ctx, func(tx *durable.Tx) error {
-		if err := recordCompactionUsage(tx, input.Model, usage); err != nil {
-			return err
-		}
 		if entry == nil {
+			if err := s.recordCompactionUsage(tx, input.Model, usage); err != nil {
+				return err
+			}
 			return completeCompaction(tx, compactionResult{}, reason)
 		}
-		state, err := readState(tx)
+		state, err := s.readStateTx(tx)
 		if err != nil {
 			return err
 		}
-		state.CompactionWrites = append(state.CompactionWrites, compactionWrite{
-			TaskID: id, Tail: input.Tail, Reason: input.Reason, Entry: *entry,
+		subID, added, err := enqueueWrite(tx, s.conversationID(), &state, id, compactionWrite{
+			Tail: input.Tail, Reason: input.Reason, Entry: *entry,
 		})
-		if idle && state.Active == 0 {
-			placements, err = s.placeCompactionWrites(ctx, tx, &state, nil)
-		} else {
-			err = tx.PutDocument(stateDocument, state)
-		}
 		if err != nil {
 			return err
 		}
-		return tx.Complete(compactionResult{SubmissionID: id})
+		if added {
+			if err := s.recordCompactionUsage(tx, input.Model, usage); err != nil {
+				return err
+			}
+			if state.Active == 0 && (s.isChild() || idle) {
+				res, err = placeInbox(ctx, tx, s.conversationID(), &state, inboxOptions{Boundary: boundaryBackgroundWrite})
+				if err != nil {
+					return err
+				}
+			}
+		}
+		if len(res.Placements) > 0 {
+			placements := res.Placements
+			tx.AfterCommit(func() {
+				if target := s.loadedConversation(s.conversationID()); target != nil {
+					target.cacheCompactionPlacements(placements)
+				}
+			})
+		}
+		return tx.Complete(compactionResult{SubmissionID: subID})
 	})
-	if err == nil {
-		s.cacheCompactionPlacements(placements)
-	}
 	s.transcriptMu.Unlock()
 	if err == nil {
-		for _, placement := range placements {
-			s.emit(placement.event())
-		}
+		s.emitCompactionPlacements(res.Placements)
 	}
 	return err
 }
 
-// Called with exclusive transcript access, either from a generation boundary
-// or while transcriptMu prevents a new operation from starting.
-func (s *Session) placeCompactionWrites(ctx context.Context, tx *durable.Tx, state *persistedState, prior *transcript.Entry) ([]compactionPlacement, error) {
-	if len(state.CompactionWrites) == 0 {
-		return nil, nil
-	}
-	s.mu.Lock()
-	entries := slices.Clone(s.entries)
-	s.mu.Unlock()
-	if prior != nil {
-		entries = append(entries, *prior)
-	}
-	tree, err := transcript.NewTree(ctx, entries)
-	if err != nil {
-		return nil, err
-	}
-	if tree.Head() != state.head() {
-		return nil, transcript.ErrStoreConflict
-	}
-	var placements []compactionPlacement
-	for _, write := range state.CompactionWrites {
-		placement := compactionPlacement{write: write}
-		if tree.CanPlaceCompaction(write.Tail, write.Entry.Compaction.FirstKeptID) {
-			entry := &placement.write.Entry
-			entry.ParentID = state.head()
-			if err := tree.ValidateAppend(*entry); err != nil {
-				return nil, err
-			}
-			if err := appendEntry(tx, state, entry); err != nil {
-				return nil, err
-			}
-			tree.AppendValidated(*entry)
-			placement.messages = tree.Messages()
+// Background work can outlive the projection that started it.
+func (s *Session) emitCompactionEvent(event agent.Event) {
+	if event.Background {
+		if target := s.loadedConversation(s.conversationID()); target != nil {
+			target.emit(event)
 		}
-		placements = append(placements, placement)
+		return
 	}
-	state.CompactionWrites = nil
-	if err := tx.PutDocument(stateDocument, *state); err != nil {
-		return nil, err
-	}
-	return placements, nil
-}
-
-func (s *Session) cacheCompactionPlacements(placements []compactionPlacement) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, placement := range placements {
-		if placement.messages != nil {
-			s.entries = append(s.entries, placement.write.Entry)
-			s.messages = placement.messages
-		}
-	}
-}
-
-func (s *Session) publishCompactionPlacements(placements []compactionPlacement) {
-	s.cacheCompactionPlacements(placements)
-	for _, placement := range placements {
-		s.emit(placement.event())
-	}
-}
-
-func (s *Session) flushIdleCompactionWrites(ctx context.Context) ([]compactionPlacement, error) {
-	var placements []compactionPlacement
-	err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
-		state, err := readState(tx)
-		if err != nil || state.Active != 0 {
-			return err
-		}
-		placements, err = s.placeCompactionWrites(ctx, tx, &state, nil)
-		return err
-	})
-	if err == nil {
-		s.cacheCompactionPlacements(placements)
-	} else {
-		return nil, fmt.Errorf("place queued compaction: %w", err)
-	}
-	return placements, nil
+	s.emit(event)
 }
 
 func (s *Session) acquireBackgroundProvider() (agent.Provider, func()) {

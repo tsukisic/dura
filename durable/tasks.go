@@ -542,7 +542,7 @@ func (tx *Tx) applyTransition() error {
 	}
 	next := tx.next
 	if next.status.Terminal() {
-		return tx.settle(id, next.status, next.value, next.reason)
+		return tx.settle(tx.task.task, next.status, next.value, next.reason)
 	}
 	var parked []byte
 	if next.status == Sleeping || next.status == Waiting {
@@ -567,7 +567,8 @@ func (tx *Tx) hasLiveChildren(id TaskID) (bool, error) {
 	return live, err
 }
 
-func (tx *Tx) settle(id TaskID, outcome TaskStatus, result []byte, reason string) error {
+func (tx *Tx) settle(task Task, outcome TaskStatus, result []byte, reason string) error {
+	id := task.ID
 	if outcome != Completed {
 		if err := tx.cancelTree(id, reason, true); err != nil {
 			return err
@@ -592,8 +593,17 @@ func (tx *Tx) settle(id TaskID, outcome TaskStatus, result []byte, reason string
 	if err != nil {
 		return err
 	}
-	if status.Terminal() {
-		return tx.retireTaskDocuments(id)
+	if !status.Terminal() {
+		return nil
 	}
-	return nil
+	if def, ok := tx.runtime.definition(task.Kind, task.Version); ok && def.OnTerminal != nil {
+		terminal, err := tx.GetTask(id)
+		if err != nil {
+			return err
+		}
+		if err := def.OnTerminal(tx, terminal); err != nil {
+			return err
+		}
+	}
+	return tx.retireTaskDocuments(id)
 }

@@ -270,7 +270,6 @@ func TestE2E1_SIGKILLReplayContainedAutoResume(t *testing.T) {
 	ctx := context.Background()
 	root := shortTempDir(t)
 	dataDir := filepath.Join(root, "data")
-	memDir := filepath.Join(root, "mem")
 	workDir := filepath.Join(root, "work")
 	if err := os.MkdirAll(workDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -333,7 +332,7 @@ func TestE2E1_SIGKILLReplayContainedAutoResume(t *testing.T) {
 	}
 
 	// Pre-register the crashed session in daemon.db so durad takes it over on startup.
-	preStore, err := daemon.OpenStore(filepath.Join(dataDir, daemon.DaemonDBFilename))
+	preStore, err := daemon.OpenStore(ctx, filepath.Join(dataDir, daemon.DaemonDBFilename))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -356,13 +355,11 @@ func TestE2E1_SIGKILLReplayContainedAutoResume(t *testing.T) {
 	}
 
 	d, err := daemon.Start(ctx, daemon.Config{
-		DataDir:            dataDir,
-		MemoryDir:          memDir,
-		HomeDir:            filepath.Join(root, "home"),
-		DefaultCWD:         workDir,
-		SessionFactory:     factory,
-		DisableMemoryLoops: true,
-		TickInterval:       25 * time.Millisecond,
+		DataDir:        dataDir,
+		HomeDir:        filepath.Join(root, "home"),
+		DefaultCWD:     workDir,
+		SessionFactory: factory,
+		TickInterval:   25 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("daemon.Start: %v", err)
@@ -400,10 +397,10 @@ func TestE2E1_SIGKILLReplayContainedAutoResume(t *testing.T) {
 // (ActiveTurn=1, LastTurn=0, child DB not yet created) -> NOT misclassified as corrupted,
 // recovers cleanly to completion.
 func TestE2E1_SIGKILLWindow1FirstSubagentDispatch(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	ctx := context.Background()
 	root := shortTempDir(t)
 	dataDir := filepath.Join(root, "data")
-	memDir := filepath.Join(root, "mem")
 	workDir := filepath.Join(root, "work")
 	if err := os.MkdirAll(workDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -442,7 +439,7 @@ func TestE2E1_SIGKILLWindow1FirstSubagentDispatch(t *testing.T) {
 	}
 
 	// 2. Pre-register root run in daemon.db and start durad.
-	preStore, err := daemon.OpenStore(filepath.Join(dataDir, daemon.DaemonDBFilename))
+	preStore, err := daemon.OpenStore(ctx, filepath.Join(dataDir, daemon.DaemonDBFilename))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -471,13 +468,11 @@ func TestE2E1_SIGKILLWindow1FirstSubagentDispatch(t *testing.T) {
 	factory := &subagentOnlySessionFactory{prov: prov}
 
 	d, err := daemon.Start(ctx, daemon.Config{
-		DataDir:            dataDir,
-		MemoryDir:          memDir,
-		HomeDir:            filepath.Join(root, "home"),
-		DefaultCWD:         workDir,
-		SessionFactory:     factory,
-		DisableMemoryLoops: true,
-		TickInterval:       25 * time.Millisecond,
+		DataDir:        dataDir,
+		HomeDir:        filepath.Join(root, "home"),
+		DefaultCWD:     workDir,
+		SessionFactory: factory,
+		TickInterval:   25 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("daemon.Start: %v", err)
@@ -581,14 +576,14 @@ func (f *subagentOnlySessionFactory) BuildToolCandidate(ctx context.Context, nam
 	if len(childConvIDs) == 0 {
 		return cand, nil, nil
 	}
-	state, _, err := orchestrate.DecodeTreeStateFromDocuments(raw.Documents)
+	records, err := orchestrate.DecodeSubagentRecords(raw.Documents)
 	if err != nil {
 		_ = closeAll()
 		return daemon.ToolCandidate{}, nil, err
 	}
 	cand.ChildTools = make(map[string][]agent.Tool, len(childConvIDs))
 	for _, cid := range childConvIDs {
-		rec, ok := state.Agents[cid]
+		rec, ok := records[cid]
 		if !ok {
 			continue
 		}
@@ -645,7 +640,6 @@ func (s *thinManagedSession) JournalDir() string          { return s.journalDir 
 func (s *thinManagedSession) Model() string               { return s.ds.Model() }
 func (s *thinManagedSession) ExecMode() string            { return s.mode }
 func (s *thinManagedSession) SandboxPolicyJSON() string   { return "" }
-func (s *thinManagedSession) SandboxImageRef() string     { return "" }
 func (s *thinManagedSession) Messages() []agent.Message   { return s.ds.Messages() }
 func (s *thinManagedSession) Entries() []transcript.Entry { return s.ds.Entries() }
 func (s *thinManagedSession) Head() string                { return s.ds.Head() }
@@ -697,6 +691,12 @@ func (s *thinManagedSession) RetryFailedTurn(ctx context.Context, base, next str
 	return s.ds.RetryFailedTurn(ctx, base, next)
 }
 func (s *thinManagedSession) Resume(ctx context.Context) error { return s.ds.Resume(ctx) }
+func (s *thinManagedSession) WaitForBackgroundIdle(ctx context.Context) error {
+	return s.ds.WaitForBackgroundIdle(ctx)
+}
+func (s *thinManagedSession) HasBackgroundWork(ctx context.Context) (bool, error) {
+	return s.ds.HasBackgroundWork(ctx)
+}
 func (s *thinManagedSession) Tasks(ctx context.Context) (sdk.TaskList, error) {
 	return s.ds.Tasks(ctx)
 }

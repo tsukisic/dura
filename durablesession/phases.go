@@ -55,33 +55,14 @@ func (request requestState) modelRequest(messages []agent.Message, entryIDs []st
 
 func injectPromptContext(messages []agent.Message, entryIDs []string, promptContext, anchorEntryID string) []agent.Message {
 	promptContext = strings.TrimSpace(promptContext)
-	if promptContext == "" || len(messages) == 0 {
+	if promptContext == "" || anchorEntryID == "" || len(entryIDs) != len(messages) {
 		return messages
 	}
 	targetIdx := -1
-	if anchorEntryID != "" {
-		if len(entryIDs) == len(messages) {
-			for i := len(entryIDs) - 1; i >= 0; i-- {
-				if entryIDs[i] == anchorEntryID && messages[i].Role == "user" {
-					targetIdx = i
-					break
-				}
-			}
-		}
-		// An explicit anchor that was compacted away or no longer exists in the
-		// active context must omit injection rather than attaching to an earlier
-		// user message or a compaction summary (which also uses Role == "user").
-		if targetIdx < 0 {
-			return messages
-		}
-	} else {
-		// Legacy checkpoints without an anchor entry ID fall back to the last
-		// user message in context.
-		for i := len(messages) - 1; i >= 0; i-- {
-			if messages[i].Role == "user" {
-				targetIdx = i
-				break
-			}
+	for i := len(entryIDs) - 1; i >= 0; i-- {
+		if entryIDs[i] == anchorEntryID && messages[i].Role == "user" {
+			targetIdx = i
+			break
 		}
 	}
 	if targetIdx < 0 {
@@ -101,13 +82,15 @@ func injectPromptContext(messages []agent.Message, entryIDs []string, promptCont
 func (s *Session) buildModelRequest(ctx context.Context, request requestState) agent.Request {
 	snap := s.TranscriptStateSnapshot()
 	var entryIDs []string
-	if strings.TrimSpace(request.PromptContext) != "" && len(snap.Entries) > 0 {
+	if request.PromptContextEntryID != "" && strings.TrimSpace(request.PromptContext) != "" && len(snap.Entries) > 0 {
 		if tree, err := transcript.NewTree(ctx, snap.Entries); err == nil {
 			items := tree.Context()
 			if len(items) == len(snap.Messages) {
 				entryIDs = make([]string, len(items))
 				for i, item := range items {
-					entryIDs[i] = item.EntryID
+					if !item.Summary {
+						entryIDs[i] = item.EntryID
+					}
 				}
 			}
 		}
@@ -120,6 +103,7 @@ type turnState struct {
 	AssistantIndex int                     `json:"assistantId"`
 	StopReason     string                  `json:"stopReason"`
 	Usage          agent.Usage             `json:"usage"`
+	CostUSD        *float64                `json:"costUsd,omitempty"`
 	Calls          []agent.ModelToolCall   `json:"calls,omitempty"`
 	ToolMode       agent.ToolExecutionMode `json:"toolMode,omitempty"`
 	ToolTasks      []durable.TaskID        `json:"toolTasks,omitempty"`
@@ -150,9 +134,9 @@ func (s *Session) prepare(ctx context.Context, task *durable.TaskContext) error 
 		request.System = appendPromptSection(*start.SystemPrompt, sessionCtx)
 	}
 
-	var routedEntryIDs []string
+	var routedSubmissionIDs []int64
 	if hooks := s.currentHooks(); hooks != nil {
-		sid, prompts, err := s.unroutedUserPrompts(ctx)
+		sid, prompts, err := s.unroutedUserPrompts(ctx, snapshot.ID)
 		if err != nil {
 			s.releasePin()
 			return err
@@ -177,7 +161,7 @@ func (s *Session) prepare(ctx context.Context, task *durable.TaskContext) error 
 				if text != "" {
 					contexts = append(contexts, text)
 				}
-				routedEntryIDs = append(routedEntryIDs, item.EntryID)
+				routedSubmissionIDs = append(routedSubmissionIDs, item.SubmissionID)
 			}
 			request.PromptContext = strings.Join(contexts, "\n\n")
 			if request.PromptContext != "" {
@@ -194,22 +178,19 @@ func (s *Session) prepare(ctx context.Context, task *durable.TaskContext) error 
 		}
 	}
 
-	var aborted bool
 	err = task.Commit(ctx, func(tx *durable.Tx) error {
 		state, err := s.readStateTx(tx)
 		if err != nil {
 			return err
 		}
 		if state.Aborted {
-			aborted = true
 			return s.finishTask(tx, &state, context.Canceled.Error())
 		}
-		if len(routedEntryIDs) > 0 {
-			if state.RoutedUserEntries == nil {
-				state.RoutedUserEntries = make(map[string]bool)
-			}
-			for _, id := range routedEntryIDs {
-				state.RoutedUserEntries[id] = true
+		if len(routedSubmissionIDs) > 0 {
+			for _, id := range routedSubmissionIDs {
+				if err := tx.MarkSubmissionRouted(snapshot.ID, id); err != nil {
+					return err
+				}
 			}
 			state.ActivePromptContext = request.PromptContext
 			state.PromptContextEntryID = request.PromptContextEntryID
@@ -227,9 +208,6 @@ func (s *Session) prepare(ctx context.Context, task *durable.TaskContext) error 
 	if err != nil {
 		s.releasePin()
 		return err
-	}
-	if aborted {
-		s.notifyTurnEnd(task.Task().ID, "canceled", context.Canceled.Error())
 	}
 	return nil
 }
@@ -288,7 +266,7 @@ func (s *Session) generate(ctx context.Context, task *durable.TaskContext) error
 		if err := tx.RecordIntent(phaseModel, request); err != nil {
 			return err
 		}
-		return s.startAssistantProgressTx(tx, request.ID)
+		return s.startAssistantProgressTx(tx, request)
 	}); err != nil {
 		return err
 	}
@@ -312,6 +290,7 @@ func (s *Session) generate(ctx context.Context, task *durable.TaskContext) error
 			if current.Status != durable.Running || current.Phase != phaseModel || current.CancelRequested {
 				return nil
 			}
+			s.clearAssistantProgress(tx, request.ID)
 			return tx.UpdateRunningCheckpoint(task.Task().ID, phaseModel, cleared)
 		})
 		if err != nil && !errors.Is(err, durable.ErrClosed) && !errors.Is(err, context.Canceled) {
@@ -330,7 +309,7 @@ func (s *Session) generate(ctx context.Context, task *durable.TaskContext) error
 			return err
 		}
 		emitted = true
-		if err := s.appendAssistantProgress(ctx, task, request.ID, block); err != nil {
+		if err := s.appendAssistantProgress(ctx, request.ID, block); err != nil {
 			return err
 		}
 		s.emit(agent.Event{Type: agent.EventMessageDelta, Block: &block})
@@ -360,12 +339,6 @@ func (s *Session) generate(ctx context.Context, task *durable.TaskContext) error
 			event.Error = streamErr.Error()
 		}
 		defer s.emit(event)
-	}
-	if streamErr == nil && reply.StopReason == "deferred" {
-		if err := task.Commit(ctx, s.clearAssistantProgress); err != nil {
-			return err
-		}
-		return s.acceptDeferred(ctx, task, request, provider, reply.Deferred)
 	}
 	return s.completeModel(ctx, task, request, reply, streamErr)
 }
@@ -419,9 +392,6 @@ func (s *Session) completeModel(ctx context.Context, task *durable.TaskContext, 
 		}
 	}
 	if s.controls.AutoCompaction() && agent.IsContextOverflow(err) && !request.OverflowRetried {
-		if err := task.Commit(ctx, s.clearAssistantProgress); err != nil {
-			return err
-		}
 		if err := s.startModelCompaction(ctx, task, request, "overflow", 1, err); err != nil {
 			return err
 		}
@@ -446,6 +416,10 @@ func (s *Session) completeModel(ctx context.Context, task *durable.TaskContext, 
 	entry.StopReason, entry.Usage = reply.StopReason, &reply.Usage
 	entry.ModelUsage = []agent.ModelUsage{reply.AccountedUsage(request.Model)}
 	turn := turnState{Request: request, StopReason: reply.StopReason, Usage: reply.Usage, Calls: calls}
+	if reply.CostUSD != nil {
+		cost := *reply.CostUSD
+		turn.CostUSD = &cost
+	}
 	if len(calls) > 0 {
 		turn.ToolMode = agent.ToolExecutionSequential
 		if request.ToolExecution != "" {
@@ -461,9 +435,7 @@ func (s *Session) completeModel(ctx context.Context, task *durable.TaskContext, 
 			return err
 		}
 		turn.AssistantIndex = state.Count
-		if err := s.startToolRoundProgress(tx, turn); err != nil {
-			return err
-		}
+		s.clearAssistantProgress(tx, request.ID)
 		if len(calls) > 0 {
 			// Every call runs as its own durable tool task.
 			return waitToolTasks(tx, &turn)
@@ -491,26 +463,18 @@ func (s *Session) failModelWith(ctx context.Context, task *durable.TaskContext, 
 	if !ended {
 		s.emit(agent.Event{Type: agent.EventTurnEnd, Error: reason.Error()})
 	}
-	status := "failed"
-	err := task.Commit(ctx, func(tx *durable.Tx) error {
+	return task.Commit(ctx, func(tx *durable.Tx) error {
 		state, err := s.readStateTx(tx)
 		if err != nil {
 			return err
 		}
-		if state.Aborted && reason.Error() == context.Canceled.Error() {
-			status = "canceled"
-		}
 		if failure.Code != "" {
-			if err := s.setRunFailureTx(tx, failure); err != nil {
+			if err := setRunFailureTx(tx, s.conversationID(), failure); err != nil {
 				return err
 			}
 		}
 		return s.finishTask(tx, &state, reason.Error())
 	})
-	if err == nil {
-		s.notifyTurnEnd(task.Task().ID, status, reason.Error())
-	}
-	return err
 }
 
 func (s *Session) setModelAttemptEnded(ended bool) (wasEnded bool) {
@@ -545,22 +509,18 @@ func (s *Session) advance(ctx context.Context, task *durable.TaskContext) error 
 	s.mu.Unlock()
 	s.emit(agent.Event{
 		Type: agent.EventTurnEnd, EntryID: assistant.ID, Message: assistant.Message,
-		StopReason: turn.StopReason, Usage: &turn.Usage,
+		StopReason: turn.StopReason, Usage: &turn.Usage, CostUSD: turn.CostUSD,
 	})
 
-	var entries []transcript.Entry
 	var handoff *transcript.Entry
-	var placements []compactionPlacement
-	var finishedStatus string
-	var finishedErr string
+	var res inboxResult
+	steering, followUp := s.controls.QueueModes()
 	err = task.Commit(ctx, func(tx *durable.Tx) error {
 		state, err := s.readStateTx(tx)
 		if err != nil {
 			return err
 		}
 		if state.Aborted {
-			finishedStatus = "canceled"
-			finishedErr = context.Canceled.Error()
 			return s.finishTask(tx, &state, context.Canceled.Error())
 		}
 		state.TurnCount++
@@ -571,41 +531,37 @@ func (s *Session) advance(ctx context.Context, task *durable.TaskContext) error 
 			}
 			handoff = &entry
 		}
-		if len(state.CompactionWrites) > 0 {
-			placements, err = s.placeCompactionWrites(ctx, tx, &state, handoff)
-			if err != nil {
-				return err
-			}
+		res, err = placeInbox(ctx, tx, s.conversationID(), &state, inboxOptions{
+			Boundary:      boundaryTurnAdvance,
+			SteeringMode:  steering,
+			FollowUpMode:  followUp,
+			ContinueTools: len(turn.Calls) > 0 && !turn.Terminate,
+			MaxTurns:      s.maxTurns,
+		})
+		if err != nil {
+			return err
 		}
-		steering, followUp := s.controls.QueueModes()
-		var inputs []agent.Message
-		continueLoop := false
-		switch {
-		case len(state.Steer) > 0:
-			inputs = takeQueuedMessages(&state.Steer, steering)
-			continueLoop = true
-		case len(turn.Calls) > 0 && !turn.Terminate:
-			continueLoop = true
-		case len(state.FollowUp) > 0:
-			inputs = takeQueuedMessages(&state.FollowUp, followUp)
-			continueLoop = true
-		default:
-			finishedStatus = "completed"
+		if handoff != nil || len(res.Placements) > 0 || len(res.Entries) > 0 {
+			h, placements, entries := handoff, res.Placements, res.Entries
+			tx.AfterCommit(func() {
+				target := s.loadedConversation(s.conversationID())
+				if target == nil {
+					return
+				}
+				if h != nil {
+					target.cacheHandoff(*h)
+				}
+				target.cacheCompactionPlacements(placements)
+				target.cacheCommittedMessages(entries, false)
+			})
+		}
+		if !res.HasWork {
 			return s.finishTask(tx, &state, "")
 		}
-		if continueLoop && s.maxTurns > 0 && state.TurnCount >= s.maxTurns {
-			finishedStatus = "failed"
-			finishedErr = fmt.Sprintf("orchestrate: subagent %s exceeded maxTurns (%d)", s.conversationID(), s.maxTurns)
-			return s.finishTask(tx, &state, finishedErr)
+		if res.MaxTurnsHit {
+			return s.finishTask(tx, &state, fmt.Sprintf("orchestrate: subagent %s exceeded maxTurns (%d)", s.conversationID(), s.maxTurns))
 		}
-		for _, input := range inputs {
-			entry := transcript.MessageEntry(input)
-			if err := s.appendEntryTx(tx, &state, &entry); err != nil {
-				return err
-			}
-			entries = append(entries, entry)
-		}
-		if len(inputs) == 0 {
+		if len(res.Entries) == 0 {
 			if err := s.putStateTx(tx, state); err != nil {
 				return err
 			}
@@ -614,14 +570,11 @@ func (s *Session) advance(ctx context.Context, task *durable.TaskContext) error 
 	})
 	if err == nil {
 		if handoff != nil {
-			s.publishHandoff(*handoff)
+			s.emit(agent.Event{Type: agent.EventBranchChanged, EntryID: handoff.ID})
 		}
-		s.publishCompactionPlacements(placements)
-		for _, entry := range entries {
-			s.publishMessage(entry, true)
-		}
-		if finishedStatus != "" {
-			s.notifyTurnEnd(task.Task().ID, finishedStatus, finishedErr)
+		s.emitCompactionPlacements(res.Placements)
+		for _, entry := range res.Entries {
+			s.emitMessage(entry, true, "")
 		}
 	}
 	return err

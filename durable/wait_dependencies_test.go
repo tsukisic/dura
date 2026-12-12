@@ -304,3 +304,123 @@ func TestWaitFailFastCancelsOtherOwnedDependencies(t *testing.T) {
 		}
 	}
 }
+
+func TestForegroundStopTracksOnlyEffectiveDependencies(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	r := openRuntime(t, filepath.Join(t.TempDir(), "foreground.sqlite"))
+	register(t, r, dependencySleeper(), durable.TaskDefinition{
+		Kind: "background", Version: 1, InitialPhase: "finish",
+		Phases: map[string]durable.PhaseFunc{"finish": finishTask},
+		OnTerminal: func(tx *durable.Tx, task durable.Task) error {
+			_, _, err := tx.SettleSubmission(task.ID, durable.SubmissionCompleted, "", "")
+			return err
+		},
+	})
+	waiter := submitDependencyTask(t, ctx, r, "work")
+	dep, err := r.Submit(ctx, durable.Submission{Kind: "background", Version: 1, Background: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	subscribe := func(key string) {
+		t.Helper()
+		if err := r.Transaction(ctx, func(tx *durable.Tx) error {
+			_, err := tx.PutSubmission(durable.TurnSubmission{
+				TurnKey: "background-turn", GenerationID: dep, NotifyTaskID: waiter, NotifyKey: key,
+			})
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.Transaction(ctx, func(tx *durable.Tx) error {
+		_, err := tx.PutSubmission(durable.TurnSubmission{
+			TurnKey: "attached", Kind: durable.SubmissionKindInput, GenerationID: dep,
+			NotifyTaskID: waiter, NotifyKey: "ready",
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	subscribe("unused")
+	stop, err := r.RunForegroundUntilBlocked(ctx, waiter)
+	if err != nil || stop.Reason != durable.ForegroundExternal || stop.Task.Status != durable.Sleeping || stop.Changed != nil {
+		t.Fatalf("unrelated background work changed external park: %+v, %v", stop, err)
+	}
+	subscribe("ready")
+	stop, err = r.RunForegroundUntilBlocked(ctx, waiter)
+	if err != nil || stop.Reason != durable.ForegroundInternal || stop.Changed == nil {
+		t.Fatalf("expected internal wait with subscription: %+v, %v", stop, err)
+	}
+
+	// Complete the dependency before consuming Changed. The foreground retry
+	// must see the already-persisted signal and finish without another update.
+	if err := r.RunUntilIdle(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-stop.Changed:
+	default:
+		t.Fatal("lost the completion notification")
+	}
+	stop, err = r.RunForegroundUntilBlocked(ctx, waiter)
+	if err != nil || stop.Reason != durable.ForegroundTerminal || stop.Task.Status != durable.Completed {
+		t.Fatalf("expected completed target: %+v, %v", stop, err)
+	}
+}
+
+func TestForegroundStopIgnoresUnrelatedTimers(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	now := time.Now()
+	r, err := durable.OpenWithOptions(filepath.Join(t.TempDir(), "timers.sqlite"), durable.Options{
+		Now: func() time.Time { return now },
+		SetTimer: func(time.Time, func()) func() {
+			cancel()
+			return func() {}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := r.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	register(t, r, dependencySleeper(), durable.TaskDefinition{
+		Kind: "timer", Version: 1, InitialPhase: "sleep", Phases: map[string]durable.PhaseFunc{
+			"sleep": func(ctx context.Context, task *durable.TaskContext) error {
+				return task.Commit(ctx, func(tx *durable.Tx) error {
+					return tx.Sleep("finish", nil, now.Add(time.Hour))
+				})
+			},
+			"finish": finishTask,
+		},
+	}, durable.TaskDefinition{
+		Kind: "terminal", Version: 1, InitialPhase: "finish",
+		Phases: map[string]durable.PhaseFunc{"finish": finishTask},
+	})
+	parked := submitDependencyTask(t, ctx, r, "work")
+	terminal := submitDependencyTask(t, ctx, r, "terminal")
+	timer := submitDependencyTask(t, ctx, r, "timer")
+	if err := r.RunForegroundUntilIdle(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[durable.TaskID]durable.ForegroundStopReason{
+		parked: durable.ForegroundExternal, terminal: durable.ForegroundTerminal,
+	} {
+		stop, err := r.RunForegroundUntilBlocked(ctx, id, "timer")
+		if err != nil || stop.Reason != want {
+			t.Fatalf("stop %d = %+v, want reason %d, err=%v", id, stop, want, err)
+		}
+	}
+	if task, err := r.GetTask(ctx, timer); err != nil || task.Status != durable.Sleeping {
+		t.Fatalf("unrelated timer = %+v, %v", task, err)
+	}
+	if err := r.RunForegroundUntilIdle(ctx, "timer"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("whole foreground did not arm its timer: %v", err)
+	}
+}

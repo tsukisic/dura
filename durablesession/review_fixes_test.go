@@ -162,12 +162,15 @@ func TestPromptWithKeyPreservesParkedPinOnDedupAndBusy(t *testing.T) {
 // When a foreground generation waits on a subscribed child submission and the
 // background scheduler exits with an error, Prompt must return that error immediately rather than hanging.
 func TestForegroundWaitObservesBackgroundSchedulerExit(t *testing.T) {
-	ctx := context.Background()
+	t.Setenv("HOME", t.TempDir())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	dbPath := filepath.Join(t.TempDir(), "bg-exit.sqlite")
 
 	bgErr := errors.New("synthetic background scheduler crash")
 
 	var root *Session
+	waiter := make(chan durable.TaskID, 1)
 	spawnWaitTool := durabletool.ToolRegistration{
 		Definition: agent.ToolSpec{
 			Name:       "spawn_subagent",
@@ -192,6 +195,7 @@ func TestForegroundWaitObservesBackgroundSchedulerExit(t *testing.T) {
 				return durabletool.ToolExecution{}, err
 			}
 			root.EnsureBackgroundScheduler()
+			waiter <- inv.TaskID
 			return durabletool.ToolExecution{
 				Park: &durabletool.ToolPark{
 					Checkpoint: json.RawMessage(`{}`),
@@ -229,20 +233,53 @@ func TestForegroundWaitObservesBackgroundSchedulerExit(t *testing.T) {
 	defer s.Close()
 	root = s
 
-	// Inject a failing background scheduler that exits quickly with bgErr.
+	// Hold the background runner until the foreground tool has committed its park.
+	exit := make(chan struct{})
 	s.mu.Lock()
-	s.runBackground = func(context.Context) error {
-		time.Sleep(30 * time.Millisecond)
-		return bgErr
+	s.runBackground = func(ctx context.Context) error {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-exit:
+			return bgErr
+		}
 	}
 	s.mu.Unlock()
 
-	pCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	start := time.Now()
-	err = s.Prompt(pCtx, "wait on background child")
-	if !errors.Is(err, bgErr) {
-		t.Fatalf("expected foreground wait to surface background error %v, got %v (elapsed=%v)", bgErr, err, time.Since(start))
+	result := make(chan error, 1)
+	go func() { result <- s.Prompt(ctx, "wait on background child") }()
+	var id durable.TaskID
+	select {
+	case id = <-waiter:
+	case err := <-result:
+		t.Fatalf("prompt ended before child admission: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for {
+		task, err := s.rt.GetTask(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if task.Status == durable.Sleeping {
+			break
+		}
+		select {
+		case <-tick.C:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	close(exit)
+	select {
+	case err := <-result:
+		if !errors.Is(err, bgErr) {
+			t.Fatalf("expected background error %v, got %v", bgErr, err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
 	}
 }
 
@@ -383,9 +420,11 @@ func TestPreToolUsePersistedDecisionEnforcedWithoutHooksOnReopen(t *testing.T) {
 // TestBeforePromptRoutesAllQueueAllEntriesInOrder verifies P1-Hook-4:
 // When QueueAll drains multiple Steer/FollowUp prompts in one commit, BeforePrompt
 // receives every new user entry in submission order, merges returned contexts,
-// and marks all entry IDs as routed in the same transaction.
+// and commits each submission route with its checkpoint.
 func TestBeforePromptRoutesAllQueueAllEntriesInOrder(t *testing.T) {
-	ctx := context.Background()
+	t.Setenv("HOME", t.TempDir())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	dbPath := filepath.Join(t.TempDir(), "queueall-hooks.sqlite")
 
 	var (
@@ -397,10 +436,14 @@ func TestBeforePromptRoutesAllQueueAllEntriesInOrder(t *testing.T) {
 	)
 	waitTool := rfSimpleTool{
 		name: "hold",
-		exec: func(_ context.Context, _ json.RawMessage) ([]agent.Block, error) {
+		exec: func(ctx context.Context, _ json.RawMessage) ([]agent.Block, error) {
 			close(toolEntered)
-			<-releaseTool
-			return []agent.Block{{Type: "text", Text: "held"}}, nil
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-releaseTool:
+				return []agent.Block{{Type: "text", Text: "held"}}, nil
+			}
 		},
 	}
 
@@ -414,7 +457,9 @@ func TestBeforePromptRoutesAllQueueAllEntriesInOrder(t *testing.T) {
 			}, nil
 		default:
 			mu.Lock()
-			secondReq = req
+			if len(secondReq.Messages) == 0 {
+				secondReq = req
+			}
 			mu.Unlock()
 			return agent.Reply{StopReason: "stop", Content: []agent.Block{{Type: "text", Text: "all-done"}}}, nil
 		}
@@ -438,13 +483,19 @@ func TestBeforePromptRoutesAllQueueAllEntriesInOrder(t *testing.T) {
 	defer s.Close()
 
 	// Enable QueueAll for steering so all queued steer prompts drain in one commit.
-	_ = s.Controls().SetQueueMode(true, sdk.QueueAll)
+	if err := s.Controls().SetQueueMode(true, sdk.QueueAll); err != nil {
+		t.Fatal(err)
+	}
 
 	done := make(chan error, 1)
 	go func() {
 		done <- s.Prompt(ctx, "initial")
 	}()
-	<-toolEntered
+	select {
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	case <-toolEntered:
+	}
 
 	if err := s.Steer("steer-1"); err != nil {
 		t.Fatal(err)
@@ -453,6 +504,9 @@ func TestBeforePromptRoutesAllQueueAllEntriesInOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := s.Steer("steer-3"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FollowUp("follow-up"); err != nil {
 		t.Fatal(err)
 	}
 	close(releaseTool)
@@ -466,7 +520,52 @@ func TestBeforePromptRoutesAllQueueAllEntriesInOrder(t *testing.T) {
 	gotReq := secondReq
 	mu.Unlock()
 
-	want := []string{"initial", "steer-1", "steer-2", "steer-3"}
+	if err := s.Transaction(ctx, func(tx *durable.Tx) error {
+		subs, err := tx.Submissions(durable.RootConversationID)
+		if err != nil {
+			return err
+		}
+		if len(subs) != 5 {
+			t.Fatalf("root receipts: %+v", subs)
+		}
+		// Generation #1 carries the initial prompt plus the three steers that
+		// were absorbed mid-turn; the follow-up settles in its own generation.
+		genOne, genTwo := subs[0].GenerationID, subs[4].GenerationID
+		if genOne == 0 || genTwo == 0 || genTwo == genOne {
+			t.Fatalf("expected two distinct generations, got %d and %d", genOne, genTwo)
+		}
+		for _, sub := range subs[:4] {
+			if sub.GenerationID != genOne {
+				t.Fatalf("steer receipt outside generation #1: %+v", sub)
+			}
+		}
+		inTurn, err := tx.GenerationSubmissions(genOne)
+		if err != nil {
+			return err
+		}
+		if len(inTurn) != 4 {
+			t.Fatalf("generation #1 receipts: %+v", inTurn)
+		}
+		for i, sub := range inTurn {
+			if sub.IsPrimary != (i == 0) || sub.Status != durable.SubmissionCompleted ||
+				!sub.Routed || sub.PlacedEntryID == "" || sub.CommitSeq != inTurn[0].CommitSeq {
+				t.Fatalf("generation #1 receipt: %+v", sub)
+			}
+		}
+		followUp, err := tx.GenerationSubmissions(genTwo)
+		if err != nil {
+			return err
+		}
+		if len(followUp) != 1 || !followUp[0].IsPrimary || followUp[0].Status != durable.SubmissionCompleted ||
+			!followUp[0].Routed || followUp[0].PlacedEntryID == "" {
+			t.Fatalf("generation #2 receipt: %+v", followUp)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	want := []string{"initial", "steer-1", "steer-2", "steer-3", "follow-up"}
 	if len(gotPrompts) != len(want) {
 		t.Fatalf("BeforePrompt calls = %v, want %v", gotPrompts, want)
 	}
@@ -500,7 +599,9 @@ func TestBeforePromptRoutesAllQueueAllEntriesInOrder(t *testing.T) {
 // Prompt returns immediately, Close returns within the bounded drain (<1s),
 // and queue overflow drops non-blockingly with hook_notify_dropped trace events.
 func TestAsyncNotifyHooksNeverBlockPromptOrClose(t *testing.T) {
-	ctx := context.Background()
+	t.Setenv("HOME", t.TempDir())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	dbPath := filepath.Join(t.TempDir(), "notify-nonblock.sqlite")
 	tracePath := filepath.Join(t.TempDir(), "trace.jsonl")
 	rec, err := trace.OpenRecorder(tracePath)

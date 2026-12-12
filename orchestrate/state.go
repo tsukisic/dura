@@ -33,9 +33,10 @@ var validSubagentID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
 
 // SubagentTreeState is persisted atomically in the root session's dura.subagents document.
 type SubagentTreeState struct {
-	NextSeq int                       `json:"nextSeq,omitempty"`
-	Agents  map[string]SubagentRecord `json:"agents,omitempty"`
-	OpDedup map[string]TurnAssignment `json:"opDedup,omitempty"`
+	MaxOutputBytes int                       `json:"maxOutputBytes,omitempty"`
+	NextSeq        int                       `json:"nextSeq,omitempty"`
+	Agents         map[string]SubagentRecord `json:"agents,omitempty"`
+	OpDedup        map[string]TurnAssignment `json:"opDedup,omitempty"`
 }
 
 func (s *SubagentTreeState) initMaps() {
@@ -47,25 +48,16 @@ func (s *SubagentTreeState) initMaps() {
 	}
 }
 
-// SubagentRecord tracks one durable node in the subagent tree, strictly separating
-// whether a turn is currently running from the last completed/failed/canceled outcome.
+// SubagentRecord stores the durable configuration and cancellation decision of a tree node.
 type SubagentRecord struct {
-	ID           string         `json:"id"`
-	ParentID     string         `json:"parentId,omitempty"`
-	Depth        int            `json:"depth"`
-	Mode         string         `json:"mode"` // "readonly" | "host" | "sandbox" | "explorer" | "worker"
-	WorkDir      string         `json:"workDir"`
-	Running      bool           `json:"running"`
-	Cancelled    bool           `json:"cancelled"`
-	ActiveTurn   int            `json:"activeTurn"`
-	ActiveTaskID durable.TaskID `json:"activeTaskId,omitempty"`
-	ActiveKey    string         `json:"activeKey,omitempty"`
-	LastTurn     int            `json:"lastTurn"`
-	LastStatus   string         `json:"lastStatus,omitempty"` // "completed" | "failed" | "canceled"
-	LastSummary  string         `json:"lastSummary,omitempty"`
-	LastError    string         `json:"lastError,omitempty"`
-	CreatedAt    time.Time      `json:"createdAt"`
-	UpdatedAt    time.Time      `json:"updatedAt"`
+	ID        string    `json:"id"`
+	ParentID  string    `json:"parentId,omitempty"`
+	Depth     int       `json:"depth"`
+	Mode      string    `json:"mode"` // "readonly" | "host" | "sandbox" | "explorer" | "worker"
+	WorkDir   string    `json:"workDir"`
+	Cancelled bool      `json:"cancelled"`
+	CreatedAt time.Time `json:"createdAt"`
+	UpdatedAt time.Time `json:"updatedAt"`
 }
 
 // TurnAssignment records a deduplicated spawn/send admission keyed by caller tool TaskID.
@@ -78,14 +70,10 @@ type TurnAssignment struct {
 
 // WaitTarget pins a specific subagent turn and its submission key for wait_subagents.
 type WaitTarget struct {
-	AgentID        string         `json:"agentId"`
-	Turn           int            `json:"turn"`
-	TurnKey        string         `json:"turnKey,omitempty"`
-	GenerationID   durable.TaskID `json:"generationId,omitempty"`
-	AlreadySettled bool           `json:"alreadySettled,omitempty"`
-	Status         string         `json:"status,omitempty"`
-	Summary        string         `json:"summary,omitempty"`
-	Error          string         `json:"error,omitempty"`
+	AgentID      string         `json:"agentId"`
+	Turn         int            `json:"turn"`
+	TurnKey      string         `json:"turnKey"`
+	GenerationID durable.TaskID `json:"generationId"`
 }
 
 func readTreeState(document func(durable.DocumentDefinition) (durable.Document, error)) (SubagentTreeState, error) {
@@ -109,19 +97,19 @@ func readTreeStateTx(tx *durable.Tx) (SubagentTreeState, error) {
 	return readTreeState(tx.Document)
 }
 
-// DecodeTreeStateFromDocuments decodes SubagentTreeState from RawInspection documents.
-func DecodeTreeStateFromDocuments(docs map[string]durable.Document) (SubagentTreeState, bool, error) {
-	var state SubagentTreeState
+// DecodeSubagentRecords reads only the tree records needed to rebuild child tool catalogs.
+func DecodeSubagentRecords(docs map[string]durable.Document) (map[string]SubagentRecord, error) {
 	doc, ok := docs[subagentsDocKey]
 	if !ok || doc.Version != subagentsDocVersion {
-		state.initMaps()
-		return state, false, nil
+		return nil, nil
 	}
-	if err := json.Unmarshal(doc.Value, &state); err != nil {
-		return SubagentTreeState{}, true, fmt.Errorf("orchestrate: decode %s: %w", subagentsDocKey, err)
+	var tree struct {
+		Agents map[string]SubagentRecord `json:"agents"`
 	}
-	state.initMaps()
-	return state, true, nil
+	if err := json.Unmarshal(doc.Value, &tree); err != nil {
+		return nil, fmt.Errorf("orchestrate: decode %s: %w", subagentsDocKey, err)
+	}
+	return tree.Agents, nil
 }
 
 func writeTreeStateTx(tx *durable.Tx, state SubagentTreeState) error {
@@ -152,6 +140,31 @@ func parseSubagentTurnNumber(turnKey string) int {
 		return 0
 	}
 	return n
+}
+
+func turnTarget(sub durable.TurnSubmission) (WaitTarget, error) {
+	id := sub.ConversationID
+	turn := parseSubagentTurnNumber(sub.TurnKey)
+	if !sub.IsPrimary || turn <= 0 || sub.TurnKey != subagentTurnKey(id, turn) || sub.GenerationID == 0 {
+		return WaitTarget{}, fmt.Errorf("orchestrate: invalid turn %q for subagent %q", sub.TurnKey, id)
+	}
+	return WaitTarget{AgentID: id, Turn: turn, TurnKey: sub.TurnKey, GenerationID: sub.GenerationID}, nil
+}
+
+type subagentTurnView struct {
+	WaitTarget
+	Submission durable.TurnSubmission
+}
+
+func (v subagentTurnView) running() bool { return !v.Submission.Status.Terminal() }
+
+func readTurnViewTx(tx *durable.Tx, rec SubagentRecord) (subagentTurnView, error) {
+	sub, err := tx.LatestSubmission(rec.ID)
+	if err != nil {
+		return subagentTurnView{}, fmt.Errorf("orchestrate: latest turn for subagent %q: %w", rec.ID, err)
+	}
+	target, err := turnTarget(sub)
+	return subagentTurnView{WaitTarget: target, Submission: sub}, err
 }
 
 func subagentOpKey(parentAgentID string, toolTaskID durable.TaskID) string {

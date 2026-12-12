@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/tsukisic/dura/agent"
@@ -32,13 +33,13 @@ func (s *Session) scheduleSummaryRetry(
 	point.Until = s.rt.Now().Add(delay)
 	point.Failure = reason.Error()
 	err := task.Commit(ctx, func(tx *durable.Tx) error {
-		if err := recordCompactionUsage(tx, input.Model, attempt.usage); err != nil {
+		if err := s.recordCompactionUsage(tx, input.Model, attempt.usage); err != nil {
 			return err
 		}
 		return tx.Sleep(phaseSummaryRetry, point, point.Until)
 	})
 	if err == nil {
-		s.emit(agent.Event{
+		s.emitCompactionEvent(agent.Event{
 			Type: agent.EventSummaryRetryScheduled, Background: task.Task().Background, Reason: input.Reason, Error: reason.Error(),
 			Attempt: point.Attempt, MaxAttempts: sdk.MaxModelRetries, DelayMS: delay.Milliseconds(),
 		})
@@ -60,8 +61,8 @@ func (s *Session) resumeSummaryRetry(ctx context.Context, task *durable.TaskCont
 			return err
 		}
 		if task.Task().Background {
-			s.emit(agent.Event{Type: agent.EventSummaryRetryFinished, Reason: input.Reason, Error: point.Failure, Attempt: point.Attempt, Background: true})
-			s.emit(agent.Event{Type: agent.EventCompactionEnd, Reason: input.Reason, Error: point.Failure, Background: true})
+			s.emitCompactionEvent(agent.Event{Type: agent.EventSummaryRetryFinished, Reason: input.Reason, Error: point.Failure, Attempt: point.Attempt, Background: true})
+			s.emitCompactionEvent(agent.Event{Type: agent.EventCompactionEnd, Reason: input.Reason, Error: point.Failure, Background: true})
 		}
 		return nil
 	}
@@ -77,26 +78,28 @@ func (s *Session) resumeSummaryRetry(ctx context.Context, task *durable.TaskCont
 }
 
 func (s *Session) interruptSummaryRetries(reason error) {
-	ctx := context.Background()
+	ctx := s.lifeCtx
 	graph, err := s.rt.TaskGraph(ctx)
-	if err != nil {
-		return
-	}
-	_ = s.rt.Transaction(ctx, func(tx *durable.Tx) error {
-		for id, node := range graph.Tasks {
-			if node.Kind != compactionKind || node.Phase != phaseSummaryRetry || node.Status != durable.Sleeping {
-				continue
-			}
-			task, err := tx.GetTask(id)
-			if err != nil {
-				return err
-			}
-			if task.Phase == phaseSummaryRetry && task.Status == durable.Sleeping {
-				if err := tx.Cancel(id, reason.Error()); err != nil {
+	if err == nil {
+		err = s.rt.Transaction(ctx, func(tx *durable.Tx) error {
+			for id, node := range graph.Tasks {
+				if node.Kind != compactionKind || node.Phase != phaseSummaryRetry || node.Status != durable.Sleeping {
+					continue
+				}
+				task, err := tx.GetTask(id)
+				if err != nil {
 					return err
 				}
+				if task.ConversationID == s.conversationID() && task.Phase == phaseSummaryRetry && task.Status == durable.Sleeping {
+					if err := tx.Cancel(id, reason.Error()); err != nil {
+						return err
+					}
+				}
 			}
-		}
-		return nil
-	})
+			return nil
+		})
+	}
+	if err != nil {
+		slog.Warn("durablesession: interrupt summary retries", "conversation_id", s.conversationID(), "error", err)
+	}
 }

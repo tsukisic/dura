@@ -64,7 +64,6 @@ func TestACPCommandEndToEndDurableSession(t *testing.T) {
 	root := shortCLITempDir(t)
 	homeDir := filepath.Join(root, "home")
 	dataDir := filepath.Join(root, "data")
-	memDir := filepath.Join(root, "mem")
 	workDir := filepath.Join(root, "work")
 	for _, dir := range []string{homeDir, workDir} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -74,7 +73,6 @@ func TestACPCommandEndToEndDurableSession(t *testing.T) {
 	t.Setenv("HOME", root)
 	t.Setenv("DURA_HOME", homeDir)
 	t.Setenv("DURA_DATA_DIR", dataDir)
-	t.Setenv("DURA_MEMORY_DIR", memDir)
 
 	modelsJSON := fmt.Sprintf(`{
   "providers": {
@@ -101,16 +99,14 @@ func TestACPCommandEndToEndDurableSession(t *testing.T) {
 	defer cancel()
 
 	d, err := daemon.Start(ctx, daemon.Config{
-		DataDir:            dataDir,
-		MemoryDir:          memDir,
-		HomeDir:            homeDir,
-		DefaultCWD:         workDir,
-		Model:              "local/mock-model",
-		API:                "openai-completions",
-		BaseURL:            llm.URL + "/v1",
-		APIKey:             "test-key",
-		DisableMemoryLoops: true,
-		TickInterval:       25 * time.Millisecond,
+		DataDir:      dataDir,
+		HomeDir:      homeDir,
+		DefaultCWD:   workDir,
+		Model:        "local/mock-model",
+		API:          "openai-completions",
+		BaseURL:      llm.URL + "/v1",
+		APIKey:       "test-key",
+		TickInterval: 25 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("daemon.Start: %v", err)
@@ -172,7 +168,7 @@ func TestACPCommandEndToEndDurableSession(t *testing.T) {
 	}
 
 	// initialize
-	send(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 2}})
+	send(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
 	initRes := readFrame()["result"].(map[string]any)
 	if int(initRes["protocolVersion"].(float64)) != 1 {
 		t.Fatalf("expected protocolVersion=1, got %v", initRes)
@@ -440,7 +436,6 @@ func TestACPBackendTracePropagationAndHostInjectedMCP(t *testing.T) {
 	root := shortCLITempDir(t)
 	homeDir := filepath.Join(root, "home")
 	dataDir := filepath.Join(root, "data")
-	memDir := filepath.Join(root, "mem")
 	workDir := filepath.Join(root, "work")
 	traceFile := filepath.Join(root, "acp-trace.jsonl")
 	for _, dir := range []string{homeDir, workDir} {
@@ -451,7 +446,6 @@ func TestACPBackendTracePropagationAndHostInjectedMCP(t *testing.T) {
 	t.Setenv("HOME", root)
 	t.Setenv("DURA_HOME", homeDir)
 	t.Setenv("DURA_DATA_DIR", dataDir)
-	t.Setenv("DURA_MEMORY_DIR", memDir)
 
 	modelsJSON := fmt.Sprintf(`{
   "providers": {
@@ -482,16 +476,14 @@ func TestACPBackendTracePropagationAndHostInjectedMCP(t *testing.T) {
 	defer cancel()
 
 	d, err := daemon.Start(ctx, daemon.Config{
-		DataDir:            dataDir,
-		MemoryDir:          memDir,
-		HomeDir:            homeDir,
-		DefaultCWD:         workDir,
-		Model:              "local/mock-model",
-		API:                "openai-completions",
-		BaseURL:            llm.URL + "/v1",
-		APIKey:             "test-key",
-		DisableMemoryLoops: true,
-		TickInterval:       25 * time.Millisecond,
+		DataDir:      dataDir,
+		HomeDir:      homeDir,
+		DefaultCWD:   workDir,
+		Model:        "local/mock-model",
+		API:          "openai-completions",
+		BaseURL:      llm.URL + "/v1",
+		APIKey:       "test-key",
+		TickInterval: 25 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("daemon.Start: %v", err)

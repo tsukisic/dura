@@ -125,18 +125,14 @@ func TestNativeEntriesHistoryForkAndCompactReopen(t *testing.T) {
 }
 
 func TestSQLiteHistoryEditsPublishCommittedProjection(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "session.sqlite")
 	cfg := sdk.Config{Model: "default", Provider: historyProvider(func(_ context.Context, r agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
 		if r.Model != "new" || len(r.Tools) != 0 {
 			t.Fatalf("summary request = %+v", r)
 		}
-		return agent.Reply{StopReason: "deferred", Deferred: &agent.DeferredResponse{
-			PollAfter: time.Nanosecond,
-			Poll: func(context.Context, func(agent.Block) error) (agent.Reply, error) {
-				return historyReply("recap"), nil
-			},
-		}}, nil
+		return historyReply("recap"), nil
 	})}
 	root := transcript.MessageEntry(textMessage("user", "question"))
 	root.ID, root.Model = "root", "old"
@@ -151,9 +147,6 @@ func TestSQLiteHistoryEditsPublishCommittedProjection(t *testing.T) {
 	var events []agent.EventType
 	s.Subscribe(func(event agent.Event) {
 		events = append(events, event.Type)
-		if event.Type == agent.EventDeferredPoll {
-			return
-		}
 		saved, err := ReadTranscript(ctx, path)
 		if err != nil {
 			t.Fatal(err)
@@ -191,7 +184,7 @@ func TestSQLiteHistoryEditsPublishCommittedProjection(t *testing.T) {
 	if got := historyTexts(s.Messages()); !reflect.DeepEqual(got, []string{"user:question", "assistant:answer"}) || s.Model() != "new" {
 		t.Fatalf("fork projection = %v, model = %q", got, s.Model())
 	}
-	want := []agent.EventType{agent.EventMessageEnd, agent.EventDeferredPoll, agent.EventBranchChanged, agent.EventBranchChanged}
+	want := []agent.EventType{agent.EventMessageEnd, agent.EventBranchChanged, agent.EventBranchChanged}
 	if !reflect.DeepEqual(events, want) {
 		t.Fatalf("history events = %v, want %v", events, want)
 	}
@@ -391,6 +384,7 @@ func TestReopenKeepsCheckpointModelAndLaterSelection(t *testing.T) {
 }
 
 func TestReadSavedModelRecoversGenerationBeforeFirstTranscriptEntry(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "pending.sqlite")
 	const want = "gateway/pending"
@@ -404,14 +398,12 @@ func TestReadSavedModelRecoversGenerationBeforeFirstTranscriptEntry(t *testing.T
 	})}
 	s := openHistoryTest(t, path, config)
 	if err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
-		id, err := tx.Submit(durable.Submission{
-			Kind: generationKind, Version: schemaVersion,
-			Input: generationStart{Request: requestState{ID: "pending", Model: want}},
+		state := persistedState{}
+		_, err := s.admitSubmission(tx, &state, admission{
+			submission: durable.TurnSubmission{ConversationID: durable.RootConversationID, TurnKey: "pending"},
+			start:      generationStart{Request: requestState{ID: "pending", Model: want}},
 		})
-		if err != nil {
-			return err
-		}
-		return tx.PutDocument(stateDocument, persistedState{Active: id})
+		return err
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -569,5 +561,39 @@ func TestOpenRejectsDivergedEntriesAndStateHead(t *testing.T) {
 			t.Errorf("close unexpected session: %v", closeErr)
 		}
 		t.Fatal("Open succeeded despite entries/stateDocument divergence, want error")
+	}
+}
+
+func TestTurnEndEventCarriesReplyCost(t *testing.T) {
+	ctx := t.Context()
+	cost := 0.125
+	var events []agent.Event
+	config := sdk.Config{
+		Model: "priced",
+		Provider: historyProvider(func(_ context.Context, _ agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
+			reply := historyReply("answer")
+			reply.CostUSD = &cost
+			return reply, nil
+		}),
+	}
+	path := filepath.Join(t.TempDir(), "session.sqlite")
+	s := openHistoryTest(t, path, config)
+	s.Subscribe(func(event agent.Event) {
+		if event.Type == agent.EventTurnEnd {
+			events = append(events, event)
+		}
+	})
+	if err := s.Prompt(ctx, "question"); err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 {
+		t.Fatalf("turn end events = %d, want 1", len(events))
+	}
+	if events[0].CostUSD == nil || *events[0].CostUSD != cost {
+		t.Fatalf("turn end cost = %v, want %g", events[0].CostUSD, cost)
+	}
+	entries := s.Entries()
+	if len(entries) == 0 || len(entries[len(entries)-1].ModelUsage) != 1 || entries[len(entries)-1].ModelUsage[0].CostUSD == nil {
+		t.Fatalf("assistant entry must record the model cost: %+v", entries)
 	}
 }

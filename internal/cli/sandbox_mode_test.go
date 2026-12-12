@@ -48,7 +48,30 @@ func (p blockingTestProvider) Stream(ctx context.Context, req agent.Request, _ f
 	return p.fn(ctx, req)
 }
 
-func TestSandboxModeFlagsSettingsAndACPModes(t *testing.T) {
+func TestRetiredSandboxEnvironment(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("DURA_SANDBOX_IMAGE", "alpine")
+	if _, err := parseOptions(nil, io.Discard); err == nil {
+		t.Fatal("dura accepted DURA_SANDBOX_IMAGE")
+	}
+	if err := daemonRunCommand(t.Context(), nil, io.Discard, io.Discard); err == nil {
+		t.Fatal("durad accepted DURA_SANDBOX_IMAGE")
+	}
+}
+
+func TestSandboxModeAndACPModes(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	for _, args := range [][]string{
+		{"--sandbox-backend", "docker"},
+		{"--sandbox-image", "alpine"},
+		{"--sandbox", "container"},
+		{"--sandbox", "docker"},
+	} {
+		if _, err := parseOptions(args, io.Discard); err == nil {
+			t.Fatalf("parseOptions(%v) accepted a retired sandbox option", args)
+		}
+	}
+
 	for _, tc := range []struct {
 		raw  string
 		want policy.SandboxMode
@@ -71,27 +94,6 @@ func TestSandboxModeFlagsSettingsAndACPModes(t *testing.T) {
 		}
 	}
 
-	// CLI flags --sandbox, --sandbox-backend, and --sandbox-image parse cleanly without touching --mode.
-	opts, err := parseOptions([]string{"--mode", "text", "--sandbox", "workspace-write", "--sandbox-backend", "docker", "--sandbox-image", "golang:1.27"}, io.Discard)
-	if err != nil {
-		t.Fatalf("parseOptions: %v", err)
-	}
-	if opts.mode != "text" || opts.sandboxMode != "workspace-write" || opts.sandboxBackend != "docker" || opts.sandboxImage != "golang:1.27" {
-		t.Fatalf("unexpected opts: mode=%q sandboxMode=%q sandboxBackend=%q sandboxImage=%q", opts.mode, opts.sandboxMode, opts.sandboxBackend, opts.sandboxImage)
-	}
-
-	// settings.json sandboxMode and sandboxImage resolution.
-	res := &resources.Resources{
-		CWD: t.TempDir(),
-		Settings: map[string]json.RawMessage{
-			"sandboxMode":  json.RawMessage(`"workspace-write"`),
-			"sandboxImage": json.RawMessage(`"alpine:3.21"`),
-		},
-	}
-	if got := resolveSetting("", res, "sandboxImage"); got != "alpine:3.21" {
-		t.Fatalf("sandboxImage from settings = %q, want alpine:3.21", got)
-	}
-
 	// ACP Snapshot (via durad) exposes the 3 standard modes in BOTH AvailableModes and ConfigOptions["mode"].
 	ctx := context.Background()
 	root := shortCLITempDir(t)
@@ -100,14 +102,12 @@ func TestSandboxModeFlagsSettingsAndACPModes(t *testing.T) {
 		t.Fatal(err)
 	}
 	d, err := daemon.Start(ctx, daemon.Config{
-		DataDir:            filepath.Join(root, "data"),
-		MemoryDir:          filepath.Join(root, "mem"),
-		HomeDir:            filepath.Join(root, "home"),
-		DefaultCWD:         cwd,
-		Model:              "mock/model",
-		SessionFactory:     daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{Provider: simpleTestProvider{}, Model: "mock/model"}),
-		DisableMemoryLoops: true,
-		TickInterval:       25 * time.Millisecond,
+		DataDir:        filepath.Join(root, "data"),
+		HomeDir:        filepath.Join(root, "home"),
+		DefaultCWD:     cwd,
+		Model:          "mock/model",
+		SessionFactory: daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{Provider: simpleTestProvider{}, Model: "mock/model"}),
+		TickInterval:   25 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -234,7 +234,7 @@ func TestSwitchExecModeTurnAdmissionMutexActiveParkedCandidateFailAndIdle(t *tes
 	host := &toolHost{
 		cwd:      canonCWD,
 		home:     home,
-		options:  options{offline: true, sandboxMode: "workspace-write", sandboxImage: "alpine:3"},
+		options:  options{offline: true, sandboxMode: "workspace-write"},
 		stderr:   io.Discard,
 		target:   ws,
 		commands: commands,
@@ -371,4 +371,94 @@ func TestSwitchExecModeTurnAdmissionMutexActiveParkedCandidateFailAndIdle(t *tes
 	if candidate3.closed.Load() != 0 {
 		t.Fatalf("active candidate3 should stay open: closed=%d", candidate3.closed.Load())
 	}
+}
+
+func TestCLISymlinkSessionProtectsCanonicalSidecars(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	cwd := t.TempDir()
+	canonCWD, err := filepath.EvalSymlinks(cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	realDB := filepath.Join(canonCWD, "real.sqlite")
+	if err := os.WriteFile(realDB, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	aliasDB := filepath.Join(canonCWD, "alias.sqlite")
+	if err := os.Symlink(realDB, aliasDB); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := t.Context()
+	prov := blockingTestProvider{
+		fn: func(_ context.Context, _ agent.Request) (agent.Reply, error) {
+			return agent.Reply{StopReason: "stop"}, nil
+		},
+	}
+	reg, err := provider.LoadRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	routes := newModelRoutes(reg)
+
+	ws, err := workspace.Open(ctx, aliasDB, "durable", sdk.Config{
+		CWD: canonCWD, Provider: prov, Model: "mock/model",
+	})
+	if err != nil {
+		t.Fatalf("workspace.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := ws.Close(); err != nil {
+			t.Errorf("close workspace: %v", err)
+		}
+	})
+
+	commands := &commandSet{session: ws, routes: routes, dir: canonCWD, launchCWD: canonCWD}
+	host := &toolHost{
+		cwd:      canonCWD,
+		home:     home,
+		options:  options{offline: true, sandboxMode: string(policy.SandboxWorkspaceWrite)},
+		stderr:   io.Discard,
+		target:   ws,
+		commands: commands,
+		sandboxRunnerFactory: func(_ policy.EffectivePolicy, _ codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
+			return &cliTestRunner{kind: "os-test"}, nil
+		},
+	}
+	t.Cleanup(func() { host.close() })
+	commands.host = host
+
+	res := &resources.Resources{CWD: canonCWD, Settings: map[string]json.RawMessage{}}
+	if err := host.installExecution(ctx, res, routes, trustAllowed, "", nil); err != nil {
+		t.Fatalf("installExecution: %v", err)
+	}
+
+	assertSidecarsProtected := func(stage string) {
+		t.Helper()
+		backend := host.runtime.sandboxBackend
+		if backend == nil {
+			t.Fatalf("%s: expected active RestrictedHostBackend", stage)
+		}
+		for _, rel := range []string{
+			"alias.sqlite", "alias.sqlite-wal", "alias.sqlite-shm", "alias.sqlite.dura-owner.lock",
+			"real.sqlite", "real.sqlite-wal", "real.sqlite-shm", "real.sqlite.dura-owner.lock",
+		} {
+			if err := backend.WriteFile(ctx, rel, []byte("tamper")); err == nil {
+				t.Fatalf("%s: expected WriteFile(%q) to be blocked", stage, rel)
+			}
+		}
+		if err := backend.WriteFile(ctx, "ok.txt", []byte("ok")); err != nil {
+			t.Fatalf("%s: expected normal workspace write to succeed: %v", stage, err)
+		}
+	}
+
+	assertSidecarsProtected("initial")
+	if _, err := host.switchPolicyMode(ctx, string(policy.SandboxReadOnly)); err != nil {
+		t.Fatalf("switch to read-only: %v", err)
+	}
+	if _, err := host.switchPolicyMode(ctx, string(policy.SandboxWorkspaceWrite)); err != nil {
+		t.Fatalf("switch back to workspace-write: %v", err)
+	}
+	assertSidecarsProtected("after-mode-switch")
 }

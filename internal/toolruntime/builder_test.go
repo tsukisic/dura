@@ -76,14 +76,12 @@ func TestDangerFullAccessUnified7ToolsAndMissingRgFdBehavior(t *testing.T) {
 	t.Setenv("PATH", "")
 
 	eff := policy.EffectivePolicy{
-		Version:        policy.PolicySnapshotVersion,
-		SandboxMode:    policy.SandboxDangerFullAccess,
-		SandboxBackend: policy.BackendOS,
+		Version:     policy.PolicySnapshotVersion,
+		SandboxMode: policy.SandboxDangerFullAccess,
 	}
 	cand, err := Build(ctx, BuildRequest{
 		CWD:    cwd,
 		Policy: eff,
-		Source: "cli",
 	})
 	if err != nil {
 		t.Fatalf("Build danger-full-access: %v", err)
@@ -126,11 +124,9 @@ func TestDangerFullAccessUnified7ToolsAndMissingRgFdBehavior(t *testing.T) {
 	sbCand, err := Build(ctx, BuildRequest{
 		CWD: cwd,
 		Policy: policy.EffectivePolicy{
-			Version:        policy.PolicySnapshotVersion,
-			SandboxMode:    policy.SandboxWorkspaceWrite,
-			SandboxBackend: policy.BackendOS,
+			Version:     policy.PolicySnapshotVersion,
+			SandboxMode: policy.SandboxWorkspaceWrite,
 		},
-		Source: "cli",
 		SandboxRunner: func(policy.EffectivePolicy, codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
 			return sbRunner, nil
 		},
@@ -169,9 +165,8 @@ func TestReadOnlyMCPFilterAndTreeRuntimePolicyMapping(t *testing.T) {
 	}
 
 	effRO := policy.EffectivePolicy{
-		Version:        policy.PolicySnapshotVersion,
-		SandboxMode:    policy.SandboxReadOnly,
-		SandboxBackend: policy.BackendOS,
+		Version:     policy.PolicySnapshotVersion,
+		SandboxMode: policy.SandboxReadOnly,
 	}
 	candRO, err := Build(ctx, BuildRequest{
 		CWD:      cwd,
@@ -206,10 +201,9 @@ func TestReadOnlyMCPFilterAndTreeRuntimePolicyMapping(t *testing.T) {
 	// Verify danger-full-access parent (7 builtins) synced to TreeManager lets
 	// explorer keep grep/find/ls, while host subagent has no bash and worker has bash.
 	effDFA := policy.EffectivePolicy{
-		Version:        policy.PolicySnapshotVersion,
-		SandboxMode:    policy.SandboxDangerFullAccess,
-		SandboxBackend: policy.BackendOS,
-		AgentsEnabled:  true,
+		Version:       policy.PolicySnapshotVersion,
+		SandboxMode:   policy.SandboxDangerFullAccess,
+		AgentsEnabled: true,
 	}
 	treeMgr := orchestrate.NewTreeManager(orchestrate.TreeConfig{
 		WorkDir: cwd,
@@ -247,9 +241,8 @@ func TestCandidateLifecycleCleanupAndTakeResources(t *testing.T) {
 	_, err := Build(ctx, BuildRequest{
 		CWD: cwd,
 		Policy: policy.EffectivePolicy{
-			Version:        policy.PolicySnapshotVersion,
-			SandboxMode:    policy.SandboxWorkspaceWrite,
-			SandboxBackend: policy.BackendOS,
+			Version:     policy.PolicySnapshotVersion,
+			SandboxMode: policy.SandboxWorkspaceWrite,
 		},
 		ProtectJournalDir: true,
 		OpenJournal: func(dir string) (*filejournal.Journal, string, bool, error) {
@@ -287,9 +280,8 @@ func TestCandidateLifecycleCleanupAndTakeResources(t *testing.T) {
 	cand, err := Build(ctx, BuildRequest{
 		CWD: cwd,
 		Policy: policy.EffectivePolicy{
-			Version:        policy.PolicySnapshotVersion,
-			SandboxMode:    policy.SandboxWorkspaceWrite,
-			SandboxBackend: policy.BackendOS,
+			Version:     policy.PolicySnapshotVersion,
+			SandboxMode: policy.SandboxWorkspaceWrite,
 		},
 		ProtectJournalDir: true,
 		OpenJournal: func(dir string) (*filejournal.Journal, string, bool, error) {
@@ -325,9 +317,8 @@ func TestCandidateLifecycleCleanupAndTakeResources(t *testing.T) {
 	cand2, err := Build(ctx, BuildRequest{
 		CWD: cwd,
 		Policy: policy.EffectivePolicy{
-			Version:        policy.PolicySnapshotVersion,
-			SandboxMode:    policy.SandboxWorkspaceWrite,
-			SandboxBackend: policy.BackendOS,
+			Version:     policy.PolicySnapshotVersion,
+			SandboxMode: policy.SandboxWorkspaceWrite,
 		},
 		ProtectJournalDir: true,
 		OpenJournal: func(dir string) (*filejournal.Journal, string, bool, error) {
@@ -353,6 +344,20 @@ func TestCandidateLifecycleCleanupAndTakeResources(t *testing.T) {
 		t.Fatalf("Cleanup deleted committed temp dir %s: %v", committedTmp, statErr)
 	}
 	_ = backend.Close()
+}
+
+func TestWorkspaceWriteCandidateRejectsMissingRunner(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	cand, err := Build(t.Context(), BuildRequest{
+		CWD:    t.TempDir(),
+		Policy: policy.EffectivePolicy{SandboxMode: policy.SandboxWorkspaceWrite},
+		SandboxRunner: func(policy.EffectivePolicy, codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
+			return nil, nil
+		},
+	})
+	if cand != nil || !errors.Is(err, codingtools.ErrSandboxUnavailable) {
+		t.Fatalf("Build(workspace-write without runner) = (%+v, %v)", cand, err)
+	}
 }
 
 type fakeNamedMCPTool struct {
@@ -413,9 +418,8 @@ func TestBuildDeferredMCPProxyAcrossModeSwitches(t *testing.T) {
 	candWW, err := Build(ctx, BuildRequest{
 		CWD: cwd,
 		Policy: policy.EffectivePolicy{
-			Version:        policy.PolicySnapshotVersion,
-			SandboxMode:    policy.SandboxWorkspaceWrite,
-			SandboxBackend: policy.BackendOS,
+			Version:     policy.PolicySnapshotVersion,
+			SandboxMode: policy.SandboxWorkspaceWrite,
 		},
 		MCPTools: rawMCP,
 		SandboxRunner: func(policy.EffectivePolicy, codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
@@ -453,9 +457,8 @@ func TestBuildDeferredMCPProxyAcrossModeSwitches(t *testing.T) {
 	candRO, err := Build(ctx, BuildRequest{
 		CWD: cwd,
 		Policy: policy.EffectivePolicy{
-			Version:        policy.PolicySnapshotVersion,
-			SandboxMode:    policy.SandboxReadOnly,
-			SandboxBackend: policy.BackendOS,
+			Version:     policy.PolicySnapshotVersion,
+			SandboxMode: policy.SandboxReadOnly,
 		},
 		MCPTools: rawMCP,
 	})
@@ -506,9 +509,8 @@ func TestBuildDeferredMCPProxyAcrossModeSwitches(t *testing.T) {
 	candRONone, err := Build(ctx, BuildRequest{
 		CWD: cwd,
 		Policy: policy.EffectivePolicy{
-			Version:        policy.PolicySnapshotVersion,
-			SandboxMode:    policy.SandboxReadOnly,
-			SandboxBackend: policy.BackendOS,
+			Version:     policy.PolicySnapshotVersion,
+			SandboxMode: policy.SandboxReadOnly,
 		},
 		MCPTools: rwOnlyLarge,
 	})

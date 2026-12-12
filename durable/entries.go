@@ -167,12 +167,14 @@ func (tx *Tx) Entries(convID string) ([]EntryRecord, error) {
 	return entries, rows.Err()
 }
 
+const entryByID = "SELECT " + entryColumns + " FROM entries WHERE conversation_id = ? AND id = ?"
+
 // EntryByID reads one entry of a conversation by its caller-assigned id.
 func (tx *Tx) EntryByID(convID, entryID string) (EntryRecord, error) {
 	if err := tx.check(); err != nil {
 		return EntryRecord{}, err
 	}
-	return scanEntry(tx.row("SELECT "+entryColumns+" FROM entries WHERE conversation_id = ? AND id = ?", normalizeConversation(convID), entryID))
+	return scanEntry(tx.row(entryByID, normalizeConversation(convID), entryID))
 }
 
 // WalkEntriesReverse visits a conversation's entries from newest to oldest

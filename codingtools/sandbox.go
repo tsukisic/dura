@@ -17,11 +17,11 @@ import (
 
 var (
 	// ErrSandboxUnavailable is returned fail-closed when the requested sandbox
-	// backend (sandbox-exec, bwrap, docker) is unavailable and AllowFallback is false.
+	// backend (sandbox-exec, bwrap) is unavailable and AllowFallback is false.
 	ErrSandboxUnavailable = errors.New("codingtools: sandbox unavailable")
 	// ErrSandboxPolicyUnenforceable is returned fail-closed when a sandbox runtime
 	// cannot enforce a declared policy rule (e.g. missing DenyWrite target inside
-	// a writable root on bwrap/Docker when StrictMissingDenyWrite is true).
+	// a writable root on bwrap when StrictMissingDenyWrite is true).
 	ErrSandboxPolicyUnenforceable = errors.New("codingtools: sandbox policy unenforceable")
 	// ErrSandboxPolicyDenied is returned when a file or search operation violates
 	// DenyRead, DenyWrite, ProtectedPaths, or WritableRoots.
@@ -29,8 +29,7 @@ var (
 )
 
 // SandboxPolicy declares the unified target-authorization policy enforced by
-// file tools, pure-Go search, filejournal recovery, OS sandboxes, and Docker
-// containers. Zero values are strict (AllowNetwork: false, AllowFallback: false).
+// file tools, pure-Go search, filejournal recovery, and OS sandboxes. Zero values are strict (AllowNetwork: false, AllowFallback: false).
 type SandboxPolicy struct {
 	Root                   string   `json:"root"`
 	WritableRoots          []string `json:"writable_roots,omitempty"`
@@ -42,7 +41,6 @@ type SandboxPolicy struct {
 	AllowNetwork           bool     `json:"allow_network"`
 	AllowFallback          bool     `json:"allow_fallback"`
 	StrictMissingDenyWrite bool     `json:"strict_missing_deny_write"`
-	DockerImageRef         string   `json:"docker_image_ref,omitempty"`
 }
 
 // DefaultSandboxPolicy builds a strict default SandboxPolicy anchored at root.
@@ -70,7 +68,7 @@ func DefaultSandboxPolicy(root string) SandboxPolicy {
 // WorkspaceWriteSandboxPolicy builds the standard workspace-write SandboxPolicy
 // where the 3 default workspace metadata paths (.git/hooks, .dura, .env) are
 // enforced when present (and blocked in file tools/Seatbelt even when missing)
-// while skipping only ENOENT mounts on bwrap/Docker for fresh empty repos.
+// while skipping only ENOENT mounts on bwrap for fresh empty repos.
 // Explicit DenyWrite, DenyRead, and ProtectedPaths still fail closed.
 func WorkspaceWriteSandboxPolicy(root string, allowNetwork bool, readableRoots []string) SandboxPolicy {
 	p := SandboxPolicy{
@@ -107,11 +105,10 @@ type NormalizedSandboxPolicy struct {
 	AllowNetwork           bool     `json:"allow_network"`
 	AllowFallback          bool     `json:"allow_fallback"`
 	StrictMissingDenyWrite bool     `json:"strict_missing_deny_write"`
-	DockerImageRef         string   `json:"docker_image_ref"`
 }
 
 // CommandRunner executes shell commands inside an isolation boundary (Seatbelt,
-// bwrap, Docker, or host fallback).
+// bwrap, or host fallback).
 type CommandRunner interface {
 	Kind() string
 	Run(ctx context.Context, cwd, command string, timeout time.Duration, update func(string)) (CommandResult, error)
@@ -146,7 +143,7 @@ func NormalizeSandboxPolicy(p SandboxPolicy) (NormalizedSandboxPolicy, error) {
 	if len(rawWritable) == 0 {
 		rawWritable = []string{canonRoot, os.TempDir()}
 	}
-	writableRoots, err := normalizePolicyList(absRoot, canonRoot, rawWritable)
+	writableRoots, err := normalizePolicyList(absRoot, canonRoot, rawWritable, false)
 	if err != nil {
 		return NormalizedSandboxPolicy{}, fmt.Errorf("codingtools: normalize WritableRoots: %w", err)
 	}
@@ -158,19 +155,19 @@ func NormalizeSandboxPolicy(p SandboxPolicy) (NormalizedSandboxPolicy, error) {
 	if err != nil {
 		return NormalizedSandboxPolicy{}, fmt.Errorf("codingtools: normalize ReadableRoots: %w", err)
 	}
-	denyRead, err := normalizePolicyList(absRoot, canonRoot, p.DenyRead)
+	denyRead, err := normalizePolicyList(absRoot, canonRoot, p.DenyRead, false)
 	if err != nil {
 		return NormalizedSandboxPolicy{}, fmt.Errorf("codingtools: normalize DenyRead: %w", err)
 	}
-	denyWrite, err := normalizePolicyList(absRoot, canonRoot, p.DenyWrite)
+	denyWrite, err := normalizePolicyList(absRoot, canonRoot, p.DenyWrite, false)
 	if err != nil {
 		return NormalizedSandboxPolicy{}, fmt.Errorf("codingtools: normalize DenyWrite: %w", err)
 	}
-	optionalDenyWrite, err := normalizePolicyList(absRoot, canonRoot, p.OptionalDenyWrite)
+	optionalDenyWrite, err := normalizePolicyList(absRoot, canonRoot, p.OptionalDenyWrite, false)
 	if err != nil {
 		return NormalizedSandboxPolicy{}, fmt.Errorf("codingtools: normalize OptionalDenyWrite: %w", err)
 	}
-	protectedPaths, err := normalizePolicyList(absRoot, canonRoot, p.ProtectedPaths)
+	protectedPaths, err := normalizePolicyList(absRoot, canonRoot, p.ProtectedPaths, true)
 	if err != nil {
 		return NormalizedSandboxPolicy{}, fmt.Errorf("codingtools: normalize ProtectedPaths: %w", err)
 	}
@@ -186,42 +183,45 @@ func NormalizeSandboxPolicy(p SandboxPolicy) (NormalizedSandboxPolicy, error) {
 		AllowNetwork:           p.AllowNetwork,
 		AllowFallback:          p.AllowFallback,
 		StrictMissingDenyWrite: p.StrictMissingDenyWrite,
-		DockerImageRef:         strings.TrimSpace(p.DockerImageRef),
 	}, nil
 }
 
-func normalizePolicyList(absRoot, canonRoot string, raw []string) ([]string, error) {
+func normalizePolicyList(absRoot, canonRoot string, raw []string, preserveFinalAlias bool) ([]string, error) {
 	if len(raw) == 0 {
 		return nil, nil
 	}
-	seen := make(map[string]struct{}, len(raw))
 	out := make([]string, 0, len(raw))
 	for _, entry := range raw {
 		trimmed := strings.TrimSpace(entry)
 		if trimmed == "" {
 			continue
 		}
-		norm, err := normalizePolicyPath(absRoot, canonRoot, trimmed)
+		clean, norm, err := normalizePolicyPath(absRoot, canonRoot, trimmed)
 		if err != nil {
 			return nil, err
 		}
-		if _, dup := seen[norm]; dup {
-			continue
-		}
-		seen[norm] = struct{}{}
 		out = append(out, norm)
+		if preserveFinalAlias && clean != norm {
+			// Protect the link itself as well as its target. Normalize the
+			// parent so the alias also matches paths used by sandbox backends.
+			parent, err := canonicalizeWithAncestor(filepath.Dir(clean), 0)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, filepath.Join(parent, filepath.Base(clean)))
+		}
 	}
 	slices.Sort(out)
-	return out, nil
+	return slices.Compact(out), nil
 }
 
-func normalizePolicyPath(absRoot, canonRoot, raw string) (string, error) {
+func normalizePolicyPath(absRoot, canonRoot, raw string) (string, string, error) {
 	p := raw
 	anchoredToRoot := false
 	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, "~\\") {
 		home, err := os.UserHomeDir()
 		if err != nil {
-			return "", fmt.Errorf("expand home for %q: %w", raw, err)
+			return "", "", fmt.Errorf("expand home for %q: %w", raw, err)
 		}
 		p = filepath.Join(home, p[1:])
 	} else if !filepath.IsAbs(p) {
@@ -236,12 +236,12 @@ func normalizePolicyPath(absRoot, canonRoot, raw string) (string, error) {
 	}
 	resolved, err := canonicalizeWithAncestor(cleanP, 0)
 	if err != nil {
-		return "", fmt.Errorf("canonicalize %q: %w", raw, err)
+		return "", "", fmt.Errorf("canonicalize %q: %w", raw, err)
 	}
 	if anchoredToRoot && !isWithinResolvedRoot(canonRoot, resolved) {
-		return "", fmt.Errorf("policy path %q resolves to %q outside sandbox root %q", raw, resolved, canonRoot)
+		return "", "", fmt.Errorf("policy path %q resolves to %q outside sandbox root %q", raw, resolved, canonRoot)
 	}
-	return resolved, nil
+	return cleanP, resolved, nil
 }
 
 // canonicalizeWithAncestor resolves symlinks along the longest existing ancestor
@@ -356,7 +356,6 @@ func (p NormalizedSandboxPolicy) PolicyHash() string {
 		AllowNetwork           bool     `json:"allow_network"`
 		AllowFallback          bool     `json:"allow_fallback"`
 		StrictMissingDenyWrite bool     `json:"strict_missing_deny_write"`
-		DockerImageRef         string   `json:"docker_image_ref"`
 	}{
 		Root:                   p.Root,
 		WritableRoots:          nonNilSlice(p.WritableRoots),
@@ -368,7 +367,6 @@ func (p NormalizedSandboxPolicy) PolicyHash() string {
 		AllowNetwork:           p.AllowNetwork,
 		AllowFallback:          p.AllowFallback,
 		StrictMissingDenyWrite: p.StrictMissingDenyWrite,
-		DockerImageRef:         p.DockerImageRef,
 	})
 	sum := sha256.Sum256(payload)
 	return hex.EncodeToString(sum[:8])

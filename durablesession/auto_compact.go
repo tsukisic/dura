@@ -28,7 +28,7 @@ func (s *Session) startModelCompaction(
 	}
 	ctx = transcript.WithCompactionReason(ctx, reason)
 	return task.Commit(ctx, func(tx *durable.Tx) error {
-		state, err := readState(tx)
+		state, err := s.readStateTx(tx)
 		if err != nil {
 			return err
 		}
@@ -38,6 +38,7 @@ func (s *Session) startModelCompaction(
 		if err != nil {
 			return err
 		}
+		s.clearAssistantProgress(tx, request.ID)
 		return tx.Wait(phaseCompaction, wait, wait.TaskID)
 	})
 }

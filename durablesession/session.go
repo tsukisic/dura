@@ -18,11 +18,24 @@ import (
 	"github.com/tsukisic/dura/transcript"
 )
 
+type conversationExecution struct {
+	convID             string
+	autoCompaction     sdk.AutoCompactionConfig
+	controls           *sdk.Controls
+	pin                *pinnedTools
+	entries            []transcript.Entry
+	messages           []agent.Message
+	detachSummaryRetry func()
+	transcriptMu       sync.Mutex
+}
+
+// Session projects one conversation. Only the root owns the runtime, child
+// registry, notification dispatcher, and background scheduler.
 type Session struct {
+	conversationExecution
 	rt              *durable.Runtime
 	path            string
 	cwd             string
-	convID          string
 	root            *Session
 	maxTurns        int
 	childCloser     func() error
@@ -30,8 +43,6 @@ type Session struct {
 	slotAcquire     func(context.Context) (func(), error)
 	onChildSettleTx func(*durable.Tx, durable.TurnSubmission, string) error
 	onChildSettled  func(durable.TurnSubmission, string)
-	autoCompaction  sdk.AutoCompactionConfig
-	controls        *sdk.Controls
 	testHook        func(event string) error
 
 	childrenMu  sync.Mutex
@@ -50,27 +61,25 @@ type Session struct {
 	backgroundProviders map[chan struct{}]struct{}
 	bg                  *backgroundRunner
 	runBackground       func(context.Context) error
-	detachSummaryRetry  func()
 	subagentHooks       []*subagentHookEntry
 	model               string
 	baseModel           string
 	system              string
 	catalog             map[string]toolBinding
 	specs               []declaredTool
-	pin                 *pinnedTools
 	toolCleanup         map[durable.TaskID]error
-	entries             []transcript.Entry
-	messages            []agent.Message
 	pending             durable.TaskID
+	retiredMessages     []transcript.Entry // committed tool results awaiting foreground event delivery
 	traceID             string
 	active              *operation
 	closed              bool
 
 	listeners       []*listener
 	emitMu          sync.Mutex
-	transcriptMu    sync.Mutex
 	turnAdmissionMu sync.Mutex
 	live            liveProgressState
+	lifeCtx         context.Context
+	cancelLife      context.CancelFunc
 	notify          notifyDispatcher
 	closeOnce       sync.Once
 	closeErr        error
@@ -83,8 +92,8 @@ type operation struct {
 	cancel            context.CancelFunc
 	done              chan struct{}
 	aborted           bool
+	skipIdleFlush     bool
 	compactionStarted durable.TaskID
-	deferredTurnOpen  bool
 	modelAttemptEnded bool
 }
 
@@ -114,7 +123,7 @@ func executionControls(config sdk.Config) (*sdk.Controls, error) {
 	return config.ExecutionControls()
 }
 
-func openSession(ctx context.Context, path string, config sdk.Config, opts Options, openRuntime func() (*durable.Runtime, error)) (*Session, error) {
+func openSession(ctx context.Context, path string, config sdk.Config, opts Options, openRuntime func() (*durable.Runtime, error)) (opened *Session, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -124,14 +133,16 @@ func openSession(ctx context.Context, path string, config sdk.Config, opts Optio
 	}
 	s := &Session{
 		path: path, cwd: config.CWD, provider: config.Provider, model: config.Model, baseModel: config.Model,
-		system: config.System, autoCompaction: config.AutoCompaction, controls: controls,
-		hooks: opts.Hooks, traceRec: opts.Trace, testHook: opts.TestHook,
+		system:                config.System,
+		conversationExecution: conversationExecution{autoCompaction: config.AutoCompaction, controls: controls},
+		hooks:                 opts.Hooks, traceRec: opts.Trace, testHook: opts.TestHook,
 		childResolver:   opts.ChildResolver,
 		slotAcquire:     opts.SlotAcquire,
 		onChildSettleTx: opts.OnChildSettleTx,
 		onChildSettled:  opts.OnChildSettled,
+		children:        make(map[string]*Session),
+		childInitMu:     make(map[string]*sync.Mutex),
 	}
-	s.live.init(ctx, opts.ProgressFlushInterval)
 	if _, err := s.SetTools(config.Tools); err != nil {
 		return nil, err
 	}
@@ -140,6 +151,13 @@ func openSession(ctx context.Context, path string, config sdk.Config, opts Optio
 		return nil, err
 	}
 	s.rt = rt
+	// The Open deadline governs startup only. Gates also wake after Open returns.
+	s.lifeCtx, s.cancelLife = context.WithCancel(context.WithoutCancel(ctx))
+	defer func() {
+		if opened == nil {
+			s.cancelLife()
+		}
+	}()
 	err = rt.Register(durable.TaskDefinition{
 		Kind: generationKind, Version: schemaVersion, InitialPhase: phasePrepare,
 		Phases: map[string]durable.PhaseFunc{
@@ -148,11 +166,10 @@ func openSession(ctx context.Context, path string, config sdk.Config, opts Optio
 			phaseAdvance:    s.routePhase((*Session).advance),
 			phaseCompaction: s.routePhase((*Session).afterModelCompaction),
 			phaseToolTasks:  s.routePhase((*Session).finishToolTasks),
-			phaseDeferred:   s.routePhase((*Session).pollDeferred),
 			phaseRetry:      s.routePhase((*Session).retryModelPhase),
 		},
-		Abort:   s.routePhase((*Session).abortGeneration),
-		OnFault: s.onGenerationFault,
+		Abort:      abortGeneration,
+		OnTerminal: s.settleGenerationTx,
 	})
 	if err == nil {
 		err = s.registerCompaction()
@@ -170,31 +187,10 @@ func openSession(ctx context.Context, path string, config sdk.Config, opts Optio
 		}
 		err = rt.Register(def)
 	}
-	var state persistedState
 	if err == nil {
-		s.entries, state, err = restore(ctx, rt)
-		s.pending = state.Active
-		s.traceID = state.TraceID
-		s.sessionID = state.SessionID
-		s.sessionContext = state.SessionContext
-		s.sessionHookApplied = state.SessionHookApplied
+		err = s.restoreConversation(ctx)
 	}
 	if err != nil {
-		return nil, errors.Join(err, rt.Close())
-	}
-	if err := s.restoreProgress(ctx); err != nil {
-		return nil, errors.Join(err, rt.Close())
-	}
-	projection, err := transcript.NewTree(ctx, s.entries)
-	if err != nil {
-		return nil, errors.Join(err, rt.Close())
-	}
-	s.messages = projection.Messages()
-	s.model = s.branchModel()
-	if state.NextModel != "" {
-		s.model = state.NextModel
-	}
-	if _, err := s.flushIdleCompactionWrites(ctx); err != nil {
 		return nil, errors.Join(err, rt.Close())
 	}
 	if err := s.flushModelSelection(ctx); err != nil {
@@ -222,6 +218,9 @@ func openSession(ctx context.Context, path string, config sdk.Config, opts Optio
 
 // Close suspends an active generation, waits for it, and closes SQLite.
 func (s *Session) Close() error {
+	if s.isChild() {
+		return s.evictChild(s.conversationID(), s)
+	}
 	_, err := s.closeSession(false)
 	return err
 }
@@ -230,6 +229,9 @@ func (s *Session) Close() error {
 // closes SQLite while retaining the exact .dura-owner.lock FD as a fresh
 // unconsumed *durable.OwnerHandle (zero cross-process unlock gap).
 func (s *Session) CloseRetainingOwnership() (*durable.OwnerHandle, error) {
+	if s.isChild() {
+		return nil, errors.New("durablesession: only the root session owns the runtime")
+	}
 	return s.closeSession(true)
 }
 
@@ -256,7 +258,7 @@ func (s *Session) closeSession(retainOwner bool) (*durable.OwnerHandle, error) {
 			<-active.done
 		}
 		<-inputDone
-		liveCloseErr := s.stopLiveProgress()
+		s.cancelLife()
 		s.releasePin()
 		var rtCloseErr error
 		if retainOwner {
@@ -264,7 +266,7 @@ func (s *Session) closeSession(retainOwner bool) (*durable.OwnerHandle, error) {
 		} else {
 			rtCloseErr = s.rt.Close()
 		}
-		s.closeErr = errors.Join(liveCloseErr, rtCloseErr)
+		s.closeErr = rtCloseErr
 		if bg != nil {
 			<-bg.done
 			if bg.err != nil && !errors.Is(bg.err, context.Canceled) && !errors.Is(bg.err, durable.ErrClosed) {
@@ -318,7 +320,7 @@ func (s *Session) SetModel(model string) error {
 
 	entry := transcript.Entry{Type: transcript.EntryBranch, Model: model}
 	err := s.rt.Transaction(context.Background(), func(tx *durable.Tx) error {
-		state, err := readState(tx)
+		state, err := s.readStateTx(tx)
 		if err != nil {
 			return err
 		}
@@ -329,13 +331,13 @@ func (s *Session) SetModel(model string) error {
 			if model == recorded {
 				state.NextModel = ""
 			}
-			return tx.PutDocument(stateDocument, state)
+			return s.putStateTx(tx, state)
 		}
 		if state.Active != 0 || state.head() != head {
 			return transcript.ErrStoreConflict
 		}
 		state.NextModel = ""
-		return appendEntry(tx, &state, &entry)
+		return s.appendEntryTx(tx, &state, &entry)
 	})
 	if err != nil {
 		return err
@@ -360,13 +362,13 @@ func (s *Session) flushModelSelection(ctx context.Context) error {
 	}
 	entry := transcript.Entry{Type: transcript.EntryBranch}
 	err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
-		state, err := readState(tx)
+		state, err := s.readStateTx(tx)
 		if err != nil || state.Active != 0 || state.NextModel == "" {
 			return err
 		}
 		entry.Model = state.NextModel
 		state.NextModel = ""
-		return appendEntry(tx, &state, &entry)
+		return s.appendEntryTx(tx, &state, &entry)
 	})
 	if err != nil {
 		return err
@@ -453,7 +455,7 @@ func (s *Session) Abort() {
 	// A round with independent tool tasks can cancel those tasks while the
 	// scheduler is running, so their cleanup can use the live scheduler.
 	task, err := s.rt.GetTask(op.life, id)
-	if err == nil && (task.Phase == phaseDeferred || task.Phase == phaseRetry) {
+	if err == nil && task.Phase == phaseRetry {
 		// Persist the abort before interrupting the timed wait.
 		if abortErr := s.markAborted(op.life, id); abortErr != nil &&
 			!errors.Is(abortErr, context.Canceled) && !errors.Is(abortErr, durable.ErrClosed) {
@@ -476,7 +478,7 @@ func (s *Session) abortParked(id durable.TaskID) {
 	}
 	s.mu.Unlock()
 	err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
-		state, err := readState(tx)
+		state, err := s.readStateTx(tx)
 		if err != nil || state.Active != id {
 			return err
 		}
@@ -485,9 +487,10 @@ func (s *Session) abortParked(id durable.TaskID) {
 			return err
 		}
 		state.Aborted = true
-		state.Steer = pruneAbortedQueue(state.Steer)
-		state.FollowUp = pruneAbortedQueue(state.FollowUp)
-		if err := tx.PutDocument(stateDocument, state); err != nil {
+		if err := withdrawQueuedInputs(tx, s.conversationID(), &state, "aborted"); err != nil {
+			return err
+		}
+		if err := s.putStateTx(tx, state); err != nil {
 			return err
 		}
 		if err := cancelModelCompaction(tx, task); err != nil {
@@ -571,6 +574,9 @@ func (s *Session) run(ctx context.Context, input *agent.Message) (err error) {
 	var end agent.Event
 	defer func() { err = s.endOperation(op, end, err) }()
 
+	// started tracks whether this operation already emitted EventAgentStart for
+	// the generation it is driving; the whole operation shares one start/end pair.
+	var started bool
 	if pending != 0 {
 		task, err := s.rt.GetTask(op.ctx, pending)
 		if err != nil {
@@ -583,7 +589,6 @@ func (s *Session) run(ctx context.Context, input *agent.Message) (err error) {
 			}
 			s.emit(end)
 			end = agent.Event{}
-			pending = 0
 		} else {
 			preState, stateErr := s.readTaskState(op.ctx)
 			if stateErr != nil {
@@ -591,6 +596,7 @@ func (s *Session) run(ctx context.Context, input *agent.Message) (err error) {
 			}
 			preAborted := isSessionAbortCancel(preState, task)
 			end.Type = agent.EventAgentEnd
+			started = true
 			s.emit(agent.Event{Type: agent.EventAgentStart})
 			driveErr := s.drive(op, pending)
 			if driveErr != nil {
@@ -616,69 +622,51 @@ func (s *Session) run(ctx context.Context, input *agent.Message) (err error) {
 				settledEnd.Error = driveErr.Error()
 				s.emit(settledEnd)
 				end = agent.Event{}
-				pending = 0
+				started = false
 			}
 		}
 	}
-	if input == nil {
-		if pending != 0 {
-			return nil
+	// Each admitted generation decides its own receipt: a root follow-up left in
+	// the inbox by a completed generation is never settled together with it.
+	// Drain the queue into a fresh generation per admitted batch so one failure
+	// cannot retroactively fail an answer that already completed.
+	for {
+		if input == nil {
+			hasQueued, qErr := s.hasQueuedInput(op.ctx)
+			if qErr != nil {
+				return qErr
+			}
+			if !hasQueued {
+				return nil
+			}
 		}
-		hasQueued, qErr := s.hasQueuedInput(op.ctx)
-		if qErr != nil || !hasQueued {
-			return qErr
+		if err := s.ensureSessionStartHook(op.ctx); err != nil {
+			return err
 		}
-		return s.runQueued(op, &end)
+		s.mu.Lock()
+		request := s.newRequest()
+		s.mu.Unlock()
+		id, entries, submitErr := s.submitRoot(op.ctx, input, generationStart{Request: request})
+		if submitErr != nil || id == 0 {
+			s.releasePin()
+			return submitErr
+		}
+		input = nil
+		s.mu.Lock()
+		s.pending = id
+		s.mu.Unlock()
+		if !started {
+			started = true
+			end.Type = agent.EventAgentEnd
+			s.emit(agent.Event{Type: agent.EventAgentStart})
+		}
+		for _, entry := range entries {
+			s.emitMessage(entry, entry.Message != nil && entry.Message.Role == "user", "")
+		}
+		if err := s.drive(op, id); err != nil {
+			return err
+		}
 	}
-	if err := s.ensureSessionStartHook(op.ctx); err != nil {
-		return err
-	}
-	s.mu.Lock()
-	request := s.newRequest()
-	s.mu.Unlock()
-	id, entries, err := s.submit(op.ctx, *input, generationStart{Request: request})
-	if err != nil {
-		s.releasePin()
-		return err
-	}
-	s.mu.Lock()
-	s.pending = id
-	s.mu.Unlock()
-	if pending == 0 {
-		end.Type = agent.EventAgentEnd
-		s.emit(agent.Event{Type: agent.EventAgentStart})
-	}
-	for _, entry := range entries {
-		s.publishMessage(entry, entry.Message.Role == "user")
-	}
-	return s.drive(op, id)
-}
-
-func (s *Session) runQueued(op *operation, end *agent.Event) error {
-	if err := s.ensureSessionStartHook(op.ctx); err != nil {
-		return err
-	}
-	s.mu.Lock()
-	request := s.newRequest()
-	s.mu.Unlock()
-	id, entries, err := s.submitQueued(op.ctx, generationStart{Request: request})
-	if err != nil {
-		s.releasePin()
-		return err
-	}
-	if id == 0 {
-		s.releasePin()
-		return nil
-	}
-	s.mu.Lock()
-	s.pending = id
-	s.mu.Unlock()
-	end.Type = agent.EventAgentEnd
-	s.emit(agent.Event{Type: agent.EventAgentStart})
-	for _, entry := range entries {
-		s.publishMessage(entry, entry.Message != nil && entry.Message.Role == "user")
-	}
-	return s.drive(op, id)
 }
 
 // TraceID returns the persisted trace identifier for this session, if set.
@@ -701,149 +689,59 @@ func (s *Session) identityContext(ctx context.Context) context.Context {
 	return agent.WithIdentity(ctx, id)
 }
 
-func (s *Session) submit(ctx context.Context, message agent.Message, start generationStart) (durable.TaskID, []transcript.Entry, error) {
-	var id durable.TaskID
-	var traceID string
-	var sessionID string
-	var placements []compactionPlacement
-	turnKey := rand.Text()
-	entries := incompleteToolResults(s.Messages())
-	s.mu.Lock()
-	lastSelection := transcript.BranchModel(s.entries, s.head())
-	s.mu.Unlock()
-	entry := transcript.MessageEntry(message)
-	if lastSelection != start.Request.Model {
-		entry.Model = start.Request.Model
-	}
-	entries = append(entries, entry)
-	inputHash, err := hashTurnMessage(message)
-	if err != nil {
-		return 0, nil, err
-	}
-	err = s.rt.Transaction(ctx, func(tx *durable.Tx) error {
-		state, err := readState(tx)
-		if err != nil {
-			return err
-		}
-		if state.Active != 0 {
-			return sdk.ErrBusy
-		}
-		placements, err = s.placeCompactionWrites(ctx, tx, &state, nil)
-		if err != nil {
-			return err
-		}
-		id, err = tx.Submit(durable.Submission{
-			Key: turnKey, Kind: generationKind, Version: schemaVersion, Input: start,
-		})
-		if err != nil {
-			return err
-		}
-		state.Active = id
-		if err := s.clearProgress(tx); err != nil {
-			return err
-		}
-		if reqTrace := agent.IdentityFromContext(ctx).TraceID; reqTrace != "" {
-			state.TraceID = reqTrace
-		} else if state.TraceID == "" {
-			state.TraceID = rand.Text()
-		}
-		if state.SessionID == "" {
-			state.SessionID = rand.Text()
-		}
-		traceID = state.TraceID
-		sessionID = state.SessionID
-		for i := range entries {
-			if err := appendEntry(tx, &state, &entries[i]); err != nil {
-				return err
-			}
-		}
-		if _, err := tx.PutSubmission(durable.TurnSubmission{
-			ConversationID: durable.RootConversationID,
-			TurnKey:        turnKey,
-			InputHash:      inputHash,
-			GenerationID:   id,
-			UserEntryID:    entries[len(entries)-1].ID,
-			Status:         durable.SubmissionRunning,
-		}); err != nil {
-			return err
-		}
-		return nil
-	})
-	if err == nil {
-		s.mu.Lock()
-		s.traceID = traceID
-		if sessionID != "" {
-			s.sessionID = sessionID
-		}
-		s.mu.Unlock()
-		s.publishCompactionPlacements(placements)
-	}
-	return id, entries, err
-}
-
 func (s *Session) hasQueuedInput(ctx context.Context) (bool, error) {
 	state, err := s.readTaskState(ctx)
 	if err != nil {
 		return false, err
 	}
-	return len(state.Steer) > 0 || len(state.FollowUp) > 0, nil
+	return state.hasQueuedInput(), nil
 }
 
-func (s *Session) submitQueued(ctx context.Context, start generationStart) (durable.TaskID, []transcript.Entry, error) {
-	var id durable.TaskID
-	var traceID string
-	var sessionID string
-	var placements []compactionPlacement
-	var entries []transcript.Entry
+func (s *Session) submitRoot(ctx context.Context, message *agent.Message, start generationStart) (durable.TaskID, []transcript.Entry, error) {
+	var (
+		id        durable.TaskID
+		res       inboxResult
+		entries   []transcript.Entry
+		inputHash string
+		err       error
+	)
+	if message != nil {
+		if inputHash, err = hashTurnMessage(*message); err != nil {
+			return 0, nil, err
+		}
+	}
 	incomplete := incompleteToolResults(s.Messages())
 	s.mu.Lock()
 	lastSelection := transcript.BranchModel(s.entries, s.head())
 	s.mu.Unlock()
-	steering, followUp := s.controls.QueueModes()
-	turnKey := rand.Text()
-	err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
-		state, err := readState(tx)
+	opts := inboxOptions{Boundary: boundaryAdmitInput}
+	if message == nil {
+		steering, followUp := s.controls.QueueModes()
+		opts = inboxOptions{Boundary: boundaryAdmitQueued, SteeringMode: steering, FollowUpMode: followUp}
+	}
+	err = s.rt.Transaction(ctx, func(tx *durable.Tx) error {
+		state, err := s.readStateTx(tx)
 		if err != nil {
 			return err
 		}
 		if state.Active != 0 {
 			return sdk.ErrBusy
 		}
+		if res, err = placeInbox(ctx, tx, s.conversationID(), &state, opts); err != nil {
+			return err
+		}
 		var inputs []agent.Message
-		switch {
-		case len(state.Steer) > 0:
-			inputs = takeQueuedMessages(&state.Steer, steering)
-		case len(state.FollowUp) > 0:
-			inputs = takeQueuedMessages(&state.FollowUp, followUp)
-		default:
-			return nil
+		if message != nil {
+			inputs = []agent.Message{*message}
+		} else {
+			if len(res.Selected) == 0 {
+				return nil
+			}
+			for _, item := range res.Selected {
+				inputs = append(inputs, item.Input.Message)
+			}
 		}
-		placements, err = s.placeCompactionWrites(ctx, tx, &state, nil)
-		if err != nil {
-			return err
-		}
-		id, err = tx.Submit(durable.Submission{
-			Key: turnKey, Kind: generationKind, Version: schemaVersion, Input: start,
-		})
-		if err != nil {
-			return err
-		}
-		state.Active = id
-		if err := s.clearProgress(tx); err != nil {
-			return err
-		}
-		if reqTrace := agent.IdentityFromContext(ctx).TraceID; reqTrace != "" {
-			state.TraceID = reqTrace
-		} else if state.TraceID == "" {
-			state.TraceID = rand.Text()
-		}
-		if state.SessionID == "" {
-			state.SessionID = rand.Text()
-		}
-		traceID = state.TraceID
-		sessionID = state.SessionID
-		entries = make([]transcript.Entry, 0, len(incomplete)+len(inputs))
-		entries = append(entries, incomplete...)
+		entries = append(make([]transcript.Entry, 0, len(incomplete)+len(inputs)), incomplete...)
 		for i, input := range inputs {
 			entry := transcript.MessageEntry(input)
 			if i == 0 && lastSelection != start.Request.Model {
@@ -851,34 +749,26 @@ func (s *Session) submitQueued(ctx context.Context, start generationStart) (dura
 			}
 			entries = append(entries, entry)
 		}
-		for i := range entries {
-			if err := appendEntry(tx, &state, &entries[i]); err != nil {
+		submission := durable.TurnSubmission{ConversationID: s.conversationID(), TurnKey: rand.Text(), InputHash: inputHash}
+		if len(res.Selected) > 0 {
+			submission, err = queuedReceipt(tx, s.conversationID(), res.Selected[len(res.Selected)-1])
+			if err != nil {
 				return err
 			}
 		}
-		userEntryID := ""
-		if len(entries) > 0 {
-			userEntryID = entries[len(entries)-1].ID
-		}
-		if _, err := tx.PutSubmission(durable.TurnSubmission{
-			ConversationID: durable.RootConversationID,
-			TurnKey:        turnKey,
-			GenerationID:   id,
-			UserEntryID:    userEntryID,
-			Status:         durable.SubmissionRunning,
-		}); err != nil {
+		sub, err := s.admitSubmission(tx, &state, admission{
+			submission: submission, queued: res.Selected, start: start, entries: entries,
+			traceID: agent.IdentityFromContext(ctx).TraceID,
+		})
+		if err != nil {
 			return err
 		}
+		id = sub.GenerationID
+		s.cacheAdmittedTx(tx, state, res.Placements, entries)
 		return nil
 	})
 	if err == nil && id != 0 {
-		s.mu.Lock()
-		s.traceID = traceID
-		if sessionID != "" {
-			s.sessionID = sessionID
-		}
-		s.mu.Unlock()
-		s.publishCompactionPlacements(placements)
+		s.emitCompactionPlacements(res.Placements)
 	}
 	return id, entries, err
 }
@@ -956,61 +846,44 @@ func (s *Session) drive(op *operation, id durable.TaskID) error {
 }
 
 func (s *Session) retire(ctx context.Context, task durable.Task) error {
-	var missing []transcript.Entry
-	if task.Kind == generationKind && task.Status != durable.Completed {
-		missing = incompleteToolResults(s.Messages())
-	}
-	var entries []transcript.Entry
-	if err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
-		state, err := readState(tx)
-		if err != nil {
-			return err
-		}
-		if state.Active == 0 {
-			if task.Kind == generationKind {
-				if err := settleTurnSubmission(tx, task.ID, turnStatusFromTask(task), task.Error); err != nil {
+	if task.Kind == compactionKind {
+		if err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
+			state, err := s.readStateTx(tx)
+			if err != nil || state.Active == 0 {
+				return err
+			}
+			if state.Active != task.ID {
+				return transcript.ErrStoreConflict
+			}
+			if task.Status == durable.Canceled || state.Aborted {
+				if err := withdrawQueuedInputs(tx, s.conversationID(), &state, "aborted"); err != nil {
 					return err
 				}
-				return tx.PutDocument(stateDocument, state)
 			}
-			return nil
+			return s.putStateTx(tx, state.idle())
+		}); err != nil {
+			return err
 		}
-		if state.Active != task.ID {
-			return transcript.ErrStoreConflict
-		}
-		// The scheduler can settle a task between the assistant's tool calls
-		// and their results. Close the tool exchange as we clear the generation.
-		entries = missing
-		for i := range entries {
-			if err := appendEntry(tx, &state, &entries[i]); err != nil {
-				return err
-			}
-		}
-		if task.Kind == generationKind {
-			if err := s.clearLiveProgressTx(tx); err != nil {
-				return err
-			}
-			if err := settleTurnSubmission(tx, task.ID, turnStatusFromTask(task), task.Error); err != nil {
-				return err
-			}
-		}
-		if task.Status == durable.Canceled || state.Aborted {
-			state.Steer = pruneAbortedQueue(state.Steer)
-			state.FollowUp = pruneAbortedQueue(state.FollowUp)
-		}
-		return tx.PutDocument(stateDocument, state.idle())
-	}); err != nil {
-		return err
 	}
+	s.retireProjection(task.ID)
+	return nil
+}
+
+func (s *Session) retireProjection(id durable.TaskID) {
 	s.mu.Lock()
+	if s.pending != id {
+		s.mu.Unlock()
+		return
+	}
 	s.pending = 0
 	s.inputCalls.Cancel()
+	entries := s.retiredMessages
+	s.retiredMessages = nil
 	s.mu.Unlock()
 	s.releasePin()
 	for _, entry := range entries {
-		s.publishMessage(entry, false)
+		s.emit(agent.Event{Type: agent.EventMessageEnd, EntryID: entry.ID, Message: entry.Message})
 	}
-	return nil
 }
 
 func (s *Session) markAborted(ctx context.Context, id durable.TaskID) error {
@@ -1020,7 +893,7 @@ func (s *Session) markAborted(ctx context.Context, id durable.TaskID) error {
 	}
 	s.mu.Unlock()
 	return s.rt.Transaction(ctx, func(tx *durable.Tx) error {
-		state, err := readState(tx)
+		state, err := s.readStateTx(tx)
 		if err != nil || state.Active != id || state.Aborted {
 			return err
 		}
@@ -1029,15 +902,16 @@ func (s *Session) markAborted(ctx context.Context, id durable.TaskID) error {
 			return err
 		}
 		state.Aborted = true
-		state.Steer = pruneAbortedQueue(state.Steer)
-		state.FollowUp = pruneAbortedQueue(state.FollowUp)
-		if err := tx.PutDocument(stateDocument, state); err != nil {
+		if err := withdrawQueuedInputs(tx, s.conversationID(), &state, "aborted"); err != nil {
+			return err
+		}
+		if err := s.putStateTx(tx, state); err != nil {
 			return err
 		}
 		if _, err := tx.CancelForegroundSubtree(s.conversationID(), context.Canceled.Error()); err != nil {
 			return err
 		}
-		if task.Kind == compactionKind || task.Phase == phaseDeferred || task.Phase == phaseRetry {
+		if task.Kind == compactionKind || task.Phase == phaseRetry {
 			return tx.Cancel(id, context.Canceled.Error())
 		}
 		if err := cancelModelCompaction(tx, task); err != nil {
@@ -1052,8 +926,8 @@ func (s *Session) endOperation(op *operation, event agent.Event, err error) erro
 	defer s.emitMu.Unlock()
 	s.transcriptMu.Lock()
 	var placements []compactionPlacement
-	if err == nil && op.life.Err() == nil {
-		placements, err = s.flushIdleCompactionWrites(op.life)
+	if err == nil && op.life.Err() == nil && !op.skipIdleFlush {
+		placements, err = s.flushIdleWrites(op.life)
 		if err == nil {
 			err = s.flushModelSelection(op.life)
 		}
@@ -1094,6 +968,10 @@ func (s *Session) enqueueMessage(message agent.Message, steer bool, onAbort stri
 	}
 	message = transcript.CloneMessage(message)
 	keep := onAbort == QueueOnAbortKeep
+	mode := inboxFollowUp
+	if steer {
+		mode = inboxSteer
+	}
 
 	s.mu.Lock()
 	op, id := s.active, s.pending
@@ -1119,17 +997,11 @@ func (s *Session) enqueueMessage(message agent.Message, steer bool, onAbort stri
 
 	if keep {
 		return s.rt.Transaction(ctx, func(tx *durable.Tx) error {
-			state, err := readState(tx)
+			state, err := s.readStateTx(tx)
 			if err != nil {
 				return err
 			}
-			item := QueuedMessage{Message: message, OnAbort: QueueOnAbortKeep}
-			if steer {
-				state.Steer = append(state.Steer, item)
-			} else {
-				state.FollowUp = append(state.FollowUp, item)
-			}
-			return tx.PutDocument(stateDocument, state)
+			return enqueueInput(tx, s.conversationID(), &state, mode, QueuedMessage{Message: message, OnAbort: onAbort})
 		})
 	}
 
@@ -1148,7 +1020,7 @@ func (s *Session) enqueueMessage(message agent.Message, steer bool, onAbort stri
 		return sdk.ErrIdle
 	}
 	err = s.rt.Transaction(ctx, func(tx *durable.Tx) error {
-		state, err := readState(tx)
+		state, err := s.readStateTx(tx)
 		if err != nil {
 			return err
 		}
@@ -1162,13 +1034,7 @@ func (s *Session) enqueueMessage(message agent.Message, steer bool, onAbort stri
 		if !acceptsInput(task) {
 			return sdk.ErrIdle
 		}
-		item := QueuedMessage{Message: message, OnAbort: onAbort}
-		if steer {
-			state.Steer = append(state.Steer, item)
-		} else {
-			state.FollowUp = append(state.FollowUp, item)
-		}
-		return tx.PutDocument(stateDocument, state)
+		return enqueueInput(tx, s.conversationID(), &state, mode, QueuedMessage{Message: message, OnAbort: onAbort})
 	})
 	if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 		return sdk.ErrIdle
@@ -1187,6 +1053,10 @@ func (s *Session) publishTypedMessage(entry transcript.Entry, start bool, toolNa
 		s.messages = append(s.messages, visible)
 	}
 	s.mu.Unlock()
+	s.emitMessage(entry, start, toolName)
+}
+
+func (s *Session) emitMessage(entry transcript.Entry, start bool, toolName string) {
 	event := agent.Event{
 		EntryID: entry.ID, Message: entry.Message, ToolName: toolName,
 		StopReason: entry.StopReason, Usage: entry.Usage,
@@ -1220,6 +1090,15 @@ func (s *Session) emit(event agent.Event) {
 	s.emitMu.Lock()
 	defer s.emitMu.Unlock()
 	s.deliver(event)
+}
+
+// EmitEvent publishes an event to the root session's subscribers. Callers use
+// it for events that are not produced by a turn (such as subagent lifecycle
+// transitions) and must only call it after the transaction that produced the
+// event committed: emitting while a SQLite transaction is open would let
+// observers observe state the write has not committed yet.
+func (s *Session) EmitEvent(event agent.Event) {
+	s.Root().emit(event)
 }
 
 func (s *Session) deliver(event agent.Event) {

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/durable"
@@ -257,11 +258,25 @@ func TestSupervisorBlocksDriftedSubagentToolCatalog(t *testing.T) {
 		t.Fatalf("UpsertSupervisedRun: %v", err)
 	}
 
-	d.ReconcileSupervisedRuns(ctx)
-
-	got, ok, err := d.Store().GetSupervisedRun(ctx, "sess-child-drift")
-	if err != nil || !ok {
-		t.Fatalf("GetSupervisedRun: ok=%v err=%v", ok, err)
+	// The startup supervisor goroutine may already have claimed the worker slot
+	// for this session, causing a direct ReconcileSupervisedRuns call to return
+	// early while inspection is still running in the background. Poll until the
+	// reconciliation settles.
+	var (
+		got SupervisedRun
+		ok  bool
+	)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		d.ReconcileSupervisedRuns(ctx)
+		got, ok, err = d.Store().GetSupervisedRun(ctx, "sess-child-drift")
+		if err != nil || !ok {
+			t.Fatalf("GetSupervisedRun: ok=%v err=%v", ok, err)
+		}
+		if got.State != RunStateActive || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	if got.State != RunStateNeedsAttention || got.Reason != "tool_fingerprint_mismatch" {
 		t.Fatalf("expected needs_attention/tool_fingerprint_mismatch, got state=%q reason=%q lastError=%q", got.State, got.Reason, got.LastError)

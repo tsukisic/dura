@@ -21,15 +21,15 @@ func (s *Session) CompactionUsage(ctx context.Context) (map[string]agent.Usage, 
 	var usage map[string]agent.Usage
 	err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
 		var err error
-		usage, err = readCompactionUsage(tx)
+		usage, err = s.readCompactionUsage(tx)
 		return err
 	})
 	return usage, err
 }
 
-func readCompactionUsage(tx *durable.Tx) (map[string]agent.Usage, error) {
+func (s *Session) readCompactionUsage(tx *durable.Tx) (map[string]agent.Usage, error) {
 	usage := make(map[string]agent.Usage)
-	doc, err := tx.Document(compactionUsageDocument)
+	doc, err := tx.ConversationDocument(s.conversationID(), compactionUsageDocument)
 	if errors.Is(err, durable.ErrNotFound) {
 		return usage, nil
 	}
@@ -40,18 +40,18 @@ func readCompactionUsage(tx *durable.Tx) (map[string]agent.Usage, error) {
 	return usage, err
 }
 
-func recordCompactionUsage(tx *durable.Tx, model string, usage agent.Usage) error {
+func (s *Session) recordCompactionUsage(tx *durable.Tx, model string, usage agent.Usage) error {
 	if usage == (agent.Usage{}) {
 		return nil
 	}
-	models, err := readCompactionUsage(tx)
+	models, err := s.readCompactionUsage(tx)
 	if err != nil {
 		return err
 	}
 	total := models[model]
 	addUsage(&total, usage)
 	models[model] = total
-	return tx.PutDocument(compactionUsageDocument, models)
+	return tx.PutConversationDocument(s.conversationID(), compactionUsageDocument, models)
 }
 
 func addUsage(total *agent.Usage, usage agent.Usage) {

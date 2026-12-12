@@ -60,6 +60,7 @@ type Model struct {
 	apiKeyEnv       string
 	thinkingMap     map[ThinkingLevel]*string
 	endpointProfile *EndpointProfile
+	builtin         bool
 }
 
 // UsesEndpointProfile reports whether the route belongs to a configured endpoint.
@@ -274,13 +275,13 @@ func builtinModels() []Model {
 	levels := func(values ...ThinkingLevel) []ThinkingLevel { return values }
 	return []Model{
 		{Provider: "openai", API: OpenAIResponses, ID: "gpt-5.4", Name: "GPT-5.4", ContextWindow: 272000, Aliases: []string{"gpt"}, apiKeyEnv: "OPENAI_API_KEY",
-			ThinkingLevels: levels(ThinkingOff, ThinkingLow, ThinkingMedium, ThinkingHigh, ThinkingXHigh)},
+			ThinkingLevels: levels(ThinkingOff, ThinkingLow, ThinkingMedium, ThinkingHigh, ThinkingXHigh), builtin: true},
 		{Provider: "openai", API: OpenAIResponses, ID: "gpt-6.2-sol", Name: "GPT-6.2 Sol", ContextWindow: 272000, apiKeyEnv: "OPENAI_API_KEY",
-			ThinkingLevels: levels(ThinkingOff, ThinkingLow, ThinkingMedium, ThinkingHigh, ThinkingXHigh)},
+			ThinkingLevels: levels(ThinkingOff, ThinkingLow, ThinkingMedium, ThinkingHigh, ThinkingXHigh), builtin: true},
 		{Provider: "deepseek", API: OpenAIChatCompletions, ID: "deepseek-flash", Name: "DeepSeek Flash", ContextWindow: 1000000, Aliases: []string{"flash"}, apiKeyEnv: "DEEPSEEK_API_KEY",
-			DeepSeekThinking: true, ThinkingLevels: levels(ThinkingOff, ThinkingLow, ThinkingHigh, ThinkingMax)},
+			DeepSeekThinking: true, ThinkingLevels: levels(ThinkingOff, ThinkingLow, ThinkingHigh, ThinkingMax), builtin: true},
 		{Provider: "deepseek", API: OpenAIChatCompletions, ID: "deepseek-reasoner", Name: "DeepSeek Reasoner", apiKeyEnv: "DEEPSEEK_API_KEY",
-			DeepSeekThinking: true, ThinkingLevels: levels(ThinkingOff, ThinkingHigh)},
+			DeepSeekThinking: true, ThinkingLevels: levels(ThinkingOff, ThinkingHigh), builtin: true},
 	}
 }
 
@@ -303,6 +304,7 @@ func (r *Registry) apply(file registryFile) error {
 		for i := range r.models {
 			if r.models[i].Provider == name {
 				applyRoute(&r.models[i], provider.routeEntry)
+				r.models[i].builtin = false
 			}
 		}
 		for _, entry := range provider.Models {
@@ -448,11 +450,33 @@ func cloneModel(model Model) Model {
 	return model
 }
 
-// List returns all configured models ordered by provider and ID.
+func (m Model) isAvailable() bool {
+	if !m.builtin {
+		return true
+	}
+	return strings.TrimSpace(m.Config().APIKey) != ""
+}
+
+// List returns all registered models ordered by provider and ID, including
+// unconfigured built-in routes. Prefer Available when rendering selectable
+// model lists for CLI, TUI, or ACP clients.
 func (r *Registry) List() []Model {
 	models := make([]Model, 0, len(r.models))
 	for _, model := range r.models {
 		models = append(models, cloneModel(model))
+	}
+	return models
+}
+
+// Available returns registered models ready to display and select, ordered by
+// provider and ID. Built-in routes that were not explicitly configured in
+// models.json are omitted unless their credential environment variable is set.
+func (r *Registry) Available() []Model {
+	models := make([]Model, 0, len(r.models))
+	for _, model := range r.models {
+		if model.isAvailable() {
+			models = append(models, cloneModel(model))
+		}
 	}
 	return models
 }
@@ -751,6 +775,7 @@ func (r *Registry) OverrideModel(model Model, api API, key string, deepSeekThink
 		model.DeepSeekThinking = true
 		model.ThinkingLevels = defaultThinkingLevels(model)
 	}
+	model.builtin = false
 	if _, err := New(model.Config()); err != nil {
 		return err
 	}

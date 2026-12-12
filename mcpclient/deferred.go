@@ -8,9 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"slices"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/tsukisic/dura/agent"
 )
@@ -97,7 +97,7 @@ func toolSchemaBytes(t agent.Tool) int {
 // remain eager untouched (preserving legacy single-endpoint --mcp-url behavior
 // and durable checkpoint fingerprints).
 //
-// Named MCP servers are evaluated in deterministic sorted server-name order:
+// Each named MCP server is evaluated independently:
 //   - If toolCount <= maxEagerTools && schemaBytes <= maxEagerSchemaBytes,
 //     all tools from that server remain eager in their original relative order.
 //   - Otherwise, all tools from that server are folded into the deferred pool,
@@ -109,11 +109,8 @@ func PartitionDeferredTools(tools []agent.Tool, opts DeferredOptions) (eager []a
 		count       int
 		schemaBytes int
 	}
-	statsByServer := make(map[string]*serverStats)
+	statsByServer := make(map[string]serverStats)
 	for _, t := range tools {
-		if t == nil {
-			continue
-		}
 		info, ok := t.(RemoteToolInfo)
 		if !ok {
 			continue
@@ -123,26 +120,9 @@ func PartitionDeferredTools(tools []agent.Tool, opts DeferredOptions) (eager []a
 			continue
 		}
 		st := statsByServer[srv]
-		if st == nil {
-			st = &serverStats{}
-			statsByServer[srv] = st
-		}
 		st.count++
 		st.schemaBytes += toolSchemaBytes(t)
-	}
-
-	serverNames := make([]string, 0, len(statsByServer))
-	for srv := range statsByServer {
-		serverNames = append(serverNames, srv)
-	}
-	slices.Sort(serverNames)
-
-	deferredServers := make(map[string]bool, len(serverNames))
-	for _, srv := range serverNames {
-		st := statsByServer[srv]
-		if st.count > maxTools || st.schemaBytes > maxBytes {
-			deferredServers[srv] = true
-		}
+		statsByServer[srv] = st
 	}
 
 	for _, t := range tools {
@@ -151,7 +131,8 @@ func PartitionDeferredTools(tools []agent.Tool, opts DeferredOptions) (eager []a
 		}
 		if info, ok := t.(RemoteToolInfo); ok {
 			srv := strings.TrimSpace(info.ServerName())
-			if srv != "" && deferredServers[srv] {
+			st := statsByServer[srv]
+			if st.count > maxTools || st.schemaBytes > maxBytes {
 				deferred = append(deferred, t)
 				continue
 			}
@@ -214,40 +195,22 @@ func ApplyDeferredProxy(tools []agent.Tool, readOnly bool, opts DeferredOptions)
 // containing only sorted server names and bare tool names (zero schemas and
 // zero descriptions). Returns "" when no deferred tools are present.
 func FormatDeferredCatalogBlock(tools []agent.Tool) string {
-	var summaries []DeferredToolSummary
-	for _, tl := range tools {
-		if tl == nil {
-			continue
-		}
-		if provider, ok := tl.(DeferredCatalogProvider); ok {
-			summaries = append(summaries, provider.DeferredCatalog()...)
-		}
-	}
-	if len(summaries) == 0 {
-		return ""
-	}
-
 	byServer := make(map[string][]string)
-	seenByServer := make(map[string]map[string]bool)
-	for _, s := range summaries {
-		srv := strings.TrimSpace(s.Server)
-		name := strings.TrimSpace(s.RemoteName)
-		if name == "" {
-			name = strings.TrimSpace(s.FullName)
-		}
-		if srv == "" || name == "" {
+	for _, tl := range tools {
+		provider, ok := tl.(DeferredCatalogProvider)
+		if !ok {
 			continue
 		}
-		seen := seenByServer[srv]
-		if seen == nil {
-			seen = make(map[string]bool)
-			seenByServer[srv] = seen
+		for _, summary := range provider.DeferredCatalog() {
+			server := strings.TrimSpace(summary.Server)
+			name := strings.TrimSpace(summary.RemoteName)
+			if name == "" {
+				name = strings.TrimSpace(summary.FullName)
+			}
+			if server != "" && name != "" {
+				byServer[server] = append(byServer[server], name)
+			}
 		}
-		if seen[name] {
-			continue
-		}
-		seen[name] = true
-		byServer[srv] = append(byServer[srv], name)
 	}
 	if len(byServer) == 0 {
 		return ""
@@ -260,7 +223,7 @@ func FormatDeferredCatalogBlock(tools []agent.Tool) string {
 	slices.Sort(servers)
 
 	var b strings.Builder
-	b.WriteString("<deferred_mcp_tools>\n")
+	b.WriteString(deferredCatalogOpen + "\n")
 	for i, srv := range servers {
 		names := byServer[srv]
 		slices.Sort(names)
@@ -268,12 +231,96 @@ func FormatDeferredCatalogBlock(tools []agent.Tool) string {
 			b.WriteByte('\n')
 		}
 		b.WriteString("- ")
-		b.WriteString(srv)
+		b.WriteString(html.EscapeString(srv))
 		b.WriteString(": ")
-		b.WriteString(strings.Join(names, ", "))
+		b.WriteString(html.EscapeString(strings.Join(slices.Compact(names), ", ")))
 	}
-	b.WriteString("\n</deferred_mcp_tools>")
+	b.WriteString("\n" + deferredCatalogClose)
 	return b.String()
+}
+
+const (
+	deferredCatalogOpen       = "<deferred_mcp_tools>"
+	deferredCatalogClose      = "</deferred_mcp_tools>"
+	deferredCatalogHintText   = "For tools listed above, call mcp_tool_search first to inspect their input schemas, then mcp_tool_call to execute them."
+	deferredCatalogLegacyHint = "Use mcp_tool_search to inspect input schemas and mcp_tool_call to execute tools listed in <deferred_mcp_tools>."
+	deferredCatalogHint       = "\n" + deferredCatalogHintText
+)
+
+func isGeneratedDeferredCatalogBody(body string) bool {
+	count := 0
+	for _, raw := range strings.Split(body, "\n") {
+		line := strings.TrimSuffix(raw, "\r")
+		if line == "" {
+			continue
+		}
+		if !strings.HasPrefix(line, "- ") || !strings.Contains(line, ": ") {
+			return false
+		}
+		count++
+	}
+	return count > 0
+}
+
+func stripDeferredCatalogHint(after string) string {
+	for _, nl := range []string{"\r\n", "\n"} {
+		for _, hint := range []string{deferredCatalogHintText, deferredCatalogLegacyHint} {
+			if rest, ok := strings.CutPrefix(after, nl+hint); ok {
+				return rest
+			}
+		}
+	}
+	return after
+}
+
+// WithDeferredCatalog replaces any generated catalog with one derived from
+// the effective tools. Unclosed or non-catalog tags leave surrounding prompt
+// text intact, and a child with no deferred tools gets no catalog.
+func WithDeferredCatalog(prompt string, tools []agent.Tool) string {
+	var out strings.Builder
+	rest := prompt
+	for {
+		idx := strings.Index(rest, deferredCatalogOpen)
+		if idx < 0 {
+			out.WriteString(rest)
+			break
+		}
+		afterOpen := rest[idx+len(deferredCatalogOpen):]
+		var nlLen int
+		switch {
+		case strings.HasPrefix(afterOpen, "\r\n"):
+			nlLen = 2
+		case strings.HasPrefix(afterOpen, "\n"):
+			nlLen = 1
+		default:
+			out.WriteString(rest[:idx+len(deferredCatalogOpen)])
+			rest = afterOpen
+			continue
+		}
+		body := afterOpen[nlLen:]
+		inner, afterClose, closed := strings.Cut(body, deferredCatalogClose)
+		if !closed {
+			out.WriteString(rest)
+			break
+		}
+		if !isGeneratedDeferredCatalogBody(inner) {
+			end := idx + len(deferredCatalogOpen) + nlLen + len(inner) + len(deferredCatalogClose)
+			out.WriteString(rest[:end])
+			rest = afterClose
+			continue
+		}
+		out.WriteString(rest[:idx])
+		rest = stripDeferredCatalogHint(afterClose)
+	}
+	prompt = out.String()
+	block := FormatDeferredCatalogBlock(tools)
+	if block == "" {
+		return prompt
+	}
+	if prompt != "" {
+		prompt = strings.TrimRight(prompt, "\r\n") + "\n\n"
+	}
+	return prompt + block + deferredCatalogHint
 }
 
 type deferredEntry struct {
@@ -284,41 +331,26 @@ type deferredEntry struct {
 	inputSchema json.RawMessage
 	readOnly    bool
 	tool        agent.Tool
-	haystack    string
 }
 
 type deferredRegistry struct {
-	entries        []deferredEntry
-	summaries      []DeferredToolSummary
-	byServerRemote map[string]map[string]int
-	byFullName     map[string]int
-	byRemote       map[string][]int
-	digest         string
+	entries []deferredEntry
+	digest  string
 }
 
 type durableVersionedTool interface {
 	DurableToolVersion() string
 }
 
+// tools is the sorted deferred partition. Keep the hash encoding stable for
+// requests pinned before the registry implementation changed.
 func newDeferredRegistry(tools []agent.Tool) *deferredRegistry {
-	reg := &deferredRegistry{
-		entries:        make([]deferredEntry, 0, len(tools)),
-		summaries:      make([]DeferredToolSummary, 0, len(tools)),
-		byServerRemote: make(map[string]map[string]int),
-		byFullName:     make(map[string]int, len(tools)),
-		byRemote:       make(map[string][]int),
-	}
+	reg := &deferredRegistry{entries: make([]deferredEntry, 0, len(tools))}
 	h := sha256.New()
 	for _, tl := range tools {
-		if tl == nil {
-			continue
-		}
 		spec := tl.Spec()
-		var srv, remote string
-		if info, ok := tl.(RemoteToolInfo); ok {
-			srv = strings.TrimSpace(info.ServerName())
-			remote = strings.TrimSpace(info.RemoteName())
-		}
+		info := tl.(RemoteToolInfo)
+		srv, remote := strings.TrimSpace(info.ServerName()), strings.TrimSpace(info.RemoteName())
 		if remote == "" {
 			if srv != "" && strings.HasPrefix(spec.Name, srv+"__") {
 				remote = strings.TrimPrefix(spec.Name, srv+"__")
@@ -338,7 +370,7 @@ func newDeferredRegistry(tools []agent.Tool) *deferredRegistry {
 		_, _ = fmt.Fprintf(h, "%s\x00%s\x00%s\x00%t\x00%s\x00", srv, remote, spec.Name, isRO, innerVer)
 		_, _ = h.Write(schema)
 		_, _ = h.Write([]byte{'\n'})
-		entry := deferredEntry{
+		reg.entries = append(reg.entries, deferredEntry{
 			server:      srv,
 			remoteName:  remote,
 			fullName:    spec.Name,
@@ -346,87 +378,49 @@ func newDeferredRegistry(tools []agent.Tool) *deferredRegistry {
 			inputSchema: schema,
 			readOnly:    isRO,
 			tool:        tl,
-			haystack:    strings.ToLower(srv + " " + remote + " " + spec.Name + " " + spec.Description),
-		}
-		idx := len(reg.entries)
-		reg.entries = append(reg.entries, entry)
-		reg.summaries = append(reg.summaries, DeferredToolSummary{
-			Server:     entry.server,
-			RemoteName: entry.remoteName,
-			FullName:   entry.fullName,
 		})
-		if reg.byServerRemote[entry.server] == nil {
-			reg.byServerRemote[entry.server] = make(map[string]int)
-		}
-		reg.byServerRemote[entry.server][entry.remoteName] = idx
-		reg.byFullName[entry.fullName] = idx
-		reg.byRemote[entry.remoteName] = append(reg.byRemote[entry.remoteName], idx)
 	}
 	reg.digest = hex.EncodeToString(h.Sum(nil))[:16]
 	return reg
 }
 
 func (r *deferredRegistry) resolve(server, tool string) (deferredEntry, error) {
-	server = strings.TrimSpace(server)
-	tool = strings.TrimSpace(tool)
+	server, tool = strings.TrimSpace(server), strings.TrimSpace(tool)
 	if tool == "" {
 		return deferredEntry{}, errors.New(`mcp_tool_call: "tool" is required`)
 	}
 
-	if server != "" {
-		srvTools, ok := r.byServerRemote[server]
-		if !ok {
-			return deferredEntry{}, fmt.Errorf("mcp_tool_call: unknown deferred MCP server %q (use %s to discover available tools)", server, DeferredToolSearchName)
+	// Prefer exact public or remote names. Accept the conventional server
+	// prefix as a fallback for explicitly scoped calls to custom prefixes.
+	remote, prefixed := strings.CutPrefix(tool, server+"__")
+	var exact, fallback []int
+	foundServer := server == ""
+	for i, entry := range r.entries {
+		if server != "" && entry.server != server {
+			continue
 		}
-		idxRemote, hasRemote := srvTools[tool]
-		idxFull, hasFull := r.byFullName[tool]
-		if hasFull && r.entries[idxFull].server != server {
-			hasFull = false
+		foundServer = true
+		switch {
+		case entry.fullName == tool || entry.remoteName == tool:
+			exact = append(exact, i)
+		case server != "" && prefixed && entry.remoteName == remote:
+			fallback = append(fallback, i)
 		}
-		if hasRemote && hasFull && idxRemote != idxFull {
-			return deferredEntry{}, fmt.Errorf(
-				"mcp_tool_call: tool %q on server %q is ambiguous between remote %q (full %q) and public %q (remote %q); use the unambiguous remote or full name",
-				tool, server, r.entries[idxRemote].remoteName, r.entries[idxRemote].fullName, r.entries[idxFull].fullName, r.entries[idxFull].remoteName,
-			)
-		}
-		if hasRemote {
-			return r.entries[idxRemote], nil
-		}
-		if hasFull {
-			return r.entries[idxFull], nil
-		}
-		if trimmed, ok := strings.CutPrefix(tool, server+"__"); ok {
-			if idx, found := srvTools[trimmed]; found {
-				return r.entries[idx], nil
-			}
-		}
-		return deferredEntry{}, fmt.Errorf("mcp_tool_call: unknown deferred tool %q on server %q (use %s to discover available tools)", tool, server, DeferredToolSearchName)
 	}
-
-	idxFull, hasFull := r.byFullName[tool]
-	remoteMatches := r.byRemote[tool]
-	if hasFull {
-		for _, idx := range remoteMatches {
-			if idx != idxFull {
-				return deferredEntry{}, fmt.Errorf(
-					"mcp_tool_call: tool %q is ambiguous between public name %q (server %q) and remote name %q (server %q); specify \"server\" and the exact full name",
-					tool, r.entries[idxFull].fullName, r.entries[idxFull].server, r.entries[idx].remoteName, r.entries[idx].server,
-				)
-			}
-		}
-		return r.entries[idxFull], nil
+	if !foundServer {
+		return deferredEntry{}, fmt.Errorf("mcp_tool_call: unknown deferred MCP server %q (use %s to discover available tools)", server, DeferredToolSearchName)
 	}
-	if len(remoteMatches) == 1 {
-		return r.entries[remoteMatches[0]], nil
-	} else if len(remoteMatches) > 1 {
-		servers := make([]string, 0, len(remoteMatches))
-		for _, idx := range remoteMatches {
-			servers = append(servers, r.entries[idx].server)
-		}
-		slices.Sort(servers)
-		return deferredEntry{}, fmt.Errorf("mcp_tool_call: tool %q is ambiguous across servers %v; specify \"server\"", tool, servers)
+	if len(exact) == 0 {
+		exact = fallback
 	}
-	return deferredEntry{}, fmt.Errorf("mcp_tool_call: unknown deferred tool %q (use %s to discover available tools)", tool, DeferredToolSearchName)
+	switch len(exact) {
+	case 0:
+		return deferredEntry{}, fmt.Errorf("mcp_tool_call: unknown deferred tool %q (use %s to discover available tools)", tool, DeferredToolSearchName)
+	case 1:
+		return r.entries[exact[0]], nil
+	default:
+		return deferredEntry{}, fmt.Errorf("mcp_tool_call: tool %q is ambiguous (use %s to find an unambiguous server and tool name)", tool, DeferredToolSearchName)
+	}
 }
 
 type deferredSearchTool struct {
@@ -459,7 +453,11 @@ func (t deferredSearchTool) DeferredCatalog() []DeferredToolSummary {
 	if t.reg == nil {
 		return nil
 	}
-	return slices.Clone(t.reg.summaries)
+	summaries := make([]DeferredToolSummary, 0, len(t.reg.entries))
+	for _, entry := range t.reg.entries {
+		summaries = append(summaries, DeferredToolSummary{Server: entry.server, RemoteName: entry.remoteName, FullName: entry.fullName})
+	}
+	return summaries
 }
 
 type deferredSearchArgs struct {
@@ -469,9 +467,9 @@ type deferredSearchArgs struct {
 }
 
 type deferredSearchToolHit struct {
-	Name          string          `json:"name"`
-	Server        string          `json:"server"`
-	Tool          string          `json:"tool"`
+	Name          string          `json:"name,omitempty"`
+	Server        string          `json:"server,omitempty"`
+	Tool          string          `json:"tool,omitempty"`
 	Description   string          `json:"description,omitempty"`
 	ReadOnly      bool            `json:"readOnly"`
 	InputSchema   json.RawMessage `json:"inputSchema,omitempty"`
@@ -480,113 +478,33 @@ type deferredSearchToolHit struct {
 }
 
 type deferredSearchResult struct {
-	TotalMatches int                     `json:"totalMatches"`
-	Returned     int                     `json:"returned"`
-	Truncated    bool                    `json:"truncated,omitempty"`
-	Tools        []deferredSearchToolHit `json:"tools"`
+	TotalMatches int               `json:"totalMatches"`
+	Returned     int               `json:"returned"`
+	Truncated    bool              `json:"truncated,omitempty"`
+	Tools        []json.RawMessage `json:"tools"`
 }
 
-func marshalSearchResult(total int, hits []deferredSearchToolHit, truncated bool) ([]byte, error) {
-	return json.Marshal(deferredSearchResult{
-		TotalMatches: total,
-		Returned:     len(hits),
-		Truncated:    truncated,
-		Tools:        hits,
+func encodeFirstSearchHit(hit deferredSearchToolHit, budget int) ([]byte, error) {
+	hit.Description = ""
+	raw, err := json.Marshal(hit)
+	if err != nil || len(raw) <= budget {
+		return raw, err
+	}
+
+	hit.InputSchema = nil
+	hit.SchemaOmitted = true
+	hit.Note = "inputSchema exceeded 32 KiB search response budget and was omitted"
+	raw, err = json.Marshal(hit)
+	if err != nil || len(raw) <= budget {
+		return raw, err
+	}
+
+	// Even the tool identity can exceed the budget. Return a diagnostic
+	// without presenting an incomplete name as a callable tool.
+	return json.Marshal(deferredSearchToolHit{
+		SchemaOmitted: true,
+		Note:          "tool metadata and inputSchema omitted to fit 32 KiB search response budget",
 	})
-}
-
-func truncateUTF8Prefix(s string, maxBytes int) string {
-	if maxBytes <= 0 {
-		return ""
-	}
-	if len(s) <= maxBytes {
-		return s
-	}
-	n := maxBytes
-	for n > 0 && !utf8.RuneStart(s[n]) {
-		n--
-	}
-	return s[:n]
-}
-
-func fitDescriptionToBudget(total int, base deferredSearchToolHit, fullDesc string, maxBytes int) (deferredSearchToolHit, bool, error) {
-	probe := base
-	probe.Description = ""
-	rawEmpty, err := marshalSearchResult(total, []deferredSearchToolHit{probe}, true)
-	if err != nil {
-		return deferredSearchToolHit{}, false, err
-	}
-	if len(rawEmpty) > maxBytes {
-		return deferredSearchToolHit{}, false, nil
-	}
-	if fullDesc == "" {
-		return probe, true, nil
-	}
-	probe.Description = fullDesc
-	rawFull, err := marshalSearchResult(total, []deferredSearchToolHit{probe}, true)
-	if err != nil {
-		return deferredSearchToolHit{}, false, err
-	}
-	if len(rawFull) <= maxBytes {
-		return probe, true, nil
-	}
-	best := base
-	best.Description = ""
-	lo, hi := 1, len(fullDesc)
-	for lo <= hi {
-		mid := lo + (hi-lo)/2
-		prefix := truncateUTF8Prefix(fullDesc, mid)
-		cand := base
-		if prefix != "" {
-			cand.Description = prefix + "..."
-		} else {
-			cand.Description = ""
-		}
-		raw, err := marshalSearchResult(total, []deferredSearchToolHit{cand}, true)
-		if err != nil {
-			return deferredSearchToolHit{}, false, err
-		}
-		if len(raw) <= maxBytes {
-			best = cand
-			lo = mid + 1
-		} else {
-			hi = mid - 1
-		}
-	}
-	return best, true, nil
-}
-
-func fitOversizedFirstHit(total int, hit deferredSearchToolHit, maxBytes int) (deferredSearchToolHit, bool, error) {
-	// 1. Prefer keeping full inputSchema intact and trimming description.
-	descTrimmed := hit
-	descTrimmed.Note = "description truncated to fit 32 KiB search response budget"
-	if fitted, ok, err := fitDescriptionToBudget(total, descTrimmed, hit.Description, maxBytes); err != nil {
-		return deferredSearchToolHit{}, false, err
-	} else if ok {
-		return fitted, true, nil
-	}
-
-	// 2. inputSchema itself exceeds the budget: omit inputSchema and mark explicitly.
-	schemaOmitted := hit
-	schemaOmitted.InputSchema = nil
-	schemaOmitted.SchemaOmitted = true
-	schemaOmitted.Note = "inputSchema exceeded 32 KiB search response budget and was omitted"
-	if fitted, ok, err := fitDescriptionToBudget(total, schemaOmitted, hit.Description, maxBytes); err != nil {
-		return deferredSearchToolHit{}, false, err
-	} else if ok {
-		if fitted.Description != hit.Description {
-			schemaOmitted.Note = "inputSchema omitted and description truncated to fit 32 KiB search response budget"
-			if refitted, ok2, err2 := fitDescriptionToBudget(total, schemaOmitted, hit.Description, maxBytes); err2 != nil {
-				return deferredSearchToolHit{}, false, err2
-			} else if ok2 {
-				return refitted, true, nil
-			}
-		}
-		return fitted, true, nil
-	}
-
-	// 3. Even metadata without schema/description does not fit: omit the hit.
-	return deferredSearchToolHit{}, false, nil
 }
 
 func (t deferredSearchTool) Execute(ctx context.Context, args json.RawMessage, _ func(string)) ([]agent.Block, error) {
@@ -608,106 +526,91 @@ func (t deferredSearchTool) Execute(ctx context.Context, args json.RawMessage, _
 
 	serverFilter := strings.TrimSpace(in.Server)
 	queryRaw := strings.TrimSpace(in.Query)
-	queryLower := strings.ToLower(queryRaw)
-	tokens := strings.Fields(queryLower)
+	query := strings.ToLower(queryRaw)
+	tokens := strings.Fields(query)
 
-	type scoredMatch struct {
-		rank  int
-		index int
-		entry deferredEntry
-	}
-	var matches []scoredMatch
+	var matches []deferredSearchMatch
 	if t.reg != nil {
-		for idx, e := range t.reg.entries {
+		for _, e := range t.reg.entries {
 			if serverFilter != "" && !strings.EqualFold(e.server, serverFilter) {
 				continue
 			}
 			rank := 2
 			if len(tokens) > 0 {
-				matched := true
-				for _, tok := range tokens {
-					if !strings.Contains(e.haystack, tok) {
-						matched = false
-						break
-					}
-				}
-				if !matched {
+				full, remote := strings.ToLower(e.fullName), strings.ToLower(e.remoteName)
+				haystack := strings.ToLower(e.server) + " " + remote + " " + full + " " + strings.ToLower(e.description)
+				if slices.ContainsFunc(tokens, func(token string) bool { return !strings.Contains(haystack, token) }) {
 					continue
 				}
 				switch {
 				case strings.EqualFold(e.fullName, queryRaw) || strings.EqualFold(e.remoteName, queryRaw):
 					rank = 0
-				case strings.Contains(strings.ToLower(e.fullName), queryLower) || strings.Contains(strings.ToLower(e.remoteName), queryLower):
+				case strings.Contains(full, query) || strings.Contains(remote, query):
 					rank = 1
 				}
 			}
-			matches = append(matches, scoredMatch{rank: rank, index: idx, entry: e})
+			matches = append(matches, deferredSearchMatch{rank: rank, entry: e})
 		}
 	}
+	slices.SortStableFunc(matches, func(a, b deferredSearchMatch) int { return a.rank - b.rank })
 
-	slices.SortStableFunc(matches, func(a, b scoredMatch) int {
-		if a.rank != b.rank {
-			if a.rank < b.rank {
-				return -1
-			}
-			return 1
-		}
-		if a.index < b.index {
-			return -1
-		}
-		if a.index > b.index {
-			return 1
-		}
-		return 0
-	})
-
-	total := len(matches)
-	truncated := false
-	if len(matches) > limit {
-		matches = matches[:limit]
-		truncated = true
-	}
-
-	hits := make([]deferredSearchToolHit, 0, len(matches))
-	for i, m := range matches {
-		hit := deferredSearchToolHit{
-			Name:        m.entry.fullName,
-			Server:      m.entry.server,
-			Tool:        m.entry.remoteName,
-			Description: m.entry.description,
-			ReadOnly:    m.entry.readOnly,
-			InputSchema: bytes.Clone(m.entry.inputSchema),
-		}
-		candidate := append(hits, hit)
-		// Reserve space for `"truncated":true` whenever additional matches remain
-		// or the result is already truncated by limit, so stopping on a later hit
-		// cannot push the serialized response past defaultDeferredSearchMaxBytes.
-		checkTruncated := truncated || i+1 < len(matches)
-		encoded, err := marshalSearchResult(total, candidate, checkTruncated)
-		if err != nil {
-			return nil, fmt.Errorf("mcp_tool_search: encode result: %w", err)
-		}
-		if len(encoded) > defaultDeferredSearchMaxBytes {
-			truncated = true
-			if len(hits) == 0 {
-				fitted, ok, fitErr := fitOversizedFirstHit(total, hit, defaultDeferredSearchMaxBytes)
-				if fitErr != nil {
-					return nil, fmt.Errorf("mcp_tool_search: encode result: %w", fitErr)
-				}
-				if ok {
-					hits = append(hits, fitted)
-				}
-			}
-			break
-		}
-		hits = candidate
-	}
-
-	out, err := marshalSearchResult(total, hits, truncated)
+	out, err := encodeDeferredSearch(matches[:min(len(matches), limit)], len(matches))
 	if err != nil {
 		return nil, fmt.Errorf("mcp_tool_search: encode result: %w", err)
 	}
 	return []agent.Block{{Type: "text", Text: string(out)}}, nil
+}
+
+type deferredSearchMatch struct {
+	rank  int
+	entry deferredEntry
+}
+
+func encodeDeferredSearch(matches []deferredSearchMatch, total int) ([]byte, error) {
+	result := deferredSearchResult{TotalMatches: total, Tools: make([]json.RawMessage, 0, len(matches))}
+	itemBytes := 0
+	for _, match := range matches {
+		e := match.entry
+		hit := deferredSearchToolHit{
+			Name: e.fullName, Server: e.server, Tool: e.remoteName,
+			Description: e.description, ReadOnly: e.readOnly, InputSchema: e.inputSchema,
+		}
+		// Marshal the empty envelope with the candidate's counts and flag.
+		// Each accepted item contributes its encoded size and one comma
+		// before the next item. Stopping later fits the reserved flag.
+		returned := len(result.Tools)
+		envelope, err := json.Marshal(deferredSearchResult{
+			TotalMatches: total, Returned: returned + 1, Truncated: returned+1 < total,
+			Tools: result.Tools[:0],
+		})
+		if err != nil {
+			return nil, err
+		}
+		budget := defaultDeferredSearchMaxBytes - len(envelope) - itemBytes
+		raw, err := json.Marshal(hit)
+		if err != nil {
+			return nil, err
+		}
+		if len(raw) > budget {
+			if returned == 0 {
+				if total == 1 {
+					budget -= len(`,"truncated":true`)
+				}
+				raw, err = encodeFirstSearchHit(hit, budget)
+				if err != nil {
+					return nil, err
+				}
+				result.Tools = append(result.Tools, raw)
+				result.Truncated = true
+			}
+			break
+		}
+		result.Tools = append(result.Tools, raw)
+		itemBytes += len(raw) + 1
+	}
+	result.Returned = len(result.Tools)
+	result.Truncated = result.Truncated || result.Returned < total
+	return json.Marshal(result)
 }
 
 type deferredCallTool struct {
@@ -767,6 +670,9 @@ func (t deferredCallTool) HookTargetAliases(args json.RawMessage) []string {
 		if entry, err := t.reg.resolve(server, tool); err == nil {
 			add(entry.fullName)
 			add(entry.remoteName)
+			if entry.server != "" && entry.remoteName != "" {
+				add(entry.server + "__" + entry.remoteName)
+			}
 			add(tool)
 			return out
 		}

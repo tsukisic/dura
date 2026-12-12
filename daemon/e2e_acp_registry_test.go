@@ -13,6 +13,7 @@ import (
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/daemon"
 	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/internal/memoryhost"
 	"github.com/tsukisic/dura/memory"
 )
 
@@ -23,7 +24,6 @@ func TestE2E5_DualClientPreMutationSingleDriverAndEOF(t *testing.T) {
 	ctx := context.Background()
 	root := shortTempDir(t)
 	dataDir := filepath.Join(root, "data")
-	memDir := filepath.Join(root, "mem")
 	workDir := filepath.Join(root, "work")
 	if err := os.MkdirAll(workDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -68,14 +68,12 @@ func TestE2E5_DualClientPreMutationSingleDriverAndEOF(t *testing.T) {
 		AutoRetry:          false,
 	})
 	d, err := daemon.Start(ctx, daemon.Config{
-		DataDir:            dataDir,
-		MemoryDir:          memDir,
-		HomeDir:            filepath.Join(root, "home"),
-		DefaultCWD:         workDir,
-		Model:              "test-model",
-		SessionFactory:     factory,
-		DisableMemoryLoops: true,
-		TickInterval:       25 * time.Millisecond,
+		DataDir:        dataDir,
+		HomeDir:        filepath.Join(root, "home"),
+		DefaultCWD:     workDir,
+		Model:          "test-model",
+		SessionFactory: factory,
+		TickInterval:   25 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -231,7 +229,6 @@ func TestE2E5_SoleConnectionActiveSessionDeleteViaCloseRetainingOwnership(t *tes
 	ctx := context.Background()
 	root := shortTempDir(t)
 	dataDir := filepath.Join(root, "data")
-	memDir := filepath.Join(root, "mem")
 	workDir := filepath.Join(root, "work")
 	if err := os.MkdirAll(workDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -241,14 +238,12 @@ func TestE2E5_SoleConnectionActiveSessionDeleteViaCloseRetainingOwnership(t *tes
 		return agent.Reply{Content: []agent.Block{{Type: "text", Text: "hi"}}, StopReason: "stop"}, nil
 	}}
 	d, err := daemon.Start(ctx, daemon.Config{
-		DataDir:            dataDir,
-		MemoryDir:          memDir,
-		HomeDir:            filepath.Join(root, "home"),
-		DefaultCWD:         workDir,
-		Model:              "test-model",
-		SessionFactory:     daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{Provider: prov, Model: "test-model", DefaultSandboxMode: "danger-full-access"}),
-		DisableMemoryLoops: true,
-		TickInterval:       25 * time.Millisecond,
+		DataDir:        dataDir,
+		HomeDir:        filepath.Join(root, "home"),
+		DefaultCWD:     workDir,
+		Model:          "test-model",
+		SessionFactory: daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{Provider: prov, Model: "test-model", DefaultSandboxMode: "danger-full-access"}),
+		TickInterval:   25 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -298,7 +293,6 @@ func TestE2E5_StandaloneLockedDeleteRefusedAndConcurrentDeleteLoadNoEmptyDB(t *t
 	ctx := context.Background()
 	root := shortTempDir(t)
 	dataDir := filepath.Join(root, "data")
-	memDir := filepath.Join(root, "mem")
 	workDir := filepath.Join(root, "work")
 	if err := os.MkdirAll(workDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -308,14 +302,12 @@ func TestE2E5_StandaloneLockedDeleteRefusedAndConcurrentDeleteLoadNoEmptyDB(t *t
 		return agent.Reply{Content: []agent.Block{{Type: "text", Text: "ok"}}, StopReason: "stop"}, nil
 	}}
 	d, err := daemon.Start(ctx, daemon.Config{
-		DataDir:            dataDir,
-		MemoryDir:          memDir,
-		HomeDir:            filepath.Join(root, "home"),
-		DefaultCWD:         workDir,
-		Model:              "test-model",
-		SessionFactory:     daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{Provider: prov, Model: "test-model", DefaultSandboxMode: "danger-full-access"}),
-		DisableMemoryLoops: true,
-		TickInterval:       25 * time.Millisecond,
+		DataDir:        dataDir,
+		HomeDir:        filepath.Join(root, "home"),
+		DefaultCWD:     workDir,
+		Model:          "test-model",
+		SessionFactory: daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{Provider: prov, Model: "test-model", DefaultSandboxMode: "danger-full-access"}),
+		TickInterval:   25 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -376,26 +368,38 @@ func TestE2E5_StandaloneLockedDeleteRefusedAndConcurrentDeleteLoadNoEmptyDB(t *t
 
 // E2E-5D: Verify memory-writer.lock full lifetime, 0600 sockets, and status/logs HTTP APIs.
 func TestE2E5_WriterLockLifetimeSockets0600AndStatusLogs(t *testing.T) {
-	ctx := context.Background()
+	t.Setenv("HOME", t.TempDir())
+	ctx := t.Context()
 	root := shortTempDir(t)
 	dataDir := filepath.Join(root, "data")
 	memDir := filepath.Join(root, "mem")
 
-	d, err := daemon.Start(ctx, daemon.Config{
+	cfg := daemon.Config{
 		DataDir:            dataDir,
-		MemoryDir:          memDir,
+		OpenMemoryHost:     memoryhost.Opener(memoryhost.Options{MemoryDir: memDir}),
 		HomeDir:            filepath.Join(root, "home"),
 		DefaultCWD:         root,
 		DisableMemoryLoops: true,
 		TickInterval:       50 * time.Millisecond,
-	})
+	}
+	d, err := daemon.Start(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if duplicate, err := daemon.Start(ctx, cfg); !errors.Is(err, daemon.ErrDaemonAlreadyRunning) {
+		if duplicate != nil {
+			t.Error(duplicate.Close())
+		}
+		t.Fatalf("second daemon error = %v, want ErrDaemonAlreadyRunning", err)
 	}
 
 	// Verify memory-writer.lock is held exclusively while durad runs.
 	if _, err := memory.AcquireWriterLock(dataDir); !errors.Is(err, memory.ErrWriterLocked) {
-		_ = d.Close()
 		t.Fatalf("expected memory-writer.lock held while durad runs, got %v", err)
 	}
 
@@ -403,11 +407,9 @@ func TestE2E5_WriterLockLifetimeSockets0600AndStatusLogs(t *testing.T) {
 	for _, sock := range []string{d.DaemonSocketPath(), d.ACPSocketPath()} {
 		info, err := os.Stat(sock)
 		if err != nil {
-			_ = d.Close()
 			t.Fatalf("stat %s: %v", sock, err)
 		}
 		if perm := info.Mode().Perm(); perm != 0o600 {
-			_ = d.Close()
 			t.Fatalf("socket %s mode = %04o, want 0600", sock, perm)
 		}
 	}
@@ -415,16 +417,13 @@ func TestE2E5_WriterLockLifetimeSockets0600AndStatusLogs(t *testing.T) {
 	// Verify GET /daemon/status and GET /daemon/logs.
 	status, err := daemon.FetchStatus(ctx, dataDir)
 	if err != nil {
-		_ = d.Close()
 		t.Fatalf("FetchStatus: %v", err)
 	}
 	if !status.WriterLockHeld || status.PID != os.Getpid() || status.DataDir != dataDir {
-		_ = d.Close()
 		t.Fatalf("unexpected status: %+v", status)
 	}
 	logs, err := daemon.FetchLogs(ctx, dataDir, 20, "daemon")
 	if err != nil || len(logs) == 0 || logs[0].Kind != "started" {
-		_ = d.Close()
 		t.Fatalf("FetchLogs = %+v, %v", logs, err)
 	}
 
@@ -436,5 +435,7 @@ func TestE2E5_WriterLockLifetimeSockets0600AndStatusLogs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected memory-writer.lock released after durad Close, got %v", err)
 	}
-	_ = lock.Release()
+	if err := lock.Release(); err != nil {
+		t.Fatal(err)
+	}
 }

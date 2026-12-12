@@ -1,10 +1,8 @@
 package daemon
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -18,7 +16,6 @@ import (
 	"github.com/tsukisic/dura/durablesession"
 	"github.com/tsukisic/dura/internal/policy"
 	"github.com/tsukisic/dura/mcpclient"
-	"github.com/tsukisic/dura/memory"
 	"github.com/tsukisic/dura/transcript"
 )
 
@@ -34,14 +31,18 @@ const btwSystemPrompt = "You are answering a brief side question (/btw) from the
 
 const recallSystemPrompt = "You are Dura's read-only memory recall assistant. Use ONLY the provided read-only memory tools (memory_recall, memory_trace, memory_context) to find concise, high-signal facts, decisions, and pitfalls relevant to the user's query. Cite sources inline for each recalled item (e.g., memory IDs like m_..., topic card paths, or summary filenames returned by the tools). When finished, output ONLY the concise synthesized recall summary body (no <dura-memory> tags) in plain Markdown under 4000 bytes."
 
-// AvailableCommands returns the minimal 7 built-in ACP slash commands exposed
+// compactKeepLast is the number of recent messages /compact retains; it matches
+// the TUI's default so both frontends compact the same way.
+const compactKeepLast = 4
+
+// AvailableCommands returns the minimal 8 built-in ACP slash commands exposed
 // by durad sessions.
 func (h *connSessionHandle) AvailableCommands() []acp.AvailableCommand {
 	return []acp.AvailableCommand{
 		{
 			Name:        "mode",
-			Description: "Show or hot-switch execution policy (sandbox mode, backend, network, agents)",
-			Input:       &acp.AvailableCommandInput{Hint: "[read-only|workspace-write|danger-full-access] [backend=os|docker] [net=on|off] [agents=on|off]"},
+			Description: "Show or hot-switch execution policy (sandbox mode, network, agents)",
+			Input:       &acp.AvailableCommandInput{Hint: "[read-only|workspace-write|danger-full-access] [net=on|off] [agents=on|off]"},
 		},
 		{
 			Name:        "loop",
@@ -72,10 +73,15 @@ func (h *connSessionHandle) AvailableCommands() []acp.AvailableCommand {
 			Description: "Rewind the SQLite transcript projection branch to an earlier turn or entry",
 			Input:       &acp.AvailableCommandInput{Hint: "[n|list|<entry_id>]"},
 		},
+		{
+			Name:        "compact",
+			Description: "Compact conversation history into a summary",
+			Input:       &acp.AvailableCommandInput{Hint: "[instructions]"},
+		},
 	}
 }
 
-// ExecuteSlashCommand dispatches the 7 built-in ACP slash commands. Unrecognized
+// ExecuteSlashCommand dispatches the 8 built-in ACP slash commands. Unrecognized
 // leading-'/' inputs (such as file paths) return handled=false so they fall
 // through to the normal model prompt loop.
 func (h *connSessionHandle) ExecuteSlashCommand(ctx context.Context, cmdLine string) (acp.SlashCommandResult, bool, error) {
@@ -114,6 +120,9 @@ func (h *connSessionHandle) ExecuteSlashCommand(ctx context.Context, cmdLine str
 	case "rewind":
 		text, err := h.cmdRewind(ctx, args)
 		return acp.SlashCommandResult{Text: text}, true, err
+	case "compact":
+		text, err := h.cmdCompact(ctx, args)
+		return acp.SlashCommandResult{Text: text}, true, err
 	default:
 		return acp.SlashCommandResult{}, false, nil
 	}
@@ -128,21 +137,14 @@ func (h *connSessionHandle) sessionPolicy() policy.EffectivePolicy {
 		mode = parsed
 	}
 	return policy.EffectivePolicy{
-		Version:        policy.PolicySnapshotVersion,
-		SandboxMode:    mode,
-		SandboxBackend: policy.BackendOS,
+		Version:     policy.PolicySnapshotVersion,
+		SandboxMode: mode,
 	}
 }
 
 func (h *connSessionHandle) cmdMode(ctx context.Context, args string) (acp.SlashCommandResult, error) {
 	if err := h.requireAttached(); err != nil {
 		return acp.SlashCommandResult{}, err
-	}
-	if strings.TrimSpace(args) == "" {
-		eff := h.sessionPolicy()
-		return acp.SlashCommandResult{
-			Text: "Policy: " + eff.FormatSummary(),
-		}, nil
 	}
 	patch, err := policy.ParseModePatch(args)
 	if err != nil {
@@ -163,6 +165,27 @@ func (h *connSessionHandle) cmdMode(ctx context.Context, args string) (acp.Slash
 		Text:     "Updated policy: " + eff.FormatSummary(),
 		Snapshot: &snap,
 	}, nil
+}
+
+func (h *connSessionHandle) cmdCompact(ctx context.Context, args string) (string, error) {
+	ext, ok := h.entry.session.(slashCommandSession)
+	if !ok {
+		if err := h.requireAttached(); err != nil {
+			return "", err
+		}
+		return "", errors.New("/compact is unavailable for this session")
+	}
+	instructions := strings.TrimSpace(args)
+	err := h.withDriverTurn(ctx, func(turnCtx context.Context) error {
+		return ext.Compact(turnCtx, compactKeepLast, instructions)
+	})
+	if errors.Is(err, transcript.ErrNothingToCompact) {
+		return "Nothing to compact.", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return "Compacted conversation history.", nil
 }
 
 func (h *connSessionHandle) cmdLoop(ctx context.Context, args string) (string, error) {
@@ -218,16 +241,15 @@ func (h *connSessionHandle) cmdLoop(ctx context.Context, args string) (string, e
 		return "", fmt.Errorf("marshal job policy snapshot: %w", err)
 	}
 	job := ScheduledJob{
-		ID:           "job-" + rand.Text()[:8],
-		Schedule:     schedule,
-		CWD:          h.entry.cwd,
-		Prompt:       prompt,
-		ExecMode:     execMode,
-		SandboxImage: h.entry.session.SandboxImageRef(),
-		Model:        h.entry.session.Model(),
-		PolicyJSON:   policyJSON,
-		Enabled:      true,
-		NextRunAt:    formatTS(nextAt),
+		ID:         "job-" + rand.Text()[:8],
+		Schedule:   schedule,
+		CWD:        h.entry.cwd,
+		Prompt:     prompt,
+		ExecMode:   execMode,
+		Model:      h.entry.session.Model(),
+		PolicyJSON: policyJSON,
+		Enabled:    true,
+		NextRunAt:  formatTS(nextAt),
 	}
 	created, err := h.registry.daemon.store.AddScheduledJob(ctx, job)
 	if err != nil {
@@ -367,7 +389,7 @@ func (h *connSessionHandle) cmdDaemon(ctx context.Context, args string) (string,
 		}
 		var out strings.Builder
 		fmt.Fprintf(&out, "durad pid=%d  openSessions=%d  activeConns=%d\n", st.PID, st.OpenACPSessions, st.ActiveACPConns)
-		fmt.Fprintf(&out, "scheduledJobs=%d  memoryActiveRevisions=%d\n", st.ScheduledJobs, st.Memory.ActiveRevisions)
+		fmt.Fprintf(&out, "scheduledJobs=%d  memoryActiveRevisions=%d\n", st.ScheduledJobs, st.MemoryActiveRevisions())
 		fmt.Fprintf(&out, "runCounts: %s\n", formatCountMap(st.RunCounts))
 		fmt.Fprintf(&out, "queueCounts: %s\n", formatCountMap(st.QueueCounts))
 
@@ -664,7 +686,7 @@ func (h *connSessionHandle) cmdRecall(ctx context.Context, args string) (string,
 		return "", errors.New("usage: /recall <query>")
 	}
 	d := h.registry.daemon
-	if d.memoryEngine == nil {
+	if d.memoryHost == nil {
 		return "", errors.New("memory engine is not available")
 	}
 	ext, ok := h.entry.session.(slashCommandSession)
@@ -677,7 +699,7 @@ func (h *connSessionHandle) cmdRecall(ctx context.Context, args string) (string,
 		recallCtx, cancel := context.WithTimeout(turnCtx, recallTimeout)
 		defer cancel()
 
-		body, runErr := runRecallSubagent(recallCtx, ext.Provider(), h.entry.session.Model(), h.entry.cwd, d.memoryEngine, query)
+		body, runErr := runRecallSubagent(recallCtx, ext.Provider(), h.entry.session.Model(), h.entry.cwd, d.memoryHost.ReadOnlyTools(h.entry.cwd), query)
 		if runErr != nil {
 			return runErr
 		}
@@ -701,10 +723,9 @@ func runRecallSubagent(
 	prov agent.Provider,
 	model string,
 	cwd string,
-	eng *memory.Engine,
+	tools []agent.Tool,
 	query string,
 ) (string, error) {
-	tools := buildReadOnlyMemoryTools(eng, cwd)
 	toolMap := make(map[string]agent.Tool, len(tools))
 	specs := make([]agent.ToolSpec, 0, len(tools))
 	for _, tl := range tools {
@@ -794,135 +815,6 @@ func runRecallSubagent(
 		}
 	}
 	return lastText, nil
-}
-
-type readOnlyMemoryTool struct {
-	spec agent.ToolSpec
-	run  func(ctx context.Context, args json.RawMessage) (any, error)
-}
-
-func (t *readOnlyMemoryTool) Spec() agent.ToolSpec { return t.spec }
-
-func (t *readOnlyMemoryTool) Execute(ctx context.Context, args json.RawMessage, _ func(string)) ([]agent.Block, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if trimmed := bytes.TrimSpace(args); len(trimmed) == 0 || string(trimmed) == "null" {
-		args = json.RawMessage(`{}`)
-	}
-	res, err := t.run(ctx, args)
-	if err != nil {
-		return nil, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	data, err := json.MarshalIndent(res, "", "  ")
-	if err != nil {
-		return nil, err
-	}
-	return []agent.Block{{Type: "text", Text: string(data)}}, nil
-}
-
-// buildReadOnlyMemoryTools constructs STRICTLY the 3 read-only in-process memory
-// tools (memory_recall, memory_trace, memory_context) for /recall.
-func buildReadOnlyMemoryTools(eng *memory.Engine, defaultCWD string) []agent.Tool {
-	return []agent.Tool{
-		&readOnlyMemoryTool{
-			spec: agent.ToolSpec{
-				Name:        "memory_recall",
-				Description: "Read-only search across active memories, topic cards, session summaries, and failure anchors.",
-				Parameters: json.RawMessage(`{
-					"type":"object",
-					"properties":{
-						"query":{"type":"string","description":"Topic, symptom, error, or keywords to recall"},
-						"files":{"type":"array","items":{"type":"string"},"description":"Optional related file paths"},
-						"scope":{"type":"string","description":"Optional explicit scope"},
-						"cwd":{"type":"string","description":"Optional working directory"},
-						"mode":{"type":"string","enum":["all","anchor"],"description":"all (default) or anchor"},
-						"limit":{"type":"integer","description":"Maximum hits (default 5)"}
-					},
-					"required":["query"]
-				}`),
-			},
-			run: func(ctx context.Context, raw json.RawMessage) (any, error) {
-				var in memory.MemoryRecallInput
-				if err := json.Unmarshal(raw, &in); err != nil {
-					return nil, fmt.Errorf("invalid memory_recall arguments: %w", err)
-				}
-				if strings.TrimSpace(in.Mode) == "" {
-					in.Mode = "all"
-				}
-				if strings.TrimSpace(in.Cwd) == "" {
-					in.Cwd = defaultCWD
-				}
-				return eng.Recall(ctx, in)
-			},
-		},
-		&readOnlyMemoryTool{
-			spec: agent.ToolSpec{
-				Name:        "memory_trace",
-				Description: "Read-only revision trace for a memory_id or whitelisted memory document read via target (summary, topics, topics/<slug>.md, summaries/<file>.md, profile, index, head, daily/YYYY-MM-DD.md).",
-				Parameters: json.RawMessage(`{
-					"type":"object",
-					"properties":{
-						"memory_id":{"type":"string","description":"Memory ID to trace"},
-						"target":{"type":"string","description":"Whitelisted memory target to read"}
-					}
-				}`),
-			},
-			run: func(ctx context.Context, raw json.RawMessage) (any, error) {
-				var in struct {
-					MemoryID string `json:"memory_id"`
-					Target   string `json:"target"`
-				}
-				if err := json.Unmarshal(raw, &in); err != nil {
-					return nil, fmt.Errorf("invalid memory_trace arguments: %w", err)
-				}
-				memID := strings.TrimSpace(in.MemoryID)
-				target := strings.TrimSpace(in.Target)
-				if memID == "" && strings.HasPrefix(target, "m_") {
-					memID, target = target, ""
-				}
-				switch {
-				case memID != "" && target != "":
-					return nil, errors.New("memory_trace accepts either memory_id or target, not both")
-				case memID != "":
-					return eng.Trace(ctx, memID)
-				case target != "":
-					return eng.ReadWithContext(ctx, target)
-				default:
-					return nil, errors.New("memory_trace requires memory_id or target")
-				}
-			},
-		},
-		&readOnlyMemoryTool{
-			spec: agent.ToolSpec{
-				Name:        "memory_context",
-				Description: "Read-only view of the global memory summary, matched topic cards, and current workspace memory head.",
-				Parameters: json.RawMessage(`{
-					"type":"object",
-					"properties":{
-						"cwd":{"type":"string","description":"Optional working directory"},
-						"scope":{"type":"string","description":"Optional explicit scope"}
-					}
-				}`),
-			},
-			run: func(ctx context.Context, raw json.RawMessage) (any, error) {
-				var in struct {
-					Cwd   string `json:"cwd"`
-					Scope string `json:"scope"`
-				}
-				if err := json.Unmarshal(raw, &in); err != nil {
-					return nil, fmt.Errorf("invalid memory_context arguments: %w", err)
-				}
-				if strings.TrimSpace(in.Cwd) == "" {
-					in.Cwd = defaultCWD
-				}
-				return eng.ContextWithContext(ctx, in.Cwd, in.Scope)
-			},
-		},
-	}
 }
 
 func (h *connSessionHandle) cmdRewind(ctx context.Context, args string) (string, error) {

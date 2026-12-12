@@ -45,7 +45,6 @@ func TestRecoveryPrecheckEmptyCandidatesNeedsAttention(t *testing.T) {
 	ctx := context.Background()
 	root := shortTempDir(t)
 	dataDir := filepath.Join(root, "data")
-	memDir := filepath.Join(root, "mem")
 	workDir := filepath.Join(root, "work")
 	if err := os.MkdirAll(workDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -71,14 +70,12 @@ func TestRecoveryPrecheckEmptyCandidatesNeedsAttention(t *testing.T) {
 	seedLiveSessionWithHostTools(t, workDir, liveDB)
 
 	d, err := daemon.Start(ctx, daemon.Config{
-		DataDir:            dataDir,
-		MemoryDir:          memDir,
-		HomeDir:            filepath.Join(root, "home"),
-		DefaultCWD:         workDir,
-		Model:              "test-model",
-		SessionFactory:     &failingCatalogFactory{buildErr: errors.New("docker image unreachable")},
-		DisableMemoryLoops: true,
-		TickInterval:       25 * time.Millisecond,
+		DataDir:        dataDir,
+		HomeDir:        filepath.Join(root, "home"),
+		DefaultCWD:     workDir,
+		Model:          "test-model",
+		SessionFactory: &failingCatalogFactory{buildErr: errors.New("OS sandbox unavailable")},
+		TickInterval:   25 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -103,8 +100,8 @@ func TestRecoveryPrecheckEmptyCandidatesNeedsAttention(t *testing.T) {
 	})
 
 	run, _, _ := d.Store().GetSupervisedRun(ctx, "s-empty-cand")
-	if run.Reason != "tool_catalog_unavailable" || !strings.Contains(run.LastError, "docker image unreachable") {
-		t.Fatalf("run = (%s, %s, %q), want (needs_attention, tool_catalog_unavailable, docker image unreachable)", run.State, run.Reason, run.LastError)
+	if run.Reason != "tool_catalog_unavailable" || !strings.Contains(run.LastError, "OS sandbox unavailable") {
+		t.Fatalf("run = (%s, %s, %q), want (needs_attention, tool_catalog_unavailable, OS sandbox unavailable)", run.State, run.Reason, run.LastError)
 	}
 }
 
@@ -237,7 +234,7 @@ func TestDaemonACPAdditionalDirectoriesAndPeerCompatibility(t *testing.T) {
 	ctx := context.Background()
 	root := shortTempDir(t)
 	dataDir := filepath.Join(root, "data")
-	memDir := filepath.Join(root, "mem")
+
 	homeDir := filepath.Join(root, "home")
 	workDir := filepath.Join(root, "work")
 	extraDir := filepath.Join(root, "extra-docs")
@@ -295,14 +292,12 @@ func TestDaemonACPAdditionalDirectoriesAndPeerCompatibility(t *testing.T) {
 		AutoRetry: false,
 	})
 	d, err := daemon.Start(ctx, daemon.Config{
-		DataDir:            dataDir,
-		MemoryDir:          memDir,
-		HomeDir:            homeDir,
-		DefaultCWD:         workDir,
-		Model:              "test-model",
-		SessionFactory:     factory,
-		DisableMemoryLoops: true,
-		TickInterval:       25 * time.Millisecond,
+		DataDir:        dataDir,
+		HomeDir:        homeDir,
+		DefaultCWD:     workDir,
+		Model:          "test-model",
+		SessionFactory: factory,
+		TickInterval:   25 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -408,7 +403,7 @@ func TestDaemonUnifiedUserSettingsAndQueueIsolation(t *testing.T) {
 	ctx := context.Background()
 	root := shortTempDir(t)
 	dataDir := filepath.Join(root, "data")
-	memDir := filepath.Join(root, "mem")
+
 	homeDir := filepath.Join(root, "home")
 	workDir := filepath.Join(root, "work")
 	for _, dir := range []string{homeDir, workDir} {
@@ -481,14 +476,12 @@ func TestDaemonUnifiedUserSettingsAndQueueIsolation(t *testing.T) {
 		},
 	})
 	d, err := daemon.Start(ctx, daemon.Config{
-		DataDir:            dataDir,
-		MemoryDir:          memDir,
-		HomeDir:            homeDir,
-		DefaultCWD:         workDir,
-		Model:              "test-model",
-		SessionFactory:     factory,
-		DisableMemoryLoops: true,
-		TickInterval:       25 * time.Millisecond,
+		DataDir:        dataDir,
+		HomeDir:        homeDir,
+		DefaultCWD:     workDir,
+		Model:          "test-model",
+		SessionFactory: factory,
+		TickInterval:   25 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -581,10 +574,8 @@ func TestDaemonStoreMigratesLegacySupervisedRunsSchema(t *testing.T) {
 			thinking_level TEXT NOT NULL DEFAULT '',
 			active_exec_mode TEXT NOT NULL DEFAULT 'host',
 			active_sandbox_policy_json TEXT NOT NULL DEFAULT '',
-			active_sandbox_image_ref TEXT NOT NULL DEFAULT '',
 			pending_exec_mode TEXT NOT NULL DEFAULT '',
 			pending_sandbox_policy_json TEXT NOT NULL DEFAULT '',
-			pending_sandbox_image_ref TEXT NOT NULL DEFAULT '',
 			base_turn_key TEXT NOT NULL DEFAULT '',
 			active_attempt_key TEXT NOT NULL DEFAULT '',
 			attempt_count INTEGER NOT NULL DEFAULT 0,
@@ -602,7 +593,7 @@ func TestDaemonStoreMigratesLegacySupervisedRunsSchema(t *testing.T) {
 	}
 	_ = rawDB.Close()
 
-	store, err := daemon.OpenStore(dbPath)
+	store, err := daemon.OpenStore(ctx, dbPath)
 	if err != nil {
 		t.Fatalf("OpenStore migration failed: %v", err)
 	}
@@ -614,6 +605,34 @@ func TestDaemonStoreMigratesLegacySupervisedRunsSchema(t *testing.T) {
 	}
 	if run.ActiveExecMode != "host" || run.PolicySnapshotVersion != 0 || run.ActivePolicyJSON != "" {
 		t.Fatalf("unexpected migrated legacy row: %+v", run)
+	}
+}
+
+func TestDaemonStoreRejectsRetiredImageColumns(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	dbPath := filepath.Join(t.TempDir(), "daemon.db")
+	store, err := daemon.OpenStore(t.Context(), dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, alterErr := db.ExecContext(t.Context(), `ALTER TABLE scheduled_jobs ADD COLUMN sandbox_image TEXT NOT NULL DEFAULT ''`)
+	if err := errors.Join(alterErr, db.Close()); err != nil {
+		t.Fatal(err)
+	}
+	store, err = daemon.OpenStore(t.Context(), dbPath)
+	if err == nil {
+		t.Fatalf("OpenStore accepted a retired schema: %v", store.Close())
+	}
+	if !strings.Contains(err.Error(), "retired column") {
+		t.Fatalf("OpenStore: %v, want retired column error", err)
 	}
 }
 
@@ -668,6 +687,127 @@ func TestDaemonResolvesModelsJSONFromHomeDir(t *testing.T) {
 	}
 	if !hasThinking {
 		t.Fatalf("expected thought_level config option in Snapshot, got %+v", snap.ConfigOptions)
+	}
+}
+
+func TestDaemonACPExcludesUnconfiguredBuiltinsAndNonChatModels(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("OPENAI_API_KEY", "")
+	t.Setenv("DEEPSEEK_API_KEY", "")
+	t.Setenv("DURA_MODEL", "")
+	t.Setenv("DURA_API", "")
+	t.Setenv("DURA_BASE_URL", "")
+	t.Setenv("DURA_API_KEY", "")
+
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprint(w, `{"data":[
+			{"id":"chat-a","kind":"chat","native_endpoints":["/v1/responses"]},
+			{"id":"embed-a","kind":"embedding","native_endpoints":["/v1/embeddings"]},
+			{"id":"rerank-a","native_endpoints":["/v1/rerank"]},
+			{"id":"chat-b"}
+		]}`)
+	}))
+	defer gateway.Close()
+
+	homeDir := t.TempDir()
+	workDir := t.TempDir()
+	modelsJSON := fmt.Sprintf(`{
+  "defaultEndpoint": "capgate",
+  "endpoints": {
+    "capgate": { "baseUrl": %q }
+  }
+}`, gateway.URL+"/v1")
+	if err := os.WriteFile(filepath.Join(homeDir, "models.json"), []byte(modelsJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	factory := daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{
+		HomeDir:            homeDir,
+		DefaultSandboxMode: "read-only",
+	})
+	sess, err := factory.OpenSession(ctx, daemon.SessionOpenParams{
+		SessionID: "acp-filter-1",
+		SessionDB: filepath.Join(t.TempDir(), "acp-filter.sqlite"),
+		CWD:       workDir,
+	})
+	if err != nil {
+		t.Fatalf("OpenSession failed: %v", err)
+	}
+	defer sess.Close()
+
+	snap := sess.Snapshot()
+	if snap.Models == nil || snap.Models.CurrentModelID != "capgate/chat-a" {
+		t.Fatalf("expected CurrentModelID capgate/chat-a, got %+v", snap.Models)
+	}
+	var availIDs []string
+	for _, m := range snap.Models.AvailableModels {
+		availIDs = append(availIDs, m.ModelID)
+	}
+	wantIDs := []string{"capgate/chat-a", "capgate/chat-b"}
+	if !slices.Equal(availIDs, wantIDs) {
+		t.Fatalf("ACP AvailableModels = %q, want %q", availIDs, wantIDs)
+	}
+
+	// Default fallback selection with only a configured provider (no defaultEndpoint)
+	// must pick that provider's model rather than an unconfigured builtin.
+	providerOnlyHome := t.TempDir()
+	providerOnlyJSON := `{
+  "providers": {
+    "local": {
+      "api": "openai-completions",
+      "baseUrl": "http://127.0.0.1:1/v1",
+      "models": [{ "id": "local-chat", "name": "Local Chat" }]
+    }
+  }
+}`
+	if err := os.WriteFile(filepath.Join(providerOnlyHome, "models.json"), []byte(providerOnlyJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	providerFactory := daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{
+		HomeDir:            providerOnlyHome,
+		DefaultSandboxMode: "read-only",
+	})
+	provSess, err := providerFactory.OpenSession(ctx, daemon.SessionOpenParams{
+		SessionID: "acp-fallback-1",
+		SessionDB: filepath.Join(t.TempDir(), "acp-fallback.sqlite"),
+		CWD:       workDir,
+	})
+	if err != nil {
+		t.Fatalf("OpenSession with provider-only models.json failed: %v", err)
+	}
+	defer provSess.Close()
+
+	provSnap := provSess.Snapshot()
+	if provSnap.Models == nil || provSnap.Models.CurrentModelID != "local/local-chat" {
+		t.Fatalf("expected fallback CurrentModelID local/local-chat, got %+v", provSnap.Models)
+	}
+	var provAvail []string
+	for _, m := range provSnap.Models.AvailableModels {
+		provAvail = append(provAvail, m.ModelID)
+	}
+	if want := []string{"local/local-chat"}; !slices.Equal(provAvail, want) {
+		t.Fatalf("provider-only AvailableModels = %q, want %q", provAvail, want)
+	}
+
+	// Empty models.json with no env credentials must not fall back to an unconfigured builtin.
+	emptyHome := t.TempDir()
+	if err := os.WriteFile(filepath.Join(emptyHome, "models.json"), []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	emptyFactory := daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{
+		HomeDir:            emptyHome,
+		DefaultSandboxMode: "read-only",
+	})
+	if _, err := emptyFactory.OpenSession(ctx, daemon.SessionOpenParams{
+		SessionID: "acp-empty-1",
+		SessionDB: filepath.Join(t.TempDir(), "acp-empty.sqlite"),
+		CWD:       workDir,
+	}); err == nil || !strings.Contains(err.Error(), "model and provider/base-url are required") {
+		t.Fatalf("expected missing model error for empty models.json without env keys, got %v", err)
 	}
 }
 
@@ -760,7 +900,7 @@ func TestLegacyDaemonDBRowsDecodeToOrthogonalPolicyWithV3Roles(t *testing.T) {
 		}
 	}
 
-	store, err := daemon.OpenStore(filepath.Join(root, daemon.DaemonDBFilename))
+	store, err := daemon.OpenStore(ctx, filepath.Join(root, daemon.DaemonDBFilename))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -790,9 +930,9 @@ func TestLegacyDaemonDBRowsDecodeToOrthogonalPolicyWithV3Roles(t *testing.T) {
 		t.Fatalf("AddScheduledJob default ExecMode = %q (err=%v), want workspace-write", defJob.ExecMode, err)
 	}
 
-	// Verify legacy daemon.db rows ("host", "readonly", "sandbox", "container") with
+	// Verify legacy daemon.db rows ("host", "readonly", "sandbox") with
 	// policy_snapshot_version=0 and empty active_policy_json decode cleanly into
-	// orthogonal (SandboxMode, SandboxBackend) while keeping v3 subagent roles active.
+	// SandboxMode while keeping v3 subagent roles active.
 	prov := &ctxScriptedProvider{fn: func(_ context.Context, _ agent.Request) (agent.Reply, error) {
 		return agent.Reply{Content: []agent.Block{{Type: "text", Text: "ok"}}, StopReason: "stop"}, nil
 	}}
@@ -806,14 +946,12 @@ func TestLegacyDaemonDBRowsDecodeToOrthogonalPolicyWithV3Roles(t *testing.T) {
 	})
 
 	cases := []struct {
-		legacyMode  string
-		wantMode    policy.SandboxMode
-		wantBackend policy.SandboxBackend
+		legacyMode string
+		wantMode   policy.SandboxMode
 	}{
-		{"host", policy.SandboxDangerFullAccess, policy.BackendOS},
-		{"readonly", policy.SandboxReadOnly, policy.BackendOS},
-		{"sandbox", policy.SandboxWorkspaceWrite, policy.BackendOS},
-		{"container", policy.SandboxWorkspaceWrite, policy.BackendDocker},
+		{"host", policy.SandboxDangerFullAccess},
+		{"readonly", policy.SandboxReadOnly},
+		{"sandbox", policy.SandboxWorkspaceWrite},
 	}
 
 	type snapshotGetter interface {
@@ -830,7 +968,6 @@ func TestLegacyDaemonDBRowsDecodeToOrthogonalPolicyWithV3Roles(t *testing.T) {
 			Source:                "acp",
 			State:                 daemon.RunStateIdle,
 			ActiveExecMode:        tc.legacyMode,
-			ActiveSandboxImageRef: "alpine:3.21",
 			PolicySnapshotVersion: 0,
 			ActivePolicyJSON:      "",
 		}); err != nil {
@@ -842,13 +979,12 @@ func TestLegacyDaemonDBRowsDecodeToOrthogonalPolicyWithV3Roles(t *testing.T) {
 		}
 
 		params := daemon.SessionOpenParams{
-			SessionID:    run.SessionID,
-			SessionDB:    run.SessionDB,
-			CWD:          run.CWD,
-			Source:       run.Source,
-			ExecMode:     run.ActiveExecMode,
-			SandboxImage: run.ActiveSandboxImageRef,
-			Model:        "test-model",
+			SessionID: run.SessionID,
+			SessionDB: run.SessionDB,
+			CWD:       run.CWD,
+			Source:    run.Source,
+			ExecMode:  run.ActiveExecMode,
+			Model:     "test-model",
 		}
 		sess, err := factory.OpenSession(ctx, params)
 		if err != nil {
@@ -873,9 +1009,9 @@ func TestLegacyDaemonDBRowsDecodeToOrthogonalPolicyWithV3Roles(t *testing.T) {
 			_ = sess.Close()
 			t.Fatalf("legacy %q: UnmarshalSnapshot: %v", tc.legacyMode, err)
 		}
-		if eff.SandboxMode != tc.wantMode || eff.SandboxBackend != tc.wantBackend || !eff.AgentsEnabled {
+		if eff.SandboxMode != tc.wantMode || !eff.AgentsEnabled {
 			_ = sess.Close()
-			t.Fatalf("legacy %q: decoded policy = %+v, want mode=%q backend=%q agentsEnabled=true", tc.legacyMode, eff, tc.wantMode, tc.wantBackend)
+			t.Fatalf("legacy %q: decoded policy = %+v, want mode=%q agentsEnabled=true", tc.legacyMode, eff, tc.wantMode)
 		}
 		_ = sess.Close()
 

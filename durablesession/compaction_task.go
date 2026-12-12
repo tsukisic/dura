@@ -34,15 +34,20 @@ type summaryRequest struct {
 }
 
 type compactionResult struct {
-	EntryID      string         `json:"entryId,omitempty"`
-	SubmissionID durable.TaskID `json:"submissionId,omitempty"`
+	EntryID string `json:"entryId,omitempty"`
+	// SubmissionID is the inbox write submission (submissions.id), not the
+	// compaction task id; the two sequences are unrelated.
+	SubmissionID int64 `json:"submissionId,omitempty"`
 }
 
 func (s *Session) registerCompaction() error {
 	return s.rt.Register(durable.TaskDefinition{
 		Kind: compactionKind, Version: compactionV1, InitialPhase: phaseSelect,
-		Phases: map[string]durable.PhaseFunc{phaseSelect: s.compactTask, phaseSummarize: s.compactTask, phaseSummaryRetry: s.resumeSummaryRetry},
-		Abort:  s.abortCompaction,
+		Phases: map[string]durable.PhaseFunc{
+			phaseSelect: s.routePhase((*Session).compactTask), phaseSummarize: s.routePhase((*Session).compactTask),
+			phaseSummaryRetry: s.routePhase((*Session).resumeSummaryRetry),
+		},
+		Abort: s.routePhase((*Session).abortCompaction),
 	})
 }
 
@@ -111,7 +116,7 @@ func (s *Session) compactTask(ctx context.Context, task *durable.TaskContext) er
 		}
 		if snapshot.Background {
 			end.Error = unavailable.Error()
-			s.emit(end)
+			s.emitCompactionEvent(end)
 		}
 		return nil
 	}
@@ -128,7 +133,7 @@ func (s *Session) compactTask(ctx context.Context, task *durable.TaskContext) er
 			s.compactionStarted(snapshot.ID, agent.Event{Type: agent.EventCompactionStart, Reason: input.Reason})
 		}
 		if attempt.request.Attempt > 1 {
-			s.emit(agent.Event{Type: agent.EventSummaryRetryAttemptStart, Background: snapshot.Background, Source: "compaction", Reason: input.Reason, Attempt: attempt.request.Attempt})
+			s.emitCompactionEvent(agent.Event{Type: agent.EventSummaryRetryAttemptStart, Background: snapshot.Background, Source: "compaction", Reason: input.Reason, Attempt: attempt.request.Attempt})
 		}
 	}
 
@@ -153,10 +158,10 @@ func (s *Session) compactTask(ctx context.Context, task *durable.TaskContext) er
 		if !snapshot.Background {
 			s.compactionStarted(snapshot.ID, start)
 		} else if snapshot.Phase == phaseSelect {
-			s.emit(start)
+			s.emitCompactionEvent(start)
 		}
 		ctx = transcript.WithCompactionReason(transcript.WithCompactionInstructions(ctx, input.Instructions), input.Reason)
-		entry, err = transcript.BuildCompaction(ctx, plan, input.Model, attempt.Stream, attempt.checkpointRange)
+		entry, err = transcript.BuildCompaction(s.identityContext(ctx), plan, input.Model, attempt.Stream, attempt.checkpointRange)
 	}
 	if errors.Is(err, errCompactionSelected) {
 		return nil
@@ -207,10 +212,10 @@ func (s *Session) compactTask(ctx context.Context, task *durable.TaskContext) er
 		if err != nil {
 			event.Error = err.Error()
 		}
-		s.emit(event)
+		s.emitCompactionEvent(event)
 	}
 	if (snapshot.Owner != 0 || snapshot.Background && err != nil) && !errors.Is(err, transcript.ErrNothingToCompact) {
-		s.emit(end)
+		s.emitCompactionEvent(end)
 	}
 	return nil
 }
@@ -225,7 +230,7 @@ func (s *Session) abortCompaction(ctx context.Context, task *durable.TaskContext
 		return err
 	}
 	if snapshot.Phase == phaseSummaryRetry {
-		s.emit(agent.Event{
+		s.emitCompactionEvent(agent.Event{
 			Type: agent.EventSummaryRetryFinished, Reason: input.Reason, Error: snapshot.CancelReason, Background: snapshot.Background, Aborted: true,
 		})
 	}
@@ -239,7 +244,7 @@ func (s *Session) abortCompaction(ctx context.Context, task *durable.TaskContext
 		started = true
 	}
 	if snapshot.Owner != 0 && started || snapshot.Background && snapshot.Phase == phaseSummaryRetry {
-		s.emit(agent.Event{
+		s.emitCompactionEvent(agent.Event{
 			Type: agent.EventCompactionEnd, Reason: input.Reason, Error: snapshot.CancelReason, Background: snapshot.Background, Aborted: true,
 		})
 	}
@@ -270,7 +275,7 @@ func (s *Session) settleCompaction(
 		owner = snapshot.ID
 	}
 	return task.Commit(ctx, func(tx *durable.Tx) error {
-		state, err := readState(tx)
+		state, err := s.readStateTx(tx)
 		if err != nil {
 			return err
 		}
@@ -280,18 +285,18 @@ func (s *Session) settleCompaction(
 		if entry != nil && state.head() != input.Tail {
 			return transcript.ErrStoreConflict
 		}
-		if err := recordCompactionUsage(tx, input.Model, usage); err != nil {
+		if err := s.recordCompactionUsage(tx, input.Model, usage); err != nil {
 			return err
 		}
 		var result compactionResult
 		if entry != nil {
-			if err := appendEntry(tx, &state, entry); err != nil {
+			if err := s.appendEntryTx(tx, &state, entry); err != nil {
 				return err
 			}
 			result.EntryID = entry.ID
 		}
 		if snapshot.Owner == 0 {
-			if err := tx.PutDocument(stateDocument, state.idle()); err != nil {
+			if err := s.putStateTx(tx, state.idle()); err != nil {
 				return err
 			}
 		}

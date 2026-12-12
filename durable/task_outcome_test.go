@@ -50,7 +50,8 @@ func TestMissingDefinitionRemainsLiveUntilOrphaned(t *testing.T) {
 }
 
 func TestFaultWaitsForOwnedCleanupBeforeRetirement(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	t.Setenv("HOME", t.TempDir())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	r, err := durable.OpenMemory()
 	if err != nil {
@@ -73,6 +74,7 @@ func TestFaultWaitsForOwnedCleanupBeforeRetirement(t *testing.T) {
 			}
 		},
 	}
+	terminal := make(chan durable.Task, 2)
 	parent := durable.TaskDefinition{
 		Kind: "fault-parent", Version: 1, InitialPhase: "start",
 		Phases: map[string]durable.PhaseFunc{
@@ -85,6 +87,10 @@ func TestFaultWaitsForOwnedCleanupBeforeRetirement(t *testing.T) {
 				}
 				panic("fault parent")
 			},
+		},
+		OnTerminal: func(tx *durable.Tx, task durable.Task) error {
+			tx.AfterCommit(func() { terminal <- task })
+			return nil
 		},
 	}
 	register(t, r, child, parent)
@@ -105,9 +111,27 @@ func TestFaultWaitsForOwnedCleanupBeforeRetirement(t *testing.T) {
 	if err != nil || graph.Tasks[id].Status != durable.Completing || graph.Tasks[id].Outcome != durable.Faulted {
 		t.Fatalf("fault held for cleanup: %+v, %v", graph, err)
 	}
+	select {
+	case got := <-terminal:
+		t.Fatalf("terminal callback before owned cleanup: %+v", got)
+	default:
+	}
 	close(release)
 	receipt, err := r.Wait(ctx, id)
 	if err != nil || receipt.Status != durable.Faulted || !strings.Contains(receipt.Error, "fault parent") {
 		t.Fatalf("fault receipt: %+v, %v", receipt, err)
+	}
+	select {
+	case got := <-terminal:
+		if got.ID != id || got.Status != durable.Faulted || got.Error != receipt.Error {
+			t.Fatalf("terminal callback task: %+v", got)
+		}
+	default:
+		t.Fatal("missing terminal callback after commit")
+	}
+	select {
+	case got := <-terminal:
+		t.Fatalf("duplicate terminal callback: %+v", got)
+	default:
 	}
 }

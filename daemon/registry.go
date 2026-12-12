@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -59,8 +58,12 @@ type sessionEntry struct {
 	activeDriverConnID string
 	turnCancel         context.CancelFunc
 	turnDone           chan struct{}
-	deleting           bool
-	closed             bool
+	// pendingFollowUps counts the user inputs queued through FollowUp while a
+	// turn was running; the driving prompt drains them into their own generations
+	// once the acknowledged turn settles.
+	pendingFollowUps int
+	deleting         bool
+	closed           bool
 }
 
 // SessionRegistry coordinates multi-connection ACP sessions inside durad with
@@ -142,7 +145,7 @@ func (r *SessionRegistry) OpenSessionCount() (sessions, connections int) {
 }
 
 // CloseAll closes all open ACP sessions during daemon shutdown.
-func (r *SessionRegistry) CloseAll() {
+func (r *SessionRegistry) CloseAll() error {
 	r.mu.Lock()
 	entries := make([]*sessionEntry, 0, len(r.sessions))
 	for id, e := range r.sessions {
@@ -151,6 +154,7 @@ func (r *SessionRegistry) CloseAll() {
 	}
 	r.mu.Unlock()
 
+	var errs []error
 	for _, e := range entries {
 		e.mu.Lock()
 		e.closed = true
@@ -179,10 +183,11 @@ func (r *SessionRegistry) CloseAll() {
 		}
 		if sess != nil {
 			if err := sess.Close(); err != nil {
-				slog.Warn("daemon: close ACP session", "session_id", e.sessionID, "error", err)
+				errs = append(errs, fmt.Errorf("close ACP session %s: %w", e.sessionID, err))
 			}
 		}
 	}
+	return errors.Join(errs...)
 }
 
 func (r *SessionRegistry) sessionsRootDir() string {
@@ -324,23 +329,9 @@ func (r *SessionRegistry) CreateSession(ctx context.Context, connID string, req 
 		return nil, fmt.Errorf("daemon: invalid additionalDirectories: %w", err)
 	}
 
-	var owner *durable.OwnerHandle
-	const maxCreateAttempts = 4
-	for attempt := 0; attempt < maxCreateAttempts; attempt++ {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return nil, err
-		}
-		owner, err = durable.AcquireOwnership(sessionDB)
-		if err == nil {
-			break
-		}
-		// Retry if a concurrent Delete removed the empty bucket directory
-		// between MkdirAll and AcquireOwnership. On macOS, open(O_CREATE)
-		// racing with rmdir on the parent directory can fail with EINVAL
-		// instead of ENOENT.
-		if (!errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.EINVAL)) || attempt == maxCreateAttempts-1 {
-			return nil, err
-		}
+	owner, err := r.acquireSessionOwnership(dir, sessionDB)
+	if err != nil {
+		return nil, err
 	}
 
 	execMode := r.daemon.cfg.DefaultSandboxMode
@@ -351,10 +342,10 @@ func (r *SessionRegistry) CreateSession(ctx context.Context, connID string, req 
 		CWD:                   cwd,
 		Source:                "acp",
 		ExecMode:              execMode,
-		SandboxImage:          r.daemon.cfg.DefaultSandboxImage,
 		Model:                 r.daemon.cfg.Model,
 		MCPServers:            req.MCPServers,
 		AdditionalDirectories: additionalDirs,
+		ClientCapabilities:    req.ClientCapabilities,
 		Owner:                 owner,
 	})
 	if err != nil {
@@ -392,7 +383,6 @@ func (r *SessionRegistry) CreateSession(ctx context.Context, connID string, req 
 		Model:                   sess.Model(),
 		ActiveExecMode:          sess.ExecMode(),
 		ActiveSandboxPolicyJSON: sess.SandboxPolicyJSON(),
-		ActiveSandboxImageRef:   sess.SandboxImageRef(),
 		PolicySnapshotVersion:   snapVer,
 		ActivePolicyJSON:        snapJSON,
 		EphemeralMCPBound:       ephemeralMCP,
@@ -406,6 +396,246 @@ func (r *SessionRegistry) CreateSession(ctx context.Context, connID string, req 
 		entry:    entry,
 		connID:   connID,
 	}, nil
+}
+
+// forkSource is the read-only view of a session a fork branches from.
+type forkSource struct {
+	entries  []transcript.Entry
+	head     string
+	cwd      string
+	model    string
+	execMode string
+}
+
+// ForkSession creates a brand new session seeded with the active branch of
+// sessionID. The source session is only read: neither its transcript nor its
+// ownership lock is touched.
+func (r *SessionRegistry) ForkSession(ctx context.Context, connID string, req acp.ForkSessionRequest) (acp.SessionHandle, error) {
+	srcID, err := validateSessionID(req.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	srcMu := r.sessionLock(srcID)
+	srcMu.Lock()
+	src, err := r.readForkSource(ctx, srcID, req.CWD)
+	srcMu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	branch, err := transcript.Branch(src.entries, src.head)
+	if err != nil {
+		return nil, fmt.Errorf("daemon: fork source %s: %w", srcID, err)
+	}
+
+	cwdRaw := strings.TrimSpace(req.CWD)
+	if cwdRaw == "" {
+		cwdRaw = src.cwd
+	}
+	cwd, err := r.resolveCWD(cwdRaw)
+	if err != nil {
+		return nil, err
+	}
+	additionalDirs, err := policy.NormalizeReadableRoots(cwd, req.AdditionalDirectories)
+	if err != nil {
+		return nil, fmt.Errorf("daemon: invalid additionalDirectories: %w", err)
+	}
+
+	dir := r.sessionDirForCWD(cwd)
+	sessionID := time.Now().Format("20060102-150405") + "-" + rand.Text()
+	sessionDB := filepath.Join(dir, sessionID+".sqlite")
+	journalDir := r.journalDirForSession(sessionDB, cwd)
+
+	owner, err := r.acquireSessionOwnership(dir, sessionDB)
+	if err != nil {
+		return nil, err
+	}
+	if err := seedForkedTranscript(ctx, sessionDB, branch, transcript.TranscriptMetadata{ID: sessionID, CWD: cwd, Timestamp: time.Now().UTC()}); err != nil {
+		return nil, r.abandonForkedSession(sessionDB, journalDir, cwd, owner, err)
+	}
+
+	model := src.model
+	if strings.TrimSpace(model) == "" {
+		model = r.daemon.cfg.Model
+	}
+	execMode := src.execMode
+	if strings.TrimSpace(execMode) == "" {
+		execMode = r.daemon.cfg.DefaultSandboxMode
+	}
+	sess, err := r.factory.OpenSession(ctx, SessionOpenParams{
+		SessionID:             sessionID,
+		SessionDB:             sessionDB,
+		JournalDir:            journalDir,
+		CWD:                   cwd,
+		Source:                "acp",
+		ExecMode:              execMode,
+		Model:                 model,
+		MCPServers:            req.MCPServers,
+		AdditionalDirectories: additionalDirs,
+		ClientCapabilities:    req.ClientCapabilities,
+		Owner:                 owner,
+	})
+	if err != nil {
+		return nil, r.abandonForkedSession(sessionDB, journalDir, cwd, owner, err)
+	}
+
+	mcpHash := canonicalMCPHash(req.MCPServers)
+	additionalDirsHash := policy.CanonicalDirsHash(additionalDirs)
+	entry := &sessionEntry{
+		sessionID:          sessionID,
+		sessionDB:          sessionDB,
+		journalDir:         journalDir,
+		cwd:                cwd,
+		session:            sess,
+		mcpHash:            mcpHash,
+		additionalDirsHash: additionalDirsHash,
+		ephemeralMCP:       len(req.MCPServers) > 0,
+		attachedConns:      map[string]*connAttachment{connID: {connID: connID, mcpHash: mcpHash, mcpServers: slices.Clone(req.MCPServers)}},
+	}
+
+	r.mu.Lock()
+	r.sessions[sessionID] = entry
+	r.mu.Unlock()
+
+	snapVer, snapJSON := extractPolicySnapshot(sess)
+	if err := r.daemon.store.UpsertSupervisedRun(ctx, SupervisedRun{
+		SessionID:               sessionID,
+		SessionDB:               sessionDB,
+		JournalDir:              journalDir,
+		CWD:                     cwd,
+		Source:                  "acp",
+		State:                   RunStateIdle,
+		Model:                   sess.Model(),
+		ActiveExecMode:          sess.ExecMode(),
+		ActiveSandboxPolicyJSON: sess.SandboxPolicyJSON(),
+		PolicySnapshotVersion:   snapVer,
+		ActivePolicyJSON:        snapJSON,
+		EphemeralMCPBound:       len(req.MCPServers) > 0,
+	}); err != nil {
+		r.daemon.recordPersistError(ctx, "acp", "UpsertSupervisedRun", sessionID, err, nil)
+	}
+	r.daemon.store.RecordEvent(ctx, "acp", "session_forked", sessionID, "forked ACP session from its active branch", srcID, map[string]any{
+		"sourceSessionId": srcID,
+		"cwd":             cwd,
+		"connId":          connID,
+	})
+
+	return &connSessionHandle{registry: r, entry: entry, connID: connID}, nil
+}
+
+// abandonForkedSession removes the artifacts of a fork that never became a live
+// session so a failed fork leaves no orphaned transcript behind.
+func (r *SessionRegistry) abandonForkedSession(sessionDB, journalDir, cwd string, owner *durable.OwnerHandle, cause error) error {
+	cleanup := errors.Join(unlinkSessionArtifacts(sessionDB, journalDir), owner.Close())
+	r.removeEmptySessionDir(sessionDB, cwd)
+	return errors.Join(cause, cleanup)
+}
+
+// readForkSource reads the entries, head, cwd, model, and exec mode of a source
+// session that is either open in this registry or saved on disk.
+func (r *SessionRegistry) readForkSource(ctx context.Context, sessionID, cwdHint string) (forkSource, error) {
+	r.mu.Lock()
+	existing, isOpen := r.sessions[sessionID]
+	r.mu.Unlock()
+	if isOpen {
+		existing.mu.Lock()
+		defer existing.mu.Unlock()
+		if !existing.closed && !existing.deleting {
+			var entries []transcript.Entry
+			var head string
+			if ext, ok := existing.session.(slashCommandSession); ok {
+				snap := ext.TranscriptStateSnapshot()
+				entries, head = snap.Entries, snap.Head
+			} else {
+				entries = existing.session.Entries()
+				head = existing.session.Head()
+			}
+			return forkSource{
+				entries:  entries,
+				head:     head,
+				cwd:      existing.cwd,
+				model:    existing.session.Model(),
+				execMode: existing.session.ExecMode(),
+			}, nil
+		}
+	}
+
+	path, err := r.findSessionFile(ctx, sessionID, cwdHint)
+	if err != nil {
+		return forkSource{}, err
+	}
+	snapshot, err := durablesession.ReadTranscriptSnapshot(ctx, path)
+	if err != nil {
+		return forkSource{}, fmt.Errorf("daemon: read fork source %s: %w", sessionID, err)
+	}
+	src := forkSource{
+		entries: snapshot.Entries,
+		head:    snapshot.HeadEntryID,
+		cwd:     snapshot.Metadata.CWD,
+		model:   transcript.BranchModel(snapshot.Entries, snapshot.HeadEntryID),
+	}
+	if run, ok, runErr := r.daemon.store.GetSupervisedRun(ctx, sessionID); runErr != nil {
+		return forkSource{}, runErr
+	} else if ok {
+		src.cwd = firstNonEmpty(src.cwd, run.CWD)
+		src.model = firstNonEmpty(src.model, run.Model)
+		src.execMode = run.ActiveExecMode
+	}
+	return src, nil
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+// acquireSessionOwnership takes the cross-process owner lock for a new session
+// file, retrying when a concurrent delete removes the bucket directory.
+func (r *SessionRegistry) acquireSessionOwnership(dir, sessionDB string) (*durable.OwnerHandle, error) {
+	const maxAttempts = 4
+	var err error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if mkErr := os.MkdirAll(dir, 0o700); mkErr != nil {
+			return nil, mkErr
+		}
+		var owner *durable.OwnerHandle
+		if owner, err = durable.AcquireOwnership(sessionDB); err == nil {
+			return owner, nil
+		}
+		if (!errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.EINVAL)) || attempt == maxAttempts-1 {
+			return nil, err
+		}
+	}
+	return nil, err
+}
+
+// seedForkedTranscript stages the branch in a temporary directory and publishes
+// it with os.Link so the new session file appears complete or not at all.
+func seedForkedTranscript(ctx context.Context, sessionDB string, branch []transcript.Entry, metadata transcript.TranscriptMetadata) error {
+	dir, err := os.MkdirTemp(filepath.Dir(sessionDB), ".dura-fork-")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	staged := filepath.Join(dir, "transcript")
+	runtime, err := durable.Open(staged)
+	if err != nil {
+		return err
+	}
+	err = errors.Join(durablesession.SeedTranscriptWithMetadata(ctx, runtime, branch, metadata), runtime.Close())
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := os.Link(staged, sessionDB); err != nil {
+		return fmt.Errorf("publish forked session %s: %w", sessionDB, err)
+	}
+	return nil
 }
 
 // OpenSession attaches connID to an already-open session (after verifying MCP
@@ -536,7 +766,10 @@ func (r *SessionRegistry) OpenSession(ctx context.Context, connID string, req ac
 			return nil, verdict.Err()
 		}
 		if hasRun {
-			activePol, _ = decodeRunPolicies(run)
+			activePol, _, err = decodeRunPolicies(run)
+			if err != nil {
+				return nil, errors.Join(err, owner.Close())
+			}
 		}
 	}
 
@@ -547,13 +780,9 @@ func (r *SessionRegistry) OpenSession(ctx context.Context, connID string, req ac
 	}
 
 	execMode := r.daemon.cfg.DefaultSandboxMode
-	sandboxImage := r.daemon.cfg.DefaultSandboxImage
 	if hasRun {
 		if run.ActiveExecMode != "" {
 			execMode = run.ActiveExecMode
-		}
-		if run.ActiveSandboxImageRef != "" {
-			sandboxImage = run.ActiveSandboxImageRef
 		}
 	}
 
@@ -564,10 +793,10 @@ func (r *SessionRegistry) OpenSession(ctx context.Context, connID string, req ac
 		CWD:                   resolvedCWD,
 		Source:                "acp",
 		ExecMode:              execMode,
-		SandboxImage:          sandboxImage,
 		Model:                 model,
 		MCPServers:            req.MCPServers,
 		AdditionalDirectories: additionalDirs,
+		ClientCapabilities:    req.ClientCapabilities,
 		Policy:                activePol,
 		Owner:                 owner,
 		AcknowledgedIntents:   ackIntents,
@@ -611,7 +840,6 @@ func (r *SessionRegistry) OpenSession(ctx context.Context, connID string, req ac
 		Model:                   sess.Model(),
 		ActiveExecMode:          sess.ExecMode(),
 		ActiveSandboxPolicyJSON: sess.SandboxPolicyJSON(),
-		ActiveSandboxImageRef:   sess.SandboxImageRef(),
 		PolicySnapshotVersion:   snapVer,
 		ActivePolicyJSON:        snapJSON,
 		EphemeralMCPBound:       ephemeralMCP,
@@ -1048,6 +1276,7 @@ var (
 	_ acp.Backend                      = (*connACPBackend)(nil)
 	_ acp.PreMutationSessionController = (*connACPBackend)(nil)
 	_ acp.CancelSessionController      = (*connACPBackend)(nil)
+	_ acp.ForkSessionController        = (*connACPBackend)(nil)
 )
 
 func (b *connACPBackend) AgentInfo() acp.Implementation {
@@ -1064,6 +1293,10 @@ func (b *connACPBackend) CreateSession(ctx context.Context, req acp.CreateSessio
 
 func (b *connACPBackend) OpenSession(ctx context.Context, req acp.OpenSessionRequest) (acp.SessionHandle, error) {
 	return b.registry.OpenSession(ctx, b.connID, req)
+}
+
+func (b *connACPBackend) ForkSession(ctx context.Context, req acp.ForkSessionRequest) (acp.SessionHandle, error) {
+	return b.registry.ForkSession(ctx, b.connID, req)
 }
 
 func (b *connACPBackend) ListSessions(ctx context.Context, cwd string) ([]acp.SessionInfo, error) {
@@ -1091,10 +1324,55 @@ type connSessionHandle struct {
 	registry *SessionRegistry
 	entry    *sessionEntry
 	connID   string
+
+	// bridgeMu guards the interactive bridge of this connection. It is handed to
+	// the shared session only while this connection drives a turn.
+	bridgeMu sync.RWMutex
+	bridge   acp.ClientBridge
 }
 
-var _ acp.SlashCommandHandler = (*connSessionHandle)(nil)
-var _ acp.TaskResumer = (*connSessionHandle)(nil)
+var (
+	_ acp.SlashCommandHandler = (*connSessionHandle)(nil)
+	_ acp.TaskResumer         = (*connSessionHandle)(nil)
+	_ acp.ClientBridgeSetter  = (*connSessionHandle)(nil)
+	_ acp.ApprovalModeSetter  = (*connSessionHandle)(nil)
+	_ acp.FollowUpQueuer      = (*connSessionHandle)(nil)
+)
+
+// BindClientBridge stores the bridge the server exposes for this connection.
+func (h *connSessionHandle) BindClientBridge(bridge acp.ClientBridge) {
+	h.bridgeMu.Lock()
+	h.bridge = bridge
+	h.bridgeMu.Unlock()
+}
+
+func (h *connSessionHandle) currentBridge() acp.ClientBridge {
+	h.bridgeMu.RLock()
+	defer h.bridgeMu.RUnlock()
+	return h.bridge
+}
+
+// bindInteractionBridge publishes (or clears) this connection's bridge on the
+// shared session so tool approvals reach the driving client only.
+func (h *connSessionHandle) bindInteractionBridge(bridge acp.ClientBridge) {
+	setter, ok := h.entry.session.(acp.ClientBridgeSetter)
+	if !ok {
+		return
+	}
+	setter.BindClientBridge(bridge)
+}
+
+// SetApprovalMode switches the session's approval policy for this connection.
+func (h *connSessionHandle) SetApprovalMode(ctx context.Context, mode string) (acp.SessionSnapshot, error) {
+	if err := h.requireDriverForControl(); err != nil {
+		return acp.SessionSnapshot{}, err
+	}
+	setter, ok := h.entry.session.(acp.ApprovalModeSetter)
+	if !ok {
+		return acp.SessionSnapshot{}, errors.New("daemon: session does not support an approval mode")
+	}
+	return setter.SetApprovalMode(ctx, mode)
+}
 
 func (h *connSessionHandle) Tasks(ctx context.Context) (acp.SessionTasksResult, error) {
 	if err := h.requireAttached(); err != nil {
@@ -1117,6 +1395,63 @@ func (h *connSessionHandle) SignalTask(ctx context.Context, taskID int64, key st
 	}
 	result, err := h.entry.session.SignalTask(ctx, taskID, key, value)
 	return string(result), err
+}
+
+// FollowUp queues user input behind the turn this connection is driving. The
+// kernel answers it in a separate generation once the running one settles, so
+// the in-flight request is never retried or rewound.
+func (h *connSessionHandle) FollowUp(ctx context.Context, msg agent.Message) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := h.requireDriverForControl(); err != nil {
+		return err
+	}
+	queuer, ok := h.entry.session.(followUpSession)
+	if !ok {
+		return errors.New("daemon: session does not accept follow-up input")
+	}
+	if err := queuer.FollowUpMessage(msg); err != nil {
+		return err
+	}
+	h.entry.mu.Lock()
+	h.entry.pendingFollowUps++
+	h.entry.mu.Unlock()
+	return nil
+}
+
+// drainQueuedFollowUps drives the input queued through FollowUp while the turn
+// was running. Each drained batch settles as its own generation, so a failure
+// there can never rewrite the answer the acknowledged turn already produced.
+// The caller must still hold the driver slot.
+func (h *connSessionHandle) drainQueuedFollowUps(turnCtx, driveCtx context.Context) error {
+	for {
+		if err := turnCtx.Err(); err != nil {
+			return err
+		}
+		if err := driveCtx.Err(); err != nil {
+			return err
+		}
+		h.entry.mu.Lock()
+		pending := h.entry.pendingFollowUps
+		h.entry.pendingFollowUps = 0
+		h.entry.mu.Unlock()
+		if pending == 0 {
+			return nil
+		}
+		if err := h.entry.session.Resume(driveCtx); err != nil {
+			if !errors.Is(err, context.Canceled) && !errors.Is(err, sdk.ErrSessionParked) {
+				h.registry.daemon.recordPersistError(driveCtx, "acp", "FollowUpDrain", h.entry.sessionID, err, map[string]any{"queued": pending})
+			}
+			return err
+		}
+	}
+}
+
+// followUpSession is the optional capability behind connSessionHandle.FollowUp:
+// a ManagedSession that can queue input behind its running turn.
+type followUpSession interface {
+	FollowUpMessage(agent.Message) error
 }
 
 func (h *connSessionHandle) ResumeTurn(ctx context.Context) error {
@@ -1210,13 +1545,16 @@ func (h *connSessionHandle) withDriverTurn(ctx context.Context, fn func(context.
 	h.entry.turnDone = done
 	h.entry.mu.Unlock()
 
+	h.bindInteractionBridge(h.currentBridge())
 	defer func() {
+		h.bindInteractionBridge(nil)
 		cancel()
 		h.entry.mu.Lock()
 		if h.entry.activeDriverConnID == h.connID {
 			h.entry.activeDriverConnID = ""
 			h.entry.turnCancel = nil
 			h.entry.turnDone = nil
+			h.entry.pendingFollowUps = 0
 		}
 		h.entry.mu.Unlock()
 		close(done)
@@ -1333,7 +1671,7 @@ func (h *connSessionHandle) commitPreparedPolicySwitch(ctx context.Context, prep
 			if err := h.requireDriverForControl(); err != nil {
 				return err
 			}
-			return store.BeginModeSwitchPendingWithPolicy(ctx, sid, prep.Mode, prep.SandboxPolicyJSON, prep.SandboxImageRef, prep.PolicyJSON)
+			return store.BeginModeSwitchPendingWithPolicy(ctx, sid, prep.Mode, prep.SandboxPolicyJSON, prep.PolicyJSON)
 		},
 		func(setErr error) error {
 			if setErr != nil {
@@ -1382,13 +1720,16 @@ func (h *connSessionHandle) Prompt(ctx context.Context, msg agent.Message) error
 	ephMCP := h.entry.ephemeralMCP
 	h.entry.mu.Unlock()
 
+	h.bindInteractionBridge(h.currentBridge())
 	defer func() {
+		h.bindInteractionBridge(nil)
 		cancel()
 		h.entry.mu.Lock()
 		if h.entry.activeDriverConnID == h.connID {
 			h.entry.activeDriverConnID = ""
 			h.entry.turnCancel = nil
 			h.entry.turnDone = nil
+			h.entry.pendingFollowUps = 0
 		}
 		h.entry.mu.Unlock()
 		close(done)
@@ -1430,5 +1771,11 @@ func (h *connSessionHandle) Prompt(ctx context.Context, msg agent.Message) error
 		return promptErr
 	}
 	h.registry.daemon.handleTurnResult(context.Background(), h.entry.sessionID, turnKey, promptErr)
-	return promptErr
+	if promptErr != nil || turnCtx.Err() != nil {
+		return promptErr
+	}
+	// User input queued while this turn ran is acknowledged already; finish it
+	// in its own generation(s) before releasing the driver slot, without ever
+	// rewinding the primary turn's settled outcome above.
+	return h.drainQueuedFollowUps(turnCtx, driveCtx)
 }

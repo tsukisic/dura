@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -40,16 +41,22 @@ type SessionOpenParams struct {
 	CWD                   string
 	Source                string // "acp" | "queue" | ""
 	ExecMode              string
-	SandboxImage          string
 	Model                 string
 	System                string
 	MCPServers            []acp.MCPServerConfig
 	AdditionalDirectories []string
-	Policy                *policy.EffectivePolicy
-	Owner                 *durable.OwnerHandle
-	AcknowledgedIntents   map[string]bool
-	EnableSubagents       bool
-	ExtraTools            []agent.Tool
+	// ClientCapabilities is what the ACP connection declared during initialize;
+	// it decides which interactive tools the session exposes to the model.
+	ClientCapabilities  acp.ClientCapabilities
+	Policy              *policy.EffectivePolicy
+	Owner               *durable.OwnerHandle
+	AcknowledgedIntents map[string]bool
+	EnableSubagents     bool
+	ExtraTools          []agent.Tool
+
+	// interaction is the live approval/bridge state of this session. It is
+	// created by OpenSession and threaded into catalog builds of the same open.
+	interaction *acpInteractionState
 }
 
 // errPolicyVersionConflict is returned when a prepared policy switch loses a
@@ -66,7 +73,6 @@ var ErrExecutionCatalogInconsistent = errors.New("daemon: execution catalog roll
 type PreparedModeSwitch struct {
 	Mode                 string
 	SandboxPolicyJSON    string
-	SandboxImageRef      string
 	PolicyJSON           string
 	Tools                []agent.Tool
 	System               string
@@ -93,7 +99,6 @@ type ManagedSession interface {
 	Model() string
 	ExecMode() string
 	SandboxPolicyJSON() string
-	SandboxImageRef() string
 	Messages() []agent.Message
 	Entries() []transcript.Entry
 	Head() string
@@ -107,6 +112,8 @@ type ManagedSession interface {
 	PromptMessageWithKey(ctx context.Context, turnKey string, msg agent.Message) error
 	RetryFailedTurn(ctx context.Context, baseTurnKey, nextAttemptKey string) error
 	Resume(ctx context.Context) error
+	WaitForBackgroundIdle(ctx context.Context) error
+	HasBackgroundWork(ctx context.Context) (bool, error)
 	Tasks(ctx context.Context) (sdk.TaskList, error)
 	SignalTask(ctx context.Context, taskID int64, key string, value json.RawMessage) (sdk.TaskSignalResult, error)
 	Abort()
@@ -130,20 +137,18 @@ type ToolCandidateFactory interface {
 
 // StandardFactoryConfig configures StandardSessionFactory.
 type StandardFactoryConfig struct {
-	HomeDir               string
-	Provider              agent.Provider
-	Model                 string
-	API                   string
-	BaseURL               string
-	APIKey                string
-	System                string
-	DefaultSandboxMode    string
-	DefaultSandboxBackend string
-	DefaultNetworkAccess  *bool
-	SandboxImage          string
-	EnableSubagents       bool
-	EnableSubagentsSet    bool
-	ExtraTools            []agent.Tool
+	HomeDir              string
+	Provider             agent.Provider
+	Model                string
+	API                  string
+	BaseURL              string
+	APIKey               string
+	System               string
+	DefaultSandboxMode   string
+	DefaultNetworkAccess *bool
+	EnableSubagents      bool
+	EnableSubagentsSet   bool
+	ExtraTools           []agent.Tool
 	// AutoRetry enables durablesession's persisted model retry budget.
 	AutoRetry bool
 	// SandboxRunnerFactory optionally overrides OS sandbox creation (for tests).
@@ -260,7 +265,7 @@ func (f *StandardSessionFactory) resolveProviderAndModel(ctx context.Context, re
 				model = strings.TrimSpace(reg.PreferredEndpointModel(ep))
 			}
 			if model == "" {
-				if listed := reg.List(); len(listed) > 0 {
+				if listed := reg.Available(); len(listed) > 0 {
 					model = listed[0].Selector()
 				}
 			}
@@ -293,35 +298,6 @@ func (f *StandardSessionFactory) resolveProviderAndModel(ctx context.Context, re
 	return prov, model, nil, nil
 }
 
-func defaultProtectedPaths(sessionDB, journalDir string) []string {
-	var paths []string
-	if strings.TrimSpace(sessionDB) != "" {
-		abs, _ := filepath.Abs(sessionDB)
-		stem := strings.TrimSuffix(abs, filepath.Ext(abs))
-		paths = append(paths,
-			abs,
-			abs+"-wal",
-			abs+"-shm",
-			abs+".dura-owner.lock",
-			stem+".subagents",
-		)
-	}
-	if strings.TrimSpace(journalDir) != "" {
-		abs, _ := filepath.Abs(journalDir)
-		paths = append(paths, abs)
-	}
-	return paths
-}
-
-func firstNonEmpty(vals ...string) string {
-	for _, v := range vals {
-		if trimmed := strings.TrimSpace(v); trimmed != "" {
-			return trimmed
-		}
-	}
-	return ""
-}
-
 func (f *StandardSessionFactory) resolveSessionPolicy(params SessionOpenParams, cwd string) (policy.ResolvedConfig, error) {
 	source := strings.TrimSpace(params.Source)
 	if source == "" {
@@ -331,9 +307,7 @@ func (f *StandardSessionFactory) resolveSessionPolicy(params SessionOpenParams, 
 		HomeDir:               f.cfg.HomeDir,
 		CWD:                   cwd,
 		Source:                source,
-		FlagSandboxBackend:    f.cfg.DefaultSandboxBackend,
 		FlagNetworkAccess:     f.cfg.DefaultNetworkAccess,
-		FlagSandboxImage:      firstNonEmpty(params.SandboxImage, f.cfg.SandboxImage),
 		AdditionalDirectories: params.AdditionalDirectories,
 	}
 	if params.EnableSubagents {
@@ -347,12 +321,22 @@ func (f *StandardSessionFactory) resolveSessionPolicy(params SessionOpenParams, 
 		resolveIn.FlagSubagents = &v
 	}
 
+	modeRaw := strings.TrimSpace(params.ExecMode)
+	if modeRaw != "" {
+		sm, err := policy.DecodeStoredMode(modeRaw)
+		if err != nil {
+			return policy.ResolvedConfig{}, err
+		}
+		resolveIn.FlagSandboxMode = string(sm)
+	} else if strings.TrimSpace(f.cfg.DefaultSandboxMode) != "" {
+		resolveIn.FlagSandboxMode = f.cfg.DefaultSandboxMode
+	}
+
 	if params.Policy != nil {
 		// Resolve user/trusted extensions (MCP/hooks/trust) while keeping the exact persisted policy.
 		res, err := policy.Resolve(resolveIn)
 		if err != nil {
-			// Fall back cleanly if resolve flags fail, keeping persisted policy authoritative.
-			res = policy.ResolvedConfig{}
+			return policy.ResolvedConfig{}, err
 		}
 		eff := *params.Policy
 		if len(params.AdditionalDirectories) > 0 {
@@ -368,22 +352,6 @@ func (f *StandardSessionFactory) resolveSessionPolicy(params SessionOpenParams, 
 		return res, nil
 	}
 
-	modeRaw := strings.TrimSpace(params.ExecMode)
-	if modeRaw != "" {
-		sm, sb, err := policy.DecodeStoredMode(modeRaw)
-		if err != nil {
-			return policy.ResolvedConfig{}, err
-		}
-		resolveIn.FlagSandboxMode = string(sm)
-		// Only apply legacy-inferred backend (e.g. "container" -> docker) when
-		// daemon/caller has not explicitly configured SandboxBackend, and do not
-		// let legacy "sandbox" override an explicit docker backend setting.
-		if sb == policy.BackendDocker && resolveIn.FlagSandboxBackend == "" {
-			resolveIn.FlagSandboxBackend = string(sb)
-		}
-	} else if strings.TrimSpace(f.cfg.DefaultSandboxMode) != "" {
-		resolveIn.FlagSandboxMode = f.cfg.DefaultSandboxMode
-	}
 	return policy.Resolve(resolveIn)
 }
 
@@ -440,37 +408,33 @@ func (f *StandardSessionFactory) buildCandidate(
 	mcpTools []agent.Tool,
 	createJournal bool,
 ) (*toolruntime.Candidate, error) {
-	extraTools := make([]agent.Tool, 0, len(f.cfg.ExtraTools)+len(params.ExtraTools))
+	extraTools := make([]agent.Tool, 0, len(f.cfg.ExtraTools)+len(params.ExtraTools)+2)
 	extraTools = append(extraTools, f.cfg.ExtraTools...)
 	extraTools = append(extraTools, params.ExtraTools...)
+	if params.Source == "acp" {
+		extraTools = append(extraTools, updatePlanTool{})
+		// Fingerprint catalogs are built without a live journal; they must stay a
+		// superset of the live catalog, and client capabilities are not persisted,
+		// so a recovered session always offers ask_user.
+		if params.ClientCapabilities.ElicitationForm || !createJournal {
+			extraTools = append(extraTools, newAskUserTool(params.interaction))
+		}
+	}
 
+	// Protect the persisted path in both catalogs. The fingerprint journal is
+	// only used to construct wrappers and must stay out of the sandbox identity.
 	var openJournal toolruntime.JournalOpener
-	if createJournal {
+	if strings.TrimSpace(params.JournalDir) != "" {
 		openJournal = func(dir string) (*filejournal.Journal, string, bool, error) {
-			if strings.TrimSpace(params.JournalDir) == "" {
-				return nil, "", false, nil
-			}
-			j, err := filejournal.Open(dir, params.JournalDir)
-			if err != nil {
+			if err := ctx.Err(); err != nil {
 				return nil, "", false, err
 			}
-			return j, "", false, nil
-		}
-	} else {
-		openJournal = func(dir string) (*filejournal.Journal, string, bool, error) {
-			if eff.SandboxMode == policy.SandboxDangerFullAccess && strings.TrimSpace(params.JournalDir) == "" {
-				return nil, "", false, nil
+			if createJournal {
+				j, err := filejournal.Open(dir, params.JournalDir)
+				return j, "", false, err
 			}
-			tmpDir, mkErr := os.MkdirTemp("", "durad-fp-journal-*")
-			if mkErr != nil {
-				return nil, "", false, fmt.Errorf("daemon: create temp fingerprint journal dir: %w", mkErr)
-			}
-			j, jErr := filejournal.Open(dir, tmpDir)
-			if jErr != nil {
-				_ = os.RemoveAll(tmpDir)
-				return nil, "", false, fmt.Errorf("daemon: open temp fingerprint journal: %w", jErr)
-			}
-			return j, tmpDir, true, nil
+			j, tempDir, err := openFingerprintJournal(ctx, dir)
+			return j, tempDir, err == nil, err
 		}
 	}
 
@@ -481,20 +445,51 @@ func (f *StandardSessionFactory) buildCandidate(
 		}
 	}
 
+	var protectedPaths []string
+	if strings.TrimSpace(params.SessionDB) != "" {
+		var err error
+		protectedPaths, err = durable.DatabaseProtectedPaths(ctx, params.SessionDB)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if strings.TrimSpace(params.JournalDir) != "" ||
+		(eff.AgentsEnabled && eff.SandboxMode != policy.SandboxReadOnly && strings.TrimSpace(params.SessionDB) != "") {
+		journal, err := orchestrate.ResolveProtectedJournalPath(ctx, params.SessionDB, params.JournalDir)
+		if err != nil {
+			return nil, err
+		}
+		if journal != "" {
+			protectedPaths = append(protectedPaths, journal)
+		}
+	}
+
 	return toolruntime.Build(ctx, toolruntime.BuildRequest{
-		CWD:                 params.CWD,
-		Policy:              eff,
-		Source:              params.Source,
-		SessionID:           params.SessionID,
-		ProtectedPaths:      defaultProtectedPaths(params.SessionDB, params.JournalDir),
-		FallbackDockerImage: firstNonEmpty(params.SandboxImage, f.cfg.SandboxImage),
-		TreeManager:         treeMgr,
-		EnableSubagents:     eff.AgentsEnabled,
-		MCPTools:            mcpTools,
-		ExtraTools:          extraTools,
-		OpenJournal:         openJournal,
-		SandboxRunner:       runnerFn,
+		CWD:             params.CWD,
+		Policy:          eff,
+		ProtectedPaths:  protectedPaths,
+		TreeManager:     treeMgr,
+		EnableSubagents: eff.AgentsEnabled,
+		MCPTools:        mcpTools,
+		ExtraTools:      extraTools,
+		OpenJournal:     openJournal,
+		SandboxRunner:   runnerFn,
 	})
+}
+
+func openFingerprintJournal(ctx context.Context, dir string) (*filejournal.Journal, string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+	tempDir, err := os.MkdirTemp("", "durad-fp-journal-*")
+	if err != nil {
+		return nil, "", fmt.Errorf("daemon: create temp fingerprint journal dir: %w", err)
+	}
+	j, err := filejournal.Open(dir, tempDir)
+	if err != nil {
+		return nil, "", errors.Join(fmt.Errorf("daemon: open temp fingerprint journal: %w", err), os.RemoveAll(tempDir))
+	}
+	return j, tempDir, nil
 }
 
 type preparedRuntime struct {
@@ -512,23 +507,20 @@ type preparedRuntime struct {
 	hookAdapter        *hooks.CommandAdapter
 	traceRec           *trace.Recorder
 	system             string
-	explicitSystem     bool
 }
 
-func (r *preparedRuntime) closeResources() error {
+func (r *preparedRuntime) closeResources(ctx context.Context) error {
 	var errs []error
-	if r.cand != nil {
-		r.cand.Cleanup()
-	}
-	if r.mcpMgr != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		errs = append(errs, r.mcpMgr.Close(ctx))
-		cancel()
-		r.mcpMgr = nil
-	}
+	errs = append(errs, r.cand.Close())
 	if r.traceRec != nil {
 		errs = append(errs, r.traceRec.Close())
 		r.traceRec = nil
+	}
+	if r.mcpMgr != nil {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		errs = append(errs, r.mcpMgr.Close(cleanupCtx))
+		cancel()
+		r.mcpMgr = nil
 	}
 	return errors.Join(errs...)
 }
@@ -538,11 +530,7 @@ func (f *StandardSessionFactory) prepareRuntime(ctx context.Context, params Sess
 	if err != nil {
 		return nil, err
 	}
-	cwd := params.CWD
-	if strings.TrimSpace(cwd) == "" {
-		cwd, _ = os.Getwd()
-	}
-	cwd, err = filepath.Abs(cwd)
+	cwd, err := toolruntime.ResolveCWD(params.CWD)
 	if err != nil {
 		return nil, err
 	}
@@ -585,11 +573,11 @@ func (f *StandardSessionFactory) prepareRuntime(ctx context.Context, params Sess
 		Provider:             prov,
 		Model:                model,
 		WorkDir:              cwd,
+		SessionDB:            params.SessionDB,
+		JournalDir:           params.JournalDir,
 		ParentMode:           treePol.ParentMode,
 		ParentSandboxMode:    treePol.ParentSandboxMode,
-		ParentSandboxBackend: treePol.ParentSandboxBackend,
 		ParentNetworkAccess:  treePol.ParentNetworkAccess,
-		ParentSandboxImage:   treePol.ParentSandboxImage,
 		ParentReadableRoots:  treePol.ParentReadableRoots,
 		ParentNoBuiltins:     treePol.ParentNoBuiltins,
 		MaxDepth:             1,
@@ -606,29 +594,16 @@ func (f *StandardSessionFactory) prepareRuntime(ctx context.Context, params Sess
 
 	cand, err := f.buildCandidate(ctx, params, eff, treeMgr, mcpTools, createJournal)
 	if err != nil {
-		if mcpMgr != nil {
-			_ = mcpMgr.Close(context.Background())
-		}
-		if traceRec != nil {
-			_ = traceRec.Close()
-		}
-		return nil, err
+		failed := preparedRuntime{mcpMgr: mcpMgr, traceRec: traceRec}
+		return nil, errors.Join(err, failed.closeResources(ctx))
 	}
 	// Sync exact parent built-in tool ceiling and shared root journal onto treeMgr.
 	treeMgr.SetJournal(cand.Journal)
 	treeMgr.UpdateRuntimePolicy(toolruntime.TreeRuntimePolicy(eff, cand.AllowedBuiltins))
 
-	system := params.System
-	if system == "" {
-		system = f.cfg.System
-	}
-	explicitSystem := system != ""
+	var system string
 	if createJournal {
-		if !explicitSystem {
-			system = f.assembleSystemPrompt(cwd, resolved.ProjectTrusted, cand.Tools, mcpMgr)
-		} else if deferredBlock := mcpclient.FormatDeferredCatalogBlock(cand.Tools); deferredBlock != "" {
-			system += "\n\n" + deferredBlock + "\nUse mcp_tool_search to inspect input schemas and mcp_tool_call to execute tools listed in <deferred_mcp_tools>."
-		}
+		system = f.renderSystemPrompt(params, resolved.ProjectTrusted, cand.Tools, mcpMgr)
 	}
 
 	return &preparedRuntime{
@@ -646,14 +621,20 @@ func (f *StandardSessionFactory) prepareRuntime(ctx context.Context, params Sess
 		hookAdapter:        hookAdapter,
 		traceRec:           traceRec,
 		system:             system,
-		explicitSystem:     explicitSystem,
 	}, nil
 }
 
-func (f *StandardSessionFactory) assembleSystemPrompt(cwd string, projectTrusted bool, tools []agent.Tool, mcpMgr *mcpclient.Manager) string {
+func (f *StandardSessionFactory) renderSystemPrompt(params SessionOpenParams, projectTrusted bool, tools []agent.Tool, mcpMgr *mcpclient.Manager) string {
+	system := params.System
+	if system == "" {
+		system = f.cfg.System
+	}
+	if system != "" {
+		return mcpclient.WithDeferredCatalog(system, tools)
+	}
 	var res *resources.Resources
 	if strings.TrimSpace(f.cfg.HomeDir) != "" {
-		if loaded, err := resources.LoadWithOptions(cwd, f.cfg.HomeDir, projectTrusted, resources.LoadOptions{}); err == nil {
+		if loaded, err := resources.LoadWithOptions(params.CWD, f.cfg.HomeDir, projectTrusted, resources.LoadOptions{}); err == nil {
 			res = loaded
 		}
 	}
@@ -661,14 +642,14 @@ func (f *StandardSessionFactory) assembleSystemPrompt(cwd string, projectTrusted
 }
 
 // BuildToolCatalog constructs a candidate live tool catalog for fingerprint
-// verification using the exact same runtime builder as OpenSession, without
-// creating journal directories on disk.
+// verification using the exact same runtime builder as OpenSession, using a temporary journal
+// when the live tools are journaled.
 func (f *StandardSessionFactory) BuildToolCatalog(ctx context.Context, params SessionOpenParams) ([]agent.Tool, func() error, error) {
 	rt, err := f.prepareRuntime(ctx, params, false)
 	if err != nil {
 		return nil, nil, err
 	}
-	return rt.cand.Tools, rt.closeResources, nil
+	return rt.cand.Tools, func() error { return rt.closeResources(ctx) }, nil
 }
 
 // BuildToolCandidate constructs a candidate live tool catalog for both the root
@@ -685,34 +666,40 @@ func (f *StandardSessionFactory) BuildToolCandidate(
 		return ToolCandidate{}, nil, err
 	}
 	cand := ToolCandidate{Name: name, Tools: rt.cand.Tools}
-	closers := []func() error{rt.closeResources}
+	closers := []func() error{func() error { return rt.closeResources(ctx) }}
 	closeAll := func() error {
 		var errs []error
 		for i := len(closers) - 1; i >= 0; i-- {
-			if closers[i] != nil {
-				errs = append(errs, closers[i]())
-			}
+			errs = append(errs, closers[i]())
 		}
 		return errors.Join(errs...)
 	}
 	if len(childConvIDs) == 0 {
 		return cand, closeAll, nil
 	}
-	state, _, err := orchestrate.DecodeTreeStateFromDocuments(raw.Documents)
+	records, err := orchestrate.DecodeSubagentRecords(raw.Documents)
 	if err != nil {
-		_ = closeAll()
-		return ToolCandidate{}, nil, err
+		return ToolCandidate{}, nil, errors.Join(err, closeAll())
 	}
 	cand.ChildTools = make(map[string][]agent.Tool, len(childConvIDs))
+	journal := rt.cand.Journal
 	for _, cid := range childConvIDs {
-		rec, ok := state.Agents[cid]
+		rec, ok := records[cid]
 		if !ok {
 			continue
 		}
+		if journal == nil && rec.Mode != "readonly" && rec.Mode != "explorer" {
+			j, tempDir, err := openFingerprintJournal(ctx, rt.cwd)
+			if err != nil {
+				return ToolCandidate{}, nil, errors.Join(err, closeAll())
+			}
+			journal = j
+			rt.treeMgr.SetJournal(j)
+			closers = append(closers, func() error { return os.RemoveAll(tempDir) })
+		}
 		childTools, closer, err := rt.treeMgr.BuildChildToolCatalog(ctx, rec)
 		if err != nil {
-			_ = closeAll()
-			return ToolCandidate{}, nil, fmt.Errorf("subagent %q tool catalog: %w", cid, err)
+			return ToolCandidate{}, nil, errors.Join(fmt.Errorf("subagent %q tool catalog: %w", cid, err), closeAll())
 		}
 		if closer != nil {
 			closers = append(closers, closer)
@@ -729,6 +716,9 @@ func (f *StandardSessionFactory) OpenSession(ctx context.Context, params Session
 			return nil, err
 		}
 	}
+	// The interactive state exists before the runtime so the candidate tool
+	// catalog can expose ask_user bound to it.
+	params.interaction = newACPInteractionState(params.SessionID)
 	rt, err := f.prepareRuntime(ctx, params, true)
 	if err != nil {
 		return nil, err
@@ -745,9 +735,45 @@ func (f *StandardSessionFactory) OpenSession(ctx context.Context, params Session
 		System:   rt.system,
 		Tools:    rt.cand.Tools,
 	}
+	session := &standardManagedSession{
+		factory:            f,
+		id:                 params.SessionID,
+		cwd:                rt.cwd,
+		path:               params.SessionDB,
+		journalDir:         params.JournalDir,
+		provider:           rt.prov,
+		registry:           rt.registry,
+		system:             rt.system,
+		projectTrusted:     rt.resolved.ProjectTrusted,
+		treeMgr:            rt.treeMgr,
+		mcpMgr:             rt.mcpMgr,
+		mcpTools:           rt.mcpTools,
+		traceRec:           rt.traceRec,
+		params:             params,
+		mode:               rt.effPolicy.StoredModeString(),
+		effPolicy:          rt.effPolicy,
+		policySnapshotJSON: rt.policySnapshotJSON,
+		policyJSON:         rt.cand.SandboxPolicyJSON,
+		tools:              slices.Clone(rt.cand.Tools),
+		interaction:        params.interaction,
+	}
+
 	sOpts := rt.treeMgr.SessionOptions()
-	if rt.hookAdapter != nil {
-		sOpts.Hooks = rt.hookAdapter
+	// Interactive approval wraps the configured shell hooks so the two gates
+	// compose. Sessions without shell hooks still install it when they are ACP
+	// sessions, because "ask" mode has to work on its own.
+	if rt.hookAdapter != nil || params.Source == "acp" {
+		middleware := &sessionHookMiddleware{
+			state:        params.interaction,
+			readOnlyTool: session.toolIsReadOnly,
+		}
+		// Assign through the interface only when present: a nil concrete pointer
+		// stored in the interface would defeat the nil checks in the middleware.
+		if rt.hookAdapter != nil {
+			middleware.base = rt.hookAdapter
+		}
+		sOpts.Hooks = middleware
+		rt.treeMgr.SetHooks(middleware)
 	}
 	if rt.traceRec != nil {
 		sOpts.Trace = rt.traceRec
@@ -760,46 +786,25 @@ func (f *StandardSessionFactory) OpenSession(ctx context.Context, params Session
 		ds, err = durablesession.OpenWithOptions(ctx, params.SessionDB, cfg, sOpts)
 	}
 	if err != nil {
-		_ = rt.closeResources()
-		return nil, err
+		return nil, errors.Join(err, rt.closeResources(ctx))
 	}
 
 	// Ensure transcript metadata (CWD / ID) is persisted on newly created DBs.
 	if params.SessionDB != "" {
-		_ = ds.SetTranscriptMetadata(ctx, transcript.TranscriptMetadata{
+		if err := ds.SetTranscriptMetadata(ctx, transcript.TranscriptMetadata{
 			ID:        params.SessionID,
 			CWD:       rt.cwd,
 			Timestamp: time.Now().UTC(),
-		})
+		}); err != nil {
+			return nil, errors.Join(err, ds.Close(), rt.closeResources(ctx))
+		}
 	}
 
 	backend, journal, _, _ := rt.cand.TakeResources()
-	return &standardManagedSession{
-		factory:            f,
-		id:                 params.SessionID,
-		cwd:                rt.cwd,
-		path:               params.SessionDB,
-		journalDir:         params.JournalDir,
-		provider:           rt.prov,
-		registry:           rt.registry,
-		system:             rt.system,
-		explicitSystem:     rt.explicitSystem,
-		projectTrusted:     rt.resolved.ProjectTrusted,
-		ds:                 ds,
-		treeMgr:            rt.treeMgr,
-		mcpMgr:             rt.mcpMgr,
-		mcpTools:           rt.mcpTools,
-		traceRec:           rt.traceRec,
-		params:             params,
-		mode:               rt.effPolicy.StoredModeString(),
-		effPolicy:          rt.effPolicy,
-		policySnapshotJSON: rt.policySnapshotJSON,
-		policyJSON:         rt.cand.SandboxPolicyJSON,
-		imageRef:           rt.cand.SandboxImageRef,
-		tools:              slices.Clone(rt.cand.Tools),
-		backend:            backend,
-		journal:            journal,
-	}, nil
+	session.ds = ds
+	session.backend = backend
+	session.journal = journal
+	return session, nil
 }
 
 type policySnapshotProvider interface {
@@ -813,7 +818,13 @@ type slashCommandSession interface {
 	AppendRecalledContext(ctx context.Context, query, summary string) error
 	TranscriptStateSnapshot() durablesession.TranscriptStateSnapshot
 	ForkFrom(ctx context.Context, expectedHead, entryID string) error
+	Compact(ctx context.Context, keepLast int, instructions string) error
 }
+
+var (
+	_ acp.ClientBridgeSetter = (*standardManagedSession)(nil)
+	_ acp.ApprovalModeSetter = (*standardManagedSession)(nil)
+)
 
 type standardManagedSession struct {
 	factory        *StandardSessionFactory
@@ -824,7 +835,6 @@ type standardManagedSession struct {
 	provider       agent.Provider
 	registry       *provider.Registry
 	system         string
-	explicitSystem bool
 	projectTrusted bool
 	ds             *durablesession.Session
 	setExecutionFn func(agent.Provider, string, []agent.Tool) (<-chan struct{}, error)
@@ -840,12 +850,12 @@ type standardManagedSession struct {
 	effPolicy          policy.EffectivePolicy
 	policySnapshotJSON string
 	policyJSON         string
-	imageRef           string
 	tools              []agent.Tool
 	backend            *codingtools.RestrictedHostBackend
 	extraBackends      []*codingtools.RestrictedHostBackend
 	journal            *filejournal.Journal
 	taintedErr         error
+	interaction        *acpInteractionState
 
 	closeOnce sync.Once
 	closeErr  error
@@ -871,6 +881,18 @@ func (s *standardManagedSession) ForkFrom(ctx context.Context, expectedHead, ent
 func (s *standardManagedSession) AppendRecalledContext(ctx context.Context, query, summary string) error {
 	return s.ds.AppendRecalledContext(ctx, query, summary)
 }
+
+// Compact summarizes older history and keeps keepLast recent messages.
+func (s *standardManagedSession) Compact(ctx context.Context, keepLast int, instructions string) error {
+	if err := s.checkTainted(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(instructions) == "" {
+		return s.ds.Compact(ctx, keepLast)
+	}
+	return s.ds.CompactWithInstructions(ctx, keepLast, instructions)
+}
+
 func (s *standardManagedSession) Provider() agent.Provider { return s.provider }
 func (s *standardManagedSession) Abort()                   { s.ds.Abort() }
 
@@ -906,12 +928,6 @@ func (s *standardManagedSession) SandboxPolicyJSON() string {
 	return s.policyJSON
 }
 
-func (s *standardManagedSession) SandboxImageRef() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.imageRef
-}
-
 func (s *standardManagedSession) ActivePolicySnapshot() (int, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -927,6 +943,30 @@ func (s *standardManagedSession) ActivePolicySnapshot() (int, string) {
 
 func (s *standardManagedSession) Subscribe(fn func(agent.Event)) func() {
 	return s.ds.Subscribe(fn)
+}
+
+// BindClientBridge binds (or clears, with nil) the interactive client of the
+// connection currently driving this session.
+func (s *standardManagedSession) BindClientBridge(bridge acp.ClientBridge) {
+	s.interaction.bindBridge(bridge)
+}
+
+// toolIsReadOnly reports whether the live catalog declares this tool read-only.
+// MCP servers advertise this, so their queries never need user approval.
+func (s *standardManagedSession) toolIsReadOnly(name string) bool {
+	s.mu.Lock()
+	tools := slices.Clone(s.tools)
+	s.mu.Unlock()
+	for _, tool := range tools {
+		if tool.Spec().Name != name {
+			continue
+		}
+		if readOnly, ok := tool.(interface{ IsReadOnly() bool }); ok {
+			return readOnly.IsReadOnly()
+		}
+		return false
+	}
+	return false
 }
 
 func (s *standardManagedSession) checkTainted() error {
@@ -949,6 +989,15 @@ func (s *standardManagedSession) PromptMessageWithKey(ctx context.Context, turnK
 	return s.ds.PromptMessageWithKey(ctx, turnKey, msg)
 }
 
+// FollowUpMessage queues user input that a running turn answers in its own
+// generation, so a mid-run ACP prompt never has to abort or restart the turn.
+func (s *standardManagedSession) FollowUpMessage(msg agent.Message) error {
+	if err := s.checkTainted(); err != nil {
+		return err
+	}
+	return s.ds.FollowUpMessage(msg)
+}
+
 func (s *standardManagedSession) RetryFailedTurn(ctx context.Context, baseTurnKey, nextAttemptKey string) error {
 	if err := s.checkTainted(); err != nil {
 		return err
@@ -961,6 +1010,14 @@ func (s *standardManagedSession) Resume(ctx context.Context) error {
 		return err
 	}
 	return s.ds.Resume(ctx)
+}
+
+func (s *standardManagedSession) WaitForBackgroundIdle(ctx context.Context) error {
+	return s.ds.WaitForBackgroundIdle(ctx)
+}
+
+func (s *standardManagedSession) HasBackgroundWork(ctx context.Context) (bool, error) {
+	return s.ds.HasBackgroundWork(ctx)
 }
 
 func (s *standardManagedSession) syncTreeConfigLocked() {
@@ -988,6 +1045,20 @@ func (s *standardManagedSession) SetModel(_ context.Context, modelID string) (ac
 	s.mu.Lock()
 	s.syncTreeConfigLocked()
 	s.mu.Unlock()
+	return s.Snapshot(), nil
+}
+
+// SetApprovalMode switches between automatic and interactive tool approval.
+func (s *standardManagedSession) SetApprovalMode(_ context.Context, mode string) (acp.SessionSnapshot, error) {
+	if err := s.checkTainted(); err != nil {
+		return acp.SessionSnapshot{}, err
+	}
+	if s.interaction == nil {
+		return acp.SessionSnapshot{}, errors.New("daemon: session has no interactive approval state")
+	}
+	if err := s.interaction.setApprovalMode(mode); err != nil {
+		return acp.SessionSnapshot{}, err
+	}
 	return s.Snapshot(), nil
 }
 
@@ -1048,30 +1119,14 @@ func (s *standardManagedSession) preparePolicyCandidate(ctx context.Context, nex
 	if err != nil {
 		return nil, err
 	}
-	candParams := s.params
-	candParams.ExecMode = nextPol.StoredModeString()
-	candParams.EnableSubagents = nextPol.AgentsEnabled
-	cand, err := s.factory.buildCandidate(ctx, candParams, nextPol, s.treeMgr, s.mcpTools, true)
+	cand, err := s.factory.buildCandidate(ctx, s.params, nextPol, s.treeMgr, s.mcpTools, true)
 	if err != nil {
 		return nil, err
 	}
-	var nextSystem string
-	if !s.explicitSystem {
-		nextSystem = s.factory.assembleSystemPrompt(s.cwd, s.projectTrusted, cand.Tools, s.mcpMgr)
-	} else {
-		baseSys := s.params.System
-		if baseSys == "" {
-			baseSys = s.factory.cfg.System
-		}
-		nextSystem = baseSys
-		if deferredBlock := mcpclient.FormatDeferredCatalogBlock(cand.Tools); deferredBlock != "" {
-			nextSystem += "\n\n" + deferredBlock + "\nUse mcp_tool_search to inspect input schemas and mcp_tool_call to execute tools listed in <deferred_mcp_tools>."
-		}
-	}
+	nextSystem := s.factory.renderSystemPrompt(s.params, s.projectTrusted, cand.Tools, s.mcpMgr)
 	return &PreparedModeSwitch{
 		Mode:                 nextPol.StoredModeString(),
 		SandboxPolicyJSON:    cand.SandboxPolicyJSON,
-		SandboxImageRef:      cand.SandboxImageRef,
 		PolicyJSON:           nextPolJSON,
 		Tools:                cand.Tools,
 		System:               nextSystem,
@@ -1159,7 +1214,6 @@ func (s *standardManagedSession) CommitModeSwitch(
 		s.effPolicy = prep.effPolicy
 		s.policySnapshotJSON = prep.PolicyJSON
 		s.policyJSON = prep.SandboxPolicyJSON
-		s.imageRef = prep.SandboxImageRef
 		s.tools = slices.Clone(prep.Tools)
 		s.policyVersion++
 		s.mu.Unlock()
@@ -1174,7 +1228,9 @@ func (s *standardManagedSession) CommitModeSwitch(
 			}
 		}
 		if oldBackend != nil {
-			_ = oldBackend.Close()
+			if err := oldBackend.Close(); err != nil {
+				slog.Warn("daemon: close previous execution backend", "session_id", s.id, "error", err)
+			}
 		}
 		return nil
 	})
@@ -1199,7 +1255,7 @@ func (s *standardManagedSession) Snapshot() acp.SessionSnapshot {
 	availModels := []acp.ModelInfo{{ModelID: curModel, Name: curModel}}
 	modelOpts := []acp.SessionConfigSelectOption{{Value: curModel, Name: curModel}}
 	if s.registry != nil {
-		if listed := s.registry.List(); len(listed) > 0 {
+		if listed := s.registry.Available(); len(listed) > 0 {
 			availModels = make([]acp.ModelInfo, 0, len(listed))
 			modelOpts = make([]acp.SessionConfigSelectOption, 0, len(listed))
 			seenCur := false
@@ -1264,6 +1320,17 @@ func (s *standardManagedSession) Snapshot() acp.SessionSnapshot {
 			{Value: string(policy.SandboxDangerFullAccess), Name: "Danger Full Access"},
 		},
 	})
+	configOptions = append(configOptions, acp.SessionConfigOption{
+		ID:           "approval",
+		Name:         "Tool approval",
+		Category:     "approval",
+		Type:         "select",
+		CurrentValue: s.interaction.mode(),
+		Options: []acp.SessionConfigSelectOption{
+			{Value: approvalModeAuto, Name: "Auto (sandbox enforced)"},
+			{Value: approvalModeAsk, Name: "Ask before mutating/executing"},
+		},
+	})
 	var contextWindow int64
 	if cw, ok := s.provider.(interface{ ModelContextWindow(string) int }); ok {
 		contextWindow = int64(cw.ModelContextWindow(curModel))
@@ -1273,10 +1340,11 @@ func (s *standardManagedSession) Snapshot() acp.SessionSnapshot {
 		}
 	}
 	return acp.SessionSnapshot{
+		SessionCostUSD: sessionCostUSD(s.ds.Entries()),
 		Modes: &acp.SessionModeState{
 			CurrentModeID: curMode,
 			AvailableModes: []acp.SessionMode{
-				{ID: string(policy.SandboxWorkspaceWrite), Name: "Workspace Write", Description: "OS/container-sandboxed execution confined to workspace"},
+				{ID: string(policy.SandboxWorkspaceWrite), Name: "Workspace Write", Description: "OS-sandboxed execution confined to workspace"},
 				{ID: string(policy.SandboxReadOnly), Name: "Read-only", Description: "Restricted read-only workspace tools"},
 				{ID: string(policy.SandboxDangerFullAccess), Name: "Danger Full Access", Description: "Unrestricted host execution"},
 			},
@@ -1290,61 +1358,56 @@ func (s *standardManagedSession) Snapshot() acp.SessionSnapshot {
 	}
 }
 
-func (s *standardManagedSession) Close() error {
-	s.closeOnce.Do(func() {
-		var errs []error
-		errs = append(errs, s.ds.Close())
-		s.mu.Lock()
-		b := s.backend
-		s.backend = nil
-		extras := s.extraBackends
-		s.extraBackends = nil
-		s.mu.Unlock()
-		if b != nil {
-			errs = append(errs, b.Close())
-		}
-		for _, eb := range extras {
-			if eb != nil {
-				errs = append(errs, eb.Close())
+// sessionCostUSD sums the known per-request costs of a transcript. It returns
+// nil when no request reported a cost, so callers never treat unknown as free.
+func sessionCostUSD(entries []transcript.Entry) *float64 {
+	known := false
+	total := 0.0
+	for _, entry := range entries {
+		for _, usage := range entry.ModelUsage {
+			if usage.CostUSD == nil {
+				continue
 			}
+			known = true
+			total += *usage.CostUSD
 		}
-		if s.mcpMgr != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			errs = append(errs, s.mcpMgr.Close(ctx))
-			cancel()
-		}
-		if s.traceRec != nil {
-			errs = append(errs, s.traceRec.Close())
-		}
-		s.closeErr = errors.Join(errs...)
-	})
-	return s.closeErr
+	}
+	if !known {
+		return nil
+	}
+	return &total
+}
+
+func (s *standardManagedSession) Close() error {
+	_, err := s.close(false)
+	return err
 }
 
 func (s *standardManagedSession) CloseRetainingOwnership() (*durable.OwnerHandle, error) {
-	var (
-		retained *durable.OwnerHandle
-		didRun   bool
-	)
+	return s.close(true)
+}
+
+func (s *standardManagedSession) close(retainOwner bool) (*durable.OwnerHandle, error) {
+	var retained *durable.OwnerHandle
+	var didRun bool
 	s.closeOnce.Do(func() {
 		didRun = true
 		var errs []error
-		var retErr error
-		retained, retErr = s.ds.CloseRetainingOwnership()
-		errs = append(errs, retErr)
+		if retainOwner {
+			var err error
+			retained, err = s.ds.CloseRetainingOwnership()
+			errs = append(errs, err)
+		} else {
+			errs = append(errs, s.ds.Close())
+		}
 		s.mu.Lock()
-		b := s.backend
+		backend, extras := s.backend, s.extraBackends
 		s.backend = nil
-		extras := s.extraBackends
 		s.extraBackends = nil
 		s.mu.Unlock()
-		if b != nil {
-			errs = append(errs, b.Close())
-		}
-		for _, eb := range extras {
-			if eb != nil {
-				errs = append(errs, eb.Close())
-			}
+		errs = append(errs, backend.Close())
+		for _, extra := range extras {
+			errs = append(errs, extra.Close())
 		}
 		if s.mcpMgr != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -1356,7 +1419,7 @@ func (s *standardManagedSession) CloseRetainingOwnership() (*durable.OwnerHandle
 		}
 		s.closeErr = errors.Join(errs...)
 	})
-	if !didRun {
+	if retainOwner && !didRun {
 		return nil, durable.ErrClosed
 	}
 	return retained, s.closeErr

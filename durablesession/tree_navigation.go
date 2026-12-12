@@ -5,7 +5,6 @@ import (
 	"fmt"
 
 	"github.com/tsukisic/dura/agent"
-	"github.com/tsukisic/dura/internal/providercap"
 	"github.com/tsukisic/dura/sdk"
 	"github.com/tsukisic/dura/transcript"
 )
@@ -50,16 +49,13 @@ func (s *Session) NavigateTree(ctx context.Context, id string, options transcrip
 }
 
 func (s *Session) summarizeBranch(ctx context.Context, provider agent.Provider, request agent.Request) (agent.Reply, error) {
-	var deferred providercap.DeferredRequest
 	reply, err := s.controls.StreamWithRetry(ctx, func(ctx context.Context, emit func(agent.Block) error) (agent.Reply, error) {
-		return deferred.Stream(ctx, provider, request, emit, s.emit)
+		return provider.Stream(ctx, request, emit)
 	}, func(agent.Block) error { return ctx.Err() }, sdk.RetryEvents{Emit: s.emit, SummaryReason: "branchSummary"})
 	if ctx.Err() != nil {
-		deferred.Cancel(ctx)
 		return reply, ctx.Err()
 	}
 	if err != nil {
-		deferred.Cancel(ctx)
 		return reply, fmt.Errorf("summarize branch: %w", err)
 	}
 	return reply, nil

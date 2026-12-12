@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -167,9 +168,10 @@ func hasPendingPolicySwitch(run SupervisedRun) bool {
 }
 
 // ReconcileSupervisedRuns inspects all supervised live runs in daemon.db
-// (plus any idle/terminal runs with an unreconciled pending_* mode switch),
-// performs single-lock crash safety triage, resumes live tasks, executes due
-// RetryFailedTurn backoff attempts, and classifies terminal outcomes.
+// (plus any idle/terminal runs with an unreconciled pending_* mode switch or
+// unchecked detached background tasks after restart), performs single-lock
+// crash safety triage, resumes live tasks, executes due RetryFailedTurn backoff
+// attempts, and classifies terminal outcomes.
 func (d *Daemon) ReconcileSupervisedRuns(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
@@ -179,15 +181,90 @@ func (d *Daemon) ReconcileSupervisedRuns(ctx context.Context) {
 		d.store.RecordEvent(ctx, "supervisor", "list_error", "", "failed to list supervised runs", err.Error(), nil)
 		return
 	}
+	seen := make(map[string]bool, len(runs))
 	for _, run := range runs {
 		if ctx.Err() != nil {
 			return
 		}
-		d.reconcileOneRun(ctx, run)
+		seen[run.SessionID] = true
+		d.reconcileRun(ctx, run, false)
+	}
+	allRuns, err := d.store.ListSupervisedRuns(ctx)
+	if err != nil {
+		d.store.RecordEvent(ctx, "supervisor", "list_error", "", "failed to list terminal runs for background recovery", err.Error(), nil)
+		return
+	}
+	for _, run := range allRuns {
+		if ctx.Err() != nil {
+			return
+		}
+		if seen[run.SessionID] || isSupervisedRunLive(run.State) || hasPendingPolicySwitch(run) {
+			continue
+		}
+		checkedKey := terminalBgCheckKey(run)
+		if _, done := d.terminalBgChecked.Load(checkedKey); done {
+			continue
+		}
+		if strings.TrimSpace(run.SessionDB) == "" {
+			d.terminalBgChecked.Store(checkedKey, struct{}{})
+			continue
+		}
+		if _, statErr := os.Stat(run.SessionDB); errors.Is(statErr, os.ErrNotExist) {
+			d.terminalBgChecked.Store(checkedKey, struct{}{})
+			continue
+		}
+		hasLive, liveErr := durable.HasLiveTasks(ctx, run.SessionDB)
+		if liveErr != nil {
+			if errors.Is(liveErr, os.ErrNotExist) {
+				d.terminalBgChecked.Store(checkedKey, struct{}{})
+			}
+			continue
+		}
+		if !hasLive {
+			d.terminalBgChecked.Store(checkedKey, struct{}{})
+			continue
+		}
+		d.reconcileRun(ctx, run, true)
 	}
 }
 
+func terminalBgCheckKey(run SupervisedRun) string {
+	return run.SessionID + "\x00" + run.UpdatedAt
+}
+
+func (d *Daemon) backgroundCtx(fallback context.Context) context.Context {
+	if d.loopCtx != nil {
+		return d.loopCtx
+	}
+	return fallback
+}
+
+// handoffBackgroundSession transfers an already-claimed background worker and
+// open session handle to a tracked goroutine that drives detached background
+// tasks to completion and closes the session.
+func (d *Daemon) handoffBackgroundSession(ctx context.Context, sessionID, checkedKey string, sess ManagedSession) {
+	bgCtx := d.backgroundCtx(ctx)
+	d.wg.Add(1)
+	go func() {
+		defer d.wg.Done()
+		defer d.releaseBackgroundWorker(sessionID)
+		err := sess.WaitForBackgroundIdle(bgCtx)
+		if err != nil && bgCtx.Err() == nil {
+			d.recordPersistError(bgCtx, "supervisor", "WaitForBackgroundIdle", sessionID, err, nil)
+		} else if err == nil && checkedKey != "" {
+			d.terminalBgChecked.Store(checkedKey, struct{}{})
+		}
+		if closeErr := sess.Close(); closeErr != nil {
+			d.recordPersistError(context.WithoutCancel(bgCtx), "supervisor", "CloseSession", sessionID, closeErr, nil)
+		}
+	}()
+}
+
 func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
+	d.reconcileRun(ctx, run, false)
+}
+
+func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTerminalBg bool) {
 	if d.registry.HasOpenSession(run.SessionID) {
 		return
 	}
@@ -201,7 +278,12 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 	if !d.claimBackgroundWorker(run.SessionID) {
 		return
 	}
-	defer d.releaseBackgroundWorker(run.SessionID)
+	backgroundOwnsSession := false
+	defer func() {
+		if !backgroundOwnsSession {
+			d.releaseBackgroundWorker(run.SessionID)
+		}
+	}()
 
 	// Re-read fresh row under worker claim.
 	fresh, ok, err := d.store.GetSupervisedRun(ctx, run.SessionID)
@@ -209,10 +291,12 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 		d.recordPersistError(ctx, "supervisor", "GetSupervisedRun", run.SessionID, err, nil)
 		return
 	}
-	if !ok || (!isSupervisedRunLive(fresh.State) && !hasPendingPolicySwitch(fresh)) {
+	if !ok || (!isSupervisedRunLive(fresh.State) && !hasPendingPolicySwitch(fresh) && !checkTerminalBg) {
 		return
 	}
 	run = fresh
+	terminalBgOnly := !isSupervisedRunLive(run.State) && !hasPendingPolicySwitch(run)
+	checkedKey := terminalBgCheckKey(run)
 
 	// For fast pending-policy reconciliation on idle/terminal runs, serialize with
 	// SessionRegistry.OpenSession via sessionLock so concurrent session/load never
@@ -224,7 +308,9 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 		// Re-check row under sessionLock in case OpenSession just reconciled it.
 		if latest, exists, gErr := d.store.GetSupervisedRun(ctx, run.SessionID); gErr == nil && exists {
 			run = latest
-			if !hasPendingPolicySwitch(run) || d.registry.HasOpenSession(run.SessionID) {
+			terminalBgOnly = !isSupervisedRunLive(run.State) && !hasPendingPolicySwitch(run)
+			checkedKey = terminalBgCheckKey(run)
+			if (!hasPendingPolicySwitch(run) && !checkTerminalBg) || d.registry.HasOpenSession(run.SessionID) {
 				return
 			}
 		}
@@ -254,7 +340,15 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 		d.store.RecordEvent(ctx, "supervisor", "inspect_error", run.SessionID, "InspectRaw failed", err.Error(), nil)
 		return
 	}
-	if run.State == RunStateParked && !hasPendingPolicySwitch(run) && raw.Parked && !raw.CancelRequested &&
+	if terminalBgOnly && len(raw.LiveTasks) == 0 {
+		d.terminalBgChecked.Store(checkedKey, struct{}{})
+		return
+	}
+	rootActive, _, stateErr := durablesession.ReadGenerationStateFromRaw(raw)
+	hasLiveRoot := slices.ContainsFunc(raw.LiveTasks, func(task durable.Task) bool {
+		return task.ID == rootActive || (task.Owner == 0 && !task.Background && task.ConversationID == durable.RootConversationID)
+	})
+	if hasLiveRoot && run.State == RunStateParked && !hasPendingPolicySwitch(run) && raw.Parked && !raw.CancelRequested &&
 		(raw.ParkUntil.IsZero() || now.Before(raw.ParkUntil)) && d.gateAlreadyReevaluated(run.SessionID) {
 		if !raw.ParkUntil.IsZero() && run.NextRetryAt != formatTS(raw.ParkUntil) {
 			if err := d.store.TransitionParked(ctx, run.SessionID, run.Reason, raw.ParkUntil); err != nil {
@@ -274,15 +368,22 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 
 	// Build live tool candidates for fingerprint check when live tasks or pending mode switch exist.
 	var candidates []ToolCandidate
-	var candidateClosers []func() error
+	var candidateClosers []toolCandidateCloser
 	var candidateBuildErrs []error
-	defer func() {
-		for _, fn := range candidateClosers {
-			_ = fn()
-		}
-	}()
+	closeCandidates := func() bool {
+		return d.closeToolCandidates(ctx, run.SessionID, "supervisor recovery", &candidateClosers) == nil
+	}
+	defer closeCandidates()
 
-	activePol, pendingPol := decodeRunPolicies(run)
+	activePol, pendingPol, err := decodeRunPolicies(run)
+	if err != nil {
+		if terminalBgOnly {
+			d.store.RecordEvent(ctx, "supervisor", "background_recovery_blocked", run.SessionID, "invalid_policy_snapshot", err.Error(), nil)
+			return
+		}
+		d.needsAttention(ctx, run.SessionID, "invalid_policy_snapshot", err.Error())
+		return
+	}
 	hasLiveTasks := len(raw.LiveTasks) > 0
 	hasPendingChildIntents := len(childConversationsNeedingFingerprint(raw)) > 0
 	hasPendingMode := hasPendingPolicySwitch(run)
@@ -296,7 +397,6 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 			CWD:                 run.CWD,
 			Source:              run.Source,
 			ExecMode:            run.ActiveExecMode,
-			SandboxImage:        run.ActiveSandboxImageRef,
 			Model:               run.Model,
 			Policy:              activePol,
 			AcknowledgedIntents: run.AcknowledgedIntentSet(),
@@ -308,7 +408,7 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 		if err == nil {
 			candidates = append(candidates, activeCand)
 			if activeCloser != nil {
-				candidateClosers = append(candidateClosers, activeCloser)
+				candidateClosers = append(candidateClosers, toolCandidateCloser{name: "active", close: activeCloser})
 			}
 		} else {
 			candidateBuildErrs = append(candidateBuildErrs, fmt.Errorf("active candidate: %w", err))
@@ -321,7 +421,6 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 				CWD:                 run.CWD,
 				Source:              run.Source,
 				ExecMode:            run.PendingExecMode,
-				SandboxImage:        run.PendingSandboxImageRef,
 				Model:               run.Model,
 				Policy:              pendingPol,
 				AcknowledgedIntents: run.AcknowledgedIntentSet(),
@@ -330,7 +429,7 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 			if err == nil {
 				candidates = append(candidates, pendingCand)
 				if pendingCloser != nil {
-					candidateClosers = append(candidateClosers, pendingCloser)
+					candidateClosers = append(candidateClosers, toolCandidateCloser{name: "pending", close: pendingCloser})
 				}
 			} else {
 				candidateBuildErrs = append(candidateBuildErrs, fmt.Errorf("pending candidate: %w", err))
@@ -351,6 +450,13 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 		CandidateBuildErrors:    candidateBuildErrs,
 	})
 	if !verdict.Safe {
+		if terminalBgOnly {
+			d.store.RecordEvent(ctx, "supervisor", "background_recovery_blocked", run.SessionID, "blocked detached background recovery", verdict.Details, map[string]any{
+				"reason":          verdict.Reason,
+				"blockingIntents": verdict.BlockingIntents,
+			})
+			return
+		}
 		if _, _, tErr := d.store.TransitionNeedsAttention(ctx, run.SessionID, verdict.Reason, verdict.Details); tErr != nil {
 			d.recordPersistError(ctx, "supervisor", "TransitionNeedsAttention", run.SessionID, tErr, map[string]any{"reason": verdict.Reason})
 		}
@@ -358,6 +464,11 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 			"reason":          verdict.Reason,
 			"blockingIntents": verdict.BlockingIntents,
 		})
+		return
+	}
+
+	// Release candidate resources before committing a policy handoff or opening.
+	if !closeCandidates() {
 		return
 	}
 
@@ -371,7 +482,6 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 			if run.PendingExecMode != "" {
 				run.ActiveExecMode = run.PendingExecMode
 				run.ActiveSandboxPolicyJSON = run.PendingSandboxPolicyJSON
-				run.ActiveSandboxImageRef = run.PendingSandboxImageRef
 			}
 			if run.PendingPolicyJSON != "" {
 				run.ActivePolicyJSON = run.PendingPolicyJSON
@@ -386,20 +496,36 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 		}
 		run.PendingExecMode = ""
 		run.PendingSandboxPolicyJSON = ""
-		run.PendingSandboxImageRef = ""
 		run.PendingPolicyJSON = ""
 	}
 
-	// Close candidate tool backends before opening the real session.
-	for _, fn := range candidateClosers {
-		_ = fn()
-	}
-	candidateClosers = nil
-
-	// If this run was only inspected to reconcile a pending policy switch while
-	// idle/terminal (or while backoff is not yet due), stop here without mutating
-	// its lifecycle state.
+	// If this run is already terminal/idle, only take over detached background
+	// tasks (without mutating the settled root run or event_queue).
 	if !isSupervisedRunLive(run.State) {
+		if hasLiveTasks && !hasLiveRoot && stateErr == nil {
+			sess, openErr := d.factory.OpenSession(ctx, SessionOpenParams{
+				SessionID:           run.SessionID,
+				SessionDB:           run.SessionDB,
+				JournalDir:          run.JournalDir,
+				CWD:                 run.CWD,
+				Source:              run.Source,
+				ExecMode:            run.ActiveExecMode,
+				Model:               run.Model,
+				Policy:              activePol,
+				Owner:               owner,
+				AcknowledgedIntents: run.AcknowledgedIntentSet(),
+				EnableSubagents:     activePol == nil && hasSubagentDocument(raw),
+			})
+			if openErr != nil {
+				d.store.RecordEvent(ctx, "supervisor", "open_error", run.SessionID, "OpenSession for detached background recovery failed", openErr.Error(), nil)
+				return
+			}
+			owner = nil // consumed by sess
+			d.store.RecordEvent(ctx, "supervisor", "resume_background", run.SessionID, "resuming detached durable background tasks", "", map[string]any{"liveTasks": len(raw.LiveTasks)})
+			backgroundOwnsSession = true
+			d.handoffBackgroundSession(ctx, run.SessionID, checkedKey, sess)
+			return
+		}
 		closeOwner()
 		return
 	}
@@ -410,8 +536,16 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 		}
 	}
 
-	// Branch 1: Live tasks present -> hand SAME OwnerHandle to OpenWithOwner + Session.Resume.
-	if hasLiveTasks {
+	// Independent background work cannot supply the outcome of the root turn.
+	// A due retry still needs foreground admission when only background tasks live.
+	backgroundOnly := hasLiveTasks && !hasLiveRoot && stateErr == nil
+	if backgroundOnly && run.Source == "queue" && run.State == RunStateActive &&
+		!slices.ContainsFunc(raw.Submissions, func(sub durable.TurnSubmission) bool {
+			return sub.IsPrimary && sub.ConversationID == durable.RootConversationID && sub.TurnKey == run.ActiveAttemptKey
+		}) {
+		return
+	}
+	if hasLiveTasks && (!backgroundOnly || run.State != RunStateBackoff) {
 		sess, openErr := d.factory.OpenSession(ctx, SessionOpenParams{
 			SessionID:           run.SessionID,
 			SessionDB:           run.SessionDB,
@@ -419,7 +553,6 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 			CWD:                 run.CWD,
 			Source:              run.Source,
 			ExecMode:            run.ActiveExecMode,
-			SandboxImage:        run.ActiveSandboxImageRef,
 			Model:               run.Model,
 			Policy:              activePol,
 			Owner:               owner,
@@ -432,6 +565,12 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 		}
 		owner = nil // consumed by sess
 		d.store.RecordEvent(ctx, "supervisor", "resume_start", run.SessionID, "resuming live durable tasks", "", map[string]any{"liveTasks": len(raw.LiveTasks)})
+		if backgroundOnly {
+			d.classifySettledRun(ctx, run, raw)
+			backgroundOwnsSession = true
+			d.handoffBackgroundSession(ctx, run.SessionID, "", sess)
+			return
+		}
 		resumeErr := sess.Resume(ctx)
 		if ctx.Err() == nil {
 			d.handleTurnResult(ctx, run.SessionID, run.ActiveAttemptKey, resumeErr)
@@ -442,7 +581,7 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 		return
 	}
 
-	// Branch 2: No live tasks + due retryable backoff -> hand SAME OwnerHandle to OpenWithOwner + RetryFailedTurn.
+	// Admit a due retry using the same OwnerHandle.
 	if run.State == RunStateBackoff {
 		if run.BaseTurnKey == "" {
 			if tErr := d.store.TransitionTerminal(ctx, run.SessionID, RunStateFailed, "missing_base_turn_key", "cannot retry backoff without base_turn_key"); tErr != nil {
@@ -461,7 +600,6 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 			CWD:                 run.CWD,
 			Source:              run.Source,
 			ExecMode:            run.ActiveExecMode,
-			SandboxImage:        run.ActiveSandboxImageRef,
 			Model:               run.Model,
 			Policy:              activePol,
 			Owner:               owner,
@@ -488,8 +626,7 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 		return
 	}
 
-	// Branch 3: No live tasks + non-backoff -> inspect latest persisted TurnOutcome
-	// (NEVER misclassify failed/canceled as completed!).
+	// No live work remains. Reconcile the persisted turn receipt.
 	d.classifySettledRun(ctx, run, raw)
 }
 
@@ -502,6 +639,28 @@ func nextRetryAttemptKey(run SupervisedRun) string {
 	default:
 		return fmt.Sprintf("%s:retry:%d", run.BaseTurnKey, max(1, run.AttemptCount))
 	}
+}
+
+type toolCandidateCloser struct {
+	name  string
+	close func() error
+}
+
+// closeToolCandidates consumes the closers before invoking them so deferred
+// cleanup and the explicit handoff use the same one-shot path.
+func (d *Daemon) closeToolCandidates(ctx context.Context, sessionID, phase string, closers *[]toolCandidateCloser) error {
+	pending := *closers
+	*closers = nil
+	var closeErr error
+	for _, candidate := range pending {
+		if err := candidate.close(); err != nil {
+			closeErr = errors.Join(closeErr, fmt.Errorf("%s candidate: %w", candidate.name, err))
+		}
+	}
+	if closeErr != nil {
+		d.recordPersistError(ctx, "supervisor", "CloseToolCandidates", sessionID, closeErr, map[string]any{"phase": phase})
+	}
+	return closeErr
 }
 
 func (d *Daemon) buildToolCandidate(ctx context.Context, name string, params SessionOpenParams, raw durable.RawInspection) (ToolCandidate, func() error, error) {
@@ -521,59 +680,44 @@ func hasSubagentDocument(raw durable.RawInspection) bool {
 	return ok && len(doc.Value) > 0
 }
 
-func applyStoredModeOverride(p policy.EffectivePolicy, storedMode string) (policy.EffectivePolicy, bool) {
-	sm, sb, err := policy.DecodeStoredMode(storedMode)
-	if err != nil {
-		return p, false
-	}
-	p.Version = policy.PolicySnapshotVersion
-	p.SandboxMode = sm
-	// Preserve an explicit backend already persisted in the snapshot (e.g. a
-	// legacy "sandbox" row whose snapshot recorded sandboxBackend="docker");
-	// only fill from the legacy alias when the snapshot has no backend set.
-	if p.SandboxBackend == "" {
-		if sb != "" {
-			p.SandboxBackend = sb
-		} else {
-			p.SandboxBackend = policy.BackendOS
+func decodeRunPolicy(raw, storedMode string, fallback *policy.EffectivePolicy) (*policy.EffectivePolicy, error) {
+	var mode policy.SandboxMode
+	if strings.TrimSpace(storedMode) != "" {
+		var err error
+		mode, err = policy.DecodeStoredMode(storedMode)
+		if err != nil {
+			return nil, err
 		}
 	}
-	return p, true
-}
 
-func decodeRunPolicies(run SupervisedRun) (activePol, pendingPol *policy.EffectivePolicy) {
-	if run.PolicySnapshotVersion <= 0 {
+	var p policy.EffectivePolicy
+	if strings.TrimSpace(raw) != "" {
+		var err error
+		p, err = policy.UnmarshalSnapshot(raw)
+		if err != nil {
+			return nil, err
+		}
+	} else if fallback != nil && mode != "" {
+		p = *fallback
+	} else {
 		return nil, nil
 	}
-	if strings.TrimSpace(run.ActivePolicyJSON) != "" {
-		if p, err := policy.UnmarshalSnapshot(run.ActivePolicyJSON); err == nil {
-			if strings.TrimSpace(run.ActiveExecMode) != "" {
-				if sm, _, decErr := policy.DecodeStoredMode(run.ActiveExecMode); decErr == nil && (p.SandboxMode != sm || p.SandboxBackend == "") {
-					if adjusted, ok := applyStoredModeOverride(p, run.ActiveExecMode); ok {
-						p = adjusted
-					}
-				}
-			}
-			activePol = &p
-		}
+	if mode != "" {
+		p.SandboxMode = mode
 	}
-	if strings.TrimSpace(run.PendingExecMode) != "" {
-		if strings.TrimSpace(run.PendingPolicyJSON) != "" {
-			if p, err := policy.UnmarshalSnapshot(run.PendingPolicyJSON); err == nil {
-				if sm, _, decErr := policy.DecodeStoredMode(run.PendingExecMode); decErr == nil && (p.SandboxMode != sm || p.SandboxBackend == "") {
-					if adjusted, ok := applyStoredModeOverride(p, run.PendingExecMode); ok {
-						p = adjusted
-					}
-				}
-				pendingPol = &p
-			}
-		} else if activePol != nil {
-			if adjusted, ok := applyStoredModeOverride(*activePol, run.PendingExecMode); ok {
-				pendingPol = &adjusted
-			}
-		}
+	return &p, nil
+}
+
+func decodeRunPolicies(run SupervisedRun) (activePol, pendingPol *policy.EffectivePolicy, err error) {
+	activePol, err = decodeRunPolicy(run.ActivePolicyJSON, run.ActiveExecMode, nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid active policy: %w", err)
 	}
-	return activePol, pendingPol
+	pendingPol, err = decodeRunPolicy(run.PendingPolicyJSON, run.PendingExecMode, activePol)
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid pending policy: %w", err)
+	}
+	return activePol, pendingPol, nil
 }
 
 func (d *Daemon) classifySettledRun(ctx context.Context, run SupervisedRun, raw durable.RawInspection) {
@@ -587,43 +731,70 @@ func (d *Daemon) classifySettledRun(ctx context.Context, run SupervisedRun, raw 
 		}
 	}
 
-	conv, err := durablesession.ParseRawConversation(raw)
+	active, aborted, err := durablesession.ReadGenerationStateFromRaw(raw)
 	if err != nil {
 		transition(RunStateFailed, "corrupt_state", err.Error())
 		return
 	}
 
-	// Look up the persisted TurnRecord for ActiveAttemptKey, then BaseTurnKey, then latest GenerationID.
-	var (
-		rec   durablesession.TurnRecord
-		found bool
-	)
-	if run.ActiveAttemptKey != "" {
-		rec, found = conv.Turns[run.ActiveAttemptKey]
-	}
-	if !found && run.BaseTurnKey != "" {
-		rec, found = conv.Turns[run.BaseTurnKey]
-	}
-	if !found && len(conv.Turns) > 0 {
-		for _, cand := range conv.Turns {
-			if !found || cand.GenerationID > rec.GenerationID {
-				rec = cand
-				found = true
+	var attempt, base, latest *durable.TurnSubmission
+	var submittedGenerations int
+	for i := range raw.Submissions {
+		sub := &raw.Submissions[i]
+		if !sub.IsPrimary || sub.ConversationID != durable.RootConversationID {
+			continue
+		}
+		if sub.GenerationID != 0 {
+			if sub.GenerationID == active || !sub.Status.Terminal() {
+				transition(RunStateFailed, "corrupt_state", fmt.Sprintf("generation %d has unsettled state without live work", sub.GenerationID))
+				return
 			}
+			submittedGenerations++
+		}
+		if sub.TurnKey == run.ActiveAttemptKey {
+			attempt = sub
+		}
+		if sub.TurnKey == run.BaseTurnKey {
+			base = sub
+		}
+		if latest == nil || sub.GenerationID > latest.GenerationID {
+			latest = sub
 		}
 	}
 
-	if found {
+	// Generation admission writes a submission in the same transaction, even
+	// when the caller supplies no external turn key.
+	var rootGenerations int
+	var latestGeneration durable.TaskID
+	for _, task := range raw.Tasks {
+		if task.Kind == "dura.conversation.generate" && task.ConversationID == durable.RootConversationID {
+			rootGenerations++
+			latestGeneration = max(latestGeneration, task.ID)
+		}
+	}
+	if rootGenerations > submittedGenerations || (latestGeneration != 0 && (latest == nil || latestGeneration > latest.GenerationID)) {
+		transition(RunStateFailed, "corrupt_state", fmt.Sprintf("root generation without a matching submission (latest generation %d)", latestGeneration))
+		return
+	}
+
+	rec := attempt
+	if rec == nil {
+		rec = base
+	}
+	if rec == nil && run.ActiveAttemptKey == "" && run.BaseTurnKey == "" {
+		rec = latest
+	}
+	if rec != nil {
 		switch rec.Status {
-		case "completed":
+		case durable.SubmissionCompleted:
 			transition(RunStateCompleted, "", "")
 			d.store.RecordEvent(ctx, "supervisor", "settled_completed", run.SessionID, "classified settled turn as completed", "", nil)
 			return
-		case "canceled":
+		case durable.SubmissionCanceled:
 			transition(RunStateCanceled, "canceled", rec.Error)
 			d.store.RecordEvent(ctx, "supervisor", "settled_canceled", run.SessionID, "classified settled turn as canceled", rec.Error, nil)
 			return
-		case "failed":
+		case durable.SubmissionFailed:
 			if rec.Error != "" {
 				class := ClassifyError(errors.New(rec.Error))
 				if class == ErrClassPermanent {
@@ -637,31 +808,7 @@ func (d *Daemon) classifySettledRun(ctx context.Context, run SupervisedRun, raw 
 		}
 	}
 
-	// Fallback: inspect latest root generation task status if TurnRecord was absent (legacy / unkeyed).
-	var latestGen *durable.Task
-	for i := range raw.Tasks {
-		t := raw.Tasks[i]
-		if t.Kind == "dura.conversation.generate" && (t.ConversationID == "" || t.ConversationID == durable.RootConversationID) {
-			if latestGen == nil || t.ID > latestGen.ID {
-				tc := t
-				latestGen = &tc
-			}
-		}
-	}
-	if latestGen != nil {
-		switch latestGen.Status {
-		case durable.Completed:
-			transition(RunStateCompleted, "", "")
-			return
-		case durable.Canceled:
-			transition(RunStateCanceled, "canceled", latestGen.Error)
-			return
-		case durable.Failed, durable.Faulted, durable.Orphaned:
-			transition(RunStateFailed, string(latestGen.Status), latestGen.Error)
-			return
-		}
-	}
-	if conv.Aborted {
+	if aborted {
 		transition(RunStateCanceled, "canceled", "")
 		return
 	}
@@ -682,15 +829,13 @@ func (d *Daemon) reconcilePendingPolicyForOpen(
 	raw durable.RawInspection,
 	cwd, journalDir, model string,
 ) (SupervisedRun, *policy.EffectivePolicy, SafetyCheckResult, error) {
-	activePol, pendingPol := decodeRunPolicies(run)
+	activePol, pendingPol, err := decodeRunPolicies(run)
+	if err != nil {
+		return run, nil, SafetyCheckResult{}, err
+	}
 	var candidates []ToolCandidate
-	var candidateClosers []func() error
+	var candidateClosers []toolCandidateCloser
 	var candidateBuildErrs []error
-	defer func() {
-		for _, fn := range candidateClosers {
-			_ = fn()
-		}
-	}()
 
 	requireFPCheck := !run.EphemeralMCPBound && raw.Exists && !raw.Uninitialized
 	if requireFPCheck {
@@ -701,7 +846,6 @@ func (d *Daemon) reconcilePendingPolicyForOpen(
 			CWD:                 cwd,
 			Source:              run.Source,
 			ExecMode:            run.ActiveExecMode,
-			SandboxImage:        run.ActiveSandboxImageRef,
 			Model:               model,
 			Policy:              activePol,
 			AcknowledgedIntents: run.AcknowledgedIntentSet(),
@@ -710,7 +854,7 @@ func (d *Daemon) reconcilePendingPolicyForOpen(
 		if err == nil {
 			candidates = append(candidates, activeCand)
 			if activeCloser != nil {
-				candidateClosers = append(candidateClosers, activeCloser)
+				candidateClosers = append(candidateClosers, toolCandidateCloser{name: "active", close: activeCloser})
 			}
 		} else {
 			candidateBuildErrs = append(candidateBuildErrs, fmt.Errorf("active candidate: %w", err))
@@ -722,7 +866,6 @@ func (d *Daemon) reconcilePendingPolicyForOpen(
 			CWD:                 cwd,
 			Source:              run.Source,
 			ExecMode:            run.PendingExecMode,
-			SandboxImage:        run.PendingSandboxImageRef,
 			Model:               model,
 			Policy:              pendingPol,
 			AcknowledgedIntents: run.AcknowledgedIntentSet(),
@@ -731,7 +874,7 @@ func (d *Daemon) reconcilePendingPolicyForOpen(
 		if err == nil {
 			candidates = append(candidates, pendingCand)
 			if pendingCloser != nil {
-				candidateClosers = append(candidateClosers, pendingCloser)
+				candidateClosers = append(candidateClosers, toolCandidateCloser{name: "pending", close: pendingCloser})
 			}
 		} else {
 			candidateBuildErrs = append(candidateBuildErrs, fmt.Errorf("pending candidate: %w", err))
@@ -750,8 +893,9 @@ func (d *Daemon) reconcilePendingPolicyForOpen(
 		RequireFingerprintCheck: requireFPCheck,
 		CandidateBuildErrors:    candidateBuildErrs,
 	})
-	if !verdict.Safe {
-		return run, activePol, verdict, nil
+	closeErr := d.closeToolCandidates(ctx, run.SessionID, "session load", &candidateClosers)
+	if !verdict.Safe || closeErr != nil {
+		return run, activePol, verdict, closeErr
 	}
 
 	if verdict.MatchedCandidate == "pending" {
@@ -762,7 +906,6 @@ func (d *Daemon) reconcilePendingPolicyForOpen(
 		if run.PendingExecMode != "" {
 			run.ActiveExecMode = run.PendingExecMode
 			run.ActiveSandboxPolicyJSON = run.PendingSandboxPolicyJSON
-			run.ActiveSandboxImageRef = run.PendingSandboxImageRef
 		}
 		if run.PendingPolicyJSON != "" {
 			run.ActivePolicyJSON = run.PendingPolicyJSON
@@ -777,7 +920,6 @@ func (d *Daemon) reconcilePendingPolicyForOpen(
 	}
 	run.PendingExecMode = ""
 	run.PendingSandboxPolicyJSON = ""
-	run.PendingSandboxImageRef = ""
 	run.PendingPolicyJSON = ""
 	return run, activePol, verdict, nil
 }

@@ -45,7 +45,7 @@ func TestSubagentSchemaVersioningAndPermissionCeilings(t *testing.T) {
 
 	// 1. Default TreeConfig preserves v1 schema (["readonly","host"], Version "1/tree/spawn_subagent").
 	mgrV1 := NewTreeManager(TreeConfig{WorkDir: workDir, ParentMode: "host"})
-	spawnV1 := mgrV1.spawnTool(callerScope{})
+	spawnV1 := mgrV1.spawnTool(callerScope{}, mgrV1.config().effectiveSchemaVersion())
 	if ver := spawnV1.(durablesession.ToolVersion).DurableToolVersion(); ver != "1/tree/spawn_subagent" {
 		t.Fatalf("v1 version = %q, want 1/tree/spawn_subagent", ver)
 	}
@@ -55,7 +55,7 @@ func TestSubagentSchemaVersioningAndPermissionCeilings(t *testing.T) {
 
 	// 2. EnableSandboxedSubagents: true (or SchemaVersion: 2) emits v2 schema with "sandbox".
 	mgrV2 := NewTreeManager(TreeConfig{WorkDir: workDir, ParentMode: "sandbox", EnableSandboxedSubagents: true})
-	spawnV2 := mgrV2.spawnTool(callerScope{})
+	spawnV2 := mgrV2.spawnTool(callerScope{}, mgrV2.config().effectiveSchemaVersion())
 	if ver := spawnV2.(durablesession.ToolVersion).DurableToolVersion(); ver != "2/tree/spawn_subagent" {
 		t.Fatalf("v2 version = %q, want 2/tree/spawn_subagent", ver)
 	}
@@ -63,7 +63,7 @@ func TestSubagentSchemaVersioningAndPermissionCeilings(t *testing.T) {
 		t.Fatalf("v2 schema must expose sandbox enum: %s", spawnV2.Spec().Parameters)
 	}
 
-	// 3. Ceiling matrix across readonly / container / sandbox / host + nested.
+	// 3. Ceiling matrix across readonly / sandbox / host + nested.
 	cases := []struct {
 		name      string
 		caller    string
@@ -76,9 +76,6 @@ func TestSubagentSchemaVersioningAndPermissionCeilings(t *testing.T) {
 		{"readonly->readonly", "readonly", "readonly", codingtools.ModeReadOnly, "readonly", true, true},
 		{"readonly->sandbox", "readonly", "readonly", codingtools.ModeExecute, "sandbox", true, false},
 		{"readonly->host", "readonly", "readonly", codingtools.ModeExecute, "host", true, false},
-		{"container->readonly", "container", "container", codingtools.ModeExecute, "readonly", true, true},
-		{"container->sandbox", "container", "container", codingtools.ModeExecute, "sandbox", true, false},
-		{"container->host", "container", "container", codingtools.ModeExecute, "host", true, false},
 		{"sandbox->readonly", "sandbox", "sandbox", codingtools.ModeExecute, "readonly", true, true},
 		{"sandbox->sandbox", "sandbox", "sandbox", codingtools.ModeExecute, "sandbox", true, true},
 		{"sandbox->host", "sandbox", "sandbox", codingtools.ModeExecute, "host", true, false},
@@ -99,61 +96,6 @@ func TestSubagentSchemaVersioningAndPermissionCeilings(t *testing.T) {
 				t.Fatalf("expected denied, got nil")
 			}
 		})
-	}
-}
-
-func TestContainerParentCannotSpawnHostOrSandboxSubagent(t *testing.T) {
-	ctx := context.Background()
-	workDir := t.TempDir()
-	dbPath := filepath.Join(t.TempDir(), "root.sqlite")
-
-	var deniedMsgs []string
-	var step atomic.Int32
-	prov := providerFunc(func(_ context.Context, req agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
-		switch step.Add(1) {
-		case 1:
-			return toolCallReply(
-				makeToolBlock("c1", "spawn_subagent", `{"id":"bad-host","prompt":"write","mode":"host"}`),
-				makeToolBlock("c2", "spawn_subagent", `{"id":"bad-sbx","prompt":"run","mode":"sandbox"}`),
-				makeToolBlock("c3", "spawn_subagent", `{"id":"ok-ro","prompt":"inspect","mode":"readonly","wait":true}`),
-			), nil
-		default:
-			for _, m := range req.Messages {
-				if m.Role == "tool" {
-					for _, b := range m.Content {
-						if strings.Contains(b.Text, "container parent cannot spawn") {
-							deniedMsgs = append(deniedMsgs, b.Text)
-						}
-					}
-				}
-			}
-			return stopTextReply("done"), nil
-		}
-	})
-
-	mgr := NewTreeManager(TreeConfig{
-		Provider:                 prov,
-		Model:                    "mock",
-		WorkDir:                  workDir,
-		ParentMode:               "container",
-		EnableSandboxedSubagents: true,
-	})
-	rootSession, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
-		Provider: prov,
-		Model:    "mock",
-		CWD:      workDir,
-		Tools:    mgr.Tools(),
-	}, mgr.SessionOptions())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rootSession.Close()
-
-	if err := rootSession.Prompt(ctx, "spawn under container"); err != nil {
-		t.Fatalf("Prompt: %v", err)
-	}
-	if len(deniedMsgs) < 2 {
-		t.Fatalf("expected both host and sandbox spawns to be denied under container parent, got %v", deniedMsgs)
 	}
 }
 
@@ -275,7 +217,7 @@ func TestSandboxParentVsSubagentWriteLeasesAndBashEditSameTurnRetention(t *testi
 	}
 
 	// 2. Second sandbox subagent targeting same directory MUST also be rejected by WriteLeases!
-	spawnTool := mgr.spawnTool(callerScope{})
+	spawnTool := mgr.spawnTool(callerScope{}, mgr.config().effectiveSchemaVersion())
 	_, secondErr := spawnTool.ExecuteDurable(ctx, durabletool.ToolInvocation{
 		TaskID:    999,
 		Arguments: json.RawMessage(`{"id":"sbx-worker-2","prompt":"conflict","mode":"sandbox","wait":false}`),

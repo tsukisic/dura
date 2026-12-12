@@ -12,7 +12,6 @@ import (
 	"sync/atomic"
 
 	"github.com/tsukisic/dura/agent"
-	"github.com/tsukisic/dura/internal/providercap"
 	"github.com/tsukisic/dura/provider"
 	"github.com/tsukisic/dura/resources"
 	"github.com/tsukisic/dura/workspace"
@@ -168,22 +167,13 @@ func qualifyModel(endpoint, selector string) string {
 }
 
 func (r *modelRoutes) availableModels(current provider.Model) []provider.Model {
-	registry := r.registry.Load()
-	models := registry.List()
-	if !registry.HasEndpointProfiles() {
-		return models
+	models := r.registry.Load().Available()
+	if current.ID != "" && !slices.ContainsFunc(models, func(model provider.Model) bool {
+		return sameModel(model, current)
+	}) {
+		models = append([]provider.Model{current}, models...)
 	}
-	return slices.DeleteFunc(models, func(model provider.Model) bool {
-		if sameModel(model, current) || model.BaseURL != "" {
-			return false
-		}
-		switch model.Provider {
-		case "openai", "deepseek":
-			return model.Config().APIKey == ""
-		default:
-			return false
-		}
-	})
+	return models
 }
 
 func modelConfigPaths(cwd, home string, trusted bool) []string {
@@ -226,39 +216,6 @@ func (e modelExecution) ModelContextWindow(selector string) int {
 		return 0
 	}
 	return model.ContextWindow
-}
-
-func (r *modelRoutes) DeferredProviderFor(selector string) agent.DeferredProvider {
-	return r.execution().DeferredProviderFor(selector)
-}
-
-func (e modelExecution) DeferredProviderFor(selector string) agent.DeferredProvider {
-	route, err := e.route(selector)
-	if err != nil {
-		return nil
-	}
-	if deferred := providercap.Deferred[agent.DeferredProvider](route.client, route.model.ID); deferred != nil {
-		return deferredModelRoute{route: route, deferred: deferred}
-	}
-	return nil
-}
-
-type deferredModelRoute struct {
-	route    modelRoute
-	deferred agent.DeferredProvider
-}
-
-func (r deferredModelRoute) Stream(ctx context.Context, req agent.Request, emit func(agent.Block) error) (agent.Reply, error) {
-	return r.route.stream(ctx, req, emit)
-}
-
-func (r deferredModelRoute) PollDeferred(ctx context.Context, _ string, token string, emit func(agent.Block) error) (agent.Reply, error) {
-	reply, err := r.deferred.PollDeferred(ctx, r.route.model.ID, token, emit)
-	return r.route.account(reply), redactAPIKeyError(err, r.route.apiKey)
-}
-
-func (r deferredModelRoute) CancelDeferred(ctx context.Context, _ string, token string) error {
-	return redactAPIKeyError(r.deferred.CancelDeferred(ctx, r.route.model.ID, token), r.route.apiKey)
 }
 
 type modelRoute struct {

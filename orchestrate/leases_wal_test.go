@@ -144,7 +144,7 @@ func TestSubagentsDocumentHistorySnapshotAndNoWriteWithoutSubagents(t *testing.T
 		t.Fatalf("expected 0 write_leases after idle root ops, got %d", n)
 	}
 
-	spawnTool := mgr.spawnTool(callerScope{})
+	spawnTool := mgr.spawnTool(callerScope{}, mgr.config().effectiveSchemaVersion())
 	for i, id := range []string{"ro-1", "ro-2"} {
 		args, _ := json.Marshal(map[string]any{
 			"id":     id,
@@ -252,7 +252,7 @@ func TestW3B3b_WriteLeaseConflictAndParentIntentBlocksSubagent(t *testing.T) {
 	defer s.Close()
 
 	// Part A: Two writable subagents targeting the same directory dirA.
-	spawnTool := mgr.spawnTool(callerScope{})
+	spawnTool := mgr.spawnTool(callerScope{}, mgr.config().effectiveSchemaVersion())
 	args1, _ := json.Marshal(map[string]any{
 		"id": "writer-1", "mode": "host", "work_dir": "dirA", "prompt": "edit dirA", "wait": false,
 	})
@@ -448,7 +448,7 @@ func TestW3B3b_SharedRootJournalFreezeBlocksParentAndSubagent(t *testing.T) {
 	defer s.Close()
 
 	// Build child tools for a writable host subagent and verify no per-subagent journal dir is created.
-	childTools, err := mgr.buildChildTools(ctx, s, SubagentRecord{
+	childTools, err := buildTestChildTools(t, mgr, ctx, s, SubagentRecord{
 		ID:      "child-w",
 		Mode:    "host",
 		WorkDir: canonWork,

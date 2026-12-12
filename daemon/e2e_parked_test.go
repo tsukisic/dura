@@ -32,7 +32,7 @@ func TestApproveRetryRequiresClosedACPSession(t *testing.T) {
 		return http.StatusOK, "approved"
 	})
 	instance, err := daemon.Start(ctx, daemon.Config{
-		DataDir: filepath.Join(root, "data"), MemoryDir: filepath.Join(root, "mem"),
+		DataDir: filepath.Join(root, "data"),
 		HomeDir: filepath.Join(root, "home"), DefaultCWD: root, Model: "test-model",
 		DefaultSandboxMode: "danger-full-access", API: "openai-completions",
 		BaseURL: server.URL + "/v1", APIKey: "test", DisableMemoryLoops: true, TickInterval: 20 * time.Millisecond,
@@ -122,7 +122,7 @@ func TestACPParkedTaskResumeAndSupervisorHandoff(t *testing.T) {
 		}},
 	}}
 	instance, err := daemon.Start(ctx, daemon.Config{
-		DataDir: filepath.Join(root, "data"), MemoryDir: filepath.Join(root, "mem"),
+		DataDir: filepath.Join(root, "data"),
 		HomeDir: filepath.Join(root, "home"), DefaultCWD: root, Model: "test-model",
 		SessionFactory: factory, DisableMemoryLoops: true, TickInterval: 20 * time.Millisecond,
 	})

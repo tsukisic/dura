@@ -2,8 +2,8 @@ package durablesession_test
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/tsukisic/dura/agent"
@@ -20,7 +21,7 @@ import (
 	"github.com/tsukisic/dura/sdk"
 )
 
-func startLargeDeferredMockMCPServer(t *testing.T, toolCount int) *httptest.Server {
+func startLargeDeferredMockMCPServer(t *testing.T, toolCount int, changeSchema *atomic.Bool) *httptest.Server {
 	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -38,10 +39,14 @@ func startLargeDeferredMockMCPServer(t *testing.T, toolCount int) *httptest.Serv
 		case "tools/list":
 			tools := make([]mcpclient.ToolDefinition, 0, toolCount)
 			for i := 1; i <= toolCount; i++ {
+				schema := json.RawMessage(`{"type":"object","properties":{"q":{"type":"string"}}}`)
+				if i == 1 && changeSchema.Load() {
+					schema = json.RawMessage(`{"type":"object","properties":{"q":{"type":"integer"}}}`)
+				}
 				tools = append(tools, mcpclient.ToolDefinition{
 					Name:        fmt.Sprintf("op_%02d", i),
 					Description: fmt.Sprintf("Deferred remote operation %02d", i),
-					InputSchema: json.RawMessage(`{"type":"object","properties":{"q":{"type":"string"}}}`),
+					InputSchema: schema,
 					Annotations: &mcpclient.ToolAnnotations{ReadOnlyHint: i <= 2},
 				})
 			}
@@ -73,64 +78,42 @@ func startLargeDeferredMockMCPServer(t *testing.T, toolCount int) *httptest.Serv
 }
 
 func TestDeferredMCPProxyHookBoundaryAndFingerprints(t *testing.T) {
-	ctx := context.Background()
-	srv := startLargeDeferredMockMCPServer(t, 10)
-	defer srv.Close()
-
-	client, err := mcpclient.New(mcpclient.Config{
-		ServerName:      "mega",
-		Endpoint:        srv.URL,
-		Trusted:         true,
-		ContractVersion: "v1",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer client.Close(ctx)
-	if err := client.Initialize(ctx); err != nil {
-		t.Fatal(err)
-	}
-	rawTools, err := client.Tools(ctx)
-	if err != nil || len(rawTools) != 10 {
-		t.Fatalf("client.Tools: len=%d err=%v", len(rawTools), err)
-	}
-
-	rwProxy := mcpclient.ApplyDeferredProxy(rawTools, false, mcpclient.DeferredOptions{})
-	roProxy := mcpclient.ApplyDeferredProxy(rawTools, true, mcpclient.DeferredOptions{})
-
-	// Verify ReplayPolicy & distinct durable fingerprints between ro and rw mcp_tool_call.
-	fingerprint := func(tl agent.Tool) ([sha256.Size]byte, durable.ReplayPolicy, string) {
-		pol := durable.ReplayUnsafe
-		if rs, ok := tl.(agent.ReplaySafeTool); ok && rs.ReplaySafe() {
-			pol = durable.ReplaySafe
-		}
-		ver := tl.(durablesession.ToolVersion).DurableToolVersion()
-		b, err := json.Marshal(struct {
-			Spec    agent.ToolSpec
-			Type    string
-			Version string
-			Replay  durable.ReplayPolicy
-		}{tl.Spec(), fmt.Sprintf("%T", tl), ver, pol})
+	t.Setenv("HOME", t.TempDir())
+	ctx := t.Context()
+	var changeSchema atomic.Bool
+	srv := startLargeDeferredMockMCPServer(t, 10, &changeSchema)
+	t.Cleanup(srv.Close)
+	rawCatalog := func(t *testing.T, trusted bool, version string) []agent.Tool {
+		t.Helper()
+		client, err := mcpclient.New(mcpclient.Config{
+			ServerName: "mega", Endpoint: srv.URL, Trusted: trusted, ContractVersion: version,
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		return sha256.Sum256(b), pol, ver
+		t.Cleanup(func() {
+			if err := client.Close(context.WithoutCancel(ctx)); err != nil {
+				t.Errorf("close MCP client: %v", err)
+			}
+		})
+		if err := client.Initialize(ctx); err != nil {
+			t.Fatal(err)
+		}
+		tools, err := client.Tools(ctx)
+		if err != nil || len(tools) != 10 {
+			t.Fatalf("client.Tools: len=%d err=%v", len(tools), err)
+		}
+		return tools
 	}
-
-	_, searchPol, searchVer := fingerprint(rwProxy[0])
-	if searchPol != durable.ReplaySafe || !strings.HasPrefix(searchVer, "1/mcp/tool_search/") || strings.HasPrefix(searchVer, "1/mcp/tool_search/ro/") {
-		t.Fatalf("mcp_tool_search binding mismatch: pol=%s ver=%q", searchPol, searchVer)
-	}
-	rwFP, rwPol, rwVer := fingerprint(rwProxy[1])
-	roFP, roPol, roVer := fingerprint(roProxy[1])
-	if rwPol != durable.ReplayUnsafe || roPol != durable.ReplayUnsafe {
-		t.Fatalf("mcp_tool_call must be ReplayUnsafe: rw=%s ro=%s", rwPol, roPol)
-	}
-	if !strings.HasPrefix(rwVer, "1/mcp/tool_call/") || strings.HasPrefix(rwVer, "1/mcp/tool_call/ro/") || !strings.HasPrefix(roVer, "1/mcp/tool_call/ro/") {
-		t.Fatalf("mcp_tool_call versions mismatch: rw=%q ro=%q", rwVer, roVer)
-	}
-	if rwFP == roFP {
-		t.Fatal("read-only and writable mcp_tool_call must produce distinct durable fingerprints")
+	rawTools := rawCatalog(t, true, "v1")
+	rwProxy := mcpclient.ApplyDeferredProxy(rawTools, false, mcpclient.DeferredOptions{})
+	roProxy := mcpclient.ApplyDeferredProxy(rawTools, true, mcpclient.DeferredOptions{})
+	for i, name := range mcpclient.DeferredToolNames() {
+		for _, tl := range []agent.Tool{rwProxy[i], roProxy[i]} {
+			if tl.Spec().Name != name || tl.(agent.ReplaySafeTool).ReplaySafe() != (name == mcpclient.DeferredToolSearchName) {
+				t.Fatalf("unexpected proxy name or replay policy: %q", tl.Spec().Name)
+			}
+		}
 	}
 
 	// End-to-end durablesession run verifying explicit Hook boundary:
@@ -213,6 +196,43 @@ func TestDeferredMCPProxyHookBoundaryAndFingerprints(t *testing.T) {
 	}
 	if callResultText != `executed:op_05:{"q":"hi"}` {
 		t.Fatalf("unexpected delegated call result: %q", callResultText)
+	}
+
+	var pinned durable.Task
+	if err := sess.Transaction(ctx, func(tx *durable.Tx) error {
+		sub, err := tx.LatestSubmission(durable.RootConversationID)
+		if err != nil {
+			return err
+		}
+		pinned, err = tx.GetTask(sub.GenerationID)
+		return err
+	}); err != nil {
+		t.Fatalf("load persisted tool pin: %v", err)
+	}
+	slices.Reverse(rawTools)
+	for _, tc := range []struct {
+		name                             string
+		readOnly, trusted, schemaChanged bool
+		version                          string
+		wantErr                          error
+	}{
+		{name: "reverse registration", trusted: true, version: "v1"},
+		{name: "read-only proxy", readOnly: true, trusted: true, version: "v1", wantErr: durablesession.ErrToolFingerprintMismatch},
+		{name: "inner permission change", version: "v1", wantErr: durablesession.ErrToolFingerprintMismatch},
+		{name: "inner version change", trusted: true, version: "v2", wantErr: durablesession.ErrToolFingerprintMismatch},
+		{name: "inner schema change", trusted: true, version: "v1", schemaChanged: true, wantErr: durablesession.ErrToolFingerprintMismatch},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			changeSchema.Store(tc.schemaChanged)
+			tools := rawTools
+			if !tc.trusted || tc.version != "v1" || tc.schemaChanged {
+				tools = rawCatalog(t, tc.trusted, tc.version)
+			}
+			proxy := mcpclient.ApplyDeferredProxy(tools, tc.readOnly, mcpclient.DeferredOptions{})
+			if err := durablesession.VerifyTaskToolFingerprints(pinned, proxy); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("verify persisted pin: %v, want %v", err, tc.wantErr)
+			}
+		})
 	}
 
 	mu.Lock()

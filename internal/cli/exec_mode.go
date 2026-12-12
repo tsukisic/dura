@@ -15,6 +15,7 @@ import (
 
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/codingtools"
+	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/durablesession"
 	"github.com/tsukisic/dura/filejournal"
 	"github.com/tsukisic/dura/hooks"
@@ -34,7 +35,7 @@ func isSandboxModeArg(token string) bool {
 
 func isRetiredLegacyModeArg(token string) bool {
 	switch strings.ToLower(strings.TrimSpace(token)) {
-	case "host", "readonly", "ro", "sandbox", "container":
+	case "host", "readonly", "ro", "sandbox", "container", "docker":
 		return true
 	default:
 		return false
@@ -43,7 +44,6 @@ func isRetiredLegacyModeArg(token string) bool {
 
 type modeRuntime struct {
 	effPolicy       *policy.EffectivePolicy
-	sandboxImage    string
 	sandboxBackend  *codingtools.RestrictedHostBackend
 	journal         *filejournal.Journal
 	journalTempDir  string
@@ -121,21 +121,19 @@ func newSubagentTreeManagerForPolicy(prov agent.Provider, model, workDir string,
 	})
 	treePol := toolruntime.TreeRuntimePolicy(eff, nil)
 	return orchestrate.NewTreeManager(orchestrate.TreeConfig{
-		Pool:                 pool,
-		Provider:             prov,
-		Model:                model,
-		WorkDir:              workDir,
-		ParentMode:           treePol.ParentMode,
-		ParentSandboxMode:    treePol.ParentSandboxMode,
-		ParentSandboxBackend: treePol.ParentSandboxBackend,
-		ParentNetworkAccess:  treePol.ParentNetworkAccess,
-		ParentSandboxImage:   treePol.ParentSandboxImage,
-		ParentReadableRoots:  treePol.ParentReadableRoots,
-		ParentNoBuiltins:     treePol.ParentNoBuiltins,
-		MaxDepth:             1,
-		Trace:                rec,
-		EnableV3Roles:        treePol.EnableV3Roles,
-		SchemaVersion:        treePol.SchemaVersion,
+		Pool:                pool,
+		Provider:            prov,
+		Model:               model,
+		WorkDir:             workDir,
+		ParentMode:          treePol.ParentMode,
+		ParentSandboxMode:   treePol.ParentSandboxMode,
+		ParentNetworkAccess: treePol.ParentNetworkAccess,
+		ParentReadableRoots: treePol.ParentReadableRoots,
+		ParentNoBuiltins:    treePol.ParentNoBuiltins,
+		MaxDepth:            1,
+		Trace:               rec,
+		EnableV3Roles:       treePol.EnableV3Roles,
+		SchemaVersion:       treePol.SchemaVersion,
 	})
 }
 
@@ -169,8 +167,6 @@ func resolvePolicyFromCLI(o options, res *resources.Resources, home string, addi
 		Source:                "cli",
 		Resources:             res,
 		FlagSandboxMode:       o.sandboxMode,
-		FlagSandboxBackend:    o.sandboxBackend,
-		FlagSandboxImage:      o.sandboxImage,
 		FlagTraceFile:         o.traceFile,
 		FlagMCPURL:            o.mcpURL,
 		FlagMCPTokenEnv:       o.mcpTokenEnv,
@@ -205,15 +201,10 @@ func (h *toolHost) initRuntimeFromSettings(ctx context.Context, res *resources.R
 	if !h.runtimeInitialized || h.runtime.effPolicy == nil {
 		effCopy := eff
 		h.runtime.effPolicy = &effCopy
-		h.runtime.sandboxImage = eff.SandboxImage
 		h.runtime.subagents = eff.AgentsEnabled
 	} else {
 		// On project switch, refresh toolFilter (e.g. trusted project defaultTools) while preserving active mode.
 		h.runtime.effPolicy.ToolFilter = eff.ToolFilter
-		if h.runtime.sandboxImage == "" {
-			h.runtime.sandboxImage = eff.SandboxImage
-			h.runtime.effPolicy.SandboxImage = eff.SandboxImage
-		}
 	}
 	if h.runtime.tracePath == "" {
 		h.runtime.tracePath = eff.TraceFile
@@ -399,21 +390,11 @@ func (h *toolHost) modeSystemPrompt(res *resources.Resources, tools []agent.Tool
 	return toolruntime.AssembleSystemPrompt(res, tools, mcpMgr)
 }
 
-func (h *toolHost) sessionProtectedPaths() []string {
-	var paths []string
-	if h.target != nil && h.target.Path() != "" {
-		db := h.target.Path()
-		stem := strings.TrimSuffix(db, filepath.Ext(db))
-		paths = append(paths,
-			db,
-			db+"-wal",
-			db+"-shm",
-			db+".dura-owner.lock",
-			db+".name",
-			stem+".subagents",
-		)
+func (h *toolHost) sessionProtectedPaths(ctx context.Context) ([]string, error) {
+	if h.target == nil || h.target.Path() == "" {
+		return nil, nil
 	}
-	return paths
+	return durable.DatabaseProtectedPaths(ctx, h.target.Path())
 }
 
 func (h *toolHost) openCandidateJournal(cwd string) (*filejournal.Journal, string, bool, error) {
@@ -449,17 +430,12 @@ func (h *toolHost) currentEffectivePolicy(res *resources.Resources) (policy.Effe
 		return eff, nil
 	}
 	eff := policy.EffectivePolicy{
-		Version:        policy.PolicySnapshotVersion,
-		SandboxMode:    policy.SandboxWorkspaceWrite,
-		SandboxBackend: policy.BackendOS,
-		SandboxImage:   resolveSetting(h.options.sandboxImage, res, "sandboxImage"),
-		AgentsEnabled:  true,
-		ToolFilter:     tf,
+		Version:       policy.PolicySnapshotVersion,
+		SandboxMode:   policy.SandboxWorkspaceWrite,
+		AgentsEnabled: true,
+		ToolFilter:    tf,
 	}
 	if h.runtime != nil {
-		if eff.SandboxImage == "" {
-			eff.SandboxImage = h.runtime.sandboxImage
-		}
 		eff.AgentsEnabled = h.runtime.subagents
 	}
 	return eff, nil
@@ -470,34 +446,27 @@ func (h *toolHost) buildCandidatePolicyTools(ctx context.Context, res *resources
 		eff.ToolFilter.NoTools = true
 	}
 	var (
-		mcpTools    []agent.Tool
-		treeMgr     *orchestrate.TreeManager
-		fallbackImg = resolveSetting(h.options.sandboxImage, res, "sandboxImage")
+		mcpTools []agent.Tool
+		treeMgr  *orchestrate.TreeManager
 	)
 	if h.runtime != nil {
 		mcpTools = h.runtime.mcpTools
 		treeMgr = h.runtime.treeMgr
-		if fallbackImg == "" {
-			fallbackImg = h.runtime.sandboxImage
-		}
 	}
-	sessionID := ""
-	if h.target != nil && h.target.Path() != "" {
-		sessionID = strings.TrimSuffix(filepath.Base(h.target.Path()), ".sqlite")
+	protectedPaths, err := h.sessionProtectedPaths(ctx)
+	if err != nil {
+		return nil, err
 	}
 	return toolruntime.Build(ctx, toolruntime.BuildRequest{
-		CWD:                 res.CWD,
-		Policy:              eff,
-		Source:              "cli",
-		SessionID:           sessionID,
-		ProtectedPaths:      h.sessionProtectedPaths(),
-		ProtectJournalDir:   true,
-		FallbackDockerImage: fallbackImg,
-		TreeManager:         treeMgr,
-		EnableSubagents:     enableSubagents,
-		MCPTools:            mcpTools,
-		OpenJournal:         h.openCandidateJournal,
-		SandboxRunner:       h.sandboxRunnerFactory,
+		CWD:               res.CWD,
+		Policy:            eff,
+		ProtectedPaths:    protectedPaths,
+		ProtectJournalDir: true,
+		TreeManager:       treeMgr,
+		EnableSubagents:   enableSubagents,
+		MCPTools:          mcpTools,
+		OpenJournal:       h.openCandidateJournal,
+		SandboxRunner:     h.sandboxRunnerFactory,
 	})
 }
 
@@ -583,11 +552,9 @@ func (h *toolHost) currentEffectivePolicySnapshot() policy.EffectivePolicy {
 		return *h.runtime.effPolicy
 	}
 	eff := policy.EffectivePolicy{
-		Version:        policy.PolicySnapshotVersion,
-		SandboxMode:    policy.SandboxWorkspaceWrite,
-		SandboxBackend: policy.BackendOS,
-		SandboxImage:   h.options.sandboxImage,
-		AgentsEnabled:  true,
+		Version:       policy.PolicySnapshotVersion,
+		SandboxMode:   policy.SandboxWorkspaceWrite,
+		AgentsEnabled: true,
 	}
 	if h.runtime != nil {
 		eff.AgentsEnabled = h.runtime.subagents

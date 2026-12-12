@@ -27,9 +27,9 @@ func ReservedSubagentToolNames() []string {
 	}
 }
 
-func (m *TreeManager) toolsForCaller(scope callerScope) []agent.Tool {
+func (m *TreeManager) toolsForCaller(scope callerScope, schemaVersion int) []agent.Tool {
 	return []agent.Tool{
-		m.spawnTool(scope),
+		m.spawnTool(scope, schemaVersion),
 		m.sendTool(scope),
 		m.waitTool(scope),
 		m.inspectTool(scope),
@@ -91,35 +91,32 @@ func isReadOnlySubagentMode(mode string) bool {
 }
 
 func effectiveParentSandboxMode(cfg TreeConfig) string {
-	switch strings.ToLower(strings.TrimSpace(cfg.ParentSandboxMode)) {
+	mode := strings.ToLower(strings.TrimSpace(cfg.ParentSandboxMode))
+	switch strings.ToLower(strings.TrimSpace(cfg.ParentMode)) {
+	case "", "host", "danger-full-access":
+		if mode == "" {
+			mode = "danger-full-access"
+		}
+	case "readonly", "read-only", "ro", "explorer":
+		if mode == "" {
+			mode = "read-only"
+		}
+	case "sandbox", "workspace-write":
+		if mode == "" {
+			mode = "workspace-write"
+		}
+	default:
+		return ""
+	}
+
+	switch mode {
 	case "read-only", "readonly":
 		return "read-only"
-	case "workspace-write":
-		return "workspace-write"
-	case "danger-full-access":
-		return "danger-full-access"
-	}
-	switch strings.ToLower(strings.TrimSpace(cfg.ParentMode)) {
-	case "readonly", "read-only", "ro":
-		return "read-only"
-	case "sandbox", "container", "workspace-write":
-		return "workspace-write"
+	case "workspace-write", "danger-full-access":
+		return mode
 	default:
-		return "danger-full-access"
+		return ""
 	}
-}
-
-func effectiveParentSandboxBackend(cfg TreeConfig) string {
-	switch strings.ToLower(strings.TrimSpace(cfg.ParentSandboxBackend)) {
-	case "docker":
-		return "docker"
-	case "os":
-		return "os"
-	}
-	if strings.EqualFold(strings.TrimSpace(cfg.ParentMode), "container") {
-		return "docker"
-	}
-	return "os"
 }
 
 func subagentHasUnsandboxedBash(cfg TreeConfig, mode string) bool {
@@ -156,7 +153,7 @@ func subagentModeRank(mode string) int {
 		return 2
 	case "sandbox", "workspace-write", "worker":
 		return 1
-	case "readonly", "explorer", "read-only", "container":
+	case "readonly", "explorer", "read-only":
 		return 0
 	default:
 		return 0
@@ -166,11 +163,8 @@ func subagentModeRank(mode string) int {
 func effectiveWriteCallerMode(callerMode, rootParentMode string) string {
 	callerMode = strings.ToLower(strings.TrimSpace(callerMode))
 	rootParentMode = strings.ToLower(strings.TrimSpace(rootParentMode))
-	if isReadOnlySubagentMode(callerMode) || isReadOnlySubagentMode(rootParentMode) {
+	if subagentModeRank(callerMode) == 0 || subagentModeRank(rootParentMode) == 0 {
 		return "readonly"
-	}
-	if callerMode == "container" || rootParentMode == "container" {
-		return "container"
 	}
 	if subagentModeRank(callerMode) <= subagentModeRank(rootParentMode) {
 		return callerMode
@@ -194,7 +188,7 @@ func checkSubagentModeAllowed(callerMode string, poolCeiling codingtools.Mode, t
 		if !allowSandbox {
 			return errors.New("orchestrate: sandbox subagent mode is not enabled")
 		}
-		if isReadOnlySubagentMode(callerMode) || callerMode == "container" {
+		if isReadOnlySubagentMode(callerMode) {
 			return fmt.Errorf("orchestrate: %s parent cannot spawn a sandbox subagent or resume a writable turn", callerMode)
 		}
 		if poolCeiling == codingtools.ModeReadOnly {
@@ -214,7 +208,18 @@ func checkSubagentModeAllowed(callerMode string, poolCeiling codingtools.Mode, t
 	}
 }
 
+func rootPolicyMode(cfg TreeConfig) string {
+	if cfg.ParentSandboxMode != "" {
+		return cfg.ParentSandboxMode
+	}
+	return cfg.ParentMode
+}
+
 func checkSubagentModeAllowedWithConfig(callerMode string, cfg TreeConfig, targetMode string, allowSandbox, allowV3 bool) error {
+	parentSandbox := effectiveParentSandboxMode(cfg)
+	if parentSandbox == "" {
+		return fmt.Errorf("orchestrate: unsupported parent mode %q (sandbox mode %q)", cfg.ParentMode, cfg.ParentSandboxMode)
+	}
 	switch targetMode {
 	case "explorer":
 		if !allowV3 {
@@ -228,7 +233,7 @@ func checkSubagentModeAllowedWithConfig(callerMode string, cfg TreeConfig, targe
 		if isReadOnlySubagentMode(callerMode) {
 			return fmt.Errorf("orchestrate: %s parent cannot spawn a worker subagent or resume a writable turn", callerMode)
 		}
-		if effectiveParentSandboxMode(cfg) == "read-only" {
+		if parentSandbox == "read-only" {
 			return errors.New("orchestrate: read-only parent cannot spawn a worker subagent or resume a writable turn")
 		}
 		if poolModeCeiling(cfg.Pool) == codingtools.ModeReadOnly {
@@ -236,11 +241,7 @@ func checkSubagentModeAllowedWithConfig(callerMode string, cfg TreeConfig, targe
 		}
 		return nil
 	default:
-		rootParent := cfg.ParentMode
-		if cfg.ParentSandboxMode != "" {
-			rootParent = cfg.ParentSandboxMode
-		}
-		return checkSubagentModeAllowed(effectiveWriteCallerMode(callerMode, rootParent), poolModeCeiling(cfg.Pool), targetMode, allowSandbox)
+		return checkSubagentModeAllowed(effectiveWriteCallerMode(callerMode, rootPolicyMode(cfg)), poolModeCeiling(cfg.Pool), targetMode, allowSandbox)
 	}
 }
 
@@ -248,8 +249,7 @@ func subagentSignalKey(taskID durable.TaskID, agentID, turnKey string) string {
 	return fmt.Sprintf("sub:%d:%s:%s", taskID, agentID, turnKey)
 }
 
-func (m *TreeManager) spawnTool(scope callerScope) durabletool.DurableTool {
-	cfg := m.config()
+func (m *TreeManager) spawnTool(scope callerScope, schemaVersion int) durabletool.DurableTool {
 	params := json.RawMessage(`{
 				"type": "object",
 				"properties": {
@@ -262,7 +262,7 @@ func (m *TreeManager) spawnTool(scope callerScope) durabletool.DurableTool {
 				"required": ["prompt"]
 			}`)
 	version := "1/tree/spawn_subagent"
-	switch cfg.effectiveSchemaVersion() {
+	switch schemaVersion {
 	case 2:
 		params = json.RawMessage(`{
 				"type": "object",
@@ -322,8 +322,6 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 	if root == nil {
 		return durabletool.ToolExecution{}, errors.New("orchestrate: tree manager not attached to a root session")
 	}
-	callerID, callerDepth, callerMode, callerWorkDir := m.resolveCaller(scope)
-
 	if len(inv.Checkpoint) > 0 && inv.Wake != nil {
 		return m.resumeSingleTargetWake(ctx, root, inv, "spawn")
 	}
@@ -343,6 +341,8 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 		return durabletool.ToolExecution{}, errors.New("orchestrate: spawn_subagent prompt must not be empty")
 	}
 	cfg := m.config()
+	callerID, callerDepth := scope.agentID, scope.depth
+	callerMode, callerWorkDir := scope.policyContext(cfg)
 	schemaVer := cfg.effectiveSchemaVersion()
 	sandboxEnabled := schemaVer >= 2
 	v3Enabled := schemaVer >= 3
@@ -472,18 +472,13 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 		}
 
 		state.Agents[id] = SubagentRecord{
-			ID:           id,
-			ParentID:     callerID,
-			Depth:        callerDepth + 1,
-			Mode:         mode,
-			WorkDir:      workDir,
-			Running:      true,
-			Cancelled:    false,
-			ActiveTurn:   1,
-			ActiveTaskID: receipt.Submission.GenerationID,
-			ActiveKey:    turnKey,
-			CreatedAt:    now,
-			UpdatedAt:    now,
+			ID:        id,
+			ParentID:  callerID,
+			Depth:     callerDepth + 1,
+			Mode:      mode,
+			WorkDir:   workDir,
+			CreatedAt: now,
+			UpdatedAt: now,
 		}
 		assign = TurnAssignment{
 			AgentID:      id,
@@ -491,15 +486,21 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 			TurnKey:      turnKey,
 			GenerationID: receipt.Submission.GenerationID,
 		}
+		state.MaxOutputBytes = cfg.MaxOutputBytes
 		state.OpDedup[opKey] = assign
 		admitted = true
-		return writeTreeStateTx(tx, state)
+		if err := writeTreeStateTx(tx, state); err != nil {
+			return err
+		}
+		m.stageSubagentLifecycle(assign.GenerationID, assign.AgentID, subagentTitle(assign.AgentID, mode, args.Prompt), workDir)
+		return nil
 	})
 	if txErr != nil {
+		if admitted {
+			m.discardSubagentLifecycle(assign.GenerationID)
+		}
 		return durabletool.ToolExecution{}, txErr
 	}
-
-	root.EnsureBackgroundScheduler()
 
 	if admitted {
 		m.recordTrace(trace.Event{
@@ -511,7 +512,12 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 			Status:        "running",
 			Engine:        string(EngineDurable),
 		})
+		// Post-commit and before waking the background scheduler: the child
+		// generation is durable now and Start must precede any fast End.
+		m.emitSubagentStart(root, assign.GenerationID, assign.AgentID, subagentTitle(assign.AgentID, mode, args.Prompt), workDir)
 	}
+
+	root.EnsureBackgroundScheduler()
 
 	if !args.Wait {
 		return jsonToolResult(subagentOutcomeItem{
@@ -522,13 +528,7 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 		})
 	}
 
-	target := WaitTarget{
-		AgentID:      assign.AgentID,
-		Turn:         assign.Turn,
-		TurnKey:      assign.TurnKey,
-		GenerationID: assign.GenerationID,
-	}
-	return m.parkOrReturnSingleTarget(ctx, root, inv.TaskID, target)
+	return m.parkOrReturnSingleTarget(ctx, root, inv.TaskID, WaitTarget(assign))
 }
 
 func (m *TreeManager) sendTool(scope callerScope) durabletool.DurableTool {
@@ -571,8 +571,9 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 	if root == nil {
 		return durabletool.ToolExecution{}, errors.New("orchestrate: tree manager not attached to a root session")
 	}
-	callerID, _, callerMode, _ := m.resolveCaller(scope)
+	callerID := scope.agentID
 	cfg := m.config()
+	callerMode, _ := scope.policyContext(cfg)
 
 	if len(inv.Checkpoint) > 0 && inv.Wake != nil {
 		return m.resumeSingleTargetWake(ctx, root, inv, "send")
@@ -597,8 +598,10 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 	}
 
 	var (
-		assign   TurnAssignment
-		admitted bool
+		assign       TurnAssignment
+		admitted     bool
+		childMode    string
+		childWorkDir string
 	)
 	txErr := root.Transaction(ctx, func(tx *durable.Tx) error {
 		state, err := readTreeStateTx(tx)
@@ -625,15 +628,19 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 		if rec.Cancelled {
 			return fmt.Errorf("orchestrate: subagent %q is canceled", args.ID)
 		}
-		if rec.Running {
-			return fmt.Errorf("orchestrate: subagent %q is already running turn %d", args.ID, rec.ActiveTurn)
+		view, err := readTurnViewTx(tx, rec)
+		if err != nil {
+			return err
+		}
+		if view.running() {
+			return fmt.Errorf("orchestrate: subagent %q is already running turn %d", args.ID, view.Turn)
 		}
 		if err := checkSubagentModeAllowedWithConfig(callerMode, cfg, rec.Mode, true, true); err != nil {
 			return err
 		}
 
 		now := root.Now()
-		nextTurn := max(rec.LastTurn, rec.ActiveTurn) + 1
+		nextTurn := view.Turn + 1
 		turnKey := subagentTurnKey(rec.ID, nextTurn)
 		var notifyTaskID durable.TaskID
 		var notifyKey string
@@ -667,12 +674,9 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 			}
 		}
 
-		rec.Running = true
-		rec.ActiveTurn = nextTurn
-		rec.ActiveTaskID = receipt.Submission.GenerationID
-		rec.ActiveKey = turnKey
 		rec.UpdatedAt = now
 		state.Agents[rec.ID] = rec
+		childMode, childWorkDir = rec.Mode, rec.WorkDir
 
 		assign = TurnAssignment{
 			AgentID:      rec.ID,
@@ -680,15 +684,21 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 			TurnKey:      turnKey,
 			GenerationID: receipt.Submission.GenerationID,
 		}
+		state.MaxOutputBytes = cfg.MaxOutputBytes
 		state.OpDedup[opKey] = assign
 		admitted = true
-		return writeTreeStateTx(tx, state)
+		if err := writeTreeStateTx(tx, state); err != nil {
+			return err
+		}
+		m.stageSubagentLifecycle(assign.GenerationID, assign.AgentID, subagentTitle(assign.AgentID, childMode, args.Prompt), childWorkDir)
+		return nil
 	})
 	if txErr != nil {
+		if admitted {
+			m.discardSubagentLifecycle(assign.GenerationID)
+		}
 		return durabletool.ToolExecution{}, txErr
 	}
-
-	root.EnsureBackgroundScheduler()
 
 	if admitted {
 		m.recordTrace(trace.Event{
@@ -700,7 +710,12 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 			Status:        "running",
 			Engine:        string(EngineDurable),
 		})
+		// Post-commit and before waking the background scheduler: the follow-up
+		// generation is durable now and Start must precede any fast End.
+		m.emitSubagentStart(root, assign.GenerationID, assign.AgentID, subagentTitle(assign.AgentID, childMode, args.Prompt), childWorkDir)
 	}
+
+	root.EnsureBackgroundScheduler()
 
 	if !args.Wait {
 		return jsonToolResult(subagentOutcomeItem{
@@ -711,13 +726,7 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 		})
 	}
 
-	target := WaitTarget{
-		AgentID:      assign.AgentID,
-		Turn:         assign.Turn,
-		TurnKey:      assign.TurnKey,
-		GenerationID: assign.GenerationID,
-	}
-	return m.parkOrReturnSingleTarget(ctx, root, inv.TaskID, target)
+	return m.parkOrReturnSingleTarget(ctx, root, inv.TaskID, WaitTarget(assign))
 }
 
 func (m *TreeManager) waitTool(scope callerScope) durabletool.DurableTool {
@@ -782,7 +791,7 @@ func (m *TreeManager) execWait(ctx context.Context, scope callerScope, inv durab
 	if root == nil {
 		return durabletool.ToolExecution{}, errors.New("orchestrate: tree manager not attached to a root session")
 	}
-	callerID, _, _, _ := m.resolveCaller(scope)
+	callerID := scope.agentID
 
 	// Waking from prior park: evaluate pinned targets; return if satisfied, else re-park on remaining signals.
 	if len(inv.Checkpoint) > 0 && inv.Wake != nil {
@@ -840,41 +849,11 @@ func (m *TreeManager) execWait(ctx context.Context, scope callerScope, inv durab
 			if rec.ParentID != callerID {
 				return fmt.Errorf("orchestrate: subagent %q is not a direct child of caller", id)
 			}
-			if rec.Running && rec.ActiveKey != "" {
-				targets = append(targets, WaitTarget{
-					AgentID:      id,
-					Turn:         rec.ActiveTurn,
-					TurnKey:      rec.ActiveKey,
-					GenerationID: rec.ActiveTaskID,
-				})
-				continue
+			view, err := readTurnViewTx(tx, rec)
+			if err != nil {
+				return err
 			}
-			// Check if a submission exists even if rec.Running was already flipped.
-			if sub, subErr := tx.LatestSubmission(id); subErr == nil && !sub.Status.Terminal() {
-				turn := parseSubagentTurnNumber(sub.TurnKey)
-				if turn <= 0 {
-					turn = rec.ActiveTurn
-				}
-				targets = append(targets, WaitTarget{
-					AgentID:      id,
-					Turn:         turn,
-					TurnKey:      sub.TurnKey,
-					GenerationID: sub.GenerationID,
-				})
-				continue
-			}
-			status := rec.LastStatus
-			if status == "" && rec.Cancelled {
-				status = "canceled"
-			}
-			targets = append(targets, WaitTarget{
-				AgentID:        id,
-				Turn:           rec.LastTurn,
-				AlreadySettled: true,
-				Status:         status,
-				Summary:        rec.LastSummary,
-				Error:          rec.LastError,
-			})
+			targets = append(targets, view.WaitTarget)
 		}
 		return nil
 	}); err != nil {
@@ -928,24 +907,11 @@ func (m *TreeManager) evaluateOrParkWait(ctx context.Context, root *durablesessi
 				settled++
 				continue
 			}
-			sigKey := subagentSignalKey(toolTaskID, target.AgentID, target.TurnKey)
-			if target.TurnKey != "" {
-				sub, subErr := tx.SubscribeSubmission(target.AgentID, target.TurnKey, toolTaskID, sigKey)
-				if subErr != nil {
-					return subErr
-				}
-				if sub.Status.Terminal() {
-					// Settled concurrently; re-resolve cleanly.
-					item, _, err = resolveWaitTargetTx(tx, state, target, m.config().MaxOutputBytes)
-					if err != nil {
-						return err
-					}
-					items[len(items)-1] = item
-					settled++
-					continue
-				}
+			key := subagentSignalKey(toolTaskID, target.AgentID, target.TurnKey)
+			if _, err := tx.SubscribeSubmission(target.AgentID, target.TurnKey, toolTaskID, key); err != nil {
+				return err
 			}
-			pendingSignals = append(pendingSignals, sigKey)
+			pendingSignals = append(pendingSignals, key)
 		}
 		return nil
 	}); err != nil {
@@ -1009,15 +975,9 @@ func (m *TreeManager) parkOrReturnSingleTarget(ctx context.Context, root *durabl
 		if err != nil {
 			return err
 		}
-		if !isTerminal && target.TurnKey != "" {
-			sub, subErr := tx.SubscribeSubmission(target.AgentID, target.TurnKey, toolTaskID, sigKey)
-			if subErr != nil {
-				return subErr
-			}
-			if sub.Status.Terminal() {
-				item, isTerminal, err = resolveWaitTargetTx(tx, state, target, m.config().MaxOutputBytes)
-				return err
-			}
+		if !isTerminal {
+			_, err := tx.SubscribeSubmission(target.AgentID, target.TurnKey, toolTaskID, sigKey)
+			return err
 		}
 		return nil
 	}); err != nil {
@@ -1054,71 +1014,38 @@ func (m *TreeManager) resumeSingleTargetWake(ctx context.Context, root *durables
 }
 
 func resolveWaitTargetTx(tx *durable.Tx, state SubagentTreeState, target WaitTarget, maxOutputBytes int) (subagentOutcomeItem, bool, error) {
-	if target.AlreadySettled {
-		return subagentOutcomeItem{
-			SubagentID: target.AgentID,
-			TaskID:     target.GenerationID,
-			Turn:       target.Turn,
-			Status:     target.Status,
-			Summary:    target.Summary,
-			Error:      target.Error,
-		}, true, nil
+	rec, ok := state.Agents[target.AgentID]
+	if !ok {
+		return subagentOutcomeItem{}, false, fmt.Errorf("orchestrate: subagent %q not found", target.AgentID)
 	}
-	rec := state.Agents[target.AgentID]
-	if target.TurnKey != "" {
-		sub, err := tx.SubmissionByKey(target.AgentID, target.TurnKey)
-		if err == nil {
-			if sub.Status.Terminal() {
-				summary, sumErr := durablesession.SubmissionSummaryTx(tx, sub)
-				if sumErr != nil {
-					return subagentOutcomeItem{}, false, sumErr
-				}
-				return subagentOutcomeItem{
-					SubagentID: target.AgentID,
-					TaskID:     sub.GenerationID,
-					Turn:       target.Turn,
-					Status:     string(sub.Status),
-					Summary:    truncateSummary(summary, maxOutputBytes),
-					Error:      sub.Error,
-				}, true, nil
-			}
-			// Check if the record was already marked canceled synchronously by cancel_subagent.
-			if rec.Cancelled && !rec.Running {
-				return subagentOutcomeItem{
-					SubagentID: target.AgentID,
-					TaskID:     sub.GenerationID,
-					Turn:       target.Turn,
-					Status:     "canceled",
-					Error:      rec.LastError,
-				}, true, nil
-			}
-			return subagentOutcomeItem{
-				SubagentID: target.AgentID,
-				TaskID:     sub.GenerationID,
-				Turn:       target.Turn,
-				Status:     "running",
-			}, false, nil
+	sub, err := tx.SubmissionByKey(target.AgentID, target.TurnKey)
+	if err != nil {
+		return subagentOutcomeItem{}, false, err
+	}
+	key, err := turnTarget(sub)
+	if err != nil {
+		return subagentOutcomeItem{}, false, err
+	}
+	if key != target {
+		return subagentOutcomeItem{}, false, fmt.Errorf("orchestrate: subagent wait target changed for %q", target.TurnKey)
+	}
+	item := subagentOutcomeItem{SubagentID: target.AgentID, TaskID: target.GenerationID, Turn: target.Turn, Status: string(sub.Status), Error: sub.Error}
+	if sub.Status.Terminal() {
+		summary, err := durablesession.SubmissionSummaryTx(tx, sub)
+		item.Summary = truncateSummary(summary, maxOutputBytes)
+		return item, true, err
+	}
+	if rec.Cancelled {
+		task, err := tx.GetTask(sub.GenerationID)
+		if err != nil {
+			return item, false, err
 		}
-		if !errors.Is(err, durable.ErrNotFound) {
-			return subagentOutcomeItem{}, false, err
+		if task.CancelRequested {
+			item.Status, item.Error = "canceled", task.CancelReason
+			return item, true, nil
 		}
 	}
-	status := rec.LastStatus
-	if status == "" {
-		if rec.Cancelled {
-			status = "canceled"
-		} else {
-			status = "running"
-		}
-	}
-	return subagentOutcomeItem{
-		SubagentID: target.AgentID,
-		TaskID:     target.GenerationID,
-		Turn:       target.Turn,
-		Status:     status,
-		Summary:    rec.LastSummary,
-		Error:      rec.LastError,
-	}, isTerminalOutcomeStatus(status), nil
+	return item, false, nil
 }
 
 func (m *TreeManager) inspectTool(scope callerScope) durabletool.DurableTool {

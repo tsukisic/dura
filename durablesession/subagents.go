@@ -2,10 +2,10 @@ package durablesession
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -110,7 +110,7 @@ func (s *Session) Transaction(ctx context.Context, fn func(*durable.Tx) error) e
 // EnsureBackgroundScheduler starts the shared background scheduler if not
 // already running.
 func (s *Session) EnsureBackgroundScheduler() {
-	s.Root().ensureBackgroundScheduler()
+	s.ensureBackgroundScheduler()
 }
 
 // RegisterHooks registers Abort/Close lifecycle callbacks and returns an unregister function.
@@ -174,6 +174,38 @@ func (s *Session) SubmitChildTurnTx(tx *durable.Tx, req ChildTurnRequest) (Child
 	if req.TurnKey == "" {
 		return ChildTurnReceipt{}, errors.New("durablesession: child turn requires a turn key")
 	}
+
+	if strings.HasPrefix(req.TurnKey, inboxKeyPrefix) || strings.HasPrefix(req.ConversationID, inboxKeyPrefix) {
+		return ChildTurnReceipt{}, fmt.Errorf("%w: child turn uses the reserved inbox prefix", durable.ErrConflict)
+	}
+
+	inputHash := hashTurnPrompt(req.Prompt)
+	state, err := readStateConv(tx, req.ConversationID)
+	if err != nil {
+		return ChildTurnReceipt{}, err
+	}
+	if existing, err := tx.SubmissionByKey(req.ConversationID, req.TurnKey); err == nil {
+		if existing.InputHash != inputHash {
+			return ChildTurnReceipt{}, fmt.Errorf("%w: child turn key %q input mismatch", durable.ErrConflict, req.TurnKey)
+		}
+		if err := validateSubmissionReplay(tx, state, existing); err != nil {
+			return ChildTurnReceipt{}, err
+		}
+		if req.NotifyTaskID != 0 && req.NotifyKey != "" && !existing.Status.Terminal() {
+			updated, subErr := tx.SubscribeSubmission(req.ConversationID, req.TurnKey, req.NotifyTaskID, req.NotifyKey)
+			if subErr != nil {
+				return ChildTurnReceipt{}, subErr
+			}
+			existing = updated
+		}
+		return ChildTurnReceipt{Submission: existing}, nil
+	} else if !errors.Is(err, durable.ErrNotFound) {
+		return ChildTurnReceipt{}, err
+	}
+
+	if state.Active != 0 {
+		return ChildTurnReceipt{}, sdk.ErrBusy
+	}
 	parentID := req.ParentID
 	if parentID == "" {
 		parentID = durable.RootConversationID
@@ -196,110 +228,70 @@ func (s *Session) SubmitChildTurnTx(tx *durable.Tx, req ChildTurnRequest) (Child
 		return ChildTurnReceipt{}, err
 	}
 
-	inputHash := hashTurnPrompt(req.Prompt)
-	if existing, err := tx.SubmissionByKey(req.ConversationID, req.TurnKey); err == nil {
-		if existing.InputHash != inputHash {
-			return ChildTurnReceipt{}, fmt.Errorf("%w: child turn key %q input mismatch", durable.ErrConflict, req.TurnKey)
-		}
-		if req.NotifyTaskID != 0 && req.NotifyKey != "" && !existing.Status.Terminal() {
-			updated, subErr := tx.SubscribeSubmission(req.ConversationID, req.TurnKey, req.NotifyTaskID, req.NotifyKey)
-			if subErr != nil {
-				return ChildTurnReceipt{}, subErr
-			}
-			existing = updated
-		}
-		return ChildTurnReceipt{Submission: existing}, nil
-	} else if !errors.Is(err, durable.ErrNotFound) {
-		return ChildTurnReceipt{}, err
-	}
-
-	state, err := readStateConv(tx, req.ConversationID)
+	res, err := placeInbox(root.lifeCtx, tx, req.ConversationID, &state, inboxOptions{Boundary: boundaryAdmitInput})
 	if err != nil {
 		return ChildTurnReceipt{}, err
 	}
-	if state.Active != 0 {
-		activeTask, taskErr := tx.GetTask(state.Active)
-		if taskErr == nil && !activeTask.Status.Terminal() {
-			return ChildTurnReceipt{}, sdk.ErrBusy
-		}
-		state = state.idle()
-	}
 
-	genID, err := tx.Submit(durable.Submission{
-		Key:            req.ConversationID + ":" + req.TurnKey,
-		Kind:           generationKind,
-		Version:        schemaVersion,
-		ConversationID: req.ConversationID,
-		Background:     true,
-		Input:          generationStart{},
+	entries := []transcript.Entry{transcript.MessageEntry(textMessage("user", req.Prompt))}
+	entries[0].ID = req.TurnKey + ":user"
+	entries[0].Time = root.rt.Now().UTC()
+	sub, err := root.admitSubmission(tx, &state, admission{
+		submission: durable.TurnSubmission{
+			ConversationID: req.ConversationID, TurnKey: req.TurnKey, InputHash: inputHash,
+			NotifyTaskID: req.NotifyTaskID, NotifyKey: req.NotifyKey,
+		},
+		entries: entries, traceID: root.TraceID(),
 	})
 	if err != nil {
 		return ChildTurnReceipt{}, err
 	}
 
-	state.Active = genID
-	state.Aborted = false
-	state.TurnCount = 0
-	if state.TraceID == "" {
-		state.TraceID = root.TraceID()
-	}
-	if state.SessionID == "" {
-		state.SessionID = rand.Text()
-	}
-
-	userEntry := transcript.MessageEntry(textMessage("user", req.Prompt))
-	userEntry.ID = req.TurnKey + ":user"
-	userEntry.ParentID = state.head()
-	userEntry.Time = root.rt.Now().UTC()
-	if err := appendEntryConv(tx, req.ConversationID, &state, &userEntry); err != nil {
-		return ChildTurnReceipt{}, err
-	}
-
-	sub, err := tx.PutSubmission(durable.TurnSubmission{
-		ConversationID: req.ConversationID,
-		TurnKey:        req.TurnKey,
-		InputHash:      inputHash,
-		GenerationID:   genID,
-		UserEntryID:    userEntry.ID,
-		Status:         durable.SubmissionRunning,
-		NotifyTaskID:   req.NotifyTaskID,
-		NotifyKey:      req.NotifyKey,
-	})
-	if err != nil {
-		return ChildTurnReceipt{}, err
-	}
-
-	entryCopy := userEntry
+	userEntry := entries[0]
 	convID := req.ConversationID
+	placements := res.Placements
 	tx.AfterCommit(func() {
-		root.publishChildEntry(convID, entryCopy)
+		if child := root.loadedConversation(convID); child != nil {
+			child.cacheCompactionPlacements(placements)
+			child.cacheCommittedMessages(entries, false)
+		}
 	})
 	return ChildTurnReceipt{Submission: sub, UserEntry: userEntry}, nil
 }
 
-func (s *Session) publishChildEntry(convID string, entry transcript.Entry) {
-	s.childrenMu.Lock()
-	child := s.children[convID]
-	s.childrenMu.Unlock()
-	if child == nil {
+// loadedConversation returns an existing projection without resolving a
+// provider or opening a transaction.
+func (s *Session) loadedConversation(convID string) *Session {
+	root := s.Root()
+	if convID == "" || convID == durable.RootConversationID {
+		return root
+	}
+	root.childrenMu.Lock()
+	defer root.childrenMu.Unlock()
+	return root.children[convID]
+}
+
+func (s *Session) cacheCommittedMessages(entries []transcript.Entry, emitOnRetire bool) {
+	if len(entries) == 0 {
 		return
 	}
-	child.mu.Lock()
-	defer child.mu.Unlock()
-	for i := len(child.entries) - 1; i >= 0; i-- {
-		if child.entries[i].ID == entry.ID {
-			return
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, entry := range entries {
+		if slices.ContainsFunc(s.entries, func(existing transcript.Entry) bool { return existing.ID == entry.ID }) {
+			continue
 		}
-	}
-	child.entries = append(child.entries, entry)
-	if entry.Message != nil {
+		s.entries = append(s.entries, entry)
+		if emitOnRetire {
+			s.retiredMessages = append(s.retiredMessages, entry)
+		}
 		if visible, included := transcript.ProjectMessage(*entry.Message); included {
-			child.messages = append(child.messages, visible)
+			s.messages = append(s.messages, visible)
 		}
 	}
 }
 
-func (s *Session) resolveSession(ctx context.Context, convID string) (*Session, error) {
+func (s *Session) resolveSession(ctx context.Context, convID string) (resolved *Session, err error) {
 	root := s.Root()
 	if convID == "" || convID == durable.RootConversationID {
 		return root, nil
@@ -312,9 +304,6 @@ func (s *Session) resolveSession(ctx context.Context, convID string) (*Session, 
 	initMu := root.childInitMu[convID]
 	if initMu == nil {
 		initMu = &sync.Mutex{}
-		if root.childInitMu == nil {
-			root.childInitMu = make(map[string]*sync.Mutex)
-		}
 		root.childInitMu[convID] = initMu
 	}
 	root.childrenMu.Unlock()
@@ -322,138 +311,100 @@ func (s *Session) resolveSession(ctx context.Context, convID string) (*Session, 
 	initMu.Lock()
 	defer initMu.Unlock()
 
-	root.childrenMu.Lock()
-	if child, ok := root.children[convID]; ok {
-		root.childrenMu.Unlock()
+	if child := root.loadedConversation(convID); child != nil {
 		return child, nil
 	}
-	resolver := root.childResolver
-	root.childrenMu.Unlock()
-
-	if resolver == nil {
+	if root.childResolver == nil {
 		return nil, fmt.Errorf("durablesession: no ChildResolver configured for conversation %q", convID)
 	}
-	spec, err := resolver(ctx, root, convID)
+	spec, err := root.childResolver(ctx, root, convID)
 	if err != nil {
 		return nil, err
 	}
-	// Child conversations never run root-scoped auto-compaction.
+	defer func() {
+		if resolved == nil && spec.Close != nil {
+			err = errors.Join(err, spec.Close())
+		}
+	}()
 	childConfig := spec.Config
+	if childConfig.AutoCompaction == (sdk.AutoCompactionConfig{}) {
+		childConfig.AutoCompaction = root.autoCompaction
+	}
 	childControls := sdk.NewControls(false)
-	if childConfig.Controls != nil {
-		childControls = sdk.NewControls(childConfig.Controls.AutoRetry())
-		steering, followUp := childConfig.Controls.QueueModes()
-		if err := childControls.SetQueueMode(true, steering); err != nil {
-			if spec.Close != nil {
-				_ = spec.Close()
-			}
-			return nil, err
-		}
-		if err := childControls.SetQueueMode(false, followUp); err != nil {
-			if spec.Close != nil {
-				_ = spec.Close()
-			}
-			return nil, err
-		}
-		if err := childControls.SetToolExecution(childConfig.Controls.ToolExecution()); err != nil {
-			if spec.Close != nil {
-				_ = spec.Close()
-			}
+	childControls.SetAutoCompaction(root.controls.AutoCompaction())
+	if source := childConfig.Controls; source != nil {
+		childControls.SetAutoCompaction(source.AutoCompaction())
+		childControls.SetAutoRetry(source.AutoRetry())
+		steering, followUp := source.QueueModes()
+		if err := errors.Join(childControls.SetQueueMode(true, steering),
+			childControls.SetQueueMode(false, followUp), childControls.SetToolExecution(source.ToolExecution())); err != nil {
 			return nil, err
 		}
 	}
-	childControls.SetAutoCompaction(false)
 	childConfig.Controls = childControls
-	childConfig.AutoCompaction = sdk.AutoCompactionConfig{}
 	controls, err := executionControls(childConfig)
 	if err != nil {
-		if spec.Close != nil {
-			_ = spec.Close()
-		}
 		return nil, err
 	}
 	child := &Session{
-		rt:              root.rt,
-		path:            root.path,
-		cwd:             childConfig.CWD,
-		convID:          convID,
-		root:            root,
-		maxTurns:        spec.MaxTurns,
-		childCloser:     spec.Close,
-		slotAcquire:     root.slotAcquire,
-		onChildSettleTx: root.onChildSettleTx,
-		onChildSettled:  root.onChildSettled,
-		autoCompaction:  childConfig.AutoCompaction,
-		controls:        controls,
-		hooks:           spec.Hooks,
-		traceRec:        spec.Trace,
-		testHook:        root.testHook,
-		provider:        spec.Config.Provider,
-		model:           spec.Config.Model,
-		baseModel:       spec.Config.Model,
-		system:          spec.Config.System,
+		rt:                    root.rt,
+		path:                  root.path,
+		cwd:                   childConfig.CWD,
+		conversationExecution: conversationExecution{convID: convID, autoCompaction: childConfig.AutoCompaction, controls: controls},
+		root:                  root,
+		maxTurns:              spec.MaxTurns,
+		childCloser:           spec.Close,
+		slotAcquire:           root.slotAcquire,
+		hooks:                 spec.Hooks,
+		traceRec:              spec.Trace,
+		testHook:              root.testHook,
+		provider:              spec.Config.Provider,
+		model:                 spec.Config.Model,
+		baseModel:             spec.Config.Model,
+		system:                spec.Config.System,
 	}
-	child.live.init(context.Background(), defaultProgressFlushInterval)
+	child.lifeCtx, child.cancelLife = context.WithCancel(context.WithoutCancel(root.lifeCtx))
+	defer func() {
+		if resolved == nil {
+			child.cancelLife()
+		}
+	}()
 	if _, err := child.SetTools(spec.Config.Tools); err != nil {
-		if spec.Close != nil {
-			_ = spec.Close()
-		}
 		return nil, err
 	}
-	entries, state, err := restoreConversation(ctx, root.rt, convID)
-	if err != nil {
-		if spec.Close != nil {
-			_ = spec.Close()
-		}
+	child.detachSummaryRetry = controls.OnRetryInterrupted(child.interruptSummaryRetries)
+	if err := child.restoreConversation(ctx); err != nil {
+		child.detachSummaryRetry()
 		return nil, err
 	}
-	projection, err := transcript.NewTree(ctx, entries)
-	if err != nil {
-		if spec.Close != nil {
-			_ = spec.Close()
-		}
-		return nil, err
-	}
-	child.entries = entries
-	child.messages = projection.Messages()
-	child.pending = state.Active
-	child.traceID = state.TraceID
-	if child.traceID == "" {
-		child.traceID = root.TraceID()
-	}
-	child.sessionID = state.SessionID
-	child.sessionContext = state.SessionContext
-	child.sessionHookApplied = state.SessionHookApplied
-	if branchModel := child.branchModel(); branchModel != "" {
-		child.model = branchModel
-	}
-	if state.NextModel != "" {
-		child.model = state.NextModel
-	}
-
-	root.childrenMu.Lock()
-	if root.children == nil {
-		root.children = make(map[string]*Session)
-	}
-	root.children[convID] = child
-	root.childrenMu.Unlock()
 	return child, nil
 }
 
 // CloseChild closes and evicts a cached child Session view (if any).
 func (s *Session) CloseChild(convID string) error {
+	return s.evictChild(convID, nil)
+}
+
+// An individual projection can close itself without evicting its replacement.
+func (s *Session) evictChild(convID string, expected *Session) error {
 	root := s.Root()
 	root.childrenMu.Lock()
 	child := root.children[convID]
-	delete(root.children, convID)
-	root.childrenMu.Unlock()
-	if child == nil {
+	if child == nil || (expected != nil && child != expected) {
+		root.childrenMu.Unlock()
 		return nil
 	}
-	child.stopLiveProgressNoFlush()
-	child.releasePin()
-	if child.childCloser != nil {
-		return child.childCloser()
+	delete(root.children, convID)
+	root.childrenMu.Unlock()
+	return child.closeChildResources()
+}
+
+func (s *Session) closeChildResources() error {
+	s.detachSummaryRetry()
+	s.cancelLife()
+	s.releasePin()
+	if s.childCloser != nil {
+		return s.childCloser()
 	}
 	return nil
 }
@@ -470,15 +421,7 @@ func (s *Session) CloseAllChildren() error {
 	root.childrenMu.Unlock()
 	var errs []error
 	for _, child := range children {
-		if err := child.stopLiveProgress(); err != nil {
-			errs = append(errs, err)
-		}
-		child.releasePin()
-		if child.childCloser != nil {
-			if err := child.childCloser(); err != nil {
-				errs = append(errs, err)
-			}
-		}
+		errs = append(errs, child.closeChildResources())
 	}
 	return errors.Join(errs...)
 }
@@ -500,11 +443,13 @@ func EnqueueFollowUpKeepTx(tx *durable.Tx, convID string, text string) error {
 	if err != nil {
 		return err
 	}
-	state.FollowUp = append(state.FollowUp, QueuedMessage{
+	if convID == "" {
+		convID = durable.RootConversationID
+	}
+	return enqueueInput(tx, convID, &state, inboxFollowUp, QueuedMessage{
 		Message: textMessage("user", text),
 		OnAbort: QueueOnAbortKeep,
 	})
-	return putStateConv(tx, convID, state)
 }
 
 // SubmissionSummaryTx returns the assistant answer text for a settled submission.

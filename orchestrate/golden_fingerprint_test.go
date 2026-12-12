@@ -129,7 +129,7 @@ func TestGoldenSubagentToolFingerprints(t *testing.T) {
 	cfg := mgr.config()
 
 	// 1. Subagent readonly (depth 1 < MaxDepth 2 -> includes nested subagent tools)
-	roTools, err := mgr.buildChildTools(t.Context(), nil, SubagentRecord{
+	roTools, err := buildTestChildTools(t, mgr, t.Context(), nil, SubagentRecord{
 		ID:      "sa-ro",
 		Depth:   1,
 		Mode:    "readonly",
@@ -151,7 +151,7 @@ func TestGoldenSubagentToolFingerprints(t *testing.T) {
 	})
 
 	// 2. Subagent host (confined read/write/edit with guardedSubagentFileTool + nested subagent tools)
-	hostTools, err := mgr.buildChildTools(t.Context(), nil, SubagentRecord{
+	hostTools, err := buildTestChildTools(t, mgr, t.Context(), nil, SubagentRecord{
 		ID:      "sa-host",
 		Depth:   1,
 		Mode:    "host",

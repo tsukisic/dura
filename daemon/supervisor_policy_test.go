@@ -3,9 +3,12 @@ package daemon
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -29,28 +32,44 @@ func (noopRunner) Run(_ context.Context, _, _ string, _ time.Duration, _ func(st
 }
 func (noopRunner) Close() error { return nil }
 
-func TestDecodeRunPoliciesPreservesDockerBackendOnLegacySandboxRow(t *testing.T) {
-	dockerSnap, err := (policy.EffectivePolicy{
-		Version:        policy.PolicySnapshotVersion,
-		SandboxMode:    policy.SandboxWorkspaceWrite,
-		SandboxBackend: policy.BackendDocker,
-		AgentsEnabled:  true,
-	}).MarshalSnapshot()
-	if err != nil {
-		t.Fatal(err)
+func TestDecodeRunPoliciesRejectsRetiredActiveAndPendingModes(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	for _, run := range []SupervisedRun{
+		{ActiveExecMode: "container"},
+		{ActiveExecMode: "host", ActivePolicyJSON: `{"version":1,"sandboxMode":"workspace-write","sandboxBackend":"docker"}`},
+		{ActiveExecMode: "danger-full-access", PendingExecMode: "container"},
+		{ActiveExecMode: "danger-full-access", PendingExecMode: "host", PendingPolicyJSON: `{"version":2,"sandboxMode":"workspace-write","sandboxImage":"alpine"}`},
+	} {
+		active, pending, err := decodeRunPolicies(run)
+		if err == nil || active != nil || pending != nil {
+			t.Fatalf("decodeRunPolicies(%+v) = (%+v, %+v, %v), want explicit rejection", run, active, pending, err)
+		}
 	}
-	activePol, pendingPol := decodeRunPolicies(SupervisedRun{
-		PolicySnapshotVersion: policy.PolicySnapshotVersion,
-		ActiveExecMode:        "sandbox",
-		ActivePolicyJSON:      dockerSnap,
-		PendingExecMode:       "sandbox",
-		PendingPolicyJSON:     dockerSnap,
-	})
-	if activePol == nil || activePol.SandboxBackend != policy.BackendDocker || activePol.SandboxMode != policy.SandboxWorkspaceWrite {
-		t.Fatalf("active legacy sandbox row with docker snapshot lost docker backend: %+v", activePol)
-	}
-	if pendingPol == nil || pendingPol.SandboxBackend != policy.BackendDocker || pendingPol.SandboxMode != policy.SandboxWorkspaceWrite {
-		t.Fatalf("pending legacy sandbox row with docker snapshot lost docker backend: %+v", pendingPol)
+}
+
+func TestDaemonHTTPRejectsRetiredSandboxInputs(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	mux := http.NewServeMux()
+	new(Daemon).registerDaemonHTTPHandlers(mux)
+
+	for _, path := range []string{"/daemon/jobs/add", "/daemon/queue/enqueue"} {
+		for _, extra := range []string{
+			`"sandboxBackend":"docker"`,
+			`"sandboxImage":null`,
+			`"sandboxMode":"container"`,
+			`"sandboxMode":"danger-full-access","execMode":"docker"`,
+		} {
+			body := `{"cwd":"/example","prompt":"test",` + extra
+			if path == "/daemon/jobs/add" {
+				body += `,"schedule":"@every 1h"`
+			}
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, path, strings.NewReader(body+"}"))
+			res := httptest.NewRecorder()
+			mux.ServeHTTP(res, req)
+			if res.Code != http.StatusBadRequest {
+				t.Errorf("%s with %s: status %d, want 400", path, extra, res.Code)
+			}
+		}
 	}
 }
 
@@ -75,11 +94,10 @@ func TestCommitModeSwitchRollsBackExecutionOnPersistFailureAndExplicitPolicyDisa
 
 	// 1. Explicit persisted Policy with AgentsEnabled=false must NOT be overridden by EnableSubagents=true.
 	polOff := policy.EffectivePolicy{
-		Version:        policy.PolicySnapshotVersion,
-		SandboxMode:    policy.SandboxWorkspaceWrite,
-		SandboxBackend: policy.BackendOS,
-		NetworkAccess:  false,
-		AgentsEnabled:  false,
+		Version:       policy.PolicySnapshotVersion,
+		SandboxMode:   policy.SandboxWorkspaceWrite,
+		NetworkAccess: false,
+		AgentsEnabled: false,
 	}
 	tools, closer, err := factory.BuildToolCatalog(ctx, SessionOpenParams{
 		SessionID:       "s1",

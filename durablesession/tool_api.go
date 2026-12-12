@@ -28,8 +28,7 @@ type Options struct {
 	Trace *trace.Recorder
 	// TestHook is an optional synchronization/fault-injection callback for tests.
 	TestHook func(event string) error
-	// ProgressFlushInterval overrides the periodic SQLite flush interval for
-	// streaming live progress (defaults to 1s when <= 0).
+	// Deprecated: Progress is held in memory. This option is ignored.
 	ProgressFlushInterval time.Duration
 	// ChildResolver lazily constructs a child conversation's Session view when
 	// a phase executes for a non-root ConversationID.
@@ -41,7 +40,8 @@ type Options struct {
 	// conversation's submission reaches a terminal status.
 	OnChildSettleTx func(tx *durable.Tx, sub durable.TurnSubmission, summary string) error
 	// OnChildSettled is invoked after the settlement transaction commits for a
-	// child conversation's submission.
+	// child conversation's submission. The callback must not block the writer
+	// or open a runtime transaction.
 	OnChildSettled func(sub durable.TurnSubmission, summary string)
 }
 
@@ -142,7 +142,7 @@ func (s *Session) toolTaskSnapshot(ctx context.Context) ([]durabletool.ToolRecei
 	var receipts []durabletool.ToolReceipt
 	var generationID int64
 	err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
-		state, err := readState(tx)
+		state, err := s.readStateTx(tx)
 		if err != nil {
 			return err
 		}
@@ -217,7 +217,7 @@ func (s *Session) CancelTool(ctx context.Context, id durable.TaskID) error {
 		if err != nil {
 			return err
 		}
-		if task.Kind != toolTaskKind {
+		if task.Kind != toolTaskKind || task.ConversationID != s.conversationID() {
 			return durable.ErrNotFound
 		}
 		return tx.Cancel(id, "tool call canceled")

@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -122,5 +123,33 @@ func TestDatabaseOwnershipAcrossAliases(t *testing.T) {
 	}
 	if err := durable.ReadSnapshot(t.Context(), alias, read); err == nil || !strings.Contains(err.Error(), "hard links") {
 		t.Fatalf("snapshot through hard link returned %v", err)
+	}
+}
+
+func TestDatabaseProtectedPathsResolveNewFileAndRejectInvalidLinks(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	dir := t.TempDir()
+	realDir := t.TempDir()
+	aliasDir := filepath.Join(dir, "parent-link")
+	dangling, loop := filepath.Join(dir, "dangling.sqlite"), filepath.Join(dir, "loop.sqlite")
+	for link, target := range map[string]string{
+		aliasDir: realDir, dangling: filepath.Join(dir, "missing.sqlite"), loop: loop,
+	} {
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	canonical, err := filepath.EvalSymlinks(realDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths, err := durable.DatabaseProtectedPaths(t.Context(), filepath.Join(aliasDir, "new.sqlite"))
+	if err != nil || !slices.Contains(paths, filepath.Join(canonical, "new.sqlite-wal")) {
+		t.Fatalf("new database paths = %v, %v", paths, err)
+	}
+	for _, path := range []string{dangling, loop, filepath.Join(dir, "missing", "new.sqlite")} {
+		if paths, err := durable.DatabaseProtectedPaths(t.Context(), path); err == nil {
+			t.Errorf("invalid database path %q accepted: %v", path, paths)
+		}
 	}
 }

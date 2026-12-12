@@ -74,3 +74,140 @@ func TestEditPreviewUsesActualFileLines(t *testing.T) {
 		})
 	}
 }
+
+func TestEditPreviewCarriesStartLineAndPrePostImages(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "file.go")
+	if err := os.WriteFile(path, []byte("a\nb\nc\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(map[string]any{
+		"path":  "file.go",
+		"edits": []map[string]string{{"oldText": "b", "newText": "B"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocks, err := editTool(t.Context(), dir, raw, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview, ok := DecodeToolPreview(blocks[0].ToolPreview, "edit")
+	if !ok {
+		t.Fatalf("edit result carries no preview: %q", blocks[0].Text)
+	}
+	if preview.StartLine != 2 {
+		t.Fatalf("startLine = %d, want 2", preview.StartLine)
+	}
+	if preview.OldText == nil || *preview.OldText != "a\nb\nc\n" {
+		t.Fatalf("oldText = %v, want the pre-edit file", preview.OldText)
+	}
+	if preview.NewText == nil || *preview.NewText != "a\nB\nc\n" {
+		t.Fatalf("newText = %v, want the post-edit file", preview.NewText)
+	}
+}
+
+func TestEditPreviewOmitsOversizedPrePostImages(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "big.txt")
+	// Two lines larger than the preview budget keep the file above the cap.
+	line := strings.Repeat("x", maxPreviewDiffBytes/2+16)
+	if err := os.WriteFile(path, []byte(line+"\nsecond\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(map[string]any{
+		"path":  "big.txt",
+		"edits": []map[string]string{{"oldText": "second", "newText": "changed"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocks, err := editTool(t.Context(), dir, raw, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preview, ok := DecodeToolPreview(blocks[0].ToolPreview, "edit")
+	if !ok {
+		t.Fatalf("edit result carries no preview: %q", blocks[0].Text)
+	}
+	if preview.StartLine != 2 {
+		t.Fatalf("startLine = %d, want 2", preview.StartLine)
+	}
+	if preview.OldText != nil || preview.NewText != nil {
+		t.Fatalf("oversized pre/post images must be omitted, got old=%v new=%v", preview.OldText, preview.NewText)
+	}
+}
+
+func TestWritePreviewCarriesPrePostImages(t *testing.T) {
+	tests := []struct {
+		name       string
+		existing   *string
+		content    string
+		wantOld    *string
+		wantNewNil bool
+	}{
+		{name: "new file", content: "fresh\n"},
+		{name: "new empty file", content: ""},
+		{name: "overwrite existing", existing: ptr("old\n"), content: "new\n", wantOld: ptr("old\n")},
+		{
+			name:       "oversized new content",
+			content:    strings.Repeat("y", maxPreviewDiffBytes+1),
+			wantNewNil: true,
+		},
+		{
+			name:     "oversized existing file",
+			existing: ptr(strings.Repeat("z", maxPreviewDiffBytes+1)),
+			content:  "small",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "target.txt")
+			if test.existing != nil {
+				if err := os.WriteFile(path, []byte(*test.existing), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			raw, err := json.Marshal(map[string]any{"path": "target.txt", "content": test.content})
+			if err != nil {
+				t.Fatal(err)
+			}
+			blocks, err := writeTool(t.Context(), dir, raw, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			preview, ok := DecodeToolPreview(blocks[0].ToolPreview, "write")
+			if !ok {
+				t.Fatalf("write result carries no preview: %q", blocks[0].Text)
+			}
+			switch {
+			case test.wantOld != nil:
+				if preview.OldText == nil || *preview.OldText != *test.wantOld {
+					t.Fatalf("oldText = %v, want %v", preview.OldText, *test.wantOld)
+				}
+			case test.existing != nil:
+				// An existing target that cannot be previewed must not look new.
+				if preview.OldText != nil || preview.NewText != nil {
+					t.Fatalf("unexpected pre/post images for an unpreviewable overwrite: old=%v new=%v", preview.OldText, preview.NewText)
+				}
+				return
+			default:
+				if preview.OldText != nil {
+					t.Fatalf("a new file must not carry oldText, got %q", *preview.OldText)
+				}
+			}
+			if test.wantNewNil {
+				if preview.NewText != nil {
+					t.Fatalf("oversized newText must be omitted, got %d bytes", len(*preview.NewText))
+				}
+				return
+			}
+			if preview.NewText == nil || *preview.NewText != test.content {
+				t.Fatalf("newText = %v, want %q", preview.NewText, test.content)
+			}
+		})
+	}
+}
+
+func ptr(value string) *string { return &value }

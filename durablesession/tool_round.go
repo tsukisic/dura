@@ -137,9 +137,6 @@ func (s *Session) finishToolTasks(ctx context.Context, task *durable.TaskContext
 			}
 			contextEntry = &ctxEntry
 		}
-		if err := s.clearToolRoundProgress(tx, turn.Request.ID); err != nil {
-			return err
-		}
 		return tx.Checkpoint(phaseAdvance, turn)
 	})
 	if err == nil {
@@ -209,13 +206,12 @@ func (s *Session) appendHandoff(tx *durable.Tx, state *persistedState, text stri
 	return entry, s.appendEntryTx(tx, state, &entry)
 }
 
-func (s *Session) publishHandoff(entry transcript.Entry) {
+func (s *Session) cacheHandoff(entry transcript.Entry) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.entries = append(s.entries, entry)
 	s.messages = nil
 	for _, item := range entry.Context.Messages {
 		s.messages = append(s.messages, item.Message)
 	}
-	s.mu.Unlock()
-	s.emit(agent.Event{Type: agent.EventBranchChanged, EntryID: entry.ID})
 }

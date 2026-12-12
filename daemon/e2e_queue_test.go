@@ -31,7 +31,6 @@ func TestE2E4_QueueCrashPointsAndNeedsAttentionRecovery(t *testing.T) {
 		homeDir := filepath.Join(root, "home")
 		t.Setenv("HOME", homeDir)
 		dataDir := filepath.Join(root, "data")
-		memDir := filepath.Join(root, "mem")
 		workDir := filepath.Join(root, "work")
 		if err := os.MkdirAll(workDir, 0o700); err != nil {
 			t.Fatal(err)
@@ -42,16 +41,14 @@ func TestE2E4_QueueCrashPointsAndNeedsAttentionRecovery(t *testing.T) {
 		})
 		hitCP1 := make(chan daemon.QueueEvent, 1)
 		baseCfg := daemon.Config{
-			DataDir:            dataDir,
-			MemoryDir:          memDir,
-			HomeDir:            filepath.Join(root, "home"),
-			DefaultCWD:         workDir,
-			API:                "openai-completions",
-			BaseURL:            srv.URL + "/v1",
-			APIKey:             "k",
-			Model:              "fake-model",
-			DisableMemoryLoops: true,
-			TickInterval:       25 * time.Millisecond,
+			DataDir:      dataDir,
+			HomeDir:      filepath.Join(root, "home"),
+			DefaultCWD:   workDir,
+			API:          "openai-completions",
+			BaseURL:      srv.URL + "/v1",
+			APIKey:       "k",
+			Model:        "fake-model",
+			TickInterval: 25 * time.Millisecond,
 		}
 		cfg1 := baseCfg
 		cfg1.TestHooks.AfterQueueClaimBeforeDBCreate = func(ev daemon.QueueEvent) error {
@@ -102,7 +99,6 @@ func TestE2E4_QueueCrashPointsAndNeedsAttentionRecovery(t *testing.T) {
 		homeDir := filepath.Join(root, "home")
 		t.Setenv("HOME", homeDir)
 		dataDir := filepath.Join(root, "data")
-		memDir := filepath.Join(root, "mem")
 		workDir := filepath.Join(root, "work")
 		if err := os.MkdirAll(workDir, 0o700); err != nil {
 			t.Fatal(err)
@@ -113,16 +109,14 @@ func TestE2E4_QueueCrashPointsAndNeedsAttentionRecovery(t *testing.T) {
 		})
 		hitCP2 := make(chan daemon.QueueEvent, 1)
 		baseCfg := daemon.Config{
-			DataDir:            dataDir,
-			MemoryDir:          memDir,
-			HomeDir:            filepath.Join(root, "home"),
-			DefaultCWD:         workDir,
-			API:                "openai-completions",
-			BaseURL:            srv.URL + "/v1",
-			APIKey:             "k",
-			Model:              "fake-model",
-			DisableMemoryLoops: true,
-			TickInterval:       25 * time.Millisecond,
+			DataDir:      dataDir,
+			HomeDir:      filepath.Join(root, "home"),
+			DefaultCWD:   workDir,
+			API:          "openai-completions",
+			BaseURL:      srv.URL + "/v1",
+			APIKey:       "k",
+			Model:        "fake-model",
+			TickInterval: 25 * time.Millisecond,
 		}
 		cfg1 := baseCfg
 		cfg1.TestHooks.AfterPromptSubmitBeforeQueueUpdate = func(ev daemon.QueueEvent) error {
@@ -168,7 +162,6 @@ func TestE2E4_QueueCrashPointsAndNeedsAttentionRecovery(t *testing.T) {
 		homeDir := filepath.Join(root, "home")
 		t.Setenv("HOME", homeDir)
 		dataDir := filepath.Join(root, "data")
-		memDir := filepath.Join(root, "mem")
 		workDir := filepath.Join(root, "work")
 		if err := os.MkdirAll(workDir, 0o700); err != nil {
 			t.Fatal(err)
@@ -182,16 +175,14 @@ func TestE2E4_QueueCrashPointsAndNeedsAttentionRecovery(t *testing.T) {
 			return http.StatusUnauthorized, "invalid key"
 		})
 		d, err := daemon.Start(ctx, daemon.Config{
-			DataDir:            dataDir,
-			MemoryDir:          memDir,
-			HomeDir:            filepath.Join(root, "home"),
-			DefaultCWD:         workDir,
-			API:                "openai-completions",
-			BaseURL:            srv.URL + "/v1",
-			APIKey:             "bad",
-			Model:              "fake-model",
-			DisableMemoryLoops: true,
-			TickInterval:       25 * time.Millisecond,
+			DataDir:      dataDir,
+			HomeDir:      filepath.Join(root, "home"),
+			DefaultCWD:   workDir,
+			API:          "openai-completions",
+			BaseURL:      srv.URL + "/v1",
+			APIKey:       "bad",
+			Model:        "fake-model",
+			TickInterval: 25 * time.Millisecond,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -274,7 +265,6 @@ func TestE2E4_SameCWDSerializedAndDefaultSandboxMode(t *testing.T) {
 	root := shortTempDir(t)
 	t.Setenv("HOME", filepath.Join(root, "home"))
 	dataDir := filepath.Join(root, "data")
-	memDir := filepath.Join(root, "mem")
 	workDir := filepath.Join(root, "work")
 	if err := os.MkdirAll(workDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -304,14 +294,12 @@ func TestE2E4_SameCWDSerializedAndDefaultSandboxMode(t *testing.T) {
 		AutoRetry: false,
 	})
 	d, err := daemon.Start(ctx, daemon.Config{
-		DataDir:            dataDir,
-		MemoryDir:          memDir,
-		HomeDir:            filepath.Join(root, "home"),
-		DefaultCWD:         workDir,
-		Model:              "test-model",
-		SessionFactory:     factory,
-		DisableMemoryLoops: true,
-		TickInterval:       20 * time.Millisecond,
+		DataDir:        dataDir,
+		HomeDir:        filepath.Join(root, "home"),
+		DefaultCWD:     workDir,
+		Model:          "test-model",
+		SessionFactory: factory,
+		TickInterval:   20 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -386,7 +374,7 @@ INSERT INTO outbox_notifications (
 		t.Fatal(err)
 	}
 
-	store, err := daemon.OpenStore(dbPath)
+	store, err := daemon.OpenStore(ctx, dbPath)
 	if err != nil {
 		t.Fatalf("OpenStore on legacy daemon.db failed: %v", err)
 	}
@@ -419,7 +407,7 @@ func TestApproveRetryBudgetAndSameCWDQueueSerialization(t *testing.T) {
 	ctx := t.Context()
 	t.Setenv("HOME", t.TempDir())
 	dbPath := filepath.Join(t.TempDir(), daemon.DaemonDBFilename)
-	store, err := daemon.OpenStore(dbPath)
+	store, err := daemon.OpenStore(ctx, dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}

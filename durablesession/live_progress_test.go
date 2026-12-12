@@ -6,13 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -34,6 +34,7 @@ func progressText(text string) agent.Block { return agent.Block{Type: "text", Te
 func TestPublicProgressWatchAndAtomicCleanup(t *testing.T) {
 	for _, resumable := range []bool{false, true} {
 		t.Run(fmt.Sprintf("resumable=%t", resumable), func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 			assistantRelease := make(chan struct{})
@@ -201,8 +202,9 @@ func TestLiveProgressProcessRecovery(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping slow subprocess/e2e test in -short mode")
 	}
-	for _, mode := range []string{"assistant", "tool"} {
+	for _, mode := range []string{"assistant", "tool", "retry"} {
 		t.Run(mode, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
 			file := filepath.Join(t.TempDir(), "progress.sqlite")
@@ -214,7 +216,7 @@ func TestLiveProgressProcessRecovery(t *testing.T) {
 				t.Fatalf("crash subprocess: %v\n%s", err, output)
 			}
 
-			cfg := sdk.Config{Model: "progress", Provider: progressProvider(func(_ context.Context, req agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
+			cfg := sdk.Config{Model: "progress", Controls: sdk.NewControls(true), Provider: progressProvider(func(_ context.Context, req agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
 				if slices.ContainsFunc(req.Messages, func(m agent.Message) bool {
 					return slices.ContainsFunc(m.Content, func(b agent.Block) bool { return strings.Contains(b.Text, "stored progress") })
 				}) {
@@ -235,24 +237,40 @@ func TestLiveProgressProcessRecovery(t *testing.T) {
 			if err != nil || first.Deferred {
 				t.Fatalf("reopened progress %+v, %v", first, err)
 			}
-			if mode == "assistant" {
-				if first.Assistant == nil || !first.Assistant.Interrupted || first.Assistant.Message.Content[0].Text != "stored progress" {
-					t.Fatalf("reopened assistant %+v", first.Assistant)
+			if first.Assistant != nil {
+				t.Fatalf("reopened assistant partial %+v", first.Assistant)
+			}
+			messages := s.Messages()
+			switch mode {
+			case "tool":
+				if len(messages) != 2 || messages[1].Role != "assistant" || messages[1].Content[0].ID != "call" {
+					t.Fatalf("committed assistant tool call lost: %+v", messages)
 				}
-				if got := s.Messages(); len(got) != 1 || got[0].Role != "user" {
-					t.Fatalf("transcript after assistant crash %+v", got)
+				if len(first.Tools) != 1 || first.Tools[0].Status != durablesession.ToolInterrupted || first.Tools[0].Output != "" {
+					t.Fatalf("reopened tools %+v", first.Tools)
 				}
-			} else if len(first.Tools) != 1 || first.Tools[0].Status != durablesession.ToolInterrupted || first.Tools[0].Output != "stored progress" {
-				t.Fatalf("reopened tools %+v", first.Tools)
+				snap, err := durablesession.InspectSnapshot(ctx, file)
+				if err != nil || snap.ToolCalls != 1 || !slices.Equal(snap.ActiveTools, []string{"progress-tool"}) ||
+					snap.Progress.Assistant != nil || len(snap.Progress.Tools) != 0 {
+					t.Fatalf("offline tool round: %+v, %v", snap, err)
+				}
+			case "assistant", "retry":
+				if len(messages) != 1 || messages[0].Role != "user" {
+					t.Fatalf("transcript after crash %+v", messages)
+				}
+				if mode == "retry" && (first.Retry == nil || first.Retry.Attempt != 1 || first.Retry.RetryAt.IsZero() ||
+					first.Retry.RequestID == "" || first.Revision == 0 || first.Commit == 0) {
+					t.Fatalf("persisted retry %+v", first)
+				}
 			}
 			if err := s.Resume(ctx); err != nil {
 				t.Fatal(err)
 			}
 			final, err := s.Progress(ctx)
-			if err != nil || final.Assistant != nil || len(final.Tools) != 0 {
+			if err != nil || final.Assistant != nil || len(final.Tools) != 0 || final.Retry != nil {
 				t.Fatalf("progress after resume %+v, %v", final, err)
 			}
-			messages := s.Messages()
+			messages = s.Messages()
 			if last := messages[len(messages)-1]; last.Role != "assistant" || last.Content[0].Text != "recovered answer" {
 				t.Fatalf("resumed answer %+v", last)
 			}
@@ -265,63 +283,62 @@ func TestLiveProgressCrashProcess(t *testing.T) {
 	if file == "" {
 		t.Skip("crash subprocess helper")
 	}
+	t.Setenv("HOME", t.TempDir())
 	mode := os.Getenv("DURA_LIVE_PROGRESS_CRASH")
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	var s *durablesession.Session
-	crashAfterPartial := func(isStored func(durablesession.Progress) bool, emit func(string) error) error {
-		if err := emit("stored progress"); err != nil {
-			return err
-		}
-		tick := time.NewTicker(10 * time.Millisecond)
-		defer tick.Stop()
-		for {
-			progress, err := s.Progress(ctx)
-			if err != nil {
-				return err
-			}
-			if !progress.Deferred && isStored(progress) {
-				break
-			}
-			select {
-			case <-tick.C:
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		}
-		if err := emit(" volatile suffix"); err != nil {
-			return err
-		}
+	crashAfterPartial := func(visible func(durablesession.Progress) bool) error {
 		progress, err := s.Progress(ctx)
-		if err != nil || !progress.Deferred {
-			return fmt.Errorf("volatile suffix should be visible ahead of storage: %+v, %w", progress, err)
+		if err != nil || !progress.Deferred || !visible(progress) {
+			return fmt.Errorf("partial should be visible in memory: %+v, %w", progress, err)
 		}
 		os.Exit(liveProgressCrashExit)
 		return nil
 	}
-	cfg := sdk.Config{Model: "progress", Provider: progressProvider(func(_ context.Context, _ agent.Request, emit func(agent.Block) error) (agent.Reply, error) {
-		if mode == "tool" {
-			reply, _ := toolReply("call", "progress-tool", "{}")
-			return reply, nil
-		}
-		return agent.Reply{}, crashAfterPartial(func(p durablesession.Progress) bool {
-			return p.Assistant != nil && len(p.Assistant.Message.Content) > 0 && p.Assistant.Message.Content[0].Text == "stored progress"
-		}, func(text string) error { return emit(progressText(text)) })
-	}), Tools: []agent.Tool{toolForProgressTest(func(_ context.Context, progress func(string)) ([]agent.Block, error) {
-		return nil, crashAfterPartial(func(p durablesession.Progress) bool {
-			return len(p.Tools) == 1 && p.Tools[0].Output == "stored progress"
-		}, func(text string) error { progress(text); return nil })
-	})}}
+	cfg := sdk.Config{
+		Model: "progress", Controls: sdk.NewControls(true),
+		Provider: progressProvider(func(_ context.Context, _ agent.Request, emit func(agent.Block) error) (agent.Reply, error) {
+			switch mode {
+			case "tool":
+				reply, _ := toolReply("call", "progress-tool", "{}")
+				return reply, nil
+			case "retry":
+				return agent.Reply{}, io.ErrUnexpectedEOF
+			}
+			if err := emit(progressText("stored progress")); err != nil {
+				return agent.Reply{}, err
+			}
+			return agent.Reply{}, crashAfterPartial(func(p durablesession.Progress) bool {
+				return p.Assistant != nil && p.Assistant.Message.Content[0].Text == "stored progress"
+			})
+		}),
+		Tools: []agent.Tool{toolForProgressTest(func(_ context.Context, emit func(string)) ([]agent.Block, error) {
+			emit("stored progress")
+			return nil, crashAfterPartial(func(p durablesession.Progress) bool {
+				return len(p.Tools) == 1 && p.Tools[0].Output == "stored progress"
+			})
+		})},
+	}
 	var err error
 	s, err = durablesession.Open(ctx, file, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.Close()
+	if mode == "retry" {
+		detach := s.Subscribe(func(event agent.Event) {
+			if event.Type == agent.EventAutoRetryStart {
+				os.Exit(liveProgressCrashExit)
+			}
+		})
+		defer detach()
+	}
 	t.Fatalf("generation returned before process interruption: %v", s.Prompt(ctx, "question"))
 }
 
 func TestAbortedAssistantClearsProgress(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	provider := progressProvider(func(ctx context.Context, _ agent.Request, emit func(agent.Block) error) (agent.Reply, error) {
@@ -335,7 +352,11 @@ func TestAbortedAssistantClearsProgress(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = s.Close() }()
+	defer func() {
+		if err := s.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
 	done := make(chan error, 1)
 	go func() { done <- s.Prompt(ctx, "question") }()
 	awaitSessionProgress(t, ctx, s, func(p durablesession.Progress) bool {
@@ -409,158 +430,104 @@ func TestConversationStateDocumentSnapshotRetention50Turns(t *testing.T) {
 	}
 }
 
-func TestLiveProgressZeroSQLiteWritesDuringStreamingAndTimerFlush(t *testing.T) {
+func TestLiveProgressZeroSQLiteWritesDuringStreamingAndClose(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	dbPath := filepath.Join(t.TempDir(), "streaming-zero-tx.sqlite")
 
-	streamReady := make(chan struct{})
-	releaseStream := make(chan struct{})
+	streamReady, emitMore, streamed := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	provider := progressProvider(func(ctx context.Context, _ agent.Request, emit func(agent.Block) error) (agent.Reply, error) {
+		if err := emit(progressText("first ")); err != nil {
+			return agent.Reply{}, err
+		}
+		close(streamReady)
+		select {
+		case <-emitMore:
+		case <-ctx.Done():
+			return agent.Reply{}, ctx.Err()
+		}
 		for i := range 50 {
 			if err := emit(progressText(fmt.Sprintf("tok-%d ", i))); err != nil {
 				return agent.Reply{}, err
 			}
 		}
-		close(streamReady)
-		select {
-		case <-releaseStream:
-		case <-ctx.Done():
-			return agent.Reply{}, ctx.Err()
-		}
-		reply, _ := textReply("done")
-		return reply, nil
+		close(streamed)
+		<-ctx.Done()
+		return agent.Reply{}, ctx.Err()
 	})
-
-	// Long flush interval ensures timer does not fire while streaming.
 	s, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
 		Provider: provider, Model: "fixture",
-	}, durablesession.Options{ProgressFlushInterval: 30 * time.Second})
+	}, durablesession.Options{ProgressFlushInterval: time.Nanosecond})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = s.Close() }()
-
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	dsn := url.URL{Scheme: "file", Path: filepath.ToSlash(dbPath), RawQuery: "mode=ro"}
 	db, err := sql.Open("sqlite", dsn.String())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = db.Close() }()
-
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	commitSeq := func() int64 {
+		t.Helper()
+		var seq int64
+		if err := db.QueryRowContext(ctx, "SELECT COALESCE(MAX(seq), 0) FROM commits").Scan(&seq); err != nil {
+			t.Fatal(err)
+		}
+		return seq
+	}
 	done := make(chan error, 1)
 	go func() { done <- s.Prompt(ctx, "stream please") }()
-	<-streamReady
+	awaitBatch(t, ctx, streamReady)
+	before := commitSeq()
+	close(emitMore)
+	awaitBatch(t, ctx, streamed)
 
-	// Check in-memory live progress has all 50 tokens with Deferred=true.
 	prog, err := s.Progress(ctx)
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || prog.Assistant == nil || !prog.Deferred || !strings.Contains(prog.Assistant.Message.Content[0].Text, "tok-49") {
+		t.Fatalf("expected in-memory progress with tok-49, got %+v, %v", prog, err)
 	}
-	if prog.Assistant == nil || !prog.Deferred || !strings.Contains(prog.Assistant.Message.Content[0].Text, "tok-49") {
-		t.Fatalf("expected in-memory deferred progress with tok-49, got %+v", prog)
-	}
-
-	var seqBefore int64
-	if err := db.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM commits`).Scan(&seqBefore); err != nil {
-		t.Fatal(err)
-	}
-	// Verify SQLite live document does NOT contain streamed deltas yet (0 SQLite writes during streaming).
-	snapBefore, err := durablesession.InspectSnapshot(ctx, dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if snapBefore.Progress.Assistant != nil && len(snapBefore.Progress.Assistant.Message.Content) > 0 {
-		t.Fatalf("expected 0 streamed deltas persisted before flush timer, got %+v", snapBefore.Progress.Assistant)
-	}
-
-	close(releaseStream)
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
-	var seqAfter int64
-	if err := db.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM commits`).Scan(&seqAfter); err != nil {
-		t.Fatal(err)
-	}
-	if seqAfter <= seqBefore {
-		t.Fatalf("expected authoritative completion commit after streaming: before=%d after=%d", seqBefore, seqAfter)
-	}
-}
-
-func TestLiveProgressEpochGuardBlocksStaleFlushOverwrite(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	dbPath := filepath.Join(t.TempDir(), "epoch-guard.sqlite")
-
-	flushEntered := make(chan struct{})
-	releaseFlush := make(chan struct{})
-	var hookOnce sync.Once
-
-	streamDone := make(chan struct{})
-	provider := progressProvider(func(_ context.Context, _ agent.Request, emit func(agent.Block) error) (agent.Reply, error) {
-		if err := emit(progressText("stale-partial-text")); err != nil {
-			return agent.Reply{}, err
+	// Compare persisted document metadata around shutdown. Closing can commit
+	// the InFlight checkpoint change while leaving the progress document alone.
+	assertOffline := func() durablesession.Progress {
+		t.Helper()
+		snap, err := durablesession.InspectSnapshot(ctx, dbPath)
+		if err != nil || snap.Progress.Assistant != nil || len(snap.Progress.Tools) != 0 || snap.Progress.Deferred {
+			t.Fatalf("offline progress: %+v, %v", snap.Progress, err)
 		}
-		// Wait until background flush goroutine has captured (epoch, "stale-partial-text")
-		// and paused right before entering SQLite transaction.
-		select {
-		case <-flushEntered:
-		case <-ctx.Done():
-			return agent.Reply{}, ctx.Err()
+		var rows int
+		if err := db.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM documents d
+			JOIN document_records r ON r.id = d.document_id
+			WHERE r.key = 'dura.conversation.live'
+		`).Scan(&rows); err != nil {
+			t.Fatal(err)
 		}
-		reply, _ := textReply("final-answer")
-		return reply, nil
-	})
-
-	s, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
-		Provider: provider, Model: "fixture",
-	}, durablesession.Options{
-		ProgressFlushInterval: 15 * time.Millisecond,
-		TestHook: func(event string) error {
-			if event == "live_progress_before_flush_tx" {
-				hookOnce.Do(func() {
-					close(flushEntered)
-					<-releaseFlush
-				})
-			}
-			return nil
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	go func() {
-		defer close(streamDone)
-		if err := s.Prompt(ctx, "hello"); err != nil {
-			t.Errorf("Prompt: %v", err)
+		if rows != 0 {
+			t.Fatalf("stream without recovery facts wrote %d progress document rows", rows)
 		}
-	}()
-
-	// Wait for the prompt to finish completely (authoritative clearProgress has bumped epoch & cleared SQLite).
-	select {
-	case <-streamDone:
-	case <-ctx.Done():
-		close(releaseFlush)
-		t.Fatal(ctx.Err())
+		return snap.Progress
 	}
-
-	// Now allow the stale background flush goroutine to run its SQLite transaction!
-	close(releaseFlush)
-
-	// Close drains the in-flight flush goroutine cleanly before closing SQLite.
+	persisted := assertOffline()
+	if after := commitSeq(); before != after {
+		t.Fatalf("streaming changed SQLite commit sequence from %d to %d", before, after)
+	}
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-
-	// Independent read-only snapshot MUST show cleared progress, NOT "stale-partial-text".
-	snap, err := durablesession.InspectSnapshot(ctx, dbPath)
-	if err != nil {
-		t.Fatal(err)
+	if err := awaitBatch(t, ctx, done); !errors.Is(err, context.Canceled) {
+		t.Fatalf("prompt after close: %v", err)
 	}
-	if snap.Progress.Assistant != nil || len(snap.Progress.Tools) != 0 {
-		t.Fatalf("stale flush overwrote cleared live progress in SQLite: %+v", snap.Progress)
+	if saved := assertOffline(); saved.Revision != persisted.Revision || saved.Commit != persisted.Commit {
+		t.Fatalf("close wrote a progress document: before=%+v after=%+v", persisted, saved)
 	}
 }

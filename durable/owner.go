@@ -55,7 +55,7 @@ type RawInspection struct {
 	Documents     map[string]Document
 	Conversations []Conversation
 	Entries       []EntryRecord
-	Submissions   []TurnSubmission
+	Submissions   []TurnSubmission // All items, including non-primary submissions.
 	// Parked reports whether every live task is parked with no runnable work,
 	// and ParkUntil is the earliest deadline among them (zero when none).
 	Parked          bool
@@ -120,36 +120,50 @@ func AcquireOwnership(path string) (*OwnerHandle, error) {
 	// Keep scheduler ownership exclusive without blocking read-only WAL
 	// snapshots. Use a separate lock file because macOS SQLite byte-range
 	// locks conflict with a whole-file lock on the database itself.
-	owner, err := os.OpenFile(absolute+".dura-owner.lock", os.O_RDWR|os.O_CREATE, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	for {
-		err = syscall.Flock(int(owner.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-		if err == nil {
-			break
+	// Retry briefly when a departing holder unlinks or replaces the lock file
+	// between OpenFile and os.Stat, while staying strictly non-blocking when
+	// another holder currently holds flock.
+	const maxUnlinkRetries = 8
+	lockPath := absolute + ".dura-owner.lock"
+	for attempt := 0; attempt < maxUnlinkRetries; attempt++ {
+		owner, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE, 0o600)
+		if err != nil {
+			return nil, err
 		}
-		if errors.Is(err, syscall.EINTR) {
+		for {
+			err = syscall.Flock(int(owner.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+			if err == nil {
+				break
+			}
+			if errors.Is(err, syscall.EINTR) {
+				continue
+			}
+			if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+				return nil, errors.Join(fmt.Errorf("lock durable database %s: %w: %w", path, ErrOwnerLocked, err), owner.Close())
+			}
+			return nil, errors.Join(fmt.Errorf("lock durable database %s: %w", path, err), owner.Close())
+		}
+		opened, statErr := owner.Stat()
+		current, pathErr := os.Stat(owner.Name())
+		if statErr != nil {
+			return nil, errors.Join(statErr, owner.Close())
+		}
+		if errors.Is(pathErr, os.ErrNotExist) || (pathErr == nil && !os.SameFile(opened, current)) {
+			if closeErr := owner.Close(); closeErr != nil {
+				return nil, closeErr
+			}
 			continue
 		}
-		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
-			return nil, errors.Join(fmt.Errorf("lock durable database %s: %w: %w", path, ErrOwnerLocked, err), owner.Close())
+		if pathErr != nil {
+			return nil, errors.Join(pathErr, owner.Close())
 		}
-		return nil, errors.Join(fmt.Errorf("lock durable database %s: %w", path, err), owner.Close())
+		return &OwnerHandle{
+			path:     path,
+			absolute: absolute,
+			lockFile: owner,
+		}, nil
 	}
-	opened, statErr := owner.Stat()
-	current, pathErr := os.Stat(owner.Name())
-	if err := errors.Join(statErr, pathErr); err != nil {
-		return nil, errors.Join(err, owner.Close())
-	}
-	if !os.SameFile(opened, current) {
-		return nil, errors.Join(fmt.Errorf("durable database owner changed while opening %s: %w", path, ErrOwnerLocked), owner.Close())
-	}
-	return &OwnerHandle{
-		path:     path,
-		absolute: absolute,
-		lockFile: owner,
-	}, nil
+	return nil, fmt.Errorf("durable database owner changed while opening %s: %w", path, ErrOwnerLocked)
 }
 
 // Path returns the originally requested database path.

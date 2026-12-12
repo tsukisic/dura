@@ -365,3 +365,129 @@ func TestTxAfterCommitRunsBeforeConflictingSplitTx(t *testing.T) {
 		t.Fatalf("conflicting split tx saw epoch = %d before reading live doc, want 1", seenEpoch)
 	}
 }
+
+func TestTerminalCallbackUsesLiveTransactionAndRollsBackItsJob(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	r, err := Open(filepath.Join(t.TempDir(), "terminal.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := r.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+
+	rejected := errors.New("terminal callback denied")
+	callbackDoc := DocumentDefinition{Key: "terminal-callback", Version: 1}
+	phaseDoc := DocumentDefinition{Key: "terminal-phase", Version: 1}
+	nextDoc := DocumentDefinition{Key: "next-job", Version: 1}
+	var escaped *Tx
+	var reject bool
+	calls, published := 0, 0
+	def := TaskDefinition{
+		Kind: "terminal", Version: 1, InitialPhase: "run",
+		Phases: map[string]PhaseFunc{"run": func(context.Context, *TaskContext) error { return nil }},
+		OnTerminal: func(tx *Tx, task Task) error {
+			escaped = tx
+			calls++
+			if task.Status != Completed {
+				return fmt.Errorf("callback got task in %s", task.Status)
+			}
+			if err := tx.PutDocument(callbackDoc, task.ID); err != nil {
+				return err
+			}
+			tx.AfterCommit(func() { published++ })
+			if reject {
+				return rejected
+			}
+			return nil
+		},
+	}
+	if err := r.Register(def); err != nil {
+		t.Fatal(err)
+	}
+	id, err := r.Submit(ctx, Submission{Kind: def.Kind, Version: def.Version})
+	if err != nil {
+		t.Fatal(err)
+	}
+	phase, _, _, _, err := r.reserve(ctx, 0, scheduleAll, nil, nil)
+	if err != nil || phase == nil {
+		t.Fatalf("reserve: %v, %v", phase, err)
+	}
+
+	phase.ctx = ctx
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	priorDone := make(chan error, 1)
+	go func() {
+		priorDone <- r.Transaction(ctx, func(*Tx) error {
+			close(started)
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+	}()
+	<-started
+	reject = true
+	finish := func(tx *Tx) error {
+		if err := tx.PutDocument(phaseDoc, id); err != nil {
+			return err
+		}
+		return tx.Complete("done")
+	}
+	badDone := make(chan error, 1)
+	go func() { badDone <- phase.Commit(ctx, finish) }()
+	waitCommitRequests(t, ctx, r, 1)
+	nextDone := make(chan error, 1)
+	go func() {
+		nextDone <- r.Transaction(ctx, func(tx *Tx) error {
+			return tx.PutDocument(nextDoc, "kept")
+		})
+	}()
+	waitCommitRequests(t, ctx, r, 2)
+	close(release)
+	if err := <-badDone; !errors.Is(err, rejected) {
+		t.Fatalf("reject terminal callback: %v", err)
+	}
+	if err := errors.Join(<-priorDone, <-nextDone); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 || published != 0 {
+		t.Fatalf("rolled back callback calls=%d, published=%d", calls, published)
+	}
+	for _, doc := range []DocumentDefinition{phaseDoc, callbackDoc} {
+		if _, err := r.Snapshot(ctx, doc); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("rolled back document %q: %v", doc.Key, err)
+		}
+	}
+	if doc, err := r.Snapshot(ctx, nextDoc); err != nil || string(doc.Value) != `"kept"` {
+		t.Fatalf("following job = %s, %v", doc.Value, err)
+	}
+	if task, err := r.GetTask(ctx, id); err != nil || task.Status != Running {
+		t.Fatalf("rolled back task = %+v, %v", task, err)
+	}
+	if _, err := escaped.GetTask(id); !errors.Is(err, ErrTransactionEnded) {
+		t.Fatalf("escaped rolled back transaction: %v", err)
+	}
+
+	reject = false
+	if err := phase.Commit(ctx, finish); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 || published != 1 {
+		t.Fatalf("terminal callback calls=%d, published=%d", calls, published)
+	}
+	if task, err := r.GetTask(ctx, id); err != nil || task.Status != Completed {
+		t.Fatalf("committed task = %+v, %v", task, err)
+	}
+	if _, err := escaped.GetTask(id); !errors.Is(err, ErrTransactionEnded) {
+		t.Fatalf("escaped committed transaction: %v", err)
+	}
+}

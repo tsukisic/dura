@@ -16,6 +16,7 @@ import (
 
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/daemon"
+	"github.com/tsukisic/dura/internal/memoryhost"
 )
 
 func shortCLITempDir(t *testing.T) string {
@@ -50,9 +51,9 @@ func TestE2E5_DuraACPProxyFallbackErrorSemanticsAndDuradCLI(t *testing.T) {
 
 	// 1. Live durad: dura-acp proxies stdio <-> acp.sock AND `durad status --json` + `durad logs` work!
 	t.Run("live_proxy_and_durad_cli_status_logs", func(t *testing.T) {
+		t.Setenv("HOME", t.TempDir())
 		root := shortCLITempDir(t)
 		dataDir := filepath.Join(root, "data")
-		memDir := filepath.Join(root, "mem")
 		workDir := filepath.Join(root, "work")
 		if err := os.MkdirAll(workDir, 0o700); err != nil {
 			t.Fatal(err)
@@ -60,7 +61,7 @@ func TestE2E5_DuraACPProxyFallbackErrorSemanticsAndDuradCLI(t *testing.T) {
 
 		d, err := daemon.Start(ctx, daemon.Config{
 			DataDir:            dataDir,
-			MemoryDir:          memDir,
+			OpenMemoryHost:     memoryhost.Opener(memoryhost.Options{MemoryDir: filepath.Join(root, "mem")}),
 			HomeDir:            filepath.Join(root, "home"),
 			DefaultCWD:         workDir,
 			Model:              "test-model",
@@ -123,6 +124,13 @@ func TestE2E5_DuraACPProxyFallbackErrorSemanticsAndDuradCLI(t *testing.T) {
 		}
 		if !st.WriterLockHeld || st.DataDir != dataDir {
 			t.Fatalf("unexpected durad status JSON: %+v", st)
+		}
+
+		var memStatus struct {
+			ActiveRevisions *int `json:"activeRevisions"`
+		}
+		if err := json.Unmarshal(st.Memory, &memStatus); err != nil || memStatus.ActiveRevisions == nil || *memStatus.ActiveRevisions != 0 {
+			t.Fatalf("unexpected durad memory status JSON: %s, %v", st.Memory, err)
 		}
 
 		// Verify `durad logs --tail 10 --component daemon` via RunExecutable("durad", ...)

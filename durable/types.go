@@ -141,10 +141,14 @@ type TaskDefinition struct {
 	// It may run again after interruption and must commit a terminal outcome.
 	// With a nil handler, cancellation records Canceled without cleanup.
 	Abort PhaseFunc
-	// OnFault runs inside the transaction that settles a task as Faulted
-	// (restart limit or an unhandled phase error). It can record application
-	// state in the same commit; returning an error rolls the settlement back.
+	// OnFault runs when the scheduler records a fault (restart limit or an
+	// unhandled phase error), possibly before owned children settle. Returning
+	// an error rolls back that transaction.
 	OnFault func(tx *Tx, task Task, reason string) error
+	// OnTerminal runs after a terminal receipt is staged and owned children have
+	// settled. Returning an error rolls back the transaction. The hook must not
+	// advance the task or open another transaction.
+	OnTerminal func(tx *Tx, task Task) error
 }
 
 // PhaseFunc runs outside the SQLite transaction. It must synchronously commit

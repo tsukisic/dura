@@ -2,12 +2,12 @@ package durablesession
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/tsukisic/dura/agent"
@@ -31,30 +31,43 @@ func hashTurnMessage(msg agent.Message) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
-func turnStatusFromTask(task durable.Task) string {
-	switch task.Status {
-	case durable.Completed:
-		return "completed"
-	case durable.Canceled:
-		return "canceled"
-	case durable.Failed, durable.Faulted, durable.Orphaned:
-		return "failed"
-	default:
-		return "running"
-	}
-}
-
 // turnRecordOf projects a durable submission plus its answer entry into the
 // stable TurnRecord shape external callers already depend on.
-func turnRecordOf(sub durable.TurnSubmission, entriesByID map[string]transcript.Entry) TurnRecord {
+func turnRecordOf(sub durable.TurnSubmission, summary string) TurnRecord {
 	return TurnRecord{
 		GenerationID: sub.GenerationID,
 		UserEntryID:  sub.UserEntryID,
 		InputHash:    sub.InputHash,
 		Status:       string(sub.Status),
-		Summary:      submissionSummary(entriesByID, sub),
+		Summary:      summary,
 		Error:        sub.Error,
 	}
+}
+
+// ReadTurn reads one keyed turn and the conversation's active generation
+// from the same committed snapshot.
+func ReadTurn(ctx context.Context, path, convID, key string) (rec TurnRecord, active durable.TaskID, found bool, err error) {
+	err = durable.ReadSubmissionSnapshot(ctx, path, convID, key, func(view durable.SubmissionSnapshot) error {
+		state, err := transcriptState(view.Document)
+		if err != nil {
+			return err
+		}
+		active, found = state.Active, view.Found
+		if !found {
+			return nil
+		}
+		var summary string
+		if view.Answer.ID != "" {
+			entry, err := decodeEntry(view.Answer)
+			if err != nil {
+				return err
+			}
+			summary = assistantText(entry)
+		}
+		rec = turnRecordOf(view.Submission, summary)
+		return nil
+	})
+	return rec, active, found, err
 }
 
 func turnOutcomeWithSummary(sub durable.TurnSubmission, summary string) TurnOutcome {
@@ -65,23 +78,6 @@ func turnOutcomeWithSummary(sub durable.TurnSubmission, summary string) TurnOutc
 		Summary:      summary,
 		Error:        sub.Error,
 	}
-}
-
-// hasTurnSubmission reports whether a turn key already has a durable row.
-func (s *Session) hasTurnSubmission(ctx context.Context, turnKey string) (bool, error) {
-	var found bool
-	err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
-		_, err := tx.SubmissionByKey(durable.RootConversationID, turnKey)
-		if errors.Is(err, durable.ErrNotFound) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		found = true
-		return nil
-	})
-	return found, err
 }
 
 // readTurnSubmission reads one submission and materializes its answer summary
@@ -144,31 +140,16 @@ func (s *Session) PromptMessageWithKey(ctx context.Context, turnKey string, msg 
 	if err != nil {
 		return err
 	}
-	switch outcome.Status {
-	case "completed":
-		return nil
-	case "canceled":
-		if driveErr != nil {
-			return driveErr
-		}
-		return context.Canceled
-	case "failed":
-		if driveErr != nil {
-			return driveErr
-		}
-		if outcome.Error != "" {
-			return errors.New(outcome.Error)
-		}
-		return fmt.Errorf("durable turn %q failed", turnKey)
-	default:
-		return driveErr
-	}
+	return turnOutcomeError("turn", turnKey, outcome, driveErr)
 }
 
 func (s *Session) promptKeyedMessage(ctx context.Context, turnKey string, message agent.Message, inputHash string) (outcome TurnOutcome, driveErr error, retErr error) {
 	turnKey = strings.TrimSpace(turnKey)
 	if turnKey == "" {
 		return TurnOutcome{}, nil, errors.New("durable session requires a non-empty turn key")
+	}
+	if strings.HasPrefix(turnKey, inboxKeyPrefix) {
+		return TurnOutcome{}, nil, fmt.Errorf("%w: turn key %q uses the reserved inbox prefix", durable.ErrConflict, turnKey)
 	}
 	if err := validatePrompt(message); err != nil {
 		return TurnOutcome{}, nil, err
@@ -184,42 +165,6 @@ func (s *Session) promptKeyedMessage(ctx context.Context, turnKey string, messag
 		retErr = s.endOperation(op, end, retErr)
 	}()
 
-	// If a previous parked generation was already canceled via parked Abort()
-	// and this turnKey is for a brand-new turn, settle the canceled generation
-	// first so the new PromptWithKey succeeds on the first call.
-	if pending != 0 {
-		preTask, taskErr := s.rt.GetTask(op.ctx, pending)
-		if taskErr != nil {
-			return TurnOutcome{}, nil, taskErr
-		}
-		if preTask.Kind == generationKind {
-			preState, stateErr := s.readTaskState(op.ctx)
-			if stateErr != nil {
-				return TurnOutcome{}, nil, stateErr
-			}
-			sameKey, keyErr := s.hasTurnSubmission(op.ctx, turnKey)
-			if keyErr != nil {
-				return TurnOutcome{}, nil, keyErr
-			}
-			if !sameKey && isSessionAbortCancel(preState, preTask) {
-				settledEnd := agent.Event{Type: agent.EventAgentEnd}
-				s.emit(agent.Event{Type: agent.EventAgentStart})
-				settleErr := s.drive(op, pending)
-				s.mu.Lock()
-				abortedDuringRun := op.aborted
-				s.mu.Unlock()
-				if settleErr != nil && (abortedDuringRun || op.life.Err() != nil || !isPlainCanceledErr(settleErr)) {
-					end = settledEnd
-					return TurnOutcome{}, settleErr, settleErr
-				}
-				if settleErr != nil {
-					settledEnd.Error = settleErr.Error()
-				}
-				s.emit(settledEnd)
-			}
-		}
-	}
-
 	if err := s.ensureSessionStartHook(op.ctx); err != nil {
 		return TurnOutcome{}, nil, err
 	}
@@ -230,8 +175,8 @@ func (s *Session) promptKeyedMessage(ctx context.Context, turnKey string, messag
 		existingOutcome *TurnOutcome
 		newEntries      []transcript.Entry
 		placements      []compactionPlacement
-		traceID         string
-		sessionID       string
+		admittedNew     bool
+		cancelPending   bool
 	)
 
 	// Build candidate request and pin WITHOUT installing s.pin yet so dedup
@@ -241,181 +186,92 @@ func (s *Session) promptKeyedMessage(ctx context.Context, turnKey string, messag
 	lastSelection := transcript.BranchModel(s.entries, s.head())
 	s.mu.Unlock()
 
-	incomplete := incompleteToolResults(s.Messages())
 	userEntry := transcript.MessageEntry(message)
-	userEntry.ID = turnKey + ":user"
-	userEntry.Time = s.rt.Now()
+	userEntry.ID, userEntry.Time = turnKey+":user", s.rt.Now()
 	if lastSelection != request.Model {
 		userEntry.Model = request.Model
 	}
 
-	txErr := s.rt.Transaction(op.ctx, func(tx *durable.Tx) error {
+	admit := func(tx *durable.Tx) error {
 		state, err := readState(tx)
 		if err != nil {
 			return err
 		}
-		sub, subErr := tx.SubmissionByKey(durable.RootConversationID, turnKey)
-		switch {
-		case subErr == nil:
+		if sub, subErr := tx.SubmissionByKey(durable.RootConversationID, turnKey); subErr == nil {
 			if sub.InputHash != inputHash {
 				return fmt.Errorf("%w: turn key %q input mismatch", durable.ErrConflict, turnKey)
 			}
-			if isTerminalTurnStatus(string(sub.Status)) {
-				summary, err := submissionSummaryTx(tx, sub)
-				if err != nil {
-					return err
-				}
-				out := turnOutcomeWithSummary(sub, summary)
-				existingOutcome = &out
-				return nil
-			}
-			task, err := tx.GetTask(sub.GenerationID)
+			outcome, err := replayTurnSubmissionTx(tx, state, sub)
 			if err != nil {
 				return err
 			}
-			if task.Status.Terminal() {
-				if err := settleTurnSubmission(tx, sub.GenerationID, turnStatusFromTask(task), task.Error); err != nil {
-					return err
-				}
-				settled, err := tx.SubmissionByKey(durable.RootConversationID, turnKey)
-				if err != nil {
-					return err
-				}
-				if state.Active == sub.GenerationID {
-					if task.Status == durable.Canceled || state.Aborted {
-						state.Steer = pruneAbortedQueue(state.Steer)
-						state.FollowUp = pruneAbortedQueue(state.FollowUp)
-					}
-					state = state.idle()
-				}
-				if err := tx.PutDocument(stateDocument, state); err != nil {
-					return err
-				}
-				summary, err := submissionSummaryTx(tx, settled)
-				if err != nil {
-					return err
-				}
-				out := turnOutcomeWithSummary(settled, summary)
-				existingOutcome = &out
+			if outcome != nil {
+				existingOutcome = outcome
 				return nil
 			}
-			if state.Active != 0 && state.Active != sub.GenerationID {
-				return sdk.ErrBusy
-			}
-			if state.Active == 0 {
-				state.Active = sub.GenerationID
-				if err := tx.PutDocument(stateDocument, state); err != nil {
-					return err
-				}
-			}
-			admittedID = sub.GenerationID
-			userEntryID = sub.UserEntryID
-			traceID = state.TraceID
+			admittedID, userEntryID = sub.GenerationID, sub.UserEntryID
+			s.cacheAdmittedTx(tx, state, nil, nil)
 			return nil
-		case !errors.Is(subErr, durable.ErrNotFound):
+		} else if !errors.Is(subErr, durable.ErrNotFound) {
 			return subErr
 		}
-
 		if state.Active != 0 {
+			if !cancelPending && state.Active == pending {
+				task, err := tx.GetTask(pending)
+				if err != nil {
+					return err
+				}
+				if task.Kind == generationKind && isSessionAbortCancel(state, task) {
+					cancelPending = true
+					return nil
+				}
+			}
 			return sdk.ErrBusy
 		}
-		placements, err = s.placeCompactionWrites(op.ctx, tx, &state, nil)
-		if err != nil {
-			return err
-		}
-		id, err := tx.Submit(durable.Submission{
-			Key:     turnKey,
-			Kind:    generationKind,
-			Version: schemaVersion,
-			Input:   generationStart{Request: request},
+		newEntries = append(incompleteToolResults(s.Messages()), userEntry)
+		admitted, placed, err := s.admitRootTurnTx(op.ctx, tx, &state, boundaryAdmitInput, admission{
+			submission: durable.TurnSubmission{ConversationID: durable.RootConversationID, TurnKey: turnKey, InputHash: inputHash},
+			start:      generationStart{Request: request}, entries: newEntries,
+			traceID: agent.IdentityFromContext(ctx).TraceID,
 		})
 		if err != nil {
 			return err
 		}
-		state.Active = id
-		if err := s.clearProgress(tx); err != nil {
-			return err
-		}
-		if reqTrace := agent.IdentityFromContext(ctx).TraceID; reqTrace != "" {
-			state.TraceID = reqTrace
-		} else if state.TraceID == "" {
-			state.TraceID = rand.Text()
-		}
-		if state.SessionID == "" {
-			state.SessionID = rand.Text()
-		}
-		traceID = state.TraceID
-		sessionID = state.SessionID
-
-		toAppend := make([]transcript.Entry, 0, len(incomplete)+1)
-		toAppend = append(toAppend, incomplete...)
-		entry := userEntry
-		entry.ParentID = state.head()
-		toAppend = append(toAppend, entry)
-		for i := range toAppend {
-			if i == len(toAppend)-1 {
-				toAppend[i].ParentID = state.head()
-			}
-			if err := appendEntry(tx, &state, &toAppend[i]); err != nil {
-				return err
-			}
-		}
-		if _, err := tx.PutSubmission(durable.TurnSubmission{
-			ConversationID: durable.RootConversationID,
-			TurnKey:        turnKey,
-			InputHash:      inputHash,
-			GenerationID:   id,
-			UserEntryID:    toAppend[len(toAppend)-1].ID,
-			Status:         durable.SubmissionRunning,
-		}); err != nil {
-			return err
-		}
-		if err := tx.PutDocument(stateDocument, state); err != nil {
-			return err
-		}
-		admittedID = id
-		userEntryID = toAppend[len(toAppend)-1].ID
-		newEntries = toAppend
+		admittedID, userEntryID, placements, admittedNew = admitted.GenerationID, admitted.UserEntryID, placed, true
 		return nil
-	})
-	if txErr != nil {
-		return TurnOutcome{}, nil, txErr
+	}
+	if err := s.rt.Transaction(op.ctx, admit); err != nil {
+		return TurnOutcome{}, nil, err
+	}
+	if cancelPending {
+		settledEnd := agent.Event{Type: agent.EventAgentEnd}
+		s.emit(agent.Event{Type: agent.EventAgentStart})
+		settleErr := s.drive(op, pending)
+		s.mu.Lock()
+		abortedDuringRun := op.aborted
+		s.mu.Unlock()
+		if settleErr != nil {
+			if abortedDuringRun || op.life.Err() != nil || !isPlainCanceledErr(settleErr) {
+				end = settledEnd
+				return TurnOutcome{}, settleErr, settleErr
+			}
+			settledEnd.Error = settleErr.Error()
+		}
+		s.emit(settledEnd)
+		if err := s.rt.Transaction(op.ctx, admit); err != nil {
+			return TurnOutcome{}, nil, err
+		}
 	}
 
 	if existingOutcome != nil {
-		s.mu.Lock()
-		if s.pending == existingOutcome.GenerationID {
-			s.pending = 0
-		}
-		s.mu.Unlock()
+		op.skipIdleFlush = true
+		s.retireProjection(existingOutcome.GenerationID)
 		return *existingOutcome, nil, nil
 	}
-
-	s.mu.Lock()
-	if len(newEntries) > 0 {
-		if s.pin != nil {
-			close(s.pin.done)
-		}
-		s.pin = candidatePin
+	if admittedNew && pending != 0 {
+		s.retireProjection(pending)
 	}
-	s.pending = admittedID
-	if traceID != "" {
-		s.traceID = traceID
-	}
-	if sessionID != "" {
-		s.sessionID = sessionID
-	}
-	s.mu.Unlock()
-
-	if len(newEntries) > 0 {
-		s.publishCompactionPlacements(placements)
-	}
-
-	end.Type = agent.EventAgentEnd
-	s.emit(agent.Event{Type: agent.EventAgentStart})
-	for _, entry := range newEntries {
-		s.publishMessage(entry, entry.Message != nil && entry.Message.Role == "user")
-	}
+	s.startAdmittedTurn(admittedID, admittedNew, candidatePin, placements, newEntries, true, &end)
 
 	driveErr = s.drive(op, admittedID)
 	if errors.Is(driveErr, durabletool.ErrSessionParked) {
@@ -434,17 +290,13 @@ func (s *Session) promptKeyedMessage(ctx context.Context, turnKey string, messag
 	if readErr != nil {
 		return TurnOutcome{}, driveErr, errors.Join(driveErr, readErr)
 	}
-	if found && isTerminalTurnStatus(string(sub.Status)) {
+	if found && sub.Status.Terminal() {
 		return turnOutcomeWithSummary(sub, summary), driveErr, nil
 	}
 	if driveErr != nil {
 		return TurnOutcome{}, driveErr, driveErr
 	}
-	return TurnOutcome{
-		GenerationID: admittedID,
-		UserEntryID:  userEntryID,
-		Status:       "completed",
-	}, nil, nil
+	return TurnOutcome{}, nil, fmt.Errorf("durablesession: generation %d has no terminal submission", admittedID)
 }
 
 // RetryFailedTurn preserves the original failed turn record and any committed
@@ -455,6 +307,9 @@ func (s *Session) RetryFailedTurn(ctx context.Context, baseTurnKey, nextAttemptK
 	nextAttemptKey = strings.TrimSpace(nextAttemptKey)
 	if baseTurnKey == "" || nextAttemptKey == "" {
 		return errors.New("durable session retry requires non-empty baseTurnKey and nextAttemptKey")
+	}
+	if strings.HasPrefix(nextAttemptKey, inboxKeyPrefix) {
+		return fmt.Errorf("%w: retry key %q uses the reserved inbox prefix", durable.ErrConflict, nextAttemptKey)
 	}
 	if baseTurnKey == nextAttemptKey {
 		return fmt.Errorf("%w: nextAttemptKey must differ from baseTurnKey %q", durable.ErrConflict, baseTurnKey)
@@ -478,15 +333,12 @@ func (s *Session) RetryFailedTurn(ctx context.Context, baseTurnKey, nextAttemptK
 		existingOutcome *TurnOutcome
 		newEntries      []transcript.Entry
 		placements      []compactionPlacement
-		traceID         string
-		sessionID       string
+		admittedNew     bool
 	)
 
 	s.mu.Lock()
 	request, candidatePin := s.buildRequestWithID(nextAttemptKey + ":req:0")
 	s.mu.Unlock()
-
-	incomplete := incompleteToolResults(s.Messages())
 
 	txErr := s.rt.Transaction(op.ctx, func(tx *durable.Tx) error {
 		state, err := readState(tx)
@@ -501,73 +353,16 @@ func (s *Session) RetryFailedTurn(ctx context.Context, baseTurnKey, nextAttemptK
 			return err
 		}
 
-		// Idempotent replay of an already-admitted retry attempt.
-		nextRec, nextErr := tx.SubmissionByKey(durable.RootConversationID, nextAttemptKey)
-		switch {
-		case nextErr == nil:
-			if nextRec.InputHash != baseRec.InputHash {
-				return fmt.Errorf("%w: retry key %q input mismatch", durable.ErrConflict, nextAttemptKey)
-			}
-			if isTerminalTurnStatus(string(nextRec.Status)) {
-				summary, err := submissionSummaryTx(tx, nextRec)
-				if err != nil {
-					return err
-				}
-				out := turnOutcomeWithSummary(nextRec, summary)
-				existingOutcome = &out
-				return nil
-			}
-			task, err := tx.GetTask(nextRec.GenerationID)
-			if err != nil {
-				return err
-			}
-			if task.Status.Terminal() {
-				if err := settleTurnSubmission(tx, nextRec.GenerationID, turnStatusFromTask(task), task.Error); err != nil {
-					return err
-				}
-				settled, err := tx.SubmissionByKey(durable.RootConversationID, nextAttemptKey)
-				if err != nil {
-					return err
-				}
-				if state.Active == nextRec.GenerationID {
-					if task.Status == durable.Canceled || state.Aborted {
-						state.Steer = pruneAbortedQueue(state.Steer)
-						state.FollowUp = pruneAbortedQueue(state.FollowUp)
-					}
-					state = state.idle()
-				}
-				if err := tx.PutDocument(stateDocument, state); err != nil {
-					return err
-				}
-				summary, err := submissionSummaryTx(tx, settled)
-				if err != nil {
-					return err
-				}
-				out := turnOutcomeWithSummary(settled, summary)
-				existingOutcome = &out
-				return nil
-			}
-			if state.Active != 0 && state.Active != nextRec.GenerationID {
-				return sdk.ErrBusy
-			}
-			if state.Active == 0 {
-				state.Active = nextRec.GenerationID
-				if err := tx.PutDocument(stateDocument, state); err != nil {
-					return err
-				}
-			}
-			admittedID = nextRec.GenerationID
-			traceID = state.TraceID
-			return nil
-		case !errors.Is(nextErr, durable.ErrNotFound):
-			return nextErr
+		if baseRec.Status != durable.SubmissionFailed {
+			return fmt.Errorf("durable session: base turn %q is in status %q, not failed", baseTurnKey, baseRec.Status)
 		}
 
-		if state.Active != 0 {
-			return sdk.ErrBusy
+		if err := validateSubmissionReplay(tx, state, baseRec); err != nil {
+			return err
 		}
-		if string(baseRec.Status) != "failed" {
-			return fmt.Errorf("durable session: base turn %q is in status %q, not failed", baseTurnKey, baseRec.Status)
+
+		if baseRec.UserEntryID == "" {
+			return fmt.Errorf("durable session: base turn %q has no original user entry", baseTurnKey)
 		}
 
 		// Verify the original user message entry exists in the transcript via point lookup.
@@ -586,55 +381,60 @@ func (s *Session) RetryFailedTurn(ctx context.Context, baseTurnKey, nextAttemptK
 			return fmt.Errorf("durable session: original user entry %q for turn %q not found", baseRec.UserEntryID, baseTurnKey)
 		}
 
-		placements, err = s.placeCompactionWrites(op.ctx, tx, &state, nil)
+		// Idempotent replay of an already-admitted retry attempt.
+		if nextRec, nextErr := tx.SubmissionByKey(durable.RootConversationID, nextAttemptKey); nextErr == nil {
+			if nextRec.UserEntryID != baseRec.UserEntryID || nextRec.InputHash != baseRec.InputHash {
+				return fmt.Errorf("%w: retry key %q belongs to a different input", durable.ErrConflict, nextAttemptKey)
+			}
+			outcome, err := replayTurnSubmissionTx(tx, state, nextRec)
+			if err != nil {
+				return err
+			}
+			if outcome != nil {
+				existingOutcome = outcome
+				return nil
+			}
+			admittedID = nextRec.GenerationID
+			s.cacheAdmittedTx(tx, state, nil, nil)
+			return nil
+		} else if !errors.Is(nextErr, durable.ErrNotFound) {
+			return nextErr
+		}
+
+		if state.Active != 0 {
+			return sdk.ErrBusy
+		}
+		res, err := placeInbox(op.ctx, tx, durable.RootConversationID, &state, inboxOptions{Boundary: boundaryAdmitRetry})
 		if err != nil {
 			return err
 		}
-		id, err := tx.Submit(durable.Submission{
-			Key:     nextAttemptKey,
-			Kind:    generationKind,
-			Version: schemaVersion,
-			Input:   generationStart{Request: request},
+		retryCtx, err := validateRetryContextTx(op.ctx, tx, baseRec)
+		if err != nil {
+			return err
+		}
+		incomplete := retryCtx.Incomplete
+		// The base turn was already routed before it failed, so BeforePrompt will
+		// not run again: replay the retained injection against the same anchor.
+		attemptReq := request
+		attemptReq.PromptContext, attemptReq.PromptContextEntryID = retryCtx.retained(state)
+		routed, err := tx.UserEntryRouted(durable.RootConversationID, baseRec.UserEntryID)
+		if err != nil {
+			return err
+		}
+		admitted, err := s.admitSubmission(tx, &state, admission{
+			submission: durable.TurnSubmission{
+				ConversationID: durable.RootConversationID, TurnKey: nextAttemptKey,
+				Kind: durable.SubmissionKindContinue, SourceEntryID: baseRec.UserEntryID,
+				InputHash: baseRec.InputHash, UserEntryID: baseRec.UserEntryID, Routed: routed,
+			},
+			start: generationStart{Request: attemptReq}, entries: incomplete,
+			traceID: agent.IdentityFromContext(ctx).TraceID,
 		})
 		if err != nil {
 			return err
 		}
-		state.Active = id
-		if err := s.clearProgress(tx); err != nil {
-			return err
-		}
-		if reqTrace := agent.IdentityFromContext(ctx).TraceID; reqTrace != "" {
-			state.TraceID = reqTrace
-		} else if state.TraceID == "" {
-			state.TraceID = rand.Text()
-		}
-		if state.SessionID == "" {
-			state.SessionID = rand.Text()
-		}
-		traceID = state.TraceID
-		sessionID = state.SessionID
-
-		// Only close incomplete tool calls if any; NEVER append a duplicate user entry.
-		for i := range incomplete {
-			if err := appendEntry(tx, &state, &incomplete[i]); err != nil {
-				return err
-			}
-		}
-		if _, err := tx.PutSubmission(durable.TurnSubmission{
-			ConversationID: durable.RootConversationID,
-			TurnKey:        nextAttemptKey,
-			InputHash:      baseRec.InputHash,
-			GenerationID:   id,
-			UserEntryID:    baseRec.UserEntryID,
-			Status:         durable.SubmissionRunning,
-		}); err != nil {
-			return err
-		}
-		if err := tx.PutDocument(stateDocument, state); err != nil {
-			return err
-		}
-		admittedID = id
-		newEntries = incomplete
+		s.cacheAdmittedTx(tx, state, res.Placements, incomplete)
+		admittedID, newEntries, placements, admittedNew = admitted.GenerationID, incomplete, res.Placements, true
 		return nil
 	})
 	if txErr != nil {
@@ -642,44 +442,11 @@ func (s *Session) RetryFailedTurn(ctx context.Context, baseTurnKey, nextAttemptK
 	}
 
 	if existingOutcome != nil {
-		s.mu.Lock()
-		if s.pending == existingOutcome.GenerationID {
-			s.pending = 0
-		}
-		s.mu.Unlock()
-		switch existingOutcome.Status {
-		case "completed":
-			return nil
-		case "canceled":
-			return context.Canceled
-		default:
-			if existingOutcome.Error != "" {
-				return errors.New(existingOutcome.Error)
-			}
-			return fmt.Errorf("durable retry %q failed", nextAttemptKey)
-		}
+		op.skipIdleFlush = true
+		s.retireProjection(existingOutcome.GenerationID)
+		return turnOutcomeError("retry", nextAttemptKey, *existingOutcome, nil)
 	}
-
-	s.mu.Lock()
-	if s.pin != nil {
-		close(s.pin.done)
-	}
-	s.pin = candidatePin
-	s.pending = admittedID
-	if traceID != "" {
-		s.traceID = traceID
-	}
-	if sessionID != "" {
-		s.sessionID = sessionID
-	}
-	s.mu.Unlock()
-
-	s.publishCompactionPlacements(placements)
-	end.Type = agent.EventAgentEnd
-	s.emit(agent.Event{Type: agent.EventAgentStart})
-	for _, entry := range newEntries {
-		s.publishMessage(entry, false)
-	}
+	s.startAdmittedTurn(admittedID, admittedNew, candidatePin, placements, newEntries, false, &end)
 
 	driveErr := s.drive(op, admittedID)
 	if driveErr != nil {
@@ -692,21 +459,99 @@ func (s *Session) RetryFailedTurn(ctx context.Context, baseTurnKey, nextAttemptK
 	if readErr != nil {
 		return readErr
 	}
-	if found {
-		outcome := turnOutcomeWithSummary(sub, summary)
-		switch outcome.Status {
-		case "completed":
-			return nil
-		case "canceled":
-			return context.Canceled
-		case "failed":
-			if outcome.Error != "" {
-				return errors.New(outcome.Error)
-			}
-			return fmt.Errorf("durable retry %q failed", nextAttemptKey)
+	if found && sub.Status.Terminal() {
+		return turnOutcomeError("retry", nextAttemptKey, turnOutcomeWithSummary(sub, summary), nil)
+	}
+	return fmt.Errorf("durablesession: generation %d has no terminal submission", admittedID)
+}
+
+// retryContext is the validated transcript context a retry attempt may reopen.
+type retryContext struct {
+	Incomplete []transcript.Entry
+	// AllowedUsers and ActiveUsers hold the user entries this attempt may anchor
+	// to; the retained BeforePrompt injection is only reusable while its entry
+	// is still an allowed, non-summary user entry in the active context.
+	AllowedUsers map[string]bool
+	ActiveUsers  map[string]bool
+}
+
+// retained returns the failed generation's BeforePrompt injection when its
+// anchor is still part of this retry, otherwise it returns empty values.
+func (rc retryContext) retained(state persistedState) (string, string) {
+	entryID := state.RetainedPromptContextEntryID
+	if state.RetainedPromptContext == "" || entryID == "" || !rc.AllowedUsers[entryID] || !rc.ActiveUsers[entryID] {
+		return "", ""
+	}
+	return state.RetainedPromptContext, entryID
+}
+
+func validateRetryContextTx(ctx context.Context, tx *durable.Tx, baseRec durable.TurnSubmission) (retryContext, error) {
+	entries, _, err := readConversationTranscriptTx(tx, durable.RootConversationID)
+	if err != nil {
+		return retryContext{}, err
+	}
+	tree, err := transcript.NewTree(ctx, entries)
+	if err != nil {
+		return retryContext{}, err
+	}
+	activeContext := tree.Context()
+	anchorIdx := slices.IndexFunc(activeContext, func(item transcript.ContextMessage) bool {
+		return !item.Summary && item.EntryID == baseRec.UserEntryID
+	})
+	if anchorIdx < 0 {
+		return retryContext{}, fmt.Errorf("%w: original user entry %q for turn %q is no longer in the active context",
+			durable.ErrConflict, baseRec.UserEntryID, baseRec.TurnKey)
+	}
+	subs, err := tx.Submissions(durable.RootConversationID)
+	if err != nil {
+		return retryContext{}, err
+	}
+	// A finished attempt already answered this user entry; admitting another
+	// retry key for it would duplicate the turn instead of replaying it.
+	for _, sub := range subs {
+		if sub.IsPrimary && sub.Status == durable.SubmissionCompleted &&
+			(sub.SourceEntryID == baseRec.UserEntryID || sub.UserEntryID == baseRec.UserEntryID) {
+			return retryContext{}, fmt.Errorf("%w: turn %q already succeeded in attempt %q",
+				durable.ErrConflict, baseRec.TurnKey, sub.TurnKey)
 		}
 	}
-	return nil
+	relatedGens := make(map[durable.TaskID]bool)
+	if baseRec.GenerationID != 0 {
+		relatedGens[baseRec.GenerationID] = true
+	}
+	for _, sub := range subs {
+		if sub.GenerationID != 0 && (sub.SourceEntryID == baseRec.UserEntryID || sub.UserEntryID == baseRec.UserEntryID) {
+			relatedGens[sub.GenerationID] = true
+		}
+	}
+	allowedUsers := map[string]bool{baseRec.UserEntryID: true}
+	for _, sub := range subs {
+		if sub.GenerationID != 0 && relatedGens[sub.GenerationID] {
+			if sub.UserEntryID != "" {
+				allowedUsers[sub.UserEntryID] = true
+			}
+			if sub.PlacedEntryID != "" {
+				allowedUsers[sub.PlacedEntryID] = true
+			}
+		}
+	}
+	activeUsers := make(map[string]bool, len(activeContext))
+	for _, item := range activeContext {
+		if item.Summary || item.Message.Role != "user" {
+			continue
+		}
+		activeUsers[item.EntryID] = true
+	}
+	for _, item := range activeContext[anchorIdx+1:] {
+		if item.Summary || item.Message.Role != "user" {
+			continue
+		}
+		if !allowedUsers[item.EntryID] {
+			return retryContext{}, fmt.Errorf("%w: turn %q was superseded by a later user turn %q",
+				durable.ErrConflict, baseRec.TurnKey, item.EntryID)
+		}
+	}
+	return retryContext{Incomplete: incompleteToolResults(tree.Messages()), AllowedUsers: allowedUsers, ActiveUsers: activeUsers}, nil
 }
 
 // ConversationSummary is a read-only decoded view of the persisted
@@ -726,12 +571,8 @@ type ConversationSummary struct {
 // ParseRawConversation decodes dura.conversation and the root conversation's
 // submissions from a durable.RawInspection without opening SQLite again.
 func ParseRawConversation(raw durable.RawInspection) (ConversationSummary, error) {
-	doc, ok := raw.Document(stateDocument.Key)
-	if !ok {
-		return ConversationSummary{}, nil
-	}
-	var state persistedState
-	if err := json.Unmarshal(doc.Value, &state); err != nil {
+	state, found, err := readRawState(raw)
+	if err != nil || !found {
 		return ConversationSummary{}, err
 	}
 	summary := ConversationSummary{
@@ -743,7 +584,9 @@ func ParseRawConversation(raw durable.RawInspection) (ConversationSummary, error
 		Head:      state.head(),
 		Aborted:   state.Aborted,
 	}
-	submissions := raw.ConversationSubmissions(durable.RootConversationID)
+	submissions := slices.DeleteFunc(raw.ConversationSubmissions(durable.RootConversationID), func(sub durable.TurnSubmission) bool {
+		return !sub.IsPrimary
+	})
 	if len(submissions) == 0 {
 		return summary, nil
 	}
@@ -754,15 +597,32 @@ func ParseRawConversation(raw durable.RawInspection) (ConversationSummary, error
 	entriesByID := indexEntriesByID(entries)
 	summary.Turns = make(map[string]TurnRecord, len(submissions))
 	for _, sub := range submissions {
-		summary.Turns[sub.TurnKey] = turnRecordOf(sub, entriesByID)
+		summary.Turns[sub.TurnKey] = turnRecordOf(sub, submissionSummary(entriesByID, sub))
 	}
 	return summary, nil
+}
+
+func readRawState(raw durable.RawInspection) (persistedState, bool, error) {
+	var state persistedState
+	doc, found := raw.Document(stateDocument.Key)
+	if !found {
+		return state, false, nil
+	}
+	err := json.Unmarshal(doc.Value, &state)
+	return state, true, err
+}
+
+// ReadGenerationStateFromRaw reads the root conversation's active generation
+// and abort flag without decoding the transcript.
+func ReadGenerationStateFromRaw(raw durable.RawInspection) (durable.TaskID, bool, error) {
+	state, _, err := readRawState(raw)
+	return state.Active, state.Aborted, err
 }
 
 // ReadSavedModelFromRaw extracts the authoritative model selector from a
 // durable.RawInspection (NextModel -> active branch model -> pending task model).
 func ReadSavedModelFromRaw(raw durable.RawInspection) string {
-	conv, err := ParseRawConversation(raw)
+	conv, _, err := readRawState(raw)
 	if err != nil {
 		return ""
 	}
@@ -789,35 +649,46 @@ func ReadSavedModelFromRaw(raw durable.RawInspection) string {
 
 // SessionSnapshot is a lock-free read-only WAL snapshot of a persisted durable session.
 type SessionSnapshot struct {
-	ActiveTaskID durable.TaskID
-	ActiveStatus durable.TaskStatus
-	ActivePhase  string
-	EntryCount   int
-	ToolCalls    int
-	ActiveTools  []string
-	Turns        map[string]TurnRecord
-	Progress     Progress
+	ActiveTaskID       durable.TaskID
+	ActiveStatus       durable.TaskStatus
+	ActivePhase        string
+	ActiveCancelReason string
+	LatestTurnKey      string
+	EntryCount         int
+	ToolCalls          int
+	ActiveTools        []string
+	Turns              map[string]TurnRecord
+	Progress           Progress
 }
 
-// InspectSnapshot reads committed state, live progress, and tool statistics from a
+// InspectSnapshot reads committed state, recovery progress, and tool statistics from a
 // durable session database without acquiring the exclusive .dura-owner.lock.
 func InspectSnapshot(ctx context.Context, path string) (SessionSnapshot, error) {
 	return InspectConversationSnapshot(ctx, path, durable.RootConversationID)
 }
 
-// InspectConversationSnapshot reads committed state, live progress, and tool
+// InspectConversationSnapshot reads committed state, recovery progress, and tool
 // statistics for one conversation (root or subagent) in the session database
 // without acquiring the exclusive .dura-owner.lock.
 func InspectConversationSnapshot(ctx context.Context, path, convID string) (SessionSnapshot, error) {
-	if convID == "" {
-		convID = durable.RootConversationID
-	}
+	return inspectConversationSnapshot(ctx, path, convID, durable.ReadConversationSnapshot)
+}
+
+// InspectRecentConversationSnapshot projects progress and the last two turns
+// from one WAL snapshot for subagent inspection.
+func InspectRecentConversationSnapshot(ctx context.Context, path, convID string) (SessionSnapshot, error) {
+	return inspectConversationSnapshot(ctx, path, convID, durable.ReadRecentConversationSnapshot)
+}
+
+func inspectConversationSnapshot(ctx context.Context, path, convID string,
+	read func(context.Context, string, string, func(durable.ConversationSnapshot) error) error,
+) (SessionSnapshot, error) {
 	var snap SessionSnapshot
-	err := durable.ReadConversationSnapshot(ctx, path, convID, func(view durable.ConversationSnapshot) error {
+	err := read(ctx, path, convID, func(view durable.ConversationSnapshot) error {
 		if view.Meta.Uninitialized {
 			return nil
 		}
-		state, err := transcriptState(view.Document)
+		state, err := transcriptStateConv(convID, view.Document)
 		if err != nil {
 			return err
 		}
@@ -827,33 +698,46 @@ func InspectConversationSnapshot(ctx context.Context, path, convID string) (Sess
 		}
 		snap.ActiveTaskID = state.Active
 		snap.EntryCount = state.Count
-		if len(view.Submissions) > 0 {
-			entriesByID := indexEntriesByID(entries)
-			snap.Turns = make(map[string]TurnRecord, len(view.Submissions))
-			for _, sub := range view.Submissions {
-				snap.Turns[sub.TurnKey] = turnRecordOf(sub, entriesByID)
+		var entriesByID map[string]transcript.Entry
+		var latestGen durable.TaskID
+		var latestID int64
+		for _, sub := range view.Submissions {
+			if !sub.IsPrimary {
+				continue
 			}
+			if snap.Turns == nil {
+				entriesByID = indexEntriesByID(entries)
+				snap.Turns = make(map[string]TurnRecord)
+			}
+			if snap.LatestTurnKey == "" || sub.GenerationID > latestGen ||
+				(sub.GenerationID == latestGen && sub.ID > latestID) {
+				snap.LatestTurnKey = sub.TurnKey
+				latestGen, latestID = sub.GenerationID, sub.ID
+			}
+			snap.Turns[sub.TurnKey] = turnRecordOf(sub, submissionSummary(entriesByID, sub))
+		}
+		snap.Progress, err = readProgress(view.Document)
+		if err != nil {
+			return err
 		}
 		if state.Active != 0 {
 			task, err := view.Task(state.Active)
-			if err == nil {
-				snap.ActiveStatus = task.Status
-				snap.ActivePhase = task.Phase
-			} else if !errors.Is(err, durable.ErrNotFound) {
+			if err != nil && !errors.Is(err, durable.ErrNotFound) {
 				return err
 			}
-		}
-		if liveDoc, err := view.Document(liveDocument); err == nil {
-			if progress, decErr := decodeProgress(liveDoc); decErr == nil {
-				snap.Progress = progress
-				for _, t := range progress.Tools {
-					if t.Status != ToolDone {
-						snap.ActiveTools = append(snap.ActiveTools, t.Name)
+			snap.ActiveStatus, snap.ActivePhase = task.Status, task.Phase
+			snap.ActiveCancelReason = task.CancelReason
+			if task.Kind == generationKind && !task.Status.Terminal() && task.Phase == phaseToolTasks {
+				tools, err := toolRoundProgress(task, view.Task)
+				if err != nil {
+					return err
+				}
+				for _, tool := range tools {
+					if tool.Status != ToolDone {
+						snap.ActiveTools = append(snap.ActiveTools, tool.Name)
 					}
 				}
 			}
-		} else if !errors.Is(err, durable.ErrNotFound) {
-			return err
 		}
 		for _, entry := range entries {
 			if entry.Message != nil && entry.Message.Role == "assistant" {
@@ -867,4 +751,64 @@ func InspectConversationSnapshot(ctx context.Context, path, convID string) (Sess
 		return nil
 	})
 	return snap, err
+}
+
+func turnOutcomeError(kind, key string, outcome TurnOutcome, driveErr error) error {
+	switch outcome.Status {
+	case "completed":
+		return nil
+	case "canceled":
+		if driveErr != nil {
+			return driveErr
+		}
+		return context.Canceled
+	default:
+		if driveErr != nil {
+			return driveErr
+		}
+		if outcome.Error != "" {
+			return errors.New(outcome.Error)
+		}
+		return fmt.Errorf("durable %s %q failed", kind, key)
+	}
+}
+
+func replayTurnSubmissionTx(tx *durable.Tx, state persistedState, sub durable.TurnSubmission) (*TurnOutcome, error) {
+	if err := validateSubmissionReplay(tx, state, sub); err != nil {
+		return nil, err
+	}
+	if !sub.Status.Terminal() {
+		return nil, nil
+	}
+	summary, err := submissionSummaryTx(tx, sub)
+	if err != nil {
+		return nil, err
+	}
+	out := turnOutcomeWithSummary(sub, summary)
+	return &out, nil
+}
+
+func (s *Session) startAdmittedTurn(
+	admittedID durable.TaskID, admittedNew bool, pin *pinnedTools,
+	placements []compactionPlacement, entries []transcript.Entry, emitUserStart bool, end *agent.Event,
+) {
+	s.mu.Lock()
+	if admittedNew {
+		if s.pin != nil {
+			close(s.pin.done)
+		}
+		s.pin = pin
+	}
+	s.pending = admittedID
+	s.mu.Unlock()
+
+	if admittedNew {
+		s.emitCompactionPlacements(placements)
+	}
+	end.Type = agent.EventAgentEnd
+	s.emit(agent.Event{Type: agent.EventAgentStart})
+	for _, entry := range entries {
+		start := emitUserStart && entry.Message != nil && entry.Message.Role == "user"
+		s.emitMessage(entry, start, "")
+	}
 }

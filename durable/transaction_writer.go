@@ -176,7 +176,6 @@ func (g *commitGroup) stage(ctx context.Context, change func(*Tx) error, job *co
 	if err := change(tx); err != nil {
 		return err
 	}
-	tx.ended = true
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -185,6 +184,7 @@ func (g *commitGroup) stage(ctx context.Context, change func(*Tx) error, job *co
 	if err := tx.finish(); err != nil {
 		return err
 	}
+	tx.ended = true
 	if tx.dirty {
 		if _, err := tx.commitSequence(); err != nil {
 			return err

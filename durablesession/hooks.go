@@ -19,6 +19,7 @@ import (
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/trace"
+	"github.com/tsukisic/dura/transcript"
 )
 
 // FailPolicy controls how hook execution errors or timeouts are handled.
@@ -337,6 +338,7 @@ type PostToolUseResult struct {
 
 // TurnEndEvent is delivered best-effort after a generation commits a terminal state.
 type TurnEndEvent struct {
+	AgentID      string         `json:"agent_id,omitempty"`
 	SessionID    string         `json:"session_id"`
 	EventID      string         `json:"event_id"`
 	GenerationID durable.TaskID `json:"generation_id"`
@@ -638,60 +640,48 @@ func (s *Session) ensureSessionStartHook(ctx context.Context) error {
 }
 
 type unroutedPrompt struct {
-	EntryID string
-	Text    string
+	SubmissionID int64
+	EntryID      string
+	Text         string
 }
 
-func (s *Session) unroutedUserPrompts(ctx context.Context) (sessionID string, prompts []unroutedPrompt, err error) {
+func (s *Session) unroutedUserPrompts(ctx context.Context, genID durable.TaskID) (sessionID string, prompts []unroutedPrompt, err error) {
 	err = s.rt.Transaction(ctx, func(tx *durable.Tx) error {
-		entries, state, err := readTranscriptTx(tx)
+		convID := s.conversationID()
+		state, err := readStateConv(tx, convID)
 		if err != nil {
 			return err
 		}
-		if len(entries) == 0 {
-			return nil
+		if state.Active != genID {
+			return transcript.ErrStoreConflict
 		}
-		// Collect the contiguous trailing batch of unrouted real user entries
-		// (covering QueueAll draining multiple Steer/FollowUp prompts in one commit).
-		var reversed []unroutedPrompt
-		for i := len(entries) - 1; i >= 0; i-- {
-			e := entries[i]
-			if e.Type != "message" || e.Message == nil || e.Message.Role != "user" {
-				break
+		subs, err := tx.UnroutedGenerationInputs(genID)
+		if err != nil {
+			return err
+		}
+		for _, sub := range subs {
+			record, err := tx.EntryByID(convID, sub.UserEntryID)
+			if err != nil {
+				return err
 			}
-			if state.RoutedUserEntries[e.ID] {
-				break
+			entry, err := decodeEntry(record)
+			if err != nil {
+				return err
+			}
+			if entry.Type != transcript.EntryMessage || entry.Message == nil || entry.Message.Role != "user" {
+				return fmt.Errorf("durablesession: submission %d has invalid user anchor %q", sub.ID, sub.UserEntryID)
 			}
 			var texts []string
-			for _, block := range e.Message.Content {
+			for _, block := range entry.Message.Content {
 				if block.Type == "text" && strings.TrimSpace(block.Text) != "" {
 					texts = append(texts, block.Text)
 				}
 			}
-			reversed = append(reversed, unroutedPrompt{
-				EntryID: e.ID,
-				Text:    strings.Join(texts, "\n"),
-			})
-		}
-		if len(reversed) == 0 {
-			return nil
-		}
-		slices.Reverse(reversed)
-		prompts = reversed
-		if state.SessionID == "" {
-			state.SessionID = rand.Text()
-			if err := tx.PutDocument(stateDocument, state); err != nil {
-				return err
-			}
+			prompts = append(prompts, unroutedPrompt{SubmissionID: sub.ID, EntryID: entry.ID, Text: strings.Join(texts, "\n")})
 		}
 		sessionID = state.SessionID
 		return nil
 	})
-	if err == nil && sessionID != "" {
-		s.mu.Lock()
-		s.sessionID = sessionID
-		s.mu.Unlock()
-	}
 	return sessionID, prompts, err
 }
 
@@ -897,10 +887,10 @@ func (s *Session) runPostToolHooks(ctx context.Context, items []postToolItem) ([
 	return contexts, nil
 }
 
-func (s *Session) notifyTurnEnd(genTaskID durable.TaskID, status, errMsg string) {
+func (s *Session) turnEndNotification(genTaskID durable.TaskID, status, errMsg string) *notifyJob {
 	hooks := s.currentHooks()
-	if hooks == nil || genTaskID == 0 || !isTerminalTurnStatus(status) {
-		return
+	if hooks == nil {
+		return nil
 	}
 	sid := s.SessionID()
 	if sid == "" {
@@ -908,6 +898,7 @@ func (s *Session) notifyTurnEnd(genTaskID durable.TaskID, status, errMsg string)
 	}
 	traceID := s.TraceID()
 	ev := TurnEndEvent{
+		AgentID:      s.conversationID(),
 		SessionID:    sid,
 		EventID:      fmt.Sprintf("%d:turn-end:%s", genTaskID, status),
 		GenerationID: genTaskID,
@@ -916,16 +907,17 @@ func (s *Session) notifyTurnEnd(genTaskID durable.TaskID, status, errMsg string)
 		CWD:          s.cwd,
 		TraceID:      traceID,
 	}
-	s.notify.enqueue(notifyJob{
+	return &notifyJob{
 		phase:    "TurnEnd",
 		status:   status,
 		traceID:  traceID,
-		agentID:  "root",
+		agentID:  ev.AgentID,
 		traceRec: s.currentTrace(),
 		run: func(ctx context.Context) error {
-			return hooks.TurnEnd(ctx, ev)
+			identity := agent.RequestIdentity{AgentID: ev.AgentID, TraceID: ev.TraceID}
+			return hooks.TurnEnd(agent.WithIdentity(ctx, identity), ev)
 		},
-	})
+	}
 }
 
 // NotifySubagentStop enqueues a bounded best-effort SubagentStop hook event on
@@ -952,7 +944,7 @@ func (s *Session) NotifySubagentStopWithHooks(_ context.Context, hooks HookMiddl
 	if ev.EventID == "" {
 		ev.EventID = fmt.Sprintf("%s:turn:%d:%s", ev.SubagentID, ev.Turn, ev.Status)
 	}
-	s.notify.enqueue(notifyJob{
+	s.Root().notify.enqueue(notifyJob{
 		phase:         "SubagentStop",
 		status:        ev.Status,
 		traceID:       ev.TraceID,
