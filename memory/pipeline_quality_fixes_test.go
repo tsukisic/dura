@@ -2,7 +2,6 @@ package memory
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -168,94 +167,6 @@ func TestSessionScanSkipsDelegatedSubagentSessions(t *testing.T) {
 	}
 }
 
-func TestRecallAllModePrioritizesMultiTermDecisionAndTopicCardOverWeakAnchors(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	engine, store, _ := sessionEngine(t)
-
-	scope := "project:github.com/tsukisic/dura"
-	now := "2026-12-08T14:00:00Z"
-
-	// Populate 6 noisy single-term "Dura" pitfall anchors in the current scope.
-	for i := range 6 {
-		memID := fmt.Sprintf("m_noise_%d", i)
-		revID := fmt.Sprintf("r_noise_%d", i)
-		anchorID := fmt.Sprintf("a_noise_%d", i)
-		if _, err := store.db.Exec(`INSERT INTO revisions (id, memory_id, scope, kind, title, content, status, valid_from, created_at)
-			VALUES (?, ?, ?, 'pitfall', ?, ?, 'active', ?, ?)`,
-			revID, memID, scope,
-			fmt.Sprintf("Dura 旧构建缓存坑 #%d", i),
-			fmt.Sprintf("Dura 在旧环境偶发缓存错乱 #%d", i),
-			now, now); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := store.db.Exec(`INSERT INTO anchors (id, memory_id, revision_id, scope, anchor_type, signature, weight, created_at)
-			VALUES (?, ?, ?, ?, 'error_symptom', ?, 1.3, ?)`,
-			anchorID, memID, revID, scope,
-			fmt.Sprintf("Dura old cache error %d", i), now); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := store.db.Exec(`INSERT INTO anchors_fts (anchor_id, memory_id, scope, signature, files_json)
-			VALUES (?, ?, ?, ?, '')`,
-			anchorID, memID, scope, fmt.Sprintf("Dura old cache error %d", i)); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	// Add an explicit decision matching all query terms (including "内存分节画板" via compound phrase match).
-	if _, err := store.db.Exec(`INSERT INTO revisions (id, memory_id, scope, kind, title, content, status, valid_from, created_at)
-		VALUES ('r_dec_board', 'm_dec_board', ?, 'decision', 'Dura Stage 2 迁移至内存分节画板与滞回预算',
-		'Dura 记忆 Stage 2 改用封闭内存分节画板与锁存滞回预算，不再整篇重写。', 'active', '2026-12-08T14:53:00Z', '2026-12-08T14:53:00Z')`,
-		scope); err != nil {
-		t.Fatal(err)
-	}
-
-	// Add a global topic card covering Magpie + CommandCode + 订阅.
-	if _, err := engine.writeTopicCard(MemoryTopicCard{
-		Slug:      "toolchain-ops",
-		Title:     "本机工具链与运维",
-		Scopes:    []string{memoryGlobalScope},
-		UpdatedAt: "2026-12-08T14:51:00Z",
-		Body:      "# 本机工具链与运维\n\n## Magpie 与模型订阅\n- Magpie 本地网关对接 CommandCode GOAT 订阅，主力模型 group/ds-flash。",
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	res1, err := engine.Recall(context.Background(), MemoryRecallInput{
-		Scope: scope,
-		Query: "Dura Stage 2 内存画板 滞回预算",
-		Mode:  "all",
-		Limit: 5,
-	})
-	if err != nil {
-		t.Fatalf("recall Q1 failed: %v", err)
-	}
-	if len(res1.Hits) == 0 || res1.Hits[0].MemoryID != "m_dec_board" {
-		raw, _ := json.Marshal(res1.Hits)
-		t.Fatalf("expected explicit decision m_dec_board at rank #1, got: %s", raw)
-	}
-
-	res2, err := engine.Recall(context.Background(), MemoryRecallInput{
-		Scope: scope,
-		Query: "Magpie CommandCode 订阅",
-		Mode:  "all",
-		Limit: 5,
-	})
-	if err != nil {
-		t.Fatalf("recall Q2 failed: %v", err)
-	}
-	foundCard := false
-	for i, hit := range res2.Hits {
-		if hit.MemoryID == "topics/toolchain-ops.md" && i < 2 {
-			foundCard = true
-			break
-		}
-	}
-	if !foundCard {
-		raw, _ := json.Marshal(res2.Hits)
-		t.Fatalf("expected topics/toolchain-ops.md in top 2, got: %s", raw)
-	}
-}
-
 func TestClaudeSessionStartTrimsPrimaryTopicInsteadOfDroppingToZero(t *testing.T) {
 	summary := "# Memory Summary\n\n## User Profile\n" + strings.Repeat("这是常驻全局记忆总览文本用于测试预算边界。", 220) + "\n"
 	var cardBody strings.Builder
@@ -273,7 +184,6 @@ func TestClaudeSessionStartTrimsPrimaryTopicInsteadOfDroppingToZero(t *testing.T
 			{Slug: "research-triaxis", Title: "TriAxis 研究主线", ReadKey: "topics/research-triaxis.md", Relation: "primary", Body: cardBody.String()},
 			{Slug: "toolchain-ops", Title: "工具链", ReadKey: "topics/toolchain-ops.md", Relation: "related", Body: "# 工具链\n" + strings.Repeat("补充说明。", 500)},
 		},
-		ProjectHead: "# head\n\n## item\n- detail",
 	}
 
 	rendered, injected := renderSessionContext(result, hookContextBytes, claudeHookMaxRunes)
@@ -283,7 +193,7 @@ func TestClaudeSessionStartTrimsPrimaryTopicInsteadOfDroppingToZero(t *testing.T
 	if len(injected) != 1 || injected[0] != "research-triaxis" {
 		t.Fatalf("expected primary topic research-triaxis to be injected (trimmed), got %v", injected)
 	}
-	if !strings.Contains(rendered, "## 章节 1") || !strings.Contains(rendered, `memory_trace(target="topics/research-triaxis.md")`) {
+	if !strings.Contains(rendered, "## 章节 1") || !strings.Contains(rendered, `memory_recall(target="topics/research-triaxis.md")`) {
 		t.Fatalf("expected trimmed primary topic with trace pointer, got:\n%s", rendered)
 	}
 	if !strings.Contains(rendered, "topics/toolchain-ops.md") {
@@ -340,26 +250,6 @@ func TestResolveMemoryScopeMapsUserHomeToGlobal(t *testing.T) {
 	}
 	if !strings.HasPrefix(subScope.Scope, "project:dir:") {
 		t.Fatalf("expected child directory under HOME to stay project:dir:..., got %+v", subScope)
-	}
-}
-
-func TestTruncateMarkdownByHeadingDoesNotLeaveOrphanHeading(t *testing.T) {
-	doc := strings.Join([]string{
-		"# project:github.com/tsukisic/dura",
-		"",
-		"## 第一条重要记录",
-		"- 完整正文内容 A",
-		"",
-		"## 第二条标题很长且正文会超出限制",
-		"- " + strings.Repeat("超长正文", 60),
-	}, "\n")
-
-	trimmed := truncateMarkdownByHeading(doc, 120)
-	if !strings.Contains(trimmed, "## 第一条重要记录") || !strings.Contains(trimmed, "完整正文内容 A") {
-		t.Fatalf("expected first complete entry to remain, got:\n%s", trimmed)
-	}
-	if strings.Contains(trimmed, "## 第二条标题很长") {
-		t.Fatalf("should not leave orphaned second heading without its body:\n%s", trimmed)
 	}
 }
 

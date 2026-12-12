@@ -127,9 +127,9 @@ func TestE2E5_DuraACPProxyFallbackErrorSemanticsAndDuradCLI(t *testing.T) {
 		}
 
 		var memStatus struct {
-			ActiveRevisions *int `json:"activeRevisions"`
+			DBPath string `json:"dbPath"`
 		}
-		if err := json.Unmarshal(st.Memory, &memStatus); err != nil || memStatus.ActiveRevisions == nil || *memStatus.ActiveRevisions != 0 {
+		if err := json.Unmarshal(st.Memory, &memStatus); err != nil || memStatus.DBPath != filepath.Join(dataDir, "memory.db") {
 			t.Fatalf("unexpected durad memory status JSON: %s, %v", st.Memory, err)
 		}
 

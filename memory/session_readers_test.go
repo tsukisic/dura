@@ -593,31 +593,6 @@ func TestConsolidateClientUsesPreferences(t *testing.T) {
 
 // TestSessionReadToolsAreReadOnly covers the two tools the consolidator gives
 // the model: they read the daily archive and refuse a path out of it.
-func TestSessionReadToolsAreReadOnly(t *testing.T) {
-	engine, _, memRoot := sessionEngine(t)
-	if _, err := engine.AddMemory(context.Background(), MemoryAddInput{Text: "测试失败是因为没初始化 map", Scope: memoryGlobalScope, Cwd: memRoot}); err != nil {
-		t.Fatal(err)
-	}
-	grep, read := engine.consolidateTools()[0], engine.consolidateTools()[1]
-	out, err := grep.Run(context.Background(), `{"query":"初始化"}`)
-	if err != nil || !strings.Contains(out, "初始化") {
-		t.Fatalf("grep_daily: %q %v", out, err)
-	}
-	if _, err := grep.Run(context.Background(), `{"query":""}`); err == nil {
-		t.Fatal("grep_daily accepted an empty query")
-	}
-	day := engine.now().Format("2006-01-02") + ".md"
-	out, err = read.Run(context.Background(), `{"file":"`+day+`"}`)
-	if err != nil || !strings.Contains(out, "初始化") {
-		t.Fatalf("read_daily: %q %v", out, err)
-	}
-	for _, bad := range []string{`{"file":"../../etc/passwd"}`, `{"file":"notaday.md"}`, `{"file":".system.md"}`} {
-		if _, err := read.Run(context.Background(), bad); err == nil {
-			t.Fatalf("read_daily accepted %s", bad)
-		}
-	}
-}
-
 // TestSessionSourceRootsDefaults keeps the default layout pointed at the four
 // harnesses, derived from the home directory rather than hard-coded.
 func TestSessionSourceRootsDefaults(t *testing.T) {

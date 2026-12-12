@@ -73,9 +73,6 @@ func RunMemoryCLI(ctx context.Context, args []string, stdout, stderr io.Writer) 
 }
 
 func runMemoryCommand(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	if len(args) > 0 && args[0] == "migrate-control-db" {
-		return runMigrateControlDBCommand(ctx, args[1:], stdout, stderr)
-	}
 	return runSubcommand(ctx, "memory", args, memoryUsage, stdout, stderr, func(action string, rest []string, flags *flag.FlagSet) (string, any, bool, error) {
 		// A leading bare word is the entry text, so `dura memory add "..." --cwd
 		// <dir>` reads the way it is typed. Flags after it still parse: the word is
@@ -125,9 +122,9 @@ func runMemoryCommand(ctx context.Context, args []string, stdout, stderr io.Writ
 			return "/memory/context", in, false, nil
 		case "recall":
 			var in MemoryRecallInput
-			flags.StringVar(&in.Query, "query", "", "当前症状、报错或问题")
+			flags.StringVar(&in.Query, "query", "", "检索关键词")
+			flags.StringVar(&in.Target, "target", "", "读取结果中 readKey 指向的原文")
 			bindCwdScopeFlags(flags, &in.Cwd, &in.Scope)
-			flags.StringVar(&in.Mode, "mode", "anchor", "anchor（默认）或 all")
 			flags.IntVar(&in.Limit, "limit", memoryRecallDefaultLimit, "最多返回条数")
 			flags.BoolVar(&in.UseJev, "jev", false, "用 Jev 精判候选")
 			flags.IntVar(&in.JevTimeoutMs, "jev-timeout-ms", memoryRecallDefaultJevMS, "Jev 超时毫秒，超时自动降级")
@@ -140,25 +137,18 @@ func runMemoryCommand(ctx context.Context, args []string, stdout, stderr io.Writ
 			in.Cwd = resolveClientCwd(in.Cwd)
 			in.Files = splitList(files)
 			return "/memory/recall", in, false, nil
-		case "trace":
-			var id string
-			flags.StringVar(&id, "id", "", "记忆 id")
-			if err := parseFlags(flags, rest); err != nil {
-				return "", nil, false, err
-			}
-			return "/memory/trace", map[string]string{"memoryId": flagOrFirstArg(id, flags)}, false, nil
 		case "read":
 			var target string
-			flags.StringVar(&target, "target", "", "读取目标：summary、topics、topics/<slug>.md、summaries/<文件名>.md、profile、index、head 或 daily/YYYY-MM-DD.md")
+			flags.StringVar(&target, "target", "", "读取目标：summary、topics、topics/<slug>.md、summaries/<文件名>.md或 daily/YYYY-MM-DD.md")
 			if err := parseFlags(flags, rest); err != nil {
 				return "", nil, false, err
 			}
 			return "/memory/read", map[string]string{"target": flagOrFirstArg(target, flags)}, false, nil
 		case "consolidate":
 			flags.Usage = func() {
-				_, _ = fmt.Fprintln(stderr, "usage: dura memory consolidate [--scan-sessions] [--rebuild-summary] [--dry-run] [--scope <scope>]")
+				_, _ = fmt.Fprintln(stderr, "usage: dura memory consolidate [--scan-sessions] [--rebuild-summary] [--dry-run]")
 				_, _ = fmt.Fprintln(stderr)
-				_, _ = fmt.Fprintln(stderr, "执行增量整理：静置会话归档到 summaries/，并更新全局常驻薄核 memory_summary.md、主题卡 core/topics/ 与避坑锚点。")
+				_, _ = fmt.Fprintln(stderr, "执行增量整理：静置会话归档到 summaries/，并更新全局常驻薄核 memory_summary.md、主题卡 core/topics/ 。")
 				_, _ = fmt.Fprintln(stderr)
 				flags.PrintDefaults()
 			}
@@ -171,9 +161,6 @@ func runMemoryCommand(ctx context.Context, args []string, stdout, stderr io.Writ
 			flags.BoolVar(&in.DryRun, "dry-run", false, "只报告会读到哪些证据，不调模型也不写盘")
 			flags.IntVar(&quiet, "quiet-minutes", int(sessionQuietPeriod/time.Minute),
 				"会话静置多少分钟后才读，0 表示立即可读")
-			flags.IntVar(&in.MaxStep, "max-step", 6, "模型最多几步（含只读工具调用）")
-			var scopes string
-			flags.StringVar(&scopes, "scope", "", "只整理指定 scope，逗号分隔")
 			if helpRequested(rest) {
 				flags.Usage()
 				return "", nil, true, nil
@@ -189,28 +176,7 @@ func runMemoryCommand(ctx context.Context, args []string, stdout, stderr io.Writ
 			if quietSet {
 				in.QuietMinutes = &quiet
 			}
-			in.Scopes = splitList(scopes)
 			return "/memory/consolidate", in, false, nil
-		case "proposals":
-			if len(rest) == 0 || helpRequested(rest) {
-				proposalsUsage(stdout)
-				if len(rest) == 0 {
-					return "", nil, false, errors.New("proposals 需要 list、read、apply 或 reject")
-				}
-				return "", nil, true, nil
-			}
-			sub, subArgs := rest[0], rest[1:]
-			in := ProposalsInput{Action: sub}
-			flags.StringVar(&in.ID, "id", "", "提案 id")
-			flags.StringVar(&in.Status, "status", "", "list 的状态过滤：pending、applied、rejected、all")
-			if err := parseFlags(flags, subArgs); err != nil {
-				return "", nil, false, err
-			}
-			in.ID = flagOrFirstArg(in.ID, flags)
-			if sub != "list" && strings.TrimSpace(in.ID) == "" {
-				return "", nil, false, errors.New("需要提案 id")
-			}
-			return "/memory/proposals", in, false, nil
 		case "topic":
 			if len(rest) == 0 || helpRequested(rest) {
 				topicUsage(stdout)
@@ -236,10 +202,10 @@ func runMemoryCommand(ctx context.Context, args []string, stdout, stderr io.Writ
 			return "/memory/topic", in, false, nil
 		case "route-topics":
 			var in TopicRouteInput
-			flags.StringVar(&in.SessionID, "session", "", "可选会话 id（传入时会记录首轮已路由并防重复）")
-			flags.StringVar(&in.EventID, "event-id", "", "可选事件 id（跨进程幂等重取同一份路由结果）")
+			flags.StringVar(&in.SessionID, "session", "", "可选会话 id（传入时会记录已注入卡和最近提问）")
+			flags.StringVar(&in.EventID, "event-id", "", "可选事件 id（区分相同文本的两条消息）")
 			bindCwdScopeFlags(flags, &in.Cwd, &in.Scope)
-			flags.StringVar(&in.Prompt, "prompt", "", "用户首条提问正文")
+			flags.StringVar(&in.Prompt, "prompt", "", "用户提问正文")
 			flags.Float64Var(&in.Threshold, "threshold", topicRouteDefaultThreshold, "Jev noul 命中阈值")
 			flags.IntVar(&in.TimeoutMs, "timeout-ms", topicRouteDefaultTimeoutMS, "Jev 路由超时毫秒")
 			if err := parseFlags(flags, rest); err != nil {
@@ -248,17 +214,6 @@ func runMemoryCommand(ctx context.Context, args []string, stdout, stderr io.Writ
 			in.Prompt = flagOrJoinArgs(in.Prompt, flags)
 			in.Cwd = resolveClientCwd(in.Cwd)
 			return "/memory/route-topics", in, false, nil
-		case "invalidate":
-			var id string
-			flags.StringVar(&id, "id", "", "记忆 id（如 m_...）")
-			if err := parseFlags(flags, rest); err != nil {
-				return "", nil, false, err
-			}
-			id = flagOrFirstArg(id, flags)
-			if strings.TrimSpace(id) == "" {
-				return "", nil, false, errors.New("需要记忆 id（如 m_...）")
-			}
-			return "/memory/invalidate", memoryIDRequest{MemoryID: id}, false, nil
 		default:
 			memoryUsage(stderr)
 			return "", nil, false, fmt.Errorf("未知的 memory 子命令 %q", action)
@@ -267,53 +222,17 @@ func runMemoryCommand(ctx context.Context, args []string, stdout, stderr io.Writ
 }
 
 func memoryUsage(w io.Writer) {
-	_, _ = fmt.Fprintln(w, "usage: dura memory <add|context|recall|route-topics|topic|trace|read|consolidate|proposals|invalidate|migrate-control-db> [flags]")
+	_, _ = fmt.Fprintln(w, "usage: dura memory <add|context|recall|route-topics|topic|read|consolidate> [flags]")
 	_, _ = fmt.Fprintln(w)
-	_, _ = fmt.Fprintln(w, "  add                追加一条记忆到 ~/.agents/memory/daily/，并立即生效")
-	_, _ = fmt.Fprintln(w, "  context            切面 A：全局常驻薄核 + 按工作区匹配的主题卡 + 当前目录补充记录")
-	_, _ = fmt.Fprintln(w, "  recall             切面 B：检索历史失败锚点，mode=all 时跨全库检索活跃修订、主题卡与会话档案")
+	_, _ = fmt.Fprintln(w, "  add                追加一条记忆到 ~/.agents/memory/daily/并登记事件")
+	_, _ = fmt.Fprintln(w, "  context            读取全局总览与工作区主题卡")
+	_, _ = fmt.Fprintln(w, "  recall             检索主题卡、会话摘要和日记，或按 target 读取全文")
 	_, _ = fmt.Fprintln(w, "  route-topics       增量 Jev 全文主题卡路由（调试或被 UserPromptSubmit/PreInvocation 调用）")
 	_, _ = fmt.Fprintln(w, "  topic              主题卡生命周期管理：list、retire（归档不删盘）、merge、restore")
-	_, _ = fmt.Fprintln(w, "  trace              查看某条记忆的完整修订链与锚点")
-	_, _ = fmt.Fprintln(w, "  read               读取 summary、topics、topics/<slug>.md、topics/archive/<slug>.md、summaries/<文件>.md、profile、index、head 或 daily/YYYY-MM-DD.md")
-	_, _ = fmt.Fprintln(w, "  consolidate        两阶段增量整理：归档会话 summaries/、更新全局薄核、主题卡与避坑锚点")
-	_, _ = fmt.Fprintln(w, "  proposals          列出、查看、确认或拒绝显式记忆整理产生的删除/规则/跨 scope 提案")
-	_, _ = fmt.Fprintln(w, "  invalidate         作废一条活跃记忆（从活跃修订移除，保留修订历史可溯源）")
-	_, _ = fmt.Fprintln(w, "  migrate-control-db 用 SQLite VACUUM INTO 安全迁移旧 Control 数据库并可选导入 preferences.json")
+	_, _ = fmt.Fprintln(w, "  read               读取 summary、topics、topics/<slug>.md、topics/archive/<slug>.md、summaries/<文件>.md或 daily/YYYY-MM-DD.md")
+	_, _ = fmt.Fprintln(w, "  consolidate        两阶段增量整理：归档会话 summaries/、更新全局薄核、主题卡")
 	_, _ = fmt.Fprintln(w)
 	_, _ = fmt.Fprintln(w, `Run "dura memory <subcommand> -h" for its flags.`)
-}
-
-func runMigrateControlDBCommand(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	flags := flag.NewFlagSet("dura memory migrate-control-db", flag.ContinueOnError)
-	flags.SetOutput(stderr)
-	var opts MigrateOptions
-	flags.StringVar(&opts.FromDB, "from", "", "源 Control SQLite 数据库路径（必填）")
-	flags.StringVar(&opts.ToDB, "to", "", "目标 Dura SQLite 数据库路径（必填）")
-	flags.StringVar(&opts.ImportPrefsPath, "import-prefs", "", "可选：旧 Control preferences.json 路径，导入模型与调度配置")
-	flags.StringVar(&opts.ConfigOutPath, "config-out", "", "可选：导出 Dura config.json 路径（默认与 --to 同目录下的 config.json）")
-	flags.BoolVar(&opts.Force, "force", false, "目标数据库已存在时覆盖")
-	if helpRequested(args) {
-		_, _ = fmt.Fprintln(stderr, "usage: dura memory migrate-control-db --from <db> --to <db> [--import-prefs <preferences.json>] [--config-out <config.json>] [--force]")
-		flags.PrintDefaults()
-		return nil
-	}
-	if err := flags.Parse(args); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return nil
-		}
-		return err
-	}
-	report, err := MigrateControlDB(ctx, opts)
-	if err != nil {
-		return err
-	}
-	pretty, err := json.MarshalIndent(report, "", "  ")
-	if err != nil {
-		return err
-	}
-	_, err = fmt.Fprintf(stdout, "%s\n", pretty)
-	return err
 }
 
 func topicUsage(w io.Writer) {
@@ -334,15 +253,6 @@ func helpRequested(args []string) bool {
 		}
 	}
 	return false
-}
-
-func proposalsUsage(w io.Writer) {
-	_, _ = fmt.Fprintln(w, "usage: dura memory proposals <list|read|apply|reject> [-id <id>]")
-	_, _ = fmt.Fprintln(w)
-	_, _ = fmt.Fprintln(w, "  list    列出提案，--status pending|applied|rejected|all")
-	_, _ = fmt.Fprintln(w, "  read    查看一个提案的正文")
-	_, _ = fmt.Fprintln(w, "  apply   确认执行：删除提案把活跃修订标为归档，规则提案写成活跃修订")
-	_, _ = fmt.Fprintln(w, "  reject  拒绝，记忆不受影响")
 }
 
 // parseFlags parses flags, keeping positional arguments for the command to

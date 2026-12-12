@@ -181,7 +181,6 @@ type StatusSnapshot struct {
 	ConsolidateScanSessions bool      `json:"consolidateScanSessions"`
 	Consolidating           bool      `json:"consolidating"`
 	LastConsolidateAt       time.Time `json:"lastConsolidateAt,omitempty"`
-	ActiveRevisions         int       `json:"activeRevisions"`
 }
 
 // DefaultDataDir resolves the Dura data directory:
@@ -429,9 +428,6 @@ func (e *MemoryEngine) StatusSnapshot() StatusSnapshot {
 		ConsolidateScanSessions: cfg.ConsolidateScanSessions,
 		Consolidating:           e.consolidating.Load(),
 		LastConsolidateAt:       e.lastConsolidateRun(cfg.ConsolidateScanSessions),
-	}
-	if e.store != nil && e.store.db != nil {
-		_ = e.store.db.QueryRow(`SELECT COUNT(*) FROM revisions WHERE status = 'active'`).Scan(&snap.ActiveRevisions)
 	}
 	return snap
 }

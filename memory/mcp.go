@@ -11,11 +11,7 @@ import (
 	"strings"
 )
 
-// The MCP server is deliberately four pure memory tools (`memory_add`,
-// `memory_context`, `memory_recall`, `memory_trace`). Each harness gets the
-// same four and nothing else: an agent's context is expensive, and a memory
-// facade that grows to forty tools is the failure this design avoids. Everything
-// an agent needs to do exists as an action inside one of them.
+// The MCP server exposes the Markdown memory surface over stdio.
 
 const (
 	mcpProtocolVersion = "2024-11-05"
@@ -49,7 +45,7 @@ func memoryTools() []mcpTool {
 	"required":["text"]
 }`)},
 		{Name: "memory_context",
-			Description: "读取当前全局常驻薄核（memory_summary.md）、按当前工作区自动匹配的主题记忆卡（core/topics/）与当前目录补充记忆。",
+			Description: "读取当前全局常驻薄核（memory_summary.md）与按当前工作区自动匹配的主题卡。",
 			InputSchema: json.RawMessage(`{
 	"type":"object",
 	"properties":{
@@ -58,27 +54,19 @@ func memoryTools() []mcpTool {
 	}
 }`)},
 		{Name: "memory_recall",
-			Description: "跨全库检索历史记忆、主题记忆卡（topics/）、会话档案（summaries/）与失败避坑锚点（anchors）。不限当前目录，可随时查任何项目、VPS/代理运维、健身生活、面经或历史报错。",
+			Description: "用 query 检索主题卡、会话摘要和日记，或用 target 读取 readKey 指向的全文。",
 			InputSchema: json.RawMessage(`{
 	"type":"object",
 	"properties":{
 		"query":{"type":"string","description":"想查的主题、症状、报错或关键词"},
+		"target":{"type":"string","description":"检索结果中的 readKey"},
+		"useJev":{"type":"boolean","description":"可选，用 Jev 重排候选"},
 		"files":{"type":"array","items":{"type":"string"},"description":"可选，当前涉及的文件路径"},
 		"scope":{"type":"string","description":"可选，显式 scope（用于加权优先）"},
 		"cwd":{"type":"string","description":"当前工作目录"},
-		"mode":{"type":"string","enum":["all","anchor"],"description":"all（默认）跨全库检索活跃记忆、主题卡、会话档案与失败锚点；anchor 只按失败轨迹匹配"},
 		"limit":{"type":"integer","description":"最多返回条数，默认 5"}
 	},
-	"required":["query"]
-}`)},
-		{Name: "memory_trace",
-			Description: "溯源或下钻原文：给 memory_id 返回完整修订链（v1 被推翻 → v2 生效）与关联锚点；给 target 读取 summary、topics、topics/<slug>.md、summaries/<文件名>.md、profile、index、head 或 daily/YYYY-MM-DD.md。",
-			InputSchema: json.RawMessage(`{
-	"type":"object",
-	"properties":{
-		"memory_id":{"type":"string","description":"要溯源的记忆 id"},
-		"target":{"type":"string","description":"读取目标：summary、topics、topics/<slug>.md、summaries/<文件名>.md、profile、index、head、daily/YYYY-MM-DD.md 或某条记忆 id"}
-	}
+	"oneOf":[{"required":["query"]},{"required":["target"]}]
 }`)},
 	}
 }
@@ -119,7 +107,7 @@ const (
 	mcpInternalError  = -32603
 )
 
-// RunMCP serves the 4-tool memory MCP protocol over stdio until stdin closes.
+// RunMCP serves the three-tool memory MCP protocol over stdio until stdin closes.
 func RunMCP(ctx context.Context, in io.Reader, out io.Writer) error {
 	return runMCP(ctx, in, out)
 }
@@ -130,7 +118,7 @@ func RunMCPCommand(ctx context.Context, args []string, in io.Reader, out io.Writ
 		return fmt.Errorf("未知参数 %q", args[0])
 	}
 	if len(args) > 0 {
-		_, _ = fmt.Fprintln(out, "usage: dura mcp\n\n以换行分隔的 JSON-RPC 2.0 在 stdio 上提供 4 个记忆工具。")
+		_, _ = fmt.Fprintln(out, "usage: dura mcp\n\n以换行分隔的 JSON-RPC 2.0 在 stdio 上提供 3 个记忆工具。")
 		return nil
 	}
 	return runMCP(ctx, in, out)
@@ -213,7 +201,7 @@ func (s *mcpServer) dispatch(ctx context.Context, request mcpRequest) (any, erro
 			},
 			"serverInfo": map[string]string{"name": mcpServerName, "version": mcpServerVersion},
 			"instructions": "Dura 记忆门面。开局用 memory_context，卡住或报错时用 memory_recall，" +
-				"值得长期保留的结论用 memory_add，溯源用 memory_trace。",
+				"长期结论用 memory_add 保存。memory_recall 支持检索和读取全文。",
 		}, nil
 	case "notifications/initialized", "initialized":
 		return nil, nil
@@ -294,35 +282,9 @@ func (s *mcpServer) callTool(ctx context.Context, name string, arguments json.Ra
 		if err != nil {
 			return nil, err
 		}
-		if strings.TrimSpace(in.Mode) == "" {
-			in.Mode = "all"
-		}
 		in.Cwd = resolveClientCwd(in.Cwd)
 		return callMCP[MemoryRecallResult](ctx, s.access, "/memory/recall", in)
-	case "memory_trace":
-		in, err := decodeMCPArgs[struct {
-			MemoryID string `json:"memory_id"`
-			Target   string `json:"target"`
-		}](arguments, name)
-		if err != nil {
-			return nil, err
-		}
-		memoryID := strings.TrimSpace(in.MemoryID)
-		target := strings.TrimSpace(in.Target)
-		// A bare target that looks like an id is a memory id: the two
-		// readings share one tool, so the shape decides.
-		if memoryID == "" && strings.HasPrefix(target, "m_") {
-			memoryID, target = target, ""
-		}
-		switch {
-		case memoryID != "" && target != "":
-			return nil, errors.New("memory_trace 的 memory_id 与 target 只能给一个")
-		case memoryID != "":
-			return callMCP[MemoryTraceResult](ctx, s.access, "/memory/trace", map[string]string{"memoryId": memoryID})
-		case target != "":
-			return callMCP[MemoryReadResult](ctx, s.access, "/memory/read", map[string]string{"target": target})
-		}
-		return nil, errors.New("memory_trace 需要 memory_id 或 target")
+
 	}
 	return nil, fmt.Errorf("没有名为 %s 的工具", name)
 }

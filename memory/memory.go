@@ -3,8 +3,6 @@ package memory
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
-	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -23,22 +21,15 @@ import (
 // The memory engine is the one writer of the human-readable Markdown memory
 // and of the event journal that backs it. Scope resolution lives here too:
 // every harness writes through `dura memory add`, and the scope it lands in
-// must be the same string from any git worktree of the same repository, or the
-// scoped head of one checkout would be invisible from another.
+// must be the same string from any git worktree of the same repository.
 
 const (
 	// memoryGlobalScope is the scope every project can read.
 	memoryGlobalScope = "global"
-	memoryProfileFile = "core/profile.md"
-	memoryIndexFile   = "core/index.md"
-	memoryProjectDir  = "core/projects"
 	memoryDailyDir    = "daily"
 
 	memoryMaxRunes     = 8000
-	memoryProfileBytes = 4000
-	memoryHeadBytes    = 4000
-	memoryIndexBytes   = 1500
-	memoryReadBytes    = 512 << 10
+	memoryExcerptBytes = 4000
 )
 
 // Memory kinds describe what a daily entry says, not where it came from.
@@ -84,10 +75,6 @@ type MemoryEngine struct {
 	// topicMu serializes topic card lifecycle commits inside one process
 	// alongside the cross-process flock on core/topics/.lifecycle.lock.
 	topicMu sync.Mutex
-
-	// stage1LookupActiveRev overrides activeRevisionRowTx inside
-	// recordStage1Lessons for fault-injection tests; nil uses activeRevisionRowTx.
-	stage1LookupActiveRev func(tx *sql.Tx, memoryID string) (MemoryRevision, bool, error)
 }
 
 func newMemoryEngine(store *Store, files *SafeFS, root string, cfg Config) *MemoryEngine {
@@ -398,22 +385,6 @@ func normalizeRemoteURL(raw string) string {
 
 // memorySlug names a scope's generated head file. The hash suffix keeps two
 // scopes that differ only by punctuation from sharing a file.
-func memorySlug(scope string) string {
-	mapped := strings.Map(func(r rune) rune {
-		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '_':
-			return r
-		}
-		return '-'
-	}, scope)
-	collapsed := strings.Join(strings.FieldsFunc(mapped, func(r rune) bool { return r == '-' }), "-")
-	if collapsed == "" {
-		collapsed = "scope"
-	}
-	sum := sha256.Sum256([]byte(scope))
-	return collapsed + "-" + hex.EncodeToString(sum[:4])
-}
-
 // MemoryAddInput is one thing a harness wants remembered.
 type MemoryAddInput struct {
 	Text    string   `json:"text"`
@@ -504,59 +475,13 @@ func (e *MemoryEngine) AddMemory(ctx context.Context, in MemoryAddInput) (Memory
 		repo = ""
 	}
 	ts := now.Format(time.RFC3339)
-	if _, err := e.store.db.Exec(`INSERT INTO events
+	if _, err := e.store.db.ExecContext(ctx, `INSERT INTO events
 		(id, source, kind, scope, repo, cwd, branch, commit_sha, session_id, turn_seq, ts, payload_ref, body, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		id, source, kind, scope.Scope, repo, scope.Cwd, scope.Branch, scope.Commit,
 		session, in.Turn, ts, payloadRef, text, ts); err != nil {
 		return MemoryAddResult{}, fmt.Errorf("记忆已写入 %s，但登记事件失败：%w", filepath.ToSlash(rel), err)
 	}
-	// Make explicit memories immediately visible in Scoped Head, SessionStart
-	// injection, and the UI without waiting for a consolidation pass. A later
-	// consolidation pass still sees both this active revision and the event, so
-	// it can merge, deduplicate or supersede it into v2.
-	revTitle := title
-	if revTitle == "" {
-		revTitle = firstLineOf(text)
-	}
-	revAction := memoryAction{
-		Op:           "add",
-		Scope:        scope.Scope,
-		Kind:         kind,
-		Title:        revTitle,
-		Content:      text,
-		EvidenceRefs: []string{payloadRef},
-	}
-	var anchors []memoryAnchorSpec
-	if kind == "pitfall" || kind == "failure" {
-		anchorType := "pitfall"
-		if kind == "failure" {
-			anchorType = "error_symptom"
-		}
-		sig := revTitle
-		if first := firstLineOf(text); first != "" && first != revTitle {
-			sig = revTitle + "：" + first
-		}
-		anchors = append(anchors, memoryAnchorSpec{
-			AnchorType: anchorType,
-			Signature:  truncateBytes(oneLineText(sig), memoryAnchorSignatureRunes),
-			Files:      files,
-			Weight:     anchorTypeWeight[anchorType],
-		})
-	}
-	revisionID := newRevisionID()
-	if err := e.storeActions(func(tx *sql.Tx) error {
-		if err := insertRevision(tx, revisionID, id, "", scope.Scope, revAction, ts); err != nil {
-			return err
-		}
-		if len(anchors) > 0 {
-			return insertAnchors(tx, id, revisionID, scope.Scope, anchors, ts)
-		}
-		return nil
-	}); err != nil {
-		return MemoryAddResult{}, fmt.Errorf("记忆已写入 %s，但写入活跃修订失败：%w", filepath.ToSlash(rel), err)
-	}
-	_, _ = e.projectMemory(ctx)
 	return MemoryAddResult{ID: id, Scope: scope.Scope, Kind: kind, Source: source, Origin: origin,
 		TS: now, Path: filepath.ToSlash(rel), PayloadRef: payloadRef,
 		Branch: scope.Branch, Commit: scope.Commit, Cwd: scope.Cwd}, nil
@@ -701,35 +626,4 @@ func isHexSHA(s string) bool {
 		}
 	}
 	return true
-}
-
-// InvalidateMemory marks every active revision of one memory as invalidated so
-// it leaves Scoped Head and SessionStart injection while keeping its revision
-// history intact for trace lookups.
-func (e *MemoryEngine) InvalidateMemory(ctx context.Context, memoryID string) error {
-	if e == nil || e.store == nil {
-		return errors.New("记忆存储未打开")
-	}
-	memoryID = strings.TrimSpace(memoryID)
-	if memoryID == "" {
-		return errors.New("需要 memory_id")
-	}
-	var scope string
-	err := e.store.db.QueryRow(`SELECT scope FROM revisions
-		WHERE memory_id = ? AND status = 'active' LIMIT 1`, memoryID).Scan(&scope)
-	if errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("%w：%s", errMemoryMissing, memoryID)
-	}
-	if err != nil {
-		return err
-	}
-	stamp := e.now().UTC().Format(time.RFC3339)
-	if _, err := e.store.db.Exec(`UPDATE revisions SET status = 'invalidated', invalid_at = ?
-		WHERE memory_id = ? AND status = 'active'`, stamp, memoryID); err != nil {
-		return err
-	}
-	if _, err := e.projectMemory(ctx); err != nil {
-		return err
-	}
-	return nil
 }

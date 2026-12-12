@@ -2,6 +2,7 @@ package memory
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -1094,7 +1095,7 @@ func formatTopicsIndexWithArchive(cards, archived []MemoryTopicCard) string {
 		b.WriteByte('\n')
 	}
 	if len(archived) > 0 {
-		b.WriteString("\n## 已归档主题卡（可随时用 memory_trace 读取或恢复）\n\n")
+		b.WriteString("\n## 已归档主题卡（可随时用 memory_recall 的 target 参数读取或恢复）\n\n")
 		for _, c := range archived {
 			fmt.Fprintf(&b, "- **%s** (`%s`)", c.Title, c.ReadKey)
 			if c.MergedInto != "" {
@@ -1171,4 +1172,47 @@ func cleanTopicRelated(selfSlug string, in []string, allowed map[string]bool) []
 		}
 	}
 	return out
+}
+
+func yamlScalar(value string) string {
+	value = oneLineText(value)
+	if value == "" {
+		return "\"\""
+	}
+	if strings.ContainsAny(value, ":#\"'\n{}[]&*!|>%@`") {
+		data, err := json.Marshal(value)
+		if err == nil {
+			return string(data)
+		}
+	}
+	return value
+}
+
+func splitFrontmatter(text string) (string, string, bool) {
+	trimmed := strings.TrimLeft(text, "\n")
+	if !strings.HasPrefix(trimmed, "---\n") {
+		return "", text, false
+	}
+	rest := strings.TrimPrefix(trimmed, "---\n")
+	end := strings.Index(rest, "\n---")
+	if end < 0 {
+		return "", text, false
+	}
+	front := rest[:end]
+	body := strings.TrimPrefix(rest[end+4:], "\n")
+	return front, body, true
+}
+
+func unquoteFrontmatterScalar(raw string) string {
+	return strings.TrimSpace(strings.Trim(strings.TrimSpace(raw), `"'`))
+}
+
+func walkFrontmatterKV(front string, visit func(key, value string)) {
+	for _, line := range strings.Split(front, "\n") {
+		key, value, found := strings.Cut(line, ":")
+		if !found {
+			continue
+		}
+		visit(strings.TrimSpace(key), unquoteFrontmatterScalar(value))
+	}
 }

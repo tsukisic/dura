@@ -275,14 +275,3 @@ func TestNewChatClientDefaultsAndEndpointDerivation(t *testing.T) {
 		t.Fatalf("custom endpoint: %q", got)
 	}
 }
-
-func TestFTSQueryQuotesWordsAndDropsOperators(t *testing.T) {
-	got := ftsQuery(`store.go: panic: nil map OR * (x) "quoted"`)
-	want := `"store" AND "go" AND "panic" AND "nil" AND "map" AND "OR" AND "x" AND "quoted"`
-	if got != want {
-		t.Fatalf("match query:\n got %q\nwant %q", got, want)
-	}
-	if ftsQuery("   ") != "" {
-		t.Fatal("blank query should not match everything")
-	}
-}

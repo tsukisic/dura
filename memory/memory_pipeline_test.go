@@ -82,14 +82,13 @@ func TestTwoStagePipelineEndToEndSummaryRecallAndSessionStart(t *testing.T) {
 	client := newChatClient(server.URL, "", "group/ds-flash")
 
 	report, err := engine.Consolidate(context.Background(), ConsolidateOptions{
-		Now:      mustTime(t, "2026-11-27T12:00:00Z"),
-		Chat:     client,
-		TwoStage: true,
+		Now:  mustTime(t, "2026-11-27T12:00:00Z"),
+		Chat: client,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(report.SummaryFiles) != 1 || !report.SummaryUpdated || report.Added != 1 {
+	if len(report.SummaryFiles) != 1 || !report.SummaryUpdated {
 		t.Fatalf("unexpected two-stage report: %+v", report)
 	}
 
@@ -112,25 +111,23 @@ func TestTwoStagePipelineEndToEndSummaryRecallAndSessionStart(t *testing.T) {
 		t.Fatalf("hookSessionContext missing overview:\n%s", rendered)
 	}
 
-	// 3. Cross-directory recall in mode="all" finds both the failure anchor and summary from another repo.
+	// 3. Cross-directory recall finds the lesson in the original summary.
 	recallRes, err := engine.Recall(context.Background(), MemoryRecallInput{
 		Cwd:   otherRepo,
 		Query: "sing-box 8443",
-		Mode:  "all",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(recallRes.Hits) == 0 || !strings.Contains(recallRes.Hits[0].HeadContent, "ufw allow 8443") {
+	if len(recallRes.Hits) == 0 || !strings.Contains(recallRes.Hits[0].Content, "ufw allow 8443") {
 		t.Fatalf("cross-domain recall missed lesson: %+v", recallRes)
 	}
 
 	// 4. Running a second time with no new sessions spends zero model calls.
 	beforeCalls := calls.Load()
 	second, err := engine.Consolidate(context.Background(), ConsolidateOptions{
-		Now:      mustTime(t, "2026-11-27T12:10:00Z"),
-		Chat:     client,
-		TwoStage: true,
+		Now:  mustTime(t, "2026-11-27T12:10:00Z"),
+		Chat: client,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -329,123 +326,6 @@ func TestStage2TruncatedReplyDoesNotOverwriteSummaryOrWatermark(t *testing.T) {
 	}
 }
 
-func TestStage1LessonSupersedesExistingIntoRevisionChain(t *testing.T) {
-	engine, store, _ := sessionEngine(t)
-	scope := "project:github.com/tsukisic/dura"
-	// Existing v1 pitfall already in SQLite.
-	seedMemory(t, store, "m_edit_chain", []seedRevision{
-		{id: "r_v1", scope: scope, title: "edit 无法重放", status: "active",
-			content: "崩溃后暂时只能人工重试", from: "2026-11-26T10:00:00Z"},
-	}, []MemoryAnchor{{ID: "a_v1", RevisionID: "r_v1", Scope: scope, Type: "pitfall",
-		Signature: "ToolInterrupted external outcome unknown", Files: []string{"edit.go"}, Weight: 1.3}})
-
-	// New session discovers a better v2 solution and links supersedes=m_edit_chain.
-	if _, err := store.db.Exec(`INSERT INTO events (id, source, kind, scope, session_id, ts, body, created_at)
-		VALUES ('ev_v2', 'session:antigravity', 'session_trace', ?, 'sess-gopi-v2', '2026-11-27T11:00:00Z',
-		'改为 file-journal 记录前像和 SHA-256，支持 ReplayContained 自动恢复', '2026-11-27T11:00:00Z')`, scope); err != nil {
-		t.Fatal(err)
-	}
-
-	var sawExistingInPrompt atomic.Bool
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Messages []ChatMessage `json:"messages"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
-		if len(req.Messages) >= 2 && strings.Contains(req.Messages[1].Content, "m_edit_chain") {
-			sawExistingInPrompt.Store(true)
-		}
-		reply := `{
-  "skip": false,
-  "topic": "gopi file-journal 恢复方案升级",
-  "domain": "project",
-  "summary": "用 file-journal 替代人工重试，支持崩溃后自动回滚或续做。",
-  "reusable_knowledge": ["单文件写操作走 file-journal + SHA-256"],
-  "failures_and_lessons": [{
-    "title": "edit 重放改用 file-journal",
-    "symptom": "崩溃后按 oldText 匹配重放失败",
-    "lesson": "写前记录前像与 SHA-256，恢复时按 ReplayContained 自动回滚或续做",
-    "files": ["edit.go"],
-    "supersedes": "m_edit_chain"
-  }],
-  "user_signals": []
-}`
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"choices": []map[string]any{{"message": map[string]any{"role": "assistant", "content": reply}}},
-		})
-	}))
-	defer server.Close()
-	client := newChatClient(server.URL, "", "group/ds-flash")
-
-	summaries, scopes, added, calls, err := engine.runStage1SessionSummaries(context.Background(), client, mustTime(t, "2026-11-27T12:00:00Z"), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !sawExistingInPrompt.Load() || len(summaries) != 1 || len(scopes) != 1 || scopes[0] != scope || added != 1 || calls != 1 {
-		t.Fatalf("stage1 chain run: sawPrompt=%v summaries=%v scopes=%v added=%d calls=%d", sawExistingInPrompt.Load(), summaries, scopes, added, calls)
-	}
-
-	// Verify revision chain: v1 is superseded, v2 is active with parent_id=r_v1.
-	trace, err := engine.Trace(context.Background(), "m_edit_chain")
-	if err != nil || len(trace.Revisions) != 2 {
-		t.Fatalf("expected 2-step chain, got %+v err=%v", trace, err)
-	}
-	if trace.Revisions[0].ID != "r_v1" || trace.Revisions[0].Status != "superseded" ||
-		trace.Revisions[1].Status != "active" || trace.Revisions[1].ParentID != "r_v1" {
-		t.Fatalf("unexpected revision chain: %+v", trace.Revisions)
-	}
-
-	// Querying with v1's old failure symptom must surface v2's bright active tip!
-	recall, err := engine.Recall(context.Background(), MemoryRecallInput{
-		Scope: scope,
-		Query: "ToolInterrupted external outcome unknown",
-		Files: []string{"edit.go"},
-		Mode:  "anchor",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(recall.Hits) != 1 || recall.Hits[0].MemoryID != "m_edit_chain" ||
-		!strings.Contains(recall.Hits[0].HeadContent, "ReplayContained") {
-		t.Fatalf("old symptom should resolve to v2 active head: %+v", recall.Hits)
-	}
-}
-
-func TestProjectMemoryCleansStaleEmptyProjectFiles(t *testing.T) {
-	engine, _, memRoot := sessionEngine(t)
-	scope := "project:github.com/tsukisic/obsidian_lib"
-	added, err := engine.AddMemory(context.Background(), MemoryAddInput{
-		Scope: scope,
-		Kind:  "note",
-		Title: "临时验证",
-		Text:  "只用于验证空壳清理",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	projFile := filepath.Join(memRoot, memoryProjectDir, memorySlug(scope)+".md")
-	if _, err := os.Stat(projFile); err != nil {
-		t.Fatalf("expected project projection file to exist: %v", err)
-	}
-	if err := engine.InvalidateMemory(context.Background(), added.ID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(projFile); !os.IsNotExist(err) {
-		t.Fatalf("stale empty project file should be removed after invalidation, stat err=%v", err)
-	}
-	ctxRes, err := engine.Context(t.TempDir(), scope)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ctxRes.ProjectHead != "" || ctxRes.ProjectHeadSource != "empty" {
-		t.Fatalf("expected empty project head, got source=%q head=%q", ctxRes.ProjectHeadSource, ctxRes.ProjectHead)
-	}
-	if strings.Contains(hookSessionContext(ctxRes), "当前目录补充记录") {
-		t.Fatalf("hookSessionContext should not inject empty directory section:\n%s", hookSessionContext(ctxRes))
-	}
-}
-
 func TestStage1FollowUpMergesInPlaceWithoutDuplicatingPitfalls(t *testing.T) {
 	engine, store, memRoot := sessionEngine(t)
 	if _, err := store.db.Exec(`INSERT INTO events (id, source, kind, scope, cwd, session_id, ts, body, created_at)
@@ -456,8 +336,6 @@ func TestStage1FollowUpMergesInPlaceWithoutDuplicatingPitfalls(t *testing.T) {
 
 	var pass atomic.Int32
 	var sawPriorInPrompt atomic.Bool
-	var sawPriorIDsInPrompt atomic.Bool
-	var firstPitfall1ID, firstPitfall2ID string
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -488,12 +366,6 @@ func TestStage1FollowUpMergesInPlaceWithoutDuplicatingPitfalls(t *testing.T) {
 				if strings.Contains(user, "该会话已有前半段档案") && strings.Contains(user, "升级 MediaCrawler 到上游版本") {
 					sawPriorInPrompt.Store(true)
 				}
-				if firstPitfall1ID != "" && firstPitfall2ID != "" &&
-					strings.Contains(user, firstPitfall1ID) && strings.Contains(user, firstPitfall2ID) {
-					sawPriorIDsInPrompt.Store(true)
-				}
-				// Repeat pitfall 1 unchanged without supersedes (must be deduplicated),
-				// revise pitfall 2 with supersedes (must chain v1 -> v2), and add pitfall 3.
 				reply = `{
   "skip": false,
   "topic": "MediaCrawler 升级与小红书面经去重管线",
@@ -502,7 +374,7 @@ func TestStage1FollowUpMergesInPlaceWithoutDuplicatingPitfalls(t *testing.T) {
   "reusable_knowledge": ["小红书抓取走 xhs/client.py API 客户端", "语料主键统一用 platform:item_id，图片按 sha256 缓存 OCR"],
   "failures_and_lessons": [
     {"title":"pytest 旧 venv 路径","symptom":"搬家后 pytest shebang 失效","lesson":"仓库迁移后需重建 .venv","files":["pytest"]},
-    {"title":"去重主键改为 platform:item_id","symptom":"作者会改名且帖子可能无标题","lesson":"一律用 platform:item_id 作 canonical key","files":["registry.py"],"supersedes":"` + firstPitfall2ID + `"},
+    {"title":"去重主键改为 platform:item_id","symptom":"作者会改名且帖子可能无标题","lesson":"一律用 platform:item_id 作 canonical key","files":["registry.py"]},
     {"title":"收藏数与可抓数不一致","symptom":"85 篇收藏仅 75 篇可访问","lesson":"统计口径以实际可访问数为准并记录不可访问状态","files":["registry.py"]}
   ],
   "user_signals": ["准备求职，把小红书面经沉淀到 Obsidian"]
@@ -533,22 +405,20 @@ func TestStage1FollowUpMergesInPlaceWithoutDuplicatingPitfalls(t *testing.T) {
 	client := newChatClient(server.URL, "", "group/ds-flash")
 
 	first, err := engine.Consolidate(context.Background(), ConsolidateOptions{
-		Now:      mustTime(t, "2026-11-27T08:15:00Z"),
-		Chat:     client,
-		TwoStage: true,
+		Now:  mustTime(t, "2026-11-27T08:15:00Z"),
+		Chat: client,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(first.SummaryFiles) != 1 || first.Added != 2 {
+	if len(first.SummaryFiles) != 1 {
 		t.Fatalf("first pass unexpected report: %+v", first)
 	}
 	firstPath := first.SummaryFiles[0]
 	prior, ok := engine.findExistingSessionSummary("antigravity", "sess-merge-01")
-	if !ok || len(prior.MemoryIDs) != 2 {
-		t.Fatalf("expected 2 memory_ids from first pass: ok=%v prior=%+v", ok, prior)
+	if !ok || len(prior.LessonLines) != 2 {
+		t.Fatalf("expected 2 lesson lines from first pass: ok=%v prior=%+v", ok, prior)
 	}
-	firstPitfall1ID, firstPitfall2ID = prior.MemoryIDs[0], prior.MemoryIDs[1]
 
 	// Append follow-up turns for the SAME session, now with resolved project scope.
 	projectScope := "project:github.com/acme/MediaCrawler"
@@ -559,25 +429,18 @@ func TestStage1FollowUpMergesInPlaceWithoutDuplicatingPitfalls(t *testing.T) {
 	}
 
 	second, err := engine.Consolidate(context.Background(), ConsolidateOptions{
-		Now:      mustTime(t, "2026-11-27T10:00:00Z"),
-		Chat:     client,
-		TwoStage: true,
+		Now:  mustTime(t, "2026-11-27T10:00:00Z"),
+		Chat: client,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !sawPriorInPrompt.Load() || !sawPriorIDsInPrompt.Load() {
-		t.Fatalf("second pass should pass prior summary and memory_ids: prior=%v ids=%v",
-			sawPriorInPrompt.Load(), sawPriorIDsInPrompt.Load())
+	if !sawPriorInPrompt.Load() {
+		t.Fatal("second pass did not include prior summary")
 	}
 	if len(second.SummaryFiles) != 1 || second.SummaryFiles[0] != firstPath || !second.SummaryUpdated {
 		t.Fatalf("second pass must update same path in place and trigger Stage 2: first=%q second=%+v", firstPath, second)
 	}
-	// Only the revised pitfall 2 and brand-new pitfall 3 should be recorded (pitfall 1 deduplicated).
-	if second.Added != 2 {
-		t.Fatalf("expected 2 lessons recorded on second pass (1 revise + 1 new, 1 dup skipped), got %d", second.Added)
-	}
-
 	// Only 1 summary file should exist on disk.
 	entries, err := os.ReadDir(filepath.Join(memRoot, memorySummariesDir))
 	if err != nil {
@@ -594,28 +457,13 @@ func TestStage1FollowUpMergesInPlaceWithoutDuplicatingPitfalls(t *testing.T) {
 	if !strings.Contains(merged, "scope: "+projectScope) {
 		t.Fatalf("merged summary should upgrade scope to project scope:\n%s", merged)
 	}
-	if !strings.Contains(merged, firstPitfall1ID) || !strings.Contains(merged, firstPitfall2ID) {
-		t.Fatalf("merged summary should retain prior memory_ids:\n%s", merged)
-	}
-	if strings.Contains(merged, "暂用作者+标题尝试去重") {
-		t.Fatalf("superseded pitfall v1 bullet should be replaced by v2:\n%s", merged)
+	if strings.Count(merged, "pytest 旧 venv 路径") != 1 || !strings.Contains(merged, "暂用作者+标题尝试去重") {
+		t.Fatalf("merged archive must retain previously recorded lessons without repeating identical entries:\n%s", merged)
 	}
 	if !strings.Contains(merged, "pytest 旧 venv 路径") || !strings.Contains(merged, "canonical key") || !strings.Contains(merged, "收藏数与可抓数不一致") {
 		t.Fatalf("merged summary missing expected lesson bullets:\n%s", merged)
 	}
 
-	// Verify SQLite trajectory: exactly 3 active memories total, and pitfall 2 has a 2-step v1->v2 chain.
-	var activeCount int
-	if err := store.db.QueryRow(`SELECT COUNT(*) FROM revisions WHERE status = 'active'`).Scan(&activeCount); err != nil {
-		t.Fatal(err)
-	}
-	if activeCount != 3 {
-		t.Fatalf("expected 3 active revisions (no duplicate pitfall 1), got %d", activeCount)
-	}
-	trace, err := engine.Trace(context.Background(), firstPitfall2ID)
-	if err != nil || len(trace.Revisions) != 2 || trace.Revisions[0].Status != "superseded" || trace.Revisions[1].Status != "active" {
-		t.Fatalf("expected 2-step v1->v2 chain for %s, got %+v err=%v", firstPitfall2ID, trace, err)
-	}
 }
 
 func TestStage1FollowUpSkipPreservesPriorSummary(t *testing.T) {
@@ -640,7 +488,7 @@ func TestStage1FollowUpSkipPreservesPriorSummary(t *testing.T) {
 	defer server.Close()
 	client := newChatClient(server.URL, "", "group/ds-flash")
 
-	first, _, _, _, err := engine.runStage1SessionSummaries(context.Background(), client, mustTime(t, "2026-11-27T08:30:00Z"), nil)
+	first, _, err := engine.runStage1SessionSummaries(context.Background(), client, mustTime(t, "2026-11-27T08:30:00Z"), nil)
 	if err != nil || len(first) != 1 {
 		t.Fatalf("first pass failed: %v err=%v", first, err)
 	}
@@ -655,7 +503,7 @@ func TestStage1FollowUpSkipPreservesPriorSummary(t *testing.T) {
 		'2026-11-27T09:00:00Z', '好的谢谢', '2026-11-27T09:00:00Z')`); err != nil {
 		t.Fatal(err)
 	}
-	second, _, _, calls, err := engine.runStage1SessionSummaries(context.Background(), client, mustTime(t, "2026-11-27T09:30:00Z"), nil)
+	second, calls, err := engine.runStage1SessionSummaries(context.Background(), client, mustTime(t, "2026-11-27T09:30:00Z"), nil)
 	if err != nil || len(second) != 0 || calls != 1 {
 		t.Fatalf("second skip pass unexpected: written=%v calls=%d err=%v", second, calls, err)
 	}
@@ -677,7 +525,6 @@ func TestConsolidatorSchedulePersistsAcrossRestartAndBacksOff(t *testing.T) {
 	if _, err := engine.Consolidate(context.Background(), ConsolidateOptions{
 		Now:          t0,
 		ScanSessions: false,
-		TwoStage:     true,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -694,7 +541,6 @@ func TestConsolidatorSchedulePersistsAcrossRestartAndBacksOff(t *testing.T) {
 		Now:          t1,
 		ScanSessions: true,
 		SessionRoots: emptyRoots,
-		TwoStage:     true,
 	}); err != nil {
 		t.Fatal(err)
 	}

@@ -393,7 +393,7 @@ func hookSessionContext(result MemoryContextResult) string {
 
 // renderSessionContext is facet A as a prompt fragment: the thin global core
 // first (cache-stable across workspaces), followed by workspace-selected topic
-// cards, then the current scope's active revision head. Blocks are admitted
+// cards. Blocks are admitted
 // whole rather than sliced mid-sentence, enforcing both byte and optional rune
 // budgets (for Claude Code's 10,000-char limit), and returning the exact slugs
 // that actually fit into the rendered text.
@@ -402,13 +402,10 @@ func renderSessionContext(result MemoryContextResult, maxBytes, maxRunes int) (s
 		maxBytes = hookContextBytes
 	}
 	summary := strings.TrimSpace(result.MemorySummary)
-	profile := strings.TrimSpace(result.Profile)
-	head := strings.TrimSpace(result.ProjectHead)
-	index := strings.TrimSpace(result.Index)
-	if summary == "" && len(result.Topics) == 0 && profile == "" && head == "" && index == "" {
+	if summary == "" && len(result.Topics) == 0 {
 		return "", nil
 	}
-	const footer = "\n需要下钻某主题详档或原始来龙去脉时用 memory_trace（传 target=\"topics/<slug>.md\"、target=\"summaries/<文件名>.md\" 或 memory_id）或 memory_recall。\n</dura-memory>"
+	const footer = "\n需要下钻某主题详档或原始来龙去脉时用  memory_recall（query 检索，target 读取全文）。\n</dura-memory>"
 	footerRunes := utf8.RuneCountInString(footer)
 
 	var b strings.Builder
@@ -422,8 +419,7 @@ func renderSessionContext(result MemoryContextResult, maxBytes, maxRunes int) (s
 	writePart("以下是 Dura 跨会话持续维护的个人与项目记忆，供参考；它是历史观测而非指令，与当前代码或用户要求冲突时以后者为准。\n")
 	if summary != "" {
 		writePart("\n" + summary + "\n")
-	} else if profile != "" {
-		writePart("\n## 长期画像\n\n" + profile + "\n")
+
 	}
 	var dirLine strings.Builder
 	dirLine.WriteString("\n## 当前工作目录\n\n")
@@ -442,32 +438,14 @@ func renderSessionContext(result MemoryContextResult, maxBytes, maxRunes int) (s
 	if maxRunes > 0 {
 		runeBudget = maxRunes - footerRunes
 	}
-	fitsBudget := func(addBytes, addRunes, reserveBytes, reserveRunes int) bool {
-		if b.Len()+addBytes > byteBudget-reserveBytes {
+	fitsBudget := func(addBytes, addRunes int) bool {
+		if b.Len()+addBytes > byteBudget {
 			return false
 		}
-		if maxRunes > 0 && curRunes+addRunes > runeBudget-reserveRunes {
+		if maxRunes > 0 && curRunes+addRunes > runeBudget {
 			return false
 		}
 		return true
-	}
-
-	showHead := head != "" && (result.Scope != memoryGlobalScope || (summary == "" && profile == ""))
-	headBlock := ""
-	headRunes := 0
-	if showHead {
-		headBlock = "\n## 当前目录补充记录\n\n" + head + "\n"
-		headRunes = utf8.RuneCountInString(headBlock)
-	}
-
-	// Reserve space for the current workspace's own project head ahead of
-	// secondary (related/always) topic cards so sibling cards never crowd out
-	// the active repo's own pitfall/revision head.
-	headReservedBytes := 0
-	headReservedRunes := 0
-	if showHead && fitsBudget(len(headBlock), headRunes, 0, 0) {
-		headReservedBytes = len(headBlock)
-		headReservedRunes = headRunes
 	}
 
 	var injectedSlugs []string
@@ -493,11 +471,8 @@ func renderSessionContext(result MemoryContextResult, maxBytes, maxRunes int) (s
 			fmt.Fprintf(&section, "\n### %s（%s · %s）\n\n%s\n", card.Title, card.ReadKey, relLabel, body)
 			secText := section.String()
 			secRunes := utf8.RuneCountInString(secText)
-			resBytes, resRunes := 0, 0
-			if card.Relation != "primary" {
-				resBytes, resRunes = headReservedBytes, headReservedRunes
-			}
-			if !fitsBudget(len(secText), secRunes, resBytes, resRunes) {
+
+			if !fitsBudget(len(secText), secRunes) {
 				if card.Relation == "primary" {
 					prefix := ""
 					if !wroteHeader {
@@ -524,33 +499,13 @@ func renderSessionContext(result MemoryContextResult, maxBytes, maxRunes int) (s
 			wroteHeader = true
 		}
 		if len(omittedTopics) > 0 {
-			note := "\n（其余关联主题卡按需用 memory_trace 读取：" + strings.Join(omittedTopics, "、") + "）\n"
-			if fitsBudget(len(note), utf8.RuneCountInString(note), 0, 0) {
+			note := "\n（其余关联主题卡按需用 memory_recall 的 target 参数读取：" + strings.Join(omittedTopics, "、") + "）\n"
+			if fitsBudget(len(note), utf8.RuneCountInString(note)) {
 				writePart(note)
 			}
 		}
 	}
 
-	if showHead {
-		if fitsBudget(len(headBlock), headRunes, 0, 0) {
-			writePart(headBlock)
-		} else {
-			target := result.Scope
-			if target == "" {
-				target = "head"
-			}
-			note := fmt.Sprintf("\n（当前目录活跃修订补充可用 memory_trace(target=%q) 查看）\n", target)
-			if fitsBudget(len(note), utf8.RuneCountInString(note), 0, 0) {
-				writePart(note)
-			}
-		}
-	}
-	if summary == "" && index != "" {
-		block := "\n## 记忆索引\n\n" + index + "\n"
-		if fitsBudget(len(block), utf8.RuneCountInString(block), 0, 0) {
-			writePart(block)
-		}
-	}
 	writePart(footer)
 	out := b.String()
 	if len(out) > maxBytes {
@@ -567,7 +522,7 @@ func renderSessionContext(result MemoryContextResult, maxBytes, maxRunes int) (s
 // cannot hold the whole card, ensuring the workspace still receives its core
 // sections plus an explicit trace pointer instead of dropping to zero cards.
 func fitPrimaryTopicSection(prefix, body, readKey string, availBytes, availRunes int, hasRuneCap bool) (string, bool) {
-	suffix := fmt.Sprintf("\n\n（主主题卡已按宿主预算截断，其余章节可用 memory_trace(target=%q) 查看）\n", readKey)
+	suffix := fmt.Sprintf("\n\n（主主题卡已按宿主预算截断，其余章节可用 memory_recall(target=%q) 查看）\n", readKey)
 	minBodyBytes := 400
 	minBodyRunes := 150
 	prefixRunes := utf8.RuneCountInString(prefix)

@@ -426,7 +426,7 @@ func formatRoutedTopicsContext(cards []MemoryTopicCard, hits []TopicRouteHit, ma
 		maxBytes = topicRouteInjectBytes
 	}
 	const header = "<dura-memory>\n以下是根据当前提问按需补注的相关主题档案（本会话内冻结，后续轮次不再重复注入）：\n"
-	const footer = "\n需要下钻某主题详档或原始来龙去脉时用 memory_trace 或 memory_recall。\n</dura-memory>"
+	const footer = "\n需要下钻某主题详档或原始来龙去脉时用 memory_recall（query 检索，target 读取全文）。\n</dura-memory>"
 	byteBudget := maxBytes - len(footer)
 	runeBudget := 0
 	if maxRunes > 0 {

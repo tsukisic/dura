@@ -43,10 +43,6 @@ func dispatchStrictJSON[In, Out any](body []byte, badParamMsg string, fn func(In
 	return fn(in)
 }
 
-type memoryIDRequest struct {
-	MemoryID string `json:"memoryId"`
-}
-
 // memoryDispatch runs one request against an engine.
 func (e *MemoryEngine) memoryDispatch(ctx context.Context, path string, body []byte) (any, error) {
 	if e == nil {
@@ -64,25 +60,15 @@ func (e *MemoryEngine) memoryDispatch(ctx context.Context, path string, body []b
 		return dispatchJSON(body, func(in TopicManageInput) (TopicManageResult, error) { return e.ManageTopic(ctx, in) })
 	case "/memory/recall":
 		return dispatchStrictJSON(body, "召回参数不是有效的 JSON 对象", func(in MemoryRecallInput) (MemoryRecallResult, error) { return e.Recall(ctx, in) })
-	case "/memory/trace":
-		return dispatchJSON(body, func(in memoryIDRequest) (MemoryTraceResult, error) { return e.Trace(ctx, in.MemoryID) })
 	case "/memory/read":
 		return dispatchJSON(body, func(in struct {
 			Target string `json:"target"`
 		}) (MemoryReadResult, error) {
-			return e.Read(in.Target)
+			return e.ReadWithContext(ctx, in.Target)
 		})
 	case "/memory/consolidate":
-		return dispatchJSON(body, func(in ConsolidateInput) (ConsolidateReport, error) { return e.runConsolidate(ctx, in) })
-	case "/memory/proposals":
-		return dispatchJSON(body, func(in ProposalsInput) (any, error) { return e.proposals(ctx, in) })
-	case "/memory/invalidate":
-		return dispatchJSON(body, func(in memoryIDRequest) (map[string]any, error) {
-			if err := e.InvalidateMemory(ctx, in.MemoryID); err != nil {
-				return nil, err
-			}
-			return map[string]any{"invalidated": true, "memoryId": in.MemoryID}, nil
-		})
+		return dispatchJSON(body, func(in ConsolidateInput) (ConsolidateReport, error) { return e.RunConsolidateOnce(ctx, in) })
+
 	}
 	return nil, fmt.Errorf("未知的记忆接口 %s", path)
 }

@@ -2,11 +2,9 @@ package memory
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
-	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -25,35 +23,25 @@ const (
 
 // ConsolidateInput is the CLI/JSON request for one pass.
 type ConsolidateInput struct {
-	ScanSessions    bool     `json:"scanSessions,omitempty"`
-	IncludeExisting bool     `json:"includeExisting,omitempty"`
-	RebuildSummary  bool     `json:"rebuildSummary,omitempty"`
-	DryRun          bool     `json:"dryRun,omitempty"`
-	Scopes          []string `json:"scopes,omitempty"`
+	ScanSessions    bool `json:"scanSessions,omitempty"`
+	IncludeExisting bool `json:"includeExisting,omitempty"`
+	RebuildSummary  bool `json:"rebuildSummary,omitempty"`
+	DryRun          bool `json:"dryRun,omitempty"`
 	// QuietMinutes is a pointer so an explicit 0 (read a session the moment it
 	// is written) is different from leaving the field out (use the default).
 	QuietMinutes *int `json:"quietMinutes,omitempty"`
-	MaxStep      int  `json:"maxStep,omitempty"`
 	// OnProgress is an in-process hook to observe per-scope progress.
 	OnProgress func(done, total int, scope string) `json:"-"`
 }
 
 // RunConsolidateOnce runs one consolidation pass with the given input.
 func (e *MemoryEngine) RunConsolidateOnce(ctx context.Context, in ConsolidateInput) (ConsolidateReport, error) {
-	return e.runConsolidate(ctx, in)
-}
-
-// runConsolidate turns a request into options on this engine's paths.
-func (e *MemoryEngine) runConsolidate(ctx context.Context, in ConsolidateInput) (ConsolidateReport, error) {
 	opts := ConsolidateOptions{
 		ScanSessions:       in.ScanSessions,
 		BaselineOnFirstRun: !in.IncludeExisting,
 		FilterTransient:    true,
-		TwoStage:           true,
 		RebuildSummary:     in.RebuildSummary,
 		DryRun:             in.DryRun,
-		Scopes:             in.Scopes,
-		MaxStep:            in.MaxStep,
 		QuietPeriod:        sessionQuietPeriod,
 		OnProgress:         in.OnProgress,
 	}
@@ -61,6 +49,84 @@ func (e *MemoryEngine) runConsolidate(ctx context.Context, in ConsolidateInput) 
 		opts.QuietPeriod = max(time.Duration(*in.QuietMinutes), 0) * time.Minute
 	}
 	return e.Consolidate(ctx, opts)
+}
+
+// ConsolidateOptions sets the inputs for one two-stage pass.
+type ConsolidateOptions struct {
+	Now                time.Time
+	QuietPeriod        time.Duration
+	DryRun             bool
+	ScanSessions       bool
+	BaselineOnFirstRun bool
+	FilterTransient    bool
+	RebuildSummary     bool
+	SessionRoots       *SessionSourceRoots
+	Chat               *ChatClient
+	OnProgress         func(done, total int, scope string)
+}
+
+type ConsolidateReport struct {
+	SummaryFiles   []string           `json:"summaryFiles,omitempty"`
+	TopicFiles     []string           `json:"topicFiles,omitempty"`
+	SummaryUpdated bool               `json:"summaryUpdated,omitempty"`
+	ModelCalls     int                `json:"modelCalls"`
+	DryRun         bool               `json:"dryRun,omitempty"`
+	Scan           *SessionScanReport `json:"scan,omitempty"`
+}
+
+const consolidateJob = "consolidate"
+const consolidateExplicit = "consolidate/explicit"
+const consolidateLastScanRun = "consolidate/last_scan_run"
+
+func (e *MemoryEngine) Consolidate(ctx context.Context, opts ConsolidateOptions) (ConsolidateReport, error) {
+	report := ConsolidateReport{DryRun: opts.DryRun}
+	if e == nil || e.store == nil {
+		return report, errors.New("记忆存储未打开")
+	}
+	if !e.consolidating.CompareAndSwap(false, true) {
+		return report, errors.New("已有整理任务正在进行，请稍后再试")
+	}
+	defer e.consolidating.Store(false)
+	now := opts.Now
+	if now.IsZero() {
+		now = e.now()
+	}
+	if opts.DryRun {
+		return report, nil
+	}
+	if opts.ScanSessions {
+		scan, err := e.ScanSessions(ctx, SessionScanOptions{
+			QuietPeriod: opts.QuietPeriod, Now: now, Roots: opts.SessionRoots,
+			BaselineOnFirstRun: opts.BaselineOnFirstRun, FilterTransient: opts.FilterTransient,
+		})
+		report.Scan = &scan
+		if err != nil {
+			return report, fmt.Errorf("扫描会话失败：%w", err)
+		}
+	}
+	if err := e.runTwoStagePipeline(ctx, opts.Chat, now, opts.RebuildSummary, opts.OnProgress, &report); err != nil {
+		return report, err
+	}
+	key := consolidateExplicit
+	if opts.ScanSessions {
+		key = consolidateLastScanRun
+	}
+	stamp := now.UTC().Format(time.RFC3339)
+	return report, saveWatermark(e.store, watermark{
+		JobID: consolidateJob, Key: key, CursorTS: stamp, Status: sessionStatusOK, UpdatedAt: stamp,
+	})
+}
+
+func (e *MemoryEngine) consolidateClient() *ChatClient {
+	cfg := e.Config()
+	base, key, model := cfg.APIBaseURL, cfg.APIKey, cfg.AgentModel
+	client := newChatClient(base, key, model)
+	if model == "" {
+		client.Model = defaultAgentModel
+	}
+	client.MaxTokens = 0
+	client.ReasoningEffort = ""
+	return client
 }
 
 // consolidateInterval maps the configured hours to a run period. Zero means off.
@@ -75,7 +141,6 @@ func consolidateInterval(hours int) time.Duration {
 // timing across process restarts by merging in-memory completion times with the
 // persisted SQLite watermark (no desktop idle dependency).
 type consolidateScheduler struct {
-	mu          sync.Mutex
 	lastSuccess time.Time
 	nextRetry   time.Time
 }
@@ -88,8 +153,6 @@ func (s *consolidateScheduler) due(now, persistedLast time.Time, interval time.D
 	if interval <= 0 {
 		return false
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if persistedLast.After(s.lastSuccess) {
 		s.lastSuccess = persistedLast
 		s.nextRetry = time.Time{}
@@ -104,18 +167,14 @@ func (s *consolidateScheduler) due(now, persistedLast time.Time, interval time.D
 }
 
 func (s *consolidateScheduler) recordSuccess(now time.Time) {
-	s.mu.Lock()
 	if now.After(s.lastSuccess) {
 		s.lastSuccess = now
 	}
 	s.nextRetry = time.Time{}
-	s.mu.Unlock()
 }
 
 func (s *consolidateScheduler) recordFailure(now time.Time) {
-	s.mu.Lock()
 	s.nextRetry = now.Add(consolidateRetryBackoff)
-	s.mu.Unlock()
 }
 
 // lastConsolidateRun reads the persisted timestamp of the last full
@@ -151,9 +210,6 @@ func (e *MemoryEngine) RunConsolidatorLoop(ctx context.Context) {
 	defer timer.Stop()
 	initialCfg := e.Config()
 	sched := newConsolidateScheduler(e.lastConsolidateRun(initialCfg.ConsolidateScanSessions))
-	var running atomic.Bool
-	var wg sync.WaitGroup
-	defer wg.Wait()
 
 	for {
 		select {
@@ -162,29 +218,20 @@ func (e *MemoryEngine) RunConsolidatorLoop(ctx context.Context) {
 		case now := <-timer.C:
 			cfg := e.Config()
 			interval := consolidateInterval(cfg.ConsolidateHours)
-			if interval == 0 || running.Load() {
+			if interval == 0 {
 				continue
 			}
 			persistedLast := e.lastConsolidateRun(cfg.ConsolidateScanSessions)
 			if !sched.due(now, persistedLast, interval) {
 				continue
 			}
-			if !running.CompareAndSwap(false, true) {
-				continue
+			ran, err := e.runScheduledConsolidate(ctx, ConsolidateInput{ScanSessions: cfg.ConsolidateScanSessions})
+			if err != nil {
+				sched.recordFailure(e.now())
+			} else if ran {
+				sched.recordSuccess(e.now())
 			}
-			wg.Add(1)
-			go func(scan bool) {
-				defer wg.Done()
-				defer running.Store(false)
-				ran, err := e.runScheduledConsolidate(ctx, ConsolidateInput{ScanSessions: scan})
-				if err != nil {
-					sched.recordFailure(e.now())
-					return
-				}
-				if ran {
-					sched.recordSuccess(e.now())
-				}
-			}(cfg.ConsolidateScanSessions)
+
 		}
 	}
 }
@@ -199,59 +246,16 @@ func (e *MemoryEngine) runScheduledConsolidate(ctx context.Context, in Consolida
 	}
 	runCtx, cancel := context.WithTimeout(ctx, consolidateRunTimeout)
 	defer cancel()
-	report, err := e.runConsolidate(runCtx, in)
+	report, err := e.RunConsolidateOnce(runCtx, in)
 	if err != nil {
 		log.Printf("consolidate: %v", err)
 		e.emitEvent("consolidator", "scheduled_error", "scheduled consolidation failed", err)
 		return true, err
 	}
-	if len(report.Scopes) > 0 {
-		msg := fmt.Sprintf("scopes=%v added=%d revised=%d proposals=%d",
-			report.Scopes, report.Added, report.Revised, len(report.Proposals))
+	if report.SummaryUpdated || len(report.SummaryFiles) > 0 {
+		msg := fmt.Sprintf("summaries=%d topics=%d model_calls=%d", len(report.SummaryFiles), len(report.TopicFiles), report.ModelCalls)
 		log.Printf("consolidate: %s", msg)
 		e.emitEvent("consolidator", "scheduled_complete", msg, nil)
 	}
 	return true, nil
-}
-
-// ProposalsInput is one proposal command.
-type ProposalsInput struct {
-	Action string `json:"action"`
-	ID     string `json:"id"`
-	Status string `json:"status,omitempty"`
-}
-
-// proposals runs list/apply/reject, the confirm-and-reject surface a person and
-// a UI share.
-func (e *MemoryEngine) proposals(ctx context.Context, in ProposalsInput) (any, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	switch strings.ToLower(strings.TrimSpace(in.Action)) {
-	case "list", "":
-		proposals, err := e.ListProposals(in.Status)
-		if err != nil {
-			return nil, err
-		}
-		return proposals, nil
-	case "apply":
-		proposal, err := e.ApplyProposal(in.ID)
-		if err != nil {
-			return nil, err
-		}
-		return proposal, nil
-	case "reject":
-		proposal, err := e.RejectProposal(in.ID)
-		if err != nil {
-			return nil, err
-		}
-		return proposal, nil
-	case "read":
-		proposal, err := e.ReadProposal(in.ID)
-		if err != nil {
-			return nil, err
-		}
-		return proposal, nil
-	}
-	return nil, fmt.Errorf("未知的提案动作 %q，可选 list、read、apply、reject", in.Action)
 }

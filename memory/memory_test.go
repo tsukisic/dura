@@ -3,10 +3,8 @@ package memory
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,50 +29,6 @@ func testEngine(t *testing.T) (*MemoryEngine, *Store, string) {
 	}
 	t.Cleanup(func() { store.close() })
 	return newMemoryEngine(store, files, memRoot, Config{}), store, memRoot
-}
-
-// seedRevision inserts one version of a memory and indexes its anchors.
-type seedRevision struct {
-	id      string
-	parent  string
-	scope   string
-	title   string
-	content string
-	status  string
-	from    string
-}
-
-func seedMemory(t *testing.T, store *Store, memoryID string, revisions []seedRevision, anchors []MemoryAnchor) {
-	t.Helper()
-	for _, revision := range revisions {
-		refs, err := json.Marshal([]string{"daily/2026-11-27.md#" + revision.id})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := store.db.Exec(`INSERT INTO revisions
-				(id, memory_id, parent_id, scope, kind, title, content, evidence_refs, status, valid_from, created_at)
-			VALUES (?, ?, NULLIF(?, ''), ?, 'fact', ?, ?, ?, ?, ?, ?)`,
-			revision.id, memoryID, revision.parent, revision.scope, revision.title,
-			revision.content, string(refs), revision.status, revision.from, revision.from); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for _, anchor := range anchors {
-		files, err := json.Marshal(anchor.Files)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := store.db.Exec(`INSERT INTO anchors
-				(id, revision_id, memory_id, scope, anchor_type, signature, files_json, weight, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			anchor.ID, anchor.RevisionID, memoryID, anchor.Scope, anchor.Type,
-			anchor.Signature, string(files), anchor.Weight, "2026-11-27T01:00:00Z"); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := store.RebuildAnchorsFTS(); err != nil {
-		t.Fatal(err)
-	}
 }
 
 // writeGitRepo builds a checkout whose .git entry is real enough for the scope
@@ -237,7 +191,7 @@ func TestMemoryScopeFallsBackToDirectory(t *testing.T) {
 	}
 }
 
-func TestMemoryAllowsChineseTechnicalTermsInAddConsolidateAndTopicCard(t *testing.T) {
+func TestMemoryAllowsChineseTechnicalTermsInAddAndTopicCard(t *testing.T) {
 	engine, _, _ := testEngine(t)
 	ctx := context.Background()
 
@@ -255,22 +209,7 @@ func TestMemoryAllowsChineseTechnicalTermsInAddConsolidateAndTopicCard(t *testin
 		t.Fatalf("expected memory ID, got %+v", res)
 	}
 
-	// 2. Consolidation action normalization accepts the same terms.
-	act, err := normalizeAction(memoryAction{
-		Op:      "add",
-		Kind:    "fact",
-		Scope:   "global",
-		Title:   "密钥与密码配置约定",
-		Content: "CI 注入的密钥与密码只在运行时读取；身份证字段走统一脱敏中间件。",
-	})
-	if err != nil {
-		t.Fatalf("normalizeAction refused technical note: %v", err)
-	}
-	if act.Title == "" || act.Content == "" {
-		t.Fatalf("unexpected validated action: %+v", act)
-	}
-
-	// 3. Topic card consolidation / merge accepts cards containing 身份证 / 密码 / 密钥.
+	// Topic card consolidation / merge accepts cards containing 身份证 / 密码 / 密钥.
 	if _, err := engine.writeTopicCard(MemoryTopicCard{
 		Slug:  "auth-src",
 		Title: "鉴权子卡",
@@ -381,312 +320,6 @@ func TestAddMemoryRefusesBadInput(t *testing.T) {
 
 // The core of the design: a match on a superseded failure must answer with the
 // revision that is valid now, never with the failure itself.
-func TestRecallResolvesFailedAnchorToActiveHead(t *testing.T) {
-	cases := []struct {
-		name    string
-		query   string
-		files   []string
-		anchor  MemoryAnchor
-		english bool
-	}{
-		{name: "english", english: true,
-			query: "panic: assignment to entry in nil map", files: []string{"internal/store/cache.go"},
-			anchor: MemoryAnchor{ID: "a_en", RevisionID: "r1", Scope: "project:github.com/tsukisic/agents",
-				Type: "failed_hypothesis", Signature: "store.go panic: assignment to entry in nil map",
-				Files: []string{"internal/store/cache.go"}, Weight: 1.4}},
-		{name: "chinese",
-			query: "重新加载后崩溃", files: []string{"store.go"},
-			anchor: MemoryAnchor{ID: "a_zh", RevisionID: "r1", Scope: "project:github.com/tsukisic/agents",
-				Type: "error_symptom", Signature: "重新加载后崩溃，映射表没有初始化",
-				Files: []string{"store.go"}, Weight: 1.3}},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			engine, store, _ := testEngine(t)
-			const memoryID = "m_cache_init"
-			seedMemory(t, store, memoryID, []seedRevision{
-				{id: "r1", scope: tc.anchor.Scope, title: "缓存初始化", status: "superseded",
-					content: "用惰性 map 写入缓存", from: "2026-11-27T01:00:00Z"},
-				{id: "r2", parent: "r1", scope: tc.anchor.Scope, title: "缓存初始化", status: "active",
-					content: "在构造函数里初始化 map 再写入缓存", from: "2026-11-27T02:00:00Z"},
-			}, []MemoryAnchor{tc.anchor})
-
-			result, err := engine.Recall(context.Background(), MemoryRecallInput{
-				Scope: tc.anchor.Scope, Query: tc.query, Files: tc.files})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(result.Hits) != 1 {
-				t.Fatalf("hits: %+v", result.Hits)
-			}
-			hit := result.Hits[0]
-			if hit.MemoryID != memoryID || hit.HeadRevisionID != "r2" || hit.MatchedRevisionID != "r1" {
-				t.Fatalf("resolved wrong revision: %+v", hit)
-			}
-			if hit.MatchedAnchor.ID != tc.anchor.ID || hit.MatchedAnchor.Signature != tc.anchor.Signature {
-				t.Fatalf("matched anchor: %+v", hit.MatchedAnchor)
-			}
-			if !strings.Contains(hit.HeadContent, "初始化") || strings.Contains(hit.HeadContent, "惰性 map 写入缓存") {
-				t.Fatalf("head content is not the active version: %q", hit.HeadContent)
-			}
-			if hit.PromptHint == "" || !strings.Contains(hit.PromptHint, tc.anchor.Signature) ||
-				!strings.Contains(hit.PromptHint, "初始化") {
-				t.Fatalf("prompt hint: %q", hit.PromptHint)
-			}
-			if len(hit.EvidenceRefs) == 0 {
-				t.Fatalf("missing evidence refs: %+v", hit)
-			}
-		})
-	}
-}
-
-func TestRecallPrefersScopedHeadAndFallsBackToGlobal(t *testing.T) {
-	engine, store, _ := testEngine(t)
-	const memoryID = "m_scope_head"
-	scope := "project:github.com/tsukisic/agents"
-	seedMemory(t, store, memoryID, []seedRevision{
-		{id: "r1", scope: scope, title: "端口选择", status: "superseded",
-			content: "固定 8080", from: "2026-11-27T01:00:00Z"},
-		{id: "r2", parent: "r1", scope: memoryGlobalScope, title: "端口选择", status: "active",
-			content: "先探测空闲端口再写入配置", from: "2026-11-27T02:00:00Z"},
-	}, []MemoryAnchor{{ID: "a_port", RevisionID: "r1", Scope: scope, Type: "pitfall",
-		Signature: "8080 端口被占用导致启动失败", Files: []string{"service.go"}, Weight: 1.2}})
-
-	result, err := engine.Recall(context.Background(), MemoryRecallInput{Scope: scope, Query: "8080 端口被占用"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(result.Hits) != 1 || result.Hits[0].HeadRevisionID != "r2" || result.Hits[0].Scope != memoryGlobalScope {
-		t.Fatalf("global fallback: %+v", result.Hits)
-	}
-
-	seedMemory(t, store, memoryID, []seedRevision{
-		{id: "r3", parent: "r2", scope: scope, title: "端口选择", status: "active",
-			content: "本仓库固定用 43999 并写进配置", from: "2026-11-27T03:00:00Z"},
-	}, nil)
-	result, err = engine.Recall(context.Background(), MemoryRecallInput{Scope: scope, Query: "8080 端口被占用"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(result.Hits) != 1 || result.Hits[0].HeadRevisionID != "r3" {
-		t.Fatalf("scoped head not preferred: %+v", result.Hits)
-	}
-}
-
-func TestRecallIgnoresOtherProjectsAndDeduplicatesByMemory(t *testing.T) {
-	engine, store, _ := testEngine(t)
-	seedMemory(t, store, "m_theirs", []seedRevision{
-		{id: "o1", scope: "project:github.com/other/repo", title: "别的项目", status: "active",
-			content: "别的项目的做法", from: "2026-11-27T01:00:00Z"},
-	}, []MemoryAnchor{{ID: "a_other", RevisionID: "o1", Scope: "project:github.com/other/repo",
-		Type: "failed_hypothesis", Signature: "cache.go panic nil map", Files: []string{"cache.go"}, Weight: 1.4}})
-	result, err := engine.Recall(context.Background(), MemoryRecallInput{
-		Scope: "project:github.com/tsukisic/agents", Query: "cache.go panic nil map", Files: []string{"cache.go"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(result.Hits) != 0 {
-		t.Fatalf("another project's failure leaked: %+v", result.Hits)
-	}
-
-	// Two anchors on one memory yield one hit, not two injections.
-	seedMemory(t, store, "m_multi", []seedRevision{
-		{id: "p1", scope: "project:github.com/tsukisic/agents", title: "多锚点", status: "active",
-			content: "唯一正确做法", from: "2026-11-27T01:00:00Z"},
-	}, []MemoryAnchor{
-		{ID: "a_m1", RevisionID: "p1", Scope: "project:github.com/tsukisic/agents", Type: "failed_hypothesis",
-			Signature: "nil map panic in cache.go", Files: []string{"cache.go"}, Weight: 1.4},
-		{ID: "a_m2", RevisionID: "p1", Scope: "project:github.com/tsukisic/agents", Type: "error_symptom",
-			Signature: "panic cache.go nil map again", Files: []string{"cache.go"}, Weight: 1.3},
-	})
-	result, err = engine.Recall(context.Background(), MemoryRecallInput{
-		Scope: "project:github.com/tsukisic/agents", Query: "nil map panic cache.go", Files: []string{"cache.go"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(result.Hits) != 1 || result.Hits[0].MemoryID != "m_multi" {
-		t.Fatalf("dedupe: %+v", result.Hits)
-	}
-}
-
-func TestRecallDegradesWhenJevIsSlowOrBroken(t *testing.T) {
-	engine, store, _ := testEngine(t)
-	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(200 * time.Millisecond)
-		_, _ = w.Write([]byte(`{"model":"~typesafe/jev-latest","answers":{}}`))
-	}))
-	defer slow.Close()
-	engine.JevEndpoint = slow.URL
-	scope := "project:github.com/tsukisic/agents"
-	seedMemory(t, store, "m_jev", []seedRevision{
-		{id: "j1", scope: scope, title: "Jev 降级", status: "active",
-			content: "慢判别不影响召回", from: "2026-11-27T01:00:00Z"},
-	}, []MemoryAnchor{{ID: "a_jev", RevisionID: "j1", Scope: scope, Type: "error_symptom",
-		Signature: "jev timeout blocks recall", Files: []string{"llm.go"}, Weight: 1.3}})
-
-	start := time.Now()
-	result, err := engine.Recall(context.Background(), MemoryRecallInput{
-		Scope: scope, Query: "jev timeout blocks recall", UseJev: true, JevTimeoutMs: 40})
-	if err != nil {
-		t.Fatalf("a slow classifier must not fail recall: %v", err)
-	}
-	if elapsed := time.Since(start); elapsed > 2*time.Second {
-		t.Fatalf("recall ignored the Jev deadline: %s", elapsed)
-	}
-	if result.JevUsed || result.JevDegraded == "" {
-		t.Fatalf("degradation not reported: %+v", result)
-	}
-	if len(result.Hits) != 1 || result.Hits[0].HeadRevisionID != "j1" {
-		t.Fatalf("coarse hits lost: %+v", result.Hits)
-	}
-}
-
-func TestRecallUsesJevToRankCandidates(t *testing.T) {
-	engine, store, _ := testEngine(t)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var payload struct {
-			Questions map[string]struct {
-				Instructions map[string]string `json:"instructions"`
-			} `json:"questions"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
-			t.Error(err)
-		}
-		answers := map[string]any{}
-		for id, question := range payload.Questions {
-			choice := "unrelated"
-			if strings.Contains(question.Instructions["anchor"], "nil map") {
-				choice = "relevant"
-			}
-			answers[id] = map[string]any{"type": "choice", "choice": choice,
-				"probabilities": map[string]float64{"relevant": 0.1, "unrelated": 0.9}}
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"model": "~typesafe/jev-latest", "answers": answers})
-	}))
-	defer server.Close()
-	engine.JevEndpoint = server.URL
-	scope := "project:github.com/tsukisic/agents"
-	seedMemory(t, store, "m_keep", []seedRevision{
-		{id: "k1", scope: scope, title: "保留", status: "active",
-			content: "初始化 map", from: "2026-11-27T01:00:00Z"},
-	}, []MemoryAnchor{{ID: "a_keep", RevisionID: "k1", Scope: scope, Type: "failed_hypothesis",
-		Signature: "nil map panic in cache", Files: []string{"cache.go"}, Weight: 1.4}})
-	seedMemory(t, store, "m_drop", []seedRevision{
-		{id: "d1", scope: scope, title: "丢弃", status: "active",
-			content: "另一件事", from: "2026-11-27T01:00:00Z"},
-	}, []MemoryAnchor{{ID: "a_drop", RevisionID: "d1", Scope: scope, Type: "failed_hypothesis",
-		Signature: "cache invalidation design note", Files: []string{"cache.go"}, Weight: 1.4}})
-
-	result, err := engine.Recall(context.Background(), MemoryRecallInput{
-		Scope: scope, Query: "nil map cache", Files: []string{"cache.go"}, UseJev: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !result.JevUsed || result.Candidates < 2 {
-		t.Fatalf("jev did not run over both candidates: %+v", result)
-	}
-	if len(result.Hits) != 1 || result.Hits[0].MemoryID != "m_keep" {
-		t.Fatalf("jev ranking: %+v", result.Hits)
-	}
-}
-
-func TestContextReturnsProfileHeadAndIndex(t *testing.T) {
-	engine, store, memRoot := testEngine(t)
-	scope := "project:github.com/tsukisic/agents"
-	if err := engine.files.WriteMarkdown(filepath.Join(memRoot, memoryProfileFile),
-		"# 画像\n\n- 用简体中文，称呼 akane\n", "dura"); err != nil {
-		t.Fatal(err)
-	}
-	seedMemory(t, store, "m_head", []seedRevision{
-		{id: "h1", scope: scope, title: "记忆底座", status: "active",
-			content: "切面 A 只给 Scoped Head 与极薄索引", from: "2026-11-27T01:00:00Z"},
-	}, nil)
-
-	result, err := engine.Context("", scope)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result.Scope != scope || !strings.Contains(result.Profile, "称呼 akane") {
-		t.Fatalf("profile: %+v", result)
-	}
-	if result.ProjectHeadSource != "db" || !strings.Contains(result.ProjectHead, "切面 A 只给 Scoped Head") ||
-		!strings.Contains(result.ProjectHead, "h1") {
-		t.Fatalf("head from store: %+v", result)
-	}
-	if !strings.Contains(result.Index, scope) {
-		t.Fatalf("index: %q", result.Index)
-	}
-
-	// A generated core file wins over the assembled one.
-	rel := filepath.Join(memoryProjectDir, memorySlug(scope)+".md")
-	if err := engine.files.WriteMarkdown(filepath.Join(memRoot, rel), "# 生成的项目 Head\n", "dura"); err != nil {
-		t.Fatal(err)
-	}
-	result, err = engine.Context("", scope)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result.ProjectHeadSource != "file" || !strings.Contains(result.ProjectHead, "生成的项目 Head") {
-		t.Fatalf("head from file: %+v", result)
-	}
-	// The index file also wins.
-	if err := engine.files.WriteMarkdown(filepath.Join(memRoot, memoryIndexFile), "# 索引\n\n- 手写一行\n", "dura"); err != nil {
-		t.Fatal(err)
-	}
-	result, err = engine.Context("", scope)
-	if err != nil || !strings.Contains(result.Index, "手写一行") {
-		t.Fatalf("index file: %+v %v", result, err)
-	}
-}
-
-func TestTraceReturnsWholeChainWithAnchorsAndSummaries(t *testing.T) {
-	engine, store, _ := testEngine(t)
-	scope := "project:github.com/tsukisic/agents"
-	seedMemory(t, store, "m_trace", []seedRevision{
-		{id: "t1", scope: scope, title: "第一版", status: "superseded",
-			content: "在 handler 里 new map", from: "2026-11-27T01:00:00Z"},
-		{id: "t2", parent: "t1", scope: scope, title: "第二版", status: "failed",
-			content: "用 sync.Once 初始化", from: "2026-11-27T02:00:00Z"},
-		{id: "t3", parent: "t2", scope: scope, title: "第三版", status: "active",
-			content: "在 NewStore 里初始化 map", from: "2026-11-27T03:00:00Z"},
-	}, []MemoryAnchor{{ID: "a_trace", RevisionID: "t1", Scope: scope, Type: "superseded_attempt",
-		Signature: "handler 里 new map 后一直为 nil", Files: []string{"handler.go"}, Weight: 1.1}})
-
-	// A saved activity summary in the same window is the Computer History side.
-	engine.ActivityReader = sliceSummaryReader{
-		{Level: intervalLevel, From: mustTime(t, "2026-11-27T00:50:00Z"), To: mustTime(t, "2026-11-27T01:10:00Z"),
-			Title: "调试缓存初始化", Text: "在 IDE 里改 store.go"},
-		{Level: intervalLevel, From: mustTime(t, "2026-11-25T00:00:00Z"), To: mustTime(t, "2026-11-25T01:00:00Z"),
-			Title: "无关", Text: "另一天"},
-	}
-
-	trace, err := engine.Trace(context.Background(), "m_trace")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(trace.Revisions) != 3 {
-		t.Fatalf("revisions: %+v", trace.Revisions)
-	}
-	if trace.Revisions[0].ID != "t1" || trace.Revisions[2].ID != "t3" || trace.Revisions[2].Status != "active" {
-		t.Fatalf("chain order: %+v", trace.Revisions)
-	}
-	if trace.Revisions[1].ParentID != "t1" || trace.Revisions[2].InvalidAt != "" {
-		t.Fatalf("chain links: %+v", trace.Revisions)
-	}
-	if len(trace.Anchors) != 1 || trace.Anchors[0].ID != "a_trace" {
-		t.Fatalf("anchors: %+v", trace.Anchors)
-	}
-	if len(trace.Summaries) != 1 || trace.Summaries[0].Title != "调试缓存初始化" {
-		t.Fatalf("summaries: %+v", trace.Summaries)
-	}
-	if _, err := engine.Trace(context.Background(), "m_missing"); !errors.Is(err, errMemoryMissing) {
-		t.Fatalf("unknown memory: %v", err)
-	}
-	if _, err := engine.Trace(context.Background(), " "); err == nil {
-		t.Fatal("accepted an empty memory id")
-	}
-}
-
 func mustTime(t *testing.T, value string) time.Time {
 	t.Helper()
 	at, err := time.Parse(time.RFC3339, value)
@@ -699,16 +332,9 @@ func mustTime(t *testing.T, value string) time.Time {
 func TestReadOnlyServesWhitelistedMemoryFiles(t *testing.T) {
 	engine, _, memRoot := testEngine(t)
 	engine.now = func() time.Time { return mustTime(t, "2026-11-27T02:45:00Z") }
-	if err := engine.files.WriteMarkdown(filepath.Join(memRoot, memoryProfileFile), "# 画像\n", "dura"); err != nil {
-		t.Fatal(err)
-	}
 	result, err := engine.AddMemory(context.Background(), MemoryAddInput{Text: "一条记忆", Cwd: memRoot})
 	if err != nil {
 		t.Fatal(err)
-	}
-	result2, err := engine.Read("profile")
-	if err != nil || !strings.Contains(result2.Content, "画像") || result2.Path != memoryProfileFile {
-		t.Fatalf("profile read: %+v %v", result2, err)
 	}
 	day, err := engine.Read("daily/2026-11-27.md")
 	if err != nil || !strings.Contains(day.Content, "一条记忆") {
@@ -718,14 +344,12 @@ func TestReadOnlyServesWhitelistedMemoryFiles(t *testing.T) {
 	if err != nil || !strings.Contains(today.Content, "一条记忆") {
 		t.Fatalf("default read: %+v %v", today, err)
 	}
-	sizeScope, err := engine.Read("project:github.com/tsukisic/agents")
-	wantPath := filepath.ToSlash(filepath.Join(memoryProjectDir, memorySlug("project:github.com/tsukisic/agents")+".md"))
-	if err != nil || sizeScope.Path != wantPath {
-		t.Fatalf("scope head read: %+v %v (want %q)", sizeScope, err, wantPath)
+	read, err := engine.Recall(t.Context(), MemoryRecallInput{Target: result.PayloadRef})
+	if err != nil || read.Content != day.Content {
+		t.Fatalf("recall target with fragment: %+v err=%v", read, err)
 	}
-	// Reading through a memory id gives the day file it lives in.
-	if _, err := engine.Read(result.ID); err != nil {
-		t.Fatalf("read by memory id: %v", err)
+	if _, err := engine.Recall(t.Context(), MemoryRecallInput{Query: "冲突", Target: result.Path}); err == nil {
+		t.Fatal("recall accepted query and target together")
 	}
 	for _, target := range []string{"../secret", "/etc/passwd", "daily/../../escape.md", "daily/not-a-day.md", "core/other.md"} {
 		if _, err := engine.Read(target); err == nil {
@@ -766,12 +390,9 @@ func TestMemoryAccessFallsBackOfflineAndSharesState(t *testing.T) {
 	if access.socket != "" || access.engine == nil {
 		t.Fatalf("offline access: %+v", access)
 	}
-	var traced MemoryTraceResult
-	if err := access.call(context.Background(), "/memory/trace", map[string]string{"memoryId": seeded.ID}, &traced); err != nil {
-		t.Fatal(err)
-	}
-	if traced.MemoryID != seeded.ID || len(traced.Revisions) != 1 {
-		t.Fatalf("offline trace: %+v", traced)
+	var recalled MemoryRecallResult
+	if err := access.call(t.Context(), "/memory/recall", MemoryRecallInput{Target: seeded.Path}, &recalled); err != nil || recalled.Path != seeded.Path {
+		t.Fatalf("offline recall: %+v err=%v", recalled, err)
 	}
 	var added MemoryAddResult
 	if err := access.call(context.Background(), "/memory/add",
@@ -802,8 +423,8 @@ func TestMemoryDispatchRejectsUnknownPathsAndBadJSON(t *testing.T) {
 
 // The CLI is what a harness actually runs, so the command layer is exercised
 // end to end, offline, and against a real daily file.
-func TestMemoryCLIAddContextRecallTraceAndRead(t *testing.T) {
-	_, store, _ := testEngine(t)
+func TestMemoryCLIAddContextRecallAndRead(t *testing.T) {
+	testEngine(t)
 	repo := writeGitRepo(t, filepath.Join(t.TempDir(), "repo"), "git@github.com:tsukisic/agents.git")
 	scope := "project:github.com/tsukisic/agents"
 	var stdout, stderr strings.Builder
@@ -843,27 +464,10 @@ func TestMemoryCLIAddContextRecallTraceAndRead(t *testing.T) {
 		t.Fatalf("context: %q %v", contextReply, err)
 	}
 
-	// A failed hypothesis under the same scope, then a recall through it.
-	seedMemory(t, store, "m_cli", []seedRevision{
-		{id: "cli1", scope: scope, title: "CLI 召回", status: "superseded",
-			content: "旧的错误做法", from: "2026-11-27T01:00:00Z"},
-		{id: "cli2", parent: "cli1", scope: scope, title: "CLI 召回", status: "active",
-			content: "新的正确做法", from: "2026-11-27T02:00:00Z"},
-	}, []MemoryAnchor{{ID: "a_cli", RevisionID: "cli1", Scope: scope, Type: "error_symptom",
-		Signature: "CLI recall symptom", Files: []string{"store.go"}, Weight: 1.3}})
-	recallReply := run("recall", "--query", "CLI recall symptom", "--cwd", repo, "--files", "store.go")
+	recallReply := run("recall", "--query", "CLI 写入", "--cwd", repo)
 	var recallResult MemoryRecallResult
-	if err := json.Unmarshal([]byte(recallReply), &recallResult); err != nil {
+	if err := json.Unmarshal([]byte(recallReply), &recallResult); err != nil || len(recallResult.Hits) != 1 || recallResult.Hits[0].ReadKey != result.Path {
 		t.Fatalf("recall: %q %v", recallReply, err)
-	}
-	if len(recallResult.Hits) != 1 || recallResult.Hits[0].HeadRevisionID != "cli2" {
-		t.Fatalf("recall hits: %+v", recallResult.Hits)
-	}
-
-	traceReply := run("trace", "--id", "m_cli")
-	var trace MemoryTraceResult
-	if err := json.Unmarshal([]byte(traceReply), &trace); err != nil || len(trace.Revisions) != 2 {
-		t.Fatalf("trace: %q %v", traceReply, err)
 	}
 
 	readReply := run("read", "--target", "daily/"+result.TS.Format("2006-01-02")+".md")

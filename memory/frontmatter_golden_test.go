@@ -187,73 +187,8 @@ func TestFrontmatterGoldenSummaryMarkdownRoundTrip(t *testing.T) {
 			t.Fatalf("unexpected session summary meta: %+v", meta)
 		}
 		existing, ok := engine.findExistingSessionSummary("codex", "sess-golden-1")
-		if !ok || !slices.Equal(existing.MemoryIDs, []string{"m_1111111111111111", "m_2222222222222222"}) ||
-			len(existing.LessonLines) != 1 {
+		if !ok || len(existing.LessonLines) != 1 {
 			t.Fatalf("unexpected existing session summary: ok=%v %+v", ok, existing)
 		}
 	})
-}
-
-func TestFrontmatterGoldenProposalRoundTrip(t *testing.T) {
-	engine, _, memRoot := testEngine(t)
-	cases := []struct {
-		name string
-		id   string
-		raw  string
-	}{
-		{
-			name: "propose_delete_with_colon_reason",
-			id:   "p_golden_del",
-			raw: "---\n" +
-				"id: p_golden_del\n" +
-				"op: propose_delete\n" +
-				"status: pending\n" +
-				"memory_id: m_watch\n" +
-				"scope: global\n" +
-				"kind: pitfall\n" +
-				"created_at: \"2026-12-03T08:00:00Z\"\n" +
-				"reason: \"已被新版本覆盖: v2 更完整\"\n" +
-				"---\n\n" +
-				"# 哨兵阈值\n\n" +
-				"- 操作：propose_delete\n" +
-				"- 记忆：m_watch\n" +
-				"- 理由：已被新版本覆盖: v2 更完整\n\n" +
-				"## 内容\n\n" +
-				"二态判别会逼模型在证据稀薄时二选一。\n",
-		},
-		{
-			name: "propose_rule_empty_reason",
-			id:   "p_golden_rule",
-			raw: "---\n" +
-				"id: p_golden_rule\n" +
-				"op: propose_rule\n" +
-				"status: pending\n" +
-				"scope: project:github.com/tsukisic/control\n" +
-				"created_at: \"2026-12-03T09:15:00Z\"\n" +
-				"reason: \"\"\n" +
-				"---\n\n" +
-				"# 隔离测试目录\n\n" +
-				"- 操作：propose_rule\n\n" +
-				"## 内容\n\n" +
-				"所有测试必须在 /tmp 隔离目录内运行。\n" +
-				"第二行说明。\n",
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			path := filepath.Join(memRoot, proposalDir, tc.id+".md")
-			if err := os.WriteFile(path, []byte(tc.raw), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			parsed, err := engine.readProposal(path)
-			if err != nil {
-				t.Fatalf("readProposal failed: %v", err)
-			}
-			got := renderProposal(parsed, parsed.Scope)
-			if got != tc.raw {
-				t.Fatalf("proposal round-trip byte mismatch:\n--- want ---\n%q\n--- got ---\n%q", tc.raw, got)
-			}
-		})
-	}
 }
