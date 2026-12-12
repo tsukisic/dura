@@ -344,7 +344,7 @@ func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTermi
 		d.terminalBgChecked.Store(checkedKey, struct{}{})
 		return
 	}
-	rootActive, _, stateErr := durablesession.ReadGenerationStateFromRaw(raw)
+	rootActive, rootAborted, stateErr := durablesession.ReadGenerationStateFromRaw(raw)
 	hasLiveRoot := slices.ContainsFunc(raw.LiveTasks, func(task durable.Task) bool {
 		return task.ID == rootActive || (task.Owner == 0 && !task.Background && task.ConversationID == durable.RootConversationID)
 	})
@@ -499,6 +499,18 @@ func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTermi
 		run.PendingPolicyJSON = ""
 	}
 
+	// An interrupted interactive turn must be driven by an attached ACP
+	// client. Leave the kernel checkpoint available for explicit resume.
+	if hasLiveRoot && isSupervisedRunLive(run.State) && run.ApprovalMode == approvalModeAsk && !rootAborted {
+		const reason = "acp_client_required"
+		if run.State != RunStateParked || run.Reason != reason {
+			if err := d.store.TransitionParked(ctx, run.SessionID, reason, time.Time{}); err != nil {
+				d.recordPersistError(ctx, "supervisor", "TransitionParked", run.SessionID, err, nil)
+			}
+		}
+		return
+	}
+
 	// If this run is already terminal/idle, only take over detached background
 	// tasks (without mutating the settled root run or event_queue).
 	if !isSupervisedRunLive(run.State) {
@@ -509,6 +521,7 @@ func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTermi
 				JournalDir:          run.JournalDir,
 				CWD:                 run.CWD,
 				Source:              run.Source,
+				approvalMode:        run.ApprovalMode,
 				ExecMode:            run.ActiveExecMode,
 				Model:               run.Model,
 				Policy:              activePol,
@@ -552,6 +565,7 @@ func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTermi
 			JournalDir:          run.JournalDir,
 			CWD:                 run.CWD,
 			Source:              run.Source,
+			approvalMode:        run.ApprovalMode,
 			ExecMode:            run.ActiveExecMode,
 			Model:               run.Model,
 			Policy:              activePol,
@@ -599,6 +613,7 @@ func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTermi
 			JournalDir:          run.JournalDir,
 			CWD:                 run.CWD,
 			Source:              run.Source,
+			approvalMode:        run.ApprovalMode,
 			ExecMode:            run.ActiveExecMode,
 			Model:               run.Model,
 			Policy:              activePol,

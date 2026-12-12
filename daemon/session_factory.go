@@ -56,7 +56,9 @@ type SessionOpenParams struct {
 
 	// interaction is the live approval/bridge state of this session. It is
 	// created by OpenSession and threaded into catalog builds of the same open.
-	interaction *acpInteractionState
+	interaction   *acpInteractionState
+	approvalMode  string
+	approvalStore *Store
 }
 
 // errPolicyVersionConflict is returned when a prepared policy switch loses a
@@ -720,7 +722,11 @@ func (f *StandardSessionFactory) OpenSession(ctx context.Context, params Session
 	}
 	// The interactive state exists before the runtime so the candidate tool
 	// catalog can expose ask_user bound to it.
-	params.interaction = newACPInteractionState(params.SessionID)
+	interaction, err := newACPInteractionState(params.SessionID, params.approvalMode, params.approvalStore)
+	if err != nil {
+		return nil, err
+	}
+	params.interaction = interaction
 	rt, err := f.prepareRuntime(ctx, params, true)
 	if err != nil {
 		return nil, err
@@ -1051,14 +1057,14 @@ func (s *standardManagedSession) SetModel(_ context.Context, modelID string) (ac
 }
 
 // SetApprovalMode switches between automatic and interactive tool approval.
-func (s *standardManagedSession) SetApprovalMode(_ context.Context, mode string) (acp.SessionSnapshot, error) {
+func (s *standardManagedSession) SetApprovalMode(ctx context.Context, mode string) (acp.SessionSnapshot, error) {
 	if err := s.checkTainted(); err != nil {
 		return acp.SessionSnapshot{}, err
 	}
 	if s.interaction == nil {
 		return acp.SessionSnapshot{}, errors.New("daemon: session has no interactive approval state")
 	}
-	if err := s.interaction.setApprovalMode(mode); err != nil {
+	if err := s.interaction.setApprovalMode(ctx, mode); err != nil {
 		return acp.SessionSnapshot{}, err
 	}
 	return s.Snapshot(), nil

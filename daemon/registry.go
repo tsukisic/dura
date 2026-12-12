@@ -346,6 +346,7 @@ func (r *SessionRegistry) CreateSession(ctx context.Context, connID string, req 
 		MCPServers:            req.MCPServers,
 		AdditionalDirectories: additionalDirs,
 		ClientCapabilities:    req.ClientCapabilities,
+		approvalStore:         r.daemon.store,
 		Owner:                 owner,
 	})
 	if err != nil {
@@ -472,6 +473,7 @@ func (r *SessionRegistry) ForkSession(ctx context.Context, connID string, req ac
 		MCPServers:            req.MCPServers,
 		AdditionalDirectories: additionalDirs,
 		ClientCapabilities:    req.ClientCapabilities,
+		approvalStore:         r.daemon.store,
 		Owner:                 owner,
 	})
 	if err != nil {
@@ -712,7 +714,10 @@ func (r *SessionRegistry) OpenSession(ctx context.Context, connID string, req ac
 		_ = owner.Close()
 		return nil, err
 	}
-	run, hasRun, _ := r.daemon.store.GetSupervisedRun(ctx, id)
+	run, hasRun, err := r.daemon.store.GetSupervisedRun(ctx, id)
+	if err != nil {
+		return nil, errors.Join(err, owner.Close())
+	}
 	cwd := req.CWD
 	if cwd == "" && hasRun && run.CWD != "" {
 		cwd = run.CWD
@@ -797,6 +802,8 @@ func (r *SessionRegistry) OpenSession(ctx context.Context, connID string, req ac
 		MCPServers:            req.MCPServers,
 		AdditionalDirectories: additionalDirs,
 		ClientCapabilities:    req.ClientCapabilities,
+		approvalStore:         r.daemon.store,
+		approvalMode:          run.ApprovalMode,
 		Policy:                activePol,
 		Owner:                 owner,
 		AcknowledgedIntents:   ackIntents,

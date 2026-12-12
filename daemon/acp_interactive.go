@@ -47,6 +47,7 @@ func isReadOnlyToolName(name string) bool {
 // connection currently driving a turn.
 type acpInteractionState struct {
 	sessionID string
+	store     *Store
 
 	mu            sync.Mutex
 	approvalMode  string
@@ -55,13 +56,20 @@ type acpInteractionState struct {
 	activeBridge  acp.ClientBridge
 }
 
-func newACPInteractionState(sessionID string) *acpInteractionState {
+func newACPInteractionState(sessionID, mode string, store *Store) (*acpInteractionState, error) {
+	if mode == "" {
+		mode = approvalModeAuto
+	}
+	if mode != approvalModeAuto && mode != approvalModeAsk {
+		return nil, fmt.Errorf("daemon: unsupported saved approval mode %q", mode)
+	}
 	return &acpInteractionState{
 		sessionID:     sessionID,
-		approvalMode:  approvalModeAuto,
+		approvalMode:  mode,
+		store:         store,
 		approvedTools: make(map[string]bool),
 		rejectedTools: make(map[string]bool),
-	}
+	}, nil
 }
 
 func (s *acpInteractionState) mode() string {
@@ -75,7 +83,7 @@ func (s *acpInteractionState) mode() string {
 
 // setApprovalMode switches between "auto" and "ask" and forgets remembered
 // decisions so a new mode never inherits an old blanket approval.
-func (s *acpInteractionState) setApprovalMode(mode string) error {
+func (s *acpInteractionState) setApprovalMode(ctx context.Context, mode string) error {
 	trimmed := strings.ToLower(strings.TrimSpace(mode))
 	if trimmed != approvalModeAuto && trimmed != approvalModeAsk {
 		return fmt.Errorf("daemon: unsupported approval mode %q", mode)
@@ -84,6 +92,12 @@ func (s *acpInteractionState) setApprovalMode(mode string) error {
 	defer s.mu.Unlock()
 	if s.approvalMode == trimmed {
 		return nil
+	}
+	if s.store == nil {
+		return errors.New("daemon: no approval mode store")
+	}
+	if err := s.store.SetApprovalMode(ctx, s.sessionID, trimmed); err != nil {
+		return fmt.Errorf("persist approval mode: %w", err)
 	}
 	s.approvalMode = trimmed
 	s.approvedTools = make(map[string]bool)

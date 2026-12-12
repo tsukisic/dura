@@ -87,7 +87,7 @@ func configOption(t *testing.T, resp map[string]any, id string) map[string]any {
 	options, _ := result["configOptions"].([]any)
 	for _, raw := range options {
 		option, _ := raw.(map[string]any)
-		if option["id"] == id {
+		if option["id"] == id || option["configId"] == id {
 			return option
 		}
 	}
