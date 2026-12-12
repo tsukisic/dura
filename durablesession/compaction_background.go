@@ -129,7 +129,7 @@ func (s *Session) settleBackgroundCompaction(
 		if err != nil {
 			return err
 		}
-		added, err := enqueueWrite(tx, s.conversationID(), &state, id, compactionWrite{
+		subID, added, err := enqueueWrite(tx, s.conversationID(), &state, id, compactionWrite{
 			Tail: input.Tail, Reason: input.Reason, Entry: *entry,
 		})
 		if err != nil {
@@ -154,7 +154,7 @@ func (s *Session) settleBackgroundCompaction(
 				}
 			})
 		}
-		return tx.Complete(compactionResult{SubmissionID: id})
+		return tx.Complete(compactionResult{SubmissionID: subID})
 	})
 	s.transcriptMu.Unlock()
 	if err == nil {

@@ -34,8 +34,10 @@ type summaryRequest struct {
 }
 
 type compactionResult struct {
-	EntryID      string         `json:"entryId,omitempty"`
-	SubmissionID durable.TaskID `json:"submissionId,omitempty"`
+	EntryID string `json:"entryId,omitempty"`
+	// SubmissionID is the inbox write submission (submissions.id), not the
+	// compaction task id; the two sequences are unrelated.
+	SubmissionID int64 `json:"submissionId,omitempty"`
 }
 
 func (s *Session) registerCompaction() error {

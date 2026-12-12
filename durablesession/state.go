@@ -39,20 +39,25 @@ type TurnOutcome struct {
 }
 
 type persistedState struct {
-	Inbox                []inboxItem      `json:"inbox,omitempty"`
-	Active               durable.TaskID   `json:"active,omitempty"`
-	TraceID              string           `json:"traceId,omitempty"`
-	SessionID            string           `json:"sessionId,omitempty"`
-	SessionHookApplied   bool             `json:"sessionHookApplied,omitempty"`
-	SessionContext       string           `json:"sessionContext,omitempty"`
-	ActivePromptContext  string           `json:"activePromptContext,omitempty"`
-	PromptContextEntryID string           `json:"promptContextEntryId,omitempty"`
-	NextModel            string           `json:"nextModel,omitempty"` // selection awaiting a transcript entry
-	Count                int              `json:"count"`
-	Head                 string           `json:"head,omitempty"`
-	LastToolTasks        []durable.TaskID `json:"lastToolTasks,omitempty"`
-	Aborted              bool             `json:"aborted,omitempty"`
-	TurnCount            int              `json:"turnCount,omitempty"`
+	Inbox                []inboxItem    `json:"inbox,omitempty"`
+	Active               durable.TaskID `json:"active,omitempty"`
+	TraceID              string         `json:"traceId,omitempty"`
+	SessionID            string         `json:"sessionId,omitempty"`
+	SessionHookApplied   bool           `json:"sessionHookApplied,omitempty"`
+	SessionContext       string         `json:"sessionContext,omitempty"`
+	ActivePromptContext  string         `json:"activePromptContext,omitempty"`
+	PromptContextEntryID string         `json:"promptContextEntryId,omitempty"`
+	// Retained* preserves the BeforePrompt injection of a generation that failed
+	// so RetryFailedTurn can replay the same <prompt_context> in the next
+	// generation without re-running the hook for the already-routed user entry.
+	RetainedPromptContext        string           `json:"retainedPromptContext,omitempty"`
+	RetainedPromptContextEntryID string           `json:"retainedPromptContextEntryId,omitempty"`
+	NextModel                    string           `json:"nextModel,omitempty"` // selection awaiting a transcript entry
+	Count                        int              `json:"count"`
+	Head                         string           `json:"head,omitempty"`
+	LastToolTasks                []durable.TaskID `json:"lastToolTasks,omitempty"`
+	Aborted                      bool             `json:"aborted,omitempty"`
+	TurnCount                    int              `json:"turnCount,omitempty"`
 }
 
 func (state persistedState) head() string {
@@ -508,7 +513,16 @@ func (s *Session) settleGenerationTx(tx *durable.Tx, task durable.Task) error {
 		}
 		placements = res.Placements
 	}
-	if err := putStateConv(tx, convID, state.idle()); err != nil {
+	// An incomplete generation keeps its BeforePrompt injection so a later
+	// RetryFailedTurn (even after a canceled retry attempt) can replay it;
+	// completion or any fresh admission clears it.
+	next := state.idle()
+	if status != durable.SubmissionCompleted {
+		next.RetainedPromptContext, next.RetainedPromptContextEntryID = state.ActivePromptContext, state.PromptContextEntryID
+	} else {
+		next.RetainedPromptContext, next.RetainedPromptContextEntryID = "", ""
+	}
+	if err := putStateConv(tx, convID, next); err != nil {
 		return err
 	}
 	settled, changed, err := tx.SettleGenerationSubmissions(task.ID, status, answerID, task.Error)

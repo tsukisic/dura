@@ -2,10 +2,13 @@ package durablesession_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -349,5 +352,94 @@ func TestCompactionRetryCanBeAbortedThroughControls(t *testing.T) {
 	usage, err := s.CompactionUsage(ctx)
 	if err != nil || usage["test"].Input != 3 {
 		t.Fatalf("aborted retry usage=%+v err=%v", usage, err)
+	}
+}
+
+func TestBackgroundCompactionResultRecordsSubmissionID(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	completions := make(chan agent.Event, 4)
+	cfg := sdk.Config{
+		Model: "test",
+		Provider: compactionStream(func(_ context.Context, r agent.Request) (agent.Reply, error) {
+			if r.System == summarySystem {
+				return compactionReply("summary"), nil
+			}
+			return compactionReply("answer"), nil
+		}),
+		AutoCompaction: sdk.AutoCompactionConfig{BackgroundThresholdTokens: 1, KeepLast: 1},
+	}
+	s := openCompactionSession(t, filepath.Join(t.TempDir(), "session.sqlite"), cfg)
+	// Offset submissions.id ahead of tasks.id so task.ID cannot alias sub.ID.
+	if err := s.Transaction(ctx, func(tx *durable.Tx) error {
+		for _, key := range []string{"offset:1", "offset:2", "offset:3"} {
+			if _, err := tx.PutSubmission(durable.TurnSubmission{
+				ConversationID: durable.RootConversationID, TurnKey: key,
+				Kind: durable.SubmissionKindInput, Status: durable.SubmissionWithdrawn,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	detach := s.Subscribe(func(e agent.Event) {
+		if e.Type == agent.EventCompactionEnd {
+			completions <- e
+		}
+	})
+	defer detach()
+	if err := s.Prompt(ctx, "first"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Prompt(ctx, "second"); err != nil {
+		t.Fatal(err)
+	}
+	end := receiveCompaction(t, ctx, completions)
+	if !end.Background || end.Error != "" || end.EntryID == "" {
+		t.Fatalf("background compaction event = %+v", end)
+	}
+	if err := s.Transaction(ctx, func(tx *durable.Tx) error {
+		subs, err := tx.Submissions(durable.RootConversationID)
+		if err != nil {
+			return err
+		}
+		var writeSub *durable.TurnSubmission
+		for i := range subs {
+			if subs[i].Kind == durable.SubmissionKindWrite {
+				writeSub = &subs[i]
+				break
+			}
+		}
+		if writeSub == nil {
+			t.Fatalf("missing write submission in %+v", subs)
+		}
+		rawTaskID, ok := strings.CutPrefix(writeSub.TurnKey, "dura:inbox:write:")
+		if !ok {
+			t.Fatalf("unexpected write submission key %q", writeSub.TurnKey)
+		}
+		taskNum, err := strconv.ParseInt(rawTaskID, 10, 64)
+		if err != nil {
+			return err
+		}
+		task, err := tx.GetTask(durable.TaskID(taskNum))
+		if err != nil {
+			return err
+		}
+		var res struct {
+			SubmissionID int64 `json:"submissionId"`
+		}
+		if err := json.Unmarshal(task.Result, &res); err != nil {
+			return err
+		}
+		if res.SubmissionID != writeSub.ID || res.SubmissionID == int64(task.ID) {
+			t.Fatalf("compactionResult.SubmissionID = %d, want write submission id %d (distinct from task id %d)",
+				res.SubmissionID, writeSub.ID, task.ID)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }

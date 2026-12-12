@@ -69,6 +69,7 @@ dura --export history.sqlite history.html
 - `networkAccess`：在 `workspace-write` 下独立控制网络开关；macOS Seatbelt 开启联网时仅放行 IPv4/IPv6 与 DNS，持续阻断 `AF_UNIX` 连接以隔离 `durad.sock` / `docker.sock` 等本机敏感套接字。
 - 高危 Bash 拦截在 `codingtools` 解码边界生效，覆盖宿主机与沙箱模式、主代理与 `worker` 子代理。
 - 旧版 `sandboxBackend`、`sandboxImage` 配置项和对应 CLI 参数已退役。旧 `daemon.db` 如含镜像列，启动会明确拒绝该库，请使用新的守护进程状态库。
+- 会话 SQLite schema 已升级至 v9：打开 v8 等旧版会话库会返回 `ErrUnsupportedSchema`，不做自动迁移；切换前请备份旧数据，并用新目录/新库运行。
 - 命令行可按次覆盖：`--sandbox`、`--network-access`、`--tools`、`--exclude-tools`、`--mcp-config`、`--hooks-config`、`--trust yes|no`。
 - **外部 MCP 延迟代理（Deferred MCP Proxy）**：按命名 MCP server 独立评估阈值（默认单 server `<= 8` 个工具且总 Schema `<= 8 KiB` 时保持直出 Eager；任一超限则整组折叠到固定的 `mcp_tool_search` 与 `mcp_tool_call` 元工具，并在系统提示中注入仅含 server 与工具裸名的静态 `<deferred_mcp_tools>` 目录以维持 Prompt Cache 与工具指纹稳定）。`read-only` 模式下仅索引并允许只读延迟工具，无可用只读工具时不暴露这两个元工具。生命周期 Hook 边界显式位于外层 `mcp_tool_call`（参数携带 `{"server","tool","arguments"}`），不对内层 `<server>__<tool>` 重复触发。
 

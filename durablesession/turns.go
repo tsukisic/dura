@@ -408,10 +408,15 @@ func (s *Session) RetryFailedTurn(ctx context.Context, baseTurnKey, nextAttemptK
 		if err != nil {
 			return err
 		}
-		incomplete, err := validateRetryContextTx(op.ctx, tx, baseRec)
+		retryCtx, err := validateRetryContextTx(op.ctx, tx, baseRec)
 		if err != nil {
 			return err
 		}
+		incomplete := retryCtx.Incomplete
+		// The base turn was already routed before it failed, so BeforePrompt will
+		// not run again: replay the retained injection against the same anchor.
+		attemptReq := request
+		attemptReq.PromptContext, attemptReq.PromptContextEntryID = retryCtx.retained(state)
 		routed, err := tx.UserEntryRouted(durable.RootConversationID, baseRec.UserEntryID)
 		if err != nil {
 			return err
@@ -422,7 +427,7 @@ func (s *Session) RetryFailedTurn(ctx context.Context, baseTurnKey, nextAttemptK
 				Kind: durable.SubmissionKindContinue, SourceEntryID: baseRec.UserEntryID,
 				InputHash: baseRec.InputHash, UserEntryID: baseRec.UserEntryID, Routed: routed,
 			},
-			start: generationStart{Request: request}, entries: incomplete,
+			start: generationStart{Request: attemptReq}, entries: incomplete,
 			traceID: agent.IdentityFromContext(ctx).TraceID,
 		})
 		if err != nil {
@@ -460,26 +465,55 @@ func (s *Session) RetryFailedTurn(ctx context.Context, baseTurnKey, nextAttemptK
 	return fmt.Errorf("durablesession: generation %d has no terminal submission", admittedID)
 }
 
-func validateRetryContextTx(ctx context.Context, tx *durable.Tx, baseRec durable.TurnSubmission) ([]transcript.Entry, error) {
+// retryContext is the validated transcript context a retry attempt may reopen.
+type retryContext struct {
+	Incomplete []transcript.Entry
+	// AllowedUsers and ActiveUsers hold the user entries this attempt may anchor
+	// to; the retained BeforePrompt injection is only reusable while its entry
+	// is still an allowed, non-summary user entry in the active context.
+	AllowedUsers map[string]bool
+	ActiveUsers  map[string]bool
+}
+
+// retained returns the failed generation's BeforePrompt injection when its
+// anchor is still part of this retry, otherwise it returns empty values.
+func (rc retryContext) retained(state persistedState) (string, string) {
+	entryID := state.RetainedPromptContextEntryID
+	if state.RetainedPromptContext == "" || entryID == "" || !rc.AllowedUsers[entryID] || !rc.ActiveUsers[entryID] {
+		return "", ""
+	}
+	return state.RetainedPromptContext, entryID
+}
+
+func validateRetryContextTx(ctx context.Context, tx *durable.Tx, baseRec durable.TurnSubmission) (retryContext, error) {
 	entries, _, err := readConversationTranscriptTx(tx, durable.RootConversationID)
 	if err != nil {
-		return nil, err
+		return retryContext{}, err
 	}
 	tree, err := transcript.NewTree(ctx, entries)
 	if err != nil {
-		return nil, err
+		return retryContext{}, err
 	}
 	activeContext := tree.Context()
 	anchorIdx := slices.IndexFunc(activeContext, func(item transcript.ContextMessage) bool {
 		return !item.Summary && item.EntryID == baseRec.UserEntryID
 	})
 	if anchorIdx < 0 {
-		return nil, fmt.Errorf("%w: original user entry %q for turn %q is no longer in the active context",
+		return retryContext{}, fmt.Errorf("%w: original user entry %q for turn %q is no longer in the active context",
 			durable.ErrConflict, baseRec.UserEntryID, baseRec.TurnKey)
 	}
 	subs, err := tx.Submissions(durable.RootConversationID)
 	if err != nil {
-		return nil, err
+		return retryContext{}, err
+	}
+	// A finished attempt already answered this user entry; admitting another
+	// retry key for it would duplicate the turn instead of replaying it.
+	for _, sub := range subs {
+		if sub.IsPrimary && sub.Status == durable.SubmissionCompleted &&
+			(sub.SourceEntryID == baseRec.UserEntryID || sub.UserEntryID == baseRec.UserEntryID) {
+			return retryContext{}, fmt.Errorf("%w: turn %q already succeeded in attempt %q",
+				durable.ErrConflict, baseRec.TurnKey, sub.TurnKey)
+		}
 	}
 	relatedGens := make(map[durable.TaskID]bool)
 	if baseRec.GenerationID != 0 {
@@ -501,16 +535,23 @@ func validateRetryContextTx(ctx context.Context, tx *durable.Tx, baseRec durable
 			}
 		}
 	}
+	activeUsers := make(map[string]bool, len(activeContext))
+	for _, item := range activeContext {
+		if item.Summary || item.Message.Role != "user" {
+			continue
+		}
+		activeUsers[item.EntryID] = true
+	}
 	for _, item := range activeContext[anchorIdx+1:] {
 		if item.Summary || item.Message.Role != "user" {
 			continue
 		}
 		if !allowedUsers[item.EntryID] {
-			return nil, fmt.Errorf("%w: turn %q was superseded by a later user turn %q",
+			return retryContext{}, fmt.Errorf("%w: turn %q was superseded by a later user turn %q",
 				durable.ErrConflict, baseRec.TurnKey, item.EntryID)
 		}
 	}
-	return incompleteToolResults(tree.Messages()), nil
+	return retryContext{Incomplete: incompleteToolResults(tree.Messages()), AllowedUsers: allowedUsers, ActiveUsers: activeUsers}, nil
 }
 
 // ConversationSummary is a read-only decoded view of the persisted

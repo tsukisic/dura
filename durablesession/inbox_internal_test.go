@@ -92,11 +92,16 @@ func TestInboxWriteReceipts(t *testing.T) {
 			makeCompactionWrite(tail, "missing-anchor", "stale"),
 		} {
 			id := durable.TaskID(i + 1)
+			var subID int64
 			for _, want := range []bool{true, false} {
-				added, err := enqueueWrite(tx, convID, state, id, write)
-				if err != nil || added != want {
-					t.Fatalf("enqueue write %d: %t, %v (want %t)", id, added, err, want)
+				enqueued, added, err := enqueueWrite(tx, convID, state, id, write)
+				if err != nil || added != want || enqueued <= 0 {
+					t.Fatalf("enqueue write %d: %d, %t, %v (want %t)", id, enqueued, added, err, want)
 				}
+				if subID != 0 && enqueued != subID {
+					t.Fatalf("enqueue write %d re-keyed the submission: %d != %d", id, enqueued, subID)
+				}
+				subID = enqueued
 			}
 		}
 		state.Active = 42
@@ -168,7 +173,7 @@ func TestPromptWithKeyConflictAndChildIndependentPlacement(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			if _, err := enqueueWrite(tx, item.convID, &st, 1, makeCompactionWrite(item.tail, item.first, item.name)); err != nil {
+			if _, _, err := enqueueWrite(tx, item.convID, &st, 1, makeCompactionWrite(item.tail, item.first, item.name)); err != nil {
 				return err
 			}
 			if item.convID == durable.RootConversationID {
@@ -320,5 +325,55 @@ func TestInboxWithdrawalKeepsProtectedInputs(t *testing.T) {
 				<-done
 			}
 		})
+	}
+}
+
+func TestEnqueueWriteReportsSubmissionID(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx := t.Context()
+	s, _ := openInboxTestSession(t, inboxTestProvider())
+	convID := durable.RootConversationID
+	first, tail := seedInboxHistory(t, s, convID)
+	if err := s.Transaction(ctx, func(tx *durable.Tx) error {
+		// Push the submission sequence ahead of the task sequence so an aliased
+		// task id can never masquerade as the write's submission id.
+		for i := 0; i < 3; i++ {
+			if _, err := tx.PutSubmission(durable.TurnSubmission{
+				ConversationID: convID, TurnKey: fmt.Sprintf("padding:%d", i),
+				Kind: durable.SubmissionKindWrite, Status: durable.SubmissionCompleted,
+			}); err != nil {
+				return err
+			}
+		}
+		taskID, err := tx.Submit(durable.Submission{Key: "compaction-task", Kind: compactionKind, Version: compactionV1})
+		if err != nil {
+			return err
+		}
+		state, err := readState(tx)
+		if err != nil {
+			return err
+		}
+		write := makeCompactionWrite(tail, first, "valid")
+		subID, added, err := enqueueWrite(tx, convID, &state, taskID, write)
+		if err != nil || !added || subID <= 0 {
+			t.Fatalf("enqueue write = %d, %t, %v", subID, added, err)
+		}
+		if subID == int64(taskID) {
+			t.Fatalf("write submission id aliased compaction task id %d", taskID)
+		}
+		replay, replayed, err := enqueueWrite(tx, convID, &state, taskID, write)
+		if err != nil || replayed || replay != subID {
+			t.Fatalf("idempotent enqueue write = %d, %t, %v (want %d)", replay, replayed, err, subID)
+		}
+		sub, err := tx.FindSubmissionByKey(convID, fmt.Sprintf("%swrite:%d", inboxKeyPrefix, taskID))
+		if err != nil || sub.ID != subID || sub.ConversationID != convID {
+			t.Fatalf("write submission = %+v, %v", sub, err)
+		}
+		if len(state.Inbox) != 1 || state.Inbox[0].SubmissionID != subID {
+			t.Fatalf("inbox item = %+v", state.Inbox)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }

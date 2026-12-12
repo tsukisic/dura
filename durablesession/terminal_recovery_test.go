@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -759,6 +760,255 @@ func TestRetryFailedTurnRejectsStaleContext(t *testing.T) {
 				t.Fatalf("RetryFailedTurn(%s) = %v, want ErrConflict", tc, err)
 			}
 		})
+	}
+}
+
+// promptContextBlock is the exact block injectPromptContext appends to the
+// anchor user message.
+func promptContextBlock(additionalContext string) string {
+	return "<prompt_context>\n" + strings.TrimSpace(additionalContext) + "\n</prompt_context>"
+}
+
+// checkPromptContextOnAnchor asserts the first (user) message of every request
+// carries the same injected <prompt_context> block.
+func checkPromptContextOnAnchor(t *testing.T, requests []agent.Request, want string) {
+	t.Helper()
+	for i, request := range requests {
+		if len(request.Messages) == 0 || request.Messages[0].Role != "user" {
+			t.Fatalf("request %d has no user anchor: %+v", i, request.Messages)
+		}
+		found := false
+		for _, block := range request.Messages[0].Content {
+			if block.Type == "text" && strings.Contains(block.Text, "<prompt_context>") {
+				if block.Text != want {
+					t.Fatalf("request %d prompt context = %q, want %q", i, block.Text, want)
+				}
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("request %d lost the injected prompt context: %+v", i, request.Messages[0].Content)
+		}
+	}
+}
+
+// checkTranscriptCleanOfPromptContext asserts the persisted user entries never
+// absorbed the injected context.
+func checkTranscriptCleanOfPromptContext(t *testing.T, ctx context.Context, s *Session, prompt string) {
+	t.Helper()
+	var users int
+	if err := s.Transaction(ctx, func(tx *durable.Tx) error {
+		records, err := tx.Entries(durable.RootConversationID)
+		if err != nil {
+			return err
+		}
+		for _, record := range records {
+			entry, err := decodeEntry(record)
+			if err != nil {
+				return err
+			}
+			if entry.Message == nil {
+				continue
+			}
+			for _, block := range entry.Message.Content {
+				if strings.Contains(block.Text, "<prompt_context>") {
+					t.Fatalf("persisted entry %q leaked prompt context: %q", entry.ID, block.Text)
+				}
+			}
+			if entry.Message.Role == "user" {
+				users++
+				if len(entry.Message.Content) == 0 || entry.Message.Content[0].Text != prompt {
+					t.Fatalf("persisted user entry %q = %+v, want %q", entry.ID, entry.Message.Content, prompt)
+				}
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if users != 1 {
+		t.Fatalf("persisted user entries = %d, want 1", users)
+	}
+}
+
+var testPromptEchoTool = durabletool.ToolRegistration{
+	Definition: agent.ToolSpec{Name: "echo"},
+	Run: func(context.Context, durabletool.ToolInvocation) (durabletool.ToolExecution, error) {
+		return durabletool.ToolExecution{Result: &durabletool.ToolResult{
+			Output: []agent.Block{{Type: "text", Text: "echoed"}},
+		}}, nil
+	},
+}
+
+func TestRetryFailedTurnKeepsBeforePromptContextAcrossGenerations(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	path := filepath.Join(t.TempDir(), "retained-prompt-context.sqlite")
+
+	const card = "<topic-card>RETAINED_CARD</topic-card>"
+	var promptCalls int
+	var requests []agent.Request
+	var calls int
+	provider := terminalRecoveryProvider(func(_ context.Context, request agent.Request) (agent.Reply, error) {
+		requests = append(requests, request)
+		calls++
+		switch calls {
+		case 1, 2:
+			return agent.Reply{}, errors.New("transient provider failure")
+		case 3:
+			return agent.Reply{StopReason: "tool_use", Content: []agent.Block{{
+				Type: "tool_call", ID: "call-1", Name: "echo", Arguments: json.RawMessage(`{}`),
+			}}}, nil
+		default:
+			return agent.Reply{StopReason: "stop", Content: []agent.Block{{Type: "text", Text: "done"}}}, nil
+		}
+	})
+	controls := sdk.NewControls(false)
+	controls.SetAutoRetry(false)
+	cfg := sdk.Config{Model: "test", Controls: controls, Provider: provider, Tools: []agent.Tool{testPromptEchoTool}}
+	opts := Options{Hooks: HookFuncs{OnBeforePrompt: func(context.Context, BeforePromptEvent) (BeforePromptResult, error) {
+		promptCalls++
+		return BeforePromptResult{AdditionalContext: card}, nil
+	}}}
+
+	s, err := OpenWithOptions(ctx, path, cfg, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := s.PromptWithKey(ctx, "turn-a", "question")
+	if err != nil || base.Status != "failed" {
+		t.Fatalf("first attempt = %+v, %v", base, err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = OpenWithOptions(ctx, path, cfg, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+
+	if err := s.RetryFailedTurn(ctx, "turn-a", "retry-1"); err == nil {
+		t.Fatal("expected the second attempt to fail")
+	}
+	if err := s.RetryFailedTurn(ctx, "retry-1", "retry-2"); err != nil {
+		t.Fatalf("third attempt failed: %v", err)
+	}
+
+	if len(requests) != 4 {
+		t.Fatalf("model requests = %d, want 4", len(requests))
+	}
+	checkPromptContextOnAnchor(t, requests, promptContextBlock(card))
+	if promptCalls != 1 {
+		t.Fatalf("BeforePrompt calls = %d, want 1", promptCalls)
+	}
+	checkTranscriptCleanOfPromptContext(t, ctx, s, "question")
+}
+
+func TestAutoRetryKeepsBeforePromptContextWithinGeneration(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	path := filepath.Join(t.TempDir(), "auto-retry-prompt-context.sqlite")
+
+	const card = "<topic-card>AUTO_RETRY_CARD</topic-card>"
+	var promptCalls int
+	var requests []agent.Request
+	provider := terminalRecoveryProvider(func(_ context.Context, request agent.Request) (agent.Reply, error) {
+		requests = append(requests, request)
+		switch len(requests) {
+		case 1:
+			return agent.Reply{}, io.ErrUnexpectedEOF
+		case 2:
+			return agent.Reply{StopReason: "tool_use", Content: []agent.Block{{
+				Type: "tool_call", ID: "call-1", Name: "echo", Arguments: json.RawMessage(`{}`),
+			}}}, nil
+		default:
+			return agent.Reply{StopReason: "stop", Content: []agent.Block{{Type: "text", Text: "done"}}}, nil
+		}
+	})
+	controls := sdk.NewControls(true)
+	cfg := sdk.Config{Model: "test", Controls: controls, Provider: provider, Tools: []agent.Tool{testPromptEchoTool}}
+	opts := Options{Hooks: HookFuncs{OnBeforePrompt: func(context.Context, BeforePromptEvent) (BeforePromptResult, error) {
+		promptCalls++
+		return BeforePromptResult{AdditionalContext: card}, nil
+	}}}
+
+	s, err := OpenWithOptions(ctx, path, cfg, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := s.Prompt(ctx, "question"); err != nil {
+		t.Fatalf("prompt after an in-generation retry: %v", err)
+	}
+
+	if len(requests) != 3 {
+		t.Fatalf("model requests = %d, want 3", len(requests))
+	}
+	checkPromptContextOnAnchor(t, requests, promptContextBlock(card))
+	if promptCalls != 1 {
+		t.Fatalf("BeforePrompt calls = %d, want 1", promptCalls)
+	}
+	checkTranscriptCleanOfPromptContext(t, ctx, s, "question")
+}
+
+func TestRetryFailedTurnRejectsFreshKeyAfterSuccess(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	path := filepath.Join(t.TempDir(), "retry-succeeded.sqlite")
+
+	var calls int
+	controls := sdk.NewControls(false)
+	controls.SetAutoRetry(false)
+	cfg := sdk.Config{Model: "test", Controls: controls, Provider: terminalRecoveryProvider(
+		func(context.Context, agent.Request) (agent.Reply, error) {
+			calls++
+			if calls <= 2 {
+				return agent.Reply{}, errors.New("transient provider failure")
+			}
+			return agent.Reply{StopReason: "stop", Content: []agent.Block{{Type: "text", Text: "answer"}}}, nil
+		},
+	)}
+	s, err := Open(ctx, path, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+
+	base, err := s.PromptWithKey(ctx, "turn-a", "question")
+	if err != nil || base.Status != "failed" {
+		t.Fatalf("first attempt = %+v, %v", base, err)
+	}
+	if err := s.RetryFailedTurn(ctx, "turn-a", "turn-b"); err == nil {
+		t.Fatal("expected the second attempt to fail")
+	}
+	if err := s.RetryFailedTurn(ctx, "turn-a", "turn-c"); err != nil {
+		t.Fatalf("third attempt failed: %v", err)
+	}
+
+	// The already-admitted successful attempt replays instead of re-driving.
+	if err := s.RetryFailedTurn(ctx, "turn-a", "turn-c"); err != nil || calls != 3 {
+		t.Fatalf("replay of the successful attempt = %v, model calls=%d", err, calls)
+	}
+	// A brand new key must not duplicate the answered turn.
+	conflict := s.RetryFailedTurn(ctx, "turn-a", "turn-d")
+	if !errors.Is(conflict, durable.ErrConflict) || calls != 3 || !strings.Contains(conflict.Error(), "already succeeded") {
+		t.Fatalf("fresh retry key after success = %v, model calls=%d", conflict, calls)
 	}
 }
 

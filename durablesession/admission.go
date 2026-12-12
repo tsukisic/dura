@@ -39,6 +39,12 @@ func (s *Session) admitSubmission(tx *durable.Tx, state *persistedState, in admi
 		return durable.TurnSubmission{}, err
 	}
 	state.Active, state.Aborted, state.TurnCount = id, false, 0
+	// A retry carries the failed generation's retained BeforePrompt injection in
+	// its start request, so the new generation opens with the same
+	// <prompt_context>; any fresh admission drops the previous failure's residue.
+	state.ActivePromptContext = in.start.Request.PromptContext
+	state.PromptContextEntryID = in.start.Request.PromptContextEntryID
+	state.RetainedPromptContext, state.RetainedPromptContextEntryID = "", ""
 	if state.TraceID == "" || (!child && in.traceID != "") {
 		state.TraceID = in.traceID
 		if state.TraceID == "" {

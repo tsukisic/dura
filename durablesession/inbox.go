@@ -86,21 +86,23 @@ func enqueueInput(tx *durable.Tx, convID string, state *persistedState, mode inb
 	return putStateConv(tx, convID, *state)
 }
 
-func enqueueWrite(tx *durable.Tx, convID string, state *persistedState, taskID durable.TaskID, write compactionWrite) (bool, error) {
+// enqueueWrite records the compaction write of taskID as a queued inbox item
+// and reports the resulting submission id plus whether this call created it.
+func enqueueWrite(tx *durable.Tx, convID string, state *persistedState, taskID durable.TaskID, write compactionWrite) (int64, bool, error) {
 	key := fmt.Sprintf("%swrite:%d", inboxKeyPrefix, taskID)
-	if _, err := tx.FindSubmissionByKey(convID, key); err == nil {
-		return false, nil
+	if existing, err := tx.FindSubmissionByKey(convID, key); err == nil {
+		return existing.ID, false, nil
 	} else if !errors.Is(err, durable.ErrNotFound) {
-		return false, err
+		return 0, false, err
 	}
 	sub, err := tx.PutSubmission(durable.TurnSubmission{
 		ConversationID: convID, TurnKey: key, Kind: durable.SubmissionKindWrite, Status: durable.SubmissionQueued,
 	})
 	if err != nil {
-		return false, err
+		return 0, false, err
 	}
 	state.Inbox = append(state.Inbox, inboxItem{SubmissionID: sub.ID, Mode: inboxWrite, Write: &write})
-	return true, putStateConv(tx, convID, *state)
+	return sub.ID, true, putStateConv(tx, convID, *state)
 }
 
 func withdrawQueuedInputs(tx *durable.Tx, convID string, state *persistedState, reason string) error {
