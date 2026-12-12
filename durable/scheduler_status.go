@@ -3,6 +3,16 @@ package durable
 // HasRunnableForeground reports whether foreground work can advance in this
 // transaction. Reading readiness leaves signals and task state untouched.
 func (tx *Tx) HasRunnableForeground() (bool, error) {
+	return tx.hasRunnableWork("", 0)
+}
+
+// HasRunnableConversation reports readiness for a conversation's current generation.
+// Independent background tasks do not make that generation runnable.
+func (tx *Tx) HasRunnableConversation(convID string, generationID TaskID) (bool, error) {
+	return tx.hasRunnableWork(convID, generationID)
+}
+
+func (tx *Tx) hasRunnableWork(convID string, generationID TaskID) (bool, error) {
 	candidates, err := tx.liveTasks()
 	if err != nil {
 		return false, err
@@ -10,7 +20,7 @@ func (tx *Tx) HasRunnableForeground() (bool, error) {
 	background := backgroundTasks(candidates)
 	now := tx.runtime.Now()
 	for _, row := range candidates {
-		if background[row.ID] {
+		if convID == "" && background[row.ID] || convID != "" && (row.ConversationID != convID || row.Background && row.ID != generationID) {
 			continue
 		}
 		if row.Status == Running {

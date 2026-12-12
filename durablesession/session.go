@@ -18,11 +18,22 @@ import (
 	"github.com/tsukisic/dura/transcript"
 )
 
+type conversationExecution struct {
+	convID             string
+	autoCompaction     sdk.AutoCompactionConfig
+	controls           *sdk.Controls
+	pin                *pinnedTools
+	entries            []transcript.Entry
+	messages           []agent.Message
+	detachSummaryRetry func()
+	transcriptMu       sync.Mutex
+}
+
 type Session struct {
+	conversationExecution
 	rt              *durable.Runtime
 	path            string
 	cwd             string
-	convID          string
 	root            *Session
 	maxTurns        int
 	childCloser     func() error
@@ -30,8 +41,6 @@ type Session struct {
 	slotAcquire     func(context.Context) (func(), error)
 	onChildSettleTx func(*durable.Tx, durable.TurnSubmission, string) error
 	onChildSettled  func(durable.TurnSubmission, string)
-	autoCompaction  sdk.AutoCompactionConfig
-	controls        *sdk.Controls
 	testHook        func(event string) error
 
 	childrenMu  sync.Mutex
@@ -50,17 +59,13 @@ type Session struct {
 	backgroundProviders map[chan struct{}]struct{}
 	bg                  *backgroundRunner
 	runBackground       func(context.Context) error
-	detachSummaryRetry  func()
 	subagentHooks       []*subagentHookEntry
 	model               string
 	baseModel           string
 	system              string
 	catalog             map[string]toolBinding
 	specs               []declaredTool
-	pin                 *pinnedTools
 	toolCleanup         map[durable.TaskID]error
-	entries             []transcript.Entry
-	messages            []agent.Message
 	pending             durable.TaskID
 	retiredMessages     []transcript.Entry // committed tool results awaiting foreground event delivery
 	traceID             string
@@ -69,7 +74,6 @@ type Session struct {
 
 	listeners       []*listener
 	emitMu          sync.Mutex
-	transcriptMu    sync.Mutex
 	turnAdmissionMu sync.Mutex
 	live            liveProgressState
 	lifeCtx         context.Context
@@ -126,12 +130,15 @@ func openSession(ctx context.Context, path string, config sdk.Config, opts Optio
 	}
 	s := &Session{
 		path: path, cwd: config.CWD, provider: config.Provider, model: config.Model, baseModel: config.Model,
-		system: config.System, autoCompaction: config.AutoCompaction, controls: controls,
-		hooks: opts.Hooks, traceRec: opts.Trace, testHook: opts.TestHook,
+		system:                config.System,
+		conversationExecution: conversationExecution{autoCompaction: config.AutoCompaction, controls: controls},
+		hooks:                 opts.Hooks, traceRec: opts.Trace, testHook: opts.TestHook,
 		childResolver:   opts.ChildResolver,
 		slotAcquire:     opts.SlotAcquire,
 		onChildSettleTx: opts.OnChildSettleTx,
 		onChildSettled:  opts.OnChildSettled,
+		children:        make(map[string]*Session),
+		childInitMu:     make(map[string]*sync.Mutex),
 	}
 	if _, err := s.SetTools(config.Tools); err != nil {
 		return nil, err
@@ -177,28 +184,10 @@ func openSession(ctx context.Context, path string, config sdk.Config, opts Optio
 		}
 		err = rt.Register(def)
 	}
-	var state persistedState
 	if err == nil {
-		s.entries, state, err = restore(ctx, rt)
-		s.pending = state.Active
-		s.traceID = state.TraceID
-		s.sessionID = state.SessionID
-		s.sessionContext = state.SessionContext
-		s.sessionHookApplied = state.SessionHookApplied
+		err = s.restoreConversation(ctx)
 	}
 	if err != nil {
-		return nil, errors.Join(err, rt.Close())
-	}
-	projection, err := transcript.NewTree(ctx, s.entries)
-	if err != nil {
-		return nil, errors.Join(err, rt.Close())
-	}
-	s.messages = projection.Messages()
-	s.model = s.branchModel()
-	if state.NextModel != "" {
-		s.model = state.NextModel
-	}
-	if _, err := s.flushIdleCompactionWrites(ctx); err != nil {
 		return nil, errors.Join(err, rt.Close())
 	}
 	if err := s.flushModelSelection(ctx); err != nil {
@@ -322,7 +311,7 @@ func (s *Session) SetModel(model string) error {
 
 	entry := transcript.Entry{Type: transcript.EntryBranch, Model: model}
 	err := s.rt.Transaction(context.Background(), func(tx *durable.Tx) error {
-		state, err := readState(tx)
+		state, err := s.readStateTx(tx)
 		if err != nil {
 			return err
 		}
@@ -333,13 +322,13 @@ func (s *Session) SetModel(model string) error {
 			if model == recorded {
 				state.NextModel = ""
 			}
-			return tx.PutDocument(stateDocument, state)
+			return s.putStateTx(tx, state)
 		}
 		if state.Active != 0 || state.head() != head {
 			return transcript.ErrStoreConflict
 		}
 		state.NextModel = ""
-		return appendEntry(tx, &state, &entry)
+		return s.appendEntryTx(tx, &state, &entry)
 	})
 	if err != nil {
 		return err
@@ -364,13 +353,13 @@ func (s *Session) flushModelSelection(ctx context.Context) error {
 	}
 	entry := transcript.Entry{Type: transcript.EntryBranch}
 	err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
-		state, err := readState(tx)
+		state, err := s.readStateTx(tx)
 		if err != nil || state.Active != 0 || state.NextModel == "" {
 			return err
 		}
 		entry.Model = state.NextModel
 		state.NextModel = ""
-		return appendEntry(tx, &state, &entry)
+		return s.appendEntryTx(tx, &state, &entry)
 	})
 	if err != nil {
 		return err
@@ -480,7 +469,7 @@ func (s *Session) abortParked(id durable.TaskID) {
 	}
 	s.mu.Unlock()
 	err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
-		state, err := readState(tx)
+		state, err := s.readStateTx(tx)
 		if err != nil || state.Active != id {
 			return err
 		}
@@ -491,7 +480,7 @@ func (s *Session) abortParked(id durable.TaskID) {
 		state.Aborted = true
 		state.Steer = pruneAbortedQueue(state.Steer)
 		state.FollowUp = pruneAbortedQueue(state.FollowUp)
-		if err := tx.PutDocument(stateDocument, state); err != nil {
+		if err := s.putStateTx(tx, state); err != nil {
 			return err
 		}
 		if err := cancelModelCompaction(tx, task); err != nil {
@@ -725,14 +714,14 @@ func (s *Session) submit(ctx context.Context, message agent.Message, start gener
 		return 0, nil, err
 	}
 	err = s.rt.Transaction(ctx, func(tx *durable.Tx) error {
-		state, err := readState(tx)
+		state, err := s.readStateTx(tx)
 		if err != nil {
 			return err
 		}
 		if state.Active != 0 {
 			return sdk.ErrBusy
 		}
-		placements, err = s.placeCompactionWrites(ctx, tx, &state, nil)
+		placements, err = placeCompactionWrites(ctx, tx, s.conversationID(), &state)
 		if err != nil {
 			return err
 		}
@@ -778,7 +767,7 @@ func (s *Session) submitQueued(ctx context.Context, start generationStart) (dura
 	steering, followUp := s.controls.QueueModes()
 	turnKey := rand.Text()
 	err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
-		state, err := readState(tx)
+		state, err := s.readStateTx(tx)
 		if err != nil {
 			return err
 		}
@@ -794,7 +783,7 @@ func (s *Session) submitQueued(ctx context.Context, start generationStart) (dura
 		default:
 			return nil
 		}
-		placements, err = s.placeCompactionWrites(ctx, tx, &state, nil)
+		placements, err = placeCompactionWrites(ctx, tx, s.conversationID(), &state)
 		if err != nil {
 			return err
 		}
@@ -945,7 +934,7 @@ func (s *Session) markAborted(ctx context.Context, id durable.TaskID) error {
 	}
 	s.mu.Unlock()
 	return s.rt.Transaction(ctx, func(tx *durable.Tx) error {
-		state, err := readState(tx)
+		state, err := s.readStateTx(tx)
 		if err != nil || state.Active != id || state.Aborted {
 			return err
 		}
@@ -956,7 +945,7 @@ func (s *Session) markAborted(ctx context.Context, id durable.TaskID) error {
 		state.Aborted = true
 		state.Steer = pruneAbortedQueue(state.Steer)
 		state.FollowUp = pruneAbortedQueue(state.FollowUp)
-		if err := tx.PutDocument(stateDocument, state); err != nil {
+		if err := s.putStateTx(tx, state); err != nil {
 			return err
 		}
 		if _, err := tx.CancelForegroundSubtree(s.conversationID(), context.Canceled.Error()); err != nil {
@@ -1044,7 +1033,7 @@ func (s *Session) enqueueMessage(message agent.Message, steer bool, onAbort stri
 
 	if keep {
 		return s.rt.Transaction(ctx, func(tx *durable.Tx) error {
-			state, err := readState(tx)
+			state, err := s.readStateTx(tx)
 			if err != nil {
 				return err
 			}
@@ -1054,7 +1043,7 @@ func (s *Session) enqueueMessage(message agent.Message, steer bool, onAbort stri
 			} else {
 				state.FollowUp = append(state.FollowUp, item)
 			}
-			return tx.PutDocument(stateDocument, state)
+			return s.putStateTx(tx, state)
 		})
 	}
 
@@ -1073,7 +1062,7 @@ func (s *Session) enqueueMessage(message agent.Message, steer bool, onAbort stri
 		return sdk.ErrIdle
 	}
 	err = s.rt.Transaction(ctx, func(tx *durable.Tx) error {
-		state, err := readState(tx)
+		state, err := s.readStateTx(tx)
 		if err != nil {
 			return err
 		}
@@ -1093,7 +1082,7 @@ func (s *Session) enqueueMessage(message agent.Message, steer bool, onAbort stri
 		} else {
 			state.FollowUp = append(state.FollowUp, item)
 		}
-		return tx.PutDocument(stateDocument, state)
+		return s.putStateTx(tx, state)
 	})
 	if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 		return sdk.ErrIdle

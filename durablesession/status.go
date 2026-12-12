@@ -23,7 +23,7 @@ func (s *Session) SessionStatus(ctx context.Context) (sdk.SessionStatus, error) 
 		if task.Kind == generationKind && !task.Status.Terminal() {
 			status.GenerationID = int64(task.ID)
 			if !s.Busy() {
-				runnable, err := tx.HasRunnableForeground()
+				runnable, err := tx.HasRunnableConversation(s.conversationID(), task.ID)
 				if err != nil {
 					return err
 				}

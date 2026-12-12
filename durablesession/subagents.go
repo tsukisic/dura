@@ -109,7 +109,7 @@ func (s *Session) Transaction(ctx context.Context, fn func(*durable.Tx) error) e
 // EnsureBackgroundScheduler starts the shared background scheduler if not
 // already running.
 func (s *Session) EnsureBackgroundScheduler() {
-	s.Root().ensureBackgroundScheduler()
+	s.ensureBackgroundScheduler()
 }
 
 // RegisterHooks registers Abort/Close lifecycle callbacks and returns an unregister function.
@@ -223,6 +223,11 @@ func (s *Session) SubmitChildTurnTx(tx *durable.Tx, req ChildTurnRequest) (Child
 		return ChildTurnReceipt{}, err
 	}
 
+	placements, err := placeCompactionWrites(root.lifeCtx, tx, req.ConversationID, &state)
+	if err != nil {
+		return ChildTurnReceipt{}, err
+	}
+
 	entries := []transcript.Entry{transcript.MessageEntry(textMessage("user", req.Prompt))}
 	entries[0].ID = req.TurnKey + ":user"
 	entries[0].Time = root.rt.Now().UTC()
@@ -241,6 +246,7 @@ func (s *Session) SubmitChildTurnTx(tx *durable.Tx, req ChildTurnRequest) (Child
 	convID := req.ConversationID
 	tx.AfterCommit(func() {
 		if child := root.loadedConversation(convID); child != nil {
+			child.cacheCompactionPlacements(placements)
 			child.cacheCommittedMessages(entries, false)
 		}
 	})
@@ -292,9 +298,6 @@ func (s *Session) resolveSession(ctx context.Context, convID string) (resolved *
 	initMu := root.childInitMu[convID]
 	if initMu == nil {
 		initMu = &sync.Mutex{}
-		if root.childInitMu == nil {
-			root.childInitMu = make(map[string]*sync.Mutex)
-		}
 		root.childInitMu[convID] = initMu
 	}
 	root.childrenMu.Unlock()
@@ -302,74 +305,57 @@ func (s *Session) resolveSession(ctx context.Context, convID string) (resolved *
 	initMu.Lock()
 	defer initMu.Unlock()
 
-	root.childrenMu.Lock()
-	if child, ok := root.children[convID]; ok {
-		root.childrenMu.Unlock()
+	if child := root.loadedConversation(convID); child != nil {
 		return child, nil
 	}
-	resolver := root.childResolver
-	root.childrenMu.Unlock()
-
-	if resolver == nil {
+	if root.childResolver == nil {
 		return nil, fmt.Errorf("durablesession: no ChildResolver configured for conversation %q", convID)
 	}
-	spec, err := resolver(ctx, root, convID)
+	spec, err := root.childResolver(ctx, root, convID)
 	if err != nil {
 		return nil, err
 	}
-	// Child conversations never run root-scoped auto-compaction.
+	defer func() {
+		if resolved == nil && spec.Close != nil {
+			err = errors.Join(err, spec.Close())
+		}
+	}()
 	childConfig := spec.Config
+	if childConfig.AutoCompaction == (sdk.AutoCompactionConfig{}) {
+		childConfig.AutoCompaction = root.autoCompaction
+	}
 	childControls := sdk.NewControls(false)
-	if childConfig.Controls != nil {
-		childControls = sdk.NewControls(childConfig.Controls.AutoRetry())
-		steering, followUp := childConfig.Controls.QueueModes()
-		if err := childControls.SetQueueMode(true, steering); err != nil {
-			if spec.Close != nil {
-				_ = spec.Close()
-			}
-			return nil, err
-		}
-		if err := childControls.SetQueueMode(false, followUp); err != nil {
-			if spec.Close != nil {
-				_ = spec.Close()
-			}
-			return nil, err
-		}
-		if err := childControls.SetToolExecution(childConfig.Controls.ToolExecution()); err != nil {
-			if spec.Close != nil {
-				_ = spec.Close()
-			}
+	childControls.SetAutoCompaction(root.controls.AutoCompaction())
+	if source := childConfig.Controls; source != nil {
+		childControls.SetAutoCompaction(source.AutoCompaction())
+		childControls.SetAutoRetry(source.AutoRetry())
+		steering, followUp := source.QueueModes()
+		if err := errors.Join(childControls.SetQueueMode(true, steering),
+			childControls.SetQueueMode(false, followUp), childControls.SetToolExecution(source.ToolExecution())); err != nil {
 			return nil, err
 		}
 	}
-	childControls.SetAutoCompaction(false)
 	childConfig.Controls = childControls
-	childConfig.AutoCompaction = sdk.AutoCompactionConfig{}
 	controls, err := executionControls(childConfig)
 	if err != nil {
-		if spec.Close != nil {
-			_ = spec.Close()
-		}
 		return nil, err
 	}
 	child := &Session{
-		rt:             root.rt,
-		path:           root.path,
-		cwd:            childConfig.CWD,
-		convID:         convID,
-		root:           root,
-		maxTurns:       spec.MaxTurns,
-		childCloser:    spec.Close,
-		slotAcquire:    root.slotAcquire,
-		autoCompaction: childConfig.AutoCompaction,
-		controls:       controls,
-		hooks:          spec.Hooks,
-		traceRec:       spec.Trace,
-		testHook:       root.testHook,
-		provider:       spec.Config.Provider,
-		model:          spec.Config.Model,
-		baseModel:      spec.Config.Model,
-		system:         spec.Config.System,
+		rt:                    root.rt,
+		path:                  root.path,
+		cwd:                   childConfig.CWD,
+		conversationExecution: conversationExecution{convID: convID, autoCompaction: childConfig.AutoCompaction, controls: controls},
+		root:                  root,
+		maxTurns:              spec.MaxTurns,
+		childCloser:           spec.Close,
+		slotAcquire:           root.slotAcquire,
+		hooks:                 spec.Hooks,
+		traceRec:              spec.Trace,
+		testHook:              root.testHook,
+		provider:              spec.Config.Provider,
+		model:                 spec.Config.Model,
+		baseModel:             spec.Config.Model,
+		system:                spec.Config.System,
 	}
 	child.lifeCtx, child.cancelLife = context.WithCancel(context.WithoutCancel(root.lifeCtx))
 	defer func() {
@@ -378,48 +364,13 @@ func (s *Session) resolveSession(ctx context.Context, convID string) (resolved *
 		}
 	}()
 	if _, err := child.SetTools(spec.Config.Tools); err != nil {
-		if spec.Close != nil {
-			_ = spec.Close()
-		}
 		return nil, err
 	}
-	entries, state, err := restoreConversation(ctx, root.rt, convID)
-	if err != nil {
-		if spec.Close != nil {
-			_ = spec.Close()
-		}
+	child.detachSummaryRetry = controls.OnRetryInterrupted(child.interruptSummaryRetries)
+	if err := child.restoreConversation(ctx); err != nil {
+		child.detachSummaryRetry()
 		return nil, err
 	}
-	projection, err := transcript.NewTree(ctx, entries)
-	if err != nil {
-		if spec.Close != nil {
-			_ = spec.Close()
-		}
-		return nil, err
-	}
-	child.entries = entries
-	child.messages = projection.Messages()
-	child.pending = state.Active
-	child.traceID = state.TraceID
-	if child.traceID == "" {
-		child.traceID = root.TraceID()
-	}
-	child.sessionID = state.SessionID
-	child.sessionContext = state.SessionContext
-	child.sessionHookApplied = state.SessionHookApplied
-	if branchModel := child.branchModel(); branchModel != "" {
-		child.model = branchModel
-	}
-	if state.NextModel != "" {
-		child.model = state.NextModel
-	}
-
-	root.childrenMu.Lock()
-	if root.children == nil {
-		root.children = make(map[string]*Session)
-	}
-	root.children[convID] = child
-	root.childrenMu.Unlock()
 	return child, nil
 }
 
@@ -433,10 +384,15 @@ func (s *Session) CloseChild(convID string) error {
 	if child == nil {
 		return nil
 	}
-	child.cancelLife()
-	child.releasePin()
-	if child.childCloser != nil {
-		return child.childCloser()
+	return child.closeChildResources()
+}
+
+func (s *Session) closeChildResources() error {
+	s.detachSummaryRetry()
+	s.cancelLife()
+	s.releasePin()
+	if s.childCloser != nil {
+		return s.childCloser()
 	}
 	return nil
 }
@@ -453,13 +409,7 @@ func (s *Session) CloseAllChildren() error {
 	root.childrenMu.Unlock()
 	var errs []error
 	for _, child := range children {
-		child.cancelLife()
-		child.releasePin()
-		if child.childCloser != nil {
-			if err := child.childCloser(); err != nil {
-				errs = append(errs, err)
-			}
-		}
+		errs = append(errs, child.closeChildResources())
 	}
 	return errors.Join(errs...)
 }

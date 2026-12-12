@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,6 +20,7 @@ import (
 	"github.com/tsukisic/dura/durablesession"
 	"github.com/tsukisic/dura/sdk"
 	"github.com/tsukisic/dura/sdk/durabletool"
+	"github.com/tsukisic/dura/transcript"
 )
 
 type acceptanceEchoTool struct {
@@ -856,74 +859,113 @@ func TestPR3a_R1_F3_WaitAnyRemainingSubagentSurvivesAbortAndInjectsResult(t *tes
 	}
 }
 
-// TestPR3a_R1_F4_ChildContextOverflowDoesNotAutoCompactRoot verifies F4:
-// When a child subagent hits context overflow, child auto-compaction is disabled,
-// so no compaction summary LLM call is made against the root session and the child
-// fails directly.
 func TestPR3a_R1_F4_ChildContextOverflowDoesNotAutoCompactRoot(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
 	workDir := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "r1-f4-overflow.sqlite")
+	const childID, turnKey = "overflow-sub", "subagent:overflow-sub:turn:2"
 
-	var rootStep, childCalls, compactionCalls atomic.Int32
-	var spawnResultRaw string
-
+	var rootCalls, childCalls, summaries atomic.Int32
 	prov := providerFunc(func(ctx context.Context, req agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
-		if strings.Contains(strings.ToLower(req.System), "compaction") || strings.Contains(strings.ToLower(req.System), "summariz") {
-			compactionCalls.Add(1)
-		}
-		switch agent.IdentityFromContext(ctx).AgentID {
-		case "overflow-sub":
-			childCalls.Add(1)
-			return agent.Reply{}, errors.New("prompt is too long: 210000 tokens > 200000 maximum")
-		default:
-			if rootStep.Add(1) == 1 {
-				return toolCallReply(
-					makeToolBlock("sp-ovf", "spawn_subagent", `{"id":"overflow-sub","prompt":"overflow","wait":true}`),
-				), nil
+		if req.System == "You summarize conversation history for continuity." {
+			summaries.Add(1)
+			if agent.IdentityFromContext(ctx).AgentID != childID {
+				return agent.Reply{}, errors.New("summary ran against the wrong conversation")
 			}
-			for _, m := range req.Messages {
-				if m.Role == "tool" && m.ToolCallID == "sp-ovf" && len(m.Content) > 0 {
-					spawnResultRaw = m.Content[0].Text
-				}
-			}
-			return stopTextReply("handled-overflow"), nil
+			reply := stopTextReply("child summary")
+			reply.Usage = agent.Usage{Input: 12, Output: 4}
+			return reply, nil
 		}
+		if agent.IdentityFromContext(ctx).AgentID == childID {
+			switch childCalls.Add(1) {
+			case 1:
+				return stopTextReply("first child answer"), nil
+			case 2:
+				return agent.Reply{}, agent.ErrContextOverflow
+			default:
+				return stopTextReply("recovered child answer"), nil
+			}
+		}
+		if rootCalls.Add(1) == 1 {
+			return toolCallReply(makeToolBlock("sp-ovf", "spawn_subagent",
+				`{"id":"overflow-sub","prompt":"first child turn","wait":true}`)), nil
+		}
+		return stopTextReply("root answer"), nil
 	})
-
 	mgr := NewTreeManager(TreeConfig{
-		Pool:       NewPool(PoolConfig{MaxConcurrency: 2, AllowedMode: codingtools.ModeReadOnly}),
-		Provider:   prov,
-		Model:      "m",
-		WorkDir:    workDir,
-		ParentMode: "readonly",
-		MaxDepth:   1,
+		Pool:     NewPool(PoolConfig{MaxConcurrency: 2, AllowedMode: codingtools.ModeReadOnly}),
+		Provider: prov, Model: "m", WorkDir: workDir, ParentMode: "readonly", MaxDepth: 1,
 	})
 	s, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
 		Provider: prov, Model: "m", CWD: workDir, Tools: mgr.Tools(),
+		AutoCompaction: sdk.AutoCompactionConfig{KeepLast: 1},
 	}, mgr.SessionOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
-
-	runCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	if err := s.Prompt(runCtx, "trigger child overflow"); err != nil {
-		t.Fatalf("Prompt: %v", err)
+	defer func() {
+		if err := s.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if err := s.Prompt(ctx, "create child history"); err != nil {
+		t.Fatal(err)
 	}
-	var item subagentOutcomeItem
-	if err := json.Unmarshal([]byte(spawnResultRaw), &item); err != nil {
-		t.Fatalf("decode spawn result %q: %v", spawnResultRaw, err)
+	head, messages := s.Head(), s.Messages()
+	if err := s.Transaction(ctx, func(tx *durable.Tx) error {
+		_, err := s.SubmitChildTurnTx(tx, durablesession.ChildTurnRequest{
+			ConversationID: childID, TurnKey: turnKey, Prompt: "second child turn",
+		})
+		return err
+	}); err != nil {
+		t.Fatal(err)
 	}
-	if item.Status != "failed" {
-		t.Fatalf("expected overflow child to fail cleanly, got %+v", item)
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		turn, active, _, err := durablesession.ReadTurn(ctx, dbPath, childID, turnKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if active == 0 {
+			if turn.Status != "completed" || turn.Summary != "recovered child answer" {
+				t.Fatalf("child turn = %+v", turn)
+			}
+			break
+		}
+		select {
+		case <-tick.C:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
 	}
-	if childCalls.Load() != 1 {
-		t.Fatalf("expected child provider called once without compaction retry, got %d", childCalls.Load())
+	err = durable.ReadConversationSnapshot(ctx, dbPath, childID, func(view durable.ConversationSnapshot) error {
+		if len(view.Entries) != 5 || view.Entries[3].Type != string(transcript.EntryCompaction) {
+			return fmt.Errorf("expected a child compaction before the recovered answer: %+v", view.Entries)
+		}
+		doc, err := view.Document(durable.DocumentDefinition{Key: "dura.conversation.compaction.usage", Version: 1})
+		if err != nil {
+			return err
+		}
+		var usage map[string]agent.Usage
+		if err := json.Unmarshal(doc.Value, &usage); err != nil {
+			return err
+		}
+		if usage["m"] != (agent.Usage{Input: 12, Output: 4}) {
+			return fmt.Errorf("child summary usage = %+v", usage)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if compactionCalls.Load() != 0 {
-		t.Fatalf("expected 0 compaction LLM calls on child overflow, got %d", compactionCalls.Load())
+	usage, err := s.CompactionUsage(ctx)
+	if err != nil || len(usage) != 0 || s.Head() != head || !reflect.DeepEqual(s.Messages(), messages) {
+		t.Fatalf("root changed during child compaction: head=%q usage=%+v err=%v", s.Head(), usage, err)
+	}
+	if childCalls.Load() != 3 || summaries.Load() != 1 || rootCalls.Load() != 2 {
+		t.Fatalf("provider calls root=%d child=%d summary=%d", rootCalls.Load(), childCalls.Load(), summaries.Load())
 	}
 }

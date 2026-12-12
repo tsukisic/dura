@@ -3,7 +3,6 @@ package durablesession
 import (
 	"context"
 	"fmt"
-	"slices"
 
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/durable"
@@ -35,30 +34,21 @@ type backgroundRunner struct {
 	err  error
 }
 
-// ensureBackgroundScheduler idempotently starts the single background scheduler
-// for this Session. Runtime.Close stops it and drains active background workers.
-// Multiple waiters (foreground wait loops and Close) can observe done/err safely.
+// ensureBackgroundScheduler shares one runner and its exit status across conversations.
 func (s *Session) ensureBackgroundScheduler() *backgroundRunner {
+	s = s.Root()
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.closed {
-		bg := s.bg
-		s.mu.Unlock()
-		return bg
+		return s.bg
 	}
-	if s.bg != nil {
+	if bg := s.bg; bg != nil {
 		select {
-		case <-s.bg.done:
-			// If the previous background loop exited with an error, expose it to
-			// waiters rather than spinning in a tight restart loop; if it exited
-			// cleanly while the session is still open, allow a fresh restart.
-			if s.bg.err != nil {
-				bg := s.bg
-				s.mu.Unlock()
+		case <-bg.done:
+			if bg.err != nil {
 				return bg
 			}
 		default:
-			bg := s.bg
-			s.mu.Unlock()
 			return bg
 		}
 	}
@@ -68,9 +58,8 @@ func (s *Session) ensureBackgroundScheduler() *backgroundRunner {
 	}
 	bg := &backgroundRunner{done: make(chan struct{})}
 	s.bg = bg
-	s.mu.Unlock()
 	go func() {
-		bg.err = runner(context.Background())
+		bg.err = runner(s.lifeCtx)
 		close(bg.done)
 	}()
 	return bg
@@ -79,13 +68,14 @@ func (s *Session) ensureBackgroundScheduler() *backgroundRunner {
 func (s *Session) startBackgroundCompaction(ctx context.Context, task *durable.TaskContext, request requestState) error {
 	ctx = transcript.WithCompactionReason(ctx, "threshold")
 	err := task.Commit(ctx, func(tx *durable.Tx) error {
-		state, err := readState(tx)
+		state, err := s.readStateTx(tx)
 		if err != nil {
 			return err
 		}
 		input := newCompactionInput(ctx, request, state.head(), s.autoCompaction.Retain())
 		submission := input.submission(request.ID + ":background-compaction")
 		submission.Background = true
+		submission.ConversationID = s.conversationID()
 		if _, err := tx.Submit(submission); err != nil {
 			return err
 		}
@@ -132,30 +122,37 @@ func (s *Session) settleBackgroundCompaction(
 	s.mu.Unlock()
 	id := task.Task().ID
 	err := task.Commit(ctx, func(tx *durable.Tx) error {
-		if err := recordCompactionUsage(tx, input.Model, usage); err != nil {
+		if err := s.recordCompactionUsage(tx, input.Model, usage); err != nil {
 			return err
 		}
 		if entry == nil {
 			return completeCompaction(tx, compactionResult{}, reason)
 		}
-		state, err := readState(tx)
+		state, err := s.readStateTx(tx)
 		if err != nil {
 			return err
 		}
 		state.CompactionWrites = append(state.CompactionWrites, compactionWrite{
 			TaskID: id, Tail: input.Tail, Reason: input.Reason, Entry: *entry,
 		})
-		if idle && state.Active == 0 {
-			placements, err = s.placeCompactionWrites(ctx, tx, &state, nil)
+		if state.Active == 0 && (s.isChild() || idle) {
+			placements, err = placeCompactionWrites(ctx, tx, s.conversationID(), &state)
 		} else {
-			err = tx.PutDocument(stateDocument, state)
+			err = s.putStateTx(tx, state)
 		}
 		if err != nil {
 			return err
 		}
+		if s.isChild() {
+			tx.AfterCommit(func() {
+				if target := s.loadedConversation(s.conversationID()); target != nil {
+					target.cacheCompactionPlacements(placements)
+				}
+			})
+		}
 		return tx.Complete(compactionResult{SubmissionID: id})
 	})
-	if err == nil {
+	if err == nil && !s.isChild() {
 		s.cacheCompactionPlacements(placements)
 	}
 	s.transcriptMu.Unlock()
@@ -167,17 +164,18 @@ func (s *Session) settleBackgroundCompaction(
 	return err
 }
 
-// Called with exclusive transcript access, either from a generation boundary
-// or while transcriptMu prevents a new operation from starting.
-func (s *Session) placeCompactionWrites(ctx context.Context, tx *durable.Tx, state *persistedState, prior *transcript.Entry) ([]compactionPlacement, error) {
+// Place against committed entries, including earlier writes in this transaction.
+func placeCompactionWrites(ctx context.Context, tx *durable.Tx, convID string, state *persistedState) ([]compactionPlacement, error) {
 	if len(state.CompactionWrites) == 0 {
 		return nil, nil
 	}
-	s.mu.Lock()
-	entries := slices.Clone(s.entries)
-	s.mu.Unlock()
-	if prior != nil {
-		entries = append(entries, *prior)
+	records, err := tx.Entries(convID)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := decodeEntries(records)
+	if err != nil {
+		return nil, err
 	}
 	tree, err := transcript.NewTree(ctx, entries)
 	if err != nil {
@@ -195,7 +193,7 @@ func (s *Session) placeCompactionWrites(ctx context.Context, tx *durable.Tx, sta
 			if err := tree.ValidateAppend(*entry); err != nil {
 				return nil, err
 			}
-			if err := appendEntry(tx, state, entry); err != nil {
+			if err := appendEntryConv(tx, convID, state, entry); err != nil {
 				return nil, err
 			}
 			tree.AppendValidated(*entry)
@@ -204,7 +202,7 @@ func (s *Session) placeCompactionWrites(ctx context.Context, tx *durable.Tx, sta
 		placements = append(placements, placement)
 	}
 	state.CompactionWrites = nil
-	if err := tx.PutDocument(stateDocument, *state); err != nil {
+	if err := putStateConv(tx, convID, *state); err != nil {
 		return nil, err
 	}
 	return placements, nil
@@ -231,18 +229,17 @@ func (s *Session) publishCompactionPlacements(placements []compactionPlacement) 
 func (s *Session) flushIdleCompactionWrites(ctx context.Context) ([]compactionPlacement, error) {
 	var placements []compactionPlacement
 	err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
-		state, err := readState(tx)
+		state, err := s.readStateTx(tx)
 		if err != nil || state.Active != 0 {
 			return err
 		}
-		placements, err = s.placeCompactionWrites(ctx, tx, &state, nil)
+		placements, err = placeCompactionWrites(ctx, tx, s.conversationID(), &state)
 		return err
 	})
-	if err == nil {
-		s.cacheCompactionPlacements(placements)
-	} else {
+	if err != nil {
 		return nil, fmt.Errorf("place queued compaction: %w", err)
 	}
+	s.cacheCompactionPlacements(placements)
 	return placements, nil
 }
 

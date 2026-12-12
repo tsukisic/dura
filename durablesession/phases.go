@@ -527,11 +527,9 @@ func (s *Session) advance(ctx context.Context, task *durable.TaskContext) error 
 			}
 			handoff = &entry
 		}
-		if len(state.CompactionWrites) > 0 {
-			placements, err = s.placeCompactionWrites(ctx, tx, &state, handoff)
-			if err != nil {
-				return err
-			}
+		placements, err = placeCompactionWrites(ctx, tx, s.conversationID(), &state)
+		if err != nil {
+			return err
 		}
 		steering, followUp := s.controls.QueueModes()
 		var inputs []agent.Message

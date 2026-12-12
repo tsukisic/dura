@@ -41,8 +41,11 @@ type compactionResult struct {
 func (s *Session) registerCompaction() error {
 	return s.rt.Register(durable.TaskDefinition{
 		Kind: compactionKind, Version: compactionV1, InitialPhase: phaseSelect,
-		Phases: map[string]durable.PhaseFunc{phaseSelect: s.compactTask, phaseSummarize: s.compactTask, phaseSummaryRetry: s.resumeSummaryRetry},
-		Abort:  s.abortCompaction,
+		Phases: map[string]durable.PhaseFunc{
+			phaseSelect: s.routePhase((*Session).compactTask), phaseSummarize: s.routePhase((*Session).compactTask),
+			phaseSummaryRetry: s.routePhase((*Session).resumeSummaryRetry),
+		},
+		Abort: s.routePhase((*Session).abortCompaction),
 	})
 }
 
@@ -156,7 +159,7 @@ func (s *Session) compactTask(ctx context.Context, task *durable.TaskContext) er
 			s.emit(start)
 		}
 		ctx = transcript.WithCompactionReason(transcript.WithCompactionInstructions(ctx, input.Instructions), input.Reason)
-		entry, err = transcript.BuildCompaction(ctx, plan, input.Model, attempt.Stream, attempt.checkpointRange)
+		entry, err = transcript.BuildCompaction(s.identityContext(ctx), plan, input.Model, attempt.Stream, attempt.checkpointRange)
 	}
 	if errors.Is(err, errCompactionSelected) {
 		return nil
@@ -270,7 +273,7 @@ func (s *Session) settleCompaction(
 		owner = snapshot.ID
 	}
 	return task.Commit(ctx, func(tx *durable.Tx) error {
-		state, err := readState(tx)
+		state, err := s.readStateTx(tx)
 		if err != nil {
 			return err
 		}
@@ -280,18 +283,18 @@ func (s *Session) settleCompaction(
 		if entry != nil && state.head() != input.Tail {
 			return transcript.ErrStoreConflict
 		}
-		if err := recordCompactionUsage(tx, input.Model, usage); err != nil {
+		if err := s.recordCompactionUsage(tx, input.Model, usage); err != nil {
 			return err
 		}
 		var result compactionResult
 		if entry != nil {
-			if err := appendEntry(tx, &state, entry); err != nil {
+			if err := s.appendEntryTx(tx, &state, entry); err != nil {
 				return err
 			}
 			result.EntryID = entry.ID
 		}
 		if snapshot.Owner == 0 {
-			if err := tx.PutDocument(stateDocument, state.idle()); err != nil {
+			if err := s.putStateTx(tx, state.idle()); err != nil {
 				return err
 			}
 		}

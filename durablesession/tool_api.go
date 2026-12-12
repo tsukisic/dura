@@ -142,7 +142,7 @@ func (s *Session) toolTaskSnapshot(ctx context.Context) ([]durabletool.ToolRecei
 	var receipts []durabletool.ToolReceipt
 	var generationID int64
 	err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
-		state, err := readState(tx)
+		state, err := s.readStateTx(tx)
 		if err != nil {
 			return err
 		}
@@ -217,7 +217,7 @@ func (s *Session) CancelTool(ctx context.Context, id durable.TaskID) error {
 		if err != nil {
 			return err
 		}
-		if task.Kind != toolTaskKind {
+		if task.Kind != toolTaskKind || task.ConversationID != s.conversationID() {
 			return durable.ErrNotFound
 		}
 		return tx.Cancel(id, "tool call canceled")

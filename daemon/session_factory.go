@@ -461,16 +461,8 @@ func (f *StandardSessionFactory) buildCandidate(
 			if eff.SandboxMode == policy.SandboxDangerFullAccess && strings.TrimSpace(params.JournalDir) == "" {
 				return nil, "", false, nil
 			}
-			tmpDir, mkErr := os.MkdirTemp("", "durad-fp-journal-*")
-			if mkErr != nil {
-				return nil, "", false, fmt.Errorf("daemon: create temp fingerprint journal dir: %w", mkErr)
-			}
-			j, jErr := filejournal.Open(dir, tmpDir)
-			if jErr != nil {
-				_ = os.RemoveAll(tmpDir)
-				return nil, "", false, fmt.Errorf("daemon: open temp fingerprint journal: %w", jErr)
-			}
-			return j, tmpDir, true, nil
+			j, tempDir, err := openFingerprintJournal(ctx, dir)
+			return j, tempDir, err == nil, err
 		}
 	}
 
@@ -497,6 +489,21 @@ func (f *StandardSessionFactory) buildCandidate(
 	})
 }
 
+func openFingerprintJournal(ctx context.Context, dir string) (*filejournal.Journal, string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+	tempDir, err := os.MkdirTemp("", "durad-fp-journal-*")
+	if err != nil {
+		return nil, "", fmt.Errorf("daemon: create temp fingerprint journal dir: %w", err)
+	}
+	j, err := filejournal.Open(dir, tempDir)
+	if err != nil {
+		return nil, "", errors.Join(fmt.Errorf("daemon: open temp fingerprint journal: %w", err), os.RemoveAll(tempDir))
+	}
+	return j, tempDir, nil
+}
+
 type preparedRuntime struct {
 	prov               agent.Provider
 	model              string
@@ -515,20 +522,24 @@ type preparedRuntime struct {
 	explicitSystem     bool
 }
 
-func (r *preparedRuntime) closeResources() error {
+func (r *preparedRuntime) closeResources(ctx context.Context) error {
 	var errs []error
-	if r.cand != nil {
-		r.cand.Cleanup()
+	backend, _, tempDir, owned := r.cand.TakeResources()
+	if backend != nil {
+		errs = append(errs, backend.Close())
 	}
-	if r.mcpMgr != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		errs = append(errs, r.mcpMgr.Close(ctx))
-		cancel()
-		r.mcpMgr = nil
+	if owned && tempDir != "" {
+		errs = append(errs, os.RemoveAll(tempDir))
 	}
 	if r.traceRec != nil {
 		errs = append(errs, r.traceRec.Close())
 		r.traceRec = nil
+	}
+	if r.mcpMgr != nil {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		errs = append(errs, r.mcpMgr.Close(cleanupCtx))
+		cancel()
+		r.mcpMgr = nil
 	}
 	return errors.Join(errs...)
 }
@@ -585,6 +596,8 @@ func (f *StandardSessionFactory) prepareRuntime(ctx context.Context, params Sess
 		Provider:             prov,
 		Model:                model,
 		WorkDir:              cwd,
+		SessionDB:            params.SessionDB,
+		JournalDir:           params.JournalDir,
 		ParentMode:           treePol.ParentMode,
 		ParentSandboxMode:    treePol.ParentSandboxMode,
 		ParentSandboxBackend: treePol.ParentSandboxBackend,
@@ -606,13 +619,8 @@ func (f *StandardSessionFactory) prepareRuntime(ctx context.Context, params Sess
 
 	cand, err := f.buildCandidate(ctx, params, eff, treeMgr, mcpTools, createJournal)
 	if err != nil {
-		if mcpMgr != nil {
-			_ = mcpMgr.Close(context.Background())
-		}
-		if traceRec != nil {
-			_ = traceRec.Close()
-		}
-		return nil, err
+		failed := preparedRuntime{mcpMgr: mcpMgr, traceRec: traceRec}
+		return nil, errors.Join(err, failed.closeResources(ctx))
 	}
 	// Sync exact parent built-in tool ceiling and shared root journal onto treeMgr.
 	treeMgr.SetJournal(cand.Journal)
@@ -668,7 +676,7 @@ func (f *StandardSessionFactory) BuildToolCatalog(ctx context.Context, params Se
 	if err != nil {
 		return nil, nil, err
 	}
-	return rt.cand.Tools, rt.closeResources, nil
+	return rt.cand.Tools, func() error { return rt.closeResources(ctx) }, nil
 }
 
 // BuildToolCandidate constructs a candidate live tool catalog for both the root
@@ -685,13 +693,11 @@ func (f *StandardSessionFactory) BuildToolCandidate(
 		return ToolCandidate{}, nil, err
 	}
 	cand := ToolCandidate{Name: name, Tools: rt.cand.Tools}
-	closers := []func() error{rt.closeResources}
+	closers := []func() error{func() error { return rt.closeResources(ctx) }}
 	closeAll := func() error {
 		var errs []error
 		for i := len(closers) - 1; i >= 0; i-- {
-			if closers[i] != nil {
-				errs = append(errs, closers[i]())
-			}
+			errs = append(errs, closers[i]())
 		}
 		return errors.Join(errs...)
 	}
@@ -700,19 +706,27 @@ func (f *StandardSessionFactory) BuildToolCandidate(
 	}
 	state, _, err := orchestrate.DecodeTreeStateFromDocuments(raw.Documents)
 	if err != nil {
-		_ = closeAll()
-		return ToolCandidate{}, nil, err
+		return ToolCandidate{}, nil, errors.Join(err, closeAll())
 	}
 	cand.ChildTools = make(map[string][]agent.Tool, len(childConvIDs))
+	journal := rt.cand.Journal
 	for _, cid := range childConvIDs {
 		rec, ok := state.Agents[cid]
 		if !ok {
 			continue
 		}
+		if journal == nil && rec.Mode != "readonly" && rec.Mode != "explorer" {
+			j, tempDir, err := openFingerprintJournal(ctx, rt.cwd)
+			if err != nil {
+				return ToolCandidate{}, nil, errors.Join(err, closeAll())
+			}
+			journal = j
+			rt.treeMgr.SetJournal(j)
+			closers = append(closers, func() error { return os.RemoveAll(tempDir) })
+		}
 		childTools, closer, err := rt.treeMgr.BuildChildToolCatalog(ctx, rec)
 		if err != nil {
-			_ = closeAll()
-			return ToolCandidate{}, nil, fmt.Errorf("subagent %q tool catalog: %w", cid, err)
+			return ToolCandidate{}, nil, errors.Join(fmt.Errorf("subagent %q tool catalog: %w", cid, err), closeAll())
 		}
 		if closer != nil {
 			closers = append(closers, closer)
@@ -760,8 +774,7 @@ func (f *StandardSessionFactory) OpenSession(ctx context.Context, params Session
 		ds, err = durablesession.OpenWithOptions(ctx, params.SessionDB, cfg, sOpts)
 	}
 	if err != nil {
-		_ = rt.closeResources()
-		return nil, err
+		return nil, errors.Join(err, rt.closeResources(ctx))
 	}
 
 	// Ensure transcript metadata (CWD / ID) is persisted on newly created DBs.

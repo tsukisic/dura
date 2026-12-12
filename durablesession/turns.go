@@ -252,7 +252,7 @@ func (s *Session) promptKeyedMessage(ctx context.Context, turnKey string, messag
 			}
 			return sdk.ErrBusy
 		}
-		placements, err = s.placeCompactionWrites(op.ctx, tx, &state, nil)
+		placements, err = placeCompactionWrites(op.ctx, tx, s.conversationID(), &state)
 		if err != nil {
 			return err
 		}
@@ -461,7 +461,7 @@ func (s *Session) RetryFailedTurn(ctx context.Context, baseTurnKey, nextAttemptK
 			return fmt.Errorf("durable session: original user entry %q for turn %q not found", baseRec.UserEntryID, baseTurnKey)
 		}
 
-		placements, err = s.placeCompactionWrites(op.ctx, tx, &state, nil)
+		placements, err = placeCompactionWrites(op.ctx, tx, s.conversationID(), &state)
 		if err != nil {
 			return err
 		}

@@ -40,6 +40,7 @@ func (t v3FakeMCPTool) Execute(_ context.Context, _ json.RawMessage, _ func(stri
 }
 
 func TestV3RolesWorkerInheritsWorkspaceWriteNetworkBackendAndToolCeiling(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	workDir := t.TempDir()
 	canonWork, err := filepath.EvalSymlinks(workDir)
 	if err != nil {
@@ -56,6 +57,8 @@ func TestV3RolesWorkerInheritsWorkspaceWriteNetworkBackendAndToolCeiling(t *test
 	mgr := NewTreeManager(TreeConfig{
 		WorkDir:              canonWork,
 		StateDir:             journalDir,
+		SessionDB:            filepath.Join(t.TempDir(), "session.sqlite"),
+		JournalDir:           journalDir,
 		ParentMode:           "workspace-write",
 		ParentSandboxMode:    "workspace-write",
 		ParentSandboxBackend: "docker",
@@ -426,6 +429,7 @@ func TestChildSubagentsApplyDeferredMCPProxy(t *testing.T) {
 	mgr := NewTreeManager(TreeConfig{
 		WorkDir:              canonWork,
 		StateDir:             t.TempDir(),
+		SessionDB:            filepath.Join(t.TempDir(), "session.sqlite"),
 		ParentMode:           "workspace-write",
 		ParentSandboxMode:    "workspace-write",
 		ParentSandboxBackend: "os",

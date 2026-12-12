@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -42,6 +44,7 @@ type TreeConfig struct {
 	ExtraChildTools          []agent.Tool
 	Trace                    *trace.Recorder
 	Hooks                    durablesession.HookMiddleware
+	SessionDB, JournalDir    string               // persisted paths used for child sandbox policy identity
 	Journal                  *filejournal.Journal // shared root journal for writable subagents
 	StateDir                 string               // fallback root journal dir when Journal is nil and session is in-memory
 	SandboxRunnerFactory     func(policy codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error)
@@ -313,9 +316,7 @@ func (m *TreeManager) rootJournal(root *durablesession.Session, cfg TreeConfig) 
 		if err != nil {
 			return nil, err
 		}
-		base := filepath.Base(abs)
-		stem := strings.TrimSuffix(base, filepath.Ext(base))
-		journalDir = filepath.Join(filepath.Dir(abs), stem+".journal")
+		journalDir = defaultRootJournalDir(abs)
 	} else if strings.TrimSpace(cfg.StateDir) != "" {
 		abs, err := filepath.Abs(cfg.StateDir)
 		if err != nil {
@@ -582,7 +583,9 @@ func (m *TreeManager) onChildSettled(sub durable.TurnSubmission, summary string)
 		Engine:        string(EngineDurable),
 	})
 	if root != nil {
-		_ = root.CloseChild(sub.ConversationID)
+		if err := root.CloseChild(sub.ConversationID); err != nil {
+			slog.Warn("orchestrate: close settled child", "conversation_id", sub.ConversationID, "error", err)
+		}
 	}
 	m.notifySubagentStopForSession(root, sub.ConversationID, parentLabel, turn, status, truncated, sub.Error, workDir, traceID)
 }
@@ -615,32 +618,46 @@ func (m *TreeManager) buildChildTools(ctx context.Context, root *durablesession.
 	return tools, err
 }
 
-func appendSubagentProtectedPaths(policy *codingtools.SandboxPolicy, root *durablesession.Session, journalDir string) {
-	addProtected := func(base string) {
-		if strings.TrimSpace(base) == "" {
-			return
-		}
-		policy.ProtectedPaths = append(policy.ProtectedPaths,
-			base,
-			base+"-wal",
-			base+"-shm",
-			base+".dura-owner.lock",
-			base+".name",
-			base+".subagents",
-		)
-	}
-	if root != nil && root.Path() != "" {
-		addProtected(root.Path())
-	}
-	if journalDir != "" {
-		policy.ProtectedPaths = append(policy.ProtectedPaths, journalDir)
-	}
+func defaultRootJournalDir(dbPath string) string {
+	return strings.TrimSuffix(dbPath, filepath.Ext(dbPath)) + ".journal"
 }
 
-func buildSubagentSandboxPolicy(root *durablesession.Session, rec SubagentRecord, journalDir string) codingtools.SandboxPolicy {
-	policy := codingtools.DefaultSandboxPolicy(rec.WorkDir)
-	appendSubagentProtectedPaths(&policy, root, journalDir)
-	return policy
+func appendSubagentProtectedPaths(policy *codingtools.SandboxPolicy, dbPath, journalDir string) error {
+	if strings.TrimSpace(dbPath) == "" {
+		return errors.New("orchestrate: child sandbox requires the session database path")
+	}
+	db, err := filepath.Abs(dbPath)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(journalDir) == "" {
+		journalDir = defaultRootJournalDir(db)
+	}
+	journal, err := filepath.Abs(journalDir)
+	if err != nil {
+		return err
+	}
+	// Match filejournal.Open for existing journals, including workspace links.
+	if resolved, err := filepath.EvalSymlinks(journal); err == nil {
+		journal = resolved
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	policy.ProtectedPaths = append(policy.ProtectedPaths, db, db+"-wal", db+"-shm",
+		db+".dura-owner.lock", db+".name", db+".subagents", journal)
+	return nil
+}
+
+func protectChildSandbox(policy *codingtools.SandboxPolicy, root *durablesession.Session, cfg TreeConfig, j *filejournal.Journal) error {
+	db, journalDir := cfg.SessionDB, cfg.JournalDir
+	if root != nil {
+		db, journalDir = root.Path(), j.StateDir()
+		if db == "" { // An in-memory session has only the journal to protect.
+			policy.ProtectedPaths = append(policy.ProtectedPaths, journalDir)
+			return nil
+		}
+	}
+	return appendSubagentProtectedPaths(policy, db, journalDir)
 }
 
 func filterChildBuiltinNames(desired []string, cfg TreeConfig) []string {
@@ -725,7 +742,10 @@ func (m *TreeManager) buildChildToolsWithCloser(ctx context.Context, root *durab
 		if err != nil {
 			return nil, nil, err
 		}
-		policy := buildSubagentSandboxPolicy(root, rec, j.StateDir())
+		policy := codingtools.DefaultSandboxPolicy(rec.WorkDir)
+		if err := protectChildSandbox(&policy, root, cfg, j); err != nil {
+			return nil, nil, err
+		}
 		policy.AllowNetwork = cfg.ParentNetworkAccess
 		policy.ReadableRoots = slices.Clone(cfg.ParentReadableRoots)
 		sbxBackend := effectiveParentSandboxBackend(cfg)
@@ -752,20 +772,17 @@ func (m *TreeManager) buildChildToolsWithCloser(ctx context.Context, root *durab
 		}
 		backend, err := newSandboxedSubagentBackend(rec.WorkDir, runner, policy)
 		if err != nil {
-			_ = runner.Close()
-			return nil, nil, err
+			return nil, nil, errors.Join(err, runner.Close())
 		}
 		names, err := codingtools.ToolNames(codingtools.ModeExecute)
 		if err != nil {
-			_ = backend.Close()
-			return nil, nil, err
+			return nil, nil, errors.Join(err, backend.Close())
 		}
 		names = filterChildBuiltinNames(names, cfg)
 		if len(names) > 0 {
 			built, err := codingtools.NewWithBackend(backend, names)
 			if err != nil {
-				_ = backend.Close()
-				return nil, nil, err
+				return nil, nil, errors.Join(err, backend.Close())
 			}
 			tools = append(tools, wrapSubagentJournalTools(built, backend, j)...)
 		}
@@ -787,7 +804,9 @@ func (m *TreeManager) buildChildToolsWithCloser(ctx context.Context, root *durab
 		switch parentSbxMode {
 		case "workspace-write":
 			policy := codingtools.WorkspaceWriteSandboxPolicy(rec.WorkDir, cfg.ParentNetworkAccess, cfg.ParentReadableRoots)
-			appendSubagentProtectedPaths(&policy, root, j.StateDir())
+			if err := protectChildSandbox(&policy, root, cfg, j); err != nil {
+				return nil, nil, err
+			}
 			sbxBackend := effectiveParentSandboxBackend(cfg)
 			if sbxBackend == "docker" {
 				policy.DockerImageRef = strings.TrimSpace(cfg.ParentSandboxImage)
@@ -812,14 +831,12 @@ func (m *TreeManager) buildChildToolsWithCloser(ctx context.Context, root *durab
 			}
 			backend, err := newSandboxedSubagentBackend(rec.WorkDir, runner, policy)
 			if err != nil {
-				_ = runner.Close()
-				return nil, nil, err
+				return nil, nil, errors.Join(err, runner.Close())
 			}
 			if len(names) > 0 {
 				built, err := codingtools.NewWithBackend(backend, names)
 				if err != nil {
-					_ = backend.Close()
-					return nil, nil, err
+					return nil, nil, errors.Join(err, backend.Close())
 				}
 				tools = append(tools, wrapSubagentJournalTools(built, backend, j)...)
 			}

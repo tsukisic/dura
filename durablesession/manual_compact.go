@@ -29,7 +29,7 @@ func (s *Session) startManualCompaction(ctx context.Context, keepLast int) (err 
 	s.mu.Unlock()
 	var id durable.TaskID
 	err = s.rt.Transaction(op.ctx, func(tx *durable.Tx) error {
-		state, err := readState(tx)
+		state, err := s.readStateTx(tx)
 		if err != nil {
 			return err
 		}
@@ -37,12 +37,14 @@ func (s *Session) startManualCompaction(ctx context.Context, keepLast int) (err 
 			return sdk.ErrBusy
 		}
 		input := newCompactionInput(ctx, request, state.head(), keepLast)
-		id, err = tx.Submit(input.submission(request.ID))
+		submission := input.submission(request.ID)
+		submission.ConversationID = s.conversationID()
+		id, err = tx.Submit(submission)
 		if err != nil {
 			return err
 		}
 		state.Active = id
-		return tx.PutDocument(stateDocument, state)
+		return s.putStateTx(tx, state)
 	})
 	if err != nil {
 		s.releasePin()

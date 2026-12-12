@@ -38,6 +38,7 @@ func TestBuildChildToolsDockerSandboxContextCancellation(t *testing.T) {
 			mgr := NewTreeManager(TreeConfig{
 				WorkDir:              canonWork,
 				StateDir:             t.TempDir(),
+				SessionDB:            filepath.Join(t.TempDir(), "session.sqlite"),
 				ParentMode:           "workspace-write",
 				ParentSandboxMode:    "workspace-write",
 				ParentSandboxBackend: "docker",
@@ -59,21 +60,26 @@ func TestBuildChildToolsDockerSandboxContextCancellation(t *testing.T) {
 			go func() {
 				_, closer, buildErr := mgr.buildChildToolsWithCloser(cancelCtx, nil, rec, mgr.config())
 				if closer != nil {
-					_ = closer()
+					buildErr = errors.Join(buildErr, closer())
 				}
 				errCh <- buildErr
 			}()
 
 			// Wait until fake docker has actually started running.
-			deadline := time.Now().Add(3 * time.Second)
-			for time.Now().Before(deadline) {
-				if _, statErr := os.Stat(startedPath); statErr == nil {
+			deadline := time.After(3 * time.Second)
+			poll := time.NewTicker(10 * time.Millisecond)
+			defer poll.Stop()
+			for {
+				if _, err := os.Stat(startedPath); err == nil {
 					break
 				}
-				time.Sleep(10 * time.Millisecond)
-			}
-			if _, statErr := os.Stat(startedPath); statErr != nil {
-				t.Fatalf("fake docker did not start within 3s: %v", statErr)
+				select {
+				case err := <-errCh:
+					t.Fatalf("builder exited before docker inspect: %v", err)
+				case <-deadline:
+					t.Fatal("fake docker inspect did not start within 3s")
+				case <-poll.C:
+				}
 			}
 
 			startCancel := time.Now()

@@ -98,20 +98,11 @@ func (state persistedState) head() string {
 }
 
 func (state persistedState) idle() persistedState {
-	return persistedState{
-		TraceID:            state.TraceID,
-		SessionID:          state.SessionID,
-		SessionHookApplied: state.SessionHookApplied,
-		SessionContext:     state.SessionContext,
-		RoutedUserEntries:  state.RoutedUserEntries,
-		Count:              state.Count,
-		Head:               state.Head,
-		NextModel:          state.NextModel,
-		Steer:              state.Steer,
-		FollowUp:           state.FollowUp,
-		LastToolTasks:      state.LastToolTasks,
-		CompactionWrites:   state.CompactionWrites,
-	}
+	state.Active = 0
+	state.Aborted = false
+	state.TurnCount = 0
+	state.ActivePromptContext, state.PromptContextEntryID = "", ""
+	return state
 }
 
 func readState(tx *durable.Tx) (persistedState, error) {
@@ -217,36 +208,67 @@ func (s *Session) appendEntryTx(tx *durable.Tx, state *persistedState, entry *tr
 	return appendEntryConv(tx, s.conversationID(), state, entry)
 }
 
-func restore(ctx context.Context, rt *durable.Runtime) ([]transcript.Entry, persistedState, error) {
-	return restoreConversation(ctx, rt, durable.RootConversationID)
-}
-
-func restoreConversation(ctx context.Context, rt *durable.Runtime, convID string) ([]transcript.Entry, persistedState, error) {
-	var entries []transcript.Entry
-	var state persistedState
-	err := rt.Transaction(ctx, func(tx *durable.Tx) error {
-		var err error
-		entries, state, err = readConversationTranscriptTx(tx, convID)
-		if err != nil || state.Active == 0 {
-			return err
-		}
-		task, err := tx.GetTask(state.Active)
+// restoreConversation initializes a projection before other writes to its
+// conversation can publish, including when a background summary survives reopen.
+func (s *Session) restoreConversation(ctx context.Context) error {
+	convID := s.conversationID()
+	return s.rt.Transaction(ctx, func(tx *durable.Tx) error {
+		entries, state, err := readConversationTranscriptTx(tx, convID)
 		if err != nil {
 			return err
 		}
-		if task.Kind != generationKind {
-			return nil
+		if state.Active == 0 && len(state.CompactionWrites) > 0 {
+			placements, err := placeCompactionWrites(ctx, tx, convID, &state)
+			if err != nil {
+				return err
+			}
+			for _, placement := range placements {
+				if placement.messages != nil {
+					entries = append(entries, placement.write.Entry)
+				}
+			}
+		} else if state.Active != 0 {
+			task, err := tx.GetTask(state.Active)
+			if err != nil {
+				return err
+			}
+			if task.Kind == generationKind {
+				if task.Status.Terminal() || task.Version != schemaVersion {
+					return fmt.Errorf("durablesession: active generation %d has status %s and version %d", task.ID, task.Status, task.Version)
+				}
+				sub, err := tx.SubmissionByGeneration(task.ID)
+				if err != nil {
+					return fmt.Errorf("durablesession: read active generation %d submission: %w", task.ID, err)
+				}
+				if err := validateSubmission(task, state, sub, convID); err != nil {
+					return err
+				}
+			}
 		}
-		if task.Status.Terminal() || task.Version != schemaVersion {
-			return fmt.Errorf("durablesession: active generation %d has status %s and version %d", task.ID, task.Status, task.Version)
-		}
-		sub, err := tx.SubmissionByGeneration(task.ID)
+		projection, err := transcript.NewTree(ctx, entries)
 		if err != nil {
-			return fmt.Errorf("durablesession: read active generation %d submission: %w", task.ID, err)
+			return err
 		}
-		return validateSubmission(task, state, sub, convID)
+		s.entries, s.messages, s.pending = entries, projection.Messages(), state.Active
+		s.traceID, s.sessionID = state.TraceID, state.SessionID
+		s.sessionContext, s.sessionHookApplied = state.SessionContext, state.SessionHookApplied
+		s.model = s.branchModel()
+		if state.NextModel != "" {
+			s.model = state.NextModel
+		}
+		if s.isChild() {
+			root := s.Root()
+			if s.traceID == "" {
+				s.traceID = root.TraceID()
+			}
+			tx.AfterCommit(func() {
+				root.childrenMu.Lock()
+				defer root.childrenMu.Unlock()
+				root.children[convID] = s
+			})
+		}
+		return nil
 	})
-	return entries, state, err
 }
 
 // TranscriptSnapshot is an atomic read-only view of a saved Dura session
@@ -504,6 +526,14 @@ func (s *Session) settleGenerationTx(tx *durable.Tx, task durable.Task) error {
 	if err := s.clearConversationProgress(tx, convID, false); err != nil {
 		return err
 	}
+	child := convID != durable.RootConversationID
+	var placements []compactionPlacement
+	if child {
+		placements, err = placeCompactionWrites(context.WithoutCancel(s.lifeCtx), tx, convID, &state)
+		if err != nil {
+			return err
+		}
+	}
 	if err := putStateConv(tx, convID, state.idle()); err != nil {
 		return err
 	}
@@ -513,7 +543,6 @@ func (s *Session) settleGenerationTx(tx *durable.Tx, task durable.Task) error {
 	}
 
 	var summary string
-	child := convID != durable.RootConversationID
 	if child && (s.onChildSettleTx != nil || s.onChildSettled != nil) {
 		summary, err = submissionSummaryTx(tx, settled)
 		if err != nil {
@@ -530,6 +559,7 @@ func (s *Session) settleGenerationTx(tx *durable.Tx, task durable.Task) error {
 		target := s.loadedConversation(convID)
 		if target != nil {
 			target.cacheCommittedMessages(missing, !child)
+			target.cacheCompactionPlacements(placements)
 		}
 		if child && s.onChildSettled != nil {
 			s.onChildSettled(settled, summary)
