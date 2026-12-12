@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/tsukisic/dura/acp"
 	"github.com/tsukisic/dura/agent"
@@ -16,6 +17,7 @@ import (
 	"github.com/tsukisic/dura/durablesession"
 	"github.com/tsukisic/dura/internal/toolruntime"
 	"github.com/tsukisic/dura/mcpclient"
+	"github.com/tsukisic/dura/trace"
 )
 
 // Approval modes exposed as the ACP "approval" config option.
@@ -221,15 +223,19 @@ func (m *sessionHookMiddleware) PreToolUse(ctx context.Context, ev durablesessio
 	if m.readOnlyTool != nil && m.readOnlyTool(ev.ToolName) {
 		return allow, nil
 	}
+	started := time.Now()
 	approved, rejected := m.state.toolMemory(ev.ToolName)
 	if approved {
+		trace.Observe(ctx, "approval", "remembered_allow", started)
 		return allow, nil
 	}
 	if rejected {
+		trace.Observe(ctx, "approval", "remembered_reject", started)
 		return deny("tool call rejected by user")
 	}
 	bridge := m.state.bridge()
 	if bridge == nil {
+		trace.Observe(ctx, "approval", "client_unavailable", started)
 		return deny("interactive approval required but no ACP client is attached")
 	}
 	decision, err := bridge.RequestPermission(ctx, acp.PermissionRequest{
@@ -239,8 +245,10 @@ func (m *sessionHookMiddleware) PreToolUse(ctx context.Context, ev durablesessio
 		RawInput:   effectiveArgs,
 	})
 	if err != nil {
+		trace.Observe(ctx, "approval", "error", started)
 		return deny("tool call approval failed: " + err.Error())
 	}
+	trace.Observe(ctx, "approval", string(decision), started)
 	switch decision {
 	case acp.PermissionAllowOnce:
 		return allow, nil

@@ -18,22 +18,28 @@ import (
 
 // Event is a strictly whitelisted execution-side observability record.
 type Event struct {
-	Time          time.Time `json:"time"`
-	Kind          string    `json:"kind"`
-	TraceID       string    `json:"trace_id,omitempty"`
-	AgentID       string    `json:"agent_id,omitempty"`
-	ParentAgentID string    `json:"parent_agent_id,omitempty"`
-	ToolCallID    string    `json:"tool_call_id,omitempty"`
-	IntentID      string    `json:"intent_id,omitempty"`
-	ToolName      string    `json:"tool_name,omitempty"`
-	Phase         string    `json:"phase,omitempty"`
-	Disposition   string    `json:"disposition,omitempty"`
-	Status        string    `json:"status,omitempty"`
-	ExitCode      *int      `json:"exit_code,omitempty"`
-	KillReason    string    `json:"kill_reason,omitempty"`
-	DurationMS    int64     `json:"duration_ms,omitempty"`
-	Engine        string    `json:"engine,omitempty"`
-	ErrorKind     string    `json:"error_kind,omitempty"`
+	SessionID        string    `json:"session_id,omitempty"`
+	ConversationID   string    `json:"conversation_id,omitempty"`
+	TaskID           int64     `json:"task_id,omitempty"`
+	StepID           string    `json:"step_id,omitempty"`
+	Attempt          int       `json:"attempt,omitempty"`
+	GatewayRequestID string    `json:"gateway_request_id,omitempty"`
+	Time             time.Time `json:"time"`
+	Kind             string    `json:"kind"`
+	TraceID          string    `json:"trace_id,omitempty"`
+	AgentID          string    `json:"agent_id,omitempty"`
+	ParentAgentID    string    `json:"parent_agent_id,omitempty"`
+	ToolCallID       string    `json:"tool_call_id,omitempty"`
+	IntentID         string    `json:"intent_id,omitempty"`
+	ToolName         string    `json:"tool_name,omitempty"`
+	Phase            string    `json:"phase,omitempty"`
+	Disposition      string    `json:"disposition,omitempty"`
+	Status           string    `json:"status,omitempty"`
+	ExitCode         *int      `json:"exit_code,omitempty"`
+	KillReason       string    `json:"kill_reason,omitempty"`
+	DurationMS       int64     `json:"duration_ms,omitempty"`
+	Engine           string    `json:"engine,omitempty"`
+	ErrorKind        string    `json:"error_kind,omitempty"`
 }
 
 // Filter selects matching trace events.
