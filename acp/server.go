@@ -1,6 +1,7 @@
 package acp
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -2085,25 +2086,17 @@ func (ts *turnStreamer) announceToolCallPending(toolCallID, toolName string, raw
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
 
-	meta, ok := ts.toolInfo[toolCallID]
-	if !ok {
-		meta = buildToolCallMeta(toolName, rawInput)
-		if meta.name == "" {
-			meta.name = toolName
-		}
-		if meta.title == "" {
-			meta.title = toolName
-		}
-		ts.toolInfo[toolCallID] = meta
-	}
-	locations = ts.toolLocations[toolCallID]
-	if toolCallID != "" && !ts.toolOpened[toolCallID] {
-		locations = toolCallLocations(ts.cwd, meta.rawInput)
-		if len(locations) > 0 {
-			ts.toolLocations[toolCallID] = locations
+	meta := buildToolCallMeta(toolName, rawInput)
+	ts.toolInfo[toolCallID] = meta
+	locations = toolCallLocations(ts.cwd, meta.rawInput)
+	if toolCallID != "" {
+		ts.toolLocations[toolCallID] = locations
+		update := ts.toolCallOpenUpdate(toolCallID, meta, locations, "pending")
+		if ts.toolOpened[toolCallID] {
+			update.SessionUpdate = "tool_call_update"
 		}
 		ts.toolOpened[toolCallID] = true
-		_ = ts.server.sendUpdate(ts.sessionID, ts.toolCallOpenUpdate(toolCallID, meta, locations, "pending"), nil)
+		_ = ts.server.sendUpdate(ts.sessionID, update, nil)
 	}
 	return meta.title, meta.kind, locations, meta.rawInput
 }
@@ -2288,7 +2281,9 @@ func buildToolCallMeta(name string, rawArgs json.RawMessage) toolCallMeta {
 		return meta
 	}
 	var parsed any
-	if err := json.Unmarshal(rawArgs, &parsed); err == nil {
+	decoder := json.NewDecoder(bytes.NewReader(rawArgs))
+	decoder.UseNumber()
+	if json.Valid(rawArgs) && decoder.Decode(&parsed) == nil {
 		meta.rawInput = parsed
 		if obj, ok := parsed.(map[string]any); ok {
 			if title := summarizeToolTitle(name, obj); title != "" {

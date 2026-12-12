@@ -207,8 +207,8 @@ func (m *sessionHookMiddleware) PreToolUse(ctx context.Context, ev durablesessio
 		if allow.Decision == "" {
 			allow.Decision = durablesession.PreToolAllow
 		}
-		if len(res.UpdatedInput) > 0 {
-			effectiveArgs = res.UpdatedInput
+		if updated := bytes.TrimSpace(res.UpdatedInput); len(updated) > 0 && !bytes.Equal(updated, []byte("null")) {
+			effectiveArgs = updated
 		}
 	}
 	if !m.state.isAskMode() {
@@ -222,6 +222,14 @@ func (m *sessionHookMiddleware) PreToolUse(ctx context.Context, ev durablesessio
 	}
 	if m.readOnlyTool != nil && m.readOnlyTool(ev.ToolName) {
 		return allow, nil
+	}
+	if !json.Valid(effectiveArgs) {
+		return deny("invalid tool arguments: expected valid JSON")
+	}
+	if ev.ValidateArguments != nil {
+		if err := ev.ValidateArguments(effectiveArgs); err != nil {
+			return deny("invalid tool arguments: " + err.Error())
+		}
 	}
 	started := time.Now()
 	approved, rejected := m.state.toolMemory(ev.ToolName)

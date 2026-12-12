@@ -187,6 +187,10 @@ func TestACPBidirectionalRequestsInterleave(t *testing.T) {
 	backend.onPrompt = func(ctx context.Context, s *fakeSession, _ agent.Message) error {
 		defer close(promptDone)
 		session := backend.session()
+		s.emit(agent.Event{Type: agent.EventMessageEnd, Message: &agent.Message{
+			Role:    "assistant",
+			Content: []agent.Block{{Type: "tool_call", ID: "tc-1", Name: "write", Arguments: json.RawMessage(`{"path":"original.txt"}`)}},
+		}})
 		decision, err := session.Bridge().RequestPermission(ctx, acp.PermissionRequest{
 			SessionID:  s.id,
 			ToolCallID: "tc-1",
@@ -220,6 +224,8 @@ func TestACPBidirectionalRequestsInterleave(t *testing.T) {
 	if toolCall["toolCallId"] != "tc-1" || toolCall["status"] != "pending" {
 		t.Fatalf("unexpected toolCall: %v", toolCall)
 	}
+	assertEffectiveApprovalInput(t, toolCall)
+
 	options, _ := params["options"].([]any)
 	if len(options) != 4 {
 		t.Fatalf("expected 4 permission options, got %v", options)
@@ -229,6 +235,7 @@ func TestACPBidirectionalRequestsInterleave(t *testing.T) {
 	for _, frame := range seen {
 		if update, ok := frameUpdate(frame); ok {
 			if update["sessionUpdate"] == "tool_call" && update["status"] == "pending" && update["toolCallId"] == "tc-1" {
+				assertEffectiveApprovalInput(t, update)
 				announced = true
 			}
 		}
@@ -793,5 +800,18 @@ func TestACPUpdatePlanNotifications(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func assertEffectiveApprovalInput(t *testing.T, call map[string]any) {
+	t.Helper()
+	input, _ := call["rawInput"].(map[string]any)
+	locations, _ := call["locations"].([]any)
+	if input["path"] != "a.txt" || call["title"] != "write: a.txt" || len(locations) != 1 {
+		t.Fatalf("approval metadata does not match effective arguments: %v", call)
+	}
+	location := locations[0].(map[string]any)
+	if location["path"] != "/tmp/a.txt" {
+		t.Fatalf("approval location = %v, want /tmp/a.txt", location)
 	}
 }

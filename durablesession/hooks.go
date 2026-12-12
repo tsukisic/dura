@@ -284,6 +284,7 @@ type PreToolUseEvent struct {
 	ToolAliases        []string                       `json:"tool_aliases,omitempty"`
 	ResolveToolAliases func(json.RawMessage) []string `json:"-"`
 	Arguments          json.RawMessage                `json:"tool_input"`
+	ValidateArguments  func(json.RawMessage) error    `json:"-"`
 	ArgsSummary        string                         `json:"args_summary,omitempty"`
 	Files              []string                       `json:"files,omitempty"`
 	CWD                string                         `json:"cwd,omitempty"`
@@ -747,16 +748,22 @@ func (s *Session) evalPreToolUse(ctx context.Context, in preToolGateInput) (preT
 		ToolAliases:        aliases,
 		ResolveToolAliases: resolveAliases,
 		Arguments:          bytes.Clone(rawArgs),
-		ArgsSummary:        summary,
-		Files:              files,
-		CWD:                s.cwd,
-		TraceID:            s.TraceID(),
-		TaskID:             in.TaskID,
-		ArgsDigest:         toolArgsDigest(rawArgs),
-		Now:                s.rt.Now(),
-		ReadSignal:         readSignal,
-		Memo:               &memo,
-		Wake:               in.Wake,
+		ValidateArguments: func(args json.RawMessage) error {
+			if in.Schema == nil {
+				return nil
+			}
+			return validateToolJSON(in.Schema, args)
+		},
+		ArgsSummary: summary,
+		Files:       files,
+		CWD:         s.cwd,
+		TraceID:     s.TraceID(),
+		TaskID:      in.TaskID,
+		ArgsDigest:  toolArgsDigest(rawArgs),
+		Now:         s.rt.Now(),
+		ReadSignal:  readSignal,
+		Memo:        &memo,
+		Wake:        in.Wake,
 	})
 	dur := time.Since(started).Milliseconds()
 

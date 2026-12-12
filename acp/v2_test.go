@@ -710,6 +710,10 @@ func TestACPV2PermissionAndElicitationRequireAction(t *testing.T) {
 	var backend *v2Backend
 	backend = newV2Backend(nil, func(ctx context.Context, s *fakeSession, _ agent.Message) error {
 		bridge := backend.session().Bridge()
+		s.emit(agent.Event{Type: agent.EventMessageEnd, Message: &agent.Message{
+			Role:    "assistant",
+			Content: []agent.Block{{Type: "tool_call", ID: "tc-write", Name: "write", Arguments: json.RawMessage(`{"path":"original.txt"}`)}},
+		}})
 		decision, err := bridge.RequestPermission(ctx, acp.PermissionRequest{
 			SessionID: s.id, ToolCallID: "tc-write", ToolName: "write", RawInput: json.RawMessage(`{"path":"a.txt"}`),
 		})
@@ -748,10 +752,13 @@ func TestACPV2PermissionAndElicitationRequireAction(t *testing.T) {
 	if toolCall["toolCallId"] != "tc-write" || toolCall["status"] != "pending" {
 		t.Fatalf("v2 permission toolCall = %v", toolCall)
 	}
+	assertEffectiveApprovalInput(t, toolCall)
+
 	var announced, requiresAction bool
 	for _, frame := range seen {
 		kind, update := h.update(frame)
 		if kind == "tool_call_update" && update["toolCallId"] == "tc-write" {
+			assertEffectiveApprovalInput(t, update)
 			announced = true
 		}
 		if kind == "state_update" && update["state"] == "requires_action" {
