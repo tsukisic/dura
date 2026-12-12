@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/codingtools"
@@ -26,6 +27,9 @@ type CreateSessionRequest struct {
 	CWD                   string
 	AdditionalDirectories []string
 	MCPServers            []MCPServerConfig
+	// ClientCapabilities is the interactive feature set the connection declared
+	// during initialize; sessions use it to decide what they may ask the client.
+	ClientCapabilities ClientCapabilities
 }
 
 // OpenSessionRequest carries inputs from ACP session/load or session/resume.
@@ -34,6 +38,7 @@ type OpenSessionRequest struct {
 	CWD                   string
 	AdditionalDirectories []string
 	MCPServers            []MCPServerConfig
+	ClientCapabilities    ClientCapabilities
 }
 
 // ForkSessionRequest carries inputs from ACP session/fork: the source session
@@ -43,6 +48,7 @@ type ForkSessionRequest struct {
 	CWD                   string
 	AdditionalDirectories []string
 	MCPServers            []MCPServerConfig
+	ClientCapabilities    ClientCapabilities
 }
 
 // SessionSnapshot captures the session's current model, mode, and config metadata.
@@ -127,6 +133,21 @@ type managedSession struct {
 	turnActive bool
 	turnCancel context.CancelFunc
 	turnDone   chan struct{}
+	// streamer is the turn currently streaming updates for this session; it is
+	// the only place that knows which tool calls the client already saw.
+	streamer *turnStreamer
+}
+
+func (m *managedSession) setStreamer(ts *turnStreamer) {
+	m.turnMu.Lock()
+	defer m.turnMu.Unlock()
+	m.streamer = ts
+}
+
+func (m *managedSession) activeStreamer() *turnStreamer {
+	m.turnMu.Lock()
+	defer m.turnMu.Unlock()
+	return m.streamer
 }
 
 func (m *managedSession) cancelActiveTurn() <-chan struct{} {
@@ -151,6 +172,22 @@ type Server struct {
 	mu       sync.Mutex
 	sessions map[string]*managedSession
 	wg       sync.WaitGroup
+
+	// Outbound (agent -> client) JSON-RPC requests: reqSeq numbers them and
+	// pending matches the client's response frame back to its waiter.
+	reqSeq    atomic.Uint64
+	pendingMu sync.Mutex
+	pending   map[string]chan incomingRPCResponse
+
+	// serveDone is closed when Serve returns so no outbound call can wait for a
+	// response that can never arrive.
+	serveDone     chan struct{}
+	serveDoneOnce sync.Once
+
+	// capsMu guards the capabilities and protocol version declared by initialize.
+	capsMu      sync.Mutex
+	clientCaps  ClientCapabilities
+	clientProto int
 }
 
 // NewServer constructs an ACP v1 server writing frames to out and diagnostics to stderr.
@@ -163,6 +200,8 @@ func NewServer(backend Backend, in io.Reader, out io.Writer, stderr io.Writer) *
 		transport: NewTransport(in, out),
 		stderr:    stderr,
 		sessions:  make(map[string]*managedSession),
+		pending:   make(map[string]chan incomingRPCResponse),
+		serveDone: make(chan struct{}),
 	}
 }
 
@@ -170,6 +209,9 @@ func NewServer(backend Backend, in io.Reader, out io.Writer, stderr io.Writer) *
 func (s *Server) Serve(ctx context.Context) error {
 	serveCtx, cancelServe := context.WithCancel(ctx)
 	defer func() {
+		// Wake every outbound call first: a prompt blocked on the client would
+		// otherwise hold wg.Wait forever once the connection is gone.
+		s.serveDoneOnce.Do(func() { close(s.serveDone) })
 		cancelServe()
 		s.shutdownAll()
 		s.wg.Wait()
@@ -226,6 +268,9 @@ func (s *Server) shutdownAll() {
 
 	ctrl, hasPreMutation := s.backend.(PreMutationSessionController)
 	for _, ms := range list {
+		if setter, ok := ms.handle.(ClientBridgeSetter); ok {
+			setter.BindClientBridge(nil)
+		}
 		if done := ms.cancelActiveTurn(); done != nil {
 			<-done
 		}
@@ -241,16 +286,35 @@ func (s *Server) shutdownAll() {
 	}
 }
 
+// inboundFrame is any JSON-RPC frame a client may send: a request, a
+// notification, or the response to an agent-initiated request.
+type inboundFrame struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method,omitempty"`
+	Params  json.RawMessage `json:"params,omitempty"`
+	Result  json.RawMessage `json:"result,omitempty"`
+	Error   *RPCError       `json:"error,omitempty"`
+}
+
 func (s *Server) handleFrame(ctx context.Context, line []byte) {
-	var req rpcRequest
+	var req inboundFrame
 	if err := json.Unmarshal(line, &req); err != nil {
 		_ = s.transport.SendError(nil, ErrCodeParseError, "parse error: "+err.Error(), nil)
 		return
 	}
 	if req.Method == "" {
-		if len(req.ID) > 0 {
-			_ = s.transport.SendError(req.ID, ErrCodeInvalidRequest, "missing method", nil)
+		if len(req.ID) == 0 {
+			return
 		}
+		if req.Result != nil || req.Error != nil {
+			// The client answered an agent-initiated request. A response that
+			// arrives after its waiter gave up is dropped silently: sending an
+			// error for it would be a protocol violation.
+			s.deliverRPCResponse(req.ID, incomingRPCResponse{Result: req.Result, Err: req.Error})
+			return
+		}
+		_ = s.transport.SendError(req.ID, ErrCodeInvalidRequest, "missing method", nil)
 		return
 	}
 
@@ -397,6 +461,7 @@ func (s *Server) handleInitialize(params json.RawMessage) (InitializeResult, *RP
 			return InitializeResult{}, &RPCError{Code: ErrCodeInvalidParams, Message: "invalid initialize params: " + err.Error()}
 		}
 	}
+	s.recordClientHandshake(p)
 	info := s.backend.AgentInfo()
 	if info.Name == "" {
 		info.Name = "dura"
@@ -446,7 +511,12 @@ func (s *Server) handleNewSession(ctx context.Context, params json.RawMessage) (
 	if strings.TrimSpace(p.CWD) == "" {
 		return NewSessionResult{}, &RPCError{Code: ErrCodeInvalidParams, Message: "cwd is required"}
 	}
-	handle, err := s.backend.CreateSession(ctx, CreateSessionRequest(p))
+	handle, err := s.backend.CreateSession(ctx, CreateSessionRequest{
+		CWD:                   p.CWD,
+		AdditionalDirectories: p.AdditionalDirectories,
+		MCPServers:            p.MCPServers,
+		ClientCapabilities:    s.ClientCapabilities(),
+	})
 	if err != nil {
 		return NewSessionResult{}, &RPCError{Code: ErrCodeInternalError, Message: err.Error()}
 	}
@@ -472,7 +542,13 @@ func (s *Server) handleForkSession(ctx context.Context, params json.RawMessage) 
 	if !ok {
 		return ForkSessionResult{}, &RPCError{Code: ErrCodeMethodNotFound, Message: "session/fork is not supported by this agent"}
 	}
-	handle, err := controller.ForkSession(ctx, ForkSessionRequest(p))
+	handle, err := controller.ForkSession(ctx, ForkSessionRequest{
+		SessionID:             p.SessionID,
+		CWD:                   p.CWD,
+		AdditionalDirectories: p.AdditionalDirectories,
+		MCPServers:            p.MCPServers,
+		ClientCapabilities:    s.ClientCapabilities(),
+	})
 	if err != nil {
 		if errors.Is(err, ErrSessionNotFound) {
 			return ForkSessionResult{}, &RPCError{Code: ErrCodeResourceNotFound, Message: err.Error()}
@@ -494,7 +570,13 @@ func (s *Server) handleLoadSession(ctx context.Context, params json.RawMessage) 
 	if err := json.Unmarshal(params, &p); err != nil {
 		return LoadSessionResult{}, &RPCError{Code: ErrCodeInvalidParams, Message: "invalid session/load params: " + err.Error()}
 	}
-	handle, rpcErr := s.openOrReuseSession(ctx, OpenSessionRequest(p))
+	handle, rpcErr := s.openOrReuseSession(ctx, OpenSessionRequest{
+		SessionID:             p.SessionID,
+		CWD:                   p.CWD,
+		AdditionalDirectories: p.AdditionalDirectories,
+		MCPServers:            p.MCPServers,
+		ClientCapabilities:    s.ClientCapabilities(),
+	})
 	if rpcErr != nil {
 		return LoadSessionResult{}, rpcErr
 	}
@@ -512,7 +594,13 @@ func (s *Server) handleResumeSession(ctx context.Context, params json.RawMessage
 	if err := json.Unmarshal(params, &p); err != nil {
 		return ResumeSessionResult{}, &RPCError{Code: ErrCodeInvalidParams, Message: "invalid session/resume params: " + err.Error()}
 	}
-	handle, rpcErr := s.openOrReuseSession(ctx, OpenSessionRequest(p))
+	handle, rpcErr := s.openOrReuseSession(ctx, OpenSessionRequest{
+		SessionID:             p.SessionID,
+		CWD:                   p.CWD,
+		AdditionalDirectories: p.AdditionalDirectories,
+		MCPServers:            p.MCPServers,
+		ClientCapabilities:    s.ClientCapabilities(),
+	})
 	if rpcErr != nil {
 		return ResumeSessionResult{}, rpcErr
 	}
@@ -752,6 +840,12 @@ func (s *Server) handleSetConfigOption(ctx context.Context, params json.RawMessa
 				CurrentModeID: strVal,
 			}, nil)
 		}
+	case "approval":
+		setter, ok := ms.handle.(ApprovalModeSetter)
+		if !ok {
+			return SetConfigOptionResult{}, &RPCError{Code: ErrCodeInvalidParams, Message: "session does not support an approval mode"}
+		}
+		snap, err = setter.SetApprovalMode(ctx, strVal)
 	default:
 		return SetConfigOptionResult{}, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("unknown config option %q", p.ConfigID)}
 	}
@@ -785,6 +879,8 @@ func (s *Server) handlePrompt(ctx context.Context, params json.RawMessage) (Prom
 	// as /compact) can stream their progress updates to the client.
 	snapshot := ms.handle.Snapshot()
 	streamer := newTurnStreamer(s, p.SessionID, snapshot.ContextWindow, ms.handle.CWD(), snapshot.SessionCostUSD)
+	ms.setStreamer(streamer)
+	defer ms.setStreamer(nil)
 	unsubscribe := ms.handle.Subscribe(streamer.onEvent)
 	defer unsubscribe()
 
@@ -910,6 +1006,8 @@ func (s *Server) handleResumeTurn(ctx context.Context, params json.RawMessage) (
 
 	snapshot := ms.handle.Snapshot()
 	streamer := newTurnStreamer(s, p.SessionID, snapshot.ContextWindow, ms.handle.CWD(), snapshot.SessionCostUSD)
+	ms.setStreamer(streamer)
+	defer ms.setStreamer(nil)
 	unsubscribe := ms.handle.Subscribe(streamer.onEvent)
 	resumeErr := resumer.ResumeTurn(turnCtx)
 	unsubscribe()
@@ -962,8 +1060,11 @@ func (s *Server) sendUpdate(sessionID string, update any, meta map[string]any) e
 
 func (s *Server) putSession(handle SessionHandle) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.sessions[handle.ID()] = &managedSession{handle: handle}
+	s.mu.Unlock()
+	if setter, ok := handle.(ClientBridgeSetter); ok {
+		setter.BindClientBridge(s)
+	}
 }
 
 func (s *Server) getSession(id string) *managedSession {
@@ -974,9 +1075,14 @@ func (s *Server) getSession(id string) *managedSession {
 
 func (s *Server) takeSession(id string) *managedSession {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	ms := s.sessions[id]
 	delete(s.sessions, id)
+	s.mu.Unlock()
+	if ms != nil {
+		if setter, ok := ms.handle.(ClientBridgeSetter); ok {
+			setter.BindClientBridge(nil)
+		}
+	}
 	return ms
 }
 
@@ -1161,6 +1267,16 @@ func (ts *turnStreamer) onEvent(ev agent.Event) {
 		if meta.title == "" {
 			meta.title = ev.ToolName
 		}
+		if ts.toolOpened[id] {
+			// The call was already announced (for example as a pending approval),
+			// so this is a state change and never a second tool_call.
+			_ = ts.server.sendUpdate(ts.sessionID, ToolCallUpdateNotification{
+				SessionUpdate: "tool_call_update",
+				ToolCallID:    id,
+				Status:        "in_progress",
+			}, nil)
+			return
+		}
 		ts.toolOpened[id] = true
 		locations := toolCallLocations(ts.cwd, meta.rawInput)
 		if len(locations) > 0 {
@@ -1249,7 +1365,8 @@ func (ts *turnStreamer) onEvent(ev agent.Event) {
 		}
 		locations := ts.toolLocations[id]
 		var previewPath string
-		if preview, ok := decodeToolPreview(ev); ok {
+		preview, hasPreview := decodeToolPreview(ev)
+		if hasPreview {
 			if resolved := resolveToolLocation(ts.cwd, preview.Path, preview.StartLine); len(resolved) > 0 {
 				locations = resolved
 				previewPath = resolved[0].Path
@@ -1279,6 +1396,9 @@ func (ts *turnStreamer) onEvent(ev agent.Event) {
 			Locations:     locations,
 			RawOutput:     rawOutput,
 		}, nil)
+		if status == "completed" && hasPreview && preview.Name == planToolName && preview.Plan != nil {
+			ts.sendPlan(*preview.Plan)
+		}
 
 	case agent.EventTurnEnd:
 		if ev.StopReason != "" {
@@ -1311,6 +1431,82 @@ func (ts *turnStreamer) onEvent(ev agent.Event) {
 			_ = ts.server.sendUpdate(ts.sessionID, notification, nil)
 		}
 	}
+}
+
+// announceToolCallPending makes sure the client already knows the tool call a
+// permission request is about to reference. The returned metadata is what the
+// permission payload advertises. Callers must not hold ts.mu.
+func (ts *turnStreamer) announceToolCallPending(toolCallID, toolName string, rawInput json.RawMessage) (title, kind string, locations []ToolCallLocation, parsed any) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+
+	meta, ok := ts.toolInfo[toolCallID]
+	if !ok {
+		meta = buildToolCallMeta(toolName, rawInput)
+		if meta.name == "" {
+			meta.name = toolName
+		}
+		if meta.title == "" {
+			meta.title = toolName
+		}
+		ts.toolInfo[toolCallID] = meta
+	}
+	locations = ts.toolLocations[toolCallID]
+	if toolCallID != "" && !ts.toolOpened[toolCallID] {
+		locations = toolCallLocations(ts.cwd, meta.rawInput)
+		if len(locations) > 0 {
+			ts.toolLocations[toolCallID] = locations
+		}
+		ts.toolOpened[toolCallID] = true
+		update := ToolCallUpdateNotification{
+			SessionUpdate: "tool_call",
+			ToolCallID:    toolCallID,
+			Title:         meta.title,
+			Name:          meta.name,
+			Kind:          meta.kind,
+			Status:        "pending",
+			Locations:     locations,
+			RawInput:      meta.rawInput,
+		}
+		if ts.server.protocolV2() {
+			// ACP v2 announces tool calls as per-call updates; 2A keeps the v1
+			// tool_call shape for the initial announcement.
+			update.SessionUpdate = "tool_call_update"
+		}
+		_ = ts.server.sendUpdate(ts.sessionID, update, nil)
+	}
+	return meta.title, meta.kind, locations, meta.rawInput
+}
+
+// sendPlan reports a plan preview. Callers must hold ts.mu (it is emitted from
+// onEvent) so plan updates stay ordered with tool_call updates.
+func (ts *turnStreamer) sendPlan(plan codingtools.PlanPreview) {
+	entries := make([]PlanEntry, 0, len(plan.Entries))
+	for _, entry := range plan.Entries {
+		entries = append(entries, PlanEntry{Content: entry.Content, Priority: entry.Priority, Status: entry.Status})
+	}
+	if ts.server.protocolV2() {
+		if plan.Clear || len(entries) == 0 {
+			_ = ts.server.sendUpdate(ts.sessionID, PlanRemovedNotification{
+				SessionUpdate: "plan_removed",
+				PlanID:        defaultPlanID,
+			}, nil)
+			return
+		}
+		_ = ts.server.sendUpdate(ts.sessionID, PlanUpdateNotification{
+			SessionUpdate: "plan_update",
+			Plan: PlanItems{
+				Type:    "items",
+				PlanID:  defaultPlanID,
+				Entries: entries,
+			},
+		}, nil)
+		return
+	}
+	_ = ts.server.sendUpdate(ts.sessionID, PlanNotification{
+		SessionUpdate: "plan",
+		Entries:       entries,
+	}, nil)
 }
 
 func (ts *turnStreamer) setCompactionID(background bool, id string) {

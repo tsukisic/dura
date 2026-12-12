@@ -31,6 +31,9 @@ type slashACPClient struct {
 	scanner *bufio.Scanner
 	nextID  int
 	notifs  []map[string]any
+	// onRequest answers agent-initiated requests (permissions, elicitation). A
+	// nil handler rejects them so a server call can never hang a test.
+	onRequest func(method string, frame map[string]any) (any, map[string]any)
 }
 
 func dialSlashACPClient(t *testing.T, sockPath string) *slashACPClient {
@@ -71,6 +74,12 @@ func (c *slashACPClient) call(method string, params any) (map[string]any, []map[
 		if err := json.Unmarshal(c.scanner.Bytes(), &frame); err != nil {
 			c.t.Fatalf("unmarshal frame: %v", err)
 		}
+		if _, isRequest := frame["method"].(string); isRequest && frame["id"] != nil {
+			c.notifs = append(c.notifs, frame)
+			callNotifs = append(callNotifs, frame)
+			c.answerServerRequest(frame)
+			continue
+		}
 		if rawID, ok := frame["id"]; ok && rawID != nil {
 			if fID, ok := rawID.(float64); ok && int(fID) == id {
 				return frame, callNotifs
@@ -78,6 +87,38 @@ func (c *slashACPClient) call(method string, params any) (map[string]any, []map[
 		}
 		callNotifs = append(callNotifs, frame)
 		c.notifs = append(c.notifs, frame)
+	}
+}
+
+// answerServerRequest replies to an agent-initiated request so the daemon never
+// waits on a client that cannot answer.
+func (c *slashACPClient) answerServerRequest(frame map[string]any) {
+	c.t.Helper()
+	method, _ := frame["method"].(string)
+	result := any(map[string]any{})
+	var rpcErr map[string]any
+	if c.onRequest != nil {
+		result, rpcErr = c.onRequest(method, frame)
+	} else {
+		rpcErr = map[string]any{"code": -32601, "message": "client does not handle " + method}
+	}
+	response := map[string]any{"jsonrpc": "2.0", "id": frame["id"]}
+	if rpcErr != nil {
+		response["error"] = rpcErr
+	} else {
+		response["result"] = result
+	}
+	c.writeFrame(response)
+}
+
+func (c *slashACPClient) writeFrame(frame map[string]any) {
+	c.t.Helper()
+	encoded, err := json.Marshal(frame)
+	if err != nil {
+		c.t.Fatalf("marshal frame: %v", err)
+	}
+	if _, err := c.conn.Write(append(encoded, '\n')); err != nil {
+		c.t.Fatalf("write frame: %v", err)
 	}
 }
 
@@ -91,6 +132,11 @@ func (c *slashACPClient) readNextNotification() map[string]any {
 	var frame map[string]any
 	if err := json.Unmarshal(c.scanner.Bytes(), &frame); err != nil {
 		c.t.Fatalf("unmarshal notification: %v", err)
+	}
+	if _, isRequest := frame["method"].(string); isRequest && frame["id"] != nil {
+		c.notifs = append(c.notifs, frame)
+		c.answerServerRequest(frame)
+		return c.readNextNotification()
 	}
 	c.notifs = append(c.notifs, frame)
 	return frame

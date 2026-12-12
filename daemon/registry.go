@@ -341,6 +341,7 @@ func (r *SessionRegistry) CreateSession(ctx context.Context, connID string, req 
 		Model:                 r.daemon.cfg.Model,
 		MCPServers:            req.MCPServers,
 		AdditionalDirectories: additionalDirs,
+		ClientCapabilities:    req.ClientCapabilities,
 		Owner:                 owner,
 	})
 	if err != nil {
@@ -466,6 +467,7 @@ func (r *SessionRegistry) ForkSession(ctx context.Context, connID string, req ac
 		Model:                 model,
 		MCPServers:            req.MCPServers,
 		AdditionalDirectories: additionalDirs,
+		ClientCapabilities:    req.ClientCapabilities,
 		Owner:                 owner,
 	})
 	if err != nil {
@@ -790,6 +792,7 @@ func (r *SessionRegistry) OpenSession(ctx context.Context, connID string, req ac
 		Model:                 model,
 		MCPServers:            req.MCPServers,
 		AdditionalDirectories: additionalDirs,
+		ClientCapabilities:    req.ClientCapabilities,
 		Policy:                activePol,
 		Owner:                 owner,
 		AcknowledgedIntents:   ackIntents,
@@ -1317,10 +1320,54 @@ type connSessionHandle struct {
 	registry *SessionRegistry
 	entry    *sessionEntry
 	connID   string
+
+	// bridgeMu guards the interactive bridge of this connection. It is handed to
+	// the shared session only while this connection drives a turn.
+	bridgeMu sync.RWMutex
+	bridge   acp.ClientBridge
 }
 
-var _ acp.SlashCommandHandler = (*connSessionHandle)(nil)
-var _ acp.TaskResumer = (*connSessionHandle)(nil)
+var (
+	_ acp.SlashCommandHandler = (*connSessionHandle)(nil)
+	_ acp.TaskResumer         = (*connSessionHandle)(nil)
+	_ acp.ClientBridgeSetter  = (*connSessionHandle)(nil)
+	_ acp.ApprovalModeSetter  = (*connSessionHandle)(nil)
+)
+
+// BindClientBridge stores the bridge the server exposes for this connection.
+func (h *connSessionHandle) BindClientBridge(bridge acp.ClientBridge) {
+	h.bridgeMu.Lock()
+	h.bridge = bridge
+	h.bridgeMu.Unlock()
+}
+
+func (h *connSessionHandle) currentBridge() acp.ClientBridge {
+	h.bridgeMu.RLock()
+	defer h.bridgeMu.RUnlock()
+	return h.bridge
+}
+
+// bindInteractionBridge publishes (or clears) this connection's bridge on the
+// shared session so tool approvals reach the driving client only.
+func (h *connSessionHandle) bindInteractionBridge(bridge acp.ClientBridge) {
+	setter, ok := h.entry.session.(acp.ClientBridgeSetter)
+	if !ok {
+		return
+	}
+	setter.BindClientBridge(bridge)
+}
+
+// SetApprovalMode switches the session's approval policy for this connection.
+func (h *connSessionHandle) SetApprovalMode(ctx context.Context, mode string) (acp.SessionSnapshot, error) {
+	if err := h.requireDriverForControl(); err != nil {
+		return acp.SessionSnapshot{}, err
+	}
+	setter, ok := h.entry.session.(acp.ApprovalModeSetter)
+	if !ok {
+		return acp.SessionSnapshot{}, errors.New("daemon: session does not support an approval mode")
+	}
+	return setter.SetApprovalMode(ctx, mode)
+}
 
 func (h *connSessionHandle) Tasks(ctx context.Context) (acp.SessionTasksResult, error) {
 	if err := h.requireAttached(); err != nil {
@@ -1436,7 +1483,9 @@ func (h *connSessionHandle) withDriverTurn(ctx context.Context, fn func(context.
 	h.entry.turnDone = done
 	h.entry.mu.Unlock()
 
+	h.bindInteractionBridge(h.currentBridge())
 	defer func() {
+		h.bindInteractionBridge(nil)
 		cancel()
 		h.entry.mu.Lock()
 		if h.entry.activeDriverConnID == h.connID {
@@ -1608,7 +1657,9 @@ func (h *connSessionHandle) Prompt(ctx context.Context, msg agent.Message) error
 	ephMCP := h.entry.ephemeralMCP
 	h.entry.mu.Unlock()
 
+	h.bindInteractionBridge(h.currentBridge())
 	defer func() {
+		h.bindInteractionBridge(nil)
 		cancel()
 		h.entry.mu.Lock()
 		if h.entry.activeDriverConnID == h.connID {

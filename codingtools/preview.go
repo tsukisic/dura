@@ -26,6 +26,28 @@ type ToolPreview struct {
 	TotalLines int           `json:"totalLines,omitempty"`
 	Notice     string        `json:"notice,omitempty"`
 	Elapsed    time.Duration `json:"elapsed,omitempty"`
+	Plan       *PlanPreview  `json:"plan,omitempty"`
+}
+
+// PlanEntry is one item of a plan preview.
+type PlanEntry struct {
+	Content  string `json:"content"`
+	Priority string `json:"priority"`
+	Status   string `json:"status"`
+}
+
+// PlanPreview is the plan a tool result wants the client to display. Clear
+// reports an emptying update that carries no entries.
+type PlanPreview struct {
+	Entries []PlanEntry `json:"entries,omitempty"`
+	Clear   bool        `json:"clear,omitempty"`
+}
+
+// NewPlanToolResult attaches a plan preview to a tool result so hosts can
+// render it as a plan update instead of plain text.
+func NewPlanToolResult(text string, preview PlanPreview) []agent.Block {
+	plan := preview
+	return previewResult(text, ToolPreview{Name: "update_plan", Plan: &plan})
 }
 
 // previewTextFits reports whether a whole-file pre/post pair may be embedded in

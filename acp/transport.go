@@ -84,6 +84,20 @@ func (t *Transport) SendError(id json.RawMessage, code int, message string, data
 	})
 }
 
+// SendRequest writes an agent-to-client JSON-RPC 2.0 request frame. The id is
+// echoed back by the client in its response frame.
+func (t *Transport) SendRequest(id json.RawMessage, method string, params any) error {
+	if len(id) == 0 {
+		id = json.RawMessage("null")
+	}
+	return t.writeJSON(rpcOutboundRequest{
+		JSONRPC: "2.0",
+		ID:      id,
+		Method:  method,
+		Params:  params,
+	})
+}
+
 // SendNotification writes a JSON-RPC 2.0 notification frame.
 func (t *Transport) SendNotification(method string, params any) error {
 	return t.writeJSON(rpcNotification{

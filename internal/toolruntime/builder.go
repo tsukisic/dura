@@ -107,12 +107,21 @@ func (c *Candidate) Close() error {
 	return c.cleanupErr
 }
 
+// Host-provided interactive tools. Only ACP sessions expose them, so they stay
+// out of codingtools.ToolNames, but their names are reserved to stop an external
+// MCP server from shadowing them.
+const (
+	AskUserToolName    = "ask_user"
+	UpdatePlanToolName = "update_plan"
+)
+
 // ReservedBuiltinToolNames lists built-in coding, subagent, and deferred MCP
 // proxy tool names that external MCP servers may not shadow.
 func ReservedBuiltinToolNames() []string {
 	names, _ := codingtools.ToolNames(codingtools.ModeExecute)
 	names = append(names, orchestrate.ReservedSubagentToolNames()...)
-	return append(names, mcpclient.DeferredToolNames()...)
+	names = append(names, mcpclient.DeferredToolNames()...)
+	return append(names, AskUserToolName, UpdatePlanToolName)
 }
 
 // TreeRuntimePolicy maps an EffectivePolicy and its computed allowed built-in

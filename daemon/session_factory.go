@@ -45,11 +45,18 @@ type SessionOpenParams struct {
 	System                string
 	MCPServers            []acp.MCPServerConfig
 	AdditionalDirectories []string
-	Policy                *policy.EffectivePolicy
-	Owner                 *durable.OwnerHandle
-	AcknowledgedIntents   map[string]bool
-	EnableSubagents       bool
-	ExtraTools            []agent.Tool
+	// ClientCapabilities is what the ACP connection declared during initialize;
+	// it decides which interactive tools the session exposes to the model.
+	ClientCapabilities  acp.ClientCapabilities
+	Policy              *policy.EffectivePolicy
+	Owner               *durable.OwnerHandle
+	AcknowledgedIntents map[string]bool
+	EnableSubagents     bool
+	ExtraTools          []agent.Tool
+
+	// interaction is the live approval/bridge state of this session. It is
+	// created by OpenSession and threaded into catalog builds of the same open.
+	interaction *acpInteractionState
 }
 
 // errPolicyVersionConflict is returned when a prepared policy switch loses a
@@ -401,9 +408,18 @@ func (f *StandardSessionFactory) buildCandidate(
 	mcpTools []agent.Tool,
 	createJournal bool,
 ) (*toolruntime.Candidate, error) {
-	extraTools := make([]agent.Tool, 0, len(f.cfg.ExtraTools)+len(params.ExtraTools))
+	extraTools := make([]agent.Tool, 0, len(f.cfg.ExtraTools)+len(params.ExtraTools)+2)
 	extraTools = append(extraTools, f.cfg.ExtraTools...)
 	extraTools = append(extraTools, params.ExtraTools...)
+	if params.Source == "acp" {
+		extraTools = append(extraTools, updatePlanTool{})
+		// Fingerprint catalogs are built without a live journal; they must stay a
+		// superset of the live catalog, and client capabilities are not persisted,
+		// so a recovered session always offers ask_user.
+		if params.ClientCapabilities.ElicitationForm || !createJournal {
+			extraTools = append(extraTools, newAskUserTool(params.interaction))
+		}
+	}
 
 	// Protect the persisted path in both catalogs. The fingerprint journal is
 	// only used to construct wrappers and must stay out of the sandbox identity.
@@ -700,6 +716,9 @@ func (f *StandardSessionFactory) OpenSession(ctx context.Context, params Session
 			return nil, err
 		}
 	}
+	// The interactive state exists before the runtime so the candidate tool
+	// catalog can expose ask_user bound to it.
+	params.interaction = newACPInteractionState(params.SessionID)
 	rt, err := f.prepareRuntime(ctx, params, true)
 	if err != nil {
 		return nil, err
@@ -716,9 +735,44 @@ func (f *StandardSessionFactory) OpenSession(ctx context.Context, params Session
 		System:   rt.system,
 		Tools:    rt.cand.Tools,
 	}
+	session := &standardManagedSession{
+		factory:            f,
+		id:                 params.SessionID,
+		cwd:                rt.cwd,
+		path:               params.SessionDB,
+		journalDir:         params.JournalDir,
+		provider:           rt.prov,
+		registry:           rt.registry,
+		system:             rt.system,
+		projectTrusted:     rt.resolved.ProjectTrusted,
+		treeMgr:            rt.treeMgr,
+		mcpMgr:             rt.mcpMgr,
+		mcpTools:           rt.mcpTools,
+		traceRec:           rt.traceRec,
+		params:             params,
+		mode:               rt.effPolicy.StoredModeString(),
+		effPolicy:          rt.effPolicy,
+		policySnapshotJSON: rt.policySnapshotJSON,
+		policyJSON:         rt.cand.SandboxPolicyJSON,
+		tools:              slices.Clone(rt.cand.Tools),
+		interaction:        params.interaction,
+	}
+
 	sOpts := rt.treeMgr.SessionOptions()
-	if rt.hookAdapter != nil {
-		sOpts.Hooks = rt.hookAdapter
+	// Interactive approval wraps the configured shell hooks so the two gates
+	// compose. Sessions without shell hooks still install it when they are ACP
+	// sessions, because "ask" mode has to work on its own.
+	if rt.hookAdapter != nil || params.Source == "acp" {
+		middleware := &sessionHookMiddleware{
+			state:        params.interaction,
+			readOnlyTool: session.toolIsReadOnly,
+		}
+		// Assign through the interface only when present: a nil concrete pointer
+		// stored in the interface would defeat the nil checks in the middleware.
+		if rt.hookAdapter != nil {
+			middleware.base = rt.hookAdapter
+		}
+		sOpts.Hooks = middleware
 	}
 	if rt.traceRec != nil {
 		sOpts.Trace = rt.traceRec
@@ -746,30 +800,10 @@ func (f *StandardSessionFactory) OpenSession(ctx context.Context, params Session
 	}
 
 	backend, journal, _, _ := rt.cand.TakeResources()
-	return &standardManagedSession{
-		factory:            f,
-		id:                 params.SessionID,
-		cwd:                rt.cwd,
-		path:               params.SessionDB,
-		journalDir:         params.JournalDir,
-		provider:           rt.prov,
-		registry:           rt.registry,
-		system:             rt.system,
-		projectTrusted:     rt.resolved.ProjectTrusted,
-		ds:                 ds,
-		treeMgr:            rt.treeMgr,
-		mcpMgr:             rt.mcpMgr,
-		mcpTools:           rt.mcpTools,
-		traceRec:           rt.traceRec,
-		params:             params,
-		mode:               rt.effPolicy.StoredModeString(),
-		effPolicy:          rt.effPolicy,
-		policySnapshotJSON: rt.policySnapshotJSON,
-		policyJSON:         rt.cand.SandboxPolicyJSON,
-		tools:              slices.Clone(rt.cand.Tools),
-		backend:            backend,
-		journal:            journal,
-	}, nil
+	session.ds = ds
+	session.backend = backend
+	session.journal = journal
+	return session, nil
 }
 
 type policySnapshotProvider interface {
@@ -785,6 +819,11 @@ type slashCommandSession interface {
 	ForkFrom(ctx context.Context, expectedHead, entryID string) error
 	Compact(ctx context.Context, keepLast int, instructions string) error
 }
+
+var (
+	_ acp.ClientBridgeSetter = (*standardManagedSession)(nil)
+	_ acp.ApprovalModeSetter = (*standardManagedSession)(nil)
+)
 
 type standardManagedSession struct {
 	factory        *StandardSessionFactory
@@ -815,6 +854,7 @@ type standardManagedSession struct {
 	extraBackends      []*codingtools.RestrictedHostBackend
 	journal            *filejournal.Journal
 	taintedErr         error
+	interaction        *acpInteractionState
 
 	closeOnce sync.Once
 	closeErr  error
@@ -904,6 +944,30 @@ func (s *standardManagedSession) Subscribe(fn func(agent.Event)) func() {
 	return s.ds.Subscribe(fn)
 }
 
+// BindClientBridge binds (or clears, with nil) the interactive client of the
+// connection currently driving this session.
+func (s *standardManagedSession) BindClientBridge(bridge acp.ClientBridge) {
+	s.interaction.bindBridge(bridge)
+}
+
+// toolIsReadOnly reports whether the live catalog declares this tool read-only.
+// MCP servers advertise this, so their queries never need user approval.
+func (s *standardManagedSession) toolIsReadOnly(name string) bool {
+	s.mu.Lock()
+	tools := slices.Clone(s.tools)
+	s.mu.Unlock()
+	for _, tool := range tools {
+		if tool.Spec().Name != name {
+			continue
+		}
+		if readOnly, ok := tool.(interface{ IsReadOnly() bool }); ok {
+			return readOnly.IsReadOnly()
+		}
+		return false
+	}
+	return false
+}
+
 func (s *standardManagedSession) checkTainted() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -971,6 +1035,20 @@ func (s *standardManagedSession) SetModel(_ context.Context, modelID string) (ac
 	s.mu.Lock()
 	s.syncTreeConfigLocked()
 	s.mu.Unlock()
+	return s.Snapshot(), nil
+}
+
+// SetApprovalMode switches between automatic and interactive tool approval.
+func (s *standardManagedSession) SetApprovalMode(_ context.Context, mode string) (acp.SessionSnapshot, error) {
+	if err := s.checkTainted(); err != nil {
+		return acp.SessionSnapshot{}, err
+	}
+	if s.interaction == nil {
+		return acp.SessionSnapshot{}, errors.New("daemon: session has no interactive approval state")
+	}
+	if err := s.interaction.setApprovalMode(mode); err != nil {
+		return acp.SessionSnapshot{}, err
+	}
 	return s.Snapshot(), nil
 }
 
@@ -1230,6 +1308,17 @@ func (s *standardManagedSession) Snapshot() acp.SessionSnapshot {
 			{Value: string(policy.SandboxWorkspaceWrite), Name: "Workspace Write"},
 			{Value: string(policy.SandboxReadOnly), Name: "Read-only"},
 			{Value: string(policy.SandboxDangerFullAccess), Name: "Danger Full Access"},
+		},
+	})
+	configOptions = append(configOptions, acp.SessionConfigOption{
+		ID:           "approval",
+		Name:         "Tool approval",
+		Category:     "approval",
+		Type:         "select",
+		CurrentValue: s.interaction.mode(),
+		Options: []acp.SessionConfigSelectOption{
+			{Value: approvalModeAuto, Name: "Auto (sandbox enforced)"},
+			{Value: approvalModeAsk, Name: "Ask before mutating/executing"},
 		},
 	})
 	var contextWindow int64

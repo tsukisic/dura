@@ -1,7 +1,10 @@
 // Package acp implements an Agent Client Protocol (ACP v1) server over NDJSON-RPC 2.0 stdio.
 package acp
 
-import "encoding/json"
+import (
+	"context"
+	"encoding/json"
+)
 
 // ProtocolVersion is the ACP v1 protocol version negotiated with clients.
 const ProtocolVersion = 1
@@ -30,20 +33,20 @@ func (e *RPCError) Error() string {
 	return e.Message
 }
 
-// rpcRequest is an incoming JSON-RPC 2.0 request or notification.
-type rpcRequest struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id,omitempty"`
-	Method  string          `json:"method"`
-	Params  json.RawMessage `json:"params,omitempty"`
-}
-
 // rpcResponse is an outgoing JSON-RPC 2.0 response.
 type rpcResponse struct {
 	JSONRPC string          `json:"jsonrpc"`
 	ID      json.RawMessage `json:"id"`
 	Result  any             `json:"result,omitempty"`
 	Error   *RPCError       `json:"error,omitempty"`
+}
+
+// rpcOutboundRequest is an outgoing (agent -> client) JSON-RPC 2.0 request.
+type rpcOutboundRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Method  string          `json:"method"`
+	Params  any             `json:"params,omitempty"`
 }
 
 // rpcNotification is an outgoing JSON-RPC 2.0 notification.
@@ -478,4 +481,174 @@ type AvailableCommand struct {
 type AvailableCommandsUpdateNotification struct {
 	SessionUpdate     string             `json:"sessionUpdate"`
 	AvailableCommands []AvailableCommand `json:"availableCommands"`
+}
+
+// ClientCapabilities records the interactive features a client declared during
+// initialize. Only features the client advertised explicitly are enabled, so a
+// missing or null declaration never enables an RPC the client cannot answer.
+type ClientCapabilities struct {
+	ElicitationForm bool `json:"elicitationForm,omitempty"`
+}
+
+// Standard permission option kinds offered by session/request_permission.
+const (
+	PermissionKindAllowOnce    = "allow_once"
+	PermissionKindAllowAlways  = "allow_always"
+	PermissionKindRejectOnce   = "reject_once"
+	PermissionKindRejectAlways = "reject_always"
+)
+
+// PermissionOption is one selectable answer offered to the user.
+type PermissionOption struct {
+	OptionID string `json:"optionId"`
+	Name     string `json:"name"`
+	Kind     string `json:"kind"`
+}
+
+// PermissionToolCall describes the tool call awaiting approval.
+type PermissionToolCall struct {
+	ToolCallID string             `json:"toolCallId"`
+	Title      string             `json:"title,omitempty"`
+	Kind       string             `json:"kind,omitempty"`
+	Status     string             `json:"status,omitempty"`
+	Locations  []ToolCallLocation `json:"locations,omitempty"`
+	RawInput   any                `json:"rawInput,omitempty"`
+}
+
+// RequestPermissionParams is the ACP v1 payload for "session/request_permission".
+type RequestPermissionParams struct {
+	SessionID string             `json:"sessionId"`
+	ToolCall  PermissionToolCall `json:"toolCall"`
+	Options   []PermissionOption `json:"options"`
+}
+
+// PermissionSubjectV2 names what an approval applies to in the ACP v2 shape.
+type PermissionSubjectV2 struct {
+	Type     string             `json:"type"`
+	ToolCall PermissionToolCall `json:"toolCall"`
+}
+
+// RequestPermissionParamsV2 is the reserved ACP v2 payload. 2A only sends the
+// v1 shape; the v2 shape is defined so 2B can switch without a wire break.
+type RequestPermissionParamsV2 struct {
+	SessionID   string              `json:"sessionId"`
+	Title       string              `json:"title,omitempty"`
+	Description string              `json:"description,omitempty"`
+	Subject     PermissionSubjectV2 `json:"subject"`
+	Options     []PermissionOption  `json:"options"`
+}
+
+// PermissionOutcome is the client's answer to a permission request.
+type PermissionOutcome struct {
+	Outcome  string `json:"outcome"` // "selected" or "cancelled"
+	OptionID string `json:"optionId,omitempty"`
+}
+
+// RequestPermissionResult is the result payload for "session/request_permission".
+type RequestPermissionResult struct {
+	Outcome PermissionOutcome `json:"outcome"`
+}
+
+// PermissionDecision is the fail-closed interpretation of a permission outcome.
+type PermissionDecision string
+
+const (
+	PermissionAllowOnce    PermissionDecision = "allow_once"
+	PermissionAllowAlways  PermissionDecision = "allow_always"
+	PermissionRejectOnce   PermissionDecision = "reject_once"
+	PermissionRejectAlways PermissionDecision = "reject_always"
+	// PermissionCancelled covers cancelled outcomes, unknown options, transport
+	// failures and client errors; callers must treat it as a rejection.
+	PermissionCancelled PermissionDecision = "cancelled"
+)
+
+// PermissionRequest is what a session asks its client to approve.
+type PermissionRequest struct {
+	SessionID  string
+	ToolCallID string
+	ToolName   string
+	RawInput   json.RawMessage
+}
+
+// ElicitationCreateParams is the payload for "elicitation/create" in form mode.
+type ElicitationCreateParams struct {
+	SessionID       string         `json:"sessionId"`
+	ToolCallID      string         `json:"toolCallId,omitempty"`
+	Mode            string         `json:"mode"`
+	Message         string         `json:"message"`
+	RequestedSchema map[string]any `json:"requestedSchema"`
+}
+
+// ElicitationCreateResult is the client's answer to "elicitation/create".
+type ElicitationCreateResult struct {
+	Action  string         `json:"action"` // "accept" | "decline" | "cancel"
+	Content map[string]any `json:"content,omitempty"`
+}
+
+// ElicitationRequest is what a session asks its client to render as a form.
+type ElicitationRequest struct {
+	SessionID       string
+	ToolCallID      string
+	Message         string
+	RequestedSchema map[string]any
+}
+
+// ElicitationResult is the normalized form answer. Action is always one of
+// "accept", "decline" or "cancel".
+type ElicitationResult struct {
+	Action  string
+	Content map[string]any
+}
+
+// PlanEntry is one item of the plan a session reports to its client.
+type PlanEntry struct {
+	Content  string `json:"content"`
+	Priority string `json:"priority"`
+	Status   string `json:"status"`
+}
+
+// PlanNotification is the ACP v1 "plan" session update.
+type PlanNotification struct {
+	SessionUpdate string      `json:"sessionUpdate"`
+	Entries       []PlanEntry `json:"entries"`
+}
+
+// PlanItems is the structured plan carried by ACP v2 plan updates.
+type PlanItems struct {
+	Type    string      `json:"type"`
+	PlanID  string      `json:"planId"`
+	Entries []PlanEntry `json:"entries"`
+}
+
+// PlanUpdateNotification is the ACP v2 "plan_update" session update.
+type PlanUpdateNotification struct {
+	SessionUpdate string    `json:"sessionUpdate"`
+	Plan          PlanItems `json:"plan"`
+}
+
+// PlanRemovedNotification is the ACP v2 "plan_removed" session update.
+type PlanRemovedNotification struct {
+	SessionUpdate string `json:"sessionUpdate"`
+	PlanID        string `json:"planId"`
+}
+
+// ClientBridge is the interactive ACP surface a session drives for one client
+// connection. Implementations must fail closed: only an explicit, recognized
+// client answer may approve work.
+type ClientBridge interface {
+	ClientCapabilities() ClientCapabilities
+	RequestPermission(ctx context.Context, req PermissionRequest) (PermissionDecision, error)
+	CreateElicitation(ctx context.Context, req ElicitationRequest) (ElicitationResult, error)
+}
+
+// ClientBridgeSetter is optionally implemented by a SessionHandle so the server
+// can hand it a bridge bound to this connection and its session.
+type ClientBridgeSetter interface {
+	BindClientBridge(bridge ClientBridge)
+}
+
+// ApprovalModeSetter is optionally implemented by a SessionHandle that supports
+// the "approval" config option ("auto" or "ask").
+type ApprovalModeSetter interface {
+	SetApprovalMode(ctx context.Context, mode string) (SessionSnapshot, error)
 }
