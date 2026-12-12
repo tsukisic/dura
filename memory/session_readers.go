@@ -643,8 +643,8 @@ func (s *sessionScanner) scanFile(ctx context.Context, source sessionSource) Ses
 		// Hooks already resolved the exact repository scope when the session ran;
 		// reuse it when a tail read or stale metadata cache left scope empty.
 		var hookScope string
-		if err := s.engine.store.db.QueryRow(
-			`SELECT COALESCE(scope, '') FROM hook_windows WHERE session_id = ? AND TRIM(COALESCE(scope, '')) != '' ORDER BY updated_at DESC LIMIT 1`,
+		if err := s.engine.store.db.QueryRowContext(ctx,
+			`SELECT scope FROM route_state WHERE session_id = ?`,
 			item.SessionID).Scan(&hookScope); err == nil && strings.TrimSpace(hookScope) != "" {
 			transcript.Scope = strings.TrimSpace(hookScope)
 		}

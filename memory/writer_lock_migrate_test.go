@@ -229,8 +229,6 @@ CREATE TABLE IF NOT EXISTS inbox (
 		`INSERT INTO watchers (id, name, condition, kind, scope, once, cooldown_sec, enabled, created_at, updated_at) VALUES ('w1', 'legacy', 'done', 'notify', 'global', 0, 60, 1, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')`,
 		`INSERT INTO inbox (id, source, scope, title, body, payload_json, status, created_at, updated_at) VALUES ('in1', 'control', 'global', 'legacy-inbox', 'body', '{}', 'pending', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')`,
 		`INSERT INTO file_ownership (path, sha256, created_by, created_at, updated_at) VALUES ('/tmp/x.md', 'abc', 'control', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')`,
-		`INSERT INTO hook_windows (session_id, scope, tool_count, error_count, updated_at) VALUES ('sess1', 'global', 7, 1, '2026-12-01T00:00:00Z')`,
-		`INSERT INTO hook_event_cache (session_id, event_kind, event_id, response_json, created_at) VALUES ('sess1', 'post-tool', 'ev1', '{}', '2026-12-01T00:00:00Z')`,
 	}
 	for _, stmt := range seedSQL {
 		if _, err := srcStore.db.ExecContext(ctx, stmt); err != nil {

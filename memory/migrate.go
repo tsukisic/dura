@@ -21,8 +21,6 @@ var memoryMigrationTables = []string{
 	"anchors_fts",
 	"watermarks",
 	"file_ownership",
-	"hook_windows",
-	"hook_event_cache",
 }
 
 // MigrateOptions configures MigrateControlDB.

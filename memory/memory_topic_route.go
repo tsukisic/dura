@@ -1,13 +1,14 @@
 package memory
 
 import (
+	"cmp"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -19,28 +20,9 @@ const (
 	topicRouteMaxPayloadBytes  = 90000 // safely under Magpie's 96 KB guardrail
 	topicRoutePromptBytes      = 2000
 	topicRouteInjectBytes      = 22000
-	topicRouteClaimTTL         = 15 * time.Second
-
-	topicRouteStateUnrouted = 0
-	topicRouteStateDone     = 1
-	topicRouteStateInFlight = 2
 )
 
-var errTopicRouteClaimLost = errors.New("首问路由租约已被接管")
-
-func parseClaimTime(raw string) time.Time {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return time.Time{}
-	}
-	if ts, err := time.Parse(time.RFC3339Nano, raw); err == nil {
-		return ts.UTC()
-	}
-	return parseSessionTime(raw).UTC()
-}
-
-// TopicRouteInput asks Dura to select topic cards for the first user prompt
-// of a session using Jev over full active card bodies (tier C).
+// TopicRouteInput asks Jev to score active topic cards against a user prompt.
 type TopicRouteInput struct {
 	SessionID string  `json:"sessionId,omitempty"`
 	EventID   string  `json:"eventId,omitempty"`
@@ -52,16 +34,16 @@ type TopicRouteInput struct {
 	TimeoutMs int     `json:"timeoutMs,omitempty"`
 }
 
-// TopicRouteHit is one topic card admitted by first-turn routing.
+// TopicRouteHit is one topic card admitted by incremental routing.
 type TopicRouteHit struct {
 	Slug    string  `json:"slug"`
 	Title   string  `json:"title"`
 	ReadKey string  `json:"readKey"`
 	Score   float64 `json:"score"`
-	Source  string  `json:"source"` // "jev" or "fallback"
+	Source  string  `json:"source"`
 }
 
-// TopicRouteResult is the outcome of a first-turn topic routing check.
+// TopicRouteResult is the outcome of routing one user prompt.
 type TopicRouteResult struct {
 	SessionID         string             `json:"sessionId,omitempty"`
 	Scope             string             `json:"scope"`
@@ -69,536 +51,195 @@ type TopicRouteResult struct {
 	JevUsed           bool               `json:"jevUsed,omitempty"`
 	JevModel          string             `json:"jevModel,omitempty"`
 	JevDegraded       string             `json:"jevDegraded,omitempty"`
-	FallbackUsed      bool               `json:"fallbackUsed,omitempty"`
 	ShouldInject      bool               `json:"shouldInject"`
 	Scores            map[string]float64 `json:"scores,omitempty"`
 	Hits              []TopicRouteHit    `json:"hits,omitempty"`
 	AdditionalContext string             `json:"additionalContext,omitempty"`
 }
 
-// RouteTopics runs at most once per session (claimed atomically in SQLite
-// hook_windows.topic_routed BEFORE calling Jev) to select topic cards against
-// the user's opening prompt. It packs full active card bodies into exact
-// JSON-budgeted batches for Jev's shared state and asks one parallel noul
-// question per un-injected card, falling back to static cwd selection if Jev is
-// unavailable and SessionStart deferred ambiguous/global cards.
+// RouteTopics records a prompt before asking Jev. It selects and records cards
+// together after scoring so overlapping prompts cannot inject the same card.
 func (e *MemoryEngine) RouteTopics(ctx context.Context, in TopicRouteInput) (TopicRouteResult, error) {
 	scope, err := e.resolveMemoryScope(in.Cwd, in.Scope)
 	if err != nil {
 		return TopicRouteResult{}, err
 	}
 	session := strings.TrimSpace(in.SessionID)
-	eventID := strings.TrimSpace(in.EventID)
 	result := TopicRouteResult{SessionID: session, Scope: scope.Scope}
 	prompt := strings.TrimSpace(in.Prompt)
 	if prompt == "" {
 		return result, nil
 	}
-
-	var alreadyInjected []string
-	claimed := false
-	finalized := false
-	claimOwner := ""
-	if session != "" && e.store != nil {
-		claimOwner = newClaimOwnerID()
-		for {
-			var (
-				cached   TopicRouteResult
-				cacheHit bool
-				inFlight bool
-				claimErr error
-			)
-			alreadyInjected, cached, cacheHit, inFlight, claimed, claimErr = e.claimTopicRoute(session, scope.Scope, eventID, claimOwner, e.now())
-			if claimErr != nil {
-				return result, claimErr
-			}
-			if cacheHit {
-				return cached, nil
-			}
-			if claimed {
-				break
-			}
-			if inFlight && eventID != "" {
-				waited, ok, waitErr := e.waitTopicRouteCache(ctx, session, scope.Scope, eventID)
-				if ok {
-					return waited, nil
-				}
-				if waitErr != nil {
-					return result, fmt.Errorf("首问主题路由进行中，等待结果超时（可重试）: %w", waitErr)
-				}
-				continue
-			}
-			result.AlreadyRouted = true
-			return result, nil
+	persist := session != "" && e.store != nil
+	eventID := strings.TrimSpace(in.EventID)
+	replayable := in.Host == hookHostDura && eventID != ""
+	if persist {
+		// Dura must be able to retry after a crash before scoring finishes.
+		// Other hosts only need to suppress repeated prompt hooks.
+		if in.Host == hookHostAntigravity {
+			eventID = ""
 		}
-		defer func() {
-			if claimed && !finalized {
-				e.releaseTopicRouteClaim(session, scope.Scope, claimOwner)
+		hash := fmt.Sprintf("%x", sha256.Sum256([]byte(eventID+"\x00"+prompt)))
+		var replayed bool
+		err := e.withRouteState(ctx, session, scope.Scope, func(state *routeState) bool {
+			if replayable {
+				if state.lastEventID == eventID && state.lastResult.Scope == scope.Scope {
+					result, replayed = state.lastResult, true
+				}
+				return false
 			}
-		}()
+			if state.lastPromptHash == hash {
+				result.AlreadyRouted = true
+				return false
+			}
+			state.lastPromptHash = hash
+			return true
+		})
+		if err != nil || replayed || result.AlreadyRouted {
+			return result, err
+		}
 	}
 
-	maxAdd := memoryContextMaxTopics - len(alreadyInjected)
-	if maxAdd <= 0 {
-		if claimed {
-			finalRes, err := e.finalizeTopicRoute(session, scope.Scope, claimOwner, nil, eventID, result)
-			if err != nil {
-				return result, err
-			}
-			finalized = true
-			return finalRes, nil
-		}
-		return result, nil
-	}
-
-	allCards, err := e.ListTopicCards()
+	cards, err := e.ListTopicCards()
 	if err != nil {
 		return result, err
 	}
-	if len(allCards) == 0 {
-		if claimed {
-			finalRes, err := e.finalizeTopicRoute(session, scope.Scope, claimOwner, nil, eventID, result)
-			if err != nil {
-				return result, err
-			}
-			finalized = true
-			return finalRes, nil
-		}
-		return result, nil
-	}
-
-	alwaysSet := make(map[string]bool, len(allCards))
-	var candidates []MemoryTopicCard
-	for _, card := range allCards {
-		if card.Always {
-			alwaysSet[card.Slug] = true
-		}
-		if slices.Contains(alreadyInjected, card.Slug) {
-			continue
-		}
-		if strings.TrimSpace(card.Body) == "" {
-			continue
-		}
-		candidates = append(candidates, card)
-	}
-	if len(candidates) == 0 {
-		if claimed {
-			finalRes, err := e.finalizeTopicRoute(session, scope.Scope, claimOwner, nil, eventID, result)
-			if err != nil {
-				return result, err
-			}
-			finalized = true
-			return finalRes, nil
-		}
-		return result, nil
-	}
-
+	slices.SortFunc(cards, func(a, b MemoryTopicCard) int { return strings.Compare(a.Slug, b.Slug) })
 	threshold := in.Threshold
-	if threshold <= 0 || threshold >= 1 {
+	if !(threshold > 0 && threshold < 1) {
 		threshold = topicRouteDefaultThreshold
 	}
 	timeoutMs := in.TimeoutMs
 	if timeoutMs <= 0 {
 		timeoutMs = topicRouteDefaultTimeoutMS
 	}
+	if len(cards) > 0 {
+		result.Scores, result.JevModel, result.JevDegraded = e.scoreTopicCards(ctx, scope, prompt, cards, timeoutMs)
+		result.JevUsed = result.JevDegraded == ""
+	}
 
-	selectedCards, hits, scores, jevModel, jevUsed, degraded := e.routeTopicsWithJev(
-		ctx, scope, prompt, candidates, threshold, timeoutMs, maxAdd,
-	)
-	result.Scores = scores
-	result.JevUsed = jevUsed
-	result.JevModel = jevModel
-	result.JevDegraded = degraded
-
-	// If Jev failed and SessionStart had not loaded any non-always card (e.g.
-	// deferred multi-topic vault like obsidian_lib), fall back to static cwd
-	// selection so the session still gets workspace memory.
-	if degraded != "" && !hasNonAlwaysInjected(alreadyInjected, alwaysSet) {
-		if staticCards, sErr := e.SelectContextTopics(scope.Scope, scope.Cwd, memoryContextMaxTopics); sErr == nil {
-			for _, card := range staticCards {
-				if slices.Contains(alreadyInjected, card.Slug) || strings.TrimSpace(card.Body) == "" {
-					continue
-				}
-				selectedCards = append(selectedCards, card)
-				hits = append(hits, TopicRouteHit{
-					Slug:    card.Slug,
-					Title:   card.Title,
-					ReadKey: card.ReadKey,
-					Source:  "fallback",
-				})
-				if len(selectedCards) >= maxAdd {
-					break
-				}
+	finish := func(state *routeState) bool {
+		if result.JevDegraded != "" {
+			if state.degradedNoticed {
+				return false
 			}
-			if len(selectedCards) > 0 {
-				result.FallbackUsed = true
-			}
+			state.degradedNoticed = true
+			result.AdditionalContext = "<dura-memory>主题路由降级：" + oneLineText(result.JevDegraded) + "，本轮未自动补卡</dura-memory>"
+			result.ShouldInject = true
+			return true
 		}
-	}
 
-	maxBytes, maxRunes := hookRouteBudget(in.Host)
-	var admitted []MemoryTopicCard
-	var admittedHits []TopicRouteHit
-	text := ""
-	if len(selectedCards) > 0 {
-		admitted, admittedHits, text = formatRoutedTopicsContext(selectedCards, hits, maxBytes, maxRunes)
-	}
-
-	if len(admitted) > 0 && text != "" {
-		result.ShouldInject = true
-		result.Hits = admittedHits
-		result.AdditionalContext = text
-	}
-
-	if claimed {
-		slugs := make([]string, 0, len(admitted))
+		slices.SortStableFunc(cards, func(a, b MemoryTopicCard) int {
+			return cmp.Compare(result.Scores[b.Slug], result.Scores[a.Slug])
+		})
+		maxAdd := min(2, 5-len(state.injected))
+		var selected []MemoryTopicCard
+		var hits []TopicRouteHit
+		for _, card := range cards {
+			if len(selected) >= maxAdd || result.Scores[card.Slug] < threshold {
+				break
+			}
+			if slices.Contains(state.injected, card.Slug) || strings.TrimSpace(card.Body) == "" {
+				continue
+			}
+			selected = append(selected, card)
+			hits = append(hits, TopicRouteHit{Slug: card.Slug, Title: card.Title, ReadKey: card.ReadKey, Score: result.Scores[card.Slug], Source: "jev"})
+		}
+		maxBytes, maxRunes := hookRouteBudget(in.Host)
+		admitted, hits, context := formatRoutedTopicsContext(selected, hits, maxBytes, maxRunes)
+		result.Hits, result.AdditionalContext = hits, context
+		result.ShouldInject = len(admitted) != 0
 		for _, card := range admitted {
-			slugs = append(slugs, card.Slug)
+			state.injected = append(state.injected, card.Slug)
 		}
-		finalRes, err := e.finalizeTopicRoute(session, scope.Scope, claimOwner, slugs, eventID, result)
-		if err != nil {
-			return result, err
+		return result.ShouldInject
+	}
+	if persist {
+		if err := e.withRouteState(ctx, session, scope.Scope, func(state *routeState) bool {
+			if !replayable {
+				return finish(state)
+			}
+			if state.lastEventID == eventID && state.lastResult.Scope == scope.Scope {
+				result = state.lastResult
+				return false
+			}
+			finish(state)
+			state.lastEventID, state.lastResult = eventID, result
+			return true
+		}); err != nil {
+			return TopicRouteResult{}, err
 		}
-		finalized = true
-		return finalRes, nil
+	} else {
+		finish(&routeState{})
 	}
 	return result, nil
 }
 
-// withImmediateTx executes fn inside a SQLite BEGIN IMMEDIATE transaction so
-// both in-process goroutines and separate OS processes serialize cleanly.
-func (e *MemoryEngine) withImmediateTx(fn func(conn *sql.Conn) error) error {
-	if e == nil || e.store == nil || e.store.db == nil {
-		return nil
-	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	ctx := context.Background()
+type routeState struct {
+	injected        []string
+	lastPromptHash  string
+	lastEventID     string
+	lastResult      TopicRouteResult
+	degradedNoticed bool
+}
+
+// withRouteState serializes the read and write of one session across processes.
+// The transaction is only held for local work, never across a Jev request.
+func (e *MemoryEngine) withRouteState(ctx context.Context, session, scope string, update func(*routeState) bool) (err error) {
 	conn, err := e.store.db.Conn(ctx)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = conn.Close() }()
-	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+	defer func() { err = errors.Join(err, conn.Close()) }()
+	if _, err = conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		return err
 	}
-	if err := fn(conn); err != nil {
-		_, _ = conn.ExecContext(ctx, "ROLLBACK")
+	committed := false
+	defer func() {
+		if !committed {
+			_, rollbackErr := conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
+			err = errors.Join(err, rollbackErr)
+		}
+	}()
+
+	state := routeState{}
+	raw, lastResult := "[]", "{}"
+	err = conn.QueryRowContext(ctx, `SELECT injected_json, last_prompt_hash, degraded_noticed, last_event_id, last_result_json
+		FROM route_state WHERE session_id = ?`, session).Scan(&raw, &state.lastPromptHash, &state.degradedNoticed, &state.lastEventID, &lastResult)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
+	}
+	if err = json.Unmarshal([]byte(raw), &state.injected); err != nil {
+		return fmt.Errorf("读取会话 %s 的已注入主题卡：%w", session, err)
+	}
+	if state.lastEventID != "" {
+		if err = json.Unmarshal([]byte(lastResult), &state.lastResult); err != nil {
+			return fmt.Errorf("读取会话 %s 的最近主题路由结果：%w", session, err)
+		}
+	}
+	if update(&state) {
+		raw, err := json.Marshal(state.injected)
+		if err != nil {
+			return err
+		}
+		lastResult, err := json.Marshal(state.lastResult)
+		if err != nil {
+			return err
+		}
+		_, err = conn.ExecContext(ctx, `INSERT INTO route_state
+			(session_id, scope, injected_json, last_prompt_hash, degraded_noticed, last_event_id, last_result_json, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(session_id) DO UPDATE SET scope = excluded.scope, injected_json = excluded.injected_json,
+				last_prompt_hash = excluded.last_prompt_hash, degraded_noticed = excluded.degraded_noticed, last_event_id = excluded.last_event_id,
+				last_result_json = excluded.last_result_json, updated_at = excluded.updated_at`,
+			session, scope, string(raw), state.lastPromptHash, state.degradedNoticed, state.lastEventID, string(lastResult), e.now().UTC().Format(time.RFC3339Nano))
+		if err != nil {
+			return err
+		}
 	}
 	_, err = conn.ExecContext(ctx, "COMMIT")
+	committed = err == nil
 	return err
-}
-
-// recordSessionInjectedTopics merges actually injected SessionStart slugs into
-// hook_windows without clobbering concurrent topic_routed or tool_count state.
-func (e *MemoryEngine) recordSessionInjectedTopics(session, scope string, slugs []string) error {
-	if session == "" || e.store == nil {
-		return nil
-	}
-	scope = strings.TrimSpace(scope)
-	return e.withImmediateTx(func(conn *sql.Conn) error {
-		ctx := context.Background()
-		var topicsJSON string
-		exists := true
-		err := conn.QueryRowContext(ctx,
-			`SELECT COALESCE(injected_topics_json, '[]') FROM hook_windows WHERE session_id = ? AND scope = ?`,
-			session, scope,
-		).Scan(&topicsJSON)
-		var merged []string
-		if err == nil {
-			_ = json.Unmarshal([]byte(topicsJSON), &merged)
-		} else if errors.Is(err, sql.ErrNoRows) {
-			exists = false
-		} else {
-			return err
-		}
-		for _, slug := range slugs {
-			if slug != "" && !slices.Contains(merged, slug) {
-				merged = append(merged, slug)
-			}
-		}
-		raw, err := json.Marshal(merged)
-		if err != nil {
-			return err
-		}
-		if merged == nil {
-			raw = []byte("[]")
-		}
-		nowStr := e.now().UTC().Format(time.RFC3339)
-		if !exists {
-			_, err = conn.ExecContext(ctx, `INSERT INTO hook_windows
-				(session_id, scope, tool_count, error_count, recent_files_json, recent_errors_json, last_injected_json, topic_routed, injected_topics_json, updated_at)
-				VALUES (?, ?, 0, 0, '[]', '[]', '[]', 0, ?, ?)`,
-				session, scope, string(raw), nowStr)
-			return err
-		}
-		_, err = conn.ExecContext(ctx, `UPDATE hook_windows
-			SET injected_topics_json = ?, updated_at = ?
-			WHERE session_id = ? AND scope = ?`,
-			string(raw), nowStr, session, scope)
-		return err
-	})
-}
-
-func decodeTopicRouteCache(scope string) func(string) (TopicRouteResult, bool) {
-	return func(rawJSON string) (TopicRouteResult, bool) {
-		if strings.TrimSpace(rawJSON) == "" {
-			return TopicRouteResult{}, false
-		}
-		var cached TopicRouteResult
-		if err := json.Unmarshal([]byte(rawJSON), &cached); err == nil && cached.Scope == scope {
-			return cached, true
-		}
-		return TopicRouteResult{}, false
-	}
-}
-
-func (e *MemoryEngine) lookupTopicRouteCacheRO(ctx context.Context, session, scope, eventID string) (TopicRouteResult, bool, error) {
-	if e.store == nil {
-		return TopicRouteResult{}, false, nil
-	}
-	return hookCacheLookupRO(ctx, e.store.db, session, hookEventKindRouteTopics,
-		hookCacheEventKey(scope, eventID), strings.TrimSpace(eventID), decodeTopicRouteCache(scope))
-}
-
-func (e *MemoryEngine) waitTopicRouteCache(ctx context.Context, session, scope, eventID string) (TopicRouteResult, bool, error) {
-	scope = strings.TrimSpace(scope)
-	if hookCacheEventKey(scope, eventID) == "" || e.store == nil {
-		return TopicRouteResult{}, false, nil
-	}
-	ticker := time.NewTicker(hookInFlightWaitStep)
-	defer ticker.Stop()
-	for {
-		if ctx.Err() != nil {
-			return TopicRouteResult{}, false, ctx.Err()
-		}
-		if cached, ok, err := e.lookupTopicRouteCacheRO(ctx, session, scope, eventID); err != nil {
-			if ctx.Err() != nil {
-				return TopicRouteResult{}, false, ctx.Err()
-			}
-		} else if ok {
-			return cached, true, nil
-		}
-
-		var status int
-		var claimExpiresAt, updatedAt string
-		qErr := e.store.db.QueryRowContext(ctx,
-			`SELECT COALESCE(topic_routed, 0), COALESCE(topic_claim_expires_at, ''), COALESCE(updated_at, '')
-			 FROM hook_windows WHERE session_id = ? AND scope = ?`,
-			session, scope,
-		).Scan(&status, &claimExpiresAt, &updatedAt)
-		if qErr != nil && !errors.Is(qErr, sql.ErrNoRows) {
-			if ctx.Err() != nil {
-				return TopicRouteResult{}, false, ctx.Err()
-			}
-		} else {
-			if errors.Is(qErr, sql.ErrNoRows) || status != topicRouteStateInFlight {
-				// Re-check cache once in case finalize committed between the two reads.
-				if cached, ok, err := e.lookupTopicRouteCacheRO(ctx, session, scope, eventID); err == nil && ok {
-					return cached, true, nil
-				}
-				return TopicRouteResult{}, false, nil
-			}
-			expiresAt := parseClaimTime(claimExpiresAt)
-			if expiresAt.IsZero() {
-				if ts := parseClaimTime(updatedAt); !ts.IsZero() {
-					expiresAt = ts.Add(topicRouteClaimTTL)
-				}
-			}
-			if !expiresAt.IsZero() && !e.now().UTC().Before(expiresAt) {
-				// Claim lease expired: return to let claimTopicRoute atomically take over.
-				return TopicRouteResult{}, false, nil
-			}
-		}
-
-		select {
-		case <-ctx.Done():
-			return TopicRouteResult{}, false, ctx.Err()
-		case <-ticker.C:
-		}
-	}
-}
-
-// claimTopicRoute atomically checks the durable scope-isolated (session_id,
-// scope, event_id) cache and claims first-turn topic routing for a (session,
-// scope) BEFORE calling Jev. Returns cacheHit=true with the cached result if
-// this exact scoped event_id was already finalized; inFlight=true if another
-// live worker holds a non-expired claim lease.
-func (e *MemoryEngine) claimTopicRoute(session, scope, eventID, owner string, now time.Time) ([]string, TopicRouteResult, bool, bool, bool, error) {
-	if now.IsZero() {
-		now = e.now()
-	}
-	scope = strings.TrimSpace(scope)
-	rawEventID := strings.TrimSpace(eventID)
-	var injected []string
-	var cached TopicRouteResult
-	cacheHit := false
-	inFlight := false
-	claimed := false
-	cacheKey := hookCacheEventKey(scope, rawEventID)
-	err := e.withImmediateTx(func(conn *sql.Conn) error {
-		ctx := context.Background()
-		if cacheKey != "" {
-			// PR #4 -> #6 compatibility: check scoped key, else lazily migrate
-			// legacy unprefixed row on conn when its stored Scope matches.
-			got, hit, cErr := hookCacheGetOrMigrateLegacy(ctx, conn,
-				session, hookEventKindRouteTopics, cacheKey,
-				hookEventKindRouteTopics, rawEventID, now.UTC().Format(time.RFC3339),
-				decodeTopicRouteCache(scope))
-			if cErr != nil {
-				return cErr
-			}
-			if hit {
-				cached = got
-				cacheHit = true
-				return nil
-			}
-		}
-		var topicsJSON, claimExpiresAt, updatedAt string
-		var status int
-		err := conn.QueryRowContext(ctx,
-			`SELECT COALESCE(topic_routed, 0), COALESCE(injected_topics_json, '[]'),
-				COALESCE(topic_claim_expires_at, ''), COALESCE(updated_at, '')
-			FROM hook_windows WHERE session_id = ? AND scope = ?`,
-			session, scope,
-		).Scan(&status, &topicsJSON, &claimExpiresAt, &updatedAt)
-		exists := true
-		if errors.Is(err, sql.ErrNoRows) {
-			exists = false
-		} else if err != nil {
-			return err
-		}
-		if exists {
-			if status == topicRouteStateDone {
-				return nil
-			}
-			if status == topicRouteStateInFlight {
-				expiresAt := parseClaimTime(claimExpiresAt)
-				if expiresAt.IsZero() {
-					if ts := parseClaimTime(updatedAt); !ts.IsZero() {
-						expiresAt = ts.Add(topicRouteClaimTTL)
-					}
-				}
-				if !expiresAt.IsZero() && now.UTC().Before(expiresAt) {
-					inFlight = true
-					return nil
-				}
-			}
-			_ = json.Unmarshal([]byte(topicsJSON), &injected)
-		}
-		nowStr := now.UTC().Format(time.RFC3339)
-		expiresStr := now.UTC().Add(topicRouteClaimTTL).Format(time.RFC3339Nano)
-		if !exists {
-			_, err = conn.ExecContext(ctx, `INSERT INTO hook_windows
-				(session_id, scope, tool_count, error_count, recent_files_json, recent_errors_json, last_injected_json, topic_routed, injected_topics_json, topic_claim_owner, topic_claim_event_id, topic_claim_expires_at, updated_at)
-				VALUES (?, ?, 0, 0, '[]', '[]', '[]', ?, '[]', ?, ?, ?, ?)`,
-				session, scope, topicRouteStateInFlight, owner, rawEventID, expiresStr, nowStr)
-			if err != nil {
-				return err
-			}
-			claimed = true
-			return nil
-		}
-		_, err = conn.ExecContext(ctx, `UPDATE hook_windows
-			SET topic_routed = ?, topic_claim_owner = ?, topic_claim_event_id = ?, topic_claim_expires_at = ?, updated_at = ?
-			WHERE session_id = ? AND scope = ?`,
-			topicRouteStateInFlight, owner, rawEventID, expiresStr, nowStr, session, scope)
-		if err != nil {
-			return err
-		}
-		claimed = true
-		return nil
-	})
-	return injected, cached, cacheHit, inFlight, claimed, err
-}
-
-func (e *MemoryEngine) finalizeTopicRoute(session, scope, owner string, addedSlugs []string, eventID string, res TopicRouteResult) (TopicRouteResult, error) {
-	if session == "" || e.store == nil {
-		return res, nil
-	}
-	scope = strings.TrimSpace(scope)
-	out := res
-	cacheKey := hookCacheEventKey(scope, eventID)
-	err := e.withImmediateTx(func(conn *sql.Conn) error {
-		ctx := context.Background()
-		var topicsJSON, currentOwner string
-		var status int
-		err := conn.QueryRowContext(ctx,
-			`SELECT COALESCE(topic_routed, 0), COALESCE(injected_topics_json, '[]'), COALESCE(topic_claim_owner, '')
-			 FROM hook_windows WHERE session_id = ? AND scope = ?`,
-			session, scope,
-		).Scan(&status, &topicsJSON, &currentOwner)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-		if errors.Is(err, sql.ErrNoRows) || status != topicRouteStateInFlight || currentOwner != owner {
-			// Ownership was taken over or already finalized by a newer worker.
-			// Never overwrite; if our exact event was finalized, return it.
-			if cacheKey != "" {
-				if rawJSON, _, found, qErr := hookCacheGet(ctx, conn, session, hookEventKindRouteTopics, cacheKey); qErr == nil && found {
-					if cached, ok := decodeTopicRouteCache(scope)(rawJSON); ok {
-						out = cached
-						return nil
-					}
-				}
-			}
-			return errTopicRouteClaimLost
-		}
-		var merged []string
-		_ = json.Unmarshal([]byte(topicsJSON), &merged)
-		for _, slug := range addedSlugs {
-			if slug != "" && !slices.Contains(merged, slug) {
-				merged = append(merged, slug)
-			}
-		}
-		raw, err := json.Marshal(merged)
-		if err != nil {
-			return err
-		}
-		if merged == nil {
-			raw = []byte("[]")
-		}
-		nowStr := e.now().UTC().Format(time.RFC3339)
-		_, err = conn.ExecContext(ctx, `UPDATE hook_windows
-			SET topic_routed = ?, injected_topics_json = ?,
-				topic_claim_owner = '', topic_claim_event_id = '', topic_claim_expires_at = '',
-				updated_at = ?
-			WHERE session_id = ? AND scope = ? AND topic_claim_owner = ?`,
-			topicRouteStateDone, string(raw), nowStr, session, scope, owner)
-		if err != nil {
-			return err
-		}
-		if cacheKey != "" {
-			return hookCachePutJSON(ctx, conn, session, hookEventKindRouteTopics, cacheKey, res, nowStr)
-		}
-		return nil
-	})
-	return out, err
-}
-
-func (e *MemoryEngine) releaseTopicRouteClaim(session, scope, owner string) {
-	if session == "" || owner == "" || e.store == nil {
-		return
-	}
-	scope = strings.TrimSpace(scope)
-	_ = e.withImmediateTx(func(conn *sql.Conn) error {
-		_, err := conn.ExecContext(context.Background(),
-			`UPDATE hook_windows
-			 SET topic_routed = ?, topic_claim_owner = '', topic_claim_event_id = '', topic_claim_expires_at = ''
-			 WHERE session_id = ? AND scope = ? AND topic_routed = ? AND topic_claim_owner = ?`,
-			topicRouteStateUnrouted, session, scope, topicRouteStateInFlight, owner)
-		return err
-	})
-}
-
-func hasNonAlwaysInjected(injected []string, alwaysSet map[string]bool) bool {
-	for _, slug := range injected {
-		if !alwaysSet[slug] {
-			return true
-		}
-	}
-	return false
 }
 
 type topicRouteBatch struct {
@@ -607,21 +248,16 @@ type topicRouteBatch struct {
 	questions map[string]JevQuestion
 }
 
-func (e *MemoryEngine) routeTopicsWithJev(
+func (e *MemoryEngine) scoreTopicCards(
 	ctx context.Context,
 	scope MemoryScope,
 	prompt string,
 	candidates []MemoryTopicCard,
-	threshold float64,
 	timeoutMs int,
-	maxAdd int,
-) (selected []MemoryTopicCard, hits []TopicRouteHit, scores map[string]float64, model string, used bool, degraded string) {
-	if strings.TrimSpace(e.JevEndpoint) == "" {
-		return nil, nil, nil, "", false, "未配置 Jev 端点"
-	}
+) (map[string]float64, string, string) {
 	client := e.jevClient()
-	if client == nil {
-		return nil, nil, nil, "", false, "未配置 Jev 客户端"
+	if strings.TrimSpace(client.Endpoint) == "" {
+		return nil, "", "未配置 Jev 端点"
 	}
 	jevModel := strings.TrimSpace(client.Model)
 	if jevModel == "" {
@@ -632,25 +268,21 @@ func (e *MemoryEngine) routeTopicsWithJev(
 	trimmedPrompt := truncateBytes(prompt, topicRoutePromptBytes)
 	batches, err := packTopicRouteBatches(jevModel, workspace, trimmedPrompt, candidates, topicRouteMaxPayloadBytes)
 	if err != nil {
-		return nil, nil, nil, "", false, err.Error()
+		return nil, "", err.Error()
 	}
 
 	jevCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMs)*time.Millisecond)
 	defer cancel()
 
-	scores = make(map[string]float64, len(candidates))
-	bySlug := make(map[string]MemoryTopicCard, len(candidates))
-	for _, card := range candidates {
-		bySlug[card.Slug] = card
-	}
+	scores := make(map[string]float64, len(candidates))
 	var repliedModel string
 	for _, batch := range batches {
 		reply, callErr := client.Decide(jevCtx, batch.state, batch.questions)
 		if callErr != nil {
-			return nil, nil, nil, "", false, callErr.Error()
+			return nil, "", callErr.Error()
 		}
 		if reply.Answers == nil {
-			return nil, nil, nil, "", false, "Jev 响应缺少 answers 字段"
+			return nil, "", "Jev 响应缺少 answers 字段"
 		}
 		if repliedModel == "" {
 			repliedModel = reply.Model
@@ -658,45 +290,16 @@ func (e *MemoryEngine) routeTopicsWithJev(
 		for _, card := range batch.cards {
 			ans, ok := reply.Answers[card.Slug]
 			if !ok {
-				return nil, nil, nil, "", false, fmt.Sprintf("Jev 响应缺少主题卡 %s 的判别结果", card.Slug)
+				return nil, "", fmt.Sprintf("Jev 响应缺少主题卡 %s 的判别结果", card.Slug)
 			}
 			if !ans.HasNoul() {
-				return nil, nil, nil, "", false, fmt.Sprintf("Jev 对主题卡 %s 返回非 noul 答案（type=%q）", card.Slug, ans.Type)
+				return nil, "", fmt.Sprintf("Jev 对主题卡 %s 返回非 noul 答案（type=%q）", card.Slug, ans.Type)
 			}
 			scores[card.Slug] = ans.Noul
 		}
 	}
 
-	type scoredCard struct {
-		card  MemoryTopicCard
-		score float64
-	}
-	var matched []scoredCard
-	for slug, score := range scores {
-		if score >= threshold {
-			matched = append(matched, scoredCard{card: bySlug[slug], score: score})
-		}
-	}
-	sort.Slice(matched, func(i, j int) bool {
-		if matched[i].score != matched[j].score {
-			return matched[i].score > matched[j].score
-		}
-		return matched[i].card.Slug < matched[j].card.Slug
-	})
-	if len(matched) > maxAdd {
-		matched = matched[:maxAdd]
-	}
-	for _, m := range matched {
-		selected = append(selected, m.card)
-		hits = append(hits, TopicRouteHit{
-			Slug:    m.card.Slug,
-			Title:   m.card.Title,
-			ReadKey: m.card.ReadKey,
-			Score:   m.score,
-			Source:  "jev",
-		})
-	}
-	return selected, hits, scores, repliedModel, true, ""
+	return scores, repliedModel, ""
 }
 
 // packTopicRouteBatches packs full active card bodies into one or more Jev
@@ -716,15 +319,22 @@ func packTopicRouteBatches(model, workspace, prompt string, candidates []MemoryT
 		}
 	}
 	payloadSize := func(b topicRouteBatch) (int, error) {
+		state := make(map[string]string, len(b.state))
+		for k, v := range b.state {
+			state[k] = v
+		}
+		// Reserve the same JSON budget for every prompt so card groupings
+		// cannot move as the prompt changes.
+		state["user_prompt"] = ""
 		raw, err := json.Marshal(map[string]any{
 			"model":     model,
-			"state":     b.state,
+			"state":     state,
 			"questions": b.questions,
 		})
 		if err != nil {
 			return 0, err
 		}
-		return len(raw), nil
+		return len(raw) + 6*topicRoutePromptBytes, nil
 	}
 	makeQuestion := func(key string, card MemoryTopicCard) JevQuestion {
 		return JevNoul(fmt.Sprintf(
@@ -815,7 +425,7 @@ func formatRoutedTopicsContext(cards []MemoryTopicCard, hits []TopicRouteHit, ma
 	if maxBytes <= 0 {
 		maxBytes = topicRouteInjectBytes
 	}
-	const header = "<dura-memory>\n以下是根据本会话首条提问按需补注的相关主题档案（本会话内冻结，后续轮次不再重复注入）：\n"
+	const header = "<dura-memory>\n以下是根据当前提问按需补注的相关主题档案（本会话内冻结，后续轮次不再重复注入）：\n"
 	const footer = "\n需要下钻某主题详档或原始来龙去脉时用 memory_trace 或 memory_recall。\n</dura-memory>"
 	byteBudget := maxBytes - len(footer)
 	runeBudget := 0
@@ -835,11 +445,7 @@ func formatRoutedTopicsContext(cards []MemoryTopicCard, hits []TopicRouteHit, ma
 		}
 		var sec strings.Builder
 		hit := hits[i]
-		if hit.Source == "fallback" {
-			fmt.Fprintf(&sec, "\n### %s（%s · 静态兜底）\n\n%s\n", card.Title, card.ReadKey, body)
-		} else {
-			fmt.Fprintf(&sec, "\n### %s（%s · 首轮路由 %.2f）\n\n%s\n", card.Title, card.ReadKey, hit.Score, body)
-		}
+		fmt.Fprintf(&sec, "\n### %s（%s · 主题路由 %.2f）\n\n%s\n", card.Title, card.ReadKey, hit.Score, body)
 		secText := sec.String()
 		secRunes := utf8.RuneCountInString(secText)
 		if b.Len()+len(secText) > byteBudget {

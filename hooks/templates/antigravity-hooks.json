@@ -10,7 +10,7 @@
     "PreInvocation": [
       {
         "type": "command",
-        "command": "dura hook agy pre-invocation --window 50",
+        "command": "dura hook agy pre-invocation",
         "timeout": 10
       }
     ]

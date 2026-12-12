@@ -161,6 +161,7 @@ type Config struct {
 	APIBaseURL              string                `json:"apiBaseURL,omitempty"`
 	APIKey                  string                `json:"apiKey,omitempty"`
 	JevEndpoint             string                `json:"jevEndpoint,omitempty"`
+	JevModel                string                `json:"jevModel,omitempty"`
 	ConsolidateHours        int                   `json:"consolidateHours,omitempty"`
 	ConsolidateScanSessions bool                  `json:"consolidateScanSessions,omitempty"`
 	OnEvent                 func(EventRecord)     `json:"-"`
@@ -376,6 +377,7 @@ func (e *MemoryEngine) UpdateConfig(cfg Config) {
 	e.cfgMu.Lock()
 	defer e.cfgMu.Unlock()
 	e.cfg = cfg
+	e.JevModel = cfg.JevModel
 	if strings.TrimSpace(cfg.JevEndpoint) != "" {
 		e.JevEndpoint = cfg.JevEndpoint
 	} else if strings.TrimSpace(cfg.APIBaseURL) != "" {

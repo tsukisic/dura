@@ -57,15 +57,13 @@ func (e *MemoryEngine) memoryDispatch(ctx context.Context, path string, body []b
 	case "/memory/add":
 		return dispatchJSON(body, func(in MemoryAddInput) (MemoryAddResult, error) { return e.AddMemory(ctx, in) })
 	case "/memory/context":
-		return dispatchJSON(body, e.ContextForSession)
+		return dispatchJSON(body, func(in ContextInput) (MemoryContextResult, error) { return e.ContextForSessionWithContext(ctx, in) })
 	case "/memory/route-topics":
 		return dispatchJSON(body, func(in TopicRouteInput) (TopicRouteResult, error) { return e.RouteTopics(ctx, in) })
 	case "/memory/topic":
 		return dispatchJSON(body, func(in TopicManageInput) (TopicManageResult, error) { return e.ManageTopic(ctx, in) })
 	case "/memory/recall":
 		return dispatchStrictJSON(body, "召回参数不是有效的 JSON 对象", func(in MemoryRecallInput) (MemoryRecallResult, error) { return e.Recall(ctx, in) })
-	case "/memory/hook-check":
-		return dispatchStrictJSON(body, "滑窗检查参数不是有效的 JSON 对象", func(in HookCheckInput) (HookCheckResult, error) { return e.HookCheck(ctx, in) })
 	case "/memory/trace":
 		return dispatchJSON(body, func(in memoryIDRequest) (MemoryTraceResult, error) { return e.Trace(ctx, in.MemoryID) })
 	case "/memory/read":

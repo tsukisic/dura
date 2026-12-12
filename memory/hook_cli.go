@@ -6,24 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
-	"regexp"
-	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
 )
-
-// The hook command is the only place Dura speaks a harness's own protocol.
-// Each harness sends a different JSON object on stdin and expects a different
-// JSON object on stdout, but all three ask the same two questions: what do I
-// know at session start (Context), and does this long run need a reminder
-// (HookCheck). Keeping the translation here means a new client is a template
-// file and a case in this switch, not a new backend.
-//
-// A hook runs inside another program's turn, so failing loudly would be worse
-// than saying nothing: every error path prints {} and exits 0, with the reason
-// on stderr where the host logs it.
 
 const (
 	hookHostClaude      = "claude"
@@ -31,38 +17,24 @@ const (
 	hookHostAntigravity = "agy"
 	hookHostDura        = "dura"
 
-	// hookTimeout bounds one hook process end to end. A full window with Jev
-	// still fits; a backend that hangs does not get to hold the turn open.
+	// hookTimeout bounds the time a host waits for memory.
 	hookTimeout = 4 * time.Second
 
-	hookStdinBytes     = 1 << 20
-	hookTranscriptTail = 16 << 10
-	hookContextBytes   = 28000
+	hookStdinBytes   = 1 << 20
+	hookContextBytes = 28000
 	// Claude Code caps each hook's additionalContext at 10,000 characters
 	// (Unicode code points), spilling anything larger to a 2,000-char preview
 	// plus file path. Keep a safety margin so admitted topic cards arrive intact.
 	claudeHookMaxRunes = 9500
-	hookSummaryRunes   = 700
-	hookValueRunes     = 120
-	hookMaxWalkNodes   = 400
-	hookMaxFiles       = 12
-	hookMaxPairs       = 24
-	hookTailFiles      = 8
-	hookTailErrors     = 3
-	hookTailRecords    = 40
-	hookErrorRunes     = 300
 )
 
 // hookEvent is the harness event a hook call stands for. The names differ per
-// host; the meaning is the same five points in a turn.
+// host; the meaning is the same across hosts.
 type hookEvent int
 
 const (
 	hookSessionStart hookEvent = iota
 	hookUserPrompt
-	hookPreTool
-	hookPostTool
-	hookPostToolFailure
 	hookPreInvocation
 )
 
@@ -74,43 +46,14 @@ var hookEventNames = map[string]hookEvent{
 	"user-prompt":        hookUserPrompt,
 	"user-prompt-submit": hookUserPrompt,
 	"userpromptsubmit":   hookUserPrompt,
-	"pre-tool":           hookPreTool,
-	"pre-tool-use":       hookPreTool,
-	"pretooluse":         hookPreTool,
-	"post-tool":          hookPostTool,
-	"post-tool-use":      hookPostTool,
-	"posttooluse":        hookPostTool,
-	"post-tool-failure":  hookPostToolFailure,
-	"posttoolusefailure": hookPostToolFailure,
 	"pre-invocation":     hookPreInvocation,
 	"preinvocation":      hookPreInvocation,
-}
-
-// toolEventOutput is the hookSpecificOutput.hookEventName a tool event answers
-// with: it must repeat the host's own capitalization.
-func (e hookEvent) toolEventOutput() string {
-	switch e {
-	case hookPreTool:
-		return "PreToolUse"
-	case hookPostTool:
-		return "PostToolUse"
-	case hookPostToolFailure:
-		return "PostToolUseFailure"
-	}
-	return ""
-}
-
-func (e hookEvent) isToolEvent() bool {
-	return e == hookPreTool || e == hookPostTool || e == hookPostToolFailure
 }
 
 // hookRequest is one parsed command line.
 type hookRequest struct {
 	host        string
 	event       hookEvent
-	window      int
-	nudgeWindow int
-	jev         bool
 	routeTopics bool
 }
 
@@ -118,30 +61,16 @@ type hookRequest struct {
 // a host omits stays empty, and the feature extraction below only reads what
 // it finds.
 type hookPayload struct {
-	SessionID      string          `json:"session_id"`
-	ConversationID string          `json:"conversationId"`
-	TurnID         string          `json:"turn_id"`
-	EventID        string          `json:"event_id"`
-	EntryID        string          `json:"entry_id"`
-	Cwd            string          `json:"cwd"`
-	WorkspacePaths []string        `json:"workspacePaths"`
-	HookEventName  string          `json:"hook_event_name"`
-	ToolName       string          `json:"tool_name"`
-	ToolInput      json.RawMessage `json:"tool_input"`
-	ToolResponse   json.RawMessage `json:"tool_response"`
-	ToolUseID      string          `json:"tool_use_id"`
-	IsError        *bool           `json:"is_error,omitempty"`
-	Error          string          `json:"error"`
-	InvocationNum  int             `json:"invocationNum"`
-	Prompt         string          `json:"prompt"`
-	UserPrompt     string          `json:"user_prompt"`
-	LastUserInput  string          `json:"lastUserInput"`
-	TranscriptPath string          `json:"transcriptPath"`
-	ToolCall       *struct {
-		ID   string          `json:"id"`
-		Name string          `json:"name"`
-		Args json.RawMessage `json:"args"`
-	} `json:"toolCall"`
+	SessionID      string   `json:"session_id"`
+	ConversationID string   `json:"conversationId"`
+	TurnID         string   `json:"turn_id"`
+	EventID        string   `json:"event_id"`
+	EntryID        string   `json:"entry_id"`
+	Cwd            string   `json:"cwd"`
+	WorkspacePaths []string `json:"workspacePaths"`
+	Prompt         string   `json:"prompt"`
+	UserPrompt     string   `json:"user_prompt"`
+	LastUserInput  string   `json:"lastUserInput"`
 }
 
 // RunHookCLI is the exported `dura hook <claude|codex|agy|dura> <event>` entry
@@ -185,17 +114,14 @@ func runHookCommand(ctx context.Context, args []string, stdin io.Reader, stdout,
 }
 
 func hookUsage(w io.Writer) {
-	_, _ = fmt.Fprintln(w, "usage: dura hook <claude|codex|agy|dura> <event> [--window 50] [--nudge-window 25] [--jev] [--route-topics]")
+	_, _ = fmt.Fprintln(w, "usage: dura hook <claude|codex|agy|dura> <event> [--route-topics]")
 	_, _ = fmt.Fprintln(w)
 	_, _ = fmt.Fprintln(w, "Reads one JSON object on stdin and prints one JSON object in the host's own schema.")
 	_, _ = fmt.Fprintln(w, "Anything it cannot do becomes {} with exit status 0, so a hook never blocks the host:")
 	_, _ = fmt.Fprintln(w)
 	_, _ = fmt.Fprintln(w, "  session-start        facet A: thin core + scope card + head (pass --route-topics when paired with user-prompt/pre-invocation)")
-	_, _ = fmt.Fprintln(w, "  user-prompt          first-turn Jev full-card topic routing (Claude Code / Codex / Dura UserPromptSubmit)")
-	_, _ = fmt.Fprintln(w, "  pre-tool             facet B: count the call, recall on a full window or an error")
-	_, _ = fmt.Fprintln(w, "  post-tool            facet B, plus the tool response's exit status and error lines")
-	_, _ = fmt.Fprintln(w, "  post-tool-failure    facet B, Claude Code's failure event")
-	_, _ = fmt.Fprintln(w, "  pre-invocation       first-turn Jev routing + facet B for Antigravity (injectSteps)")
+	_, _ = fmt.Fprintln(w, "  pre-invocation       incremental topic routing for Antigravity")
+	_, _ = fmt.Fprintln(w, "  user-prompt          incremental Jev full-card topic routing (Claude Code / Codex / Dura UserPromptSubmit)")
 }
 
 func parseHookHost(raw string) (string, error) {
@@ -209,23 +135,12 @@ func parseHookHost(raw string) (string, error) {
 }
 
 func parseHookArgs(args []string) (hookRequest, error) {
-	request := hookRequest{window: memoryHookDefaultWindow, nudgeWindow: memoryHookDefaultNudgeWindow}
+	var request hookRequest
 	var positional []string
 	var flagHost string
-	const usageErr = "用法：dura hook <claude|codex|agy|dura> <event> [--window 50] [--nudge-window 25] [--jev] [--route-topics]"
-	parseIntFlag := func(flagName, raw string, minVal int, label string) (int, error) {
-		var n int
-		if _, err := fmt.Sscanf(raw, "%d", &n); err != nil || n < minVal {
-			return 0, fmt.Errorf("%s 需要%s，收到 %q", flagName, label, raw)
-		}
-		return min(n, 1000), nil
-	}
+	const usageErr = "用法：dura hook <claude|codex|agy|dura> <event> [--route-topics]"
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
-		if arg == "--jev" {
-			request.jev = true
-			continue
-		}
 		if arg == "--route-topics" {
 			request.routeTopics = true
 			continue
@@ -248,26 +163,6 @@ func parseHookArgs(args []string) (hookRequest, error) {
 				return request, err
 			}
 			flagHost = v
-		case "--window":
-			v, err := nextVal("--window 需要一个数字")
-			if err != nil {
-				return request, err
-			}
-			n, err := parseIntFlag("--window", v, 1, "正整数")
-			if err != nil {
-				return request, err
-			}
-			request.window = n
-		case "--nudge-window":
-			v, err := nextVal("--nudge-window 需要一个数字")
-			if err != nil {
-				return request, err
-			}
-			n, err := parseIntFlag("--nudge-window", v, 0, "非负整数")
-			if err != nil {
-				return request, err
-			}
-			request.nudgeWindow = n
 		default:
 			if strings.HasPrefix(arg, "-") {
 				return request, fmt.Errorf("未知参数 %q", arg)
@@ -356,7 +251,6 @@ func writeHookJSON(stdout io.Writer, value map[string]any) {
 type hookHostAdapter struct {
 	formatOutput  func(eventName string, texts []string) map[string]any
 	hasUserPrompt bool
-	hasToolEvents bool
 	hasPreInvoke  bool
 }
 
@@ -366,7 +260,6 @@ var (
 			return hookAdditionalContext(eventName, texts[0])
 		},
 		hasUserPrompt: true,
-		hasToolEvents: true,
 	}
 	antigravityHookAdapter = hookHostAdapter{
 		formatOutput: func(_ string, texts []string) map[string]any {
@@ -397,6 +290,9 @@ func hookRouteTopicsCall(ctx context.Context, access *memoryAccess, host, cwd st
 	}, &routed); err != nil {
 		hookFail(stderr, err)
 		return ""
+	}
+	if routed.JevDegraded != "" {
+		hookFail(stderr, fmt.Errorf("主题路由降级：%s", routed.JevDegraded))
 	}
 	if !routed.ShouldInject || strings.TrimSpace(routed.AdditionalContext) == "" {
 		return ""
@@ -439,35 +335,16 @@ func hookDispatch(ctx context.Context, access *memoryAccess, req hookRequest, pa
 		}
 		return adapter.formatOutput("UserPromptSubmit", []string{text})
 
-	case hookPreInvocation, hookPreTool, hookPostTool, hookPostToolFailure:
-		if req.event.isToolEvent() && !adapter.hasToolEvents {
+	case hookPreInvocation:
+		if !adapter.hasPreInvoke {
+			hookFail(stderr, errors.New("只有 agy 支持 pre-invocation 事件"))
 			return nil
 		}
-		if req.event == hookPreInvocation && !adapter.hasPreInvoke {
-			hookFail(stderr, errors.New("claude、codex 与 dura 没有 pre-invocation 事件"))
+		text := hookRouteTopicsCall(ctx, access, req.host, cwd, payload, stderr)
+		if text == "" {
 			return nil
 		}
-		var injected []string
-		if req.event == hookPreInvocation {
-			if text := hookRouteTopicsCall(ctx, access, req.host, cwd, payload, stderr); text != "" {
-				injected = append(injected, text)
-			}
-		}
-		var result HookCheckResult
-		if err := access.call(ctx, "/memory/hook-check", payload.checkInput(req, stderr), &result); err != nil {
-			hookFail(stderr, err)
-			if len(injected) > 0 {
-				return adapter.formatOutput(req.event.toolEventOutput(), injected)
-			}
-			return nil
-		}
-		if result.ShouldInject && strings.TrimSpace(result.AdditionalContext) != "" {
-			injected = append(injected, result.AdditionalContext)
-		}
-		if len(injected) == 0 {
-			return nil
-		}
-		return adapter.formatOutput(req.event.toolEventOutput(), injected)
+		return adapter.formatOutput("", []string{text})
 	}
 	return nil
 }
@@ -794,53 +671,6 @@ func (p hookPayload) userPrompt() string {
 	return ""
 }
 
-// sessionID is the window key: without one a hook cannot count calls, so a
-// host that omits it falls back to its working directory.
-func (p hookPayload) sessionID() string {
-	if sid := p.explicitSessionID(); sid != "" {
-		return sid
-	}
-	if dir := p.workingDir(); dir != "" {
-		return "cwd:" + dir
-	}
-	return ""
-}
-
-func (p hookPayload) toolName() string {
-	if name := oneLineText(p.ToolName); name != "" {
-		return name
-	}
-	if p.ToolCall != nil {
-		return oneLineText(p.ToolCall.Name)
-	}
-	return ""
-}
-
-// toolInput is the arguments object, whichever spelling the host uses.
-func (p hookPayload) toolInput() json.RawMessage {
-	if len(p.ToolInput) > 0 && string(p.ToolInput) != "null" {
-		return p.ToolInput
-	}
-	if p.ToolCall != nil && len(p.ToolCall.Args) > 0 && string(p.ToolCall.Args) != "null" {
-		return p.ToolCall.Args
-	}
-	return nil
-}
-
-func (p hookPayload) toolEventID() string {
-	for _, value := range []string{p.ToolUseID, p.EventID} {
-		if value = strings.TrimSpace(value); value != "" {
-			return value
-		}
-	}
-	if p.ToolCall != nil {
-		if value := strings.TrimSpace(p.ToolCall.ID); value != "" {
-			return value
-		}
-	}
-	return ""
-}
-
 func (p hookPayload) promptEventID() string {
 	for _, value := range []string{p.EventID, p.EntryID} {
 		if value = strings.TrimSpace(value); value != "" {
@@ -848,618 +678,4 @@ func (p hookPayload) promptEventID() string {
 		}
 	}
 	return ""
-}
-
-// checkInput builds the backend request from the payload. A tool event asks
-// about one tool call; a pre-invocation asks about the run so far, which it can
-// only see through the transcript tail.
-func (p hookPayload) checkInput(req hookRequest, stderr io.Writer) HookCheckInput {
-	nudgeWindow := req.nudgeWindow
-	stage := hookEventKindPostTool
-	switch req.event {
-	case hookPreTool:
-		stage = hookEventKindPreTool
-	case hookPostTool:
-		stage = hookEventKindPostTool
-	case hookPostToolFailure:
-		stage = hookEventKindPostToolFailure
-	case hookPreInvocation:
-		stage = hookEventKindPreInvocation
-	}
-	in := HookCheckInput{
-		SessionID:   p.sessionID(),
-		EventID:     p.toolEventID(),
-		EventStage:  stage,
-		Cwd:         p.workingDir(),
-		ToolName:    p.toolName(),
-		WindowSize:  req.window,
-		NudgeWindow: &nudgeWindow,
-		UseJev:      req.jev,
-	}
-	feature := hookJSONFeature(p.toolInput())
-	in.Files = feature.files
-	in.ToolArgsSummary = feature.summary
-	if req.event == hookPostTool || req.event == hookPostToolFailure {
-		in.ErrorText = p.errorText()
-	}
-	if req.event == hookPreInvocation {
-		tail := readTranscriptTail(p.TranscriptPath, stderr)
-		in.Files = append(in.Files, tail.files...)
-		if tail.summary != "" {
-			if in.ToolArgsSummary != "" {
-				in.ToolArgsSummary += " "
-			}
-			in.ToolArgsSummary += tail.summary
-		}
-		if in.ErrorText == "" {
-			in.ErrorText = tail.errorText
-		}
-		if input := oneLineText(p.LastUserInput); input != "" && in.ToolArgsSummary == "" {
-			in.ToolArgsSummary = truncateBytes(input, hookErrorRunes)
-		}
-	}
-	if in.ToolArgsSummary == "" && in.ToolName != "" {
-		in.ToolArgsSummary = in.ToolName
-	}
-	return in
-}
-
-// errorText reports a failed tool call: an explicit is_error=false short-circuits
-// as success (never running heuristic text scans over normal source/output),
-// otherwise an explicit error field wins, then the response's structured status
-// or fallback error wording.
-func (p hookPayload) errorText() string {
-	if p.IsError != nil && !*p.IsError {
-		return ""
-	}
-	if text := strings.TrimSpace(p.Error); text != "" {
-		return truncateBytes(oneLineText(text), hookErrorRunes)
-	}
-	if len(p.ToolResponse) > 0 && string(p.ToolResponse) != "null" {
-		if msg := hookResponseError(p.ToolResponse); msg != "" {
-			return msg
-		}
-		if p.IsError != nil && *p.IsError {
-			if snippet := hookFirstResponseLine(p.ToolResponse); snippet != "" {
-				return snippet
-			}
-			return "工具执行失败"
-		}
-		return ""
-	}
-	if p.IsError != nil && *p.IsError {
-		return "工具执行失败"
-	}
-	return ""
-}
-
-// walkJSON traverses a decoded JSON tree in deterministic sorted-key order,
-// bounded by maxDepth and maxNodes (<=0 means unlimited). visit receives the
-// enclosing object key and each leaf value; returning false stops the walk.
-func walkJSON(root any, maxDepth, maxNodes int, visit func(key string, val any) bool) {
-	nodes := 0
-	stopped := false
-	var walk func(v any, key string, depth int)
-	walk = func(v any, key string, depth int) {
-		if stopped || depth > maxDepth || (maxNodes > 0 && nodes > maxNodes) {
-			return
-		}
-		nodes++
-		switch item := v.(type) {
-		case map[string]any:
-			for _, name := range sortedKeys(item) {
-				walk(item[name], name, depth+1)
-				if stopped {
-					return
-				}
-			}
-		case []any:
-			for _, child := range item {
-				walk(child, key, depth+1)
-				if stopped {
-					return
-				}
-			}
-		default:
-			if !visit(key, v) {
-				stopped = true
-			}
-		}
-	}
-	walk(root, "", 0)
-}
-
-func hookFirstResponseLine(raw json.RawMessage) string {
-	if len(raw) > 64<<10 {
-		raw = raw[:64<<10]
-	}
-	var value any
-	if err := json.Unmarshal(raw, &value); err != nil {
-		return truncateBytes(oneLineText(string(raw)), hookErrorRunes)
-	}
-	var first string
-	walkJSON(value, 6, 0, func(_ string, v any) bool {
-		if s, ok := v.(string); ok {
-			if line := oneLineText(s); line != "" {
-				first = truncateBytes(line, hookErrorRunes)
-				return false
-			}
-		}
-		return true
-	})
-	return first
-}
-
-// hookResponseError reads a tool response for the two signals that mean the
-// call failed: a non-zero exit status / failure flag, or fallback error wording
-// when the host gave no structured success indicator (is_error=false / exit_code=0).
-func hookResponseError(raw json.RawMessage) string {
-	if len(raw) > 64<<10 {
-		raw = raw[:64<<10]
-	}
-	var value any
-	if err := json.Unmarshal(raw, &value); err != nil {
-		return hookErrorLine(string(raw))
-	}
-	var exitCode int
-	var hasExit, hasExplicitSuccess bool
-	var texts []string
-	walkJSON(value, 6, 0, func(key string, v any) bool {
-		lower := strings.ToLower(key)
-		switch item := v.(type) {
-		case string:
-			if len(texts) < 40 {
-				texts = append(texts, item)
-			}
-		case float64:
-			if hookExitKeys[lower] {
-				if item != 0 && !hasExit {
-					exitCode, hasExit = int(item), true
-				} else if item == 0 && hookStrictExitKeys[lower] {
-					hasExplicitSuccess = true
-				}
-			}
-		case bool:
-			if hookFailureFlags[lower] {
-				if item {
-					hasExit, exitCode = true, 1
-				} else {
-					hasExplicitSuccess = true
-				}
-			}
-		}
-		return true
-	})
-	if !hasExit && hasExplicitSuccess {
-		return ""
-	}
-	for _, text := range texts {
-		if line := hookErrorLine(text); line != "" {
-			if hasExit {
-				return fmt.Sprintf("工具以退出码 %d 结束：%s", exitCode, line)
-			}
-			return line
-		}
-	}
-	if hasExit {
-		for _, text := range texts {
-			if line := truncateBytes(oneLineText(text), hookErrorRunes); line != "" {
-				return fmt.Sprintf("工具以退出码 %d 结束：%s", exitCode, line)
-			}
-		}
-		return fmt.Sprintf("工具以退出码 %d 结束", exitCode)
-	}
-	return ""
-}
-
-// hookExitKeys and hookFailureFlags are how a tool response reports a failure
-// without saying so in words: an exit status field, or a failure flag.
-var (
-	hookExitKeys       = map[string]bool{"exit_code": true, "exitcode": true, "exit_status": true, "exitstatus": true, "code": true, "status": true}
-	hookStrictExitKeys = map[string]bool{"exit_code": true, "exitcode": true, "exit_status": true, "exitstatus": true}
-	hookFailureFlags   = map[string]bool{"error": true, "is_error": true, "failed": true, "failure": true}
-)
-
-// hookErrorPattern is the wording that marks a tool's output as a failure. A
-// hook has no exit status of its own to trust for a tool it did not run, so it
-// reads the tool's own words. The words are deliberately broad: a miss costs
-// one local database query and injects nothing, while a false negative means
-// the hook stays silent exactly when a failure is happening.
-var hookErrorPattern = regexp.MustCompile(`(?i)(panic|fatal|error|failed|failure|fail:|cannot |can't |unable to|no such file|permission denied|command not found|not found|undefined:|unresolved|traceback|exception|deadlock|timed out|timeout|exit status [1-9]|exit code [1-9])`)
-
-// hookErrorLine returns the first line of text that reads like a failure.
-func hookErrorLine(text string) string {
-	for _, line := range strings.Split(text, "\n") {
-		line = oneLineText(line)
-		if line == "" || !hookErrorPattern.MatchString(line) {
-			continue
-		}
-		return truncateBytes(line, hookErrorRunes)
-	}
-	return ""
-}
-
-// hookToolFeature is what one tool call contributes to the window: the paths it
-// touched and a one-line summary of what it did.
-type hookToolFeature struct {
-	files   []string
-	summary string
-}
-
-// hookSkipKeys hold whole files or patches: they say nothing about which file
-// a call touched beyond the path key beside them, and they would crowd out the
-// command.
-var hookSkipKeys = map[string]bool{
-	"old_string": true, "new_string": true, "content": true, "contents": true,
-	"file_text": true, "patch": true, "new_source": true, "diff": true,
-	"stdout": true, "stderr": true, "output": true,
-}
-
-// hookJSONFeature walks a tool's arguments without assuming a schema: every
-// string is a candidate path, and the shallow pairs become the summary.
-func hookJSONFeature(raw json.RawMessage) hookToolFeature {
-	var feature hookToolFeature
-	text := strings.TrimSpace(string(raw))
-	if text == "" || text == "null" {
-		return feature
-	}
-	var value any
-	if err := json.Unmarshal(raw, &value); err != nil {
-		feature.summary = truncateBytes(oneLineText(text), hookSummaryRunes)
-		return feature
-	}
-	var pairs []string
-	seen := map[string]bool{}
-	walkJSON(value, 8, hookMaxWalkNodes, func(key string, v any) bool {
-		item, ok := v.(string)
-		if !ok {
-			return true
-		}
-		// A patch names its files inside the patch text ("*** Update File:
-		// <path>"), and its body is skipped as a summary: read the paths out
-		// of it before the string is dropped, or a Codex edit records none.
-		for _, path := range hookPatchPaths(item) {
-			if len(feature.files) < hookMaxFiles && !slices.Contains(feature.files, path) {
-				feature.files = append(feature.files, path)
-			}
-		}
-		if len(feature.files) < hookMaxFiles && hookLooksLikePath(item) && !slices.Contains(feature.files, item) {
-			feature.files = append(feature.files, item)
-		}
-		lower := strings.ToLower(key)
-		// A patch body arrives under "command", so the skip list cannot be
-		// keyed on the name alone: the marker is what identifies it.
-		if hookSkipKeys[lower] || strings.HasSuffix(lower, "_content") ||
-			strings.Contains(item, "*** Begin Patch") || len(pairs) >= hookMaxPairs {
-			return true
-		}
-		if val := truncateBytes(oneLineText(item), hookValueRunes); val != "" {
-			pair := key + ": " + val
-			if !seen[pair] {
-				seen[pair] = true
-				pairs = append(pairs, pair)
-			}
-		}
-		return true
-	})
-	feature.summary = truncateBytes(strings.Join(pairs, " · "), hookSummaryRunes)
-	return feature
-}
-
-// hookPatchLine matches the file headers of an apply_patch body.
-var hookPatchLine = regexp.MustCompile(`(?m)^\*\*\* (?:Update|Add|Delete) File: (.+)$`)
-
-// hookPatchPaths reads the files an apply_patch body touches.
-func hookPatchPaths(text string) []string {
-	if !strings.Contains(text, "*** ") {
-		return nil
-	}
-	var out []string
-	for _, match := range hookPatchLine.FindAllStringSubmatch(text, hookMaxFiles) {
-		if path := oneLineText(match[1]); path != "" {
-			out = append(out, path)
-		}
-	}
-	return out
-}
-
-// hookLooksLikePath reports whether a string names a file rather than prose. A
-// tool often reports a bare name ("store.go") while a session records the full
-// path, and recall compares them by suffix, so both spellings have to get
-// through. The letter in the stem is what keeps a version number out.
-func hookLooksLikePath(value string) bool {
-	if value == "" || len(value) > 240 || strings.ContainsAny(value, "\n\t,;") || strings.Contains(value, " ") {
-		return false
-	}
-	slash := strings.LastIndex(value, "/")
-	base := value[slash+1:]
-	dot := strings.LastIndex(base, ".")
-	if dot <= 0 || len(base)-dot-1 > 6 || dot == len(base)-1 {
-		return false
-	}
-	// The extension is letters only, which is what tells "store.go" from a
-	// version like "v0.10.0" and from a number.
-	for _, r := range base[dot+1:] {
-		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') {
-			return false
-		}
-	}
-	// The stem has to name something: "store" yes, "1.2" no.
-	for _, r := range base[:dot] {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '_' || r == '-' {
-			return true
-		}
-	}
-	return false
-}
-
-// hookTailFeature is what the last few turns of a transcript say.
-type hookTailFeature struct {
-	files     []string
-	summary   string
-	errorText string
-}
-
-var (
-	hookTailStepPattern    = regexp.MustCompile(`CORTEX_STEP_TYPE_([A-Z_]{3,60})`)
-	hookCmdNonZeroExitRe   = regexp.MustCompile(`Command exited with code ([1-9]\d*)`)
-	hookIgnoredRecordTypes = map[string]bool{
-		"USER_INPUT":     true,
-		"SYSTEM_MESSAGE": true,
-		"CHECKPOINT":     true,
-		"SUMMARY":        true,
-	}
-	hookExplicitErrorKeys = []string{"error", "stderr", "error_message", "exception"}
-	hookToolOutputKeys    = []string{"output", "content", "result", "text"}
-)
-
-// readTranscriptTail reads only the last 16 KiB of a transcript. Antigravity
-// hands the hook a path rather than the recent steps, and a month-long
-// transcript must never be read whole inside a hook.
-//
-// Each record is JSON, so the tail is decoded line by line and only tool
-// outputs / error fields are searched for errors: scanning user prompts,
-// injected system messages or assistant prose would turn instructions like
-// <t3_code_instructions> into false failure counts.
-func readTranscriptTail(path string, stderr io.Writer) hookTailFeature {
-	var feature hookTailFeature
-	path = strings.TrimSpace(path)
-	if path == "" {
-		return feature
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return feature
-	}
-	defer func() { _ = file.Close() }()
-	info, err := file.Stat()
-	if err != nil || info.Size() <= 0 {
-		return feature
-	}
-	offset := max(int64(0), info.Size()-hookTranscriptTail)
-	buffer := make([]byte, info.Size()-offset)
-	if _, err := file.ReadAt(buffer, offset); err != nil && !errors.Is(err, io.EOF) {
-		hookFail(stderr, err)
-		return feature
-	}
-	text := string(buffer)
-	if offset > 0 {
-		// The first line of a tail read usually starts mid-record.
-		if index := strings.IndexByte(text, '\n'); index >= 0 {
-			text = text[index+1:]
-		}
-	}
-	lines := strings.Split(text, "\n")
-	if len(lines) > hookTailRecords {
-		lines = lines[len(lines)-hookTailRecords:]
-	}
-	var steps, errSnippets []string
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		recFiles, recErrors, skipped := hookExtractTranscriptRecord(line)
-		if skipped {
-			continue
-		}
-		if match := hookTailStepPattern.FindStringSubmatch(line); len(match) == 2 {
-			if step := strings.ToLower(strings.Trim(match[1], "_")); step != "" && !slices.Contains(steps, step) {
-				steps = append(steps, step)
-			}
-		}
-		for _, f := range recFiles {
-			if len(feature.files) < hookTailFiles && !slices.Contains(feature.files, f) {
-				feature.files = append(feature.files, f)
-			}
-		}
-		for _, e := range recErrors {
-			if len(errSnippets) < hookTailErrors {
-				if snippet := truncateBytes(oneLineText(e), 160); snippet != "" && !slices.Contains(errSnippets, snippet) {
-					errSnippets = append(errSnippets, snippet)
-				}
-			}
-		}
-	}
-	var parts []string
-	if len(steps) > 0 {
-		parts = append(parts, "近期工具: "+strings.Join(steps, ", "))
-	}
-	if len(errSnippets) > 0 {
-		feature.errorText = truncateBytes(errSnippets[0], hookErrorRunes)
-		parts = append(parts, "近期报错: "+strings.Join(errSnippets, " | "))
-	}
-	feature.summary = truncateBytes(strings.Join(parts, " · "), hookSummaryRunes)
-	return feature
-}
-
-// hookExtractTranscriptRecord extracts touched file paths and genuine tool
-// error snippets from one transcript line while ignoring user prompts,
-// injected system messages, assistant prose and successful file/command reads.
-func hookExtractTranscriptRecord(line string) (files []string, errSnippets []string, skipped bool) {
-	var raw any
-	if err := json.Unmarshal([]byte(line), &raw); err != nil {
-		if hookHasSystemWrapper(line) {
-			return nil, nil, true
-		}
-		if hookLooksLikePath(line) {
-			files = append(files, line)
-		}
-		if errLine := hookErrorLine(line); errLine != "" {
-			errSnippets = append(errSnippets, errLine)
-		}
-		return files, errSnippets, false
-	}
-	obj, ok := raw.(map[string]any)
-	if !ok {
-		return nil, nil, false
-	}
-	recType := strings.ToUpper(strings.TrimSpace(hookStringField(obj, "type")))
-	role := strings.ToLower(strings.TrimSpace(hookStringField(obj, "role")))
-	if hookIgnoredRecordTypes[recType] || role == "user" || role == "system" {
-		return nil, nil, true
-	}
-	if recType == "PLANNER_RESPONSE" || role == "assistant" {
-		// Assistant turns carry reasoning/prose that frequently mentions words
-		// like "error" or "timeout". Only collect file paths from tool calls.
-		for _, key := range []string{"tool_calls", "toolCalls"} {
-			if calls, exists := obj[key]; exists {
-				files = hookCollectPaths(calls, files, hookTailFiles)
-			}
-		}
-		return files, nil, false
-	}
-
-	// Collect short path-like strings from metadata and tool arguments, skipping
-	// long content bodies.
-	for _, key := range sortedKeys(obj) {
-		lower := strings.ToLower(key)
-		if lower == "content" || lower == "output" || lower == "stdout" || lower == "stderr" {
-			continue
-		}
-		files = hookCollectPaths(obj[key], files, hookTailFiles)
-	}
-
-	failed := hookRecordHasFailureFlag(obj)
-	for _, key := range hookExplicitErrorKeys {
-		val := strings.TrimSpace(hookStringField(obj, key))
-		if val == "" || hookHasSystemWrapper(val) {
-			continue
-		}
-		if line := hookErrorLine(val); line != "" {
-			errSnippets = append(errSnippets, line)
-		} else {
-			errSnippets = append(errSnippets, truncateBytes(oneLineText(val), 160))
-		}
-	}
-	for _, key := range hookToolOutputKeys {
-		val := strings.TrimSpace(hookStringField(obj, key))
-		if val == "" {
-			continue
-		}
-		if snippet := hookToolOutputError(val, failed); snippet != "" {
-			errSnippets = append(errSnippets, snippet)
-		}
-	}
-	return files, errSnippets, false
-}
-
-func hookStringField(obj map[string]any, key string) string {
-	val, ok := obj[key]
-	if !ok {
-		return ""
-	}
-	s, _ := val.(string)
-	return s
-}
-
-func hookHasSystemWrapper(text string) bool {
-	return strings.Contains(text, "<USER_REQUEST>") ||
-		strings.Contains(text, "<t3_code_instructions>") ||
-		strings.Contains(text, "<SYSTEM_MESSAGE>") ||
-		strings.Contains(text, "<dura-memory>") ||
-		strings.Contains(text, "<control-memory>")
-}
-
-func hookRecordHasFailureFlag(obj map[string]any) bool {
-	status := strings.ToUpper(strings.TrimSpace(hookStringField(obj, "status")))
-	if status == "ERROR" || status == "FAILED" || status == "FAILURE" {
-		return true
-	}
-	for key, val := range obj {
-		lower := strings.ToLower(key)
-		switch item := val.(type) {
-		case bool:
-			if item && hookFailureFlags[lower] {
-				return true
-			}
-		case float64:
-			if hookExitKeys[lower] && item != 0 {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// hookToolOutputError inspects a tool output body and returns a concise error
-// line only when the output represents a real tool failure.
-func hookToolOutputError(text string, recordFailed bool) string {
-	if hookHasSystemWrapper(text) {
-		return ""
-	}
-	if !recordFailed {
-		// File reads and background launch notices contain arbitrary source code
-		// or task descriptions and are not tool errors.
-		if strings.Contains(text, "Showing lines ") || strings.Contains(text, "Tool is running as a background task") {
-			return ""
-		}
-		// A shell command that exited 0 succeeded even if its grep/diff output
-		// contains words like "error" or "failed".
-		if strings.Contains(text, "Command exited with code 0.") {
-			return ""
-		}
-	}
-	if match := hookCmdNonZeroExitRe.FindStringSubmatch(text); len(match) == 2 {
-		body := text
-		if idx := strings.Index(text, "Command output:"); idx >= 0 {
-			body = strings.TrimSpace(text[idx+len("Command output:"):])
-		}
-		if line := hookErrorLine(body); line != "" {
-			return line
-		}
-		if first := oneLineText(body); first != "" {
-			return truncateBytes("Command exited with code "+match[1]+": "+first, 160)
-		}
-		return "Command exited with code " + match[1]
-	}
-	if line := hookErrorLine(text); line != "" {
-		return line
-	}
-	if recordFailed {
-		return truncateBytes(oneLineText(text), 160)
-	}
-	return ""
-}
-
-func hookCollectPaths(v any, out []string, limit int) []string {
-	walkJSON(v, 6, hookMaxWalkNodes, func(_ string, cur any) bool {
-		if len(out) >= limit {
-			return false
-		}
-		if item, ok := cur.(string); ok && len(item) <= 240 && hookLooksLikePath(item) && !slices.Contains(out, item) {
-			out = append(out, item)
-		}
-		return len(out) < limit
-	})
-	return out
-}
-
-func sortedKeys(value map[string]any) []string {
-	keys := make([]string, 0, len(value))
-	for key := range value {
-		keys = append(keys, key)
-	}
-	slices.Sort(keys)
-	return keys
 }

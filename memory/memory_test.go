@@ -513,7 +513,7 @@ func TestRecallDegradesWhenJevIsSlowOrBroken(t *testing.T) {
 	engine, store, _ := testEngine(t)
 	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(200 * time.Millisecond)
-		_, _ = w.Write([]byte(`{"model":"typesafe/jev-latest","answers":{}}`))
+		_, _ = w.Write([]byte(`{"model":"~typesafe/jev-latest","answers":{}}`))
 	}))
 	defer slow.Close()
 	engine.JevEndpoint = slow.URL
@@ -561,7 +561,7 @@ func TestRecallUsesJevToRankCandidates(t *testing.T) {
 			answers[id] = map[string]any{"type": "choice", "choice": choice,
 				"probabilities": map[string]float64{"relevant": 0.1, "unrelated": 0.9}}
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"model": "typesafe/jev-latest", "answers": answers})
+		_ = json.NewEncoder(w).Encode(map[string]any{"model": "~typesafe/jev-latest", "answers": answers})
 	}))
 	defer server.Close()
 	engine.JevEndpoint = server.URL
@@ -636,112 +636,6 @@ func TestContextReturnsProfileHeadAndIndex(t *testing.T) {
 	result, err = engine.Context("", scope)
 	if err != nil || !strings.Contains(result.Index, "手写一行") {
 		t.Fatalf("index file: %+v %v", result, err)
-	}
-}
-
-func TestHookCheckTriggersAtWindowAndCoolsDownOnErrors(t *testing.T) {
-	engine, store, _ := testEngine(t)
-	scope := "project:github.com/tsukisic/agents"
-	seedMemory(t, store, "m_window", []seedRevision{
-		{id: "w1", scope: scope, title: "构建失败", status: "superseded",
-			content: "先跑 go build 再看日志", from: "2026-11-27T01:00:00Z"},
-		{id: "w2", parent: "w1", scope: scope, title: "构建失败", status: "active",
-			content: "先清了 build cache 再跑 go build ./...", from: "2026-11-27T02:00:00Z"},
-	}, []MemoryAnchor{{ID: "a_build", RevisionID: "w1", Scope: scope, Type: "error_symptom",
-		Signature: "store.go nil map panic after go build", Files: []string{"store.go"}, Weight: 1.3}})
-
-	base := HookCheckInput{SessionID: "session-window", Scope: scope, ToolName: "Bash",
-		ToolArgsSummary: "go build ./...", Files: []string{"store.go"}, WindowSize: 50}
-	for i := 1; i < 50; i++ {
-		result, err := engine.HookCheck(context.Background(), base)
-		if err != nil {
-			t.Fatalf("call %d: %v", i, err)
-		}
-		if i == memoryHookDefaultNudgeWindow {
-			if result.ToolCount != i || !result.Triggered || result.Reason != "nudge" || !result.ShouldInject || len(result.Hits) != 0 || !strings.Contains(result.AdditionalContext, "memory_recall") {
-				t.Fatalf("call %d expected lightweight nudge: %+v", i, result)
-			}
-			continue
-		}
-		if result.ToolCount != i || result.Triggered || result.ShouldInject || result.AdditionalContext != "" {
-			t.Fatalf("call %d injected early: %+v", i, result)
-		}
-	}
-	// The fast path really is the fast path: no model endpoint is configured,
-	// so a recall attempt here would have to fail loudly instead of silently
-	// costing a classifier call.
-	result, err := engine.HookCheck(context.Background(), base)
-	if err != nil {
-		t.Fatalf("call 50: %v", err)
-	}
-	if !result.Triggered || result.Reason != "window" || !result.ShouldInject {
-		t.Fatalf("call 50 did not trigger: %+v", result)
-	}
-	if len(result.Hits) != 1 || result.Hits[0].HeadRevisionID != "w2" {
-		t.Fatalf("call 50 hits: %+v", result.Hits)
-	}
-	if !strings.Contains(result.AdditionalContext, "清了 build cache") ||
-		!strings.Contains(result.AdditionalContext, "<dura-memory>") ||
-		!strings.Contains(result.AdditionalContext, "</dura-memory>") {
-		t.Fatalf("injected context: %q", result.AdditionalContext)
-	}
-
-	// An error triggers immediately, but the same memory is not injected twice.
-	withError := base
-	withError.ErrorText = "panic: assignment to entry in nil map (store.go)"
-	result, err = engine.HookCheck(context.Background(), withError)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !result.Triggered || !strings.HasPrefix(result.Reason, "error") || result.ShouldInject {
-		t.Fatalf("error re-injected a cooled memory: %+v", result)
-	}
-	if !strings.Contains(result.Reason, "cooled") {
-		t.Fatalf("cooldown not reported: %q", result.Reason)
-	}
-	if result.ErrorCount != 1 {
-		t.Fatalf("error count: %+v", result)
-	}
-	// A different failure still gets through.
-	seedMemory(t, store, "m_other", []seedRevision{
-		{id: "x1", scope: scope, title: "迁移", status: "active",
-			content: "migration 需要先锁表", from: "2026-11-27T03:00:00Z"},
-	}, []MemoryAnchor{{ID: "a_migrate", RevisionID: "x1", Scope: scope, Type: "failed_hypothesis",
-		Signature: "migration deadlock without table lock", Files: []string{"migrate.go"}, Weight: 1.4}})
-	other := base
-	other.ErrorText = "migration deadlock: table lock missing"
-	other.Files = []string{"migrate.go"}
-	result, err = engine.HookCheck(context.Background(), other)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !result.ShouldInject || len(result.Hits) != 1 || result.Hits[0].MemoryID != "m_other" {
-		t.Fatalf("new failure not injected: %+v", result)
-	}
-
-	// The window state persists across calls.
-	var toolCount, errorCount int
-	var filesJSON string
-	if err := store.db.QueryRow(`SELECT tool_count, error_count, recent_files_json FROM hook_windows WHERE session_id = ?`,
-		"session-window").Scan(&toolCount, &errorCount, &filesJSON); err != nil {
-		t.Fatal(err)
-	}
-	if toolCount != 52 || errorCount != 2 {
-		t.Fatalf("persisted window %d/%d", toolCount, errorCount)
-	}
-	var files []string
-	if err := json.Unmarshal([]byte(filesJSON), &files); err != nil {
-		t.Fatal(err)
-	}
-	if len(files) == 0 || files[len(files)-1] != "migrate.go" {
-		t.Fatalf("recent files: %v", files)
-	}
-}
-
-func TestHookCheckRequiresSession(t *testing.T) {
-	engine, _, _ := testEngine(t)
-	if _, err := engine.HookCheck(context.Background(), HookCheckInput{}); err == nil {
-		t.Fatal("accepted a hook check without a session")
 	}
 }
 
@@ -964,16 +858,6 @@ func TestMemoryCLIAddContextRecallTraceAndRead(t *testing.T) {
 	}
 	if len(recallResult.Hits) != 1 || recallResult.Hits[0].HeadRevisionID != "cli2" {
 		t.Fatalf("recall hits: %+v", recallResult.Hits)
-	}
-
-	hookReply := run("hook-check", "--session", "s-cli", "--cwd", repo, "--tool", "Bash",
-		"--args", "go test ./...", "--window", "50")
-	var hook HookCheckResult
-	if err := json.Unmarshal([]byte(hookReply), &hook); err != nil {
-		t.Fatalf("hook-check: %q %v", hookReply, err)
-	}
-	if hook.ToolCount != 1 || hook.ShouldInject || hook.Triggered {
-		t.Fatalf("hook-check fast path: %+v", hook)
 	}
 
 	traceReply := run("trace", "--id", "m_cli")

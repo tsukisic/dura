@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,7 +17,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/durable"
@@ -219,45 +220,7 @@ func newMemoryE2EEnv(t *testing.T, binPath, dataEnvKey, memEnvKey, dbFilename st
 	}
 }
 
-func (e memoryE2EEnv) queryHookWindow(t *testing.T, sessionID string) (toolCount, errorCount int) {
-	t.Helper()
-	db, err := sql.Open("sqlite", filepath.Join(e.dataDir, e.dbFilename))
-	if err != nil {
-		t.Fatalf("open %s: %v", e.dbFilename, err)
-	}
-	defer db.Close()
-	if err := db.QueryRow(`SELECT COALESCE(tool_count,0), COALESCE(error_count,0) FROM hook_windows WHERE session_id = ?`, sessionID).Scan(&toolCount, &errorCount); err != nil {
-		t.Fatalf("query hook_windows for %q: %v", sessionID, err)
-	}
-	return toolCount, errorCount
-}
-
-func (e memoryE2EEnv) queryHookEventReason(t *testing.T, sessionID, eventID string) string {
-	t.Helper()
-	db, err := sql.Open("sqlite", filepath.Join(e.dataDir, e.dbFilename))
-	if err != nil {
-		t.Fatalf("open %s: %v", e.dbFilename, err)
-	}
-	defer db.Close()
-	var raw string
-	cacheKey := e.scope + "\x00" + eventID
-	if err := db.QueryRow(`SELECT response_json FROM hook_event_cache WHERE session_id = ? AND event_kind = 'post-tool' AND event_id = ?`, sessionID, cacheKey).Scan(&raw); err != nil {
-		t.Fatalf("query hook_event_cache(%q, %q): %v", sessionID, eventID, err)
-	}
-	var entry struct {
-		Result struct {
-			Reason       string `json:"reason"`
-			ToolCount    int    `json:"toolCount"`
-			ShouldInject bool   `json:"shouldInject"`
-		} `json:"result"`
-	}
-	if err := json.Unmarshal([]byte(raw), &entry); err != nil {
-		t.Fatalf("decode hook_event_cache: %v (%s)", err, raw)
-	}
-	return entry.Result.Reason
-}
-
-func runSixMemoryHookScenarios(t *testing.T, binPath, dataEnvKey, memEnvKey, dbFilename string) {
+func runMemoryHookScenarios(t *testing.T, binPath, dataEnvKey, memEnvKey, dbFilename string) {
 	ctx := context.Background()
 
 	// Scenario 1: SessionStart injects thin core, and Turn 2 model request STILL includes thin core.
@@ -313,6 +276,20 @@ func runSixMemoryHookScenarios(t *testing.T, binPath, dataEnvKey, memEnvKey, dbF
 	// BeforePrompt when tool loop returns to phasePrepare.
 	t.Run("2_BeforePrompt_crash_replay_and_no_tool_loop_retrigger", func(t *testing.T) {
 		env := newMemoryE2EEnv(t, binPath, dataEnvKey, memEnvKey, dbFilename)
+		var jevCalls atomic.Int32
+		jev := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			jevCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"model":"jev-test","answers":{"dura-runtime":{"type":"noul","noul":0.95},"dura-journal":{"type":"noul","noul":0.05}}}`))
+		}))
+		t.Cleanup(jev.Close)
+		cfgData, err := json.Marshal(map[string]string{"jevEndpoint": jev.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(env.dataDir, "config.json"), cfgData, 0o600); err != nil {
+			t.Fatal(err)
+		}
 		baseAdapter, err := hooks.NewCommandAdapter(hooks.ControlConfig(env.binPath, env.envMap), hooks.WithCWD(env.workDir))
 		if err != nil {
 			t.Fatal(err)
@@ -398,6 +375,9 @@ func runSixMemoryHookScenarios(t *testing.T, binPath, dataEnvKey, memEnvKey, dbF
 
 		mu.Lock()
 		defer mu.Unlock()
+		if calls := jevCalls.Load(); calls != 1 {
+			t.Fatalf("Jev called %d times for one replayed prompt", calls)
+		}
 		if len(beforePromptEvents) != 2 {
 			t.Fatalf("expected 2 BeforePrompt calls (pre-crash + Resume replay, ZERO on tool loop), got %d", len(beforePromptEvents))
 		}
@@ -406,7 +386,7 @@ func runSixMemoryHookScenarios(t *testing.T, binPath, dataEnvKey, memEnvKey, dbF
 			t.Fatalf("BeforePrompt replay event identity mismatch: %+v vs %+v", beforePromptEvents[0], beforePromptEvents[1])
 		}
 		if beforePromptResults[0].AdditionalContext == "" || beforePromptResults[0].AdditionalContext != beforePromptResults[1].AdditionalContext {
-			t.Fatalf("hook_event_cache did not return identical topic card on replay:\nfirst=%q\nsecond=%q",
+			t.Fatalf("route_state did not return identical topic card on replay:\nfirst=%q\nsecond=%q",
 				beforePromptResults[0].AdditionalContext, beforePromptResults[1].AdditionalContext)
 		}
 		if len(modelReqs) != 2 {
@@ -527,222 +507,6 @@ func runSixMemoryHookScenarios(t *testing.T, binPath, dataEnvKey, memEnvKey, dbF
 		t.Logf("Scenario 3 PASS: PreToolUse denied dangerous command & fail-closed timeout, 0 underlying tool executions, %d unique error receipts", receiptCount)
 	})
 
-	// Scenario 4: Parallel tools complete in reverse order -> PostToolUse reports strictly in index
-	// order 0, 1 and injects active v2 revision AFTER all tool results.
-	t.Run("4_Parallel_reverse_completion_PostToolUse_order_and_double_sided_recall", func(t *testing.T) {
-		env := newMemoryE2EEnv(t, binPath, dataEnvKey, memEnvKey, dbFilename)
-		baseAdapter, err := hooks.NewCommandAdapter(hooks.ControlConfig(env.binPath, env.envMap), hooks.WithCWD(env.workDir))
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		var mu sync.Mutex
-		var postOrder []string
-		spy := durablesession.HookFuncs{
-			OnSessionStart: baseAdapter.SessionStart,
-			OnBeforePrompt: baseAdapter.BeforePrompt,
-			OnPreToolUse:   baseAdapter.PreToolUse,
-			OnPostToolUse: func(ctx context.Context, ev durablesession.PostToolUseEvent) (durablesession.PostToolUseResult, error) {
-				mu.Lock()
-				postOrder = append(postOrder, ev.ToolName)
-				mu.Unlock()
-				return baseAdapter.PostToolUse(ctx, ev)
-			},
-			OnTurnEnd:      baseAdapter.TurnEnd,
-			OnSubagentStop: baseAdapter.SubagentStop,
-		}
-
-		tool1Done := make(chan struct{})
-		tool0Slow := &e2eFuncTool{
-			spec:   agent.ToolSpec{Name: "read_file", Parameters: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}}}`), ExecutionMode: agent.ToolExecutionParallel},
-			policy: durable.ReplaySafe,
-			run: func(_ context.Context, _ json.RawMessage) ([]agent.Block, error) {
-				<-tool1Done
-				time.Sleep(25 * time.Millisecond)
-				return []agent.Block{{Type: "text", Text: "file contents ok"}}, nil
-			},
-		}
-		tool1FastErr := &e2eFuncTool{
-			spec:   agent.ToolSpec{Name: "run_wal", Parameters: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"}}}`), ExecutionMode: agent.ToolExecutionParallel},
-			policy: durable.ReplaySafe,
-			run: func(_ context.Context, _ json.RawMessage) ([]agent.Block, error) {
-				defer close(tool1Done)
-				return nil, &agent.ToolResultError{Message: "e2e_old_wal_lock_symptom: database is locked"}
-			},
-		}
-
-		var secondModelMessages []agent.Message
-		var callCount atomic.Int32
-		prov := &e2eScriptedProvider{handler: func(req agent.Request) agent.Reply {
-			if callCount.Add(1) == 1 {
-				return agent.Reply{
-					StopReason: "tool_use",
-					Content: []agent.Block{
-						{Type: "tool_call", ID: "c-0", Name: "read_file", Arguments: json.RawMessage(`{"path":"storage/wal.go"}`)},
-						{Type: "tool_call", ID: "c-1", Name: "run_wal", Arguments: json.RawMessage(`{"path":"storage/wal.go"}`)},
-					},
-				}
-			}
-			mu.Lock()
-			secondModelMessages = req.Messages
-			mu.Unlock()
-			return agent.Reply{StopReason: "stop", Content: []agent.Block{{Type: "text", Text: "applied new practice"}}}
-		}}
-
-		s, err := durablesession.OpenMemoryWithOptions(ctx, sdk.Config{
-			Provider: prov, Model: "mock-llm", CWD: env.workDir, Tools: []agent.Tool{tool0Slow, tool1FastErr},
-		}, durablesession.Options{Hooks: spy})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer s.Close()
-
-		if err := s.Prompt(ctx, "检查 WAL 状态"); err != nil {
-			t.Fatal(err)
-		}
-
-		mu.Lock()
-		defer mu.Unlock()
-		if len(postOrder) != 2 || postOrder[0] != "read_file" || postOrder[1] != "run_wal" {
-			t.Fatalf("PostToolUse order violated on reverse parallel completion: got %v, want [read_file run_wal]", postOrder)
-		}
-		if len(secondModelMessages) != 5 {
-			t.Fatalf("expected 5 messages [user, assistant, tool0, tool1, injected_context], got %d: %+v", len(secondModelMessages), secondModelMessages)
-		}
-		if secondModelMessages[0].Role != "user" ||
-			secondModelMessages[1].Role != "assistant" ||
-			secondModelMessages[2].Role != "tool" || secondModelMessages[2].ToolCallID != "c-0" || secondModelMessages[2].IsError ||
-			secondModelMessages[3].Role != "tool" || secondModelMessages[3].ToolCallID != "c-1" || !secondModelMessages[3].IsError ||
-			secondModelMessages[4].Role != "user" {
-			t.Fatalf("unexpected message order: %+v", secondModelMessages)
-		}
-		injected := secondModelMessages[4].Content[0].Text
-		if !strings.Contains(injected, "现行新做法：单写锁序列化 checkpoint 并配置 busy_timeout") {
-			t.Fatalf("injected double-sided recall missing active v2 revision: %q", injected)
-		}
-		t.Logf("Scenario 4 PASS: reverse parallel completion reported PostToolUse in order %v, recalled v2 active revision after all tool results", postOrder)
-	})
-
-	// Scenario 5: Drive 50 tool steps -> verify step 25 lightweight nudge, step 50 full window check,
-	// and replaying an identical entry.ID does NOT double-count tool_count!
-	t.Run("5_Step25_nudge_Step50_window_and_idempotent_replay", func(t *testing.T) {
-		env := newMemoryE2EEnv(t, binPath, dataEnvKey, memEnvKey, dbFilename)
-		baseAdapter, err := hooks.NewCommandAdapter(hooks.ControlConfig(env.binPath, env.envMap), hooks.WithCWD(env.workDir))
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		var mu sync.Mutex
-		var step25EventID, step50EventID string
-		var step25Context, step50Context string
-		var stepCount int
-		var replaySampleEv durablesession.PostToolUseEvent
-
-		spy := durablesession.HookFuncs{
-			OnSessionStart: baseAdapter.SessionStart,
-			OnBeforePrompt: baseAdapter.BeforePrompt,
-			OnPreToolUse:   baseAdapter.PreToolUse,
-			OnPostToolUse: func(ctx context.Context, ev durablesession.PostToolUseEvent) (durablesession.PostToolUseResult, error) {
-				res, err := baseAdapter.PostToolUse(ctx, ev)
-				mu.Lock()
-				stepCount++
-				n := stepCount
-				if n == 10 {
-					replaySampleEv = ev
-				}
-				if n == 25 {
-					step25EventID = ev.EventID
-					step25Context = res.AdditionalContext
-				}
-				if n == 50 {
-					step50EventID = ev.EventID
-					step50Context = res.AdditionalContext
-				}
-				mu.Unlock()
-				if n == 10 {
-					replayRes, replayErr := baseAdapter.PostToolUse(ctx, ev)
-					if replayErr != nil || replayRes.AdditionalContext != res.AdditionalContext {
-						t.Errorf("step 10 idempotent replay mismatch: res=%+v err=%v", replayRes, replayErr)
-					}
-				}
-				return res, err
-			},
-			OnTurnEnd:      baseAdapter.TurnEnd,
-			OnSubagentStop: baseAdapter.SubagentStop,
-		}
-
-		stepTool := &e2eFuncTool{
-			spec:   agent.ToolSpec{Name: "read_step", Parameters: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"step":{"type":"integer"}}}`)},
-			policy: durable.ReplaySafe,
-			run: func(_ context.Context, args json.RawMessage) ([]agent.Block, error) {
-				return []agent.Block{{Type: "text", Text: "ok:" + string(args)}}, nil
-			},
-		}
-
-		var round atomic.Int32
-		prov := &e2eScriptedProvider{handler: func(req agent.Request) agent.Reply {
-			r := int(round.Add(1))
-			if r <= 5 {
-				blocks := make([]agent.Block, 10)
-				for i := 0; i < 10; i++ {
-					num := (r-1)*10 + i + 1
-					blocks[i] = agent.Block{
-						Type:      "tool_call",
-						ID:        fmt.Sprintf("step-%d", num),
-						Name:      "read_step",
-						Arguments: json.RawMessage(fmt.Sprintf(`{"path":"storage/wal.go","step":%d}`, num)),
-					}
-				}
-				return agent.Reply{StopReason: "tool_use", Content: blocks}
-			}
-			return agent.Reply{StopReason: "stop", Content: []agent.Block{{Type: "text", Text: "50 steps complete"}}}
-		}}
-
-		controls := sdk.NewControls(true)
-		_ = controls.SetToolExecution(agent.ToolExecutionSequential)
-		s, err := durablesession.OpenMemoryWithOptions(ctx, sdk.Config{
-			Provider: prov, Model: "mock-llm", CWD: env.workDir, Controls: controls, Tools: []agent.Tool{stepTool},
-		}, durablesession.Options{Hooks: spy})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer s.Close()
-
-		if err := s.Prompt(ctx, "执行 50 步工具排查"); err != nil {
-			t.Fatal(err)
-		}
-
-		sid := s.SessionID()
-		if _, err := baseAdapter.PostToolUse(ctx, replaySampleEv); err != nil {
-			t.Fatal(err)
-		}
-
-		toolCount, _ := env.queryHookWindow(t, sid)
-		if toolCount != 50 {
-			t.Fatalf("expected hook_windows.tool_count == 50 (no double-count on entry.ID replay), got %d", toolCount)
-		}
-		reason25 := env.queryHookEventReason(t, sid, step25EventID)
-		if reason25 != "nudge" || !strings.Contains(step25Context, "memory_recall") {
-			t.Fatalf("expected step 25 lightweight nudge, got reason=%q context=%q", reason25, step25Context)
-		}
-		reason50 := env.queryHookEventReason(t, sid, step50EventID)
-		if reason50 != "window" {
-			t.Fatalf("expected step 50 full window trigger, got reason=%q context=%q", reason50, step50Context)
-		}
-		foundNudgeInTranscript := false
-		for _, m := range s.Messages() {
-			if m.Role == "user" && len(m.Content) > 0 && strings.Contains(m.Content[0].Text, "已连续执行较多工具步骤") {
-				foundNudgeInTranscript = true
-				break
-			}
-		}
-		if !foundNudgeInTranscript {
-			t.Fatal("step 25 nudge context was not persisted into Dura transcript")
-		}
-		t.Logf("Scenario 5 PASS: step 25 reason=%q (nudge injected), step 50 reason=%q (window check), tool_count=%d after entry.ID replays",
-			reason25, reason50, toolCount)
-	})
-
 	// Scenario 6: Real subagent execution via orchestrate.TreeManager -> SubagentStop command hook receives
 	// accurate subagent_id, turn, status, and event_id.
 	t.Run("6_Real_subagent_SubagentStop_notification", func(t *testing.T) {
@@ -851,14 +615,14 @@ func runSixMemoryHookScenarios(t *testing.T, binPath, dataEnvKey, memEnvKey, dbF
 }
 
 // TestDualBinaryDuraMemoryE2E builds dura's own binary (`./cmd/dura`) and runs
-// ALL 6 hook scenarios plus live `dura mcp` verification. It is 100%
+// the remaining hook scenarios plus live `dura mcp` verification. It is 100%
 // self-contained and NEVER skipped.
 func TestDualBinaryDuraMemoryE2E(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping slow subprocess/e2e test in -short mode")
 	}
 	duraBin := buildDuraBinary(t)
-	runSixMemoryHookScenarios(t, duraBin, "DURA_DATA_DIR", "DURA_MEMORY_DIR", "memory.db")
+	runMemoryHookScenarios(t, duraBin, "DURA_DATA_DIR", "DURA_MEMORY_DIR", "memory.db")
 
 	t.Run("7_Dura_MCP_stdio_4_tools_roundtrip", func(t *testing.T) {
 		env := newMemoryE2EEnv(t, duraBin, "DURA_DATA_DIR", "DURA_MEMORY_DIR", "memory.db")
@@ -912,7 +676,7 @@ func TestLegacyControlCompatibility(t *testing.T) {
 	duraBin := buildDuraBinary(t)
 
 	// 1. All 6 scenarios remain compatible with legacy Control binary.
-	runSixMemoryHookScenarios(t, controlBin, "CONTROL_DATA_DIR", "CONTROL_MEMORY_DIR", "control.db")
+	runMemoryHookScenarios(t, controlBin, "CONTROL_DATA_DIR", "CONTROL_MEMORY_DIR", "control.db")
 
 	// 2. Verify `dura memory migrate-control-db` cleanly migrates a real Control DB + preferences.json.
 	t.Run("Migrate_legacy_control_db_and_prefs", func(t *testing.T) {

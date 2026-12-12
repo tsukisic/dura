@@ -167,30 +167,15 @@ CREATE TABLE IF NOT EXISTS file_ownership (
 	updated_at TEXT
 );
 
-CREATE TABLE IF NOT EXISTS hook_windows (
-	session_id TEXT NOT NULL,
-	scope TEXT NOT NULL DEFAULT '',
-	tool_count INTEGER DEFAULT 0,
-	error_count INTEGER DEFAULT 0,
-	recent_files_json TEXT,
-	recent_errors_json TEXT,
-	last_injected_json TEXT,
-	topic_routed INTEGER DEFAULT 0,
-	injected_topics_json TEXT,
-	topic_claim_owner TEXT DEFAULT '',
-	topic_claim_event_id TEXT DEFAULT '',
-	topic_claim_expires_at TEXT DEFAULT '',
-	updated_at TEXT,
-	PRIMARY KEY(session_id, scope)
-);
-
-CREATE TABLE IF NOT EXISTS hook_event_cache (
-	session_id TEXT NOT NULL,
-	event_kind TEXT NOT NULL,
-	event_id TEXT NOT NULL,
-	response_json TEXT NOT NULL,
-	created_at TEXT NOT NULL,
-	PRIMARY KEY(session_id, event_kind, event_id)
+CREATE TABLE IF NOT EXISTS route_state (
+	session_id TEXT NOT NULL PRIMARY KEY,
+	scope TEXT NOT NULL,
+	injected_json TEXT NOT NULL,
+	last_prompt_hash TEXT NOT NULL,
+	degraded_noticed INTEGER NOT NULL,
+	last_event_id TEXT NOT NULL DEFAULT '',
+	last_result_json TEXT NOT NULL DEFAULT '{}',
+	updated_at TEXT NOT NULL
 );
 `
 
@@ -216,24 +201,6 @@ func (s *Store) migrate() error {
 	if _, err := conn.ExecContext(ctx, storeSchema); err != nil {
 		return err
 	}
-	if err := ensureColumnConn(ctx, conn, "hook_windows", "topic_routed", "INTEGER DEFAULT 0"); err != nil {
-		return err
-	}
-	if err := ensureColumnConn(ctx, conn, "hook_windows", "injected_topics_json", "TEXT"); err != nil {
-		return err
-	}
-	if err := ensureColumnConn(ctx, conn, "hook_windows", "topic_claim_owner", "TEXT DEFAULT ''"); err != nil {
-		return err
-	}
-	if err := ensureColumnConn(ctx, conn, "hook_windows", "topic_claim_event_id", "TEXT DEFAULT ''"); err != nil {
-		return err
-	}
-	if err := ensureColumnConn(ctx, conn, "hook_windows", "topic_claim_expires_at", "TEXT DEFAULT ''"); err != nil {
-		return err
-	}
-	if err := migrateHookWindowsCompositePKConn(ctx, conn); err != nil {
-		return err
-	}
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
 		return err
 	}
@@ -241,141 +208,6 @@ func (s *Store) migrate() error {
 	return nil
 }
 
-func migrateHookWindowsCompositePKConn(ctx context.Context, conn *sql.Conn) error {
-	pkCols, err := tablePrimaryKeyColumnsConn(ctx, conn, "hook_windows")
-	if err != nil {
-		return err
-	}
-	if slices.Equal(pkCols, []string{"session_id", "scope"}) {
-		return nil
-	}
-	const migrationSQL = `
-CREATE TABLE hook_windows_v2 (
-	session_id TEXT NOT NULL,
-	scope TEXT NOT NULL DEFAULT '',
-	tool_count INTEGER DEFAULT 0,
-	error_count INTEGER DEFAULT 0,
-	recent_files_json TEXT,
-	recent_errors_json TEXT,
-	last_injected_json TEXT,
-	topic_routed INTEGER DEFAULT 0,
-	injected_topics_json TEXT,
-	topic_claim_owner TEXT DEFAULT '',
-	topic_claim_event_id TEXT DEFAULT '',
-	topic_claim_expires_at TEXT DEFAULT '',
-	updated_at TEXT,
-	PRIMARY KEY(session_id, scope)
-);
-INSERT OR REPLACE INTO hook_windows_v2 (
-	session_id, scope, tool_count, error_count, recent_files_json, recent_errors_json,
-	last_injected_json, topic_routed, injected_topics_json,
-	topic_claim_owner, topic_claim_event_id, topic_claim_expires_at, updated_at
-)
-SELECT
-	session_id,
-	TRIM(COALESCE(scope, '')),
-	COALESCE(tool_count, 0),
-	COALESCE(error_count, 0),
-	recent_files_json,
-	recent_errors_json,
-	last_injected_json,
-	COALESCE(topic_routed, 0),
-	injected_topics_json,
-	COALESCE(topic_claim_owner, ''),
-	COALESCE(topic_claim_event_id, ''),
-	COALESCE(topic_claim_expires_at, ''),
-	updated_at
-FROM hook_windows;
-DROP TABLE hook_windows;
-ALTER TABLE hook_windows_v2 RENAME TO hook_windows;
-`
-	_, err = conn.ExecContext(ctx, migrationSQL)
-	return err
-}
-
-func tablePrimaryKeyColumnsConn(ctx context.Context, conn *sql.Conn, table string) ([]string, error) {
-	rows, err := conn.QueryContext(ctx, "PRAGMA table_info("+table+")")
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	type pkCol struct {
-		pos  int
-		name string
-	}
-	var cols []pkCol
-	for rows.Next() {
-		var cid int
-		var name, colType string
-		var notNull int
-		var dflt sql.NullString
-		var pk int
-		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
-			return nil, err
-		}
-		if pk > 0 {
-			cols = append(cols, pkCol{pos: pk, name: name})
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	slices.SortFunc(cols, func(a, b pkCol) int { return a.pos - b.pos })
-	out := make([]string, 0, len(cols))
-	for _, c := range cols {
-		out = append(out, c.name)
-	}
-	return out, nil
-}
-
-func ensureColumnConn(ctx context.Context, conn *sql.Conn, table, column, definition string) error {
-	has, err := tableHasColumnConn(ctx, conn, table, column)
-	if err != nil {
-		return err
-	}
-	if has {
-		return nil
-	}
-	if _, err := conn.ExecContext(ctx, "ALTER TABLE "+table+" ADD COLUMN "+column+" "+definition); err != nil {
-		if strings.Contains(strings.ToLower(err.Error()), "duplicate column name") {
-			if ok, checkErr := tableHasColumnConn(ctx, conn, table, column); checkErr == nil && ok {
-				return nil
-			}
-		}
-		return err
-	}
-	return nil
-}
-
-func tableHasColumnConn(ctx context.Context, conn *sql.Conn, table, column string) (bool, error) {
-	rows, err := conn.QueryContext(ctx, "PRAGMA table_info("+table+")")
-	if err != nil {
-		return false, err
-	}
-	defer func() { _ = rows.Close() }()
-	return scanTableHasColumn(rows, column)
-}
-
-func scanTableHasColumn(rows *sql.Rows, column string) (bool, error) {
-	for rows.Next() {
-		var cid int
-		var name, colType string
-		var notNull int
-		var dflt sql.NullString
-		var pk int
-		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
-			return false, err
-		}
-		if name == column {
-			return true, nil
-		}
-	}
-	return false, rows.Err()
-}
-
-// RebuildAnchorsFTS recreates the search index from the anchors table, so the
-// index is never a second source of truth: a schema change or a suspected
-// drift is repaired by rebuilding.
 func (s *Store) RebuildAnchorsFTS() error {
 	tx, err := s.db.Begin()
 	if err != nil {

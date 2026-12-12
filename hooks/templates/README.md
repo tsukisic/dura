@@ -16,24 +16,20 @@
 
 ## 事件与输出
 
-| 宿主 | 事件 | 切面 | 输出 |
-| --- | --- | --- | --- |
-| Claude Code | `SessionStart` | A | `{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"…"}}` |
-| Claude Code | `UserPromptSubmit` | A+ | 首轮按提问用 Jev 扫全部主题卡补注相关卡，会话内冻结 |
-| Claude Code | `PostToolUse` | B | `{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"…"}}` |
-| Claude Code | `PostToolUseFailure` | B | `{"hookSpecificOutput":{"hookEventName":"PostToolUseFailure","additionalContext":"…"}}` |
-| Codex | `SessionStart` | A | `{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"…"}}` |
-| Codex | `UserPromptSubmit` | A+ | 首轮路由主题卡并冻结 |
-| Codex | `PostToolUse` | B | `{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"…"}}` |
-| Antigravity | `SessionStart` | A | `{"injectSteps":[{"systemMessage":{"systemMessage":"…"}}]}` |
-| Antigravity | `PreInvocation` | A+ / B | 首轮凭 `lastUserInput` 路由主题卡，后续轮次走切面 B |
-| Dura | `session-start` / `user-prompt` / `pre-tool` / `post-tool` / `post-tool-failure` | A / A+ / B | 原生 Dura Hook 协议 |
+| 宿主 | 事件 | 输出 |
+| --- | --- | --- |
+| Claude Code、Codex、Dura | `SessionStart` | `hookSpecificOutput.additionalContext` 带总览与静态匹配的主题卡 |
+| Claude Code、Codex、Dura | `UserPromptSubmit` | `hookSpecificOutput.additionalContext` 按当前提问补注主题卡 |
+| Antigravity | `SessionStart` | `injectSteps` 带总览与静态匹配的主题卡 |
+| Antigravity | `PreInvocation` | `injectSteps` 按新 `lastUserInput` 补注主题卡 |
+
+每轮最多补注两张卡，会话合计最多五张。更新已安装的模板时，移除旧记忆工具事件，并从 Antigravity 的 `pre-invocation` 命令移除 `--window`。
 
 ## 隔离手测
 
 ```bash
 export DURA_DATA_DIR=$(mktemp -d) DURA_MEMORY_DIR=$(mktemp -d)
-printf '{"session_id":"s-1","cwd":"/tmp/demo","tool_name":"Bash","tool_input":{"command":"go build ./..."}}' \
-  | dura hook claude post-tool --window 50
-# 未满滑窗：{}
+printf '{"session_id":"s-1","cwd":"/tmp/demo","prompt":"继续"}' \
+  | dura hook codex user-prompt
+# 无主题卡时输出 {}
 ```

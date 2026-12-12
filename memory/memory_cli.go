@@ -140,28 +140,6 @@ func runMemoryCommand(ctx context.Context, args []string, stdout, stderr io.Writ
 			in.Cwd = resolveClientCwd(in.Cwd)
 			in.Files = splitList(files)
 			return "/memory/recall", in, false, nil
-		case "hook-check":
-			var in HookCheckInput
-			var nudgeWindow int
-			flags.StringVar(&in.SessionID, "session", "", "会话 id（必填）")
-			flags.StringVar(&in.EventID, "event-id", "", "可选事件 id（跨进程幂等去重与结果重取）")
-			bindCwdScopeFlags(flags, &in.Cwd, &in.Scope)
-			flags.StringVar(&in.ToolName, "tool", "", "工具名")
-			flags.StringVar(&in.ToolArgsSummary, "args", "", "工具参数摘要")
-			flags.StringVar(&in.ErrorText, "error", "", "工具错误输出，非空立即触发")
-			flags.IntVar(&in.WindowSize, "window", memoryHookDefaultWindow, "全量滑窗大小")
-			flags.IntVar(&nudgeWindow, "nudge-window", memoryHookDefaultNudgeWindow, "轻量提醒滑窗大小，0 关闭")
-			flags.BoolVar(&in.UseJev, "jev", false, "用 Jev 精判候选")
-			flags.IntVar(&in.JevTimeoutMs, "jev-timeout-ms", memoryRecallDefaultJevMS, "Jev 超时毫秒")
-			var files string
-			flags.StringVar(&files, "files", "", "相关文件，逗号分隔")
-			if err := parseFlags(flags, rest); err != nil {
-				return "", nil, false, err
-			}
-			in.NudgeWindow = &nudgeWindow
-			in.Cwd = resolveClientCwd(in.Cwd)
-			in.Files = splitList(files)
-			return "/memory/hook-check", in, false, nil
 		case "trace":
 			var id string
 			flags.StringVar(&id, "id", "", "记忆 id")
@@ -289,13 +267,12 @@ func runMemoryCommand(ctx context.Context, args []string, stdout, stderr io.Writ
 }
 
 func memoryUsage(w io.Writer) {
-	_, _ = fmt.Fprintln(w, "usage: dura memory <add|context|recall|hook-check|route-topics|topic|trace|read|consolidate|proposals|invalidate|migrate-control-db> [flags]")
+	_, _ = fmt.Fprintln(w, "usage: dura memory <add|context|recall|route-topics|topic|trace|read|consolidate|proposals|invalidate|migrate-control-db> [flags]")
 	_, _ = fmt.Fprintln(w)
 	_, _ = fmt.Fprintln(w, "  add                追加一条记忆到 ~/.agents/memory/daily/，并立即生效")
 	_, _ = fmt.Fprintln(w, "  context            切面 A：全局常驻薄核 + 按工作区匹配的主题卡 + 当前目录补充记录")
 	_, _ = fmt.Fprintln(w, "  recall             切面 B：检索历史失败锚点，mode=all 时跨全库检索活跃修订、主题卡与会话档案")
-	_, _ = fmt.Fprintln(w, "  hook-check         滑窗状态机：未满滑窗且无报错时极低开销返回")
-	_, _ = fmt.Fprintln(w, "  route-topics       首轮 Jev 全文主题卡路由（调试或被 UserPromptSubmit/PreInvocation 调用）")
+	_, _ = fmt.Fprintln(w, "  route-topics       增量 Jev 全文主题卡路由（调试或被 UserPromptSubmit/PreInvocation 调用）")
 	_, _ = fmt.Fprintln(w, "  topic              主题卡生命周期管理：list、retire（归档不删盘）、merge、restore")
 	_, _ = fmt.Fprintln(w, "  trace              查看某条记忆的完整修订链与锚点")
 	_, _ = fmt.Fprintln(w, "  read               读取 summary、topics、topics/<slug>.md、topics/archive/<slug>.md、summaries/<文件>.md、profile、index、head 或 daily/YYYY-MM-DD.md")

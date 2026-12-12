@@ -143,33 +143,6 @@ func TestTwoStagePipelineEndToEndSummaryRecallAndSessionStart(t *testing.T) {
 	}
 }
 
-func TestHookCheckDeduplicatesRepeatedTailError(t *testing.T) {
-	engine, _, _ := sessionEngine(t)
-	repo := t.TempDir()
-	in := HookCheckInput{
-		SessionID:  "agy-tail-dedupe",
-		Cwd:        repo,
-		ToolName:   "Bash",
-		ErrorText:  "exit status 1: undefined: foo",
-		WindowSize: 50,
-	}
-	first, err := engine.HookCheck(context.Background(), in)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !first.Triggered || first.Reason != "error" || first.ErrorCount != 1 {
-		t.Fatalf("first error should trigger: %+v", first)
-	}
-	// Repeating the exact same error text (as PreInvocation tail scans do) must not bump ErrorCount or re-trigger.
-	second, err := engine.HookCheck(context.Background(), in)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if second.Triggered || second.ErrorCount != 1 {
-		t.Fatalf("repeated tail error should not bump count or re-trigger: %+v", second)
-	}
-}
-
 func TestSessionScanUnchangedIgnoresSubsecondMtime(t *testing.T) {
 	engine, _, _ := sessionEngine(t)
 	root := t.TempDir()
@@ -223,10 +196,10 @@ func TestPrioritizeStage1BodiesKeepsUserAndErrorsFirst(t *testing.T) {
 	}
 }
 
-func TestSessionScanFallsBackToHookWindowScope(t *testing.T) {
+func TestSessionScanFallsBackToRouteScope(t *testing.T) {
 	engine, store, _ := sessionEngine(t)
-	if _, err := store.db.Exec(`INSERT INTO hook_windows (session_id, scope, tool_count, error_count, updated_at)
-		VALUES ('sess-ag-1', 'project:github.com/tsukisic/dura', 5, 0, '2026-11-27T10:00:00Z')`); err != nil {
+	if _, err := store.db.Exec(`INSERT INTO route_state (session_id, scope, injected_json, last_prompt_hash, degraded_noticed, updated_at)
+		VALUES ('sess-ag-1', 'project:github.com/tsukisic/dura', '[]', '', 0, '2026-11-27T10:00:00Z')`); err != nil {
 		t.Fatal(err)
 	}
 	brain := filepath.Join(t.TempDir(), "brain")
@@ -234,7 +207,7 @@ func TestSessionScanFallsBackToHookWindowScope(t *testing.T) {
 	if err := os.MkdirAll(logDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// No conversation_metadata.json and no <workspace_folders> tag: must recover scope from hook_windows.
+	// No conversation_metadata.json and no <workspace_folders> tag: must recover scope from route_state.
 	transcript := `{"type":"USER_INPUT","created_at":"2026-11-27T10:00:00Z","content":"讨论 durable engine 重放设计"}` + "\n"
 	if err := os.WriteFile(filepath.Join(logDir, "transcript_full.jsonl"), []byte(transcript), 0o644); err != nil {
 		t.Fatal(err)
