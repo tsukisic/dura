@@ -177,14 +177,12 @@ func (s *Session) prepare(ctx context.Context, task *durable.TaskContext) error 
 		}
 	}
 
-	var aborted bool
 	err = task.Commit(ctx, func(tx *durable.Tx) error {
 		state, err := s.readStateTx(tx)
 		if err != nil {
 			return err
 		}
 		if state.Aborted {
-			aborted = true
 			return s.finishTask(tx, &state, context.Canceled.Error())
 		}
 		if len(routedEntryIDs) > 0 {
@@ -210,9 +208,6 @@ func (s *Session) prepare(ctx context.Context, task *durable.TaskContext) error 
 	if err != nil {
 		s.releasePin()
 		return err
-	}
-	if aborted {
-		s.notifyTurnEnd(task.Task().ID, "canceled", context.Canceled.Error())
 	}
 	return nil
 }
@@ -464,14 +459,10 @@ func (s *Session) failModelWith(ctx context.Context, task *durable.TaskContext, 
 	if !ended {
 		s.emit(agent.Event{Type: agent.EventTurnEnd, Error: reason.Error()})
 	}
-	status := "failed"
-	err := task.Commit(ctx, func(tx *durable.Tx) error {
+	return task.Commit(ctx, func(tx *durable.Tx) error {
 		state, err := s.readStateTx(tx)
 		if err != nil {
 			return err
-		}
-		if state.Aborted && reason.Error() == context.Canceled.Error() {
-			status = "canceled"
 		}
 		if failure.Code != "" {
 			if err := setRunFailureTx(tx, s.conversationID(), failure); err != nil {
@@ -480,10 +471,6 @@ func (s *Session) failModelWith(ctx context.Context, task *durable.TaskContext, 
 		}
 		return s.finishTask(tx, &state, reason.Error())
 	})
-	if err == nil {
-		s.notifyTurnEnd(task.Task().ID, status, reason.Error())
-	}
-	return err
 }
 
 func (s *Session) setModelAttemptEnded(ended bool) (wasEnded bool) {
@@ -524,16 +511,12 @@ func (s *Session) advance(ctx context.Context, task *durable.TaskContext) error 
 	var entries []transcript.Entry
 	var handoff *transcript.Entry
 	var placements []compactionPlacement
-	var finishedStatus string
-	var finishedErr string
 	err = task.Commit(ctx, func(tx *durable.Tx) error {
 		state, err := s.readStateTx(tx)
 		if err != nil {
 			return err
 		}
 		if state.Aborted {
-			finishedStatus = "canceled"
-			finishedErr = context.Canceled.Error()
 			return s.finishTask(tx, &state, context.Canceled.Error())
 		}
 		state.TurnCount++
@@ -563,12 +546,10 @@ func (s *Session) advance(ctx context.Context, task *durable.TaskContext) error 
 			inputs = takeQueuedMessages(&state.FollowUp, followUp)
 			continueLoop = true
 		default:
-			finishedStatus = "completed"
 			return s.finishTask(tx, &state, "")
 		}
 		if continueLoop && s.maxTurns > 0 && state.TurnCount >= s.maxTurns {
-			finishedStatus = "failed"
-			finishedErr = fmt.Sprintf("orchestrate: subagent %s exceeded maxTurns (%d)", s.conversationID(), s.maxTurns)
+			finishedErr := fmt.Sprintf("orchestrate: subagent %s exceeded maxTurns (%d)", s.conversationID(), s.maxTurns)
 			return s.finishTask(tx, &state, finishedErr)
 		}
 		for _, input := range inputs {
@@ -592,9 +573,6 @@ func (s *Session) advance(ctx context.Context, task *durable.TaskContext) error 
 		s.publishCompactionPlacements(placements)
 		for _, entry := range entries {
 			s.publishMessage(entry, true)
-		}
-		if finishedStatus != "" {
-			s.notifyTurnEnd(task.Task().ID, finishedStatus, finishedErr)
 		}
 	}
 	return err

@@ -13,7 +13,7 @@ import (
 	"github.com/tsukisic/dura/sdk"
 )
 
-func TestSupervisorRetiresCanceledTaskWithRunningSubmission(t *testing.T) {
+func TestSupervisorRejectsTerminalTaskWithRunningSubmission(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	ctx := t.Context()
 	d, ev, run := newTurnReconcileFixture(t)
@@ -31,7 +31,7 @@ func TestSupervisorRetiresCanceledTaskWithRunningSubmission(t *testing.T) {
 		t.Fatalf("seed generation: %+v, %v", outcome, err)
 	}
 
-	// Recreate the committed state between root cancellation and retirement.
+	// Task and submission must commit their terminal outcome together.
 	db, err := sql.Open("sqlite", run.SessionDB)
 	if err != nil {
 		t.Fatal(err)
@@ -50,12 +50,12 @@ func TestSupervisorRetiresCanceledTaskWithRunningSubmission(t *testing.T) {
 
 	d.reconcileOneRun(ctx, run)
 	got, ok, err := d.store.GetSupervisedRun(ctx, run.SessionID)
-	if err != nil || !ok || got.State != RunStateCanceled {
+	if err != nil || !ok || got.State != RunStateFailed || got.Reason != "corrupt_state" {
 		t.Fatalf("recovered run: %+v, found=%t, %v", got, ok, err)
 	}
 	turn, active, found, err := durablesession.ReadTurn(ctx, run.SessionDB, durable.RootConversationID, ev.ID)
-	if err != nil || !found || turn.Status != "canceled" || active != 0 {
-		t.Fatalf("retired submission: %+v, active=%d, found=%t, %v", turn, active, found, err)
+	if err != nil || !found || turn.Status != "running" || active != outcome.GenerationID {
+		t.Fatalf("unexpected change to corrupt submission: %+v, active=%d, found=%t, %v", turn, active, found, err)
 	}
 }
 

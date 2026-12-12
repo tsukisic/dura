@@ -19,6 +19,7 @@ import (
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/trace"
+	"github.com/tsukisic/dura/transcript"
 )
 
 // FailPolicy controls how hook execution errors or timeouts are handled.
@@ -644,23 +645,21 @@ type unroutedPrompt struct {
 
 func (s *Session) unroutedUserPrompts(ctx context.Context) (sessionID string, prompts []unroutedPrompt, err error) {
 	err = s.rt.Transaction(ctx, func(tx *durable.Tx) error {
-		entries, state, err := readTranscriptTx(tx)
+		convID := s.conversationID()
+		state, err := readStateConv(tx, convID)
 		if err != nil {
 			return err
 		}
-		if len(entries) == 0 {
-			return nil
-		}
-		// Collect the contiguous trailing batch of unrouted real user entries
-		// (covering QueueAll draining multiple Steer/FollowUp prompts in one commit).
+		// QueueAll can admit several contiguous real user entries.
 		var reversed []unroutedPrompt
-		for i := len(entries) - 1; i >= 0; i-- {
-			e := entries[i]
-			if e.Type != "message" || e.Message == nil || e.Message.Role != "user" {
-				break
+		err = tx.WalkEntriesReverse(convID, func(record durable.EntryRecord) (bool, error) {
+			e, err := decodeEntry(record)
+			if err != nil {
+				return false, err
 			}
-			if state.RoutedUserEntries[e.ID] {
-				break
+			if e.Type != transcript.EntryMessage || e.Message == nil || e.Message.Role != "user" ||
+				state.RoutedUserEntries[e.ID] {
+				return true, nil
 			}
 			var texts []string
 			for _, block := range e.Message.Content {
@@ -672,15 +671,16 @@ func (s *Session) unroutedUserPrompts(ctx context.Context) (sessionID string, pr
 				EntryID: e.ID,
 				Text:    strings.Join(texts, "\n"),
 			})
-		}
-		if len(reversed) == 0 {
-			return nil
+			return false, nil
+		})
+		if err != nil || len(reversed) == 0 {
+			return err
 		}
 		slices.Reverse(reversed)
 		prompts = reversed
 		if state.SessionID == "" {
 			state.SessionID = rand.Text()
-			if err := tx.PutDocument(stateDocument, state); err != nil {
+			if err := putStateConv(tx, convID, state); err != nil {
 				return err
 			}
 		}
@@ -899,7 +899,7 @@ func (s *Session) runPostToolHooks(ctx context.Context, items []postToolItem) ([
 
 func (s *Session) notifyTurnEnd(genTaskID durable.TaskID, status, errMsg string) {
 	hooks := s.currentHooks()
-	if hooks == nil || genTaskID == 0 || !isTerminalTurnStatus(status) {
+	if hooks == nil {
 		return
 	}
 	sid := s.SessionID()

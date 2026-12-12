@@ -39,15 +39,6 @@ type TurnOutcome struct {
 	Error        string         `json:"error,omitempty"`
 }
 
-func isTerminalTurnStatus(status string) bool {
-	switch status {
-	case "completed", "failed", "canceled":
-		return true
-	default:
-		return false
-	}
-}
-
 // QueueOnAbortKeep marks a queued inbox message to survive explicit Abort().
 const QueueOnAbortKeep = "keep"
 
@@ -236,7 +227,24 @@ func restoreConversation(ctx context.Context, rt *durable.Runtime, convID string
 	err := rt.Transaction(ctx, func(tx *durable.Tx) error {
 		var err error
 		entries, state, err = readConversationTranscriptTx(tx, convID)
-		return err
+		if err != nil || state.Active == 0 {
+			return err
+		}
+		task, err := tx.GetTask(state.Active)
+		if err != nil {
+			return err
+		}
+		if task.Kind != generationKind {
+			return nil
+		}
+		if task.Status.Terminal() || task.Version != schemaVersion {
+			return fmt.Errorf("durablesession: active generation %d has status %s and version %d", task.ID, task.Status, task.Version)
+		}
+		sub, err := tx.SubmissionByGeneration(task.ID)
+		if err != nil {
+			return fmt.Errorf("durablesession: read active generation %d submission: %w", task.ID, err)
+		}
+		return validateSubmission(task, state, sub, convID)
 	})
 	return entries, state, err
 }
@@ -375,11 +383,6 @@ func ReadSavedModel(ctx context.Context, path string, recoverPending bool) (mode
 	return model, err
 }
 
-// readTranscriptTx reads the committed transcript and state in one transaction.
-func readTranscriptTx(tx *durable.Tx) ([]transcript.Entry, persistedState, error) {
-	return readConversationTranscriptTx(tx, durable.RootConversationID)
-}
-
 func readConversationTranscriptTx(tx *durable.Tx, convID string) ([]transcript.Entry, persistedState, error) {
 	if convID == "" {
 		convID = durable.RootConversationID
@@ -418,24 +421,7 @@ func checkHead(state persistedState, entries []transcript.Entry) error {
 }
 
 func (s *Session) finishTask(tx *durable.Tx, state *persistedState, reason string) error {
-	if err := s.clearLiveProgressTx(tx); err != nil {
-		return err
-	}
-	status := "completed"
-	errMsg := reason
-	if reason != "" {
-		if state.Aborted && reason == context.Canceled.Error() {
-			status = "canceled"
-			state.Steer = pruneAbortedQueue(state.Steer)
-			state.FollowUp = pruneAbortedQueue(state.FollowUp)
-		} else {
-			status = "failed"
-		}
-	}
-	if err := s.settleTurnSubmissionTx(tx, state.Active, status, errMsg); err != nil {
-		return err
-	}
-	if err := s.putStateTx(tx, state.idle()); err != nil {
+	if err := s.putStateTx(tx, *state); err != nil {
 		return err
 	}
 	if reason != "" {
@@ -444,117 +430,115 @@ func (s *Session) finishTask(tx *durable.Tx, state *persistedState, reason strin
 	return tx.Complete(nil)
 }
 
-// onGenerationFault records why a generation faulted inside the same
-// transaction that settles it, and retires the generation's live state.
-func (s *Session) onGenerationFault(tx *durable.Tx, task durable.Task, reason string) error {
-	convID := task.ConversationID
-	if convID == "" {
-		convID = s.conversationID()
+func generationSubmissionStatus(task durable.Task, aborted bool) durable.SubmissionStatus {
+	switch task.Status {
+	case durable.Completed:
+		return durable.SubmissionCompleted
+	case durable.Canceled:
+		return durable.SubmissionCanceled
+	case durable.Failed:
+		if aborted && task.Error == context.Canceled.Error() {
+			return durable.SubmissionCanceled
+		}
+		return durable.SubmissionFailed
+	case durable.Faulted, durable.Orphaned:
+		return durable.SubmissionFailed
+	default:
+		return durable.SubmissionRunning
 	}
+}
+
+func (s *Session) settleGenerationTx(tx *durable.Tx, task durable.Task) error {
+	convID := task.ConversationID
 	state, err := readStateConv(tx, convID)
-	if err != nil || state.Active != task.ID {
+	if err != nil {
 		return err
 	}
-	code := "task_faulted"
-	if reason == "restart_limit" {
-		code = "restart_limit"
+	sub, err := tx.SubmissionByGeneration(task.ID)
+	if err != nil {
+		return fmt.Errorf("durablesession: read submission for generation %d: %w", task.ID, err)
 	}
-	if err := setRunFailureTx(tx, convID, RunFailure{
-		// A faulted task blocks automatic recovery until a human acknowledges it.
-		Code: code, Category: "runtime", Recoverable: false, Message: reason,
-	}); err != nil {
+	if state.Active != task.ID || sub.ConversationID != convID || sub.Status != durable.SubmissionRunning {
+		return fmt.Errorf("durablesession: cannot settle generation %d in %q: active=%d submission conversation=%q status=%s",
+			task.ID, convID, state.Active, sub.ConversationID, sub.Status)
+	}
+	status := generationSubmissionStatus(task, state.Aborted)
+	if status == durable.SubmissionCanceled {
+		state.Steer = pruneAbortedQueue(state.Steer)
+		state.FollowUp = pruneAbortedQueue(state.FollowUp)
+	}
+	if task.Status == durable.Faulted {
+		code := "task_faulted"
+		if task.Error == "restart_limit" {
+			code = task.Error
+		}
+		if err := setRunFailureTx(tx, convID, RunFailure{
+			Code: code, Category: "runtime", Recoverable: false, Message: task.Error,
+		}); err != nil {
+			return err
+		}
+	}
+
+	var missing []transcript.Entry
+	if status != durable.SubmissionCompleted {
+		entries, _, err := readConversationTranscriptTx(tx, convID)
+		if err != nil {
+			return err
+		}
+		// The writer has accepted this commit even if the phase is canceled.
+		tree, err := transcript.NewTree(context.WithoutCancel(s.lifeCtx), entries)
+		if err != nil {
+			return err
+		}
+		missing = incompleteToolResults(tree.Messages())
+		for i := range missing {
+			if err := appendEntryConv(tx, convID, &state, &missing[i]); err != nil {
+				return err
+			}
+		}
+	}
+	answerID, err := findAnswerEntryID(tx, convID, sub.UserEntryID, sub.CommitSeq)
+	if err != nil {
 		return err
 	}
 	if err := s.clearConversationProgress(tx, convID, false); err != nil {
 		return err
 	}
-	if convID != durable.RootConversationID {
-		if err := s.Root().settleChildSubmissionByConvTx(tx, task.ID, "failed", reason); err != nil {
-			return err
-		}
-	} else if err := settleTurnSubmission(tx, task.ID, "failed", reason); err != nil {
+	if err := putStateConv(tx, convID, state.idle()); err != nil {
 		return err
 	}
-	return putStateConv(tx, convID, state.idle())
-}
+	settled, changed, err := tx.SettleSubmission(task.ID, status, answerID, task.Error)
+	if err != nil || !changed {
+		return err
+	}
 
-func (s *Session) settleChildSubmissionByConvTx(tx *durable.Tx, genID durable.TaskID, status, errMsg string) error {
-	settled, ok, err := settleTurnSubmissionWithResult(tx, genID, status, errMsg)
-	if err != nil || !ok {
-		return err
-	}
-	summary, err := submissionSummaryTx(tx, settled)
-	if err != nil {
-		return err
-	}
-	if s.onChildSettleTx != nil {
-		if err := s.onChildSettleTx(tx, settled, summary); err != nil {
+	var summary string
+	child := convID != durable.RootConversationID
+	if child && (s.onChildSettleTx != nil || s.onChildSettled != nil) {
+		summary, err = submissionSummaryTx(tx, settled)
+		if err != nil {
 			return err
 		}
+		if s.onChildSettleTx != nil {
+			if err := s.onChildSettleTx(tx, settled, summary); err != nil {
+				return err
+			}
+		}
 	}
-	if s.onChildSettled != nil {
-		cb := s.onChildSettled
-		subCopy := settled
-		sumCopy := summary
-		tx.AfterCommit(func() {
-			cb(subCopy, sumCopy)
-		})
-	}
+	tx.AfterCommit(func() {
+		// The child callback may close and evict the loaded projection.
+		target := s.loadedConversation(convID)
+		if target != nil {
+			target.cacheCommittedMessages(missing, !child)
+		}
+		if child && s.onChildSettled != nil {
+			s.onChildSettled(settled, summary)
+		}
+		if target != nil {
+			target.notifyTurnEnd(task.ID, string(status), task.Error)
+		}
+	})
 	return nil
-}
-
-func (s *Session) settleTurnSubmissionTx(tx *durable.Tx, genID durable.TaskID, status, errMsg string) error {
-	settled, ok, err := settleTurnSubmissionWithResult(tx, genID, status, errMsg)
-	if err != nil || !ok || !s.isChild() {
-		return err
-	}
-	summary, err := submissionSummaryTx(tx, settled)
-	if err != nil {
-		return err
-	}
-	if s.onChildSettleTx != nil {
-		if err := s.onChildSettleTx(tx, settled, summary); err != nil {
-			return err
-		}
-	}
-	if s.onChildSettled != nil {
-		cb := s.onChildSettled
-		subCopy := settled
-		sumCopy := summary
-		tx.AfterCommit(func() {
-			cb(subCopy, sumCopy)
-		})
-	}
-	return nil
-}
-
-// settleTurnSubmission records the terminal receipt of one generation on its
-// durable submission row. Only the answer entry id is persisted; the answer
-// text itself stays in the native entries table.
-func settleTurnSubmission(tx *durable.Tx, genID durable.TaskID, status, errMsg string) error {
-	_, _, err := settleTurnSubmissionWithResult(tx, genID, status, errMsg)
-	return err
-}
-
-func settleTurnSubmissionWithResult(tx *durable.Tx, genID durable.TaskID, status, errMsg string) (durable.TurnSubmission, bool, error) {
-	if genID == 0 || !isTerminalTurnStatus(status) {
-		return durable.TurnSubmission{}, false, nil
-	}
-	sub, err := tx.SubmissionByGeneration(genID)
-	if errors.Is(err, durable.ErrNotFound) {
-		return durable.TurnSubmission{}, false, nil
-	}
-	if err != nil {
-		return durable.TurnSubmission{}, false, err
-	}
-	if sub.Status.Terminal() {
-		return sub, false, nil
-	}
-	answerEntryID, err := findAnswerEntryID(tx, sub.ConversationID, sub.UserEntryID, sub.CommitSeq)
-	if err != nil {
-		return durable.TurnSubmission{}, false, err
-	}
-	return tx.SettleSubmission(genID, durable.SubmissionStatus(status), answerEntryID, errMsg)
 }
 
 // findAnswerEntryID returns the id of the last non-empty assistant text entry
@@ -668,9 +652,6 @@ func (s *Session) abortIfCanceled(ctx context.Context, task *durable.TaskContext
 		settled = true
 		return s.finishTask(tx, &current, context.Canceled.Error())
 	})
-	if err == nil && settled {
-		s.notifyTurnEnd(task.Task().ID, "canceled", context.Canceled.Error())
-	}
 	return settled, err
 }
 

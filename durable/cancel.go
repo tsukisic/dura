@@ -47,7 +47,7 @@ func (tx *Tx) Cancel(id TaskID, reason string) error {
 	if err != nil || live {
 		return err
 	}
-	return tx.settle(id, Orphaned, nil, string(blocked))
+	return tx.settle(task, Orphaned, nil, string(blocked))
 }
 
 // CancelAll marks the live tasks in the runtime's root scope. Set

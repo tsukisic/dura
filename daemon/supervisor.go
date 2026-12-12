@@ -410,28 +410,8 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 		}
 	}
 
-	// Between task cancellation and retirement, the active generation can
-	// have a terminal task but still need its submission settled by Resume.
-	resumeKey := run.ActiveAttemptKey
-	resume := hasLiveTasks
-	if !resume && run.State != RunStateBackoff {
-		active, _, err := durablesession.ReadGenerationStateFromRaw(raw)
-		if err != nil {
-			d.classifySettledRun(ctx, run, raw)
-			return
-		}
-		if active != 0 {
-			for _, sub := range raw.Submissions {
-				if sub.ConversationID == durable.RootConversationID && sub.GenerationID == active && !sub.Status.Terminal() {
-					resume, resumeKey = true, sub.TurnKey
-					break
-				}
-			}
-		}
-	}
-
-	// Branch 1: Continue or retire an admitted generation under the same owner.
-	if resume {
+	// Branch 1: Continue live tasks under the same owner.
+	if hasLiveTasks {
 		sess, openErr := d.factory.OpenSession(ctx, SessionOpenParams{
 			SessionID:           run.SessionID,
 			SessionDB:           run.SessionDB,
@@ -454,7 +434,7 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 		d.store.RecordEvent(ctx, "supervisor", "resume_start", run.SessionID, "resuming live durable tasks", "", map[string]any{"liveTasks": len(raw.LiveTasks)})
 		resumeErr := sess.Resume(ctx)
 		if ctx.Err() == nil {
-			d.handleTurnResult(ctx, run.SessionID, resumeKey, resumeErr)
+			d.handleTurnResult(ctx, run.SessionID, run.ActiveAttemptKey, resumeErr)
 		}
 		if err := sess.Close(); err != nil {
 			d.recordPersistError(ctx, "supervisor", "CloseSession", run.SessionID, err, nil)
@@ -607,7 +587,7 @@ func (d *Daemon) classifySettledRun(ctx context.Context, run SupervisedRun, raw 
 		}
 	}
 
-	_, aborted, err := durablesession.ReadGenerationStateFromRaw(raw)
+	active, aborted, err := durablesession.ReadGenerationStateFromRaw(raw)
 	if err != nil {
 		transition(RunStateFailed, "corrupt_state", err.Error())
 		return
@@ -621,6 +601,10 @@ func (d *Daemon) classifySettledRun(ctx context.Context, run SupervisedRun, raw 
 			continue
 		}
 		if sub.GenerationID != 0 {
+			if sub.GenerationID == active || !sub.Status.Terminal() {
+				transition(RunStateFailed, "corrupt_state", fmt.Sprintf("generation %d has unsettled state without live work", sub.GenerationID))
+				return
+			}
 			submittedGenerations++
 		}
 		if sub.TurnKey == run.ActiveAttemptKey {

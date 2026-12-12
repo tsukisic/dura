@@ -384,6 +384,7 @@ func TestReopenKeepsCheckpointModelAndLaterSelection(t *testing.T) {
 }
 
 func TestReadSavedModelRecoversGenerationBeforeFirstTranscriptEntry(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "pending.sqlite")
 	const want = "gateway/pending"
@@ -397,14 +398,12 @@ func TestReadSavedModelRecoversGenerationBeforeFirstTranscriptEntry(t *testing.T
 	})}
 	s := openHistoryTest(t, path, config)
 	if err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
-		id, err := tx.Submit(durable.Submission{
-			Kind: generationKind, Version: schemaVersion,
-			Input: generationStart{Request: requestState{ID: "pending", Model: want}},
+		state := persistedState{}
+		_, err := s.admitSubmission(tx, &state, admission{
+			submission: durable.TurnSubmission{ConversationID: durable.RootConversationID, TurnKey: "pending"},
+			start:      generationStart{Request: requestState{ID: "pending", Model: want}},
 		})
-		if err != nil {
-			return err
-		}
-		return tx.PutDocument(stateDocument, persistedState{Active: id})
+		return err
 	}); err != nil {
 		t.Fatal(err)
 	}

@@ -5,13 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/sdk/durabletool"
 	"github.com/tsukisic/dura/transcript"
 )
 
@@ -26,23 +26,23 @@ func (provider terminalRecoveryProvider) Stream(
 func TestTerminalGenerationRecovery(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	for _, tc := range []struct {
-		status durable.TaskStatus
+		task   durable.TaskStatus
+		status durable.SubmissionStatus
 		reason string
-		prompt bool
 	}{
-		{status: durable.Faulted, reason: "generation crashed"},
-		{status: durable.Orphaned, reason: "missing_task"},
-		{status: durable.Canceled, reason: "stop requested", prompt: true},
+		{durable.Faulted, durable.SubmissionFailed, "generation crashed"},
+		{durable.Canceled, durable.SubmissionCanceled, "stop requested"},
+		{durable.Failed, durable.SubmissionFailed, modelRetryCanceled},
 	} {
-		t.Run(string(tc.status), func(t *testing.T) {
+		t.Run(tc.reason, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			path := filepath.Join(t.TempDir(), "session.sqlite")
-			seedTerminalGeneration(t, ctx, path, tc.status, tc.reason)
+			id := seedTerminalGeneration(t, ctx, path, tc.task, tc.reason)
 
 			var requests []agent.Request
-			config := sdk.Config{Model: "test", Provider: terminalRecoveryProvider(
-				func(_ context.Context, request agent.Request) (agent.Reply, error) {
+			config := sdk.Config{Model: "test", Provider: whiteboxProvider(
+				func(_ context.Context, request agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
 					requests = append(requests, request)
 					return agent.Reply{
 						Content: []agent.Block{{Type: "text", Text: "continued"}}, StopReason: "stop",
@@ -58,54 +58,29 @@ func TestTerminalGenerationRecovery(t *testing.T) {
 					t.Error(err)
 				}
 			})
-			if !s.HasPending() {
-				t.Fatal("terminal generation pointer was not restored")
+			task, err := s.rt.GetTask(ctx, id)
+			if err != nil || task.Status != tc.task || task.Error != tc.reason {
+				t.Fatalf("reopened task = %+v, %v", task, err)
 			}
-			var recoveryErr error
-			if tc.prompt {
-				recoveryErr = s.Prompt(ctx, "prompt submitted during recovery")
-			} else {
-				recoveryErr = s.Resume(ctx)
-			}
-			if recoveryErr == nil || !strings.Contains(recoveryErr.Error(), tc.reason) {
-				t.Fatalf("recovery error = %v, want %q", recoveryErr, tc.reason)
-			}
-			if errors.Is(recoveryErr, context.Canceled) != (tc.status == durable.Canceled) {
-				t.Fatalf("recovery cancellation = %v", recoveryErr)
-			}
-			if s.HasPending() || s.Busy() || len(requests) != 0 {
-				t.Fatalf("after recovery: pending = %t, busy = %t, provider requests = %d",
-					s.HasPending(), s.Busy(), len(requests))
+			sub, active, found, err := ReadTurn(ctx, path, durable.RootConversationID, "seed")
+			if err != nil || !found || sub.GenerationID != id || sub.Status != string(tc.status) ||
+				sub.Error != tc.reason || sub.Summary != "partial answer" || active != 0 || s.HasPending() {
+				t.Fatalf("reopened turn = %+v, active=%d, found=%t, %v", sub, active, found, err)
 			}
 			state, err := s.readTaskState(ctx)
-			if err != nil || state.Active != 0 || state.Aborted {
-				t.Fatalf("retired generation state = %+v, %v", state, err)
+			wantQueued := 1
+			if tc.task == durable.Canceled {
+				wantQueued = 0
 			}
-			if tc.status == durable.Canceled {
-				if len(state.Steer) != 0 || len(state.FollowUp) != 0 {
-					t.Fatalf("canceled generation should prune non-keep queues, got %+v", state)
-				}
-			} else {
-				// Failure / orphaned recovery retains unconsumed queued inputs instead of dropping them.
-				if len(state.Steer) != 1 || len(state.FollowUp) != 1 {
-					t.Fatalf("failed/orphaned generation should retain queues, got steer=%d followUp=%d", len(state.Steer), len(state.FollowUp))
-				}
-				// Clear retained queues before testing fresh continuation prompt below.
-				if _, err := s.Queue(ctx, true); err != nil {
-					t.Fatal(err)
-				}
+			if err != nil || state.Aborted || len(state.Steer) != wantQueued || len(state.FollowUp) != wantQueued {
+				t.Fatalf("settled queues = %+v, %v", state, err)
 			}
-			checkRecoveredToolPair(t, s.Messages())
-
-			if err := s.Close(); err != nil {
+			progress, err := s.Progress(ctx)
+			if err != nil || (progress.RunFailure != nil) != (tc.task == durable.Faulted) {
+				t.Fatalf("reopened progress = %+v, %v", progress, err)
+			}
+			if _, err := s.Queue(ctx, true); err != nil {
 				t.Fatal(err)
-			}
-			s, err = Open(ctx, path, config)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if s.HasPending() {
-				t.Fatal("retired generation restored as pending")
 			}
 			checkRecoveredToolPair(t, s.Messages())
 			if err := s.Prompt(ctx, "new prompt"); err != nil {
@@ -115,9 +90,6 @@ func TestTerminalGenerationRecovery(t *testing.T) {
 				t.Fatalf("continuation requests = %+v", requests)
 			}
 			checkRecoveredToolPair(t, requests[0].Messages[:4])
-			if last := requests[0].Messages[4]; last.Role != "user" || last.Content[0].Text != "new prompt" {
-				t.Fatalf("continuation prompt = %+v", last)
-			}
 		})
 	}
 }
@@ -132,7 +104,7 @@ func checkRecoveredToolPair(t *testing.T, messages []agent.Message) {
 	}
 }
 
-func seedTerminalGeneration(t *testing.T, ctx context.Context, path string, status durable.TaskStatus, reason string) {
+func seedTerminalGeneration(t *testing.T, ctx context.Context, path string, status durable.TaskStatus, reason string) durable.TaskID {
 	t.Helper()
 	rt, err := durable.Open(path)
 	if err != nil {
@@ -143,30 +115,40 @@ func seedTerminalGeneration(t *testing.T, ctx context.Context, path string, stat
 			t.Error(err)
 		}
 	}()
+	s := &Session{rt: rt, lifeCtx: ctx}
 	err = rt.Register(durable.TaskDefinition{
 		Kind: generationKind, Version: schemaVersion, InitialPhase: phaseToolTasks,
 		Phases: map[string]durable.PhaseFunc{
 			phaseToolTasks: func(context.Context, *durable.TaskContext) error { return errors.New(reason) },
 		},
+		Abort: abortGeneration, OnTerminal: s.settleGenerationTx,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	var id durable.TaskID
-	err = rt.Transaction(ctx, func(tx *durable.Tx) error {
-		var err error
-		id, err = tx.Submit(durable.Submission{Kind: generationKind, Version: schemaVersion})
+	if err := rt.Transaction(ctx, func(tx *durable.Tx) error {
+		state := persistedState{
+			Steer:    []QueuedMessage{{Message: textMessage("user", "queued steer")}},
+			FollowUp: []QueuedMessage{{Message: textMessage("user", "queued follow-up")}},
+		}
+		sub, err := s.admitSubmission(tx, &state, admission{
+			submission: durable.TurnSubmission{ConversationID: durable.RootConversationID, TurnKey: "seed"},
+			entries:    []transcript.Entry{transcript.MessageEntry(textMessage("user", "original prompt"))},
+		})
+		id = sub.GenerationID
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Transaction(ctx, func(tx *durable.Tx) error {
+		state, err := readState(tx)
 		if err != nil {
 			return err
 		}
-		state := persistedState{
-			Active: id, Aborted: status == durable.Canceled,
-			Steer:    []QueuedMessage{{Message: textMessage("user", "stale steer")}},
-			FollowUp: []QueuedMessage{{Message: textMessage("user", "stale follow-up")}},
-		}
 		for _, message := range []agent.Message{
-			textMessage("user", "original prompt"),
 			{Role: "assistant", Content: []agent.Block{
+				{Type: "text", Text: "partial answer"},
 				{Type: "tool_call", ID: "first", Name: "effect", Arguments: json.RawMessage(`{}`)},
 				{Type: "tool_call", ID: "second", Name: "effect", Arguments: json.RawMessage(`{}`)},
 			}},
@@ -178,30 +160,339 @@ func seedTerminalGeneration(t *testing.T, ctx context.Context, path string, stat
 			}
 		}
 		return nil
-	})
-	if err != nil {
+	}); err != nil {
 		t.Fatal(err)
 	}
-
-	if status == durable.Orphaned {
-		if err := rt.Close(); err != nil {
-			t.Fatal(err)
-		}
-		rt, err = durable.Open(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	if status == durable.Canceled || status == durable.Orphaned {
-		if err := rt.Cancel(ctx, id, "stop requested"); err != nil {
+	if status != durable.Faulted {
+		if err := rt.Cancel(ctx, id, reason); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if err := rt.RunUntilIdle(ctx); err != nil {
 		t.Fatal(err)
 	}
-	task, err := rt.GetTask(ctx, id)
-	if err != nil || task.Status != status || task.Error != reason {
-		t.Fatalf("seed terminal task = %+v, %v", task, err)
+	return id
+}
+
+func TestChildFaultSettlementRollsBackSignalAndLease(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "child.sqlite")
+	resolveErr := errors.New("child provider unavailable")
+	callbackErr := errors.New("reject child settlement")
+	reject := true
+	notified := make(chan durable.TurnSubmission, 2)
+	s, err := OpenWithOptions(ctx, path, sdk.Config{
+		Model: "test",
+		Provider: terminalRecoveryProvider(func(context.Context, agent.Request) (agent.Reply, error) {
+			return agent.Reply{}, errors.New("unexpected root provider call")
+		}),
+	}, Options{
+		ChildResolver: func(context.Context, *Session, string) (ChildSpec, error) {
+			return ChildSpec{}, resolveErr
+		},
+		OnChildSettleTx: func(tx *durable.Tx, sub durable.TurnSubmission, _ string) error {
+			if err := tx.DeleteWriteLeasesByConversation(sub.ConversationID); err != nil {
+				return err
+			}
+			if reject {
+				return callbackErr
+			}
+			return nil
+		},
+		OnChildSettled: func(sub durable.TurnSubmission, _ string) { notified <- sub },
+		Tasks: []durable.TaskDefinition{{
+			Kind: "external-waiter", Version: 1, InitialPhase: "park",
+			Phases: map[string]durable.PhaseFunc{
+				"park": func(ctx context.Context, task *durable.TaskContext) error {
+					return task.Commit(ctx, func(tx *durable.Tx) error {
+						return tx.Sleep("park", nil, time.Time{}, "unrelated-wake")
+					})
+				},
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	req := ChildTurnRequest{ConversationID: "child", TurnKey: "child-turn", Prompt: "fault",
+		NotifyKey: "child-done"}
+	var id durable.TaskID
+	if err := s.Transaction(ctx, func(tx *durable.Tx) error {
+		// The waiter stays parked so the test can inspect the committed signal.
+		waiter, err := tx.Submit(durable.Submission{Kind: "external-waiter", Version: 1})
+		if err != nil {
+			return err
+		}
+		req.NotifyTaskID = waiter
+		receipt, err := s.SubmitChildTurnTx(tx, req)
+		if err != nil {
+			return err
+		}
+		id = receipt.Submission.GenerationID
+		return tx.PutWriteLease(durable.WriteLease{
+			LeaseKey: "child-lease", ConversationID: req.ConversationID, TaskID: id, Path: dir,
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.rt.RunUntilIdle(ctx); !errors.Is(err, callbackErr) {
+		t.Fatalf("rejected settlement: %v", err)
+	}
+	if err := s.Transaction(ctx, func(tx *durable.Tx) error {
+		task, err := tx.GetTask(id)
+		if err != nil {
+			return err
+		}
+		state, err := readStateConv(tx, req.ConversationID)
+		if err != nil {
+			return err
+		}
+		sub, err := tx.SubmissionByGeneration(id)
+		if err != nil {
+			return err
+		}
+		leases, err := tx.ListWriteLeases()
+		if err != nil {
+			return err
+		}
+		signal, _, err := tx.ReadSignal(req.NotifyTaskID, req.NotifyKey)
+		if err != nil {
+			return err
+		}
+		if task.Status.Terminal() || state.Active != id || sub.Status != durable.SubmissionRunning ||
+			len(leases) != 1 || signal != "" || len(notified) != 0 {
+			t.Errorf("rollback task=%+v active=%d submission=%+v leases=%+v signal=%q callbacks=%d",
+				task, state.Active, sub, leases, signal, len(notified))
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	reject = false
+	if err := s.rt.RunUntilIdle(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case sub := <-notified:
+		if sub.GenerationID != id || sub.Status != durable.SubmissionFailed || sub.Error != resolveErr.Error() {
+			t.Fatalf("terminal callback = %+v", sub)
+		}
+	default:
+		t.Fatal("missing terminal callback")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Open SQLite directly so Session startup cannot remove a stale lease.
+	rt, err := durable.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := rt.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := rt.Transaction(ctx, func(tx *durable.Tx) error {
+		task, err := tx.GetTask(id)
+		if err != nil {
+			return err
+		}
+		state, err := readStateConv(tx, req.ConversationID)
+		if err != nil {
+			return err
+		}
+		sub, err := tx.SubmissionByGeneration(id)
+		if err != nil {
+			return err
+		}
+		leases, err := tx.ListWriteLeases()
+		if err != nil {
+			return err
+		}
+		signal, raw, err := tx.ReadSignal(req.NotifyTaskID, req.NotifyKey)
+		if err != nil {
+			return err
+		}
+		var result durable.SubmissionSettled
+		if err := json.Unmarshal(raw, &result); err != nil {
+			return err
+		}
+		if task.Status != durable.Faulted || state.Active != 0 || sub.Status != durable.SubmissionFailed ||
+			len(leases) != 0 || signal != "delivered" || result.GenerationID != id ||
+			result.Status != sub.Status || result.Error != task.Error || len(notified) != 0 {
+			t.Errorf("reopened task=%+v active=%d submission=%+v leases=%+v signal=%q:%+v extra callbacks=%d",
+				task, state.Active, sub, leases, signal, result, len(notified))
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRetryAndQueueAllUseNativeSubmissionsAfterReopen(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	path := filepath.Join(t.TempDir(), "turns.sqlite")
+	var calls int
+	config := sdk.Config{Model: "test", Provider: terminalRecoveryProvider(
+		func(_ context.Context, request agent.Request) (agent.Reply, error) {
+			calls++
+			switch calls {
+			case 1:
+				return agent.Reply{}, errors.New("first attempt failed")
+			case 2:
+				if len(request.Messages) != 1 || request.Messages[0].Content[0].Text != "original" {
+					t.Errorf("retry messages: %+v", request.Messages)
+				}
+			case 3:
+				tail := request.Messages[len(request.Messages)-2:]
+				if tail[0].Content[0].Text != "queue one" || tail[1].Content[0].Text != "queue two" {
+					t.Errorf("queue order: %+v", tail)
+				}
+			}
+			return agent.Reply{Content: []agent.Block{{Type: "text", Text: "answer"}}, StopReason: "stop"}, nil
+		},
+	)}
+	s, err := Open(ctx, path, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	base, err := s.PromptWithKey(ctx, "base", "original")
+	if err != nil || base.Status != "failed" {
+		t.Fatalf("base outcome = %+v, %v", base, err)
+	}
+	if err := s.RetryFailedTurn(ctx, "base", "retry"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Controls().SetQueueMode(false, sdk.QueueAll); err != nil {
+		t.Fatal(err)
+	}
+	for _, prompt := range []string{"queue one", "queue two"} {
+		if err := s.FollowUpKeep(textMessage("user", prompt)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Resume(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(ctx, path, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s = reopened
+	if err := s.RetryFailedTurn(ctx, "base", "retry"); err != nil || calls != 3 {
+		t.Fatalf("replay retry: provider calls=%d, %v", calls, err)
+	}
+	if err := s.Transaction(ctx, func(tx *durable.Tx) error {
+		retry, err := tx.SubmissionByKey(durable.RootConversationID, "retry")
+		if err != nil {
+			return err
+		}
+		queued, err := tx.LatestSubmission(durable.RootConversationID)
+		if err != nil {
+			return err
+		}
+		user, err := tx.EntryByID(durable.RootConversationID, queued.UserEntryID)
+		if err != nil {
+			return err
+		}
+		entry, err := decodeEntry(user)
+		if err != nil {
+			return err
+		}
+		state, err := readState(tx)
+		if err != nil {
+			return err
+		}
+		if retry.Status != durable.SubmissionCompleted || retry.UserEntryID != base.UserEntryID ||
+			retry.InputHash != hashTurnPrompt("original") || queued.Status != durable.SubmissionCompleted ||
+			queued.TurnKey == "retry" || queued.InputHash != "" || entry.Message.Content[0].Text != "queue two" ||
+			state.Active != 0 || len(state.FollowUp) != 0 {
+			t.Errorf("retry=%+v queued=%+v last user=%+v active=%d follow-ups=%d",
+				retry, queued, entry.Message, state.Active, len(state.FollowUp))
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestKeyedParkedAbortReplaysCommittedCancellation(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	path := filepath.Join(t.TempDir(), "park.sqlite")
+	var calls int
+	tool := durabletool.ToolRegistration{
+		Definition: agent.ToolSpec{Name: "park"},
+		Run: func(context.Context, durabletool.ToolInvocation) (durabletool.ToolExecution, error) {
+			return durabletool.ToolExecution{Park: &durabletool.ToolPark{Signals: []string{"continue"}}}, nil
+		},
+	}
+	cfg := sdk.Config{Model: "test", Tools: []agent.Tool{tool}, Provider: terminalRecoveryProvider(
+		func(context.Context, agent.Request) (agent.Reply, error) {
+			calls++
+			return agent.Reply{StopReason: "tool_use", Content: []agent.Block{{
+				Type: "tool_call", ID: "parked-call", Name: "park", Arguments: json.RawMessage(`{}`),
+			}}}, nil
+		},
+	)}
+	s, err := Open(ctx, path, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	parked, err := s.PromptWithKey(ctx, "parked", "cancel me")
+	if !errors.Is(err, durabletool.ErrSessionParked) {
+		t.Fatalf("parked outcome = %+v, %v", parked, err)
+	}
+	s.Abort()
+	if err := s.rt.RunForegroundUntilIdle(ctx); err != nil {
+		t.Fatal(err)
+	}
+	turn, active, found, err := ReadTurn(ctx, path, durable.RootConversationID, "parked")
+	if err != nil || !found || turn.Status != "canceled" || active != 0 || turn.GenerationID != parked.GenerationID {
+		t.Fatalf("turn before foreground retirement = %+v, active=%d, found=%t, %v", turn, active, found, err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Open(ctx, path, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s = reopened
+	replayed, err := s.PromptWithKey(ctx, "parked", "cancel me")
+	if err != nil || replayed.Status != "canceled" || replayed.GenerationID != parked.GenerationID ||
+		replayed.UserEntryID != parked.UserEntryID || calls != 1 || s.HasPending() {
+		t.Fatalf("replay = %+v, calls=%d pending=%t, %v", replayed, calls, s.HasPending(), err)
+	}
+	messages := s.Messages()
+	if len(messages) != 3 || messages[2].Role != "tool" || messages[2].ToolCallID != "parked-call" {
+		t.Fatalf("reopened tool exchange = %+v", messages)
 	}
 }

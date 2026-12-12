@@ -523,7 +523,7 @@ func TestPR3a_ParentAbortCancelsForegroundKeepsBackgroundAndCancelAllCancelsAll(
 
 // TestPR3a_R1_F1_ChildFaultWithoutProviderSettlesWithoutDeadlock verifies F1:
 // When a child conversation faults (e.g. TreeManager has nil Provider while
-// spawning with wait:true), onGenerationFault settles directly inside the
+// spawning with wait:true), the generation terminal callback settles inside the
 // existing transaction without opening a nested transaction or deadlocking.
 func TestPR3a_R1_F1_ChildFaultWithoutProviderSettlesWithoutDeadlock(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())

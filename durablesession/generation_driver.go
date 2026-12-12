@@ -219,38 +219,11 @@ func classifyLocalBackgroundWait(graph durable.TaskGraph, genID durable.TaskID) 
 	return false, waitBg, sleepingTools
 }
 
-func (s *Session) abortGeneration(ctx context.Context, task *durable.TaskContext) error {
-	snapshot := task.Task()
-	status := "canceled"
-	errMsg := snapshot.CancelReason
-	err := task.Commit(ctx, func(tx *durable.Tx) error {
-		if snapshot.CancelReason == modelRetryCanceled {
-			status = "failed"
-		}
-		if s.isChild() {
-			state, err := s.readStateTx(tx)
-			if err != nil {
-				return err
-			}
-			if err := s.clearLiveProgressTx(tx); err != nil {
-				return err
-			}
-			if err := s.settleTurnSubmissionTx(tx, snapshot.ID, status, errMsg); err != nil {
-				return err
-			}
-			if state.Active == snapshot.ID {
-				if err := s.putStateTx(tx, state.idle()); err != nil {
-					return err
-				}
-			}
-		}
-		if snapshot.CancelReason == modelRetryCanceled {
+func abortGeneration(ctx context.Context, task *durable.TaskContext) error {
+	return task.Commit(ctx, func(tx *durable.Tx) error {
+		if task.Task().CancelReason == modelRetryCanceled {
 			return tx.Fail(modelRetryCanceled, nil)
 		}
 		return tx.Abort(nil)
 	})
-	if err == nil {
-		s.notifyTurnEnd(snapshot.ID, status, errMsg)
-	}
-	return err
 }

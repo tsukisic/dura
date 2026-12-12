@@ -40,7 +40,8 @@ type Options struct {
 	// conversation's submission reaches a terminal status.
 	OnChildSettleTx func(tx *durable.Tx, sub durable.TurnSubmission, summary string) error
 	// OnChildSettled is invoked after the settlement transaction commits for a
-	// child conversation's submission.
+	// child conversation's submission. The callback must not block the writer
+	// or open a runtime transaction.
 	OnChildSettled func(sub durable.TurnSubmission, summary string)
 }
 

@@ -244,7 +244,7 @@ func (r *Runtime) reserve(ctx context.Context, last TaskID, scope scheduleScope,
 				}
 				if !live {
 					worked = true
-					return tx.settle(row.ID, row.heldStatus, row.Result, row.Error)
+					return tx.settle(row.Task, row.heldStatus, row.Result, row.Error)
 				}
 				continue
 			}
@@ -260,11 +260,11 @@ func (r *Runtime) reserve(ctx context.Context, last TaskID, scope scheduleScope,
 				}
 				if blocked != "" {
 					worked = true
-					return tx.settle(row.ID, Orphaned, nil, string(blocked))
+					return tx.settle(row.Task, Orphaned, nil, string(blocked))
 				}
 				if def.Abort == nil {
 					worked = true
-					return tx.settle(row.ID, Canceled, nil, row.CancelReason)
+					return tx.settle(row.Task, Canceled, nil, row.CancelReason)
 				}
 			}
 			if r.restartLimit > 0 && row.Restarts >= r.restartLimit {
@@ -432,7 +432,7 @@ func (tx *Tx) fault(row storedTask, def TaskDefinition, reason string) error {
 			return err
 		}
 	}
-	return tx.settle(row.ID, Faulted, nil, reason)
+	return tx.settle(row.Task, Faulted, nil, reason)
 }
 
 func (tx *Tx) reconcileFailFast(candidates []storedTask) error {

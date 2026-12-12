@@ -62,6 +62,7 @@ type Session struct {
 	entries             []transcript.Entry
 	messages            []agent.Message
 	pending             durable.TaskID
+	retiredMessages     []transcript.Entry // committed tool results awaiting foreground event delivery
 	traceID             string
 	active              *operation
 	closed              bool
@@ -157,8 +158,8 @@ func openSession(ctx context.Context, path string, config sdk.Config, opts Optio
 			phaseToolTasks:  s.routePhase((*Session).finishToolTasks),
 			phaseRetry:      s.routePhase((*Session).retryModelPhase),
 		},
-		Abort:   s.routePhase((*Session).abortGeneration),
-		OnFault: s.onGenerationFault,
+		Abort:      abortGeneration,
+		OnTerminal: s.settleGenerationTx,
 	})
 	if err == nil {
 		err = s.registerCompaction()
@@ -735,42 +736,14 @@ func (s *Session) submit(ctx context.Context, message agent.Message, start gener
 		if err != nil {
 			return err
 		}
-		id, err = tx.Submit(durable.Submission{
-			Key: turnKey, Kind: generationKind, Version: schemaVersion, Input: start,
+		sub, err := s.admitSubmission(tx, &state, admission{
+			submission: durable.TurnSubmission{
+				ConversationID: durable.RootConversationID, TurnKey: turnKey, InputHash: inputHash,
+			},
+			start: start, entries: entries, traceID: agent.IdentityFromContext(ctx).TraceID,
 		})
-		if err != nil {
-			return err
-		}
-		state.Active = id
-		if err := s.clearProgress(tx); err != nil {
-			return err
-		}
-		if reqTrace := agent.IdentityFromContext(ctx).TraceID; reqTrace != "" {
-			state.TraceID = reqTrace
-		} else if state.TraceID == "" {
-			state.TraceID = rand.Text()
-		}
-		if state.SessionID == "" {
-			state.SessionID = rand.Text()
-		}
-		traceID = state.TraceID
-		sessionID = state.SessionID
-		for i := range entries {
-			if err := appendEntry(tx, &state, &entries[i]); err != nil {
-				return err
-			}
-		}
-		if _, err := tx.PutSubmission(durable.TurnSubmission{
-			ConversationID: durable.RootConversationID,
-			TurnKey:        turnKey,
-			InputHash:      inputHash,
-			GenerationID:   id,
-			UserEntryID:    entries[len(entries)-1].ID,
-			Status:         durable.SubmissionRunning,
-		}); err != nil {
-			return err
-		}
-		return nil
+		id, traceID, sessionID = sub.GenerationID, state.TraceID, state.SessionID
+		return err
 	})
 	if err == nil {
 		s.mu.Lock()
@@ -825,26 +798,6 @@ func (s *Session) submitQueued(ctx context.Context, start generationStart) (dura
 		if err != nil {
 			return err
 		}
-		id, err = tx.Submit(durable.Submission{
-			Key: turnKey, Kind: generationKind, Version: schemaVersion, Input: start,
-		})
-		if err != nil {
-			return err
-		}
-		state.Active = id
-		if err := s.clearProgress(tx); err != nil {
-			return err
-		}
-		if reqTrace := agent.IdentityFromContext(ctx).TraceID; reqTrace != "" {
-			state.TraceID = reqTrace
-		} else if state.TraceID == "" {
-			state.TraceID = rand.Text()
-		}
-		if state.SessionID == "" {
-			state.SessionID = rand.Text()
-		}
-		traceID = state.TraceID
-		sessionID = state.SessionID
 		entries = make([]transcript.Entry, 0, len(incomplete)+len(inputs))
 		entries = append(entries, incomplete...)
 		for i, input := range inputs {
@@ -854,25 +807,12 @@ func (s *Session) submitQueued(ctx context.Context, start generationStart) (dura
 			}
 			entries = append(entries, entry)
 		}
-		for i := range entries {
-			if err := appendEntry(tx, &state, &entries[i]); err != nil {
-				return err
-			}
-		}
-		userEntryID := ""
-		if len(entries) > 0 {
-			userEntryID = entries[len(entries)-1].ID
-		}
-		if _, err := tx.PutSubmission(durable.TurnSubmission{
-			ConversationID: durable.RootConversationID,
-			TurnKey:        turnKey,
-			GenerationID:   id,
-			UserEntryID:    userEntryID,
-			Status:         durable.SubmissionRunning,
-		}); err != nil {
-			return err
-		}
-		return nil
+		sub, err := s.admitSubmission(tx, &state, admission{
+			submission: durable.TurnSubmission{ConversationID: durable.RootConversationID, TurnKey: turnKey},
+			start:      start, entries: entries, traceID: agent.IdentityFromContext(ctx).TraceID,
+		})
+		id, traceID, sessionID = sub.GenerationID, state.TraceID, state.SessionID
+		return err
 	})
 	if err == nil && id != 0 {
 		s.mu.Lock()
@@ -959,61 +899,43 @@ func (s *Session) drive(op *operation, id durable.TaskID) error {
 }
 
 func (s *Session) retire(ctx context.Context, task durable.Task) error {
-	var missing []transcript.Entry
-	if task.Kind == generationKind && task.Status != durable.Completed {
-		missing = incompleteToolResults(s.Messages())
-	}
-	var entries []transcript.Entry
-	if err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
-		state, err := readState(tx)
-		if err != nil {
+	if task.Kind == compactionKind {
+		if err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
+			state, err := s.readStateTx(tx)
+			if err != nil || state.Active == 0 {
+				return err
+			}
+			if state.Active != task.ID {
+				return transcript.ErrStoreConflict
+			}
+			if task.Status == durable.Canceled || state.Aborted {
+				state.Steer = pruneAbortedQueue(state.Steer)
+				state.FollowUp = pruneAbortedQueue(state.FollowUp)
+			}
+			return s.putStateTx(tx, state.idle())
+		}); err != nil {
 			return err
 		}
-		if state.Active == 0 {
-			if task.Kind == generationKind {
-				if err := settleTurnSubmission(tx, task.ID, turnStatusFromTask(task), task.Error); err != nil {
-					return err
-				}
-				return tx.PutDocument(stateDocument, state)
-			}
-			return nil
-		}
-		if state.Active != task.ID {
-			return transcript.ErrStoreConflict
-		}
-		// The scheduler can settle a task between the assistant's tool calls
-		// and their results. Close the tool exchange as we clear the generation.
-		entries = missing
-		for i := range entries {
-			if err := appendEntry(tx, &state, &entries[i]); err != nil {
-				return err
-			}
-		}
-		if task.Kind == generationKind {
-			if err := s.clearLiveProgressTx(tx); err != nil {
-				return err
-			}
-			if err := settleTurnSubmission(tx, task.ID, turnStatusFromTask(task), task.Error); err != nil {
-				return err
-			}
-		}
-		if task.Status == durable.Canceled || state.Aborted {
-			state.Steer = pruneAbortedQueue(state.Steer)
-			state.FollowUp = pruneAbortedQueue(state.FollowUp)
-		}
-		return tx.PutDocument(stateDocument, state.idle())
-	}); err != nil {
-		return err
 	}
+	s.retireProjection(task.ID)
+	return nil
+}
+
+func (s *Session) retireProjection(id durable.TaskID) {
 	s.mu.Lock()
+	if s.pending != id {
+		s.mu.Unlock()
+		return
+	}
 	s.pending = 0
 	s.inputCalls.Cancel()
+	entries := s.retiredMessages
+	s.retiredMessages = nil
 	s.mu.Unlock()
 	s.releasePin()
 	for _, entry := range entries {
-		s.publishMessage(entry, false)
+		s.emit(agent.Event{Type: agent.EventMessageEnd, EntryID: entry.ID, Message: entry.Message})
 	}
-	return nil
 }
 
 func (s *Session) markAborted(ctx context.Context, id durable.TaskID) error {

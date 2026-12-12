@@ -2,7 +2,6 @@ package durablesession
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"slices"
@@ -174,6 +173,34 @@ func (s *Session) SubmitChildTurnTx(tx *durable.Tx, req ChildTurnRequest) (Child
 	if req.TurnKey == "" {
 		return ChildTurnReceipt{}, errors.New("durablesession: child turn requires a turn key")
 	}
+
+	inputHash := hashTurnPrompt(req.Prompt)
+	state, err := readStateConv(tx, req.ConversationID)
+	if err != nil {
+		return ChildTurnReceipt{}, err
+	}
+	if existing, err := tx.SubmissionByKey(req.ConversationID, req.TurnKey); err == nil {
+		if existing.InputHash != inputHash {
+			return ChildTurnReceipt{}, fmt.Errorf("%w: child turn key %q input mismatch", durable.ErrConflict, req.TurnKey)
+		}
+		if err := validateSubmissionReplay(tx, state, existing); err != nil {
+			return ChildTurnReceipt{}, err
+		}
+		if req.NotifyTaskID != 0 && req.NotifyKey != "" && !existing.Status.Terminal() {
+			updated, subErr := tx.SubscribeSubmission(req.ConversationID, req.TurnKey, req.NotifyTaskID, req.NotifyKey)
+			if subErr != nil {
+				return ChildTurnReceipt{}, subErr
+			}
+			existing = updated
+		}
+		return ChildTurnReceipt{Submission: existing}, nil
+	} else if !errors.Is(err, durable.ErrNotFound) {
+		return ChildTurnReceipt{}, err
+	}
+
+	if state.Active != 0 {
+		return ChildTurnReceipt{}, sdk.ErrBusy
+	}
 	parentID := req.ParentID
 	if parentID == "" {
 		parentID = durable.RootConversationID
@@ -196,108 +223,58 @@ func (s *Session) SubmitChildTurnTx(tx *durable.Tx, req ChildTurnRequest) (Child
 		return ChildTurnReceipt{}, err
 	}
 
-	inputHash := hashTurnPrompt(req.Prompt)
-	if existing, err := tx.SubmissionByKey(req.ConversationID, req.TurnKey); err == nil {
-		if existing.InputHash != inputHash {
-			return ChildTurnReceipt{}, fmt.Errorf("%w: child turn key %q input mismatch", durable.ErrConflict, req.TurnKey)
-		}
-		if req.NotifyTaskID != 0 && req.NotifyKey != "" && !existing.Status.Terminal() {
-			updated, subErr := tx.SubscribeSubmission(req.ConversationID, req.TurnKey, req.NotifyTaskID, req.NotifyKey)
-			if subErr != nil {
-				return ChildTurnReceipt{}, subErr
-			}
-			existing = updated
-		}
-		return ChildTurnReceipt{Submission: existing}, nil
-	} else if !errors.Is(err, durable.ErrNotFound) {
-		return ChildTurnReceipt{}, err
-	}
-
-	state, err := readStateConv(tx, req.ConversationID)
-	if err != nil {
-		return ChildTurnReceipt{}, err
-	}
-	if state.Active != 0 {
-		activeTask, taskErr := tx.GetTask(state.Active)
-		if taskErr == nil && !activeTask.Status.Terminal() {
-			return ChildTurnReceipt{}, sdk.ErrBusy
-		}
-		state = state.idle()
-	}
-
-	genID, err := tx.Submit(durable.Submission{
-		Key:            req.ConversationID + ":" + req.TurnKey,
-		Kind:           generationKind,
-		Version:        schemaVersion,
-		ConversationID: req.ConversationID,
-		Background:     true,
-		Input:          generationStart{},
+	entries := []transcript.Entry{transcript.MessageEntry(textMessage("user", req.Prompt))}
+	entries[0].ID = req.TurnKey + ":user"
+	entries[0].Time = root.rt.Now().UTC()
+	sub, err := root.admitSubmission(tx, &state, admission{
+		submission: durable.TurnSubmission{
+			ConversationID: req.ConversationID, TurnKey: req.TurnKey, InputHash: inputHash,
+			NotifyTaskID: req.NotifyTaskID, NotifyKey: req.NotifyKey,
+		},
+		entries: entries, traceID: root.TraceID(),
 	})
 	if err != nil {
 		return ChildTurnReceipt{}, err
 	}
 
-	if err := root.clearConversationProgress(tx, req.ConversationID, true); err != nil {
-		return ChildTurnReceipt{}, err
-	}
-	state.Active = genID
-	state.Aborted = false
-	state.TurnCount = 0
-	if state.TraceID == "" {
-		state.TraceID = root.TraceID()
-	}
-	if state.SessionID == "" {
-		state.SessionID = rand.Text()
-	}
-
-	userEntry := transcript.MessageEntry(textMessage("user", req.Prompt))
-	userEntry.ID = req.TurnKey + ":user"
-	userEntry.ParentID = state.head()
-	userEntry.Time = root.rt.Now().UTC()
-	if err := appendEntryConv(tx, req.ConversationID, &state, &userEntry); err != nil {
-		return ChildTurnReceipt{}, err
-	}
-
-	sub, err := tx.PutSubmission(durable.TurnSubmission{
-		ConversationID: req.ConversationID,
-		TurnKey:        req.TurnKey,
-		InputHash:      inputHash,
-		GenerationID:   genID,
-		UserEntryID:    userEntry.ID,
-		Status:         durable.SubmissionRunning,
-		NotifyTaskID:   req.NotifyTaskID,
-		NotifyKey:      req.NotifyKey,
-	})
-	if err != nil {
-		return ChildTurnReceipt{}, err
-	}
-
-	entryCopy := userEntry
+	userEntry := entries[0]
 	convID := req.ConversationID
 	tx.AfterCommit(func() {
-		root.publishChildEntry(convID, entryCopy)
+		if child := root.loadedConversation(convID); child != nil {
+			child.cacheCommittedMessages(entries, false)
+		}
 	})
 	return ChildTurnReceipt{Submission: sub, UserEntry: userEntry}, nil
 }
 
-func (s *Session) publishChildEntry(convID string, entry transcript.Entry) {
-	s.childrenMu.Lock()
-	child := s.children[convID]
-	s.childrenMu.Unlock()
-	if child == nil {
+// loadedConversation returns an existing projection without resolving a
+// provider or opening a transaction.
+func (s *Session) loadedConversation(convID string) *Session {
+	if convID == s.conversationID() {
+		return s
+	}
+	root := s.Root()
+	root.childrenMu.Lock()
+	defer root.childrenMu.Unlock()
+	return root.children[convID]
+}
+
+func (s *Session) cacheCommittedMessages(entries []transcript.Entry, emitOnRetire bool) {
+	if len(entries) == 0 {
 		return
 	}
-	child.mu.Lock()
-	defer child.mu.Unlock()
-	for i := len(child.entries) - 1; i >= 0; i-- {
-		if child.entries[i].ID == entry.ID {
-			return
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, entry := range entries {
+		if slices.ContainsFunc(s.entries, func(existing transcript.Entry) bool { return existing.ID == entry.ID }) {
+			continue
 		}
-	}
-	child.entries = append(child.entries, entry)
-	if entry.Message != nil {
+		s.entries = append(s.entries, entry)
+		if emitOnRetire {
+			s.retiredMessages = append(s.retiredMessages, entry)
+		}
 		if visible, included := transcript.ProjectMessage(*entry.Message); included {
-			child.messages = append(child.messages, visible)
+			s.messages = append(s.messages, visible)
 		}
 	}
 }
@@ -376,25 +353,23 @@ func (s *Session) resolveSession(ctx context.Context, convID string) (resolved *
 		return nil, err
 	}
 	child := &Session{
-		rt:              root.rt,
-		path:            root.path,
-		cwd:             childConfig.CWD,
-		convID:          convID,
-		root:            root,
-		maxTurns:        spec.MaxTurns,
-		childCloser:     spec.Close,
-		slotAcquire:     root.slotAcquire,
-		onChildSettleTx: root.onChildSettleTx,
-		onChildSettled:  root.onChildSettled,
-		autoCompaction:  childConfig.AutoCompaction,
-		controls:        controls,
-		hooks:           spec.Hooks,
-		traceRec:        spec.Trace,
-		testHook:        root.testHook,
-		provider:        spec.Config.Provider,
-		model:           spec.Config.Model,
-		baseModel:       spec.Config.Model,
-		system:          spec.Config.System,
+		rt:             root.rt,
+		path:           root.path,
+		cwd:            childConfig.CWD,
+		convID:         convID,
+		root:           root,
+		maxTurns:       spec.MaxTurns,
+		childCloser:    spec.Close,
+		slotAcquire:    root.slotAcquire,
+		autoCompaction: childConfig.AutoCompaction,
+		controls:       controls,
+		hooks:          spec.Hooks,
+		traceRec:       spec.Trace,
+		testHook:       root.testHook,
+		provider:       spec.Config.Provider,
+		model:          spec.Config.Model,
+		baseModel:      spec.Config.Model,
+		system:         spec.Config.System,
 	}
 	child.lifeCtx, child.cancelLife = context.WithCancel(context.WithoutCancel(root.lifeCtx))
 	defer func() {

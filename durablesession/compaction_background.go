@@ -13,23 +13,20 @@ import (
 func (s *Session) startBackgroundScheduler(ctx context.Context) error {
 	// Restart existing background work (compaction, subagent drivers, etc.)
 	// even when automatic compaction is disabled.
-	if s.autoCompaction.BackgroundThresholdTokens == 0 {
-		graph, err := s.rt.TaskGraph(ctx)
-		if err != nil {
-			return err
-		}
-		found := false
-		for _, node := range graph.Tasks {
-			if node.Background {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return nil
-		}
+	graph, err := s.rt.TaskGraph(ctx)
+	if err != nil {
+		return err
 	}
-	s.ensureBackgroundScheduler()
+	start := s.autoCompaction.BackgroundThresholdTokens > 0
+	for _, node := range graph.Tasks {
+		if node.Kind == generationKind && node.Blocked != "" {
+			return fmt.Errorf("durablesession: cannot recover generation %d v%d: %s", node.ID, node.Version, node.Blocked)
+		}
+		start = start || node.Background
+	}
+	if start {
+		s.ensureBackgroundScheduler()
+	}
 	return nil
 }
 

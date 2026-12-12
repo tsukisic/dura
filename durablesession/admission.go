@@ -1,0 +1,91 @@
+package durablesession
+
+import (
+	"context"
+	"crypto/rand"
+	"fmt"
+
+	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/transcript"
+)
+
+type admission struct {
+	submission durable.TurnSubmission
+	start      generationStart
+	entries    []transcript.Entry
+	traceID    string
+}
+
+// admitSubmission writes the new generation and its transcript input after
+// the caller has checked reentry and prepared the turn in the same transaction.
+func (s *Session) admitSubmission(tx *durable.Tx, state *persistedState, in admission) (durable.TurnSubmission, error) {
+	sub := in.submission
+	convID := sub.ConversationID
+	key := sub.TurnKey
+	child := convID != durable.RootConversationID
+	if child {
+		key = convID + ":" + key
+	}
+	id, err := tx.Submit(durable.Submission{
+		Key: key, Kind: generationKind, Version: schemaVersion, Input: in.start,
+		ConversationID: convID, Background: child,
+	})
+	if err != nil {
+		return durable.TurnSubmission{}, err
+	}
+	state.Active, state.Aborted, state.TurnCount = id, false, 0
+	if state.TraceID == "" || (!child && in.traceID != "") {
+		state.TraceID = in.traceID
+		if state.TraceID == "" {
+			state.TraceID = rand.Text()
+		}
+	}
+	if state.SessionID == "" {
+		state.SessionID = rand.Text()
+	}
+	if err := s.clearConversationProgress(tx, convID, true); err != nil {
+		return durable.TurnSubmission{}, err
+	}
+	for i := range in.entries {
+		entry := &in.entries[i]
+		entry.ParentID = state.head()
+		if err := appendEntryConv(tx, convID, state, entry); err != nil {
+			return durable.TurnSubmission{}, err
+		}
+	}
+	if len(in.entries) == 0 {
+		if err := putStateConv(tx, convID, *state); err != nil {
+			return durable.TurnSubmission{}, err
+		}
+	} else if sub.UserEntryID == "" {
+		sub.UserEntryID = in.entries[len(in.entries)-1].ID
+	}
+	sub.GenerationID, sub.Status = id, durable.SubmissionRunning
+	return tx.PutSubmission(sub)
+}
+
+// validateSubmission checks that a replay can use the existing receipt without
+// repairing state or installing a new request pin.
+func validateSubmission(task durable.Task, state persistedState, sub durable.TurnSubmission, convID string) error {
+	// The idle document no longer carries the local abort flag. A Failed
+	// receipt with context.Canceled can represent either submission outcome.
+	expected := generationSubmissionStatus(task, false)
+	if task.Status == durable.Failed && task.Error == context.Canceled.Error() && sub.Status == durable.SubmissionCanceled {
+		expected = durable.SubmissionCanceled
+	}
+	if task.Kind != generationKind || task.ConversationID != convID || sub.ConversationID != convID ||
+		sub.Status != expected || task.Status.Terminal() == (state.Active == task.ID) ||
+		(task.Status.Terminal() && sub.Error != task.Error) {
+		return fmt.Errorf("durablesession: inconsistent submission %q for generation %d: task=%s submission=%s active=%d",
+			sub.TurnKey, task.ID, task.Status, sub.Status, state.Active)
+	}
+	return nil
+}
+
+func validateSubmissionReplay(tx *durable.Tx, state persistedState, sub durable.TurnSubmission) error {
+	task, err := tx.GetTask(sub.GenerationID)
+	if err != nil {
+		return err
+	}
+	return validateSubmission(task, state, sub, sub.ConversationID)
+}

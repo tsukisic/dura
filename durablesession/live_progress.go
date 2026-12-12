@@ -221,14 +221,6 @@ func editProgressTx(tx *durable.Tx, convID string, edit func(*recoveryProgress))
 	return tx.PutConversationDocument(convID, liveDocument, after)
 }
 
-func (s *Session) clearProgress(tx *durable.Tx) error {
-	return s.clearConversationProgress(tx, s.conversationID(), true)
-}
-
-func (s *Session) clearLiveProgressTx(tx *durable.Tx) error {
-	return s.clearConversationProgress(tx, s.conversationID(), false)
-}
-
 func (s *Session) clearConversationProgress(tx *durable.Tx, convID string, clearFailure bool) error {
 	if err := editProgressTx(tx, convID, func(p *recoveryProgress) {
 		p.Retry = nil
@@ -239,14 +231,7 @@ func (s *Session) clearConversationProgress(tx *durable.Tx, convID string, clear
 		return err
 	}
 	tx.AfterCommit(func() {
-		target := s
-		if convID != s.conversationID() {
-			root := s.Root()
-			root.childrenMu.Lock()
-			target = root.children[convID]
-			root.childrenMu.Unlock()
-		}
-		if target != nil {
+		if target := s.loadedConversation(convID); target != nil {
 			target.live.mu.Lock()
 			target.live.assistant, target.live.tools = nil, nil
 			target.live.mu.Unlock()
