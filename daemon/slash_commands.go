@@ -40,8 +40,8 @@ func (h *connSessionHandle) AvailableCommands() []acp.AvailableCommand {
 	return []acp.AvailableCommand{
 		{
 			Name:        "mode",
-			Description: "Show or hot-switch execution policy (sandbox mode, backend, network, agents)",
-			Input:       &acp.AvailableCommandInput{Hint: "[read-only|workspace-write|danger-full-access] [backend=os|docker] [net=on|off] [agents=on|off]"},
+			Description: "Show or hot-switch execution policy (sandbox mode, network, agents)",
+			Input:       &acp.AvailableCommandInput{Hint: "[read-only|workspace-write|danger-full-access] [net=on|off] [agents=on|off]"},
 		},
 		{
 			Name:        "loop",
@@ -128,9 +128,8 @@ func (h *connSessionHandle) sessionPolicy() policy.EffectivePolicy {
 		mode = parsed
 	}
 	return policy.EffectivePolicy{
-		Version:        policy.PolicySnapshotVersion,
-		SandboxMode:    mode,
-		SandboxBackend: policy.BackendOS,
+		Version:     policy.PolicySnapshotVersion,
+		SandboxMode: mode,
 	}
 }
 
@@ -218,16 +217,15 @@ func (h *connSessionHandle) cmdLoop(ctx context.Context, args string) (string, e
 		return "", fmt.Errorf("marshal job policy snapshot: %w", err)
 	}
 	job := ScheduledJob{
-		ID:           "job-" + rand.Text()[:8],
-		Schedule:     schedule,
-		CWD:          h.entry.cwd,
-		Prompt:       prompt,
-		ExecMode:     execMode,
-		SandboxImage: h.entry.session.SandboxImageRef(),
-		Model:        h.entry.session.Model(),
-		PolicyJSON:   policyJSON,
-		Enabled:      true,
-		NextRunAt:    formatTS(nextAt),
+		ID:         "job-" + rand.Text()[:8],
+		Schedule:   schedule,
+		CWD:        h.entry.cwd,
+		Prompt:     prompt,
+		ExecMode:   execMode,
+		Model:      h.entry.session.Model(),
+		PolicyJSON: policyJSON,
+		Enabled:    true,
+		NextRunAt:  formatTS(nextAt),
 	}
 	created, err := h.registry.daemon.store.AddScheduledJob(ctx, job)
 	if err != nil {

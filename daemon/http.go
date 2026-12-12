@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -62,20 +63,19 @@ func (d *Daemon) registerDaemonHTTPHandlers(mux *http.ServeMux) {
 
 	mux.HandleFunc("POST /daemon/jobs/add", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
-			ID           string `json:"id"`
-			Name         string `json:"name"`
-			Schedule     string `json:"schedule"`
-			CWD          string `json:"cwd"`
-			Prompt       string `json:"prompt"`
-			Mode         string `json:"mode"`
-			SandboxMode  string `json:"sandboxMode"`
-			ExecMode     string `json:"execMode"`
-			SandboxImage string `json:"sandboxImage"`
-			Model        string `json:"model"`
-			PolicyJSON   string `json:"policyJson"`
-			NextRunAt    string `json:"nextRunAt"`
+			ID          string `json:"id"`
+			Name        string `json:"name"`
+			Schedule    string `json:"schedule"`
+			CWD         string `json:"cwd"`
+			Prompt      string `json:"prompt"`
+			Mode        string `json:"mode"`
+			SandboxMode string `json:"sandboxMode"`
+			ExecMode    string `json:"execMode"`
+			Model       string `json:"model"`
+			PolicyJSON  string `json:"policyJson"`
+			NextRunAt   string `json:"nextRunAt"`
 		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in); err != nil {
+		if err := decodeDaemonPolicyRequest(w, r, &in); err != nil {
 			http.Error(w, "invalid job JSON: "+err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -101,16 +101,10 @@ func (d *Daemon) registerDaemonHTTPHandlers(mux *http.ServeMux) {
 		if id == "" {
 			id = "job-" + rand.Text()[:8]
 		}
-		mode := firstNonEmpty(in.SandboxMode, in.Mode, in.ExecMode)
-		if mode == "" {
-			mode = string(policy.SandboxWorkspaceWrite)
-		} else {
-			parsedMode, err := policy.ParseSandboxMode(mode)
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
-			mode = string(parsedMode)
+		mode, err := parseRequestSandboxMode(in.SandboxMode, in.Mode, in.ExecMode)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
 		}
 		var policyJSON string
 		if rawPol := strings.TrimSpace(in.PolicyJSON); rawPol != "" {
@@ -121,17 +115,16 @@ func (d *Daemon) registerDaemonHTTPHandlers(mux *http.ServeMux) {
 			policyJSON = rawPol
 		}
 		job, err := d.store.AddScheduledJob(r.Context(), ScheduledJob{
-			ID:           id,
-			Name:         in.Name,
-			Schedule:     in.Schedule,
-			CWD:          in.CWD,
-			Prompt:       in.Prompt,
-			ExecMode:     mode,
-			SandboxImage: in.SandboxImage,
-			Model:        in.Model,
-			PolicyJSON:   policyJSON,
-			Enabled:      true,
-			NextRunAt:    nextAt,
+			ID:         id,
+			Name:       in.Name,
+			Schedule:   in.Schedule,
+			CWD:        in.CWD,
+			Prompt:     in.Prompt,
+			ExecMode:   mode,
+			Model:      in.Model,
+			PolicyJSON: policyJSON,
+			Enabled:    true,
+			NextRunAt:  nextAt,
 		})
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -170,17 +163,16 @@ func (d *Daemon) registerDaemonHTTPHandlers(mux *http.ServeMux) {
 
 	mux.HandleFunc("POST /daemon/queue/enqueue", func(w http.ResponseWriter, r *http.Request) {
 		var in struct {
-			ID           string `json:"id"`
-			CWD          string `json:"cwd"`
-			Prompt       string `json:"prompt"`
-			Mode         string `json:"mode"`
-			SandboxMode  string `json:"sandboxMode"`
-			ExecMode     string `json:"execMode"`
-			SandboxImage string `json:"sandboxImage"`
-			Model        string `json:"model"`
-			PolicyJSON   string `json:"policyJson"`
+			ID          string `json:"id"`
+			CWD         string `json:"cwd"`
+			Prompt      string `json:"prompt"`
+			Mode        string `json:"mode"`
+			SandboxMode string `json:"sandboxMode"`
+			ExecMode    string `json:"execMode"`
+			Model       string `json:"model"`
+			PolicyJSON  string `json:"policyJson"`
 		}
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&in); err != nil {
+		if err := decodeDaemonPolicyRequest(w, r, &in); err != nil {
 			http.Error(w, "invalid queue event JSON: "+err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -192,16 +184,10 @@ func (d *Daemon) registerDaemonHTTPHandlers(mux *http.ServeMux) {
 		if id == "" {
 			id = "ev-" + rand.Text()[:10]
 		}
-		mode := firstNonEmpty(in.SandboxMode, in.Mode, in.ExecMode)
-		if mode == "" {
-			mode = string(policy.SandboxWorkspaceWrite)
-		} else {
-			parsedMode, err := policy.ParseSandboxMode(mode)
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
-			mode = string(parsedMode)
+		mode, err := parseRequestSandboxMode(in.SandboxMode, in.Mode, in.ExecMode)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
 		}
 		var policyJSON string
 		if rawPol := strings.TrimSpace(in.PolicyJSON); rawPol != "" {
@@ -212,13 +198,12 @@ func (d *Daemon) registerDaemonHTTPHandlers(mux *http.ServeMux) {
 			policyJSON = rawPol
 		}
 		created, err := d.store.EnqueueEvent(r.Context(), QueueEvent{
-			ID:           id,
-			CWD:          in.CWD,
-			Prompt:       in.Prompt,
-			ExecMode:     mode,
-			SandboxImage: in.SandboxImage,
-			Model:        in.Model,
-			PolicyJSON:   policyJSON,
+			ID:         id,
+			CWD:        in.CWD,
+			Prompt:     in.Prompt,
+			ExecMode:   mode,
+			Model:      in.Model,
+			PolicyJSON: policyJSON,
 		})
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -245,6 +230,45 @@ func (d *Daemon) registerDaemonHTTPHandlers(mux *http.ServeMux) {
 		}
 		writeDaemonJSON(w, events)
 	})
+}
+
+func decodeDaemonPolicyRequest(w http.ResponseWriter, r *http.Request, out any) error {
+	var raw json.RawMessage
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&raw); err != nil {
+		return err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return err
+	}
+	for key := range fields {
+		switch strings.ToLower(key) {
+		case "sandboxbackend", "sandboximage":
+			return fmt.Errorf("request field %q has been retired", key)
+		}
+	}
+	return json.Unmarshal(raw, out)
+}
+
+// parseRequestSandboxMode validates every supplied alias and uses the first one.
+func parseRequestSandboxMode(values ...string) (string, error) {
+	var selected policy.SandboxMode
+	for _, raw := range values {
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		mode, err := policy.ParseSandboxMode(raw)
+		if err != nil {
+			return "", err
+		}
+		if selected == "" {
+			selected = mode
+		}
+	}
+	if selected == "" {
+		selected = policy.SandboxWorkspaceWrite
+	}
+	return string(selected), nil
 }
 
 func writeDaemonJSON(w http.ResponseWriter, v any) {

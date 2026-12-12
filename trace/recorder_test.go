@@ -16,14 +16,13 @@ func TestRecorderWhitelistCrashTailToleranceAndDAGFormat(t *testing.T) {
 	}
 	exit0 := 0
 	if err := rec.Record(Event{
-		Kind:        "container",
+		Kind:        "tool_exec",
 		TraceID:     "tr-1",
 		AgentID:     "root",
 		ToolCallID:  "tc-1",
 		IntentID:    "int-1",
 		ToolName:    "bash",
 		Disposition: "rolled_back_contained",
-		Container:   "gopi-sbx-abc",
 		ExitCode:    &exit0,
 		DurationMS:  120,
 	}); err != nil {

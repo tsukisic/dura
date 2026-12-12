@@ -1,6 +1,6 @@
 // Package trace writes and reads whitelist-only execution trace JSONL logs.
 // SQLite receipts remain the source of truth; trace records process observability
-// (state transitions, recovery dispositions, container timings, and agent DAG edges)
+// (state transitions, recovery dispositions, and agent DAG edges)
 // without ever persisting credentials or raw message/tool payloads.
 package trace
 
@@ -29,7 +29,6 @@ type Event struct {
 	Phase         string    `json:"phase,omitempty"`
 	Disposition   string    `json:"disposition,omitempty"`
 	Status        string    `json:"status,omitempty"`
-	Container     string    `json:"container,omitempty"`
 	ExitCode      *int      `json:"exit_code,omitempty"`
 	KillReason    string    `json:"kill_reason,omitempty"`
 	DurationMS    int64     `json:"duration_ms,omitempty"`
@@ -213,9 +212,6 @@ func Format(w io.Writer, events []Event) error {
 		}
 		if e.Status != "" {
 			parts = append(parts, "status="+e.Status)
-		}
-		if e.Container != "" {
-			parts = append(parts, "container="+e.Container)
 		}
 		if e.ExitCode != nil {
 			parts = append(parts, fmt.Sprintf("exit=%d", *e.ExitCode))

@@ -17,11 +17,11 @@ import (
 
 var (
 	// ErrSandboxUnavailable is returned fail-closed when the requested sandbox
-	// backend (sandbox-exec, bwrap, docker) is unavailable and AllowFallback is false.
+	// backend (sandbox-exec, bwrap) is unavailable and AllowFallback is false.
 	ErrSandboxUnavailable = errors.New("codingtools: sandbox unavailable")
 	// ErrSandboxPolicyUnenforceable is returned fail-closed when a sandbox runtime
 	// cannot enforce a declared policy rule (e.g. missing DenyWrite target inside
-	// a writable root on bwrap/Docker when StrictMissingDenyWrite is true).
+	// a writable root on bwrap when StrictMissingDenyWrite is true).
 	ErrSandboxPolicyUnenforceable = errors.New("codingtools: sandbox policy unenforceable")
 	// ErrSandboxPolicyDenied is returned when a file or search operation violates
 	// DenyRead, DenyWrite, ProtectedPaths, or WritableRoots.
@@ -29,8 +29,7 @@ var (
 )
 
 // SandboxPolicy declares the unified target-authorization policy enforced by
-// file tools, pure-Go search, filejournal recovery, OS sandboxes, and Docker
-// containers. Zero values are strict (AllowNetwork: false, AllowFallback: false).
+// file tools, pure-Go search, filejournal recovery, and OS sandboxes. Zero values are strict (AllowNetwork: false, AllowFallback: false).
 type SandboxPolicy struct {
 	Root                   string   `json:"root"`
 	WritableRoots          []string `json:"writable_roots,omitempty"`
@@ -42,7 +41,6 @@ type SandboxPolicy struct {
 	AllowNetwork           bool     `json:"allow_network"`
 	AllowFallback          bool     `json:"allow_fallback"`
 	StrictMissingDenyWrite bool     `json:"strict_missing_deny_write"`
-	DockerImageRef         string   `json:"docker_image_ref,omitempty"`
 }
 
 // DefaultSandboxPolicy builds a strict default SandboxPolicy anchored at root.
@@ -70,7 +68,7 @@ func DefaultSandboxPolicy(root string) SandboxPolicy {
 // WorkspaceWriteSandboxPolicy builds the standard workspace-write SandboxPolicy
 // where the 3 default workspace metadata paths (.git/hooks, .dura, .env) are
 // enforced when present (and blocked in file tools/Seatbelt even when missing)
-// while skipping only ENOENT mounts on bwrap/Docker for fresh empty repos.
+// while skipping only ENOENT mounts on bwrap for fresh empty repos.
 // Explicit DenyWrite, DenyRead, and ProtectedPaths still fail closed.
 func WorkspaceWriteSandboxPolicy(root string, allowNetwork bool, readableRoots []string) SandboxPolicy {
 	p := SandboxPolicy{
@@ -107,11 +105,10 @@ type NormalizedSandboxPolicy struct {
 	AllowNetwork           bool     `json:"allow_network"`
 	AllowFallback          bool     `json:"allow_fallback"`
 	StrictMissingDenyWrite bool     `json:"strict_missing_deny_write"`
-	DockerImageRef         string   `json:"docker_image_ref"`
 }
 
 // CommandRunner executes shell commands inside an isolation boundary (Seatbelt,
-// bwrap, Docker, or host fallback).
+// bwrap, or host fallback).
 type CommandRunner interface {
 	Kind() string
 	Run(ctx context.Context, cwd, command string, timeout time.Duration, update func(string)) (CommandResult, error)
@@ -186,7 +183,6 @@ func NormalizeSandboxPolicy(p SandboxPolicy) (NormalizedSandboxPolicy, error) {
 		AllowNetwork:           p.AllowNetwork,
 		AllowFallback:          p.AllowFallback,
 		StrictMissingDenyWrite: p.StrictMissingDenyWrite,
-		DockerImageRef:         strings.TrimSpace(p.DockerImageRef),
 	}, nil
 }
 
@@ -360,7 +356,6 @@ func (p NormalizedSandboxPolicy) PolicyHash() string {
 		AllowNetwork           bool     `json:"allow_network"`
 		AllowFallback          bool     `json:"allow_fallback"`
 		StrictMissingDenyWrite bool     `json:"strict_missing_deny_write"`
-		DockerImageRef         string   `json:"docker_image_ref"`
 	}{
 		Root:                   p.Root,
 		WritableRoots:          nonNilSlice(p.WritableRoots),
@@ -372,7 +367,6 @@ func (p NormalizedSandboxPolicy) PolicyHash() string {
 		AllowNetwork:           p.AllowNetwork,
 		AllowFallback:          p.AllowFallback,
 		StrictMissingDenyWrite: p.StrictMissingDenyWrite,
-		DockerImageRef:         p.DockerImageRef,
 	})
 	sum := sha256.Sum256(payload)
 	return hex.EncodeToString(sum[:8])

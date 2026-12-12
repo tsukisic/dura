@@ -24,12 +24,12 @@ func TestCLIStandardSandboxFlagsAndCrossModeToolFiltering(t *testing.T) {
 	cwd := t.TempDir()
 	home := t.TempDir()
 
-	// 1. Parse --sandbox, --sandbox-backend, --network-access and reject retired --exec-mode.
-	opts, err := parseOptions([]string{"--sandbox", "workspace-write", "--sandbox-backend", "os", "--network-access"}, io.Discard)
+	// 1. Parse --sandbox and --network-access and reject retired --exec-mode.
+	opts, err := parseOptions([]string{"--sandbox", "workspace-write", "--network-access"}, io.Discard)
 	if err != nil {
 		t.Fatalf("parseOptions standard flags: %v", err)
 	}
-	if opts.sandboxMode != "workspace-write" || opts.sandboxBackend != "os" || !opts.networkAccess || !opts.networkAccessExplicit {
+	if opts.sandboxMode != "workspace-write" || !opts.networkAccess || !opts.networkAccessExplicit {
 		t.Fatalf("unexpected parsed options: %+v", opts)
 	}
 	if _, err := parseOptions([]string{"--exec-mode", "host"}, io.Discard); err == nil {

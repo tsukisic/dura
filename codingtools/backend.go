@@ -246,7 +246,7 @@ func (b *RestrictedHostBackend) ResolveAuthorizedWriteTarget(rawPath string) (st
 	return b.ResolveAuthorizedTarget(rawPath, true)
 }
 
-// Close releases any underlying CommandRunner resources (e.g. Docker container).
+// Close releases any underlying CommandRunner resources.
 func (b *RestrictedHostBackend) Close() error {
 	if b == nil || b.runner == nil {
 		return nil

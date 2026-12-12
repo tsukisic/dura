@@ -176,7 +176,7 @@ func startSlashTestDaemon(t *testing.T, prov agent.Provider, defaultMode string)
 	return d, workDir
 }
 
-func TestACPSlashCommandsAdvertiseAndMode4DHotSwitch(t *testing.T) {
+func TestACPSlashCommandsAdvertiseAndModePolicyHotSwitch(t *testing.T) {
 	var seenToolNames [][]string
 	var mu sync.Mutex
 	prov := &cwScriptedProvider{
@@ -225,23 +225,23 @@ func TestACPSlashCommandsAdvertiseAndMode4DHotSwitch(t *testing.T) {
 		}
 	}
 
-	// 1. Bare /mode prints all 4 dimensions.
+	// 1. Bare /mode prints all interactive policy dimensions.
 	modeResp, modeText, _ := c.promptText(sessionID, "/mode")
 	if modeResp["error"] != nil || modeResp["result"].(map[string]any)["stopReason"] != "end_turn" {
 		t.Fatalf("bare /mode failed: %v", modeResp)
 	}
-	for _, tok := range []string{"mode=workspace-write", "backend=os", "net=off", "agents=on"} {
+	for _, tok := range []string{"mode=workspace-write", "net=off", "agents=on"} {
 		if !strings.Contains(modeText, tok) {
 			t.Fatalf("bare /mode = %q, missing %q", modeText, tok)
 		}
 	}
 
-	// 2. 4D hot-switch: read-only + net=on + agents=off.
+	// 2. Policy hot-switch: read-only + net=on + agents=off.
 	swResp, swText, swNotifs := c.promptText(sessionID, "/mode read-only net=on agents=off")
 	if swResp["error"] != nil || swResp["result"].(map[string]any)["stopReason"] != "end_turn" {
 		t.Fatalf("/mode switch failed: %v", swResp)
 	}
-	for _, tok := range []string{"mode=read-only", "backend=os", "net=on", "agents=off"} {
+	for _, tok := range []string{"mode=read-only", "net=on", "agents=off"} {
 		if !strings.Contains(swText, tok) {
 			t.Fatalf("switch /mode = %q, missing %q", swText, tok)
 		}
@@ -582,12 +582,11 @@ func TestACPSlashCommandsRecallMinimalPrivilegeBoundsAndInjection(t *testing.T) 
 	d, workDir := startSlashTestDaemon(t, prov, "workspace-write")
 	// Seed a real memory in the isolated daemon MemoryEngine.
 	if _, err := d.MemoryEngine().AddMemory(context.Background(), memory.MemoryAddInput{
-		Text:   "Local test gateway port is fixed at 8080 (本机测试网关固定监听 8080 端口，禁止改端口).",
-		Title:  "gateway port 8080 convention",
-		Kind:   "decision",
-		Scope:  "global",
-		Cwd:    workDir,
-		Source: "cli",
+		Text:  "Local test gateway port is fixed at 8080 (本机测试网关固定监听 8080 端口，禁止改端口).",
+		Title: "gateway port 8080 convention",
+		Kind:  "decision",
+		Scope: "global",
+		Cwd:   workDir,
 	}); err != nil {
 		t.Fatalf("AddMemory: %v", err)
 	}
@@ -796,7 +795,7 @@ func TestACPSlashCommandsConcurrentModeAndPendingReconcile(t *testing.T) {
 	}
 	_ = cB.readNextNotification()
 
-	// Concurrent 4D /mode patches on disjoint dimensions must BOTH survive (no lost update).
+	// Concurrent policy /mode patches on disjoint dimensions must BOTH survive (no lost update).
 	var wg sync.WaitGroup
 	var errA, errB any
 	wg.Add(2)
@@ -826,17 +825,16 @@ func TestACPSlashCommandsConcurrentModeAndPendingReconcile(t *testing.T) {
 	_, _ = cB.call("session/close", map[string]any{"sessionId": sessionID})
 
 	pendingSnap, err := (policy.EffectivePolicy{
-		Version:        policy.PolicySnapshotVersion,
-		SandboxMode:    policy.SandboxReadOnly,
-		SandboxBackend: policy.BackendOS,
-		NetworkAccess:  false,
-		AgentsEnabled:  false,
+		Version:       policy.PolicySnapshotVersion,
+		SandboxMode:   policy.SandboxReadOnly,
+		NetworkAccess: false,
+		AgentsEnabled: false,
 	}).MarshalSnapshot()
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	if err := d.Store().BeginModeSwitchPendingWithPolicy(ctx, sessionID, "read-only", "", "", pendingSnap); err != nil {
+	if err := d.Store().BeginModeSwitchPendingWithPolicy(ctx, sessionID, "read-only", "", pendingSnap); err != nil {
 		t.Fatalf("BeginModeSwitchPendingWithPolicy: %v", err)
 	}
 
@@ -854,7 +852,7 @@ func TestACPSlashCommandsConcurrentModeAndPendingReconcile(t *testing.T) {
 	}
 
 	// 2. Re-inject pending_* and immediately open via session/load: OpenSession must reconcile pending_*.
-	if err := d.Store().BeginModeSwitchPendingWithPolicy(ctx, sessionID, "read-only", "", "", pendingSnap); err != nil {
+	if err := d.Store().BeginModeSwitchPendingWithPolicy(ctx, sessionID, "read-only", "", pendingSnap); err != nil {
 		t.Fatal(err)
 	}
 	reopenResp, _ := cA.call("session/load", map[string]any{"sessionId": sessionID, "cwd": workDir, "mcpServers": []any{}})

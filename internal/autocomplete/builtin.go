@@ -115,7 +115,7 @@ var commandHelp = map[string]string{
 	"new":      "Start a conversation",
 	"clone":    "Clone this session to a new file",
 	"name":     "Show or set the session display name",
-	"mode":     "Show or switch execution policy (sandbox, backend, net, agents)",
+	"mode":     "Show or switch execution policy (sandbox, net, agents)",
 	"rewind":   "Rewind the conversation branch to an earlier turn or entry",
 	"trace":    "Show execution trace for this session",
 	"trust":    "Manage project folder trust",

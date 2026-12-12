@@ -31,8 +31,7 @@ type options struct {
 	toolsExplicit                                      bool
 	excludeTools                                       string
 	mode, api, endpoint, model, session, system, tools string
-	sandboxImage                                       string
-	sandboxMode, sandboxBackend                        string
+	sandboxMode                                        string
 	networkAccess, networkAccessExplicit               bool
 	mcpURL, mcpTokenEnv, mcpConfig, traceFile          string
 	hooksConfig                                        string
@@ -68,9 +67,7 @@ func newOptionsFlagSet(o *options, stderr io.Writer) *flag.FlagSet {
 	f.StringVar(&o.system, "system-prompt", "", "use system text or a file in place of the default prompt")
 	f.StringVar(&o.toolExecution, "tool-execution", "", "tool batch policy: parallel (default) or sequential")
 	f.StringVar(&o.sandboxMode, "sandbox", "", "sandbox mode: workspace-write (default), read-only, or danger-full-access")
-	f.StringVar(&o.sandboxBackend, "sandbox-backend", "", "sandbox backend for workspace-write: os (default) or docker")
 	f.BoolVar(&o.networkAccess, "network-access", false, "allow network access inside workspace-write sandbox")
-	f.StringVar(&o.sandboxImage, "sandbox-image", os.Getenv("DURA_SANDBOX_IMAGE"), "Docker image reference for docker sandbox")
 	f.StringVar(&o.mcpURL, "mcp-url", os.Getenv("DURA_MCP_URL"), "external Streamable HTTP MCP endpoint URL")
 	f.StringVar(&o.mcpTokenEnv, "mcp-token-env", os.Getenv("DURA_MCP_TOKEN_ENV"), "environment variable holding bearer token for --mcp-url")
 	f.StringVar(&o.mcpConfig, "mcp-config", os.Getenv("DURA_MCP_CONFIG"), "path to JSON file defining mcpServers")
@@ -104,12 +101,24 @@ func newOptionsFlagSet(o *options, stderr io.Writer) *flag.FlagSet {
 	return f
 }
 
+func rejectRetiredSandboxEnvironment() error {
+	if strings.TrimSpace(os.Getenv("DURA_SANDBOX_IMAGE")) != "" {
+		return errors.New("DURA_SANDBOX_IMAGE has been retired; remove it from the environment")
+	}
+	return nil
+}
+
 func parseOptions(args []string, stderr io.Writer) (options, error) {
 	var o options
 	f := newOptionsFlagSet(&o, stderr)
 	flags, operands := splitArguments(f, args)
 	if err := f.Parse(flags); err != nil {
 		return o, err
+	}
+	if !o.version {
+		if err := rejectRetiredSandboxEnvironment(); err != nil {
+			return o, err
+		}
 	}
 	o.args = operands
 	if o.apiKey == "" {
@@ -155,11 +164,6 @@ func parseOptions(args []string, stderr io.Writer) (options, error) {
 	}
 	if strings.TrimSpace(o.sandboxMode) != "" {
 		if _, err := policy.ParseSandboxMode(o.sandboxMode); err != nil {
-			return o, err
-		}
-	}
-	if strings.TrimSpace(o.sandboxBackend) != "" {
-		if _, err := policy.ParseSandboxBackend(o.sandboxBackend); err != nil {
 			return o, err
 		}
 	}

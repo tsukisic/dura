@@ -29,11 +29,9 @@ type TreeConfig struct {
 	Model                    string
 	System                   string
 	WorkDir                  string
-	ParentMode               string // "readonly" | "sandbox" | "container" | "host" (default "host")
+	ParentMode               string // "readonly" | "sandbox" | "host" (default "host")
 	ParentSandboxMode        string // "" (legacy) | "read-only" | "workspace-write" | "danger-full-access"
-	ParentSandboxBackend     string // "" | "os" | "docker"
 	ParentNetworkAccess      bool
-	ParentSandboxImage       string
 	ParentReadableRoots      []string
 	ParentAllowedTools       []string // nil = unrestricted; non-nil = exact built-in tool ceiling inherited from parent
 	ParentNoBuiltins         bool
@@ -56,16 +54,14 @@ type TreeConfig struct {
 // TreeRuntimePolicy updates the parent runtime's monotonic security ceiling
 // inherited by explorer/worker subagents (used on startup and mode switches).
 type TreeRuntimePolicy struct {
-	ParentMode           string
-	ParentSandboxMode    string
-	ParentSandboxBackend string
-	ParentNetworkAccess  bool
-	ParentSandboxImage   string
-	ParentReadableRoots  []string
-	ParentAllowedTools   []string
-	ParentNoBuiltins     bool
-	EnableV3Roles        bool
-	SchemaVersion        int
+	ParentMode          string
+	ParentSandboxMode   string
+	ParentNetworkAccess bool
+	ParentReadableRoots []string
+	ParentAllowedTools  []string
+	ParentNoBuiltins    bool
+	EnableV3Roles       bool
+	SchemaVersion       int
 }
 
 func (cfg TreeConfig) effectiveSchemaVersion() int {
@@ -119,7 +115,8 @@ func NewTreeManager(cfg TreeConfig) *TreeManager {
 	}
 	if cfg.Pool == nil {
 		allowed := codingtools.ModeReadOnly
-		if effectiveParentSandboxMode(cfg) != "read-only" {
+		switch effectiveParentSandboxMode(cfg) {
+		case "workspace-write", "danger-full-access":
 			allowed = codingtools.ModeExecute
 		}
 		cfg.Pool = NewPool(PoolConfig{
@@ -212,9 +209,7 @@ func (m *TreeManager) UpdateRuntimePolicy(p TreeRuntimePolicy) {
 		m.cfg.ParentMode = p.ParentMode
 	}
 	m.cfg.ParentSandboxMode = p.ParentSandboxMode
-	m.cfg.ParentSandboxBackend = p.ParentSandboxBackend
 	m.cfg.ParentNetworkAccess = p.ParentNetworkAccess
-	m.cfg.ParentSandboxImage = p.ParentSandboxImage
 	m.cfg.ParentReadableRoots = slices.Clone(p.ParentReadableRoots)
 	if p.ParentAllowedTools != nil {
 		m.cfg.ParentAllowedTools = slices.Clone(p.ParentAllowedTools)
@@ -733,10 +728,6 @@ func (m *TreeManager) buildChildToolsWithCloser(ctx context.Context, root *durab
 		}
 		policy.AllowNetwork = cfg.ParentNetworkAccess
 		policy.ReadableRoots = slices.Clone(cfg.ParentReadableRoots)
-		sbxBackend := effectiveParentSandboxBackend(cfg)
-		if sbxBackend == "docker" {
-			policy.DockerImageRef = strings.TrimSpace(cfg.ParentSandboxImage)
-		}
 		norm, err := codingtools.NormalizeSandboxPolicy(policy)
 		if err != nil {
 			return nil, nil, err
@@ -744,11 +735,6 @@ func (m *TreeManager) buildChildToolsWithCloser(ctx context.Context, root *durab
 		var runner codingtools.CommandRunner
 		if cfg.SandboxRunnerFactory != nil {
 			runner, err = cfg.SandboxRunnerFactory(norm)
-		} else if sbxBackend == "docker" {
-			runner, err = codingtools.NewDockerSandboxRunner(ctx, norm, codingtools.DockerRunnerOptions{
-				Image:     norm.DockerImageRef,
-				SessionID: rec.ID,
-			})
 		} else {
 			runner, err = codingtools.NewOSSandboxRunner(norm)
 		}
@@ -757,7 +743,10 @@ func (m *TreeManager) buildChildToolsWithCloser(ctx context.Context, root *durab
 		}
 		backend, err := newSandboxedSubagentBackend(rec.WorkDir, runner, policy)
 		if err != nil {
-			return nil, nil, errors.Join(err, runner.Close())
+			if runner != nil {
+				err = errors.Join(err, runner.Close())
+			}
+			return nil, nil, err
 		}
 		names, err := codingtools.ToolNames(codingtools.ModeExecute)
 		if err != nil {
@@ -792,10 +781,6 @@ func (m *TreeManager) buildChildToolsWithCloser(ctx context.Context, root *durab
 			if err := protectChildSandbox(ctx, &policy, root, cfg, j); err != nil {
 				return nil, nil, err
 			}
-			sbxBackend := effectiveParentSandboxBackend(cfg)
-			if sbxBackend == "docker" {
-				policy.DockerImageRef = strings.TrimSpace(cfg.ParentSandboxImage)
-			}
 			norm, err := codingtools.NormalizeSandboxPolicy(policy)
 			if err != nil {
 				return nil, nil, err
@@ -803,11 +788,6 @@ func (m *TreeManager) buildChildToolsWithCloser(ctx context.Context, root *durab
 			var runner codingtools.CommandRunner
 			if cfg.SandboxRunnerFactory != nil {
 				runner, err = cfg.SandboxRunnerFactory(norm)
-			} else if sbxBackend == "docker" {
-				runner, err = codingtools.NewDockerSandboxRunner(ctx, norm, codingtools.DockerRunnerOptions{
-					Image:     norm.DockerImageRef,
-					SessionID: rec.ID,
-				})
 			} else {
 				runner, err = codingtools.NewOSSandboxRunner(norm)
 			}
@@ -816,7 +796,10 @@ func (m *TreeManager) buildChildToolsWithCloser(ctx context.Context, root *durab
 			}
 			backend, err := newSandboxedSubagentBackend(rec.WorkDir, runner, policy)
 			if err != nil {
-				return nil, nil, errors.Join(err, runner.Close())
+				if runner != nil {
+					err = errors.Join(err, runner.Close())
+				}
+				return nil, nil, err
 			}
 			if len(names) > 0 {
 				built, err := codingtools.NewWithBackend(backend, names)

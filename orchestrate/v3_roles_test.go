@@ -39,7 +39,7 @@ func (t v3FakeMCPTool) Execute(_ context.Context, _ json.RawMessage, _ func(stri
 	return []agent.Block{{Type: "text", Text: "mcp:" + t.name}}, nil
 }
 
-func TestV3RolesWorkerInheritsWorkspaceWriteNetworkBackendAndToolCeiling(t *testing.T) {
+func TestV3RolesWorkerInheritsWorkspaceWriteNetworkAndToolCeiling(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	workDir := t.TempDir()
 	canonWork, err := filepath.EvalSymlinks(workDir)
@@ -55,17 +55,15 @@ func TestV3RolesWorkerInheritsWorkspaceWriteNetworkBackendAndToolCeiling(t *test
 
 	var capturedPolicy codingtools.NormalizedSandboxPolicy
 	mgr := NewTreeManager(TreeConfig{
-		WorkDir:              canonWork,
-		StateDir:             journalDir,
-		SessionDB:            filepath.Join(t.TempDir(), "session.sqlite"),
-		JournalDir:           journalDir,
-		ParentMode:           "workspace-write",
-		ParentSandboxMode:    "workspace-write",
-		ParentSandboxBackend: "docker",
-		ParentNetworkAccess:  true,
-		ParentSandboxImage:   "alpine:3.21",
-		ParentReadableRoots:  []string{canonExtra},
-		EnableV3Roles:        true,
+		WorkDir:             canonWork,
+		StateDir:            journalDir,
+		SessionDB:           filepath.Join(t.TempDir(), "session.sqlite"),
+		JournalDir:          journalDir,
+		ParentMode:          "workspace-write",
+		ParentSandboxMode:   "workspace-write",
+		ParentNetworkAccess: true,
+		ParentReadableRoots: []string{canonExtra},
+		EnableV3Roles:       true,
 		MCPTools: []agent.Tool{
 			v3FakeMCPTool{name: "ro_mcp", readOnly: true},
 			v3FakeMCPTool{name: "rw_mcp", readOnly: false},
@@ -114,7 +112,7 @@ func TestV3RolesWorkerInheritsWorkspaceWriteNetworkBackendAndToolCeiling(t *test
 		}
 	}
 
-	// 3. worker under workspace-write inherits networkAccess=true, docker image, readableRoots, and OptionalDenyWrite.
+	// 3. worker under workspace-write inherits networkAccess=true, readableRoots, and OptionalDenyWrite.
 	workerTools, workerCloser, err := mgr.buildChildToolsWithCloser(t.Context(), nil, SubagentRecord{
 		ID:      "wrk-1",
 		Depth:   1,
@@ -129,9 +127,6 @@ func TestV3RolesWorkerInheritsWorkspaceWriteNetworkBackendAndToolCeiling(t *test
 	}
 	if !capturedPolicy.AllowNetwork {
 		t.Fatalf("worker did not inherit ParentNetworkAccess=true")
-	}
-	if capturedPolicy.DockerImageRef != "alpine:3.21" {
-		t.Fatalf("worker DockerImageRef = %q, want alpine:3.21", capturedPolicy.DockerImageRef)
 	}
 	if !slices.Contains(capturedPolicy.ReadableRoots, canonExtra) {
 		t.Fatalf("worker did not inherit ReadableRoots %q: %v", canonExtra, capturedPolicy.ReadableRoots)
@@ -151,13 +146,12 @@ func TestV3RolesWorkerInheritsWorkspaceWriteNetworkBackendAndToolCeiling(t *test
 
 	// 4. Parent tool filter ceiling: if parent excluded bash, worker must NOT regain bash!
 	mgr.UpdateRuntimePolicy(TreeRuntimePolicy{
-		ParentMode:           "workspace-write",
-		ParentSandboxMode:    "workspace-write",
-		ParentSandboxBackend: "os",
-		ParentNetworkAccess:  true,
-		ParentAllowedTools:   []string{"read", "write", "edit", "grep"},
-		EnableV3Roles:        true,
-		SchemaVersion:        3,
+		ParentMode:          "workspace-write",
+		ParentSandboxMode:   "workspace-write",
+		ParentNetworkAccess: true,
+		ParentAllowedTools:  []string{"read", "write", "edit", "grep"},
+		EnableV3Roles:       true,
+		SchemaVersion:       3,
 	})
 	filteredTools, filteredCloser, err := mgr.buildChildToolsWithCloser(t.Context(), nil, SubagentRecord{
 		ID:      "wrk-nobash",
@@ -427,14 +421,13 @@ func TestChildSubagentsApplyDeferredMCPProxy(t *testing.T) {
 	}
 
 	mgr := NewTreeManager(TreeConfig{
-		WorkDir:              canonWork,
-		StateDir:             t.TempDir(),
-		SessionDB:            filepath.Join(t.TempDir(), "session.sqlite"),
-		ParentMode:           "workspace-write",
-		ParentSandboxMode:    "workspace-write",
-		ParentSandboxBackend: "os",
-		EnableV3Roles:        true,
-		MCPTools:             largeMCP,
+		WorkDir:           canonWork,
+		StateDir:          t.TempDir(),
+		SessionDB:         filepath.Join(t.TempDir(), "session.sqlite"),
+		ParentMode:        "workspace-write",
+		ParentSandboxMode: "workspace-write",
+		EnableV3Roles:     true,
+		MCPTools:          largeMCP,
 		SandboxRunnerFactory: func(codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
 			return &fakeChildSandboxRunner{}, nil
 		},

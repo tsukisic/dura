@@ -197,7 +197,7 @@ func (cliEchoProvider) Stream(_ context.Context, req agent.Request, _ func(agent
 	return agent.Reply{Content: []agent.Block{{Type: "text", Text: "echo:" + last}}, StopReason: "stop"}, nil
 }
 
-func TestCLIMode4DAndRewind(t *testing.T) {
+func TestCLIModePolicyAndRewind(t *testing.T) {
 	ctx := context.Background()
 	cwd := t.TempDir()
 	home := t.TempDir()
@@ -235,16 +235,16 @@ func TestCLIMode4DAndRewind(t *testing.T) {
 		t.Fatalf("installExecution: %v", err)
 	}
 
-	// 1. Bare /mode prints all 4 dimensions.
+	// 1. Bare /mode prints all interactive policy dimensions.
 	bare, err := commands.Run(ctx, "mode", "")
-	if err != nil || bare != "mode=workspace-write backend=os net=off agents=on" {
+	if err != nil || bare != "mode=workspace-write net=off agents=on" {
 		t.Fatalf("bare /mode = %q, err=%v", bare, err)
 	}
 
-	// 2. 4D hot-switch toggles mode, net, and agents simultaneously.
+	// 2. Policy hot-switch toggles mode, net, and agents simultaneously.
 	sw, err := commands.Run(ctx, "mode", "read-only net=on agents=off")
-	if err != nil || sw != "mode=read-only backend=os net=on agents=off" {
-		t.Fatalf("4D /mode = %q, err=%v", sw, err)
+	if err != nil || sw != "mode=read-only net=on agents=off" {
+		t.Fatalf("policy /mode = %q, err=%v", sw, err)
 	}
 	tools, err := host.buildModeTools(ctx, res, routes)
 	if err != nil {

@@ -31,7 +31,7 @@ import (
 )
 
 // PolicySnapshotVersion is the current schema version persisted in daemon.db.
-const PolicySnapshotVersion = 1
+const PolicySnapshotVersion = 2
 
 // SandboxMode is the standard top-level execution mode aligned with Codex/agy.
 type SandboxMode string
@@ -40,14 +40,6 @@ const (
 	SandboxReadOnly         SandboxMode = "read-only"
 	SandboxWorkspaceWrite   SandboxMode = "workspace-write"
 	SandboxDangerFullAccess SandboxMode = "danger-full-access"
-)
-
-// SandboxBackend selects the isolation runtime for workspace-write mode.
-type SandboxBackend string
-
-const (
-	BackendOS     SandboxBackend = "os"
-	BackendDocker SandboxBackend = "docker"
 )
 
 // ParseSandboxMode parses a standard sandboxMode string.
@@ -59,44 +51,24 @@ func ParseSandboxMode(raw string) (SandboxMode, error) {
 		return SandboxWorkspaceWrite, nil
 	case string(SandboxDangerFullAccess):
 		return SandboxDangerFullAccess, nil
+	case "container", "docker":
+		return "", fmt.Errorf("sandbox mode %q has been retired; use read-only, workspace-write, or danger-full-access", raw)
 	default:
 		return "", fmt.Errorf("unknown sandbox mode %q (use read-only, workspace-write, or danger-full-access)", raw)
 	}
 }
 
-// ParseSandboxBackend parses a sandboxBackend string.
-func ParseSandboxBackend(raw string) (SandboxBackend, error) {
+// DecodeStoredMode accepts canonical modes and the retained daemon.db aliases.
+func DecodeStoredMode(raw string) (SandboxMode, error) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "", string(BackendOS):
-		return BackendOS, nil
-	case string(BackendDocker):
-		return BackendDocker, nil
-	default:
-		return "", fmt.Errorf("unknown sandbox backend %q (use os or docker)", raw)
-	}
-}
-
-// DecodeStoredMode decodes a canonical SandboxMode or a retired legacy
-// daemon.db exec_mode label ("host", "readonly", "ro", "sandbox", "container")
-// into orthogonal (SandboxMode, SandboxBackend) for backward-compatible
-// recovery of persisted daemon.db rows. For canonical SandboxMode values,
-// backend is empty so the caller/settings backend is preserved.
-func DecodeStoredMode(raw string) (SandboxMode, SandboxBackend, error) {
-	trimmed := strings.ToLower(strings.TrimSpace(raw))
-	if m, err := ParseSandboxMode(trimmed); err == nil {
-		return m, "", nil
-	}
-	switch trimmed {
 	case "host":
-		return SandboxDangerFullAccess, BackendOS, nil
+		return SandboxDangerFullAccess, nil
 	case "readonly", "ro":
-		return SandboxReadOnly, BackendOS, nil
+		return SandboxReadOnly, nil
 	case "sandbox":
-		return SandboxWorkspaceWrite, BackendOS, nil
-	case "container":
-		return SandboxWorkspaceWrite, BackendDocker, nil
+		return SandboxWorkspaceWrite, nil
 	default:
-		return "", "", fmt.Errorf("unknown stored mode %q (use read-only, workspace-write, or danger-full-access)", raw)
+		return ParseSandboxMode(raw)
 	}
 }
 
@@ -126,17 +98,15 @@ type ToolFilter struct {
 // EffectivePolicy is the resolved, versioned execution policy snapshot shared
 // across CLI, dura-acp, durad, and crash recovery.
 type EffectivePolicy struct {
-	Version        int            `json:"version"`
-	SandboxMode    SandboxMode    `json:"sandboxMode"`
-	SandboxBackend SandboxBackend `json:"sandboxBackend"`
-	NetworkAccess  bool           `json:"networkAccess"`
-	SandboxImage   string         `json:"sandboxImage,omitempty"`
-	ReadableRoots  []string       `json:"readableRoots,omitempty"`
-	AgentsEnabled  bool           `json:"agentsEnabled"`
-	ToolFilter     ToolFilter     `json:"toolFilter,omitempty"`
-	TraceFile      string         `json:"traceFile,omitempty"`
-	MCPURL         string         `json:"mcpUrl,omitempty"`
-	MCPTokenEnv    string         `json:"mcpTokenEnv,omitempty"`
+	Version       int         `json:"version"`
+	SandboxMode   SandboxMode `json:"sandboxMode"`
+	NetworkAccess bool        `json:"networkAccess"`
+	ReadableRoots []string    `json:"readableRoots,omitempty"`
+	AgentsEnabled bool        `json:"agentsEnabled"`
+	ToolFilter    ToolFilter  `json:"toolFilter,omitempty"`
+	TraceFile     string      `json:"traceFile,omitempty"`
+	MCPURL        string      `json:"mcpUrl,omitempty"`
+	MCPTokenEnv   string      `json:"mcpTokenEnv,omitempty"`
 }
 
 // StoredModeString returns the canonical SandboxMode persisted in active_exec_mode.
@@ -164,29 +134,25 @@ func (p EffectivePolicy) WithModeSwitch(targetMode string) (EffectivePolicy, err
 	next := p
 	next.Version = PolicySnapshotVersion
 	next.SandboxMode = sm
-	if next.SandboxBackend == "" {
-		next.SandboxBackend = BackendOS
-	}
 	return next, nil
 }
 
-// PolicyPatch captures partial 4-dimensional execution policy updates parsed
+// PolicyPatch captures partial execution policy updates parsed
 // from `/mode` arguments. Nil fields preserve the existing value.
 type PolicyPatch struct {
-	SandboxMode    *SandboxMode
-	SandboxBackend *SandboxBackend
-	NetworkAccess  *bool
-	AgentsEnabled  *bool
+	SandboxMode   *SandboxMode
+	NetworkAccess *bool
+	AgentsEnabled *bool
 }
 
 // IsEmpty reports whether patch specifies no changes.
 func (p PolicyPatch) IsEmpty() bool {
-	return p.SandboxMode == nil && p.SandboxBackend == nil && p.NetworkAccess == nil && p.AgentsEnabled == nil
+	return p.SandboxMode == nil && p.NetworkAccess == nil && p.AgentsEnabled == nil
 }
 
 func isRetiredLegacyModeToken(tok string) bool {
 	switch tok {
-	case "host", "readonly", "ro", "sandbox", "container":
+	case "host", "readonly", "ro", "sandbox", "container", "docker":
 		return true
 	default:
 		return false
@@ -204,20 +170,8 @@ func parseOnOffBool(raw string) (bool, error) {
 	}
 }
 
-func parseStrictSandboxBackend(raw string) (SandboxBackend, error) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case string(BackendOS):
-		return BackendOS, nil
-	case string(BackendDocker):
-		return BackendDocker, nil
-	default:
-		return "", fmt.Errorf("unknown sandbox backend %q (use os or docker)", raw)
-	}
-}
-
-// ParseModePatch parses space-separated 4-dimensional `/mode` arguments:
+// ParseModePatch parses space-separated partial `/mode` arguments:
 //   - SandboxMode: read-only | workspace-write | danger-full-access (or sandbox=<mode> / mode=<mode>)
-//   - SandboxBackend: backend=os | backend=docker (or os | docker)
 //   - NetworkAccess: net=on|off|true|false | network=on|off|true|false
 //   - AgentsEnabled: agents=on|off|true|false
 //
@@ -242,12 +196,6 @@ func ParseModePatch(args string) (PolicyPatch, error) {
 					return PolicyPatch{}, err
 				}
 				patch.SandboxMode = &sm
-			case "backend":
-				sb, err := parseStrictSandboxBackend(val)
-				if err != nil {
-					return PolicyPatch{}, err
-				}
-				patch.SandboxBackend = &sb
 			case "net", "network":
 				b, err := parseOnOffBool(val)
 				if err != nil {
@@ -261,7 +209,7 @@ func ParseModePatch(args string) (PolicyPatch, error) {
 				}
 				patch.AgentsEnabled = &b
 			default:
-				return PolicyPatch{}, fmt.Errorf("unknown /mode option %q (use read-only|workspace-write|danger-full-access, backend=os|docker, net=on|off, agents=on|off)", raw)
+				return PolicyPatch{}, fmt.Errorf("unknown /mode option %q (use read-only|workspace-write|danger-full-access, net=on|off, agents=on|off)", raw)
 			}
 			continue
 		}
@@ -273,16 +221,12 @@ func ParseModePatch(args string) (PolicyPatch, error) {
 			patch.SandboxMode = &sm
 			continue
 		}
-		if sb, err := parseStrictSandboxBackend(tok); err == nil {
-			patch.SandboxBackend = &sb
-			continue
-		}
-		return PolicyPatch{}, fmt.Errorf("unknown /mode argument %q (use read-only|workspace-write|danger-full-access, backend=os|docker, net=on|off, agents=on|off)", raw)
+		return PolicyPatch{}, fmt.Errorf("unknown /mode argument %q (use read-only|workspace-write|danger-full-access, net=on|off, agents=on|off)", raw)
 	}
 	return patch, nil
 }
 
-// WithPolicyPatch applies a 4-dimensional PolicyPatch onto p and returns the
+// WithPolicyPatch applies a partial PolicyPatch onto p and returns the
 // updated EffectivePolicy.
 func (p EffectivePolicy) WithPolicyPatch(patch PolicyPatch) (EffectivePolicy, error) {
 	next := p
@@ -294,13 +238,6 @@ func (p EffectivePolicy) WithPolicyPatch(patch PolicyPatch) (EffectivePolicy, er
 		}
 		next.SandboxMode = sm
 	}
-	if patch.SandboxBackend != nil {
-		sb, err := parseStrictSandboxBackend(string(*patch.SandboxBackend))
-		if err != nil {
-			return EffectivePolicy{}, err
-		}
-		next.SandboxBackend = sb
-	}
 	if patch.NetworkAccess != nil {
 		next.NetworkAccess = *patch.NetworkAccess
 	}
@@ -310,21 +247,14 @@ func (p EffectivePolicy) WithPolicyPatch(patch PolicyPatch) (EffectivePolicy, er
 	if next.SandboxMode == "" {
 		next.SandboxMode = SandboxWorkspaceWrite
 	}
-	if next.SandboxBackend == "" {
-		next.SandboxBackend = BackendOS
-	}
 	return next, nil
 }
 
-// FormatSummary renders all 4 execution policy dimensions in a concise line.
+// FormatSummary renders the interactive execution policy dimensions in a concise line.
 func (p EffectivePolicy) FormatSummary() string {
 	mode := p.SandboxMode
 	if mode == "" {
 		mode = SandboxWorkspaceWrite
-	}
-	backend := p.SandboxBackend
-	if backend == "" {
-		backend = BackendOS
 	}
 	netStr := "off"
 	if p.NetworkAccess {
@@ -334,7 +264,7 @@ func (p EffectivePolicy) FormatSummary() string {
 	if p.AgentsEnabled {
 		agentsStr = "on"
 	}
-	return fmt.Sprintf("mode=%s backend=%s net=%s agents=%s", mode, backend, netStr, agentsStr)
+	return fmt.Sprintf("mode=%s net=%s agents=%s", mode, netStr, agentsStr)
 }
 
 // MarshalSnapshot encodes p as canonical JSON.
@@ -351,28 +281,36 @@ func (p EffectivePolicy) MarshalSnapshot() (string, error) {
 
 // UnmarshalSnapshot decodes a persisted EffectivePolicy snapshot.
 func UnmarshalSnapshot(raw string) (EffectivePolicy, error) {
-	var envelope struct {
-		EffectivePolicy
-		DeprecatedMode string `json:"legacyExecMode,omitempty"`
-	}
-	if err := json.Unmarshal([]byte(raw), &envelope); err != nil {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &fields); err != nil {
 		return EffectivePolicy{}, err
 	}
-	p := envelope.EffectivePolicy
-	if p.SandboxMode == "" {
-		if sm, sb, err := DecodeStoredMode(envelope.DeprecatedMode); err == nil {
-			p.SandboxMode = sm
-			if sb != "" && p.SandboxBackend == "" {
-				p.SandboxBackend = sb
-			}
-		} else {
-			p.SandboxMode = SandboxWorkspaceWrite
+	if err := rejectRetiredPolicyFields(fields, "policy snapshot"); err != nil {
+		return EffectivePolicy{}, err
+	}
+	var p EffectivePolicy
+	if err := json.Unmarshal([]byte(raw), &p); err != nil {
+		return EffectivePolicy{}, err
+	}
+	if p.Version != PolicySnapshotVersion {
+		return EffectivePolicy{}, fmt.Errorf("unsupported policy snapshot version %d (expected %d)", p.Version, PolicySnapshotVersion)
+	}
+	mode, err := ParseSandboxMode(string(p.SandboxMode))
+	if err != nil {
+		return EffectivePolicy{}, err
+	}
+	p.SandboxMode = mode
+	return p, nil
+}
+
+func rejectRetiredPolicyFields(fields map[string]json.RawMessage, source string) error {
+	for key := range fields {
+		switch strings.ToLower(key) {
+		case "execmode", "legacyexecmode", "sandboxbackend", "sandboximage", "docker_image_ref":
+			return fmt.Errorf("%s field %q has been retired; use sandboxMode (read-only, workspace-write, danger-full-access)", source, key)
 		}
 	}
-	if p.SandboxBackend == "" {
-		p.SandboxBackend = BackendOS
-	}
-	return p, nil
+	return nil
 }
 
 // ResolveInput holds all inputs for unified config/policy resolution across
@@ -384,9 +322,7 @@ type ResolveInput struct {
 	Resources             *resources.Resources
 	ProjectTrusted        *bool
 	FlagSandboxMode       string
-	FlagSandboxBackend    string
 	FlagNetworkAccess     *bool
-	FlagSandboxImage      string
 	FlagSubagents         *bool
 	FlagTraceFile         string
 	FlagMCPURL            string
@@ -476,81 +412,43 @@ func Resolve(in ResolveInput) (ResolvedConfig, error) {
 		}
 	}
 
-	// Reject retired legacy "execMode" settings loudly so previously narrow
-	// configurations (e.g. execMode="readonly") cannot silently widen on upgrade.
-	if rawEM := rawStringSetting(userSettings, "execMode"); rawEM != "" {
-		return ResolvedConfig{}, fmt.Errorf("user settings execMode (%q) has been retired; migrate to sandboxMode (read-only, workspace-write, danger-full-access) and sandboxBackend (os, docker)", rawEM)
+	if err := rejectRetiredPolicyFields(userSettings, "user settings"); err != nil {
+		return ResolvedConfig{}, err
 	}
-	if len(projectSettings) > 0 {
-		if rawEM := rawStringSetting(projectSettings, "execMode"); rawEM != "" {
-			return ResolvedConfig{}, fmt.Errorf("project settings execMode (%q) has been retired; migrate to sandboxMode (read-only, workspace-write, danger-full-access) and sandboxBackend (os, docker)", rawEM)
-		}
+	if err := rejectRetiredPolicyFields(projectSettings, "project settings"); err != nil {
+		return ResolvedConfig{}, err
 	}
 
-	// 4. Resolve sandboxMode and sandboxBackend (user defines ceiling).
-	var (
-		sandboxMode    SandboxMode
-		sandboxBackend SandboxBackend
-	)
+	// 4. Resolve sandboxMode (user defines ceiling).
+	sandboxMode := SandboxWorkspaceWrite
+	if raw := rawStringSetting(userSettings, "sandboxMode"); raw != "" {
+		mode, err := ParseSandboxMode(raw)
+		if err != nil {
+			return ResolvedConfig{}, fmt.Errorf("user settings sandboxMode: %w", err)
+		}
+		// Queue work defaults to workspace-write unless explicitly overridden.
+		if !isQueue {
+			sandboxMode = mode
+		}
+	}
 	hasExplicitModeFlag := strings.TrimSpace(in.FlagSandboxMode) != ""
-	switch {
-	case hasExplicitModeFlag:
-		sm, err := ParseSandboxMode(in.FlagSandboxMode)
+	if hasExplicitModeFlag {
+		mode, err := ParseSandboxMode(in.FlagSandboxMode)
 		if err != nil {
 			return ResolvedConfig{}, err
 		}
-		sandboxMode = sm
-	case isQueue:
-		// Background queue always defaults to workspace-write unless explicitly overridden via flag.
-		sandboxMode = SandboxWorkspaceWrite
-		sandboxBackend = BackendOS
-	default:
-		if rawSM := rawStringSetting(userSettings, "sandboxMode"); rawSM != "" {
-			sm, err := ParseSandboxMode(rawSM)
-			if err != nil {
-				return ResolvedConfig{}, fmt.Errorf("settings sandboxMode: %w", err)
-			}
-			sandboxMode = sm
-		} else {
-			sandboxMode = SandboxWorkspaceWrite
-		}
+		sandboxMode = mode
 	}
 
-	// Project settings may NARROW sandboxMode (lower privilege rank), NEVER escalate.
-	if !hasExplicitModeFlag && len(projectSettings) > 0 {
-		if rawSM := rawStringSetting(projectSettings, "sandboxMode"); rawSM != "" {
-			if projSM, err := ParseSandboxMode(rawSM); err == nil && SandboxModeRank(projSM) < SandboxModeRank(sandboxMode) {
-				sandboxMode = projSM
-			}
-		}
-	}
-
-	// Resolve sandboxBackend.
-	if strings.TrimSpace(in.FlagSandboxBackend) != "" {
-		sb, err := ParseSandboxBackend(in.FlagSandboxBackend)
+	// Project settings may narrow the user's default mode.
+	if raw := rawStringSetting(projectSettings, "sandboxMode"); raw != "" {
+		mode, err := ParseSandboxMode(raw)
 		if err != nil {
-			return ResolvedConfig{}, err
+			return ResolvedConfig{}, fmt.Errorf("project settings sandboxMode: %w", err)
 		}
-		sandboxBackend = sb
-	} else if sandboxBackend == "" {
-		if rawSB := rawStringSetting(userSettings, "sandboxBackend"); rawSB != "" {
-			sb, err := ParseSandboxBackend(rawSB)
-			if err != nil {
-				return ResolvedConfig{}, fmt.Errorf("settings sandboxBackend: %w", err)
-			}
-			sandboxBackend = sb
-		} else {
-			sandboxBackend = BackendOS
+		if !hasExplicitModeFlag && SandboxModeRank(mode) < SandboxModeRank(sandboxMode) {
+			sandboxMode = mode
 		}
-	}
-
-	// Resolve sandboxImage.
-	sandboxImage := strings.TrimSpace(in.FlagSandboxImage)
-	if sandboxImage == "" {
-		sandboxImage = rawStringSetting(userSettings, "sandboxImage")
-	}
-	if sandboxImage == "" && len(projectSettings) > 0 {
-		sandboxImage = rawStringSetting(projectSettings, "sandboxImage")
 	}
 
 	// 5. Resolve networkAccess (queue defaults to false; project can only narrow true -> false).
@@ -643,17 +541,15 @@ func Resolve(in ResolveInput) (ResolvedConfig, error) {
 	}
 
 	eff := EffectivePolicy{
-		Version:        PolicySnapshotVersion,
-		SandboxMode:    sandboxMode,
-		SandboxBackend: sandboxBackend,
-		NetworkAccess:  networkAccess,
-		SandboxImage:   sandboxImage,
-		ReadableRoots:  readableRoots,
-		AgentsEnabled:  agentsEnabled,
-		ToolFilter:     tf,
-		TraceFile:      traceFile,
-		MCPURL:         mcpURL,
-		MCPTokenEnv:    mcpTokenEnv,
+		Version:       PolicySnapshotVersion,
+		SandboxMode:   sandboxMode,
+		NetworkAccess: networkAccess,
+		ReadableRoots: readableRoots,
+		AgentsEnabled: agentsEnabled,
+		ToolFilter:    tf,
+		TraceFile:     traceFile,
+		MCPURL:        mcpURL,
+		MCPTokenEnv:   mcpTokenEnv,
 	}
 
 	return ResolvedConfig{

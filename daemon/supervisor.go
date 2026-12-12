@@ -291,7 +291,11 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 	}
 	defer closeCandidates()
 
-	activePol, pendingPol := decodeRunPolicies(run)
+	activePol, pendingPol, err := decodeRunPolicies(run)
+	if err != nil {
+		d.needsAttention(ctx, run.SessionID, "invalid_policy_snapshot", err.Error())
+		return
+	}
 	hasLiveTasks := len(raw.LiveTasks) > 0
 	hasPendingChildIntents := len(childConversationsNeedingFingerprint(raw)) > 0
 	hasPendingMode := hasPendingPolicySwitch(run)
@@ -305,7 +309,6 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 			CWD:                 run.CWD,
 			Source:              run.Source,
 			ExecMode:            run.ActiveExecMode,
-			SandboxImage:        run.ActiveSandboxImageRef,
 			Model:               run.Model,
 			Policy:              activePol,
 			AcknowledgedIntents: run.AcknowledgedIntentSet(),
@@ -330,7 +333,6 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 				CWD:                 run.CWD,
 				Source:              run.Source,
 				ExecMode:            run.PendingExecMode,
-				SandboxImage:        run.PendingSandboxImageRef,
 				Model:               run.Model,
 				Policy:              pendingPol,
 				AcknowledgedIntents: run.AcknowledgedIntentSet(),
@@ -385,7 +387,6 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 			if run.PendingExecMode != "" {
 				run.ActiveExecMode = run.PendingExecMode
 				run.ActiveSandboxPolicyJSON = run.PendingSandboxPolicyJSON
-				run.ActiveSandboxImageRef = run.PendingSandboxImageRef
 			}
 			if run.PendingPolicyJSON != "" {
 				run.ActivePolicyJSON = run.PendingPolicyJSON
@@ -400,7 +401,6 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 		}
 		run.PendingExecMode = ""
 		run.PendingSandboxPolicyJSON = ""
-		run.PendingSandboxImageRef = ""
 		run.PendingPolicyJSON = ""
 	}
 
@@ -435,7 +435,6 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 			CWD:                 run.CWD,
 			Source:              run.Source,
 			ExecMode:            run.ActiveExecMode,
-			SandboxImage:        run.ActiveSandboxImageRef,
 			Model:               run.Model,
 			Policy:              activePol,
 			Owner:               owner,
@@ -493,7 +492,6 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 			CWD:                 run.CWD,
 			Source:              run.Source,
 			ExecMode:            run.ActiveExecMode,
-			SandboxImage:        run.ActiveSandboxImageRef,
 			Model:               run.Model,
 			Policy:              activePol,
 			Owner:               owner,
@@ -574,59 +572,44 @@ func hasSubagentDocument(raw durable.RawInspection) bool {
 	return ok && len(doc.Value) > 0
 }
 
-func applyStoredModeOverride(p policy.EffectivePolicy, storedMode string) (policy.EffectivePolicy, bool) {
-	sm, sb, err := policy.DecodeStoredMode(storedMode)
-	if err != nil {
-		return p, false
-	}
-	p.Version = policy.PolicySnapshotVersion
-	p.SandboxMode = sm
-	// Preserve an explicit backend already persisted in the snapshot (e.g. a
-	// legacy "sandbox" row whose snapshot recorded sandboxBackend="docker");
-	// only fill from the legacy alias when the snapshot has no backend set.
-	if p.SandboxBackend == "" {
-		if sb != "" {
-			p.SandboxBackend = sb
-		} else {
-			p.SandboxBackend = policy.BackendOS
+func decodeRunPolicy(raw, storedMode string, fallback *policy.EffectivePolicy) (*policy.EffectivePolicy, error) {
+	var mode policy.SandboxMode
+	if strings.TrimSpace(storedMode) != "" {
+		var err error
+		mode, err = policy.DecodeStoredMode(storedMode)
+		if err != nil {
+			return nil, err
 		}
 	}
-	return p, true
-}
 
-func decodeRunPolicies(run SupervisedRun) (activePol, pendingPol *policy.EffectivePolicy) {
-	if run.PolicySnapshotVersion <= 0 {
+	var p policy.EffectivePolicy
+	if strings.TrimSpace(raw) != "" {
+		var err error
+		p, err = policy.UnmarshalSnapshot(raw)
+		if err != nil {
+			return nil, err
+		}
+	} else if fallback != nil && mode != "" {
+		p = *fallback
+	} else {
 		return nil, nil
 	}
-	if strings.TrimSpace(run.ActivePolicyJSON) != "" {
-		if p, err := policy.UnmarshalSnapshot(run.ActivePolicyJSON); err == nil {
-			if strings.TrimSpace(run.ActiveExecMode) != "" {
-				if sm, _, decErr := policy.DecodeStoredMode(run.ActiveExecMode); decErr == nil && (p.SandboxMode != sm || p.SandboxBackend == "") {
-					if adjusted, ok := applyStoredModeOverride(p, run.ActiveExecMode); ok {
-						p = adjusted
-					}
-				}
-			}
-			activePol = &p
-		}
+	if mode != "" {
+		p.SandboxMode = mode
 	}
-	if strings.TrimSpace(run.PendingExecMode) != "" {
-		if strings.TrimSpace(run.PendingPolicyJSON) != "" {
-			if p, err := policy.UnmarshalSnapshot(run.PendingPolicyJSON); err == nil {
-				if sm, _, decErr := policy.DecodeStoredMode(run.PendingExecMode); decErr == nil && (p.SandboxMode != sm || p.SandboxBackend == "") {
-					if adjusted, ok := applyStoredModeOverride(p, run.PendingExecMode); ok {
-						p = adjusted
-					}
-				}
-				pendingPol = &p
-			}
-		} else if activePol != nil {
-			if adjusted, ok := applyStoredModeOverride(*activePol, run.PendingExecMode); ok {
-				pendingPol = &adjusted
-			}
-		}
+	return &p, nil
+}
+
+func decodeRunPolicies(run SupervisedRun) (activePol, pendingPol *policy.EffectivePolicy, err error) {
+	activePol, err = decodeRunPolicy(run.ActivePolicyJSON, run.ActiveExecMode, nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid active policy: %w", err)
 	}
-	return activePol, pendingPol
+	pendingPol, err = decodeRunPolicy(run.PendingPolicyJSON, run.PendingExecMode, activePol)
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid pending policy: %w", err)
+	}
+	return activePol, pendingPol, nil
 }
 
 func (d *Daemon) classifySettledRun(ctx context.Context, run SupervisedRun, raw durable.RawInspection) {
@@ -738,7 +721,10 @@ func (d *Daemon) reconcilePendingPolicyForOpen(
 	raw durable.RawInspection,
 	cwd, journalDir, model string,
 ) (SupervisedRun, *policy.EffectivePolicy, SafetyCheckResult, error) {
-	activePol, pendingPol := decodeRunPolicies(run)
+	activePol, pendingPol, err := decodeRunPolicies(run)
+	if err != nil {
+		return run, nil, SafetyCheckResult{}, err
+	}
 	var candidates []ToolCandidate
 	var candidateClosers []toolCandidateCloser
 	var candidateBuildErrs []error
@@ -752,7 +738,6 @@ func (d *Daemon) reconcilePendingPolicyForOpen(
 			CWD:                 cwd,
 			Source:              run.Source,
 			ExecMode:            run.ActiveExecMode,
-			SandboxImage:        run.ActiveSandboxImageRef,
 			Model:               model,
 			Policy:              activePol,
 			AcknowledgedIntents: run.AcknowledgedIntentSet(),
@@ -773,7 +758,6 @@ func (d *Daemon) reconcilePendingPolicyForOpen(
 			CWD:                 cwd,
 			Source:              run.Source,
 			ExecMode:            run.PendingExecMode,
-			SandboxImage:        run.PendingSandboxImageRef,
 			Model:               model,
 			Policy:              pendingPol,
 			AcknowledgedIntents: run.AcknowledgedIntentSet(),
@@ -814,7 +798,6 @@ func (d *Daemon) reconcilePendingPolicyForOpen(
 		if run.PendingExecMode != "" {
 			run.ActiveExecMode = run.PendingExecMode
 			run.ActiveSandboxPolicyJSON = run.PendingSandboxPolicyJSON
-			run.ActiveSandboxImageRef = run.PendingSandboxImageRef
 		}
 		if run.PendingPolicyJSON != "" {
 			run.ActivePolicyJSON = run.PendingPolicyJSON
@@ -829,7 +812,6 @@ func (d *Daemon) reconcilePendingPolicyForOpen(
 	}
 	run.PendingExecMode = ""
 	run.PendingSandboxPolicyJSON = ""
-	run.PendingSandboxImageRef = ""
 	run.PendingPolicyJSON = ""
 	return run, activePol, verdict, nil
 }

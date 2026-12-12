@@ -96,7 +96,7 @@ func TestSandboxPolicyNormalizeHashAndEscape(t *testing.T) {
 		t.Fatal("expected symlink loop to be rejected")
 	}
 
-	// PolicyHash covers ALL 9 effective fields and is slice-order-independent.
+	// PolicyHash covers the execution policy and is slice-order-independent.
 	basePolicy := SandboxPolicy{
 		Root:                   root,
 		WritableRoots:          []string{root, os.TempDir()},
@@ -106,7 +106,6 @@ func TestSandboxPolicyNormalizeHashAndEscape(t *testing.T) {
 		AllowNetwork:           false,
 		AllowFallback:          false,
 		StrictMissingDenyWrite: true,
-		DockerImageRef:         "sha256:1111",
 	}
 	baseNorm, err := NormalizeSandboxPolicy(basePolicy)
 	if err != nil {
@@ -151,7 +150,6 @@ func TestSandboxPolicyNormalizeHashAndEscape(t *testing.T) {
 		{"AllowNetwork", func(p *SandboxPolicy) { p.AllowNetwork = true }},
 		{"AllowFallback", func(p *SandboxPolicy) { p.AllowFallback = true }},
 		{"StrictMissingDenyWrite", func(p *SandboxPolicy) { p.StrictMissingDenyWrite = false }},
-		{"DockerImageRef", func(p *SandboxPolicy) { p.DockerImageRef = "sha256:2222" }},
 	}
 	for _, tc := range mutations {
 		cp := basePolicy

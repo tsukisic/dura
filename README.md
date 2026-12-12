@@ -6,7 +6,7 @@ Dura 是一个用 Go 编写的可恢复 Agent 运行时与本机常驻守护进�
 1. **Durable 会话与崩溃恢复**：统一使用 SQLite WAL 持久化任务树、工具意图与回执；受控文件写入/编辑前保存原内容，崩溃后先做 SHA-256 校验再还原重放，异常时冻结日志保留现场。
 2. **树形子代理编排**：主库记录任务树、子代理独立保存会话并按稳定轮次键去重，支持 `explorer`（只读）与 `worker`（继承执行策略与写租约）角色，经三交接窗口 `SIGKILL` 强杀验证复用、续跑与单次写回。
 3. **常驻守护与多端 ACP**：`durad` 统一持有会话与记忆单写者锁（`durad.lock` / `memory-writer.lock`），通过 `OwnerHandle` 单消费接管、崩溃监督器、确定性幂等 Event Queue / Timer，以及 `acp.sock` 为 T3 Code、CLI 等多客户端并发提供标准 ACP v1 会话、模型与模式切换。
-4. **分层沙箱与统一权限治理**：跨 CLI / `dura-acp` / `durad` 共用 `internal/policy`，将 `sandboxMode`（`workspace-write` / `read-only` / `danger-full-access`）与 `networkAccess` 正交拆分，支持 macOS Seatbelt、Linux `bwrap` 与 Docker 隔离（Seatbelt 联网模式仅放行 IP 流量并阻断本机 Unix Socket 提权），内置高危 Bash 拦截、多 MCP 客户端与顺序执行 Hook。
+4. **分层沙箱与统一权限治理**：跨 CLI / `dura-acp` / `durad` 共用 `internal/policy`，将 `sandboxMode`（`workspace-write` / `read-only` / `danger-full-access`）与 `networkAccess` 正交拆分，支持 macOS Seatbelt、Linux `bwrap` 隔离（Seatbelt 联网模式仅放行 IP 流量并阻断本机 Unix Socket 提权），内置高危 Bash 拦截、多 MCP 客户端与顺序执行 Hook。
 5. **跨会话长期记忆**：内建 SQLite FTS5 + 修订链解析引擎与轻量分类器（Jev）筛选，经 `dura mcp`（4 工具）和 `dura hook` 向 Codex、Antigravity、T3 Code 与 Dura 自身提供按需注入与历史追踪。
 
 ---
@@ -49,7 +49,7 @@ dura --session review --fork review-branch
 dura --export history.sqlite history.html
 ```
 
-常用 TUI 命令：`/model` 切模型、`Ctrl+T` 调思考档位、`/effort` 查看档位、`/mode` 查看或按四维热切执行策略（`read-only|workspace-write|danger-full-access`、`backend=os|docker`、`net=on|off`、`agents=on|off`）、`/rewind [n|list|<entry_id>]` 无损回退 SQLite 投影树分支、`/trust` 管理项目信任、`/compact` 压缩上下文、`/session` 查用量与费用、`/resume` 跨项目切会话、`/hotkeys` 看完整快捷键。
+常用 TUI 命令：`/model` 切模型、`Ctrl+T` 调思考档位、`/effort` 查看档位、`/mode` 查看或热切执行策略（`read-only|workspace-write|danger-full-access`、`net=on|off`、`agents=on|off`）、`/rewind [n|list|<entry_id>]` 无损回退 SQLite 投影树分支、`/trust` 管理项目信任、`/compact` 压缩上下文、`/session` 查用量与费用、`/resume` 跨项目切会话、`/hotkeys` 看完整快捷键。
 
 ### 2. 配置执行沙箱与正交权限
 
@@ -58,7 +58,6 @@ dura --export history.sqlite history.html
 ```json
 {
   "sandboxMode": "workspace-write",
-  "sandboxBackend": "os",
   "networkAccess": true,
   "agents": {
     "enabled": true
@@ -66,10 +65,10 @@ dura --export history.sqlite history.html
 }
 ```
 
-- `sandboxMode`：`workspace-write`（默认，工作区可写 + OS/容器沙箱）、`read-only`（只读工具集）、`danger-full-access`（宿主机直跑）。
-- `sandboxBackend`：`os`（默认：macOS Seatbelt / Linux `bwrap`）或 `docker`（配合 `--sandbox-image`）。
+- `sandboxMode`：`workspace-write`（默认，工作区可写 + OS 沙箱）、`read-only`（只读工具集）、`danger-full-access`（宿主机直跑）。
 - `networkAccess`：在 `workspace-write` 下独立控制网络开关；macOS Seatbelt 开启联网时仅放行 IPv4/IPv6 与 DNS，持续阻断 `AF_UNIX` 连接以隔离 `durad.sock` / `docker.sock` 等本机敏感套接字。
 - 高危 Bash 拦截在 `codingtools` 解码边界生效，覆盖宿主机与沙箱模式、主代理与 `worker` 子代理。
+- 旧版 `sandboxBackend`、`sandboxImage` 配置项和对应 CLI 参数已退役。旧 `daemon.db` 如含镜像列，启动会明确拒绝该库，请使用新的守护进程状态库。
 - 命令行可按次覆盖：`--sandbox`、`--network-access`、`--tools`、`--exclude-tools`、`--mcp-config`、`--hooks-config`、`--trust yes|no`。
 - **外部 MCP 延迟代理（Deferred MCP Proxy）**：按命名 MCP server 独立评估阈值（默认单 server `<= 8` 个工具且总 Schema `<= 8 KiB` 时保持直出 Eager；任一超限则整组折叠到固定的 `mcp_tool_search` 与 `mcp_tool_call` 元工具，并在系统提示中注入仅含 server 与工具裸名的静态 `<deferred_mcp_tools>` 目录以维持 Prompt Cache 与工具指纹稳定）。`read-only` 模式下仅索引并允许只读延迟工具，无可用只读工具时不暴露这两个元工具。生命周期 Hook 边界显式位于外层 `mcp_tool_call`（参数携带 `{"server","tool","arguments"}`），不对内层 `<server>__<tool>` 重复触发。
 
@@ -90,7 +89,7 @@ durad approve <session.db> --action ack-interrupted|unfreeze|retry
 
 `dura-acp` 在 `session/new`、`session/load`、`session/resume` 后通过标准 `available_commands_update` 宣告并在 `session/prompt` 内拦截 7 个内置斜杠命令（未识别的 `/` 前缀如文件路径自动回落到常规模型对话）：
 
-- `/mode [read-only|workspace-write|danger-full-access] [backend=os|docker] [net=on|off] [agents=on|off]`：查看当前四维策略或走两阶段持久化流水线热切换并推送模式/配置更新。
+- `/mode [read-only|workspace-write|danger-full-access] [net=on|off] [agents=on|off]`：查看当前策略或走两阶段持久化流水线热切换并推送模式/配置更新。
 - `/loop <@every <dur>|@daily [HH:MM]> <prompt>` | `/loop list` | `/loop delete <id>`：增删查 `durad` 周期调度任务（自动继承当前会话 `cwd`、模式与模型）。
 - `/daemon [status|jobs|approve <session_id> [retry|resume]]`：查看守护进程运行态与待审批任务，或直接解冻/重试 `needs_attention` 会话。
 - `/btw <question>`：基于近期对话只读快照发起单轮无工具旁路问答，不落盘、不修改会话历史。
@@ -161,7 +160,7 @@ go test -race -count=1 ./...
 | `durable` | 独立 SQLite WAL 持久化任务调度器、意图/回执、信号、定时器与单消费接管 |
 | `durablesession` | 基于 `durable` 的可恢复会话内核、摘要压缩、挂起续跑与只读快照投影 |
 | `filejournal` | 受控文件写入/编辑前置日志、SHA-256 校验、崩溃回滚重放与现场冻结 |
-| `codingtools` | 内建编码工具、macOS Seatbelt / Linux `bwrap` / Docker 沙箱与高危 Bash 拦截（`bash_guard.go`） |
+| `codingtools` | 内建编码工具、macOS Seatbelt / Linux `bwrap` 沙箱与高危 Bash 拦截（`bash_guard.go`） |
 | `orchestrate` | 树形子代理编排、`explorer` / `worker` 角色定义、写租约与多窗口 `SIGKILL` 恢复 |
 | `daemon` | `durad` 单写者守护进程、多连接 ACP 会话注册表、崩溃监督器、幂等 Event Queue / Scheduler 与安全检查 |
 | `acp` | 标准 ACP v1（NDJSON-RPC 2.0）服务端、流式事件映射与会话生命周期管理 |

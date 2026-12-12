@@ -40,7 +40,6 @@ type SessionOpenParams struct {
 	CWD                   string
 	Source                string // "acp" | "queue" | ""
 	ExecMode              string
-	SandboxImage          string
 	Model                 string
 	System                string
 	MCPServers            []acp.MCPServerConfig
@@ -66,7 +65,6 @@ var ErrExecutionCatalogInconsistent = errors.New("daemon: execution catalog roll
 type PreparedModeSwitch struct {
 	Mode                 string
 	SandboxPolicyJSON    string
-	SandboxImageRef      string
 	PolicyJSON           string
 	Tools                []agent.Tool
 	System               string
@@ -93,7 +91,6 @@ type ManagedSession interface {
 	Model() string
 	ExecMode() string
 	SandboxPolicyJSON() string
-	SandboxImageRef() string
 	Messages() []agent.Message
 	Entries() []transcript.Entry
 	Head() string
@@ -131,20 +128,18 @@ type ToolCandidateFactory interface {
 
 // StandardFactoryConfig configures StandardSessionFactory.
 type StandardFactoryConfig struct {
-	HomeDir               string
-	Provider              agent.Provider
-	Model                 string
-	API                   string
-	BaseURL               string
-	APIKey                string
-	System                string
-	DefaultSandboxMode    string
-	DefaultSandboxBackend string
-	DefaultNetworkAccess  *bool
-	SandboxImage          string
-	EnableSubagents       bool
-	EnableSubagentsSet    bool
-	ExtraTools            []agent.Tool
+	HomeDir              string
+	Provider             agent.Provider
+	Model                string
+	API                  string
+	BaseURL              string
+	APIKey               string
+	System               string
+	DefaultSandboxMode   string
+	DefaultNetworkAccess *bool
+	EnableSubagents      bool
+	EnableSubagentsSet   bool
+	ExtraTools           []agent.Tool
 	// AutoRetry enables durablesession's persisted model retry budget.
 	AutoRetry bool
 	// SandboxRunnerFactory optionally overrides OS sandbox creation (for tests).
@@ -294,15 +289,6 @@ func (f *StandardSessionFactory) resolveProviderAndModel(ctx context.Context, re
 	return prov, model, nil, nil
 }
 
-func firstNonEmpty(vals ...string) string {
-	for _, v := range vals {
-		if trimmed := strings.TrimSpace(v); trimmed != "" {
-			return trimmed
-		}
-	}
-	return ""
-}
-
 func (f *StandardSessionFactory) resolveSessionPolicy(params SessionOpenParams, cwd string) (policy.ResolvedConfig, error) {
 	source := strings.TrimSpace(params.Source)
 	if source == "" {
@@ -312,9 +298,7 @@ func (f *StandardSessionFactory) resolveSessionPolicy(params SessionOpenParams, 
 		HomeDir:               f.cfg.HomeDir,
 		CWD:                   cwd,
 		Source:                source,
-		FlagSandboxBackend:    f.cfg.DefaultSandboxBackend,
 		FlagNetworkAccess:     f.cfg.DefaultNetworkAccess,
-		FlagSandboxImage:      firstNonEmpty(params.SandboxImage, f.cfg.SandboxImage),
 		AdditionalDirectories: params.AdditionalDirectories,
 	}
 	if params.EnableSubagents {
@@ -328,12 +312,22 @@ func (f *StandardSessionFactory) resolveSessionPolicy(params SessionOpenParams, 
 		resolveIn.FlagSubagents = &v
 	}
 
+	modeRaw := strings.TrimSpace(params.ExecMode)
+	if modeRaw != "" {
+		sm, err := policy.DecodeStoredMode(modeRaw)
+		if err != nil {
+			return policy.ResolvedConfig{}, err
+		}
+		resolveIn.FlagSandboxMode = string(sm)
+	} else if strings.TrimSpace(f.cfg.DefaultSandboxMode) != "" {
+		resolveIn.FlagSandboxMode = f.cfg.DefaultSandboxMode
+	}
+
 	if params.Policy != nil {
 		// Resolve user/trusted extensions (MCP/hooks/trust) while keeping the exact persisted policy.
 		res, err := policy.Resolve(resolveIn)
 		if err != nil {
-			// Fall back cleanly if resolve flags fail, keeping persisted policy authoritative.
-			res = policy.ResolvedConfig{}
+			return policy.ResolvedConfig{}, err
 		}
 		eff := *params.Policy
 		if len(params.AdditionalDirectories) > 0 {
@@ -349,22 +343,6 @@ func (f *StandardSessionFactory) resolveSessionPolicy(params SessionOpenParams, 
 		return res, nil
 	}
 
-	modeRaw := strings.TrimSpace(params.ExecMode)
-	if modeRaw != "" {
-		sm, sb, err := policy.DecodeStoredMode(modeRaw)
-		if err != nil {
-			return policy.ResolvedConfig{}, err
-		}
-		resolveIn.FlagSandboxMode = string(sm)
-		// Only apply legacy-inferred backend (e.g. "container" -> docker) when
-		// daemon/caller has not explicitly configured SandboxBackend, and do not
-		// let legacy "sandbox" override an explicit docker backend setting.
-		if sb == policy.BackendDocker && resolveIn.FlagSandboxBackend == "" {
-			resolveIn.FlagSandboxBackend = string(sb)
-		}
-	} else if strings.TrimSpace(f.cfg.DefaultSandboxMode) != "" {
-		resolveIn.FlagSandboxMode = f.cfg.DefaultSandboxMode
-	}
 	return policy.Resolve(resolveIn)
 }
 
@@ -471,18 +449,15 @@ func (f *StandardSessionFactory) buildCandidate(
 	}
 
 	return toolruntime.Build(ctx, toolruntime.BuildRequest{
-		CWD:                 params.CWD,
-		Policy:              eff,
-		Source:              params.Source,
-		SessionID:           params.SessionID,
-		ProtectedPaths:      protectedPaths,
-		FallbackDockerImage: firstNonEmpty(params.SandboxImage, f.cfg.SandboxImage),
-		TreeManager:         treeMgr,
-		EnableSubagents:     eff.AgentsEnabled,
-		MCPTools:            mcpTools,
-		ExtraTools:          extraTools,
-		OpenJournal:         openJournal,
-		SandboxRunner:       runnerFn,
+		CWD:             params.CWD,
+		Policy:          eff,
+		ProtectedPaths:  protectedPaths,
+		TreeManager:     treeMgr,
+		EnableSubagents: eff.AgentsEnabled,
+		MCPTools:        mcpTools,
+		ExtraTools:      extraTools,
+		OpenJournal:     openJournal,
+		SandboxRunner:   runnerFn,
 	})
 }
 
@@ -597,9 +572,7 @@ func (f *StandardSessionFactory) prepareRuntime(ctx context.Context, params Sess
 		JournalDir:           params.JournalDir,
 		ParentMode:           treePol.ParentMode,
 		ParentSandboxMode:    treePol.ParentSandboxMode,
-		ParentSandboxBackend: treePol.ParentSandboxBackend,
 		ParentNetworkAccess:  treePol.ParentNetworkAccess,
-		ParentSandboxImage:   treePol.ParentSandboxImage,
 		ParentReadableRoots:  treePol.ParentReadableRoots,
 		ParentNoBuiltins:     treePol.ParentNoBuiltins,
 		MaxDepth:             1,
@@ -805,7 +778,6 @@ func (f *StandardSessionFactory) OpenSession(ctx context.Context, params Session
 		effPolicy:          rt.effPolicy,
 		policySnapshotJSON: rt.policySnapshotJSON,
 		policyJSON:         rt.cand.SandboxPolicyJSON,
-		imageRef:           rt.cand.SandboxImageRef,
 		tools:              slices.Clone(rt.cand.Tools),
 		backend:            backend,
 		journal:            journal,
@@ -850,7 +822,6 @@ type standardManagedSession struct {
 	effPolicy          policy.EffectivePolicy
 	policySnapshotJSON string
 	policyJSON         string
-	imageRef           string
 	tools              []agent.Tool
 	backend            *codingtools.RestrictedHostBackend
 	extraBackends      []*codingtools.RestrictedHostBackend
@@ -914,12 +885,6 @@ func (s *standardManagedSession) SandboxPolicyJSON() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.policyJSON
-}
-
-func (s *standardManagedSession) SandboxImageRef() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.imageRef
 }
 
 func (s *standardManagedSession) ActivePolicySnapshot() (int, string) {
@@ -1085,7 +1050,6 @@ func (s *standardManagedSession) preparePolicyCandidate(ctx context.Context, nex
 	return &PreparedModeSwitch{
 		Mode:                 nextPol.StoredModeString(),
 		SandboxPolicyJSON:    cand.SandboxPolicyJSON,
-		SandboxImageRef:      cand.SandboxImageRef,
 		PolicyJSON:           nextPolJSON,
 		Tools:                cand.Tools,
 		System:               nextSystem,
@@ -1173,7 +1137,6 @@ func (s *standardManagedSession) CommitModeSwitch(
 		s.effPolicy = prep.effPolicy
 		s.policySnapshotJSON = prep.PolicyJSON
 		s.policyJSON = prep.SandboxPolicyJSON
-		s.imageRef = prep.SandboxImageRef
 		s.tools = slices.Clone(prep.Tools)
 		s.policyVersion++
 		s.mu.Unlock()

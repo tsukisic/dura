@@ -48,7 +48,30 @@ func (p blockingTestProvider) Stream(ctx context.Context, req agent.Request, _ f
 	return p.fn(ctx, req)
 }
 
-func TestSandboxModeFlagsSettingsAndACPModes(t *testing.T) {
+func TestRetiredSandboxEnvironment(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("DURA_SANDBOX_IMAGE", "alpine")
+	if _, err := parseOptions(nil, io.Discard); err == nil {
+		t.Fatal("dura accepted DURA_SANDBOX_IMAGE")
+	}
+	if err := daemonRunCommand(t.Context(), nil, io.Discard, io.Discard); err == nil {
+		t.Fatal("durad accepted DURA_SANDBOX_IMAGE")
+	}
+}
+
+func TestSandboxModeAndACPModes(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	for _, args := range [][]string{
+		{"--sandbox-backend", "docker"},
+		{"--sandbox-image", "alpine"},
+		{"--sandbox", "container"},
+		{"--sandbox", "docker"},
+	} {
+		if _, err := parseOptions(args, io.Discard); err == nil {
+			t.Fatalf("parseOptions(%v) accepted a retired sandbox option", args)
+		}
+	}
+
 	for _, tc := range []struct {
 		raw  string
 		want policy.SandboxMode
@@ -69,27 +92,6 @@ func TestSandboxModeFlagsSettingsAndACPModes(t *testing.T) {
 		if isSandboxModeArg(retired) {
 			t.Fatalf("isSandboxModeArg(%q) = true, want false for retired legacy alias", retired)
 		}
-	}
-
-	// CLI flags --sandbox, --sandbox-backend, and --sandbox-image parse cleanly without touching --mode.
-	opts, err := parseOptions([]string{"--mode", "text", "--sandbox", "workspace-write", "--sandbox-backend", "docker", "--sandbox-image", "golang:1.27"}, io.Discard)
-	if err != nil {
-		t.Fatalf("parseOptions: %v", err)
-	}
-	if opts.mode != "text" || opts.sandboxMode != "workspace-write" || opts.sandboxBackend != "docker" || opts.sandboxImage != "golang:1.27" {
-		t.Fatalf("unexpected opts: mode=%q sandboxMode=%q sandboxBackend=%q sandboxImage=%q", opts.mode, opts.sandboxMode, opts.sandboxBackend, opts.sandboxImage)
-	}
-
-	// settings.json sandboxMode and sandboxImage resolution.
-	res := &resources.Resources{
-		CWD: t.TempDir(),
-		Settings: map[string]json.RawMessage{
-			"sandboxMode":  json.RawMessage(`"workspace-write"`),
-			"sandboxImage": json.RawMessage(`"alpine:3.21"`),
-		},
-	}
-	if got := resolveSetting("", res, "sandboxImage"); got != "alpine:3.21" {
-		t.Fatalf("sandboxImage from settings = %q, want alpine:3.21", got)
 	}
 
 	// ACP Snapshot (via durad) exposes the 3 standard modes in BOTH AvailableModes and ConfigOptions["mode"].
@@ -234,7 +236,7 @@ func TestSwitchExecModeTurnAdmissionMutexActiveParkedCandidateFailAndIdle(t *tes
 	host := &toolHost{
 		cwd:      canonCWD,
 		home:     home,
-		options:  options{offline: true, sandboxMode: "workspace-write", sandboxImage: "alpine:3"},
+		options:  options{offline: true, sandboxMode: "workspace-write"},
 		stderr:   io.Discard,
 		target:   ws,
 		commands: commands,

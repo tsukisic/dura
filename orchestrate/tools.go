@@ -91,35 +91,32 @@ func isReadOnlySubagentMode(mode string) bool {
 }
 
 func effectiveParentSandboxMode(cfg TreeConfig) string {
-	switch strings.ToLower(strings.TrimSpace(cfg.ParentSandboxMode)) {
+	mode := strings.ToLower(strings.TrimSpace(cfg.ParentSandboxMode))
+	switch strings.ToLower(strings.TrimSpace(cfg.ParentMode)) {
+	case "", "host", "danger-full-access":
+		if mode == "" {
+			mode = "danger-full-access"
+		}
+	case "readonly", "read-only", "ro", "explorer":
+		if mode == "" {
+			mode = "read-only"
+		}
+	case "sandbox", "workspace-write":
+		if mode == "" {
+			mode = "workspace-write"
+		}
+	default:
+		return ""
+	}
+
+	switch mode {
 	case "read-only", "readonly":
 		return "read-only"
-	case "workspace-write":
-		return "workspace-write"
-	case "danger-full-access":
-		return "danger-full-access"
-	}
-	switch strings.ToLower(strings.TrimSpace(cfg.ParentMode)) {
-	case "readonly", "read-only", "ro":
-		return "read-only"
-	case "sandbox", "container", "workspace-write":
-		return "workspace-write"
+	case "workspace-write", "danger-full-access":
+		return mode
 	default:
-		return "danger-full-access"
+		return ""
 	}
-}
-
-func effectiveParentSandboxBackend(cfg TreeConfig) string {
-	switch strings.ToLower(strings.TrimSpace(cfg.ParentSandboxBackend)) {
-	case "docker":
-		return "docker"
-	case "os":
-		return "os"
-	}
-	if strings.EqualFold(strings.TrimSpace(cfg.ParentMode), "container") {
-		return "docker"
-	}
-	return "os"
 }
 
 func subagentHasUnsandboxedBash(cfg TreeConfig, mode string) bool {
@@ -156,7 +153,7 @@ func subagentModeRank(mode string) int {
 		return 2
 	case "sandbox", "workspace-write", "worker":
 		return 1
-	case "readonly", "explorer", "read-only", "container":
+	case "readonly", "explorer", "read-only":
 		return 0
 	default:
 		return 0
@@ -166,11 +163,8 @@ func subagentModeRank(mode string) int {
 func effectiveWriteCallerMode(callerMode, rootParentMode string) string {
 	callerMode = strings.ToLower(strings.TrimSpace(callerMode))
 	rootParentMode = strings.ToLower(strings.TrimSpace(rootParentMode))
-	if isReadOnlySubagentMode(callerMode) || isReadOnlySubagentMode(rootParentMode) {
+	if subagentModeRank(callerMode) == 0 || subagentModeRank(rootParentMode) == 0 {
 		return "readonly"
-	}
-	if callerMode == "container" || rootParentMode == "container" {
-		return "container"
 	}
 	if subagentModeRank(callerMode) <= subagentModeRank(rootParentMode) {
 		return callerMode
@@ -194,7 +188,7 @@ func checkSubagentModeAllowed(callerMode string, poolCeiling codingtools.Mode, t
 		if !allowSandbox {
 			return errors.New("orchestrate: sandbox subagent mode is not enabled")
 		}
-		if isReadOnlySubagentMode(callerMode) || callerMode == "container" {
+		if isReadOnlySubagentMode(callerMode) {
 			return fmt.Errorf("orchestrate: %s parent cannot spawn a sandbox subagent or resume a writable turn", callerMode)
 		}
 		if poolCeiling == codingtools.ModeReadOnly {
@@ -215,6 +209,9 @@ func checkSubagentModeAllowed(callerMode string, poolCeiling codingtools.Mode, t
 }
 
 func checkSubagentModeAllowedWithConfig(callerMode string, cfg TreeConfig, targetMode string, allowSandbox, allowV3 bool) error {
+	if effectiveParentSandboxMode(cfg) == "" {
+		return fmt.Errorf("orchestrate: unsupported parent mode %q (sandbox mode %q)", cfg.ParentMode, cfg.ParentSandboxMode)
+	}
 	switch targetMode {
 	case "explorer":
 		if !allowV3 {

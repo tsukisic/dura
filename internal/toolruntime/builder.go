@@ -6,6 +6,7 @@ package toolruntime
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -32,13 +33,10 @@ type SandboxRunnerFunc func(eff policy.EffectivePolicy, norm codingtools.Normali
 // BuildRequest configures candidate toolset and sandbox runtime construction
 // for an EffectivePolicy.
 type BuildRequest struct {
-	CWD                 string
-	Policy              policy.EffectivePolicy
-	Source              string // "cli", "acp", "queue", ""
-	SessionID           string
-	ProtectedPaths      []string
-	ProtectJournalDir   bool
-	FallbackDockerImage string
+	CWD               string
+	Policy            policy.EffectivePolicy
+	ProtectedPaths    []string
+	ProtectJournalDir bool
 
 	TreeManager        *orchestrate.TreeManager
 	EnableSubagents    bool
@@ -59,7 +57,6 @@ type Candidate struct {
 	Tools             []agent.Tool
 	SandboxBackend    *codingtools.RestrictedHostBackend
 	SandboxPolicyJSON string
-	SandboxImageRef   string
 	Journal           *filejournal.Journal
 	JournalTempDir    string
 	JournalOwned      bool
@@ -129,16 +126,14 @@ func TreeRuntimePolicy(eff policy.EffectivePolicy, allowedBuiltins []string) orc
 		allowed = slices.Clone(allowedBuiltins)
 	}
 	return orchestrate.TreeRuntimePolicy{
-		ParentMode:           eff.StoredModeString(),
-		ParentSandboxMode:    string(eff.SandboxMode),
-		ParentSandboxBackend: string(eff.SandboxBackend),
-		ParentNetworkAccess:  eff.NetworkAccess,
-		ParentSandboxImage:   eff.SandboxImage,
-		ParentReadableRoots:  slices.Clone(eff.ReadableRoots),
-		ParentAllowedTools:   allowed,
-		ParentNoBuiltins:     eff.ToolFilter.NoBuiltins || eff.ToolFilter.NoTools,
-		EnableV3Roles:        eff.AgentsEnabled,
-		SchemaVersion:        schemaVer,
+		ParentMode:          eff.StoredModeString(),
+		ParentSandboxMode:   string(eff.SandboxMode),
+		ParentNetworkAccess: eff.NetworkAccess,
+		ParentReadableRoots: slices.Clone(eff.ReadableRoots),
+		ParentAllowedTools:  allowed,
+		ParentNoBuiltins:    eff.ToolFilter.NoBuiltins || eff.ToolFilter.NoTools,
+		EnableV3Roles:       eff.AgentsEnabled,
+		SchemaVersion:       schemaVer,
 	}
 }
 
@@ -263,7 +258,7 @@ func Build(ctx context.Context, req BuildRequest) (*Candidate, error) {
 			cand.JournalOwned = owned
 		}
 
-		sbPolicy := buildWorkspaceWriteSandboxPolicy(cwd, eff, req.ProtectedPaths, cand.Journal, req.ProtectJournalDir, req.FallbackDockerImage)
+		sbPolicy := buildWorkspaceWriteSandboxPolicy(cwd, eff, req.ProtectedPaths, cand.Journal, req.ProtectJournalDir)
 		norm, err := codingtools.NormalizeSandboxPolicy(sbPolicy)
 		if err != nil {
 			cand.Cleanup()
@@ -272,11 +267,6 @@ func Build(ctx context.Context, req BuildRequest) (*Candidate, error) {
 		var runner codingtools.CommandRunner
 		if req.SandboxRunner != nil {
 			runner, err = req.SandboxRunner(eff, norm)
-		} else if eff.SandboxBackend == policy.BackendDocker {
-			runner, err = codingtools.NewDockerSandboxRunner(ctx, norm, codingtools.DockerRunnerOptions{
-				Image:     norm.DockerImageRef,
-				SessionID: req.SessionID,
-			})
 		} else {
 			runner, err = codingtools.NewOSSandboxRunner(norm)
 		}
@@ -286,7 +276,9 @@ func Build(ctx context.Context, req BuildRequest) (*Candidate, error) {
 		}
 		sb, err := codingtools.NewRestrictedHostBackendWithSandbox(cwd, false, runner, sbPolicy)
 		if err != nil {
-			_ = runner.Close()
+			if runner != nil {
+				err = errors.Join(err, runner.Close())
+			}
 			cand.Cleanup()
 			return nil, err
 		}
@@ -294,7 +286,6 @@ func Build(ctx context.Context, req BuildRequest) (*Candidate, error) {
 		if b, mErr := json.Marshal(sb.SandboxPolicy()); mErr == nil {
 			cand.SandboxPolicyJSON = string(b)
 		}
-		cand.SandboxImageRef = sb.SandboxPolicy().DockerImageRef
 
 		allExec, err := codingtools.ToolNames(codingtools.ModeExecute)
 		if err != nil {
@@ -349,7 +340,6 @@ func buildWorkspaceWriteSandboxPolicy(
 	protectedPaths []string,
 	journal *filejournal.Journal,
 	protectJournalDir bool,
-	fallbackDockerImage string,
 ) codingtools.SandboxPolicy {
 	sbPolicy := codingtools.WorkspaceWriteSandboxPolicy(cwd, eff.NetworkAccess, eff.ReadableRoots)
 	sbPolicy.ProtectedPaths = append(sbPolicy.ProtectedPaths, protectedPaths...)
@@ -357,13 +347,6 @@ func buildWorkspaceWriteSandboxPolicy(
 		if jDir := strings.TrimSpace(journal.StateDir()); jDir != "" && !slices.Contains(sbPolicy.ProtectedPaths, jDir) {
 			sbPolicy.ProtectedPaths = append(sbPolicy.ProtectedPaths, jDir)
 		}
-	}
-	if eff.SandboxBackend == policy.BackendDocker {
-		img := strings.TrimSpace(eff.SandboxImage)
-		if img == "" {
-			img = strings.TrimSpace(fallbackDockerImage)
-		}
-		sbPolicy.DockerImageRef = img
 	}
 	return sbPolicy
 }

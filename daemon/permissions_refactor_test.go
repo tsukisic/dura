@@ -76,7 +76,7 @@ func TestRecoveryPrecheckEmptyCandidatesNeedsAttention(t *testing.T) {
 		HomeDir:            filepath.Join(root, "home"),
 		DefaultCWD:         workDir,
 		Model:              "test-model",
-		SessionFactory:     &failingCatalogFactory{buildErr: errors.New("docker image unreachable")},
+		SessionFactory:     &failingCatalogFactory{buildErr: errors.New("OS sandbox unavailable")},
 		DisableMemoryLoops: true,
 		TickInterval:       25 * time.Millisecond,
 	})
@@ -103,8 +103,8 @@ func TestRecoveryPrecheckEmptyCandidatesNeedsAttention(t *testing.T) {
 	})
 
 	run, _, _ := d.Store().GetSupervisedRun(ctx, "s-empty-cand")
-	if run.Reason != "tool_catalog_unavailable" || !strings.Contains(run.LastError, "docker image unreachable") {
-		t.Fatalf("run = (%s, %s, %q), want (needs_attention, tool_catalog_unavailable, docker image unreachable)", run.State, run.Reason, run.LastError)
+	if run.Reason != "tool_catalog_unavailable" || !strings.Contains(run.LastError, "OS sandbox unavailable") {
+		t.Fatalf("run = (%s, %s, %q), want (needs_attention, tool_catalog_unavailable, OS sandbox unavailable)", run.State, run.Reason, run.LastError)
 	}
 }
 
@@ -581,10 +581,8 @@ func TestDaemonStoreMigratesLegacySupervisedRunsSchema(t *testing.T) {
 			thinking_level TEXT NOT NULL DEFAULT '',
 			active_exec_mode TEXT NOT NULL DEFAULT 'host',
 			active_sandbox_policy_json TEXT NOT NULL DEFAULT '',
-			active_sandbox_image_ref TEXT NOT NULL DEFAULT '',
 			pending_exec_mode TEXT NOT NULL DEFAULT '',
 			pending_sandbox_policy_json TEXT NOT NULL DEFAULT '',
-			pending_sandbox_image_ref TEXT NOT NULL DEFAULT '',
 			base_turn_key TEXT NOT NULL DEFAULT '',
 			active_attempt_key TEXT NOT NULL DEFAULT '',
 			attempt_count INTEGER NOT NULL DEFAULT 0,
@@ -614,6 +612,34 @@ func TestDaemonStoreMigratesLegacySupervisedRunsSchema(t *testing.T) {
 	}
 	if run.ActiveExecMode != "host" || run.PolicySnapshotVersion != 0 || run.ActivePolicyJSON != "" {
 		t.Fatalf("unexpected migrated legacy row: %+v", run)
+	}
+}
+
+func TestDaemonStoreRejectsRetiredImageColumns(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	dbPath := filepath.Join(t.TempDir(), "daemon.db")
+	store, err := daemon.OpenStore(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, alterErr := db.ExecContext(t.Context(), `ALTER TABLE scheduled_jobs ADD COLUMN sandbox_image TEXT NOT NULL DEFAULT ''`)
+	if err := errors.Join(alterErr, db.Close()); err != nil {
+		t.Fatal(err)
+	}
+	store, err = daemon.OpenStore(dbPath)
+	if err == nil {
+		t.Fatalf("OpenStore accepted a retired schema: %v", store.Close())
+	}
+	if !strings.Contains(err.Error(), "retired column") {
+		t.Fatalf("OpenStore: %v, want retired column error", err)
 	}
 }
 
@@ -790,9 +816,9 @@ func TestLegacyDaemonDBRowsDecodeToOrthogonalPolicyWithV3Roles(t *testing.T) {
 		t.Fatalf("AddScheduledJob default ExecMode = %q (err=%v), want workspace-write", defJob.ExecMode, err)
 	}
 
-	// Verify legacy daemon.db rows ("host", "readonly", "sandbox", "container") with
+	// Verify legacy daemon.db rows ("host", "readonly", "sandbox") with
 	// policy_snapshot_version=0 and empty active_policy_json decode cleanly into
-	// orthogonal (SandboxMode, SandboxBackend) while keeping v3 subagent roles active.
+	// SandboxMode while keeping v3 subagent roles active.
 	prov := &ctxScriptedProvider{fn: func(_ context.Context, _ agent.Request) (agent.Reply, error) {
 		return agent.Reply{Content: []agent.Block{{Type: "text", Text: "ok"}}, StopReason: "stop"}, nil
 	}}
@@ -806,14 +832,12 @@ func TestLegacyDaemonDBRowsDecodeToOrthogonalPolicyWithV3Roles(t *testing.T) {
 	})
 
 	cases := []struct {
-		legacyMode  string
-		wantMode    policy.SandboxMode
-		wantBackend policy.SandboxBackend
+		legacyMode string
+		wantMode   policy.SandboxMode
 	}{
-		{"host", policy.SandboxDangerFullAccess, policy.BackendOS},
-		{"readonly", policy.SandboxReadOnly, policy.BackendOS},
-		{"sandbox", policy.SandboxWorkspaceWrite, policy.BackendOS},
-		{"container", policy.SandboxWorkspaceWrite, policy.BackendDocker},
+		{"host", policy.SandboxDangerFullAccess},
+		{"readonly", policy.SandboxReadOnly},
+		{"sandbox", policy.SandboxWorkspaceWrite},
 	}
 
 	type snapshotGetter interface {
@@ -830,7 +854,6 @@ func TestLegacyDaemonDBRowsDecodeToOrthogonalPolicyWithV3Roles(t *testing.T) {
 			Source:                "acp",
 			State:                 daemon.RunStateIdle,
 			ActiveExecMode:        tc.legacyMode,
-			ActiveSandboxImageRef: "alpine:3.21",
 			PolicySnapshotVersion: 0,
 			ActivePolicyJSON:      "",
 		}); err != nil {
@@ -842,13 +865,12 @@ func TestLegacyDaemonDBRowsDecodeToOrthogonalPolicyWithV3Roles(t *testing.T) {
 		}
 
 		params := daemon.SessionOpenParams{
-			SessionID:    run.SessionID,
-			SessionDB:    run.SessionDB,
-			CWD:          run.CWD,
-			Source:       run.Source,
-			ExecMode:     run.ActiveExecMode,
-			SandboxImage: run.ActiveSandboxImageRef,
-			Model:        "test-model",
+			SessionID: run.SessionID,
+			SessionDB: run.SessionDB,
+			CWD:       run.CWD,
+			Source:    run.Source,
+			ExecMode:  run.ActiveExecMode,
+			Model:     "test-model",
 		}
 		sess, err := factory.OpenSession(ctx, params)
 		if err != nil {
@@ -873,9 +895,9 @@ func TestLegacyDaemonDBRowsDecodeToOrthogonalPolicyWithV3Roles(t *testing.T) {
 			_ = sess.Close()
 			t.Fatalf("legacy %q: UnmarshalSnapshot: %v", tc.legacyMode, err)
 		}
-		if eff.SandboxMode != tc.wantMode || eff.SandboxBackend != tc.wantBackend || !eff.AgentsEnabled {
+		if eff.SandboxMode != tc.wantMode || !eff.AgentsEnabled {
 			_ = sess.Close()
-			t.Fatalf("legacy %q: decoded policy = %+v, want mode=%q backend=%q agentsEnabled=true", tc.legacyMode, eff, tc.wantMode, tc.wantBackend)
+			t.Fatalf("legacy %q: decoded policy = %+v, want mode=%q agentsEnabled=true", tc.legacyMode, eff, tc.wantMode)
 		}
 		_ = sess.Close()
 

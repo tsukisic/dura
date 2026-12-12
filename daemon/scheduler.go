@@ -249,7 +249,9 @@ func (d *Daemon) executeQueueEvent(ctx context.Context, ev QueueEvent) {
 	}
 	closeOwner := func() {
 		if owner != nil {
-			_ = owner.Close()
+			if err := owner.Close(); err != nil {
+				d.recordPersistError(ctx, "scheduler", "CloseOwner", ev.SessionID, err, map[string]any{"eventId": ev.ID})
+			}
 			owner = nil
 		}
 	}
@@ -264,23 +266,34 @@ func (d *Daemon) executeQueueEvent(ctx context.Context, ev QueueEvent) {
 	run, hasRun, getErr := d.store.GetSupervisedRun(ctx, ev.SessionID)
 	if getErr != nil {
 		d.recordPersistError(ctx, "scheduler", "GetSupervisedRun", ev.SessionID, getErr, map[string]any{"eventId": ev.ID})
+		return
 	}
 	var ackIntents map[string]bool
 	if hasRun {
 		ackIntents = run.AcknowledgedIntentSet()
 	}
+	var policyErr error
+	if hasRun {
+		_, _, policyErr = decodeRunPolicies(run)
+	}
+	execMode := strings.TrimSpace(ev.ExecMode)
+	if execMode == "" {
+		execMode = string(policy.SandboxWorkspaceWrite)
+	}
+	if policyErr == nil {
+		_, policyErr = policy.DecodeStoredMode(execMode)
+	}
 	var evPolicy *policy.EffectivePolicy
-	if rawPol := strings.TrimSpace(ev.PolicyJSON); rawPol != "" {
-		pol, polErr := policy.UnmarshalSnapshot(rawPol)
-		if polErr != nil {
-			closeOwner()
-			d.store.RecordEvent(ctx, "scheduler", "open_error", ev.SessionID, "invalid queue event policy snapshot", polErr.Error(), map[string]any{"eventId": ev.ID})
-			if _, sErr := d.store.SettleQueueEvent(ctx, ev.ID, QueueStatusFailed, "", fmt.Sprintf("invalid policy snapshot: %v", polErr)); sErr != nil {
-				d.recordPersistError(ctx, "scheduler", "SettleQueueEvent", ev.SessionID, sErr, map[string]any{"eventId": ev.ID, "status": QueueStatusFailed})
-			}
-			return
+	if policyErr == nil {
+		evPolicy, policyErr = decodeRunPolicy(ev.PolicyJSON, "", nil)
+	}
+	if policyErr != nil {
+		closeOwner()
+		d.store.RecordEvent(ctx, "scheduler", "open_error", ev.SessionID, "invalid queue event policy", policyErr.Error(), map[string]any{"eventId": ev.ID})
+		if _, sErr := d.store.SettleQueueEvent(ctx, ev.ID, QueueStatusFailed, "", policyErr.Error()); sErr != nil {
+			d.recordPersistError(ctx, "scheduler", "SettleQueueEvent", ev.SessionID, sErr, map[string]any{"eventId": ev.ID, "status": QueueStatusFailed})
 		}
-		evPolicy = &pol
+		return
 	}
 
 	if raw.Exists && !raw.Uninitialized {
@@ -330,10 +343,6 @@ func (d *Daemon) executeQueueEvent(ctx context.Context, ev QueueEvent) {
 		}
 	}
 
-	execMode := strings.TrimSpace(ev.ExecMode)
-	if execMode == "" {
-		execMode = string(policy.SandboxWorkspaceWrite)
-	}
 	model := strings.TrimSpace(ev.Model)
 	if model == "" {
 		model = d.cfg.Model
@@ -346,7 +355,6 @@ func (d *Daemon) executeQueueEvent(ctx context.Context, ev QueueEvent) {
 		CWD:                 ev.CWD,
 		Source:              "queue",
 		ExecMode:            execMode,
-		SandboxImage:        ev.SandboxImage,
 		Model:               model,
 		Policy:              evPolicy,
 		Owner:               owner,
@@ -374,7 +382,6 @@ func (d *Daemon) executeQueueEvent(ctx context.Context, ev QueueEvent) {
 		Model:                   sess.Model(),
 		ActiveExecMode:          sess.ExecMode(),
 		ActiveSandboxPolicyJSON: sess.SandboxPolicyJSON(),
-		ActiveSandboxImageRef:   sess.SandboxImageRef(),
 		PolicySnapshotVersion:   snapVer,
 		ActivePolicyJSON:        snapJSON,
 		BaseTurnKey:             ev.ID,

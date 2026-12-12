@@ -56,7 +56,7 @@ func testRecoveryChildPolicyParity(t *testing.T, configuredJournal bool) {
 	})
 	pol := policy.EffectivePolicy{
 		Version: policy.PolicySnapshotVersion, SandboxMode: policy.SandboxWorkspaceWrite,
-		SandboxBackend: policy.BackendOS, AgentsEnabled: true,
+		AgentsEnabled: true,
 	}
 	realDB, alias := filepath.Join(work, "real.sqlite"), filepath.Join(work, "alias.sqlite")
 	if err := os.WriteFile(realDB, nil, 0o600); err != nil {

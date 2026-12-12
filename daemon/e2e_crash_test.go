@@ -646,7 +646,6 @@ func (s *thinManagedSession) JournalDir() string          { return s.journalDir 
 func (s *thinManagedSession) Model() string               { return s.ds.Model() }
 func (s *thinManagedSession) ExecMode() string            { return s.mode }
 func (s *thinManagedSession) SandboxPolicyJSON() string   { return "" }
-func (s *thinManagedSession) SandboxImageRef() string     { return "" }
 func (s *thinManagedSession) Messages() []agent.Message   { return s.ds.Messages() }
 func (s *thinManagedSession) Entries() []transcript.Entry { return s.ds.Entries() }
 func (s *thinManagedSession) Head() string                { return s.ds.Head() }

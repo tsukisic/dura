@@ -351,7 +351,6 @@ func (r *SessionRegistry) CreateSession(ctx context.Context, connID string, req 
 		CWD:                   cwd,
 		Source:                "acp",
 		ExecMode:              execMode,
-		SandboxImage:          r.daemon.cfg.DefaultSandboxImage,
 		Model:                 r.daemon.cfg.Model,
 		MCPServers:            req.MCPServers,
 		AdditionalDirectories: additionalDirs,
@@ -392,7 +391,6 @@ func (r *SessionRegistry) CreateSession(ctx context.Context, connID string, req 
 		Model:                   sess.Model(),
 		ActiveExecMode:          sess.ExecMode(),
 		ActiveSandboxPolicyJSON: sess.SandboxPolicyJSON(),
-		ActiveSandboxImageRef:   sess.SandboxImageRef(),
 		PolicySnapshotVersion:   snapVer,
 		ActivePolicyJSON:        snapJSON,
 		EphemeralMCPBound:       ephemeralMCP,
@@ -536,7 +534,10 @@ func (r *SessionRegistry) OpenSession(ctx context.Context, connID string, req ac
 			return nil, verdict.Err()
 		}
 		if hasRun {
-			activePol, _ = decodeRunPolicies(run)
+			activePol, _, err = decodeRunPolicies(run)
+			if err != nil {
+				return nil, errors.Join(err, owner.Close())
+			}
 		}
 	}
 
@@ -547,13 +548,9 @@ func (r *SessionRegistry) OpenSession(ctx context.Context, connID string, req ac
 	}
 
 	execMode := r.daemon.cfg.DefaultSandboxMode
-	sandboxImage := r.daemon.cfg.DefaultSandboxImage
 	if hasRun {
 		if run.ActiveExecMode != "" {
 			execMode = run.ActiveExecMode
-		}
-		if run.ActiveSandboxImageRef != "" {
-			sandboxImage = run.ActiveSandboxImageRef
 		}
 	}
 
@@ -564,7 +561,6 @@ func (r *SessionRegistry) OpenSession(ctx context.Context, connID string, req ac
 		CWD:                   resolvedCWD,
 		Source:                "acp",
 		ExecMode:              execMode,
-		SandboxImage:          sandboxImage,
 		Model:                 model,
 		MCPServers:            req.MCPServers,
 		AdditionalDirectories: additionalDirs,
@@ -611,7 +607,6 @@ func (r *SessionRegistry) OpenSession(ctx context.Context, connID string, req ac
 		Model:                   sess.Model(),
 		ActiveExecMode:          sess.ExecMode(),
 		ActiveSandboxPolicyJSON: sess.SandboxPolicyJSON(),
-		ActiveSandboxImageRef:   sess.SandboxImageRef(),
 		PolicySnapshotVersion:   snapVer,
 		ActivePolicyJSON:        snapJSON,
 		EphemeralMCPBound:       ephemeralMCP,
@@ -1333,7 +1328,7 @@ func (h *connSessionHandle) commitPreparedPolicySwitch(ctx context.Context, prep
 			if err := h.requireDriverForControl(); err != nil {
 				return err
 			}
-			return store.BeginModeSwitchPendingWithPolicy(ctx, sid, prep.Mode, prep.SandboxPolicyJSON, prep.SandboxImageRef, prep.PolicyJSON)
+			return store.BeginModeSwitchPendingWithPolicy(ctx, sid, prep.Mode, prep.SandboxPolicyJSON, prep.PolicyJSON)
 		},
 		func(setErr error) error {
 			if setErr != nil {

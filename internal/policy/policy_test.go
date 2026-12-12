@@ -95,7 +95,7 @@ func TestResolveDefaultsAndQueueIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Resolve default: %v", err)
 	}
-	if def.Policy.SandboxMode != SandboxWorkspaceWrite || def.Policy.SandboxBackend != BackendOS || def.Policy.NetworkAccess || !def.Policy.AgentsEnabled {
+	if def.Policy.SandboxMode != SandboxWorkspaceWrite || def.Policy.NetworkAccess || !def.Policy.AgentsEnabled {
 		t.Fatalf("unexpected new defaults: %+v", def.Policy)
 	}
 
@@ -104,7 +104,7 @@ func TestResolveDefaultsAndQueueIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Resolve danger-full-access: %v", err)
 	}
-	if dfa.Policy.SandboxMode != SandboxDangerFullAccess || dfa.Policy.SandboxBackend != BackendOS || !dfa.Policy.AgentsEnabled {
+	if dfa.Policy.SandboxMode != SandboxDangerFullAccess || !dfa.Policy.AgentsEnabled {
 		t.Fatalf("unexpected danger-full-access policy: %+v", dfa.Policy)
 	}
 
@@ -178,40 +178,39 @@ func TestFilterBuiltinToolNamesAcrossAllModes(t *testing.T) {
 	}
 }
 
-func TestDecodeStoredModeAndLegacySnapshotCompatibility(t *testing.T) {
+func TestDecodeStoredModeAndPolicySnapshot(t *testing.T) {
 	cases := []struct {
-		raw         string
-		wantMode    SandboxMode
-		wantBackend SandboxBackend
+		raw      string
+		wantMode SandboxMode
 	}{
-		{"host", SandboxDangerFullAccess, BackendOS},
-		{"readonly", SandboxReadOnly, BackendOS},
-		{"ro", SandboxReadOnly, BackendOS},
-		{"sandbox", SandboxWorkspaceWrite, BackendOS},
-		{"container", SandboxWorkspaceWrite, BackendDocker},
-		{"workspace-write", SandboxWorkspaceWrite, ""},
-		{"read-only", SandboxReadOnly, ""},
-		{"danger-full-access", SandboxDangerFullAccess, ""},
+		{"host", SandboxDangerFullAccess},
+		{"readonly", SandboxReadOnly},
+		{"ro", SandboxReadOnly},
+		{"sandbox", SandboxWorkspaceWrite},
+		{"workspace-write", SandboxWorkspaceWrite},
+		{"read-only", SandboxReadOnly},
+		{"danger-full-access", SandboxDangerFullAccess},
 	}
 	for _, tc := range cases {
-		sm, sb, err := DecodeStoredMode(tc.raw)
+		sm, err := DecodeStoredMode(tc.raw)
 		if err != nil {
 			t.Fatalf("DecodeStoredMode(%q) unexpected error: %v", tc.raw, err)
 		}
-		if sm != tc.wantMode || sb != tc.wantBackend {
-			t.Fatalf("DecodeStoredMode(%q) = (%q, %q), want (%q, %q)", tc.raw, sm, sb, tc.wantMode, tc.wantBackend)
+		if sm != tc.wantMode {
+			t.Fatalf("DecodeStoredMode(%q) = %q, want %q", tc.raw, sm, tc.wantMode)
 		}
 	}
-	if _, _, err := DecodeStoredMode("invalid-mode"); err == nil {
-		t.Fatal("expected invalid stored mode to fail")
+	for _, raw := range []string{"invalid-mode", "container", "docker"} {
+		if _, err := DecodeStoredMode(raw); err == nil {
+			t.Fatalf("DecodeStoredMode(%q) succeeded", raw)
+		}
 	}
 
 	// WithModeSwitch only accepts canonical SandboxMode names (legacy names retired).
 	base := EffectivePolicy{
-		Version:        PolicySnapshotVersion,
-		SandboxMode:    SandboxWorkspaceWrite,
-		SandboxBackend: BackendDocker,
-		AgentsEnabled:  true,
+		Version:       PolicySnapshotVersion,
+		SandboxMode:   SandboxWorkspaceWrite,
+		AgentsEnabled: true,
 	}
 	for _, retired := range []string{"host", "readonly", "ro", "sandbox", "container"} {
 		if _, err := base.WithModeSwitch(retired); err == nil {
@@ -222,59 +221,60 @@ func TestDecodeStoredModeAndLegacySnapshotCompatibility(t *testing.T) {
 	if err != nil {
 		t.Fatalf("WithModeSwitch(read-only): %v", err)
 	}
-	if switched.SandboxMode != SandboxReadOnly || switched.SandboxBackend != BackendDocker || !switched.AgentsEnabled {
-		t.Fatalf("WithModeSwitch(read-only) = %+v, want read-only preserving docker & agentsEnabled", switched)
+	if switched.SandboxMode != SandboxReadOnly || !switched.AgentsEnabled {
+		t.Fatalf("WithModeSwitch(read-only) = %+v, want read-only preserving agentsEnabled", switched)
 	}
 
-	// UnmarshalSnapshot decodes old persisted snapshots containing legacyExecMode into orthogonal fields.
-	snap, err := UnmarshalSnapshot(`{"version":1,"legacyExecMode":"container","agentsEnabled":true}`)
+	raw, err := base.MarshalSnapshot()
 	if err != nil {
-		t.Fatalf("UnmarshalSnapshot legacy container: %v", err)
+		t.Fatal(err)
 	}
-	if snap.SandboxMode != SandboxWorkspaceWrite || snap.SandboxBackend != BackendDocker || !snap.AgentsEnabled {
-		t.Fatalf("UnmarshalSnapshot legacy container = %+v", snap)
-	}
-	if snap.StoredModeString() != string(SandboxWorkspaceWrite) {
-		t.Fatalf("StoredModeString() = %q, want workspace-write", snap.StoredModeString())
+	snap, err := UnmarshalSnapshot(raw)
+	if err != nil || snap.StoredModeString() != string(SandboxWorkspaceWrite) || !snap.AgentsEnabled {
+		t.Fatalf("UnmarshalSnapshot(%s) = %+v, %v", raw, snap, err)
 	}
 }
 
-func TestResolveRejectsRetiredExecModeAndHonorsDockerBackendWithoutSandboxMode(t *testing.T) {
+func TestRejectsRetiredPolicyInputs(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	for _, raw := range []string{
+		`{"version":1,"legacyExecMode":"container","agentsEnabled":true}`,
+		`{"version":2,"sandboxMode":"read-only","legacyExecMode":"container"}`,
+		`{"version":2,"sandboxMode":"container"}`,
+		`{"version":2,"sandboxMode":"docker"}`,
+		`{"version":2,"sandboxMode":"danger-full-access","sandboxBackend":"os"}`,
+		`{"version":2,"sandboxMode":"danger-full-access","sandboxBackend":"docker"}`,
+		`{"version":2,"sandboxMode":"danger-full-access","sandboxImage":null}`,
+	} {
+		if _, err := UnmarshalSnapshot(raw); err == nil {
+			t.Fatalf("UnmarshalSnapshot(%s) accepted a retired policy", raw)
+		}
+	}
+
 	home := t.TempDir()
 	cwd := t.TempDir()
-
-	// 1. User settings with sandboxBackend="docker" and omitted sandboxMode must honor docker.
-	writeJSONFile(t, filepath.Join(home, "settings.json"), map[string]any{
-		"sandboxBackend": "docker",
-	})
-	res, err := Resolve(ResolveInput{HomeDir: home, CWD: cwd, Source: "cli"})
-	if err != nil {
-		t.Fatalf("Resolve(docker backend without sandboxMode): %v", err)
-	}
-	if res.Policy.SandboxMode != SandboxWorkspaceWrite || res.Policy.SandboxBackend != BackendDocker {
-		t.Fatalf("got %+v, want workspace-write + docker", res.Policy)
-	}
-
-	// 2. User settings with retired execMode="readonly" must fail closed instead of widening.
-	writeJSONFile(t, filepath.Join(home, "settings.json"), map[string]any{
-		"execMode": "readonly",
-	})
-	if _, err := Resolve(ResolveInput{HomeDir: home, CWD: cwd, Source: "cli"}); err == nil {
-		t.Fatal("expected error for retired user settings execMode, got nil")
-	}
-
-	// 3. Trusted project settings with retired execMode="readonly" must also fail closed instead of silently widening.
-	writeJSONFile(t, filepath.Join(home, "settings.json"), map[string]any{
-		"sandboxMode": "danger-full-access",
-	})
-	writeJSONFile(t, filepath.Join(cwd, ".dura", "settings.json"), map[string]any{
-		"execMode": "readonly",
-	})
+	userSettings := filepath.Join(home, "settings.json")
+	projectSettings := filepath.Join(cwd, ".dura", "settings.json")
 	if err := resources.SetTrust(cwd, home, true); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Resolve(ResolveInput{HomeDir: home, CWD: cwd, Source: "cli"}); err == nil {
-		t.Fatal("expected error for retired project settings execMode, got nil")
+	input := ResolveInput{HomeDir: home, CWD: cwd, Source: "cli", FlagSandboxMode: "danger-full-access"}
+	for key, value := range map[string]any{
+		"execMode":       "readonly",
+		"sandboxBackend": "docker",
+		"sandboxImage":   "",
+		"sandboxMode":    "container",
+	} {
+		writeJSONFile(t, userSettings, map[string]any{key: value})
+		if _, err := Resolve(input); err == nil {
+			t.Errorf("Resolve accepted retired user setting %s=%v", key, value)
+		}
+		writeJSONFile(t, userSettings, map[string]any{"sandboxMode": "danger-full-access"})
+		writeJSONFile(t, projectSettings, map[string]any{key: value})
+		if _, err := Resolve(input); err == nil {
+			t.Errorf("Resolve accepted retired project setting %s=%v", key, value)
+		}
+		writeJSONFile(t, projectSettings, map[string]any{})
 	}
 }
 
@@ -289,31 +289,30 @@ func TestParseModePatchAndWithPolicyPatch(t *testing.T) {
 	}
 
 	base := EffectivePolicy{
-		Version:        PolicySnapshotVersion,
-		SandboxMode:    SandboxWorkspaceWrite,
-		SandboxBackend: BackendOS,
-		NetworkAccess:  false,
-		AgentsEnabled:  true,
+		Version:       PolicySnapshotVersion,
+		SandboxMode:   SandboxWorkspaceWrite,
+		NetworkAccess: false,
+		AgentsEnabled: true,
 	}
 
-	// Combine all 4 dimensions in various syntaxes.
-	patch, err := ParseModePatch("read-only backend=docker net=on agents=off")
+	// Combine the interactive dimensions in various syntaxes.
+	patch, err := ParseModePatch("read-only net=on agents=off")
 	if err != nil {
-		t.Fatalf("ParseModePatch 4D: %v", err)
+		t.Fatalf("ParseModePatch: %v", err)
 	}
 	got, err := base.WithPolicyPatch(patch)
 	if err != nil {
-		t.Fatalf("WithPolicyPatch 4D: %v", err)
+		t.Fatalf("WithPolicyPatch: %v", err)
 	}
-	if got.SandboxMode != SandboxReadOnly || got.SandboxBackend != BackendDocker || !got.NetworkAccess || got.AgentsEnabled {
-		t.Fatalf("got %+v, want read-only/docker/net=true/agents=false", got)
+	if got.SandboxMode != SandboxReadOnly || !got.NetworkAccess || got.AgentsEnabled {
+		t.Fatalf("got %+v, want read-only/net=true/agents=false", got)
 	}
-	if summary := got.FormatSummary(); summary != "mode=read-only backend=docker net=on agents=off" {
+	if summary := got.FormatSummary(); summary != "mode=read-only net=on agents=off" {
 		t.Fatalf("FormatSummary = %q", summary)
 	}
 
-	// Alternate key=value and bare backend syntaxes.
-	patch2, err := ParseModePatch("sandbox=danger-full-access os network=false agents=true")
+	// Alternate key=value syntax.
+	patch2, err := ParseModePatch("sandbox=danger-full-access network=false agents=true")
 	if err != nil {
 		t.Fatalf("ParseModePatch alt: %v", err)
 	}
@@ -321,12 +320,12 @@ func TestParseModePatchAndWithPolicyPatch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("WithPolicyPatch alt: %v", err)
 	}
-	if got2.SandboxMode != SandboxDangerFullAccess || got2.SandboxBackend != BackendOS || got2.NetworkAccess || !got2.AgentsEnabled {
-		t.Fatalf("got2 %+v, want danger-full-access/os/net=false/agents=true", got2)
+	if got2.SandboxMode != SandboxDangerFullAccess || got2.NetworkAccess || !got2.AgentsEnabled {
+		t.Fatalf("got2 %+v, want danger-full-access/net=false/agents=true", got2)
 	}
 
 	// Partial patch preserves untouched dimensions.
-	patch3, err := ParseModePatch("mode=workspace-write docker net=true")
+	patch3, err := ParseModePatch("mode=workspace-write net=true")
 	if err != nil {
 		t.Fatalf("ParseModePatch partial: %v", err)
 	}
@@ -334,8 +333,8 @@ func TestParseModePatchAndWithPolicyPatch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("WithPolicyPatch partial: %v", err)
 	}
-	if got3.SandboxMode != SandboxWorkspaceWrite || got3.SandboxBackend != BackendDocker || !got3.NetworkAccess || !got3.AgentsEnabled {
-		t.Fatalf("got3 %+v, want workspace-write/docker/net=true/agents=true", got3)
+	if got3.SandboxMode != SandboxWorkspaceWrite || !got3.NetworkAccess || !got3.AgentsEnabled {
+		t.Fatalf("got3 %+v, want workspace-write/net=true/agents=true", got3)
 	}
 
 	// Reject retired legacy names and invalid tokens.
@@ -349,7 +348,9 @@ func TestParseModePatchAndWithPolicyPatch(t *testing.T) {
 		"sandbox=readonly",
 		"sandbox=container",
 		"backend=",
-		"backend=vm",
+		"backend=os",
+		"backend=docker",
+		"docker",
 		"net=maybe",
 		"network=1",
 		"agents=yes",
