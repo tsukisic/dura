@@ -2,6 +2,7 @@ package memory
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -104,7 +105,6 @@ type existingSessionSummary struct {
 	Topic       string
 	Domain      string
 	Scope       string
-	UpdatedAt   string
 	LessonLines []string
 	Body        string
 }
@@ -335,7 +335,7 @@ func (e *MemoryEngine) runStage1SessionSummaries(ctx context.Context, client *Ch
 		key := batch.Agent + "/" + batch.SessionID
 		if !out.Skip && strings.TrimSpace(out.Summary) != "" {
 			lessonScope := resolveStage1LessonScope(batch, out, existingTopics)
-			rel, wErr := e.writeStage1SummaryFile(batch, out, lessonScope, prior, now)
+			rel, wErr := e.writeStage1SummaryFile(ctx, batch, out, lessonScope, prior, now)
 			if wErr != nil {
 				return written, calls, wErr
 			}
@@ -448,7 +448,6 @@ func (e *MemoryEngine) findExistingSessionSummary(ctx context.Context, agent, se
 			Topic:       meta.Topic,
 			Domain:      meta.Domain,
 			Scope:       meta.Scope,
-			UpdatedAt:   meta.UpdatedAt,
 			LessonLines: extractSummaryLessonLines(body),
 			Body:        strings.TrimSpace(body),
 		}, nil
@@ -571,7 +570,7 @@ func formatStage1LessonLine(spec stage1LessonSpec) string {
 	return "- " + line
 }
 
-func (e *MemoryEngine) writeStage1SummaryFile(batch stage1SessionBatch, out stage1SessionOutput, lessonScope string, prior *existingSessionSummary, now time.Time) (string, error) {
+func (e *MemoryEngine) writeStage1SummaryFile(ctx context.Context, batch stage1SessionBatch, out stage1SessionOutput, lessonScope string, prior *existingSessionSummary, now time.Time) (string, error) {
 	topic := out.Topic
 	if topic == "" && prior != nil {
 		topic = prior.Topic
@@ -585,11 +584,12 @@ func (e *MemoryEngine) writeStage1SummaryFile(batch stage1SessionBatch, out stag
 			day = ts.Local().Format("2006-01-02")
 		}
 		slug := summaryFilenameSlug(topic)
-		name := fmt.Sprintf("%s-%s-%s", day, sanitizeNameToken(batch.Agent), shortSessionTag(batch.SessionID))
+		name := fmt.Sprintf("%s-%s", day, sanitizeNameToken(batch.Agent))
 		if slug != "" {
 			name += "-" + slug
 		}
-		name += ".md"
+		identity := sha256.Sum256([]byte(batch.Agent + "\x00" + batch.SessionID))
+		name += fmt.Sprintf("-%x.md", identity)
 		rel = filepath.ToSlash(filepath.Join(memorySummariesDir, name))
 	}
 
@@ -612,8 +612,8 @@ func (e *MemoryEngine) writeStage1SummaryFile(batch stage1SessionBatch, out stag
 
 	var b strings.Builder
 	b.WriteString("---\n")
-	fmt.Fprintf(&b, "session_id: %s\n", batch.SessionID)
-	fmt.Fprintf(&b, "agent: %s\n", batch.Agent)
+	fmt.Fprintf(&b, "session_id: %s\n", yamlScalar(batch.SessionID))
+	fmt.Fprintf(&b, "agent: %s\n", yamlScalar(batch.Agent))
 	fmt.Fprintf(&b, "domain: %s\n", out.Domain)
 	if scope != "" {
 		fmt.Fprintf(&b, "scope: %s\n", scope)
@@ -656,18 +656,18 @@ func (e *MemoryEngine) writeStage1SummaryFile(batch stage1SessionBatch, out stag
 		}
 	}
 
-	abs := filepath.Join(e.root, filepath.FromSlash(rel))
-	if e.files != nil {
-		if err := e.files.WriteMarkdown(abs, b.String(), "dura"); err != nil {
-			return "", err
+	name := filepath.Base(rel)
+	existing, err := e.readSummaryMeta(ctx, name)
+	switch {
+	case err == nil:
+		if existing.SessionID != batch.SessionID || existing.Agent != batch.Agent {
+			return "", fmt.Errorf("会话摘要 %q 的归属与写入会话不一致", rel)
 		}
-	} else {
-		if err := os.MkdirAll(filepath.Dir(abs), 0o700); err != nil {
-			return "", err
-		}
-		if err := atomicWrite(abs, []byte(b.String())); err != nil {
-			return "", err
-		}
+	case prior != nil || !errors.Is(err, os.ErrNotExist):
+		return "", fmt.Errorf("校验会话摘要 %q 的归属: %w", rel, err)
+	}
+	if err := e.files.WriteScopedMarkdown(e.root, memorySummariesDir, name, b.String(), "dura"); err != nil {
+		return "", err
 	}
 	return rel, nil
 }

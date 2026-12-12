@@ -412,6 +412,47 @@ func TestStage2TruncatedReplyDoesNotOverwriteSummaryOrWatermark(t *testing.T) {
 	}
 }
 
+func TestStage1SummaryFilesKeepSessionIdentity(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	engine, _, root := sessionEngine(t)
+	ctx := t.Context()
+	now := mustTime(t, "2026-11-27T10:00:00Z")
+	first := stage1SessionBatch{Agent: "codex", SessionID: "01234567-first"}
+	second := stage1SessionBatch{Agent: "codex", SessionID: "01234567-second"}
+	out := stage1SessionOutput{Topic: "同一主题", Summary: "first session"}
+	firstPath, err := engine.writeStage1SummaryFile(ctx, first, out, "", nil, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out.Summary = "second session"
+	secondPath, err := engine.writeStage1SummaryFile(ctx, second, out, "", nil, now)
+	if err != nil || firstPath == secondPath {
+		t.Fatalf("colliding sessions: first=%q second=%q err=%v", firstPath, secondPath, err)
+	}
+
+	for _, batch := range []stage1SessionBatch{first, second} {
+		prior, err := engine.findExistingSessionSummary(ctx, batch.Agent, batch.SessionID)
+		if err != nil || prior == nil {
+			t.Fatalf("missing prior for %s: %v", batch.SessionID, err)
+		}
+		out.Summary = "follow-up for " + batch.SessionID
+		path, err := engine.writeStage1SummaryFile(ctx, batch, out, "", prior, now.Add(time.Hour))
+		if err != nil || path != prior.RelPath {
+			t.Fatalf("follow-up for %s changed file: %q, %v", batch.SessionID, path, err)
+		}
+	}
+	if _, err := engine.writeStage1SummaryFile(ctx, second, out, "", &existingSessionSummary{RelPath: firstPath}, now); err == nil {
+		t.Fatal("accepted update of a different session's archive")
+	}
+	for i, path := range []string{firstPath, secondPath} {
+		data, err := os.ReadFile(filepath.Join(root, path))
+		id := []string{first.SessionID, second.SessionID}[i]
+		if err != nil || !strings.Contains(string(data), "follow-up for "+id) {
+			t.Fatalf("wrong Markdown for %s: %s, %v", id, data, err)
+		}
+	}
+}
+
 func TestStage1FollowUpMergesInPlaceWithoutDuplicatingPitfalls(t *testing.T) {
 	engine, store, memRoot := sessionEngine(t)
 	if _, err := store.db.Exec(`INSERT INTO events (id, source, kind, scope, cwd, session_id, ts, body, created_at)
