@@ -98,6 +98,7 @@ func newMemoryEngine(store *Store, files *SafeFS, root string, cfg Config) *Memo
 		now:            time.Now,
 		cfg:            cfg,
 		JevEndpoint:    cfg.JevEndpoint,
+		JevModel:       cfg.JevModel,
 		JevAPIKey:      cfg.APIKey,
 		OnEvent:        cfg.OnEvent,
 		ActivityReader: cfg.ActivityReader,
@@ -111,6 +112,8 @@ func newMemoryEngine(store *Store, files *SafeFS, root string, cfg Config) *Memo
 // jevClient is the decision client for this engine, honouring a test's
 // endpoint override.
 func (e *MemoryEngine) jevClient() *JevClient {
+	e.cfgMu.RLock()
+	defer e.cfgMu.RUnlock()
 	return &JevClient{Endpoint: e.JevEndpoint, Model: e.JevModel, APIKey: e.JevAPIKey, HTTPClient: e.JevHTTPClient}
 }
 

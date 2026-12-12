@@ -21,7 +21,7 @@ import (
 const (
 	defaultAPIBaseURL = "http://127.0.0.1:3425/v1"
 	defaultAgentModel = "group/ds-flash"
-	defaultJevModel   = "typesafe/jev-latest"
+	defaultJevModel   = "~typesafe/jev-latest"
 	// jevPath hangs off the API base: Magpie serves it beside
 	// /v1/chat/completions, so a custom base moves both.
 	jevPath = "/systemone"

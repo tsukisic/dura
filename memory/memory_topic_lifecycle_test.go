@@ -314,7 +314,7 @@ func TestFirstTurnJevTopicRoutingAndAmbiguousSessionDefer(t *testing.T) {
 			}
 			answers[slug] = JevAnswer{Type: "noul", Noul: score}
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"model": "typesafe/jev-latest", "answers": answers})
+		_ = json.NewEncoder(w).Encode(map[string]any{"model": "~typesafe/jev-latest", "answers": answers})
 	}))
 	defer jevServer.Close()
 	engine.JevEndpoint = jevServer.URL

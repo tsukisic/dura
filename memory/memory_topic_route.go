@@ -616,7 +616,7 @@ func (e *MemoryEngine) routeTopicsWithJev(
 	timeoutMs int,
 	maxAdd int,
 ) (selected []MemoryTopicCard, hits []TopicRouteHit, scores map[string]float64, model string, used bool, degraded string) {
-	if strings.TrimSpace(e.JevEndpoint) == "" {
+	if strings.TrimSpace(e.jevClient().Endpoint) == "" {
 		return nil, nil, nil, "", false, "未配置 Jev 端点"
 	}
 	client := e.jevClient()

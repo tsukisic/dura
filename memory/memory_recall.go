@@ -556,7 +556,7 @@ func (e *MemoryEngine) resolveRecallCandidates(scope string, in MemoryRecallInpu
 }
 
 func (e *MemoryEngine) applyRecallJev(ctx context.Context, in MemoryRecallInput, resolved []resolvedRecallCandidate, result *MemoryRecallResult) []resolvedRecallCandidate {
-	if len(resolved) == 0 || !in.UseJev || e.JevEndpoint == "" {
+	if len(resolved) == 0 || !in.UseJev || e.jevClient().Endpoint == "" {
 		return resolved
 	}
 	candsForJev := make([]recallCandidate, len(resolved))
@@ -1053,7 +1053,7 @@ func (e *MemoryEngine) rerankWithJev(ctx context.Context, in MemoryRecallInput, 
 	jevCtx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Millisecond)
 	defer cancel()
 
-	client := &JevClient{Endpoint: e.JevEndpoint, Model: e.JevModel, APIKey: e.JevAPIKey, HTTPClient: e.JevHTTPClient}
+	client := e.jevClient()
 	files := limitRunes(strings.Join(memoryFiles(in.Files), ", "), 400)
 	questions := make(map[string]JevQuestion, len(candidates))
 	for i, candidate := range candidates {

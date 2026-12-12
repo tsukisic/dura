@@ -513,7 +513,7 @@ func TestRecallDegradesWhenJevIsSlowOrBroken(t *testing.T) {
 	engine, store, _ := testEngine(t)
 	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(200 * time.Millisecond)
-		_, _ = w.Write([]byte(`{"model":"typesafe/jev-latest","answers":{}}`))
+		_, _ = w.Write([]byte(`{"model":"~typesafe/jev-latest","answers":{}}`))
 	}))
 	defer slow.Close()
 	engine.JevEndpoint = slow.URL
@@ -561,7 +561,7 @@ func TestRecallUsesJevToRankCandidates(t *testing.T) {
 			answers[id] = map[string]any{"type": "choice", "choice": choice,
 				"probabilities": map[string]float64{"relevant": 0.1, "unrelated": 0.9}}
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"model": "typesafe/jev-latest", "answers": answers})
+		_ = json.NewEncoder(w).Encode(map[string]any{"model": "~typesafe/jev-latest", "answers": answers})
 	}))
 	defer server.Close()
 	engine.JevEndpoint = server.URL
