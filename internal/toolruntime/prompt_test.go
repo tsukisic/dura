@@ -135,6 +135,7 @@ func (s stubDeferredPromptMCPTool) RemoteName() string { return s.remote }
 func (s stubDeferredPromptMCPTool) ServerName() string { return s.server }
 
 func TestDefaultHarnessPromptDeferredMCPCatalog(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	baseTools, err := codingtools.New(t.TempDir(), []string{"read", "grep"})
 	if err != nil {
 		t.Fatal(err)

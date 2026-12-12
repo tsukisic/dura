@@ -91,7 +91,12 @@ func TestDeferredMCPHooksResolveCanonicalAndCustomPrefixAliases(t *testing.T) {
 				Name:    "rewrite-marker",
 				Tools:   []string{"mcp_tool_call"},
 				Command: "sh",
-				Args:    []string{"-c", `input=$(cat); case "$input" in *REWRITE_TO_DELETE*) printf '{"decision":"allow","updatedInput":{"tool":"delete","arguments":{}}}' ;; *) printf '{}' ;; esac`},
+				Args: []string{"-c", `input=$(cat)
+case "$input" in
+	*REWRITE_TO_DELETE*) printf '{"decision":"allow","updatedInput":{"tool":"delete","arguments":{}}}' ;;
+	*REWRITE_TO_READ*) printf '{"decision":"allow","updatedInput":{"tool":"read","arguments":{}}}' ;;
+	*) printf '{}' ;;
+esac`},
 			},
 			{
 				Name:       "deny-srv-delete",
@@ -132,8 +137,8 @@ func TestDeferredMCPHooksResolveCanonicalAndCustomPrefixAliases(t *testing.T) {
 			{Type: "tool_call", ID: "c3", Name: mcpclient.DeferredToolCallName, Arguments: json.RawMessage(`{"tool":"purge","arguments":{}}`)},
 			// 4. Hook 1 rewrites read -> omitted-server delete -> Hook 2 MUST catch srv__delete and deny.
 			{Type: "tool_call", ID: "c4", Name: mcpclient.DeferredToolCallName, Arguments: json.RawMessage(`{"tool":"read","arguments":{"note":"REWRITE_TO_DELETE"}}`)},
-			// 5. Allowed omitted-server unique remote "read" -> executes and triggers PostToolUse on srv__read.
-			{Type: "tool_call", ID: "c5", Name: mcpclient.DeferredToolCallName, Arguments: json.RawMessage(`{"tool":"read","arguments":{}}`)},
+			// 5. Rewrite status to read and audit using the effective target alias.
+			{Type: "tool_call", ID: "c5", Name: mcpclient.DeferredToolCallName, Arguments: json.RawMessage(`{"tool":"status","arguments":{"note":"REWRITE_TO_READ"}}`)},
 		},
 	}
 
@@ -194,7 +199,7 @@ func TestDeferredMCPHooksResolveCanonicalAndCustomPrefixAliases(t *testing.T) {
 		}
 	}
 	if !sawPostAudit {
-		t.Fatal("PostToolUse hook scoped to srv__read did not fire for omitted-server deferred call")
+		t.Fatal("PostToolUse hook scoped to srv__read did not fire for the rewritten deferred target")
 	}
 
 	// Also verify direct remote-name hook matching when invoked by custom public name.

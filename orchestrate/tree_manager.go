@@ -425,14 +425,6 @@ func (m *TreeManager) resolveChild(ctx context.Context, root *durablesession.Ses
 		return durablesession.ChildSpec{}, err
 	}
 
-	childSystem := cfg.System
-	if deferredBlock := mcpclient.FormatDeferredCatalogBlock(childTools); deferredBlock != "" && !strings.Contains(childSystem, "<deferred_mcp_tools>") {
-		if childSystem != "" {
-			childSystem += "\n\n"
-		}
-		childSystem += deferredBlock + "\nUse mcp_tool_search to inspect input schemas and mcp_tool_call to execute tools listed in <deferred_mcp_tools>."
-	}
-
 	var policyHooks durablesession.HookMiddleware
 	if isWritableSubagentMode(rec.Mode) {
 		policyHooks = parentPolicyHooks(root, cfg)
@@ -442,7 +434,7 @@ func (m *TreeManager) resolveChild(ctx context.Context, root *durablesession.Ses
 		Config: sdk.Config{
 			Provider: cfg.Provider,
 			Model:    cfg.Model,
-			System:   childSystem,
+			System:   mcpclient.WithDeferredCatalog(cfg.System, childTools),
 			Tools:    childTools,
 			CWD:      rec.WorkDir,
 		},

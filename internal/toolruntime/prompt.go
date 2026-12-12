@@ -39,13 +39,17 @@ func SkillReader(tools []agent.Tool) string {
 // {"server": "...", "tool": "...", "arguments": {...}}), rather than on inner
 // delegated <server>__<tool> executions.
 func DefaultHarnessPrompt(tools []agent.Tool) string {
+	return mcpclient.WithDeferredCatalog(harnessPrompt(tools), tools)
+}
+
+func harnessPrompt(tools []agent.Tool) string {
 	var b strings.Builder
 	b.WriteString("You are a coding assistant running inside Dura. Help the user inspect their project, run commands, and modify code.")
 
 	subagentNames := orchestrate.ReservedSubagentToolNames()
 	var (
 		hasRead, hasBash, hasSearch, hasEdit, hasWrite bool
-		hasSubagents, hasMCP, hasDeferredMCP           bool
+		hasSubagents, hasMCP                           bool
 		readOnlyNames                                  []string
 		descriptions                                   []string
 	)
@@ -73,7 +77,6 @@ func DefaultHarnessPrompt(tools []agent.Tool) string {
 			hasWrite = true
 		case mcpclient.DeferredToolSearchName, mcpclient.DeferredToolCallName:
 			hasMCP = true
-			hasDeferredMCP = true
 			continue
 		default:
 			if slices.Contains(subagentNames, spec.Name) {
@@ -89,22 +92,11 @@ func DefaultHarnessPrompt(tools []agent.Tool) string {
 		descriptions = append(descriptions, fmt.Sprintf("- %s: %s", spec.Name, spec.Description))
 	}
 
-	deferredBlock := mcpclient.FormatDeferredCatalogBlock(tools)
-	if deferredBlock != "" {
-		hasMCP = true
-		hasDeferredMCP = true
-	}
-
 	if len(descriptions) > 0 {
 		b.WriteString("\n\n<tools>\n")
 		b.WriteString(strings.Join(descriptions, "\n"))
 		b.WriteString("\n</tools>")
 	}
-	if deferredBlock != "" {
-		b.WriteString("\n\n")
-		b.WriteString(deferredBlock)
-	}
-
 	b.WriteString("\n\n<rules>\nUse the tools available for the current request.")
 	if hasBash && hasSearch {
 		b.WriteString("\nPrefer dedicated read-only tools (" + strings.Join(readOnlyNames, "/") + ") over bash for reading, listing, and searching files; reserve bash for running commands, builds, tests, or mutations.")
@@ -122,9 +114,6 @@ func DefaultHarnessPrompt(tools []agent.Tool) string {
 	if hasSubagents {
 		b.WriteString("\nUse subagent tools only when parallel exploration or isolated delegation clearly helps, and wait for or cancel subagents before finishing.")
 	}
-	if hasDeferredMCP {
-		b.WriteString("\nFor tools listed in <deferred_mcp_tools>, call mcp_tool_search first to load their input schemas and then mcp_tool_call to execute them.")
-	}
 	if hasMCP {
 		b.WriteString("\nUse configured MCP tools according to their schemas and server instructions.")
 	}
@@ -136,23 +125,11 @@ func DefaultHarnessPrompt(tools []agent.Tool) string {
 // (when non-nil), Dura's lightweight harness prompt, any static deferred MCP
 // bare-name catalog, and any active MCP server instructions.
 func AssembleSystemPrompt(res *resources.Resources, tools []agent.Tool, mcpMgr *mcpclient.Manager) string {
-	base := DefaultHarnessPrompt(tools)
-	var prompt string
-	usedDefaultBase := true
+	prompt := harnessPrompt(tools)
 	if res != nil {
-		prompt = res.SystemPromptWithReader(base, SkillReader(tools))
-		usedDefaultBase = strings.TrimSpace(res.System) == ""
-	} else {
-		prompt = base
+		prompt = res.SystemPromptWithReader(prompt, SkillReader(tools))
 	}
-	if !usedDefaultBase {
-		if deferredBlock := mcpclient.FormatDeferredCatalogBlock(tools); deferredBlock != "" {
-			if prompt != "" {
-				prompt += "\n\n"
-			}
-			prompt += deferredBlock + "\nUse mcp_tool_search to inspect input schemas and mcp_tool_call to execute tools listed in <deferred_mcp_tools>."
-		}
-	}
+	prompt = mcpclient.WithDeferredCatalog(prompt, tools)
 	if mcpMgr != nil {
 		if instr := strings.TrimSpace(mcpMgr.Instructions()); instr != "" {
 			if prompt != "" {

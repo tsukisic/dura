@@ -605,8 +605,8 @@ func (f *StandardSessionFactory) prepareRuntime(ctx context.Context, params Sess
 	if createJournal {
 		if !explicitSystem {
 			system = f.assembleSystemPrompt(cwd, resolved.ProjectTrusted, cand.Tools, mcpMgr)
-		} else if deferredBlock := mcpclient.FormatDeferredCatalogBlock(cand.Tools); deferredBlock != "" {
-			system += "\n\n" + deferredBlock + "\nUse mcp_tool_search to inspect input schemas and mcp_tool_call to execute tools listed in <deferred_mcp_tools>."
+		} else {
+			system = mcpclient.WithDeferredCatalog(system, cand.Tools)
 		}
 	}
 
@@ -1047,10 +1047,7 @@ func (s *standardManagedSession) preparePolicyCandidate(ctx context.Context, nex
 		if baseSys == "" {
 			baseSys = s.factory.cfg.System
 		}
-		nextSystem = baseSys
-		if deferredBlock := mcpclient.FormatDeferredCatalogBlock(cand.Tools); deferredBlock != "" {
-			nextSystem += "\n\n" + deferredBlock + "\nUse mcp_tool_search to inspect input schemas and mcp_tool_call to execute tools listed in <deferred_mcp_tools>."
-		}
+		nextSystem = mcpclient.WithDeferredCatalog(baseSys, cand.Tools)
 	}
 	return &PreparedModeSwitch{
 		Mode:                 nextPol.StoredModeString(),
