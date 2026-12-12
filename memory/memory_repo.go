@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"context"
 	"sort"
 	"time"
 )
@@ -12,8 +13,8 @@ type timeKeyCursor struct {
 	Found    bool
 }
 
-func loadTimeKeyCursor(store *Store, jobID, key, fallbackTS string) (timeKeyCursor, error) {
-	wm, found, err := loadWatermark(store, jobID, key)
+func loadTimeKeyCursor(ctx context.Context, store *Store, jobID, key, fallbackTS string) (timeKeyCursor, error) {
+	wm, found, err := loadWatermark(ctx, store, jobID, key)
 	if err != nil {
 		return timeKeyCursor{}, err
 	}
@@ -28,8 +29,8 @@ func loadTimeKeyCursor(store *Store, jobID, key, fallbackTS string) (timeKeyCurs
 	}, nil
 }
 
-func saveTimeKeyCursor(store *Store, jobID, key, cursorTS, afterKey, stamp string) error {
-	return saveWatermark(store, watermark{
+func saveTimeKeyCursor(ctx context.Context, store *Store, jobID, key, cursorTS, afterKey, stamp string) error {
+	return saveWatermark(ctx, store, watermark{
 		JobID:             jobID,
 		Key:               key,
 		CursorTS:          cursorTS,

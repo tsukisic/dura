@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -89,7 +90,7 @@ func (s *sessionScanner) baselineDuraSession(ctx context.Context, source session
 		ActiveBranchID: snap.ActiveBranchID,
 	}
 	key := "dura/" + item.SessionID
-	if err := saveWatermark(s.engine.store, watermark{
+	if err := saveWatermark(ctx, s.engine.store, watermark{
 		JobID:             sessionScanJob,
 		Key:               key,
 		CursorOffset:      snap.WatermarkSeq,
@@ -142,10 +143,11 @@ func (s *sessionScanner) scanDuraSession(ctx context.Context, source sessionSour
 	item := SessionScanItem{Agent: "dura", Path: source.Path, SessionID: sessionIDForPath("dura", source.Path)}
 	failItem := func(err error, record bool) SessionScanItem {
 		item.Status = sessionStatusRetry
-		item.Error = err.Error()
 		if record {
-			s.fail(source, err, item)
+			err = errors.Join(err, recordWatermarkFailure(ctx, s.engine.store, sessionScanJob,
+				item.Agent+"/"+item.SessionID, sessionStatusRetry, err, s.now))
 		}
+		item.Error = err.Error()
 		return item
 	}
 
@@ -165,7 +167,7 @@ func (s *sessionScanner) scanDuraSession(ctx context.Context, source sessionSour
 		return failItem(fmt.Errorf("清理已确认的路由事件: %w", err), false)
 	}
 	key := "dura/" + item.SessionID
-	previous, found, err := loadWatermark(s.engine.store, sessionScanJob, key)
+	previous, found, err := loadWatermark(ctx, s.engine.store, sessionScanJob, key)
 	if err != nil {
 		return failItem(err, false)
 	}
@@ -195,7 +197,7 @@ func (s *sessionScanner) scanDuraSession(ctx context.Context, source sessionSour
 		if !lastTurnAt.IsZero() {
 			cursorTS = lastTurnAt.UTC().Format(time.RFC3339)
 		}
-		if err := saveWatermark(s.engine.store, watermark{
+		if err := saveWatermark(ctx, s.engine.store, watermark{
 			JobID:             sessionScanJob,
 			Key:               key,
 			CursorOffset:      snap.WatermarkSeq,
@@ -271,7 +273,7 @@ func (s *sessionScanner) scanDuraSession(ctx context.Context, source sessionSour
 
 	if isDelegatedDuraBranch(activeBranch) {
 		nextWM.Status = sessionStatusDelegated
-		if err := saveWatermark(s.engine.store, nextWM); err != nil {
+		if err := saveWatermark(ctx, s.engine.store, nextWM); err != nil {
 			return failItem(err, false)
 		}
 		item.Status = sessionStatusDelegated
@@ -279,7 +281,7 @@ func (s *sessionScanner) scanDuraSession(ctx context.Context, source sessionSour
 	}
 
 	if s.filterTransient && isTransientSessionPath(cwd, scope) {
-		if err := saveWatermark(s.engine.store, nextWM); err != nil {
+		if err := saveWatermark(ctx, s.engine.store, nextWM); err != nil {
 			return failItem(err, false)
 		}
 		item.Status = sessionStatusTransient
@@ -297,7 +299,7 @@ func (s *sessionScanner) scanDuraSession(ctx context.Context, source sessionSour
 		}
 		item.Events = events
 	}
-	if err := saveWatermark(s.engine.store, nextWM); err != nil {
+	if err := saveWatermark(ctx, s.engine.store, nextWM); err != nil {
 		return failItem(err, false)
 	}
 	item.Status = sessionStatusScanned
@@ -526,9 +528,11 @@ func (s *sessionScanner) writeDuraEvents(ctx context.Context, sessionID, cwd, sc
 		if err != nil {
 			return written, err
 		}
-		if affected, err := res.RowsAffected(); err == nil && affected > 0 {
-			written++
+		affected, err := res.RowsAffected()
+		if err != nil {
+			return written, err
 		}
+		written += int(affected)
 	}
 	return written, nil
 }

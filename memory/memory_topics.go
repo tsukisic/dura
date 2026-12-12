@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -422,24 +423,27 @@ func (e *MemoryEngine) acquireTopicLifecycleLock(ctx context.Context) (func(), e
 			break
 		}
 		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) && !errors.Is(err, syscall.EINTR) {
-			_ = f.Close()
+			closeErr := f.Close()
 			e.topicMu.Unlock()
-			return nil, err
+			return nil, errors.Join(err, closeErr)
 		}
 		timer := time.NewTimer(10 * time.Millisecond)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			_ = f.Close()
+			closeErr := f.Close()
 			e.topicMu.Unlock()
-			return nil, ctx.Err()
+			return nil, errors.Join(ctx.Err(), closeErr)
 		case <-timer.C:
 		}
 	}
 	return func() {
-		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-		_ = f.Close()
+		unlockErr := syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		closeErr := f.Close()
 		e.topicMu.Unlock()
+		if err := errors.Join(unlockErr, closeErr); err != nil {
+			slog.WarnContext(ctx, "释放主题卡锁失败", "path", lockPath, "error", err)
+		}
 	}, nil
 }
 

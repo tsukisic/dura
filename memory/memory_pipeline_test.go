@@ -245,14 +245,14 @@ func TestStage2RejectsUnreadableSummaryAndRetriesWithSnapshot(t *testing.T) {
 		t.Fatalf("Stage 1 prior must reject symbolic links: %v", err)
 	}
 	oldTS := "2026-11-27T09:00:00Z"
-	if err := saveTimeKeyCursor(store, stage2SummaryJob, stage2SummariesKey, oldTS, "old.md", oldTS); err != nil {
+	if err := saveTimeKeyCursor(t.Context(), store, stage2SummaryJob, stage2SummariesKey, oldTS, "old.md", oldTS); err != nil {
 		t.Fatal(err)
 	}
 	updated, calls, err := engine.runStage2MemorySummary(ctx, nil, now, nil)
 	if !errors.Is(err, errSymlinkPath) || updated || calls != 0 {
 		t.Fatalf("Stage 2 read failure: updated=%v calls=%d err=%v", updated, calls, err)
 	}
-	wm, found, err := loadWatermark(store, stage2SummaryJob, stage2SummariesKey)
+	wm, found, err := loadWatermark(t.Context(), store, stage2SummaryJob, stage2SummariesKey)
 	if err != nil || !found || wm.CursorTS != oldTS {
 		t.Fatalf("summary cursor changed: %+v, %v", wm, err)
 	}
@@ -306,9 +306,35 @@ func TestStage2RejectsUnreadableSummaryAndRetriesWithSnapshot(t *testing.T) {
 	if err != nil || !updated || calls != 2 || observed.Load() != 2 {
 		t.Fatalf("retry did not use captured evidence: updated=%v calls=%d err=%v", updated, calls, err)
 	}
-	wm, found, err = loadWatermark(store, stage2SummaryJob, stage2SummariesKey)
+	wm, found, err = loadWatermark(t.Context(), store, stage2SummaryJob, stage2SummariesKey)
 	if err != nil || !found || wm.CursorTS != stamp {
 		t.Fatalf("summary cursor did not advance on successful retry: %+v, %v", wm, err)
+	}
+}
+
+func TestStage2ReportsBothEvidenceErrorAndFailedRetryWrite(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	engine, store, root := sessionEngine(t)
+	ctx := t.Context()
+	now := mustTime(t, "2026-11-27T12:00:00Z")
+	initial := watermark{JobID: stage2SummaryJob, Key: stage2SummaryKey, Status: sessionStatusOK, CursorTS: "2026-11-27T09:00:00Z"}
+	if err := saveWatermark(ctx, store, initial); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, memorySummariesDir, "bad.md"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `CREATE TRIGGER deny_watermark_update BEFORE UPDATE ON watermarks
+    BEGIN SELECT RAISE(ABORT, 'write rejected by test'); END`); err != nil {
+		t.Fatal(err)
+	}
+	updated, calls, err := engine.runStage2MemorySummary(ctx, nil, now, nil)
+	if updated || calls != 0 || !errors.Is(err, errNotRegular) || !strings.Contains(err.Error(), "write rejected by test") {
+		t.Fatalf("expected both errors: updated=%v calls=%d err=%v", updated, calls, err)
+	}
+	wm, found, err := loadWatermark(ctx, store, stage2SummaryJob, stage2SummaryKey)
+	if err != nil || !found || wm != initial {
+		t.Fatalf("failed write changed watermark: %+v, %v", wm, err)
 	}
 }
 
@@ -407,7 +433,7 @@ func TestStage2TruncatedReplyDoesNotOverwriteSummaryOrWatermark(t *testing.T) {
 	if string(data) != existingContent {
 		t.Fatalf("truncated reply overwrote memory_summary.md: %q", string(data))
 	}
-	if wm, ok, err := loadWatermark(store, stage2SummaryJob, stage2SummaryKey); err != nil || (ok && wm.CursorTS != "") {
+	if wm, ok, err := loadWatermark(t.Context(), store, stage2SummaryJob, stage2SummaryKey); err != nil || (ok && wm.CursorTS != "") {
 		t.Fatalf("truncated reply advanced stage2 watermark: ok=%v wm=%+v err=%v", ok, wm, err)
 	}
 }
@@ -718,10 +744,10 @@ func TestConsolidatorSchedulePersistsAcrossRestartAndBacksOff(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got := engine.lastConsolidateRun(true); !got.IsZero() {
+	if got, err := engine.lastConsolidateRun(t.Context(), true); err != nil || !got.IsZero() {
 		t.Fatalf("non-scan run should not advance last_scan_run, got %v", got)
 	}
-	if got := engine.lastConsolidateRun(false); !got.Equal(t0) {
+	if got, err := engine.lastConsolidateRun(t.Context(), false); err != nil || !got.Equal(t0) {
 		t.Fatalf("non-scan run should advance explicit watermark: got %v want %v", got, t0)
 	}
 
@@ -734,7 +760,10 @@ func TestConsolidatorSchedulePersistsAcrossRestartAndBacksOff(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	persisted := engine.lastConsolidateRun(true)
+	persisted, err := engine.lastConsolidateRun(t.Context(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !persisted.Equal(t1) {
 		t.Fatalf("lastConsolidateRun(true)=%v want %v", persisted, t1)
 	}

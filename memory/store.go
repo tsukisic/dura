@@ -70,8 +70,7 @@ func openStore(path string) (*Store, error) {
 	db.SetMaxOpenConns(1)
 	store := &Store{db: db}
 	if err := store.initSchema(); err != nil {
-		_ = db.Close()
-		return nil, err
+		return nil, errors.Join(err, db.Close())
 	}
 	return store, nil
 }
@@ -512,8 +511,7 @@ func openMemory(memRoot, dbPath string) (*Store, *SafeFS, error) {
 	}
 	files, err := newSafeFS(store, memRoot)
 	if err != nil {
-		_ = store.close()
-		return nil, nil, err
+		return nil, nil, errors.Join(err, store.close())
 	}
 	return store, files, nil
 }

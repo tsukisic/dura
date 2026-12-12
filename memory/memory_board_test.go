@@ -599,7 +599,7 @@ func TestStage2ParallelCompileZeroPublishOnPartialFailure(t *testing.T) {
 			t.Fatalf("card %s was published despite card-c failure:\n%s", c.Slug, c.Body)
 		}
 	}
-	wm, ok, err := loadWatermark(store, stage2SummaryJob, stage2SummaryKey)
+	wm, ok, err := loadWatermark(t.Context(), store, stage2SummaryJob, stage2SummaryKey)
 	if err != nil || !ok || wm.Status != "error" || wm.CursorTS != "" {
 		t.Fatalf("expected error watermark without advancing cursor, got ok=%v wm=%+v err=%v", ok, wm, err)
 	}

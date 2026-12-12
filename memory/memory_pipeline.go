@@ -313,7 +313,10 @@ func (e *MemoryEngine) runStage1SessionSummaries(ctx context.Context, client *Ch
 	if len(batches) == 0 {
 		return nil, 0, nil
 	}
-	existingTopics, _ := e.ListTopicCards()
+	existingTopics, err := e.ListTopicCards()
+	if err != nil {
+		return nil, 0, err
+	}
 	var written []string
 	calls := 0
 	for idx, batch := range batches {
@@ -343,7 +346,7 @@ func (e *MemoryEngine) runStage1SessionSummaries(ctx context.Context, client *Ch
 			written = append(written, rel)
 
 		}
-		if err := saveWatermark(e.store, watermark{
+		if err := saveWatermark(ctx, e.store, watermark{
 			JobID:        stage1SummaryJob,
 			Key:          key,
 			CursorOffset: batch.LastEventRowID,
@@ -363,7 +366,7 @@ func (e *MemoryEngine) pendingStage1Sessions(ctx context.Context) (_ []stage1Ses
 	// events is append-only. Keep rowids when backing up or rebuilding this
 	// store. Origin timestamps can be older than the last consumed event.
 	rows, err := e.store.db.QueryContext(ctx, `SELECT e.rowid, substr(e.source, length('session:') + 1), e.session_id,
-  COALESCE(e.scope, ''), COALESCE(e.cwd, ''), COALESCE(e.ts, e.created_at), COALESCE(e.body, '')
+  COALESCE(e.scope, ''), COALESCE(e.cwd, ''), COALESCE(e.ts, e.created_at, ''), COALESCE(e.body, '')
   FROM events e LEFT JOIN watermarks w
     ON w.job_id = ? AND w.key = substr(e.source, length('session:') + 1) || '/' || e.session_id
   WHERE e.source LIKE 'session:%' AND e.session_id <> '' AND e.rowid > COALESCE(w.cursor_offset, 0)
@@ -701,7 +704,7 @@ type stage2State struct {
 	writtenTopics []string
 }
 
-func (e *MemoryEngine) runStage2MemorySummaryPass(ctx context.Context, client *ChatClient, now time.Time, rebuild bool, onProgress func(done, total int, scope string)) (bool, []string, int, error) {
+func (e *MemoryEngine) runStage2MemorySummaryPass(ctx context.Context, client *ChatClient, now time.Time, rebuild bool, onProgress func(done, total int, scope string)) (_ bool, _ []string, _ int, err error) {
 	st := &stage2State{
 		engine:     e,
 		client:     client,
@@ -710,28 +713,33 @@ func (e *MemoryEngine) runStage2MemorySummaryPass(ctx context.Context, client *C
 		rebuild:    rebuild,
 		onProgress: onProgress,
 	}
+	st.cursor, _, err = loadWatermark(ctx, e.store, stage2SummaryJob, stage2SummaryKey)
+	if err != nil {
+		return false, nil, 0, err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, recordWatermarkFailure(ctx, e.store, stage2SummaryJob, stage2SummaryKey, "error", err, now))
+		}
+	}()
 	shouldRun, err := st.collect(ctx)
 	if err != nil || !shouldRun {
 		return false, nil, 0, err
 	}
 	if err := st.runPlan(ctx); err != nil {
-		recordStage2Error(e.store, st.cursor, err, now)
 		return false, nil, st.calls, err
 	}
 	st.normalize()
 	if err := st.compile(ctx); err != nil {
-		recordStage2Error(e.store, st.cursor, err, now)
 		return false, nil, st.calls, err
 	}
 	if err := st.compileSummary(ctx); err != nil {
-		recordStage2Error(e.store, st.cursor, err, now)
 		return false, nil, st.calls, err
 	}
 	if err := st.commitFiles(ctx); err != nil {
-		recordStage2Error(e.store, st.cursor, err, now)
 		return false, st.writtenTopics, st.calls, err
 	}
-	if err := st.saveCursors(); err != nil {
+	if err := st.saveCursors(ctx); err != nil {
 		return false, st.writtenTopics, st.calls, err
 	}
 	return true, st.writtenTopics, st.calls, nil
@@ -742,20 +750,15 @@ func (st *stage2State) collect(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	e := st.engine
-	cursor, _, err := loadWatermark(e.store, stage2SummaryJob, stage2SummaryKey)
+	sumCur, err := loadTimeKeyCursor(ctx, e.store, stage2SummaryJob, stage2SummariesKey, st.cursor.CursorTS)
 	if err != nil {
 		return false, err
 	}
-	st.cursor = cursor
-	sumCur, err := loadTimeKeyCursor(e.store, stage2SummaryJob, stage2SummariesKey, cursor.CursorTS)
+	expCur, err := loadTimeKeyCursor(ctx, e.store, stage2SummaryJob, stage2ExplicitKey, st.cursor.CursorTS)
 	if err != nil {
 		return false, err
 	}
-	expCur, err := loadTimeKeyCursor(e.store, stage2SummaryJob, stage2ExplicitKey, cursor.CursorTS)
-	if err != nil {
-		return false, err
-	}
-	actCur, err := loadTimeKeyCursor(e.store, stage2SummaryJob, stage2ActivityKey, "")
+	actCur, err := loadTimeKeyCursor(ctx, e.store, stage2SummaryJob, stage2ActivityKey, "")
 	if err != nil {
 		return false, err
 	}
@@ -771,7 +774,7 @@ func (st *stage2State) collect(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	st.newExplicit, err = e.explicitEventsSinceCursor(expCur.TS, expCur.AfterKey, stage2MaxExplicit)
+	st.newExplicit, err = e.explicitEventsSinceCursor(ctx, expCur.TS, expCur.AfterKey, stage2MaxExplicit)
 	if err != nil {
 		return false, err
 	}
@@ -1291,23 +1294,23 @@ func (st *stage2State) commitFiles(ctx context.Context) error {
 	return atomicWrite(abs, []byte(finalCore))
 }
 
-func (st *stage2State) saveCursors() error {
+func (st *stage2State) saveCursors(ctx context.Context) error {
 	e := st.engine
 	if len(st.newSummaries) > 0 {
 		last := st.newSummaries[len(st.newSummaries)-1]
-		if err := saveTimeKeyCursor(e.store, stage2SummaryJob, stage2SummariesKey, last.UpdatedAt, last.File, st.stamp); err != nil {
+		if err := saveTimeKeyCursor(ctx, e.store, stage2SummaryJob, stage2SummariesKey, last.UpdatedAt, last.File, st.stamp); err != nil {
 			return err
 		}
 	}
 	if len(st.newExplicit) > 0 {
 		last := st.newExplicit[len(st.newExplicit)-1]
-		if err := saveTimeKeyCursor(e.store, stage2SummaryJob, stage2ExplicitKey, last.TS, last.ID, st.stamp); err != nil {
+		if err := saveTimeKeyCursor(ctx, e.store, stage2SummaryJob, stage2ExplicitKey, last.TS, last.ID, st.stamp); err != nil {
 			return err
 		}
 	}
 	if len(st.newActivity) > 0 {
 		last := st.newActivity[len(st.newActivity)-1]
-		if err := saveTimeKeyCursor(e.store, stage2SummaryJob, stage2ActivityKey, last.To, last.Key, st.stamp); err != nil {
+		if err := saveTimeKeyCursor(ctx, e.store, stage2SummaryJob, stage2ActivityKey, last.To, last.Key, st.stamp); err != nil {
 			return err
 		}
 	}
@@ -1325,7 +1328,7 @@ func (st *stage2State) saveCursors() error {
 	if summaryCursorTS == "" {
 		summaryCursorTS = st.stamp
 	}
-	return saveWatermark(e.store, watermark{
+	return saveWatermark(ctx, e.store, watermark{
 		JobID:      stage2SummaryJob,
 		Key:        stage2SummaryKey,
 		CursorTS:   summaryCursorTS,
@@ -1333,21 +1336,6 @@ func (st *stage2State) saveCursors() error {
 		RetryCount: 0,
 		LastError:  "",
 		UpdatedAt:  st.stamp,
-	})
-}
-
-func recordStage2Error(store *Store, prior watermark, runErr error, now time.Time) {
-	if store == nil || runErr == nil {
-		return
-	}
-	_ = saveWatermark(store, watermark{
-		JobID:      stage2SummaryJob,
-		Key:        stage2SummaryKey,
-		CursorTS:   prior.CursorTS,
-		Status:     "error",
-		RetryCount: prior.RetryCount + 1,
-		LastError:  truncateBytes(oneLineText(runErr.Error()), 500),
-		UpdatedAt:  now.UTC().Format(time.RFC3339),
 	})
 }
 
@@ -2414,18 +2402,18 @@ func (e *MemoryEngine) summariesSinceCursor(ctx context.Context, cutoff time.Tim
 		cutoff, afterFile, limit, false), nil
 }
 
-func (e *MemoryEngine) explicitEventsSinceCursor(cutoff time.Time, afterID string, limit int) ([]explicitEvidence, error) {
+func (e *MemoryEngine) explicitEventsSinceCursor(ctx context.Context, cutoff time.Time, afterID string, limit int) (_ []explicitEvidence, err error) {
 	if e.store == nil {
 		return nil, nil
 	}
-	rows, err := e.store.db.Query(`SELECT id, COALESCE(source, ''), COALESCE(kind, ''), COALESCE(scope, ''),
+	rows, err := e.store.db.QueryContext(ctx, `SELECT id, COALESCE(source, ''), COALESCE(kind, ''), COALESCE(scope, ''),
 			COALESCE(ts, created_at), COALESCE(body, ''), COALESCE(payload_ref, '')
 		FROM events WHERE source IN ('cli', 'mcp', 'agent')
 		ORDER BY datetime(COALESCE(ts, created_at)) ASC, id ASC`)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = rows.Close() }()
+	defer func() { err = errors.Join(err, rows.Close()) }()
 	var out []explicitEvidence
 	for rows.Next() {
 		var item explicitEvidence

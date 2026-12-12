@@ -364,7 +364,7 @@ func TestDuraSessionReader_V0SkippedV8ScannedLegacyRejected(t *testing.T) {
 		t.Fatalf("expected the legacy artifact to record exactly one failure, got %+v", report)
 	}
 	// The v0 DB must NOT advance or save a watermark.
-	if wm, ok, err := loadWatermark(store, sessionScanJob, "dura/brand-new-empty"); err != nil || ok {
+	if wm, ok, err := loadWatermark(t.Context(), store, sessionScanJob, "dura/brand-new-empty"); err != nil || ok {
 		t.Fatalf("user_version==0 DB must not save a watermark: ok=%v wm=%+v err=%v", ok, wm, err)
 	}
 	sid := snapCurrent.SessionID
