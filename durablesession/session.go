@@ -84,7 +84,6 @@ type operation struct {
 	done              chan struct{}
 	aborted           bool
 	compactionStarted durable.TaskID
-	deferredTurnOpen  bool
 	modelAttemptEnded bool
 }
 
@@ -148,7 +147,6 @@ func openSession(ctx context.Context, path string, config sdk.Config, opts Optio
 			phaseAdvance:    s.routePhase((*Session).advance),
 			phaseCompaction: s.routePhase((*Session).afterModelCompaction),
 			phaseToolTasks:  s.routePhase((*Session).finishToolTasks),
-			phaseDeferred:   s.routePhase((*Session).pollDeferred),
 			phaseRetry:      s.routePhase((*Session).retryModelPhase),
 		},
 		Abort:   s.routePhase((*Session).abortGeneration),
@@ -453,7 +451,7 @@ func (s *Session) Abort() {
 	// A round with independent tool tasks can cancel those tasks while the
 	// scheduler is running, so their cleanup can use the live scheduler.
 	task, err := s.rt.GetTask(op.life, id)
-	if err == nil && (task.Phase == phaseDeferred || task.Phase == phaseRetry) {
+	if err == nil && task.Phase == phaseRetry {
 		// Persist the abort before interrupting the timed wait.
 		if abortErr := s.markAborted(op.life, id); abortErr != nil &&
 			!errors.Is(abortErr, context.Canceled) && !errors.Is(abortErr, durable.ErrClosed) {
@@ -1037,7 +1035,7 @@ func (s *Session) markAborted(ctx context.Context, id durable.TaskID) error {
 		if _, err := tx.CancelForegroundSubtree(s.conversationID(), context.Canceled.Error()); err != nil {
 			return err
 		}
-		if task.Kind == compactionKind || task.Phase == phaseDeferred || task.Phase == phaseRetry {
+		if task.Kind == compactionKind || task.Phase == phaseRetry {
 			return tx.Cancel(id, context.Canceled.Error())
 		}
 		if err := cancelModelCompaction(tx, task); err != nil {

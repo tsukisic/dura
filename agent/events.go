@@ -27,7 +27,6 @@ const (
 	EventSummaryRetryScheduled    EventType = "summarization_retry_scheduled"
 	EventSummaryRetryAttemptStart EventType = "summarization_retry_attempt_start"
 	EventSummaryRetryFinished     EventType = "summarization_retry_finished"
-	EventDeferredPoll             EventType = "deferred_poll"
 )
 
 // Event can be rendered or transported independently of an execution engine.
@@ -50,7 +49,6 @@ type Event struct {
 	MaxAttempts          int             `json:"maxAttempts,omitempty"`
 	DelayMS              int64           `json:"delayMs,omitempty"`
 	Source               string          `json:"source,omitempty"`
-	PollAt               int64           `json:"pollAt,omitempty"`
 	WillRetry            bool            `json:"willRetry,omitempty"`
 	Background           bool            `json:"background,omitempty"`
 	Aborted              bool            `json:"aborted,omitempty"`

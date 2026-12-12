@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -251,29 +252,28 @@ func TestLiveProgressCloseFlushesDirtyBufferAndFailedFlushRetries(t *testing.T) 
 	t.Fatal("retried flush did not persist retry-payload to SQLite")
 }
 
-func TestInjectPromptContextOmitsCompactedAnchorAndKeepsLegacyFallback(t *testing.T) {
+func TestInjectPromptContextRequiresMatchingUserAnchor(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	msgs := []agent.Message{
-		{Role: "user", Content: []agent.Block{{Type: "text", Text: "compaction summary"}}},
-		{Role: "assistant", Content: []agent.Block{{Type: "text", Text: "ack"}}},
+		textMessage("user", "first question"),
+		textMessage("assistant", "ack"),
+		textMessage("user", "current question"),
 	}
-	entryIDs := []string{"compaction-1", "asst-1"}
+	entryIDs := []string{"user-1", "asst-1", "user-2"}
 
-	// Explicit anchor missing (compacted away) MUST omit injection rather than
-	// attaching to the compaction summary or an earlier user message.
-	omitted := injectPromptContext(msgs, entryIDs, "DYNAMIC", "removed-user-entry")
-	for i, m := range omitted {
-		for _, b := range m.Content {
-			if strings.Contains(b.Text, "<prompt_context>") {
-				t.Fatalf("missing explicit anchor unexpectedly injected into msg[%d]: %+v", i, m)
-			}
+	for _, anchor := range []string{"removed-user-entry", "", "asst-1"} {
+		got := injectPromptContext(msgs, entryIDs, "DYNAMIC", anchor)
+		if !reflect.DeepEqual(got, msgs) {
+			t.Fatalf("invalid anchor %q changed the request: %+v", anchor, got)
 		}
 	}
-
-	// Legacy checkpoint (empty anchorEntryID) still falls back to last user message.
-	legacy := injectPromptContext(msgs, entryIDs, "LEGACY_CTX", "")
-	if len(legacy[0].Content) != 2 || !strings.Contains(legacy[0].Content[1].Text, "LEGACY_CTX") {
-		t.Fatalf("legacy empty anchor fallback failed: %+v", legacy[0])
+	if got := injectPromptContext(msgs, entryIDs[:1], "DYNAMIC", "user-1"); !reflect.DeepEqual(got, msgs) {
+		t.Fatalf("misaligned entry IDs changed the request: %+v", got)
+	}
+	got := injectPromptContext(msgs, entryIDs, "DYNAMIC", "user-1")
+	if len(got[0].Content) != 2 || !strings.Contains(got[0].Content[1].Text, "DYNAMIC") ||
+		!reflect.DeepEqual(got[1:], msgs[1:]) || len(msgs[0].Content) != 1 {
+		t.Fatalf("context was not isolated to the anchored request message: %+v", got)
 	}
 }
 

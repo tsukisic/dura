@@ -180,52 +180,25 @@ func TestQueuedInputSurvivesParkedReopen(t *testing.T) {
 	}
 }
 
-func TestQueuedMessageBackwardCompatUnmarshal(t *testing.T) {
+func TestQueuedMessageFlatJSON(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	legacy := []byte(`[{"role":"user","content":[{"type":"text","text":"old-format"}]}]`)
-	var got []durablesession.QueuedMessage
-	if err := json.Unmarshal(legacy, &got); err != nil {
-		t.Fatalf("unmarshal legacy []agent.Message: %v", err)
-	}
-	if len(got) != 1 || got[0].Role != "user" || got[0].Content[0].Text != "old-format" || got[0].OnAbort != "" {
-		t.Fatalf("unexpected legacy decode: %+v", got)
-	}
-
-	// Verify flat JSON encoding so older v7 binaries decoding []agent.Message still
-	// read valid Role and Content cleanly on downgrade/rollback.
-	encoded, err := json.Marshal([]durablesession.QueuedMessage{
-		{Message: queuedUserMessage("flat-normal")},
-		{Message: queuedUserMessage("flat-kept"), OnAbort: durablesession.QueueOnAbortKeep},
+	encoded, err := json.Marshal(durablesession.QueuedMessage{
+		Message: queuedUserMessage("queued"), OnAbort: durablesession.QueueOnAbortKeep,
 	})
 	if err != nil {
-		t.Fatalf("marshal flat []QueuedMessage: %v", err)
+		t.Fatal(err)
 	}
-	var asLegacy []agent.Message
-	if err := json.Unmarshal(encoded, &asLegacy); err != nil {
-		t.Fatalf("older v7 []agent.Message decode failed: %v", err)
+	const flat = `{"role":"user","content":[{"type":"text","text":"queued"}],"onAbort":"keep"}`
+	if string(encoded) != flat {
+		t.Fatalf("encoded queue message = %s, want %s", encoded, flat)
 	}
-	if len(asLegacy) != 2 || asLegacy[0].Role != "user" || asLegacy[0].Content[0].Text != "flat-normal" ||
-		asLegacy[1].Role != "user" || asLegacy[1].Content[0].Text != "flat-kept" {
-		t.Fatalf("older v7 decode mismatch: %+v", asLegacy)
-	}
-
-	// Round-trip flat JSON with onAbort="keep" into []QueuedMessage.
-	got = nil
+	var got durablesession.QueuedMessage
 	if err := json.Unmarshal(encoded, &got); err != nil {
-		t.Fatalf("unmarshal flat []QueuedMessage: %v", err)
+		t.Fatal(err)
 	}
-	if len(got) != 2 || got[0].OnAbort != "" || got[1].OnAbort != durablesession.QueueOnAbortKeep || got[1].Content[0].Text != "flat-kept" {
+	if got.Role != "user" || len(got.Content) != 1 || got.Content[0].Text != "queued" ||
+		got.OnAbort != durablesession.QueueOnAbortKeep {
 		t.Fatalf("unexpected flat round-trip decode: %+v", got)
-	}
-
-	// Legacy wrapper form still decodes cleanly if encountered.
-	nested := []byte(`[{"message":{"role":"user","content":[{"type":"text","text":"kept"}]},"onAbort":"keep"}]`)
-	got = nil
-	if err := json.Unmarshal(nested, &got); err != nil {
-		t.Fatalf("unmarshal nested []QueuedMessage: %v", err)
-	}
-	if len(got) != 1 || got[0].Content[0].Text != "kept" || got[0].OnAbort != durablesession.QueueOnAbortKeep {
-		t.Fatalf("unexpected nested decode: %+v", got)
 	}
 }
 

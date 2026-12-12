@@ -20,7 +20,6 @@ const (
 	phaseToolTasks  = "tool-tasks"
 	phaseAdvance    = "advance"
 	phaseCompaction = "compaction"
-	phaseDeferred   = "deferred_model"
 	phaseRetry      = "retry"
 
 	toolTaskKind     = "dura.conversation.tool"
@@ -58,17 +57,6 @@ func decodeTurnCheckpoint(task durable.Task, label string) (turnState, error) {
 		return turn, err
 	}
 	return turn, nil
-}
-
-func decodeDeferredCheckpoint(task durable.Task) (deferredModel, error) {
-	var pending deferredModel
-	if err := json.Unmarshal(task.Checkpoint, &pending); err != nil {
-		return pending, fmt.Errorf("decode deferred model checkpoint: %w", err)
-	}
-	if pending.Token == "" || pending.PollAt.IsZero() {
-		return pending, errors.New("deferred model checkpoint requires a token and poll deadline")
-	}
-	return pending, nil
 }
 
 func decodeCompactionWaitCheckpoint(task durable.Task) (compactionWait, error) {

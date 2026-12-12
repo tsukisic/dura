@@ -55,33 +55,14 @@ func (request requestState) modelRequest(messages []agent.Message, entryIDs []st
 
 func injectPromptContext(messages []agent.Message, entryIDs []string, promptContext, anchorEntryID string) []agent.Message {
 	promptContext = strings.TrimSpace(promptContext)
-	if promptContext == "" || len(messages) == 0 {
+	if promptContext == "" || anchorEntryID == "" || len(entryIDs) != len(messages) {
 		return messages
 	}
 	targetIdx := -1
-	if anchorEntryID != "" {
-		if len(entryIDs) == len(messages) {
-			for i := len(entryIDs) - 1; i >= 0; i-- {
-				if entryIDs[i] == anchorEntryID && messages[i].Role == "user" {
-					targetIdx = i
-					break
-				}
-			}
-		}
-		// An explicit anchor that was compacted away or no longer exists in the
-		// active context must omit injection rather than attaching to an earlier
-		// user message or a compaction summary (which also uses Role == "user").
-		if targetIdx < 0 {
-			return messages
-		}
-	} else {
-		// Legacy checkpoints without an anchor entry ID fall back to the last
-		// user message in context.
-		for i := len(messages) - 1; i >= 0; i-- {
-			if messages[i].Role == "user" {
-				targetIdx = i
-				break
-			}
+	for i := len(entryIDs) - 1; i >= 0; i-- {
+		if entryIDs[i] == anchorEntryID && messages[i].Role == "user" {
+			targetIdx = i
+			break
 		}
 	}
 	if targetIdx < 0 {
@@ -101,13 +82,15 @@ func injectPromptContext(messages []agent.Message, entryIDs []string, promptCont
 func (s *Session) buildModelRequest(ctx context.Context, request requestState) agent.Request {
 	snap := s.TranscriptStateSnapshot()
 	var entryIDs []string
-	if strings.TrimSpace(request.PromptContext) != "" && len(snap.Entries) > 0 {
+	if request.PromptContextEntryID != "" && strings.TrimSpace(request.PromptContext) != "" && len(snap.Entries) > 0 {
 		if tree, err := transcript.NewTree(ctx, snap.Entries); err == nil {
 			items := tree.Context()
 			if len(items) == len(snap.Messages) {
 				entryIDs = make([]string, len(items))
 				for i, item := range items {
-					entryIDs[i] = item.EntryID
+					if !item.Summary {
+						entryIDs[i] = item.EntryID
+					}
 				}
 			}
 		}
@@ -360,12 +343,6 @@ func (s *Session) generate(ctx context.Context, task *durable.TaskContext) error
 			event.Error = streamErr.Error()
 		}
 		defer s.emit(event)
-	}
-	if streamErr == nil && reply.StopReason == "deferred" {
-		if err := task.Commit(ctx, s.clearAssistantProgress); err != nil {
-			return err
-		}
-		return s.acceptDeferred(ctx, task, request, provider, reply.Deferred)
 	}
 	return s.completeModel(ctx, task, request, reply, streamErr)
 }

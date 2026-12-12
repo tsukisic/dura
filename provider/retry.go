@@ -30,19 +30,7 @@ func Retry(next agent.Provider, config RetryConfig) agent.Provider {
 	if config.MaxBackoff <= 0 {
 		config.MaxBackoff = 5 * time.Second
 	}
-	wrapped := retryProvider{next: next, config: config}
-	if deferred, ok := next.(agent.DeferredProvider); ok {
-		return struct {
-			retryProvider
-			deferredOperations
-		}{wrapped, deferred}
-	}
-	return wrapped
-}
-
-type deferredOperations interface {
-	PollDeferred(context.Context, string, string, func(agent.Block) error) (agent.Reply, error)
-	CancelDeferred(context.Context, string, string) error
+	return retryProvider{next: next, config: config}
 }
 
 type retryProvider struct {

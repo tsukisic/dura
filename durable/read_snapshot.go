@@ -28,6 +28,56 @@ type ConversationSnapshot struct {
 	Task         func(TaskID) (Task, error)
 }
 
+// SubmissionSnapshot is the committed view of a single submission and its
+// answer entry, if present. Document is valid only during the read callback.
+type SubmissionSnapshot struct {
+	Found      bool
+	Submission TurnSubmission
+	Answer     EntryRecord
+	Document   func(DocumentDefinition) (Document, error)
+}
+
+// ReadSubmissionSnapshot reads a turn key and its answer in one read-only
+// transaction without acquiring the runtime ownership lock.
+func ReadSubmissionSnapshot(ctx context.Context, path, convID, turnKey string, read func(SubmissionSnapshot) error) (err error) {
+	db, tx, err := openReadOnly(ctx, path)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if rollbackErr := tx.Rollback(); !errors.Is(rollbackErr, sql.ErrTxDone) {
+			err = errors.Join(err, rollbackErr)
+		}
+		err = errors.Join(err, db.Close())
+	}()
+	version, err := readSchemaVersion(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if version == 0 {
+		return read(SubmissionSnapshot{Document: func(DocumentDefinition) (Document, error) {
+			return Document{}, ErrNotFound
+		}})
+	}
+	convID = normalizeConversation(convID)
+	view := SubmissionSnapshot{Document: snapshotDocumentReader(ctx, tx, convID)}
+	sub, err := scanSubmission(tx.QueryRowContext(ctx, submissionByKey, convID, turnKey))
+	if errors.Is(err, ErrNotFound) {
+		return read(view)
+	}
+	if err != nil {
+		return err
+	}
+	view.Found, view.Submission = true, sub
+	if sub.AnswerEntryID != "" {
+		view.Answer, err = scanEntry(tx.QueryRowContext(ctx, entryByID, convID, sub.AnswerEntryID))
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
+	}
+	return read(view)
+}
+
 // openReadOnly resolves path and opens one read-only SQLite transaction.
 func openReadOnly(ctx context.Context, path string) (*sql.DB, *sql.Tx, error) {
 	if path == "" {

@@ -4,9 +4,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
+	"io"
 	"path/filepath"
 	"reflect"
-	"sync"
 	"testing"
 	"time"
 
@@ -65,16 +66,12 @@ func TestGoldenCheckpointBytes(t *testing.T) {
 			want:  `{"toolExecution":"parallel","id":"req-1","model":"test-model","system":"sys","promptContext":"ctx","tools":[{"spec":{"name":"read","description":"read file","parameters":{"type":"object"}},"replay":"safe","fingerprint":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32]}],"providerVersion":"pv1","modelRouteVersion":"rv1","providerPinned":true,"preflightDone":true}`,
 		},
 		{
-			name: "phaseDeferred_deferredModel",
-			value: deferredModel{
-				Request:    requestState{ID: "req-def", Model: "m-def"},
-				Token:      "tok-42",
-				PollAt:     fixedTime,
-				RetryAt:    &retryTime,
-				RetryCount: 1,
-				RetryError: "transient",
+			name: "phaseRetry_requestState",
+			value: requestState{
+				ID: "req-retry", Model: "m-retry", Attempt: 1,
+				RetryFrom: "stream", RetryAt: &retryTime, LastError: "transient",
 			},
-			want: `{"request":{"id":"req-def","model":"m-def"},"token":"tok-42","pollAt":"2026-12-04T14:00:00Z","retryAt":"2026-12-04T14:00:05Z","retryCount":1,"retryError":"transient"}`,
+			want: `{"id":"req-retry","model":"m-retry","attempt":1,"retryFrom":"stream","retryAt":"2026-12-04T14:00:05Z","lastError":"transient"}`,
 		},
 		{
 			name: "phaseCompaction_compactionWait",
@@ -120,11 +117,11 @@ func TestGoldenCheckpointBytes(t *testing.T) {
 		})
 	}
 
-	// Historical pendingTaskModel decoding forms:
+	// Supported pendingTaskModel decoding forms:
 	// 1) root {"model": ...} (phaseModel)
-	// 2) nested {"request":{"model": ...}} (phaseToolTasks / phaseDeferred / phaseCompaction)
+	// 2) nested {"request":{"model": ...}} (phaseToolTasks / phaseCompaction)
 	// 3) phasePrepare bool checkpoint falling back to generationStart input
-	t.Run("historical_pendingTaskModel", func(t *testing.T) {
+	t.Run("pendingTaskModel", func(t *testing.T) {
 		m1, err := pendingTaskModel(durable.Task{
 			Kind:       generationKind,
 			Phase:      phaseModel,
@@ -153,99 +150,47 @@ func TestGoldenCheckpointBytes(t *testing.T) {
 	})
 }
 
-type goldenDeferredProvider struct {
-	mu          sync.Mutex
-	deferredCh  chan struct{}
-	polledToken string
-	complete    bool
-}
-
-func (p *goldenDeferredProvider) Stream(_ context.Context, _ agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
-	if p.deferredCh != nil {
-		select {
-		case <-p.deferredCh:
-		default:
-			close(p.deferredCh)
-		}
-	}
-	return agent.Reply{
-		StopReason: "deferred",
-		Deferred: &agent.DeferredResponse{
-			Token:     "golden-def-tok",
-			PollAfter: 120 * time.Millisecond,
-		},
-	}, nil
-}
-
-func (p *goldenDeferredProvider) PollDeferred(_ context.Context, _, token string, _ func(agent.Block) error) (agent.Reply, error) {
-	p.mu.Lock()
-	p.polledToken = token
-	complete := p.complete
-	p.mu.Unlock()
-	if !complete {
-		return agent.Reply{
-			StopReason: "deferred",
-			Deferred: &agent.DeferredResponse{
-				Token:     token,
-				PollAfter: 10 * time.Second,
-			},
-		}, nil
-	}
-	return agent.Reply{
-		StopReason: "stop",
-		Content:    []agent.Block{{Type: "text", Text: "deferred-final-answer"}},
-	}, nil
-}
-
-func (p *goldenDeferredProvider) CancelDeferred(_ context.Context, _, _ string) error { return nil }
-
 func TestGoldenReopenRecovery(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	t.Run("deferred_parked_reopen", func(t *testing.T) {
-		ctx := t.Context()
-		path := filepath.Join(t.TempDir(), "deferred-paused.sqlite")
-
-		p1 := &goldenDeferredProvider{deferredCh: make(chan struct{}), complete: false}
-		s1, err := Open(ctx, path, sdk.Config{Model: "def-model", Provider: p1})
+	t.Run("model_retry_reopen", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		path := filepath.Join(t.TempDir(), "retry.sqlite")
+		s1, err := Open(ctx, path, sdk.Config{
+			Model: "test-model", Controls: sdk.NewControls(true),
+			Provider: terminalRecoveryProvider(func(context.Context, agent.Request) (agent.Reply, error) {
+				return agent.Reply{}, io.ErrUnexpectedEOF
+			}),
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
-		parkedCh := make(chan struct{})
-		var parkOnce sync.Once
-		unsub := s1.Subscribe(func(ev agent.Event) {
-			if ev.Type == agent.EventDeferredPoll {
-				parkOnce.Do(func() { close(parkedCh) })
+		s1.Subscribe(func(ev agent.Event) {
+			if ev.Type == agent.EventAutoRetryStart {
+				cancel()
 			}
 		})
-		promptCtx, cancelPrompt := context.WithCancel(ctx)
-		errCh := make(chan error, 1)
-		go func() {
-			errCh <- s1.Prompt(promptCtx, "slow job")
-		}()
-		select {
-		case <-parkedCh:
-		case err1 := <-errCh:
-			t.Fatalf("s1.Prompt exited before EventDeferredPoll: %v", err1)
-		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for EventDeferredPoll")
-		}
-		cancelPrompt()
-		<-errCh
-		unsub()
-		snap, err := InspectSnapshot(ctx, path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if snap.ActivePhase != phaseDeferred {
-			t.Fatalf("paused phase = %q, want %q", snap.ActivePhase, phaseDeferred)
-		}
+		promptErr := s1.Prompt(ctx, "retry me")
 		if err := s1.Close(); err != nil {
 			t.Fatal(err)
 		}
-
-		// Reopen with a completing deferred provider; verify it polls the saved token and finishes.
-		p2 := &goldenDeferredProvider{complete: true}
-		s2, err := Open(ctx, path, sdk.Config{Model: "def-model", Provider: p2})
+		if !errors.Is(promptErr, context.Canceled) {
+			t.Fatalf("interrupted prompt: %v", promptErr)
+		}
+		ctx = t.Context()
+		snap, err := InspectSnapshot(ctx, path)
+		if err != nil || snap.ActivePhase != phaseRetry {
+			t.Fatalf("interrupted snapshot: %+v, %v", snap, err)
+		}
+		now := time.Now().Add(time.Minute)
+		s2, err := openSession(ctx, path, sdk.Config{
+			Model: "test-model", Controls: sdk.NewControls(true),
+			Provider: terminalRecoveryProvider(func(context.Context, agent.Request) (agent.Reply, error) {
+				return historyReply("retry-final-answer"), nil
+			}),
+		}, Options{}, func() (*durable.Runtime, error) {
+			return durable.OpenWithOptions(path, durable.Options{Now: func() time.Time { return now }})
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -257,14 +202,8 @@ func TestGoldenReopenRecovery(t *testing.T) {
 		if err := s2.Resume(ctx); err != nil {
 			t.Fatal(err)
 		}
-		p2.mu.Lock()
-		polled := p2.polledToken
-		p2.mu.Unlock()
-		if polled != "golden-def-tok" {
-			t.Fatalf("polled token = %q, want golden-def-tok", polled)
-		}
-		if got, want := historyTexts(s2.Messages()), []string{"user:slow job", "assistant:deferred-final-answer"}; !reflect.DeepEqual(got, want) {
-			t.Fatalf("deferred final history = %v, want %v", got, want)
+		if got, want := historyTexts(s2.Messages()), []string{"user:retry me", "assistant:retry-final-answer"}; !reflect.DeepEqual(got, want) {
+			t.Fatalf("reopened history = %v, want %v", got, want)
 		}
 	})
 

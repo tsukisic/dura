@@ -175,7 +175,11 @@ func (d *Daemon) reconcileRunningEvent(ctx context.Context, ev QueueEvent) {
 
 	// State ④: supervised_runs reached a terminal state -> settle event_queue ONCE.
 	if hasRun && IsTerminalRunState(run.State) {
-		summary := d.readEventTurnSummary(ctx, ev.SessionDB, run.ActiveAttemptKey, ev.ID)
+		summary, err := d.readEventTurnSummary(ctx, ev.SessionDB, run.ActiveAttemptKey, ev.ID)
+		if err != nil {
+			d.recordPersistError(ctx, "scheduler", "ReadEventTurnSummary", ev.SessionID, err, map[string]any{"eventId": ev.ID})
+			return
+		}
 		settled, sErr := d.store.SettleQueueEvent(ctx, ev.ID, run.State, summary, run.LastError)
 		if sErr != nil {
 			d.recordPersistError(ctx, "scheduler", "SettleQueueEvent", ev.SessionID, sErr, map[string]any{"eventId": ev.ID, "status": run.State})
@@ -188,57 +192,43 @@ func (d *Daemon) reconcileRunningEvent(ctx context.Context, ev QueueEvent) {
 		return
 	}
 
-	// State ①: session_db absent on disk -> launch worker to create DB, register, and submit.
-	if _, statErr := os.Stat(ev.SessionDB); errors.Is(statErr, os.ErrNotExist) {
-		d.launchQueueEventWorker(ctx, ev)
+	submitted, err := d.isTurnSubmitted(ctx, ev.SessionDB, ev.ID)
+	if err != nil {
+		d.recordPersistError(ctx, "scheduler", "IsTurnSubmitted", ev.SessionID, err, map[string]any{"eventId": ev.ID})
 		return
 	}
-
-	// DB exists on disk. Check whether turn ev.ID has been submitted yet.
-	if hasRun && isSupervisedRunLive(run.State) {
-		// Check whether ev.ID is already recorded in session_db's Turns map.
-		submitted := d.isTurnSubmitted(ctx, ev.SessionDB, ev.ID)
-		if submitted {
-			// State ③: already submitted and currently active or in backoff -> NEVER
-			// prematurely settle event_queue; Supervisor owns Resume/RetryFailedTurn!
-			return
-		}
-		// State ②: DB exists on disk, turn not yet submitted -> launch worker to submit.
-		d.launchQueueEventWorker(ctx, ev)
+	// State ③: Supervisor owns admitted turns while the run is live.
+	if hasRun && isSupervisedRunLive(run.State) && submitted {
 		return
 	}
-
-	// State ② fallback: DB exists on disk but supervised_runs was not registered yet.
+	// States ① and ②: create the database or complete first admission.
 	d.launchQueueEventWorker(ctx, ev)
 }
 
-func (d *Daemon) isTurnSubmitted(ctx context.Context, sessionDB, turnKey string) bool {
-	snap, err := durablesession.InspectSnapshot(ctx, sessionDB)
+func (d *Daemon) isTurnSubmitted(ctx context.Context, sessionDB, turnKey string) (bool, error) {
+	_, err := os.Lstat(sessionDB)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
 	if err != nil {
-		return false
+		return false, err
 	}
-	if _, ok := snap.Turns[turnKey]; ok {
-		return true
-	}
-	return snap.ActiveTaskID != 0
+	_, active, found, err := durablesession.ReadTurn(ctx, sessionDB, durable.RootConversationID, turnKey)
+	return found || active != 0, err
 }
 
-func (d *Daemon) readEventTurnSummary(ctx context.Context, sessionDB, attemptKey, baseKey string) string {
-	snap, err := durablesession.InspectSnapshot(ctx, sessionDB)
-	if err != nil {
-		return ""
-	}
-	if attemptKey != "" {
-		if rec, ok := snap.Turns[attemptKey]; ok && rec.Summary != "" {
-			return rec.Summary
+func (d *Daemon) readEventTurnSummary(ctx context.Context, sessionDB, attemptKey, baseKey string) (string, error) {
+	if attemptKey != "" && attemptKey != baseKey {
+		rec, _, _, err := durablesession.ReadTurn(ctx, sessionDB, durable.RootConversationID, attemptKey)
+		if err != nil || rec.Summary != "" {
+			return rec.Summary, err
 		}
 	}
-	if baseKey != "" {
-		if rec, ok := snap.Turns[baseKey]; ok && rec.Summary != "" {
-			return rec.Summary
-		}
+	if baseKey == "" {
+		return "", nil
 	}
-	return ""
+	rec, _, _, err := durablesession.ReadTurn(ctx, sessionDB, durable.RootConversationID, baseKey)
+	return rec.Summary, err
 }
 
 func (d *Daemon) executeQueueEvent(ctx context.Context, ev QueueEvent) {
@@ -423,7 +413,11 @@ func (d *Daemon) executeQueueEvent(ctx context.Context, ev QueueEvent) {
 		return
 	}
 	if ok && IsTerminalRunState(updatedRun.State) {
-		summary := d.readEventTurnSummary(ctx, ev.SessionDB, updatedRun.ActiveAttemptKey, ev.ID)
+		summary, err := d.readEventTurnSummary(ctx, ev.SessionDB, updatedRun.ActiveAttemptKey, ev.ID)
+		if err != nil {
+			d.recordPersistError(ctx, "scheduler", "ReadEventTurnSummary", ev.SessionID, err, map[string]any{"eventId": ev.ID})
+			return
+		}
 		if _, sErr := d.store.SettleQueueEvent(ctx, ev.ID, updatedRun.State, summary, updatedRun.LastError); sErr != nil {
 			d.recordPersistError(ctx, "scheduler", "SettleQueueEvent", ev.SessionID, sErr, map[string]any{"eventId": ev.ID, "status": updatedRun.State})
 		}

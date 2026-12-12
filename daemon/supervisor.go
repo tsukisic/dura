@@ -410,8 +410,28 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 		}
 	}
 
-	// Branch 1: Live tasks present -> hand SAME OwnerHandle to OpenWithOwner + Session.Resume.
-	if hasLiveTasks {
+	// Between task cancellation and retirement, the active generation can
+	// have a terminal task but still need its submission settled by Resume.
+	resumeKey := run.ActiveAttemptKey
+	resume := hasLiveTasks
+	if !resume && run.State != RunStateBackoff {
+		active, _, err := durablesession.ReadGenerationStateFromRaw(raw)
+		if err != nil {
+			d.classifySettledRun(ctx, run, raw)
+			return
+		}
+		if active != 0 {
+			for _, sub := range raw.Submissions {
+				if sub.ConversationID == durable.RootConversationID && sub.GenerationID == active && !sub.Status.Terminal() {
+					resume, resumeKey = true, sub.TurnKey
+					break
+				}
+			}
+		}
+	}
+
+	// Branch 1: Continue or retire an admitted generation under the same owner.
+	if resume {
 		sess, openErr := d.factory.OpenSession(ctx, SessionOpenParams{
 			SessionID:           run.SessionID,
 			SessionDB:           run.SessionDB,
@@ -434,7 +454,7 @@ func (d *Daemon) reconcileOneRun(ctx context.Context, run SupervisedRun) {
 		d.store.RecordEvent(ctx, "supervisor", "resume_start", run.SessionID, "resuming live durable tasks", "", map[string]any{"liveTasks": len(raw.LiveTasks)})
 		resumeErr := sess.Resume(ctx)
 		if ctx.Err() == nil {
-			d.handleTurnResult(ctx, run.SessionID, run.ActiveAttemptKey, resumeErr)
+			d.handleTurnResult(ctx, run.SessionID, resumeKey, resumeErr)
 		}
 		if err := sess.Close(); err != nil {
 			d.recordPersistError(ctx, "supervisor", "CloseSession", run.SessionID, err, nil)
@@ -587,43 +607,66 @@ func (d *Daemon) classifySettledRun(ctx context.Context, run SupervisedRun, raw 
 		}
 	}
 
-	conv, err := durablesession.ParseRawConversation(raw)
+	_, aborted, err := durablesession.ReadGenerationStateFromRaw(raw)
 	if err != nil {
 		transition(RunStateFailed, "corrupt_state", err.Error())
 		return
 	}
 
-	// Look up the persisted TurnRecord for ActiveAttemptKey, then BaseTurnKey, then latest GenerationID.
-	var (
-		rec   durablesession.TurnRecord
-		found bool
-	)
-	if run.ActiveAttemptKey != "" {
-		rec, found = conv.Turns[run.ActiveAttemptKey]
-	}
-	if !found && run.BaseTurnKey != "" {
-		rec, found = conv.Turns[run.BaseTurnKey]
-	}
-	if !found && len(conv.Turns) > 0 {
-		for _, cand := range conv.Turns {
-			if !found || cand.GenerationID > rec.GenerationID {
-				rec = cand
-				found = true
-			}
+	var attempt, base, latest *durable.TurnSubmission
+	var submittedGenerations int
+	for i := range raw.Submissions {
+		sub := &raw.Submissions[i]
+		if sub.ConversationID != durable.RootConversationID {
+			continue
+		}
+		if sub.GenerationID != 0 {
+			submittedGenerations++
+		}
+		if sub.TurnKey == run.ActiveAttemptKey {
+			attempt = sub
+		}
+		if sub.TurnKey == run.BaseTurnKey {
+			base = sub
+		}
+		if latest == nil || sub.GenerationID > latest.GenerationID {
+			latest = sub
 		}
 	}
 
-	if found {
+	// Generation admission writes a submission in the same transaction, even
+	// when the caller supplies no external turn key.
+	var rootGenerations int
+	var latestGeneration durable.TaskID
+	for _, task := range raw.Tasks {
+		if task.Kind == "dura.conversation.generate" && task.ConversationID == durable.RootConversationID {
+			rootGenerations++
+			latestGeneration = max(latestGeneration, task.ID)
+		}
+	}
+	if rootGenerations > submittedGenerations || (latestGeneration != 0 && (latest == nil || latestGeneration > latest.GenerationID)) {
+		transition(RunStateFailed, "corrupt_state", fmt.Sprintf("root generation without a matching submission (latest generation %d)", latestGeneration))
+		return
+	}
+
+	rec := attempt
+	if rec == nil {
+		rec = base
+	}
+	if rec == nil {
+		rec = latest
+	}
+	if rec != nil {
 		switch rec.Status {
-		case "completed":
+		case durable.SubmissionCompleted:
 			transition(RunStateCompleted, "", "")
 			d.store.RecordEvent(ctx, "supervisor", "settled_completed", run.SessionID, "classified settled turn as completed", "", nil)
 			return
-		case "canceled":
+		case durable.SubmissionCanceled:
 			transition(RunStateCanceled, "canceled", rec.Error)
 			d.store.RecordEvent(ctx, "supervisor", "settled_canceled", run.SessionID, "classified settled turn as canceled", rec.Error, nil)
 			return
-		case "failed":
+		case durable.SubmissionFailed:
 			if rec.Error != "" {
 				class := ClassifyError(errors.New(rec.Error))
 				if class == ErrClassPermanent {
@@ -637,31 +680,7 @@ func (d *Daemon) classifySettledRun(ctx context.Context, run SupervisedRun, raw 
 		}
 	}
 
-	// Fallback: inspect latest root generation task status if TurnRecord was absent (legacy / unkeyed).
-	var latestGen *durable.Task
-	for i := range raw.Tasks {
-		t := raw.Tasks[i]
-		if t.Kind == "dura.conversation.generate" && (t.ConversationID == "" || t.ConversationID == durable.RootConversationID) {
-			if latestGen == nil || t.ID > latestGen.ID {
-				tc := t
-				latestGen = &tc
-			}
-		}
-	}
-	if latestGen != nil {
-		switch latestGen.Status {
-		case durable.Completed:
-			transition(RunStateCompleted, "", "")
-			return
-		case durable.Canceled:
-			transition(RunStateCanceled, "canceled", latestGen.Error)
-			return
-		case durable.Failed, durable.Faulted, durable.Orphaned:
-			transition(RunStateFailed, string(latestGen.Status), latestGen.Error)
-			return
-		}
-	}
-	if conv.Aborted {
+	if aborted {
 		transition(RunStateCanceled, "canceled", "")
 		return
 	}

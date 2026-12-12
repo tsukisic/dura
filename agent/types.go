@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
-	"time"
 )
 
 // Block carries text, thinking, an image, or one complete tool call.
@@ -88,38 +87,6 @@ type Reply struct {
 	// from a response that reached its intended output limit.
 	ContextWindow   int64
 	MaxOutputTokens int64
-	Deferred        *DeferredResponse `json:"-"`
-}
-
-// DeferredResponse represents an accepted provider request. Return it in a
-// Reply with stop reason "deferred" to poll the same request. A DeferredProvider
-// supplies a token that the durable engine can store and resolve after reopening.
-type DeferredResponse struct {
-	Token     string
-	PollAfter time.Duration
-	// Callbacks are available to in-process providers in the ordinary engine.
-	Poll func(context.Context, func(Block) error) (Reply, error)
-	// Cancel is optional cleanup for an abandoned response.
-	Cancel func(context.Context) error
-}
-
-// PollDelay returns the requested interval or the default for a deferred reply.
-func (r DeferredResponse) PollDelay() time.Duration {
-	if r.PollAfter > 0 {
-		return r.PollAfter
-	}
-	return 5 * time.Second
-}
-
-// DeferredProvider resolves accepted requests by token. PollDeferred can
-// return another deferred reply or a completed response. The token is opaque
-// and scoped to the selected model. Poll and cancel must tolerate replay of
-// the same token after an interruption. CancelDeferred may be a no-op when
-// the provider does not require cleanup.
-type DeferredProvider interface {
-	Provider
-	PollDeferred(ctx context.Context, model, token string, emit func(Block) error) (Reply, error)
-	CancelDeferred(ctx context.Context, model, token string) error
 }
 
 // Provider emits incremental display blocks. Reply contains the authoritative

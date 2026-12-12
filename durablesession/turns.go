@@ -46,15 +46,41 @@ func turnStatusFromTask(task durable.Task) string {
 
 // turnRecordOf projects a durable submission plus its answer entry into the
 // stable TurnRecord shape external callers already depend on.
-func turnRecordOf(sub durable.TurnSubmission, entriesByID map[string]transcript.Entry) TurnRecord {
+func turnRecordOf(sub durable.TurnSubmission, summary string) TurnRecord {
 	return TurnRecord{
 		GenerationID: sub.GenerationID,
 		UserEntryID:  sub.UserEntryID,
 		InputHash:    sub.InputHash,
 		Status:       string(sub.Status),
-		Summary:      submissionSummary(entriesByID, sub),
+		Summary:      summary,
 		Error:        sub.Error,
 	}
+}
+
+// ReadTurn reads one keyed turn and the conversation's active generation
+// from the same committed snapshot.
+func ReadTurn(ctx context.Context, path, convID, key string) (rec TurnRecord, active durable.TaskID, found bool, err error) {
+	err = durable.ReadSubmissionSnapshot(ctx, path, convID, key, func(view durable.SubmissionSnapshot) error {
+		state, err := transcriptState(view.Document)
+		if err != nil {
+			return err
+		}
+		active, found = state.Active, view.Found
+		if !found {
+			return nil
+		}
+		var summary string
+		if view.Answer.ID != "" {
+			entry, err := decodeEntry(view.Answer)
+			if err != nil {
+				return err
+			}
+			summary = assistantText(entry)
+		}
+		rec = turnRecordOf(view.Submission, summary)
+		return nil
+	})
+	return rec, active, found, err
 }
 
 func turnOutcomeWithSummary(sub durable.TurnSubmission, summary string) TurnOutcome {
@@ -726,12 +752,8 @@ type ConversationSummary struct {
 // ParseRawConversation decodes dura.conversation and the root conversation's
 // submissions from a durable.RawInspection without opening SQLite again.
 func ParseRawConversation(raw durable.RawInspection) (ConversationSummary, error) {
-	doc, ok := raw.Document(stateDocument.Key)
-	if !ok {
-		return ConversationSummary{}, nil
-	}
-	var state persistedState
-	if err := json.Unmarshal(doc.Value, &state); err != nil {
+	state, found, err := readRawState(raw)
+	if err != nil || !found {
 		return ConversationSummary{}, err
 	}
 	summary := ConversationSummary{
@@ -754,15 +776,32 @@ func ParseRawConversation(raw durable.RawInspection) (ConversationSummary, error
 	entriesByID := indexEntriesByID(entries)
 	summary.Turns = make(map[string]TurnRecord, len(submissions))
 	for _, sub := range submissions {
-		summary.Turns[sub.TurnKey] = turnRecordOf(sub, entriesByID)
+		summary.Turns[sub.TurnKey] = turnRecordOf(sub, submissionSummary(entriesByID, sub))
 	}
 	return summary, nil
+}
+
+func readRawState(raw durable.RawInspection) (persistedState, bool, error) {
+	var state persistedState
+	doc, found := raw.Document(stateDocument.Key)
+	if !found {
+		return state, false, nil
+	}
+	err := json.Unmarshal(doc.Value, &state)
+	return state, true, err
+}
+
+// ReadGenerationStateFromRaw reads the root conversation's active generation
+// and abort flag without decoding the transcript.
+func ReadGenerationStateFromRaw(raw durable.RawInspection) (durable.TaskID, bool, error) {
+	state, _, err := readRawState(raw)
+	return state.Active, state.Aborted, err
 }
 
 // ReadSavedModelFromRaw extracts the authoritative model selector from a
 // durable.RawInspection (NextModel -> active branch model -> pending task model).
 func ReadSavedModelFromRaw(raw durable.RawInspection) string {
-	conv, err := ParseRawConversation(raw)
+	conv, _, err := readRawState(raw)
 	if err != nil {
 		return ""
 	}
@@ -831,7 +870,7 @@ func InspectConversationSnapshot(ctx context.Context, path, convID string) (Sess
 			entriesByID := indexEntriesByID(entries)
 			snap.Turns = make(map[string]TurnRecord, len(view.Submissions))
 			for _, sub := range view.Submissions {
-				snap.Turns[sub.TurnKey] = turnRecordOf(sub, entriesByID)
+				snap.Turns[sub.TurnKey] = turnRecordOf(sub, submissionSummary(entriesByID, sub))
 			}
 		}
 		if state.Active != 0 {

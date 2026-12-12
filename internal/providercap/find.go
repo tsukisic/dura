@@ -14,12 +14,3 @@ func ModelRouteVersion(provider any, selector string) string {
 	}
 	return ""
 }
-
-// Deferred resolves the optional capability for the selected route.
-func Deferred[T any](provider any, model string) T {
-	if capability, ok := Find[interface{ DeferredProviderFor(string) T }](provider); ok {
-		return capability.DeferredProviderFor(model)
-	}
-	capability, _ := Find[T](provider)
-	return capability
-}

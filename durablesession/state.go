@@ -52,42 +52,10 @@ func isTerminalTurnStatus(status string) bool {
 const QueueOnAbortKeep = "keep"
 
 // QueuedMessage is a persisted Steer or FollowUp entry in the durable inbox.
-// It embeds agent.Message so JSON remains flat and compatible with v7
-// []agent.Message readers in both upgrade and rollback directions.
+// It embeds agent.Message to keep the persisted JSON flat.
 type QueuedMessage struct {
 	agent.Message
 	OnAbort string `json:"onAbort,omitempty"`
-}
-
-func (q *QueuedMessage) UnmarshalJSON(data []byte) error {
-	type flatQueuedMessage struct {
-		agent.Message
-		OnAbort string `json:"onAbort,omitempty"`
-	}
-	var flat flatQueuedMessage
-	if err := json.Unmarshal(data, &flat); err != nil {
-		return err
-	}
-	if flat.Role != "" || len(flat.Content) > 0 || flat.ToolCallID != "" {
-		q.Message = flat.Message
-		q.OnAbort = flat.OnAbort
-		return nil
-	}
-	var nested struct {
-		Message *agent.Message `json:"message"`
-		OnAbort string         `json:"onAbort"`
-	}
-	if err := json.Unmarshal(data, &nested); err != nil {
-		return err
-	}
-	if nested.Message != nil {
-		q.Message = *nested.Message
-		q.OnAbort = nested.OnAbort
-		return nil
-	}
-	q.Message = flat.Message
-	q.OnAbort = flat.OnAbort
-	return nil
 }
 
 func pruneAbortedQueue(queue []QueuedMessage) []QueuedMessage {

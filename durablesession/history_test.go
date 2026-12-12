@@ -125,18 +125,14 @@ func TestNativeEntriesHistoryForkAndCompactReopen(t *testing.T) {
 }
 
 func TestSQLiteHistoryEditsPublishCommittedProjection(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "session.sqlite")
 	cfg := sdk.Config{Model: "default", Provider: historyProvider(func(_ context.Context, r agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
 		if r.Model != "new" || len(r.Tools) != 0 {
 			t.Fatalf("summary request = %+v", r)
 		}
-		return agent.Reply{StopReason: "deferred", Deferred: &agent.DeferredResponse{
-			PollAfter: time.Nanosecond,
-			Poll: func(context.Context, func(agent.Block) error) (agent.Reply, error) {
-				return historyReply("recap"), nil
-			},
-		}}, nil
+		return historyReply("recap"), nil
 	})}
 	root := transcript.MessageEntry(textMessage("user", "question"))
 	root.ID, root.Model = "root", "old"
@@ -151,9 +147,6 @@ func TestSQLiteHistoryEditsPublishCommittedProjection(t *testing.T) {
 	var events []agent.EventType
 	s.Subscribe(func(event agent.Event) {
 		events = append(events, event.Type)
-		if event.Type == agent.EventDeferredPoll {
-			return
-		}
 		saved, err := ReadTranscript(ctx, path)
 		if err != nil {
 			t.Fatal(err)
@@ -191,7 +184,7 @@ func TestSQLiteHistoryEditsPublishCommittedProjection(t *testing.T) {
 	if got := historyTexts(s.Messages()); !reflect.DeepEqual(got, []string{"user:question", "assistant:answer"}) || s.Model() != "new" {
 		t.Fatalf("fork projection = %v, model = %q", got, s.Model())
 	}
-	want := []agent.EventType{agent.EventMessageEnd, agent.EventDeferredPoll, agent.EventBranchChanged, agent.EventBranchChanged}
+	want := []agent.EventType{agent.EventMessageEnd, agent.EventBranchChanged, agent.EventBranchChanged}
 	if !reflect.DeepEqual(events, want) {
 		t.Fatalf("history events = %v, want %v", events, want)
 	}
