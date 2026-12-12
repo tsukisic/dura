@@ -173,11 +173,36 @@ func (s *Store) initSchema() (err error) {
 	if _, err := conn.ExecContext(ctx, storeSchema); err != nil {
 		return err
 	}
+	if err := migrateLastRouteResult(ctx, conn); err != nil {
+		return fmt.Errorf("迁移会话路由回执: %w", err)
+	}
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
 		return err
 	}
 	committed = true
 	return nil
+}
+
+// migrateLastRouteResult runs inside the schema transaction. Use the scope from
+// the saved result because later session-start hooks can update route_state.scope.
+func migrateLastRouteResult(ctx context.Context, conn *sql.Conn) error {
+	var legacy bool
+	if err := conn.QueryRowContext(ctx, `SELECT EXISTS (
+   SELECT 1 FROM pragma_table_info('route_state') WHERE name = 'last_event_id'
+ )`).Scan(&legacy); err != nil || !legacy {
+		return err
+	}
+	// Removing the old fields in the same transaction keeps a receipt that was
+	// acknowledged and pruned from being restored on the next open.
+	_, err := conn.ExecContext(ctx, `
+  INSERT INTO route_events (session_id, scope, event_id, result_json)
+  SELECT session_id, json_extract(last_result_json, '$.scope'), last_event_id, last_result_json
+  FROM route_state WHERE last_event_id <> ''
+  ON CONFLICT(session_id, scope, event_id) DO NOTHING;
+  ALTER TABLE route_state DROP COLUMN last_event_id;
+  ALTER TABLE route_state DROP COLUMN last_result_json;
+ `)
+	return err
 }
 
 type SafeFS struct {
