@@ -6,6 +6,7 @@ package trace
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -44,6 +45,7 @@ type Event struct {
 
 // Filter selects matching trace events.
 type Filter struct {
+	SessionID  string
 	TraceID    string
 	AgentID    string
 	ToolCallID string
@@ -52,6 +54,9 @@ type Filter struct {
 }
 
 func (f Filter) matches(e Event) bool {
+	if f.SessionID != "" && e.SessionID != f.SessionID {
+		return false
+	}
 	if f.TraceID != "" && e.TraceID != f.TraceID {
 		return false
 	}
@@ -144,20 +149,35 @@ func sanitizeToken(s string) string {
 // ReadFile reads trace events matching filter, tolerating a truncated final line
 // (e.g. if the process received SIGKILL mid-write).
 func ReadFile(path string, filter Filter) ([]Event, error) {
+	return ReadFileContext(context.Background(), path, filter)
+}
+
+// ReadFileContext reads matching trace events until EOF or cancellation.
+func ReadFileContext(ctx context.Context, path string, filter Filter) ([]Event, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
-	return Read(f, filter)
+	return read(ctx, f, filter)
 }
 
 // Read parses JSONL trace events from r, skipping a corrupt trailing line if any.
 func Read(r io.Reader, filter Filter) ([]Event, error) {
+	return read(context.Background(), r, filter)
+}
+
+func read(ctx context.Context, r io.Reader, filter Filter) ([]Event, error) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 16*1024), 1<<20)
 	var events []Event
 	for scanner.Scan() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
 			continue

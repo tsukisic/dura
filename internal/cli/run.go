@@ -50,6 +50,8 @@ func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer,
 			return daemonCommand(ctx, args[1:], out, stderr)
 		case "connect":
 			return connectCommand(ctx, args[1:], out, stderr)
+		case "inspect":
+			return inspectCommand(ctx, args[1:], out, stderr)
 		case "trace":
 			return traceCommand(args[1:], out, stderr)
 		case "agents":
