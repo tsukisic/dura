@@ -347,7 +347,6 @@ func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTermi
 		return
 	}
 	run = fresh
-	terminalBgOnly := !isSupervisedRunLive(run.State) && !hasPendingPolicySwitch(run)
 	checkedKey := terminalBgCheckKey(run)
 
 	// For fast pending-policy reconciliation on idle/terminal runs, serialize with
@@ -360,7 +359,6 @@ func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTermi
 		// Re-check row under sessionLock in case OpenSession just reconciled it.
 		if latest, exists, gErr := d.store.GetSupervisedRun(ctx, run.SessionID); gErr == nil && exists {
 			run = latest
-			terminalBgOnly = !isSupervisedRunLive(run.State) && !hasPendingPolicySwitch(run)
 			checkedKey = terminalBgCheckKey(run)
 			if (!hasPendingPolicySwitch(run) && !checkTerminalBg) || d.registry.HasOpenSession(run.SessionID) {
 				return
@@ -397,7 +395,7 @@ func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTermi
 		d.recordPersistError(ctx, "supervisor", "RecoverACPRoot", run.SessionID, err, nil)
 		return
 	}
-	terminalBgOnly = !isSupervisedRunLive(run.State) && !hasPendingPolicySwitch(run)
+	terminalBgOnly := !isSupervisedRunLive(run.State) && !hasPendingPolicySwitch(run)
 
 	if terminalBgOnly && len(raw.LiveTasks) == 0 {
 		d.terminalBgChecked.Store(checkedKey, struct{}{})
