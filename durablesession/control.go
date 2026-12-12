@@ -74,18 +74,3 @@ func (s *Session) SteerKeep(message agent.Message) error {
 func (s *Session) FollowUpKeep(message agent.Message) error {
 	return s.enqueueMessage(message, false, QueueOnAbortKeep)
 }
-
-func takeQueuedMessages(queue *[]QueuedMessage, mode sdk.QueueMode) []agent.Message {
-	msgs := queuedToMessages(*queue)
-	taken := sdk.TakeQueued(&msgs, mode)
-	if mode == sdk.QueueAll {
-		*queue = nil
-	} else {
-		(*queue)[0] = QueuedMessage{}
-		*queue = (*queue)[1:]
-		if len(*queue) == 0 {
-			*queue = nil
-		}
-	}
-	return taken
-}

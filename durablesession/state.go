@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/transcript"
 )
@@ -37,40 +36,6 @@ type TurnOutcome struct {
 	Status       string         `json:"status"` // "completed" | "failed" | "canceled" | "parked"
 	Summary      string         `json:"summary,omitempty"`
 	Error        string         `json:"error,omitempty"`
-}
-
-// QueueOnAbortKeep marks a queued inbox message to survive explicit Abort().
-const QueueOnAbortKeep = "keep"
-
-// QueuedMessage is a persisted Steer or FollowUp entry in the durable inbox.
-// It embeds agent.Message to keep the persisted JSON flat.
-type QueuedMessage struct {
-	agent.Message
-	OnAbort string `json:"onAbort,omitempty"`
-}
-
-func pruneAbortedQueue(queue []QueuedMessage) []QueuedMessage {
-	if len(queue) == 0 {
-		return nil
-	}
-	var kept []QueuedMessage
-	for _, item := range queue {
-		if item.OnAbort == QueueOnAbortKeep {
-			kept = append(kept, item)
-		}
-	}
-	return kept
-}
-
-func queuedToMessages(queue []QueuedMessage) []agent.Message {
-	if len(queue) == 0 {
-		return nil
-	}
-	msgs := make([]agent.Message, len(queue))
-	for i, item := range queue {
-		msgs[i] = item.Message
-	}
-	return msgs
 }
 
 type persistedState struct {
@@ -217,17 +182,17 @@ func (s *Session) restoreConversation(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if state.Active == 0 && len(state.CompactionWrites) > 0 {
-			placements, err := placeCompactionWrites(ctx, tx, convID, &state)
+		if state.Active == 0 {
+			res, err := placeInbox(ctx, tx, convID, &state, inboxOptions{Boundary: boundaryRestore})
 			if err != nil {
 				return err
 			}
-			for _, placement := range placements {
+			for _, placement := range res.Placements {
 				if placement.messages != nil {
 					entries = append(entries, placement.write.Entry)
 				}
 			}
-		} else if state.Active != 0 {
+		} else {
 			task, err := tx.GetTask(state.Active)
 			if err != nil {
 				return err
@@ -486,8 +451,7 @@ func (s *Session) settleGenerationTx(tx *durable.Tx, task durable.Task) error {
 	}
 	status := generationSubmissionStatus(task, state.Aborted)
 	if status == durable.SubmissionCanceled {
-		state.Steer = pruneAbortedQueue(state.Steer)
-		state.FollowUp = pruneAbortedQueue(state.FollowUp)
+		state.pruneAbortedQueues()
 	}
 	if task.Status == durable.Faulted {
 		code := "task_faulted"
@@ -529,10 +493,11 @@ func (s *Session) settleGenerationTx(tx *durable.Tx, task durable.Task) error {
 	child := convID != durable.RootConversationID
 	var placements []compactionPlacement
 	if child {
-		placements, err = placeCompactionWrites(context.WithoutCancel(s.lifeCtx), tx, convID, &state)
+		res, err := placeInbox(context.WithoutCancel(s.lifeCtx), tx, convID, &state, inboxOptions{Boundary: boundaryChildSettle})
 		if err != nil {
 			return err
 		}
+		placements = res.Placements
 	}
 	if err := putStateConv(tx, convID, state.idle()); err != nil {
 		return err

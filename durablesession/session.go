@@ -90,6 +90,7 @@ type operation struct {
 	cancel            context.CancelFunc
 	done              chan struct{}
 	aborted           bool
+	skipIdleFlush     bool
 	compactionStarted durable.TaskID
 	modelAttemptEnded bool
 }
@@ -478,8 +479,7 @@ func (s *Session) abortParked(id durable.TaskID) {
 			return err
 		}
 		state.Aborted = true
-		state.Steer = pruneAbortedQueue(state.Steer)
-		state.FollowUp = pruneAbortedQueue(state.FollowUp)
+		state.pruneAbortedQueues()
 		if err := s.putStateTx(tx, state); err != nil {
 			return err
 		}
@@ -621,7 +621,6 @@ func (s *Session) run(ctx context.Context, input *agent.Message) (err error) {
 		if qErr != nil || !hasQueued {
 			return qErr
 		}
-		return s.runQueued(op, &end)
 	}
 	if err := s.ensureSessionStartHook(op.ctx); err != nil {
 		return err
@@ -629,8 +628,8 @@ func (s *Session) run(ctx context.Context, input *agent.Message) (err error) {
 	s.mu.Lock()
 	request := s.newRequest()
 	s.mu.Unlock()
-	id, entries, err := s.submit(op.ctx, *input, generationStart{Request: request})
-	if err != nil {
+	id, entries, err := s.submitRoot(op.ctx, input, generationStart{Request: request})
+	if err != nil || id == 0 {
 		s.releasePin()
 		return err
 	}
@@ -642,34 +641,7 @@ func (s *Session) run(ctx context.Context, input *agent.Message) (err error) {
 		s.emit(agent.Event{Type: agent.EventAgentStart})
 	}
 	for _, entry := range entries {
-		s.publishMessage(entry, entry.Message.Role == "user")
-	}
-	return s.drive(op, id)
-}
-
-func (s *Session) runQueued(op *operation, end *agent.Event) error {
-	if err := s.ensureSessionStartHook(op.ctx); err != nil {
-		return err
-	}
-	s.mu.Lock()
-	request := s.newRequest()
-	s.mu.Unlock()
-	id, entries, err := s.submitQueued(op.ctx, generationStart{Request: request})
-	if err != nil {
-		s.releasePin()
-		return err
-	}
-	if id == 0 {
-		s.releasePin()
-		return nil
-	}
-	s.mu.Lock()
-	s.pending = id
-	s.mu.Unlock()
-	end.Type = agent.EventAgentEnd
-	s.emit(agent.Event{Type: agent.EventAgentStart})
-	for _, entry := range entries {
-		s.publishMessage(entry, entry.Message != nil && entry.Message.Role == "user")
+		s.emitMessage(entry, entry.Message != nil && entry.Message.Role == "user", "")
 	}
 	return s.drive(op, id)
 }
@@ -694,24 +666,35 @@ func (s *Session) identityContext(ctx context.Context) context.Context {
 	return agent.WithIdentity(ctx, id)
 }
 
-func (s *Session) submit(ctx context.Context, message agent.Message, start generationStart) (durable.TaskID, []transcript.Entry, error) {
-	var id durable.TaskID
-	var traceID string
-	var sessionID string
-	var placements []compactionPlacement
-	turnKey := rand.Text()
-	entries := incompleteToolResults(s.Messages())
+func (s *Session) hasQueuedInput(ctx context.Context) (bool, error) {
+	state, err := s.readTaskState(ctx)
+	if err != nil {
+		return false, err
+	}
+	return len(state.Steer) > 0 || len(state.FollowUp) > 0, nil
+}
+
+func (s *Session) submitRoot(ctx context.Context, message *agent.Message, start generationStart) (durable.TaskID, []transcript.Entry, error) {
+	var (
+		id        durable.TaskID
+		res       inboxResult
+		entries   []transcript.Entry
+		inputHash string
+		err       error
+	)
+	if message != nil {
+		if inputHash, err = hashTurnMessage(*message); err != nil {
+			return 0, nil, err
+		}
+	}
+	incomplete := incompleteToolResults(s.Messages())
 	s.mu.Lock()
 	lastSelection := transcript.BranchModel(s.entries, s.head())
 	s.mu.Unlock()
-	entry := transcript.MessageEntry(message)
-	if lastSelection != start.Request.Model {
-		entry.Model = start.Request.Model
-	}
-	entries = append(entries, entry)
-	inputHash, err := hashTurnMessage(message)
-	if err != nil {
-		return 0, nil, err
+	opts := inboxOptions{Boundary: boundaryAdmitInput}
+	if message == nil {
+		steering, followUp := s.controls.QueueModes()
+		opts = inboxOptions{Boundary: boundaryAdmitQueued, SteeringMode: steering, FollowUpMode: followUp}
 	}
 	err = s.rt.Transaction(ctx, func(tx *durable.Tx) error {
 		state, err := s.readStateTx(tx)
@@ -721,74 +704,16 @@ func (s *Session) submit(ctx context.Context, message agent.Message, start gener
 		if state.Active != 0 {
 			return sdk.ErrBusy
 		}
-		placements, err = placeCompactionWrites(ctx, tx, s.conversationID(), &state)
-		if err != nil {
+		if res, err = placeInbox(ctx, tx, s.conversationID(), &state, opts); err != nil {
 			return err
 		}
-		sub, err := s.admitSubmission(tx, &state, admission{
-			submission: durable.TurnSubmission{
-				ConversationID: durable.RootConversationID, TurnKey: turnKey, InputHash: inputHash,
-			},
-			start: start, entries: entries, traceID: agent.IdentityFromContext(ctx).TraceID,
-		})
-		id, traceID, sessionID = sub.GenerationID, state.TraceID, state.SessionID
-		return err
-	})
-	if err == nil {
-		s.mu.Lock()
-		s.traceID = traceID
-		if sessionID != "" {
-			s.sessionID = sessionID
-		}
-		s.mu.Unlock()
-		s.publishCompactionPlacements(placements)
-	}
-	return id, entries, err
-}
-
-func (s *Session) hasQueuedInput(ctx context.Context) (bool, error) {
-	state, err := s.readTaskState(ctx)
-	if err != nil {
-		return false, err
-	}
-	return len(state.Steer) > 0 || len(state.FollowUp) > 0, nil
-}
-
-func (s *Session) submitQueued(ctx context.Context, start generationStart) (durable.TaskID, []transcript.Entry, error) {
-	var id durable.TaskID
-	var traceID string
-	var sessionID string
-	var placements []compactionPlacement
-	var entries []transcript.Entry
-	incomplete := incompleteToolResults(s.Messages())
-	s.mu.Lock()
-	lastSelection := transcript.BranchModel(s.entries, s.head())
-	s.mu.Unlock()
-	steering, followUp := s.controls.QueueModes()
-	turnKey := rand.Text()
-	err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
-		state, err := s.readStateTx(tx)
-		if err != nil {
-			return err
-		}
-		if state.Active != 0 {
-			return sdk.ErrBusy
-		}
-		var inputs []agent.Message
-		switch {
-		case len(state.Steer) > 0:
-			inputs = takeQueuedMessages(&state.Steer, steering)
-		case len(state.FollowUp) > 0:
-			inputs = takeQueuedMessages(&state.FollowUp, followUp)
-		default:
+		inputs := res.Selected
+		if message != nil {
+			inputs = []agent.Message{*message}
+		} else if !res.HasWork {
 			return nil
 		}
-		placements, err = placeCompactionWrites(ctx, tx, s.conversationID(), &state)
-		if err != nil {
-			return err
-		}
-		entries = make([]transcript.Entry, 0, len(incomplete)+len(inputs))
-		entries = append(entries, incomplete...)
+		entries = append(make([]transcript.Entry, 0, len(incomplete)+len(inputs)), incomplete...)
 		for i, input := range inputs {
 			entry := transcript.MessageEntry(input)
 			if i == 0 && lastSelection != start.Request.Model {
@@ -797,20 +722,18 @@ func (s *Session) submitQueued(ctx context.Context, start generationStart) (dura
 			entries = append(entries, entry)
 		}
 		sub, err := s.admitSubmission(tx, &state, admission{
-			submission: durable.TurnSubmission{ConversationID: durable.RootConversationID, TurnKey: turnKey},
+			submission: durable.TurnSubmission{ConversationID: durable.RootConversationID, TurnKey: rand.Text(), InputHash: inputHash},
 			start:      start, entries: entries, traceID: agent.IdentityFromContext(ctx).TraceID,
 		})
-		id, traceID, sessionID = sub.GenerationID, state.TraceID, state.SessionID
-		return err
+		if err != nil {
+			return err
+		}
+		id = sub.GenerationID
+		s.cacheAdmittedTx(tx, state, res.Placements, entries)
+		return nil
 	})
 	if err == nil && id != 0 {
-		s.mu.Lock()
-		s.traceID = traceID
-		if sessionID != "" {
-			s.sessionID = sessionID
-		}
-		s.mu.Unlock()
-		s.publishCompactionPlacements(placements)
+		s.emitCompactionPlacements(res.Placements)
 	}
 	return id, entries, err
 }
@@ -898,8 +821,7 @@ func (s *Session) retire(ctx context.Context, task durable.Task) error {
 				return transcript.ErrStoreConflict
 			}
 			if task.Status == durable.Canceled || state.Aborted {
-				state.Steer = pruneAbortedQueue(state.Steer)
-				state.FollowUp = pruneAbortedQueue(state.FollowUp)
+				state.pruneAbortedQueues()
 			}
 			return s.putStateTx(tx, state.idle())
 		}); err != nil {
@@ -943,8 +865,7 @@ func (s *Session) markAborted(ctx context.Context, id durable.TaskID) error {
 			return err
 		}
 		state.Aborted = true
-		state.Steer = pruneAbortedQueue(state.Steer)
-		state.FollowUp = pruneAbortedQueue(state.FollowUp)
+		state.pruneAbortedQueues()
 		if err := s.putStateTx(tx, state); err != nil {
 			return err
 		}
@@ -966,7 +887,7 @@ func (s *Session) endOperation(op *operation, event agent.Event, err error) erro
 	defer s.emitMu.Unlock()
 	s.transcriptMu.Lock()
 	var placements []compactionPlacement
-	if err == nil && op.life.Err() == nil {
+	if err == nil && op.life.Err() == nil && !op.skipIdleFlush {
 		placements, err = s.flushIdleCompactionWrites(op.life)
 		if err == nil {
 			err = s.flushModelSelection(op.life)
@@ -1101,6 +1022,10 @@ func (s *Session) publishTypedMessage(entry transcript.Entry, start bool, toolNa
 		s.messages = append(s.messages, visible)
 	}
 	s.mu.Unlock()
+	s.emitMessage(entry, start, toolName)
+}
+
+func (s *Session) emitMessage(entry transcript.Entry, start bool, toolName string) {
 	event := agent.Event{
 		EntryID: entry.ID, Message: entry.Message, ToolName: toolName,
 		StopReason: entry.StopReason, Usage: entry.Usage,

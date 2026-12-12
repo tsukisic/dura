@@ -223,7 +223,7 @@ func (s *Session) SubmitChildTurnTx(tx *durable.Tx, req ChildTurnRequest) (Child
 		return ChildTurnReceipt{}, err
 	}
 
-	placements, err := placeCompactionWrites(root.lifeCtx, tx, req.ConversationID, &state)
+	res, err := placeInbox(root.lifeCtx, tx, req.ConversationID, &state, inboxOptions{Boundary: boundaryAdmitInput})
 	if err != nil {
 		return ChildTurnReceipt{}, err
 	}
@@ -244,6 +244,7 @@ func (s *Session) SubmitChildTurnTx(tx *durable.Tx, req ChildTurnRequest) (Child
 
 	userEntry := entries[0]
 	convID := req.ConversationID
+	placements := res.Placements
 	tx.AfterCommit(func() {
 		if child := root.loadedConversation(convID); child != nil {
 			child.cacheCompactionPlacements(placements)

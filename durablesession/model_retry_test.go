@@ -93,7 +93,8 @@ func TestRestartLimitSettlesRunFailureAndSubmission(t *testing.T) {
 	session.mu.Lock()
 	request := session.newRequest()
 	session.mu.Unlock()
-	id, _, err := session.submit(ctx, textMessage("user", "previous turn"), generationStart{Request: request})
+	msg := textMessage("user", "previous turn")
+	id, _, err := session.submitRoot(ctx, &msg, generationStart{Request: request})
 	if err != nil {
 		t.Fatal(err)
 	}

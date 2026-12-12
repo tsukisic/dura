@@ -508,9 +508,9 @@ func (s *Session) advance(ctx context.Context, task *durable.TaskContext) error 
 		StopReason: turn.StopReason, Usage: &turn.Usage,
 	})
 
-	var entries []transcript.Entry
 	var handoff *transcript.Entry
-	var placements []compactionPlacement
+	var res inboxResult
+	steering, followUp := s.controls.QueueModes()
 	err = task.Commit(ctx, func(tx *durable.Tx) error {
 		state, err := s.readStateTx(tx)
 		if err != nil {
@@ -527,33 +527,33 @@ func (s *Session) advance(ctx context.Context, task *durable.TaskContext) error 
 			}
 			handoff = &entry
 		}
-		placements, err = placeCompactionWrites(ctx, tx, s.conversationID(), &state)
+		res, err = placeInbox(ctx, tx, s.conversationID(), &state, inboxOptions{
+			Boundary:      boundaryTurnAdvance,
+			SteeringMode:  steering,
+			FollowUpMode:  followUp,
+			ContinueTools: len(turn.Calls) > 0 && !turn.Terminate,
+			MaxTurns:      s.maxTurns,
+		})
 		if err != nil {
 			return err
 		}
-		continueTools := len(turn.Calls) > 0 && !turn.Terminate
-		if len(state.Steer) == 0 && !continueTools && len(state.FollowUp) == 0 {
+		if handoff != nil || len(res.Placements) > 0 || len(res.Entries) > 0 {
+			h, placements, entries := handoff, res.Placements, res.Entries
+			tx.AfterCommit(func() {
+				if h != nil {
+					s.cacheHandoff(*h)
+				}
+				s.cacheCompactionPlacements(placements)
+				s.cacheCommittedMessages(entries, false)
+			})
+		}
+		if !res.HasWork {
 			return s.finishTask(tx, &state, "")
 		}
-		if s.maxTurns > 0 && state.TurnCount >= s.maxTurns {
-			finishedErr := fmt.Sprintf("orchestrate: subagent %s exceeded maxTurns (%d)", s.conversationID(), s.maxTurns)
-			return s.finishTask(tx, &state, finishedErr)
+		if res.MaxTurnsHit {
+			return s.finishTask(tx, &state, fmt.Sprintf("orchestrate: subagent %s exceeded maxTurns (%d)", s.conversationID(), s.maxTurns))
 		}
-		steering, followUp := s.controls.QueueModes()
-		var inputs []agent.Message
-		if len(state.Steer) > 0 {
-			inputs = takeQueuedMessages(&state.Steer, steering)
-		} else if !continueTools {
-			inputs = takeQueuedMessages(&state.FollowUp, followUp)
-		}
-		for _, input := range inputs {
-			entry := transcript.MessageEntry(input)
-			if err := s.appendEntryTx(tx, &state, &entry); err != nil {
-				return err
-			}
-			entries = append(entries, entry)
-		}
-		if len(inputs) == 0 {
+		if len(res.Entries) == 0 {
 			if err := s.putStateTx(tx, state); err != nil {
 				return err
 			}
@@ -562,11 +562,11 @@ func (s *Session) advance(ctx context.Context, task *durable.TaskContext) error 
 	})
 	if err == nil {
 		if handoff != nil {
-			s.publishHandoff(*handoff)
+			s.emit(agent.Event{Type: agent.EventBranchChanged, EntryID: handoff.ID})
 		}
-		s.publishCompactionPlacements(placements)
-		for _, entry := range entries {
-			s.publishMessage(entry, true)
+		s.emitCompactionPlacements(res.Placements)
+		for _, entry := range res.Entries {
+			s.emitMessage(entry, true, "")
 		}
 	}
 	return err
