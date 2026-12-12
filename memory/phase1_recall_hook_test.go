@@ -316,7 +316,12 @@ func TestRecordStage1LessonsPropagatesActiveRevisionRowError(t *testing.T) {
 }
 
 func TestHookDuraEventsAndHostAlias(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	fixture := newHookFixture(t)
+	if err := SaveConfig(os.Getenv(dataDirEnv), Config{JevEndpoint: "http://127.0.0.1:1"}); err != nil {
+		t.Fatal(err)
+	}
+
 	// Seed core memory + topic card + failure anchor.
 	if err := os.WriteFile(filepath.Join(fixture.engine.root, "core", "profile.md"), []byte("用户画像：Dura 测试"), 0600); err != nil {
 		t.Fatal(err)

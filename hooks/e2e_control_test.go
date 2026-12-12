@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -274,6 +276,20 @@ func runMemoryHookScenarios(t *testing.T, binPath, dataEnvKey, memEnvKey, dbFile
 	// BeforePrompt when tool loop returns to phasePrepare.
 	t.Run("2_BeforePrompt_crash_replay_and_no_tool_loop_retrigger", func(t *testing.T) {
 		env := newMemoryE2EEnv(t, binPath, dataEnvKey, memEnvKey, dbFilename)
+		var jevCalls atomic.Int32
+		jev := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			jevCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"model":"jev-test","answers":{"dura-runtime":{"type":"noul","noul":0.95},"dura-journal":{"type":"noul","noul":0.05}}}`))
+		}))
+		t.Cleanup(jev.Close)
+		cfgData, err := json.Marshal(map[string]string{"jevEndpoint": jev.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(env.dataDir, "config.json"), cfgData, 0o600); err != nil {
+			t.Fatal(err)
+		}
 		baseAdapter, err := hooks.NewCommandAdapter(hooks.ControlConfig(env.binPath, env.envMap), hooks.WithCWD(env.workDir))
 		if err != nil {
 			t.Fatal(err)
@@ -359,6 +375,9 @@ func runMemoryHookScenarios(t *testing.T, binPath, dataEnvKey, memEnvKey, dbFile
 
 		mu.Lock()
 		defer mu.Unlock()
+		if calls := jevCalls.Load(); calls != 1 {
+			t.Fatalf("Jev called %d times for one replayed prompt", calls)
+		}
 		if len(beforePromptEvents) != 2 {
 			t.Fatalf("expected 2 BeforePrompt calls (pre-crash + Resume replay, ZERO on tool loop), got %d", len(beforePromptEvents))
 		}
