@@ -988,6 +988,15 @@ func (s *standardManagedSession) PromptMessageWithKey(ctx context.Context, turnK
 	return s.ds.PromptMessageWithKey(ctx, turnKey, msg)
 }
 
+// FollowUpMessage queues user input that a running turn answers in its own
+// generation, so a mid-run ACP prompt never has to abort or restart the turn.
+func (s *standardManagedSession) FollowUpMessage(msg agent.Message) error {
+	if err := s.checkTainted(); err != nil {
+		return err
+	}
+	return s.ds.FollowUpMessage(msg)
+}
+
 func (s *standardManagedSession) RetryFailedTurn(ctx context.Context, baseTurnKey, nextAttemptKey string) error {
 	if err := s.checkTainted(); err != nil {
 		return err

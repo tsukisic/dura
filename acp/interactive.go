@@ -41,17 +41,22 @@ func normalizeRPCID(raw json.RawMessage) string {
 // recordClientHandshake stores the capabilities and negotiated protocol version
 // for this connection. Both the v2 "capabilities" and the v1
 // "clientCapabilities" field are accepted, preferring the non-empty one.
+//
+// The negotiated version is min(max(declared, 1), ProtocolVersionV2): a missing,
+// zero or v1 declaration negotiates v1, and a declaration of 2 or newer
+// negotiates v2. Repeated initialize calls simply overwrite the negotiated
+// state, so a client may renegotiate before opening sessions.
 func (s *Server) recordClientHandshake(p InitializeParams) {
 	raw := p.Capabilities
 	if !hasJSONValue(raw) {
 		raw = p.ClientCapabilities
 	}
 	proto := p.ProtocolVersion
-	if proto <= 0 {
+	if proto < 1 {
 		proto = 1
 	}
-	if proto > ProtocolVersion {
-		proto = ProtocolVersion
+	if proto > ProtocolVersionV2 {
+		proto = ProtocolVersionV2
 	}
 	s.capsMu.Lock()
 	s.clientCaps = ClientCapabilities{ElicitationForm: declaresElicitationForm(raw)}
@@ -91,8 +96,8 @@ func (s *Server) ClientCapabilities() ClientCapabilities {
 	return s.clientCaps
 }
 
-// protocolV2 reports whether the negotiated client protocol wants the v2
-// session update shapes. Dura only speaks v1 today; 2B switches on this.
+// protocolV2 reports whether the negotiated client protocol wants the ACP v2
+// result and session update shapes.
 func (s *Server) protocolV2() bool {
 	s.capsMu.Lock()
 	defer s.capsMu.Unlock()
@@ -195,23 +200,52 @@ func (s *Server) RequestPermission(ctx context.Context, req PermissionRequest) (
 			title, kind, locations, rawInput = streamer.announceToolCallPending(req.ToolCallID, req.ToolName, req.RawInput)
 		}
 	}
-	params := RequestPermissionParams{
-		SessionID: req.SessionID,
-		ToolCall: PermissionToolCall{
-			ToolCallID: req.ToolCallID,
-			Title:      title,
-			Kind:       kind,
-			Status:     "pending",
-			Locations:  locations,
-			RawInput:   rawInput,
-		},
-		Options: permissionOptions(),
+	toolCall := PermissionToolCall{
+		ToolCallID: req.ToolCallID,
+		Title:      title,
+		Kind:       kind,
+		Status:     "pending",
+		Locations:  locations,
+		RawInput:   rawInput,
 	}
+	options := permissionOptions()
+	params := any(RequestPermissionParams{
+		SessionID: req.SessionID,
+		ToolCall:  toolCall,
+		Options:   options,
+	})
+	if s.protocolV2() {
+		params = RequestPermissionParamsV2{
+			SessionID: req.SessionID,
+			Title:     title,
+			Subject:   PermissionSubjectV2{Type: "tool_call", ToolCall: toolCall},
+			Options:   options,
+		}
+	}
+	// ACP v2 reports the waiting-for-user window as a foreground state change so
+	// clients can render the approval prompt instead of a hung turn.
+	restore := s.markForegroundRequiresAction(req.SessionID)
+	defer restore()
 	raw, err := s.CallClient(ctx, "session/request_permission", params)
 	if err != nil {
 		return PermissionCancelled, err
 	}
 	return permissionDecision(raw), nil
+}
+
+// markForegroundRequiresAction switches a session's ACP v2 foreground state to
+// "requires_action" while the agent waits for the client, returning the restore
+// callback. It is a no-op for v1 connections and for sessions without a running
+// foreground turn.
+func (s *Server) markForegroundRequiresAction(sessionID string) func() {
+	if !s.protocolV2() {
+		return func() {}
+	}
+	ms := s.getSession(sessionID)
+	if ms == nil {
+		return func() {}
+	}
+	return ms.beginRequiresAction(s)
 }
 
 // permissionDecision interprets a request_permission result, failing closed on
@@ -253,6 +287,8 @@ func (s *Server) CreateElicitation(ctx context.Context, req ElicitationRequest) 
 	if err := ValidateElicitationSchema(req.RequestedSchema); err != nil {
 		return ElicitationResult{}, err
 	}
+	restore := s.markForegroundRequiresAction(req.SessionID)
+	defer restore()
 	raw, err := s.CallClient(ctx, "elicitation/create", ElicitationCreateParams{
 		SessionID:       req.SessionID,
 		ToolCallID:      req.ToolCallID,

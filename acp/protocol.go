@@ -1,4 +1,5 @@
-// Package acp implements an Agent Client Protocol (ACP v1) server over NDJSON-RPC 2.0 stdio.
+// Package acp implements an Agent Client Protocol server over NDJSON-RPC 2.0
+// stdio, speaking ACP v1 by default and ACP v2 when the client negotiates it.
 package acp
 
 import (
@@ -8,6 +9,11 @@ import (
 
 // ProtocolVersion is the ACP v1 protocol version negotiated with clients.
 const ProtocolVersion = 1
+
+// ProtocolVersionV2 is the ACP v2 protocol version. A client that declares v2
+// (or newer) negotiates v2 and receives the v2 result and update shapes; v1
+// stays the fallback so existing clients keep the shapes they already parse.
+const ProtocolVersionV2 = 2
 
 // Standard JSON-RPC 2.0 and ACP error codes.
 const (
@@ -118,6 +124,44 @@ type InitializeResult struct {
 	AuthMethods       []AuthMethod      `json:"authMethods"`
 }
 
+// SessionPromptCapabilitiesV2 advertises the prompt content kinds an ACP v2
+// agent accepts. ACP v2 uses presence objects instead of booleans, so the
+// supported kinds carry an empty object and the unsupported ones are omitted.
+type SessionPromptCapabilitiesV2 struct {
+	Image           *struct{} `json:"image,omitempty"`
+	EmbeddedContext *struct{} `json:"embeddedContext,omitempty"`
+}
+
+// SessionMCPCapabilitiesV2 advertises the MCP transports an ACP v2 agent hosts.
+type SessionMCPCapabilitiesV2 struct {
+	Stdio *struct{} `json:"stdio,omitempty"`
+	HTTP  *struct{} `json:"http,omitempty"`
+}
+
+// SessionCapabilitiesV2 is the ACP v2 session capability set.
+type SessionCapabilitiesV2 struct {
+	Prompt                SessionPromptCapabilitiesV2 `json:"prompt"`
+	MCP                   SessionMCPCapabilitiesV2    `json:"mcp"`
+	Delete                *struct{}                   `json:"delete,omitempty"`
+	Fork                  *struct{}                   `json:"fork,omitempty"`
+	AdditionalDirectories *struct{}                   `json:"additionalDirectories,omitempty"`
+}
+
+// CapabilitiesV2 is the ACP v2 agent capability set.
+type CapabilitiesV2 struct {
+	Session SessionCapabilitiesV2 `json:"session"`
+}
+
+// InitializeResultV2 is the response payload for "initialize" (ACP v2). ACP v2
+// clients probe for the "info" field, so the agent identity is never nested
+// under "agentInfo" here.
+type InitializeResultV2 struct {
+	ProtocolVersion int             `json:"protocolVersion"`
+	Info            *Implementation `json:"info"`
+	Capabilities    CapabilitiesV2  `json:"capabilities"`
+	AuthMethods     []AuthMethod    `json:"authMethods"`
+}
+
 // HTTPHeader is a name/value pair for HTTP MCP transports.
 type HTTPHeader struct {
 	Name  string `json:"name"`
@@ -188,6 +232,38 @@ type SessionConfigOption struct {
 	Options      []SessionConfigSelectOption `json:"options,omitempty"`
 }
 
+// SessionConfigOptionV2 is an ACP v2 session configuration option. It matches
+// the v1 option except that ACP v2 names the identifier "configId".
+type SessionConfigOptionV2 struct {
+	ConfigID     string                      `json:"configId"`
+	Name         string                      `json:"name"`
+	Description  string                      `json:"description,omitempty"`
+	Category     string                      `json:"category,omitempty"`
+	Type         string                      `json:"type"`
+	CurrentValue string                      `json:"currentValue"`
+	Options      []SessionConfigSelectOption `json:"options,omitempty"`
+}
+
+// toConfigOptionsV2 projects v1 config options into their ACP v2 shape.
+func toConfigOptionsV2(options []SessionConfigOption) []SessionConfigOptionV2 {
+	if len(options) == 0 {
+		return nil
+	}
+	out := make([]SessionConfigOptionV2, 0, len(options))
+	for _, option := range options {
+		out = append(out, SessionConfigOptionV2{
+			ConfigID:     option.ID,
+			Name:         option.Name,
+			Description:  option.Description,
+			Category:     option.Category,
+			Type:         option.Type,
+			CurrentValue: option.CurrentValue,
+			Options:      option.Options,
+		})
+	}
+	return out
+}
+
 // NewSessionParams is the request payload for "session/new".
 type NewSessionParams struct {
 	CWD                   string            `json:"cwd"`
@@ -221,6 +297,23 @@ type ForkSessionResult struct {
 	ConfigOptions []SessionConfigOption `json:"configOptions,omitempty"`
 }
 
+// NewSessionResultV2 is the ACP v2 response payload for "session/new". ACP v2
+// inlines the session's slash commands instead of pushing a separate
+// available_commands_update, and it never reports the deprecated v1 modes and
+// models blocks.
+type NewSessionResultV2 struct {
+	SessionID         string                  `json:"sessionId"`
+	ConfigOptions     []SessionConfigOptionV2 `json:"configOptions,omitempty"`
+	AvailableCommands []AvailableCommand      `json:"availableCommands"`
+}
+
+// ForkSessionResultV2 is the ACP v2 response payload for "session/fork".
+type ForkSessionResultV2 struct {
+	SessionID         string                  `json:"sessionId"`
+	ConfigOptions     []SessionConfigOptionV2 `json:"configOptions,omitempty"`
+	AvailableCommands []AvailableCommand      `json:"availableCommands"`
+}
+
 // LoadSessionParams is the request payload for "session/load".
 type LoadSessionParams struct {
 	SessionID             string            `json:"sessionId"`
@@ -236,12 +329,33 @@ type LoadSessionResult struct {
 	ConfigOptions []SessionConfigOption `json:"configOptions,omitempty"`
 }
 
+// ReplayFrom tells session/resume which point of the history to replay.
+// "start" replays the whole conversation before the resume response.
+type ReplayFrom struct {
+	Type string `json:"type"`
+}
+
 // ResumeSessionParams is the request payload for "session/resume".
 type ResumeSessionParams struct {
 	SessionID             string            `json:"sessionId"`
 	CWD                   string            `json:"cwd"`
 	AdditionalDirectories []string          `json:"additionalDirectories,omitempty"`
 	MCPServers            []MCPServerConfig `json:"mcpServers,omitempty"`
+	// ReplayFrom is the ACP v2 request to replay history during the resume.
+	ReplayFrom *ReplayFrom `json:"replayFrom,omitempty"`
+}
+
+// ResumeSessionResultV2 is the ACP v2 response payload for "session/resume".
+type ResumeSessionResultV2 struct {
+	SessionID         string                  `json:"sessionId"`
+	ConfigOptions     []SessionConfigOptionV2 `json:"configOptions,omitempty"`
+	AvailableCommands []AvailableCommand      `json:"availableCommands"`
+}
+
+// ReplayCompleteNotification closes an ACP v2 history replay: every replayed
+// chunk has been written to the connection before this update.
+type ReplayCompleteNotification struct {
+	SessionUpdate string `json:"sessionUpdate"`
 }
 
 // ResumeSessionResult is the response payload for "session/resume".
@@ -301,6 +415,12 @@ type SetConfigOptionResult struct {
 	ConfigOptions []SessionConfigOption `json:"configOptions"`
 }
 
+// SetConfigOptionResultV2 is the ACP v2 response payload for
+// "session/set_config_option".
+type SetConfigOptionResultV2 struct {
+	ConfigOptions []SessionConfigOptionV2 `json:"configOptions"`
+}
+
 // EmbeddedResource holds an inline text or blob resource inside ContentBlock.
 type EmbeddedResource struct {
 	URI      string `json:"uri"`
@@ -341,6 +461,55 @@ type Usage struct {
 type PromptResult struct {
 	StopReason string `json:"stopReason"`
 	Usage      *Usage `json:"usage,omitempty"`
+}
+
+// PromptResultV2 is the ACP v2 response payload for "session/prompt". ACP v2
+// prompts are non-blocking: the response acknowledges the accepted input and
+// the turn reports its terminal state through state_update.
+type PromptResultV2 struct {
+	MessageID string `json:"messageId"`
+}
+
+// BackgroundItem names one piece of work still running behind an idle
+// foreground. Type is "subagent" for a spawned subagent session.
+type BackgroundItem struct {
+	Type       string `json:"type"`
+	SessionID  string `json:"sessionId,omitempty"`
+	ToolCallID string `json:"toolCallId,omitempty"`
+}
+
+// StateUpdateNotification is the ACP v2 foreground state machine update. State
+// is "running", "requires_action" or "idle"; the terminal fields are only set
+// when the turn reaches idle. Background is always serialized (empty array when
+// nothing runs behind the foreground) so clients can diff it safely.
+type StateUpdateNotification struct {
+	SessionUpdate string           `json:"sessionUpdate"`
+	State         string           `json:"state"`
+	StopReason    string           `json:"stopReason,omitempty"`
+	Usage         *Usage           `json:"usage,omitempty"`
+	Error         *RPCError        `json:"error,omitempty"`
+	Background    []BackgroundItem `json:"background"`
+}
+
+// SubagentState is the lifecycle state of one subagent as reported to the
+// client.
+type SubagentState struct {
+	State      string    `json:"state"`
+	StopReason string    `json:"stopReason,omitempty"`
+	Error      *RPCError `json:"error,omitempty"`
+}
+
+// SubagentCapabilities is the (empty) capability set of a subagent session.
+type SubagentCapabilities struct{}
+
+// SubagentUpdateNotification reports a subagent lifecycle transition.
+type SubagentUpdateNotification struct {
+	SessionUpdate string               `json:"sessionUpdate"`
+	SessionID     string               `json:"sessionId"`
+	Title         string               `json:"title"`
+	CWD           string               `json:"cwd,omitempty"`
+	Capabilities  SubagentCapabilities `json:"capabilities"`
+	State         SubagentState        `json:"state"`
 }
 
 // SessionTasksParams is the request payload for "session/tasks".
@@ -432,6 +601,13 @@ type ToolCallUpdateNotification struct {
 type ConfigOptionUpdateNotification struct {
 	SessionUpdate string                `json:"sessionUpdate"`
 	ConfigOptions []SessionConfigOption `json:"configOptions"`
+}
+
+// ConfigOptionUpdateNotificationV2 pushes updated session configOptions in the
+// ACP v2 shape (configId).
+type ConfigOptionUpdateNotificationV2 struct {
+	SessionUpdate string                  `json:"sessionUpdate"`
+	ConfigOptions []SessionConfigOptionV2 `json:"configOptions"`
 }
 
 // CurrentModeUpdateNotification pushes the active mode ID.
@@ -528,8 +704,9 @@ type PermissionSubjectV2 struct {
 	ToolCall PermissionToolCall `json:"toolCall"`
 }
 
-// RequestPermissionParamsV2 is the reserved ACP v2 payload. 2A only sends the
-// v1 shape; the v2 shape is defined so 2B can switch without a wire break.
+// RequestPermissionParamsV2 is the ACP v2 payload for
+// "session/request_permission": the tool call being approved is wrapped in a
+// typed subject instead of being the payload root.
 type RequestPermissionParamsV2 struct {
 	SessionID   string              `json:"sessionId"`
 	Title       string              `json:"title,omitempty"`

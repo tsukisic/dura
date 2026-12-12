@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -90,6 +92,14 @@ type TaskResumer interface {
 	ResumeTurn(ctx context.Context) error
 }
 
+// FollowUpQueuer is optionally implemented by a SessionHandle that accepts more
+// user input while a foreground turn is still running. The queued message is
+// answered by a separate generation, so a running prompt is never rejected as
+// busy and never has to be restarted.
+type FollowUpQueuer interface {
+	FollowUp(ctx context.Context, msg agent.Message) error
+}
+
 // SlashCommandHandler is optionally implemented by a SessionHandle to advertise
 // and execute ACP slash commands without invoking SessionHandle.Prompt.
 type SlashCommandHandler interface {
@@ -129,13 +139,42 @@ type ForkSessionController interface {
 type managedSession struct {
 	handle SessionHandle
 
-	turnMu     sync.Mutex
-	turnActive bool
-	turnCancel context.CancelFunc
-	turnDone   chan struct{}
+	turnMu           sync.Mutex
+	turnActive       bool
+	turnCancel       context.CancelFunc
+	turnDone         chan struct{}
+	turnFinishLocked func()
+	deferredPrompts  []queuedPromptV2
 	// streamer is the turn currently streaming updates for this session; it is
 	// the only place that knows which tool calls the client already saw.
 	streamer *turnStreamer
+
+	// stateMu serialises the ACP v2 foreground state machine, the live subagent
+	// set, and the state_update / subagent_update frames both produce. Holding it
+	// across the frame writes keeps one ordering guarantee: a subagent is
+	// announced by subagent_update before any state_update.background names it.
+	stateMu             sync.Mutex
+	foreground          string
+	stopReason          string
+	usage               *Usage
+	stateErr            *RPCError
+	requiresActionCount int
+	subagents           map[string]subagentBackground
+	subagentOff         func()
+}
+
+// queuedPromptV2 is a prompt accepted while the turn slot was active outside a
+// durable generation window (e.g. pipelined prompts or slash commands).
+type queuedPromptV2 struct {
+	params    PromptParams
+	msg       agent.Message
+	messageID string
+}
+
+// subagentBackground is one subagent still running behind the foreground.
+type subagentBackground struct {
+	title string
+	cwd   string
 }
 
 func (m *managedSession) setStreamer(ts *turnStreamer) {
@@ -163,7 +202,7 @@ func (m *managedSession) cancelActiveTurn() <-chan struct{} {
 	return m.turnDone
 }
 
-// Server serves ACP v1 requests over an NDJSON-RPC Transport.
+// Server serves ACP v1 and v2 requests over an NDJSON-RPC Transport.
 type Server struct {
 	backend   Backend
 	transport *Transport
@@ -190,7 +229,7 @@ type Server struct {
 	clientProto int
 }
 
-// NewServer constructs an ACP v1 server writing frames to out and diagnostics to stderr.
+// NewServer constructs an ACP server writing frames to out and diagnostics to stderr.
 func NewServer(backend Backend, in io.Reader, out io.Writer, stderr io.Writer) *Server {
 	if stderr == nil {
 		stderr = io.Discard
@@ -271,6 +310,7 @@ func (s *Server) shutdownAll() {
 		if setter, ok := ms.handle.(ClientBridgeSetter); ok {
 			setter.BindClientBridge(nil)
 		}
+		ms.releaseSubagentWatch()
 		if done := ms.cancelActiveTurn(); done != nil {
 			<-done
 		}
@@ -325,6 +365,13 @@ func (s *Server) handleFrame(ctx context.Context, line []byte) {
 		return
 	}
 
+	// ACP v2 prompts are accepted synchronously: the acknowledgement is written
+	// before anything else so a state_update(idle) can never race ahead of it.
+	if req.Method == "session/prompt" && s.protocolV2() {
+		s.acceptPromptV2(ctx, req)
+		return
+	}
+
 	// Run session/prompt asynchronously so session/cancel and other RPCs stay responsive.
 	if req.Method == "session/prompt" || req.Method == "session/resume_turn" {
 		s.wg.Add(1)
@@ -358,6 +405,11 @@ func (s *Server) handleFrame(ctx context.Context, line []byte) {
 }
 
 func (s *Server) maybeAdvertiseCommands(method string, params json.RawMessage, result any) {
+	if s.protocolV2() {
+		// ACP v2 inlines availableCommands in the session result, so a pushed
+		// available_commands_update would advertise the same list twice.
+		return
+	}
 	var sessionID string
 	switch method {
 	case "session/new":
@@ -428,6 +480,10 @@ func (s *Server) dispatchRequest(ctx context.Context, method string, params json
 	case "session/fork":
 		return s.handleForkSession(ctx, params)
 	case "session/load":
+		if s.protocolV2() {
+			// ACP v2 replaced load with resume (optionally replaying history).
+			return nil, &RPCError{Code: ErrCodeMethodNotFound, Message: "session/load is not available in ACP v2; use session/resume"}
+		}
 		return s.handleLoadSession(ctx, params)
 	case "session/resume":
 		return s.handleResumeSession(ctx, params)
@@ -442,6 +498,10 @@ func (s *Server) dispatchRequest(ctx context.Context, method string, params json
 	case "session/set_model":
 		return s.handleSetModel(ctx, params)
 	case "session/set_mode":
+		if s.protocolV2() {
+			// ACP v2 folded modes into session config options.
+			return nil, &RPCError{Code: ErrCodeMethodNotFound, Message: "session/set_mode is not available in ACP v2; use session/set_config_option"}
+		}
 		return s.handleSetMode(ctx, params)
 	case "session/set_config_option":
 		return s.handleSetConfigOption(ctx, params)
@@ -454,11 +514,11 @@ func (s *Server) dispatchRequest(ctx context.Context, method string, params json
 	}
 }
 
-func (s *Server) handleInitialize(params json.RawMessage) (InitializeResult, *RPCError) {
+func (s *Server) handleInitialize(params json.RawMessage) (any, *RPCError) {
 	var p InitializeParams
 	if len(params) > 0 {
 		if err := json.Unmarshal(params, &p); err != nil {
-			return InitializeResult{}, &RPCError{Code: ErrCodeInvalidParams, Message: "invalid initialize params: " + err.Error()}
+			return nil, &RPCError{Code: ErrCodeInvalidParams, Message: "invalid initialize params: " + err.Error()}
 		}
 	}
 	s.recordClientHandshake(p)
@@ -475,6 +535,26 @@ func (s *Server) handleInitialize(params json.RawMessage) (InitializeResult, *RP
 	var forkCapability *struct{}
 	if _, ok := s.backend.(ForkSessionController); ok {
 		forkCapability = &struct{}{}
+	}
+	if s.protocolV2() {
+		return InitializeResultV2{
+			ProtocolVersion: ProtocolVersionV2,
+			Info:            &info,
+			Capabilities: CapabilitiesV2{Session: SessionCapabilitiesV2{
+				Prompt: SessionPromptCapabilitiesV2{
+					Image:           &struct{}{},
+					EmbeddedContext: &struct{}{},
+				},
+				MCP: SessionMCPCapabilitiesV2{
+					Stdio: &struct{}{},
+					HTTP:  &struct{}{},
+				},
+				Delete:                &struct{}{},
+				Fork:                  forkCapability,
+				AdditionalDirectories: &struct{}{},
+			}},
+			AuthMethods: []AuthMethod{},
+		}, nil
 	}
 	return InitializeResult{
 		ProtocolVersion: ProtocolVersion,
@@ -503,13 +583,13 @@ func (s *Server) handleInitialize(params json.RawMessage) (InitializeResult, *RP
 	}, nil
 }
 
-func (s *Server) handleNewSession(ctx context.Context, params json.RawMessage) (NewSessionResult, *RPCError) {
+func (s *Server) handleNewSession(ctx context.Context, params json.RawMessage) (any, *RPCError) {
 	var p NewSessionParams
 	if err := json.Unmarshal(params, &p); err != nil {
-		return NewSessionResult{}, &RPCError{Code: ErrCodeInvalidParams, Message: "invalid session/new params: " + err.Error()}
+		return nil, &RPCError{Code: ErrCodeInvalidParams, Message: "invalid session/new params: " + err.Error()}
 	}
 	if strings.TrimSpace(p.CWD) == "" {
-		return NewSessionResult{}, &RPCError{Code: ErrCodeInvalidParams, Message: "cwd is required"}
+		return nil, &RPCError{Code: ErrCodeInvalidParams, Message: "cwd is required"}
 	}
 	handle, err := s.backend.CreateSession(ctx, CreateSessionRequest{
 		CWD:                   p.CWD,
@@ -518,10 +598,17 @@ func (s *Server) handleNewSession(ctx context.Context, params json.RawMessage) (
 		ClientCapabilities:    s.ClientCapabilities(),
 	})
 	if err != nil {
-		return NewSessionResult{}, &RPCError{Code: ErrCodeInternalError, Message: err.Error()}
+		return nil, &RPCError{Code: ErrCodeInternalError, Message: err.Error()}
 	}
 	s.putSession(handle)
 	snap := handle.Snapshot()
+	if s.protocolV2() {
+		return NewSessionResultV2{
+			SessionID:         handle.ID(),
+			ConfigOptions:     toConfigOptionsV2(snap.ConfigOptions),
+			AvailableCommands: availableCommands(handle),
+		}, nil
+	}
 	return NewSessionResult{
 		SessionID:     handle.ID(),
 		Modes:         snap.Modes,
@@ -530,17 +617,17 @@ func (s *Server) handleNewSession(ctx context.Context, params json.RawMessage) (
 	}, nil
 }
 
-func (s *Server) handleForkSession(ctx context.Context, params json.RawMessage) (ForkSessionResult, *RPCError) {
+func (s *Server) handleForkSession(ctx context.Context, params json.RawMessage) (any, *RPCError) {
 	var p ForkSessionParams
 	if err := json.Unmarshal(params, &p); err != nil {
-		return ForkSessionResult{}, &RPCError{Code: ErrCodeInvalidParams, Message: "invalid session/fork params: " + err.Error()}
+		return nil, &RPCError{Code: ErrCodeInvalidParams, Message: "invalid session/fork params: " + err.Error()}
 	}
 	if strings.TrimSpace(p.SessionID) == "" {
-		return ForkSessionResult{}, &RPCError{Code: ErrCodeInvalidParams, Message: "sessionId is required"}
+		return nil, &RPCError{Code: ErrCodeInvalidParams, Message: "sessionId is required"}
 	}
 	controller, ok := s.backend.(ForkSessionController)
 	if !ok {
-		return ForkSessionResult{}, &RPCError{Code: ErrCodeMethodNotFound, Message: "session/fork is not supported by this agent"}
+		return nil, &RPCError{Code: ErrCodeMethodNotFound, Message: "session/fork is not supported by this agent"}
 	}
 	handle, err := controller.ForkSession(ctx, ForkSessionRequest{
 		SessionID:             p.SessionID,
@@ -551,12 +638,19 @@ func (s *Server) handleForkSession(ctx context.Context, params json.RawMessage) 
 	})
 	if err != nil {
 		if errors.Is(err, ErrSessionNotFound) {
-			return ForkSessionResult{}, &RPCError{Code: ErrCodeResourceNotFound, Message: err.Error()}
+			return nil, &RPCError{Code: ErrCodeResourceNotFound, Message: err.Error()}
 		}
-		return ForkSessionResult{}, &RPCError{Code: ErrCodeInternalError, Message: err.Error()}
+		return nil, &RPCError{Code: ErrCodeInternalError, Message: err.Error()}
 	}
 	s.putSession(handle)
 	snap := handle.Snapshot()
+	if s.protocolV2() {
+		return ForkSessionResultV2{
+			SessionID:         handle.ID(),
+			ConfigOptions:     toConfigOptionsV2(snap.ConfigOptions),
+			AvailableCommands: availableCommands(handle),
+		}, nil
+	}
 	return ForkSessionResult{
 		SessionID:     handle.ID(),
 		Modes:         snap.Modes,
@@ -589,10 +683,10 @@ func (s *Server) handleLoadSession(ctx context.Context, params json.RawMessage) 
 	}, nil
 }
 
-func (s *Server) handleResumeSession(ctx context.Context, params json.RawMessage) (ResumeSessionResult, *RPCError) {
+func (s *Server) handleResumeSession(ctx context.Context, params json.RawMessage) (any, *RPCError) {
 	var p ResumeSessionParams
 	if err := json.Unmarshal(params, &p); err != nil {
-		return ResumeSessionResult{}, &RPCError{Code: ErrCodeInvalidParams, Message: "invalid session/resume params: " + err.Error()}
+		return nil, &RPCError{Code: ErrCodeInvalidParams, Message: "invalid session/resume params: " + err.Error()}
 	}
 	handle, rpcErr := s.openOrReuseSession(ctx, OpenSessionRequest{
 		SessionID:             p.SessionID,
@@ -602,14 +696,39 @@ func (s *Server) handleResumeSession(ctx context.Context, params json.RawMessage
 		ClientCapabilities:    s.ClientCapabilities(),
 	})
 	if rpcErr != nil {
-		return ResumeSessionResult{}, rpcErr
+		return nil, rpcErr
 	}
 	snap := handle.Snapshot()
+	if s.protocolV2() {
+		if p.ReplayFrom != nil && strings.EqualFold(strings.TrimSpace(p.ReplayFrom.Type), "start") {
+			s.replayHistory(handle.ID(), handle.Messages())
+			_ = s.sendUpdate(handle.ID(), ReplayCompleteNotification{SessionUpdate: "replay_complete"}, nil)
+		}
+		return ResumeSessionResultV2{
+			SessionID:         handle.ID(),
+			ConfigOptions:     toConfigOptionsV2(snap.ConfigOptions),
+			AvailableCommands: availableCommands(handle),
+		}, nil
+	}
 	return ResumeSessionResult{
 		Modes:         snap.Modes,
 		Models:        snap.Models,
 		ConfigOptions: snap.ConfigOptions,
 	}, nil
+}
+
+// availableCommands inlines the session's slash commands in an ACP v2 session
+// result. A session that cannot handle slash commands advertises none.
+func availableCommands(handle SessionHandle) []AvailableCommand {
+	handler, ok := handle.(SlashCommandHandler)
+	if !ok {
+		return []AvailableCommand{}
+	}
+	cmds := handler.AvailableCommands()
+	if cmds == nil {
+		return []AvailableCommand{}
+	}
+	return cmds
 }
 
 func (s *Server) openOrReuseSession(ctx context.Context, req OpenSessionRequest) (SessionHandle, *RPCError) {
@@ -776,10 +895,14 @@ func (s *Server) handleSetModel(ctx context.Context, params json.RawMessage) (ma
 		return nil, &RPCError{Code: ErrCodeInvalidParams, Message: err.Error()}
 	}
 	if len(snap.ConfigOptions) > 0 {
-		_ = s.sendUpdate(p.SessionID, ConfigOptionUpdateNotification{
-			SessionUpdate: "config_option_update",
-			ConfigOptions: snap.ConfigOptions,
-		}, nil)
+		if s.protocolV2() {
+			s.sendConfigOptionsV2(p.SessionID, snap.ConfigOptions)
+		} else {
+			_ = s.sendUpdate(p.SessionID, ConfigOptionUpdateNotification{
+				SessionUpdate: "config_option_update",
+				ConfigOptions: snap.ConfigOptions,
+			}, nil)
+		}
 	}
 	return map[string]any{}, nil
 }
@@ -802,30 +925,33 @@ func (s *Server) handleSetMode(ctx context.Context, params json.RawMessage) (map
 		CurrentModeID: p.ModeID,
 	}, nil)
 	if len(snap.ConfigOptions) > 0 {
-		_ = s.sendUpdate(p.SessionID, ConfigOptionUpdateNotification{
-			SessionUpdate: "config_option_update",
-			ConfigOptions: snap.ConfigOptions,
-		}, nil)
+		if s.protocolV2() {
+			s.sendConfigOptionsV2(p.SessionID, snap.ConfigOptions)
+		} else {
+			_ = s.sendUpdate(p.SessionID, ConfigOptionUpdateNotification{
+				SessionUpdate: "config_option_update",
+				ConfigOptions: snap.ConfigOptions,
+			}, nil)
+		}
 	}
 	return map[string]any{}, nil
 }
 
-func (s *Server) handleSetConfigOption(ctx context.Context, params json.RawMessage) (SetConfigOptionResult, *RPCError) {
+func (s *Server) handleSetConfigOption(ctx context.Context, params json.RawMessage) (any, *RPCError) {
 	var p SetConfigOptionParams
 	if err := json.Unmarshal(params, &p); err != nil || p.SessionID == "" || p.ConfigID == "" {
-		return SetConfigOptionResult{}, &RPCError{Code: ErrCodeInvalidParams, Message: "sessionId and configId are required"}
+		return nil, &RPCError{Code: ErrCodeInvalidParams, Message: "sessionId and configId are required"}
 	}
 	ms := s.getSession(p.SessionID)
 	if ms == nil {
-		return SetConfigOptionResult{}, &RPCError{Code: ErrCodeResourceNotFound, Message: "session not found"}
+		return nil, &RPCError{Code: ErrCodeResourceNotFound, Message: "session not found"}
 	}
-	var strVal string
-	if err := json.Unmarshal(p.Value, &strVal); err != nil {
-		return SetConfigOptionResult{}, &RPCError{Code: ErrCodeInvalidParams, Message: "string config option value required"}
+	strVal, err := decodeConfigOptionValue(p.Type, p.Value)
+	if err != nil {
+		return nil, &RPCError{Code: ErrCodeInvalidParams, Message: err.Error()}
 	}
 	var (
 		snap SessionSnapshot
-		err  error
 	)
 	switch p.ConfigID {
 	case "model":
@@ -835,24 +961,63 @@ func (s *Server) handleSetConfigOption(ctx context.Context, params json.RawMessa
 	case "mode":
 		snap, err = ms.handle.SetMode(ctx, strVal)
 		if err == nil {
-			_ = s.sendUpdate(p.SessionID, CurrentModeUpdateNotification{
-				SessionUpdate: "current_mode_update",
-				CurrentModeID: strVal,
-			}, nil)
+			if s.protocolV2() {
+				// ACP v2 dropped modes; the refreshed config options carry the
+				// active mode instead.
+				s.sendConfigOptionsV2(p.SessionID, snap.ConfigOptions)
+			} else {
+				_ = s.sendUpdate(p.SessionID, CurrentModeUpdateNotification{
+					SessionUpdate: "current_mode_update",
+					CurrentModeID: strVal,
+				}, nil)
+			}
 		}
 	case "approval":
 		setter, ok := ms.handle.(ApprovalModeSetter)
 		if !ok {
-			return SetConfigOptionResult{}, &RPCError{Code: ErrCodeInvalidParams, Message: "session does not support an approval mode"}
+			return nil, &RPCError{Code: ErrCodeInvalidParams, Message: "session does not support an approval mode"}
 		}
 		snap, err = setter.SetApprovalMode(ctx, strVal)
 	default:
-		return SetConfigOptionResult{}, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("unknown config option %q", p.ConfigID)}
+		return nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("unknown config option %q", p.ConfigID)}
 	}
 	if err != nil {
-		return SetConfigOptionResult{}, &RPCError{Code: ErrCodeInvalidParams, Message: err.Error()}
+		return nil, &RPCError{Code: ErrCodeInvalidParams, Message: err.Error()}
+	}
+	if s.protocolV2() {
+		return SetConfigOptionResultV2{ConfigOptions: toConfigOptionsV2(snap.ConfigOptions)}, nil
 	}
 	return SetConfigOptionResult{ConfigOptions: snap.ConfigOptions}, nil
+}
+
+// decodeConfigOptionValue accepts the string values ACP v1 clients send plus the
+// boolean literal an ACP v2 client may send for a "boolean" option.
+func decodeConfigOptionValue(optionType string, value json.RawMessage) (string, error) {
+	switch strings.TrimSpace(optionType) {
+	case "", "id", "select", "boolean":
+	default:
+		return "", fmt.Errorf("unsupported config option type %q", optionType)
+	}
+	var str string
+	if err := json.Unmarshal(value, &str); err == nil {
+		return str, nil
+	}
+	var flag bool
+	if err := json.Unmarshal(value, &flag); err == nil {
+		return strconv.FormatBool(flag), nil
+	}
+	return "", errors.New("string config option value required")
+}
+
+// sendConfigOptionsV2 pushes refreshed config options in the ACP v2 shape.
+func (s *Server) sendConfigOptionsV2(sessionID string, options []SessionConfigOption) {
+	if len(options) == 0 {
+		return
+	}
+	_ = s.sendUpdate(sessionID, ConfigOptionUpdateNotificationV2{
+		SessionUpdate: "config_option_update",
+		ConfigOptions: toConfigOptionsV2(options),
+	}, nil)
 }
 
 func (s *Server) handlePrompt(ctx context.Context, params json.RawMessage) (PromptResult, *RPCError) {
@@ -1004,50 +1169,524 @@ func (s *Server) handleResumeTurn(ctx context.Context, params json.RawMessage) (
 	}
 	defer finishTurn()
 
+	v2 := s.protocolV2()
+	if v2 {
+		ms.setForeground(s, "running", "", nil, nil)
+	}
+
 	snapshot := ms.handle.Snapshot()
 	streamer := newTurnStreamer(s, p.SessionID, snapshot.ContextWindow, ms.handle.CWD(), snapshot.SessionCostUSD)
 	ms.setStreamer(streamer)
-	defer ms.setStreamer(nil)
 	unsubscribe := ms.handle.Subscribe(streamer.onEvent)
 	resumeErr := resumer.ResumeTurn(turnCtx)
 	unsubscribe()
+	ms.setStreamer(nil)
 
+	var (
+		res    PromptResult
+		resErr *RPCError
+	)
 	switch {
 	case turnCtx.Err() != nil || errors.Is(resumeErr, context.Canceled) || streamer.wasAborted():
-		return PromptResult{StopReason: "cancelled", Usage: streamer.usage()}, nil
+		res = PromptResult{StopReason: "cancelled", Usage: streamer.usage()}
 	case errors.Is(resumeErr, sdk.ErrSessionParked):
-		return PromptResult{StopReason: "parked", Usage: streamer.usage()}, nil
+		res = PromptResult{StopReason: "parked", Usage: streamer.usage()}
 	case resumeErr != nil:
-		return PromptResult{}, &RPCError{Code: ErrCodeInternalError, Message: resumeErr.Error()}
+		resErr = &RPCError{Code: ErrCodeInternalError, Message: resumeErr.Error()}
 	default:
-		return PromptResult{StopReason: streamer.stopReason(), Usage: streamer.usage()}, nil
+		res = PromptResult{StopReason: streamer.stopReason(), Usage: streamer.usage()}
+	}
+	if v2 {
+		if resErr != nil {
+			ms.setForeground(s, "idle", "error", streamer.usage(), resErr)
+		} else {
+			ms.setForeground(s, "idle", res.StopReason, res.Usage, nil)
+		}
+	}
+	return res, resErr
+}
+
+// acceptPromptV2 acknowledges an ACP v2 session/prompt and drives the turn in
+// the background. The acknowledgement is written before any session update, so
+// the client always learns the message id of a turn before it can observe the
+// turn finish.
+func (s *Server) acceptPromptV2(ctx context.Context, req inboundFrame) {
+	var p PromptParams
+	if err := json.Unmarshal(req.Params, &p); err != nil {
+		_ = s.transport.SendError(req.ID, ErrCodeInvalidParams, "invalid session/prompt params: "+err.Error(), nil)
+		return
+	}
+	ms := s.getSession(p.SessionID)
+	if ms == nil {
+		_ = s.transport.SendError(req.ID, ErrCodeResourceNotFound, "session not found", nil)
+		return
+	}
+	msg, err := contentBlocksToAgentMessage(p.Prompt)
+	if err != nil {
+		_ = s.transport.SendError(req.ID, ErrCodeInvalidParams, err.Error(), nil)
+		return
+	}
+	messageID := newShortID()
+
+	turnCtx, finishTurn, rpcErr := ms.beginTurn(ctx)
+	if rpcErr != nil {
+		// A foreground turn already owns the session: queue this input as a
+		// follow-up generation instead of rejecting the prompt as busy.
+		s.queueFollowUpV2(ctx, req, ms, p, msg, messageID)
+		return
+	}
+	_ = s.transport.SendResponse(req.ID, PromptResultV2{MessageID: messageID})
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.runPromptV2(turnCtx, ms, p, msg, messageID, finishTurn)
+	}()
+}
+
+// queueFollowUpV2 hands a mid-run prompt to the session's follow-up queue. The
+// queued input is answered by a separate generation, so it never rewinds the
+// running one.
+func (s *Server) queueFollowUpV2(ctx context.Context, req inboundFrame, ms *managedSession, p PromptParams, msg agent.Message, messageID string) {
+	queuer, ok := ms.handle.(FollowUpQueuer)
+	if !ok {
+		_ = s.transport.SendError(req.ID, ErrCodeInternalError, "session already has an active prompt and does not accept follow-up input", nil)
+		return
+	}
+	if err := queuer.FollowUp(ctx, msg); err != nil {
+		if errors.Is(err, sdk.ErrIdle) {
+			// The foreground turn either has not entered its durable generation
+			// yet (pipelined prompts, slash command) or just exited it. Defer on
+			// the turn slot or take ownership of a fresh turn atomically.
+			queued, turnCtx, finishTurn := ms.deferOrBeginTurn(ctx, queuedPromptV2{
+				params:    p,
+				msg:       msg,
+				messageID: messageID,
+			})
+			_ = s.transport.SendResponse(req.ID, PromptResultV2{MessageID: messageID})
+			if queued {
+				s.echoUserPromptV2(p.SessionID, messageID, p.Prompt)
+				return
+			}
+			s.wg.Add(1)
+			go func() {
+				defer s.wg.Done()
+				s.runPromptV2(turnCtx, ms, p, msg, messageID, finishTurn)
+			}()
+			return
+		}
+		_ = s.transport.SendError(req.ID, ErrCodeInternalError, err.Error(), nil)
+		return
+	}
+	_ = s.transport.SendResponse(req.ID, PromptResultV2{MessageID: messageID})
+	s.echoUserPromptV2(p.SessionID, messageID, p.Prompt)
+}
+
+// runPromptV2 executes one accepted ACP v2 turn and closes its foreground state.
+func (s *Server) runPromptV2(turnCtx context.Context, ms *managedSession, p PromptParams, msg agent.Message, messageID string, finishTurn func()) {
+	defer finishTurn()
+
+	echoCurrent := true
+	for {
+		if echoCurrent {
+			s.echoUserPromptV2(p.SessionID, messageID, p.Prompt)
+		}
+		ms.setForeground(s, "running", "", nil, nil)
+
+		snapshot := ms.handle.Snapshot()
+		streamer := newTurnStreamer(s, p.SessionID, snapshot.ContextWindow, ms.handle.CWD(), snapshot.SessionCostUSD)
+		ms.setStreamer(streamer)
+		unsubscribe := ms.handle.Subscribe(streamer.onEvent)
+
+		outcome := s.drivePromptV2(turnCtx, ms, p, msg, streamer)
+		for outcome.err == nil && outcome.stopReason != "cancelled" && outcome.stopReason != "parked" && turnCtx.Err() == nil {
+			next, ok := ms.popDeferredPrompt()
+			if !ok {
+				break
+			}
+			outcome = s.drivePromptV2(turnCtx, ms, next.params, next.msg, streamer)
+		}
+
+		// Detach the turn streamer before reporting idle so no trailing chunk
+		// or usage update can race after the terminal state_update.
+		unsubscribe()
+		ms.setStreamer(nil)
+		ms.setForeground(s, "idle", outcome.stopReason, outcome.usage, outcome.err)
+
+		if turnCtx.Err() != nil {
+			return
+		}
+		next, ok := ms.popDeferredOrFinish()
+		if !ok {
+			return
+		}
+		p, msg, messageID, echoCurrent = next.params, next.msg, next.messageID, false
+	}
+}
+
+// promptOutcome is the terminal state an ACP v2 turn reports in its closing
+// state_update.
+type promptOutcome struct {
+	stopReason string
+	usage      *Usage
+	err        *RPCError
+}
+
+// drivePromptV2 runs the turn (slash command or model prompt) and maps its
+// outcome onto the ACP v2 terminal state.
+func (s *Server) drivePromptV2(turnCtx context.Context, ms *managedSession, p PromptParams, msg agent.Message, streamer *turnStreamer) promptOutcome {
+	if slashHandler, ok := ms.handle.(SlashCommandHandler); ok && len(p.Prompt) == 1 && p.Prompt[0].Type == "text" {
+		if trimmed := strings.TrimSpace(p.Prompt[0].Text); strings.HasPrefix(trimmed, "/") {
+			res, handled, cmdErr := slashHandler.ExecuteSlashCommand(turnCtx, trimmed)
+			if handled {
+				switch {
+				case turnCtx.Err() != nil || errors.Is(cmdErr, context.Canceled):
+					return promptOutcome{stopReason: "cancelled", usage: streamer.usage()}
+				case cmdErr != nil:
+					return promptOutcome{stopReason: "error", usage: streamer.usage(), err: &RPCError{Code: ErrCodeInternalError, Message: cmdErr.Error()}}
+				}
+				if res.Text != "" {
+					_ = s.sendUpdate(p.SessionID, MessageChunkUpdate{
+						SessionUpdate: "agent_message_chunk",
+						MessageID:     newShortID(),
+						Content:       ContentBlock{Type: "text", Text: res.Text},
+					}, nil)
+				}
+				if res.Snapshot != nil {
+					s.sendConfigOptionsV2(p.SessionID, res.Snapshot.ConfigOptions)
+				}
+				return promptOutcome{stopReason: "end_turn", usage: streamer.usage()}
+			}
+		}
+	}
+
+	promptErr := ms.handle.Prompt(turnCtx, msg)
+	switch {
+	case turnCtx.Err() != nil || errors.Is(promptErr, context.Canceled) || streamer.wasAborted():
+		return promptOutcome{stopReason: "cancelled", usage: streamer.usage()}
+	case errors.Is(promptErr, sdk.ErrSessionParked):
+		return promptOutcome{stopReason: "parked", usage: streamer.usage()}
+	case promptErr != nil:
+		return promptOutcome{stopReason: "error", usage: streamer.usage(), err: &RPCError{Code: ErrCodeInternalError, Message: promptErr.Error()}}
+	default:
+		return promptOutcome{stopReason: streamer.stopReason(), usage: streamer.usage()}
+	}
+}
+
+// echoUserPromptV2 replays the accepted input back to the client, tagged with
+// the message id the acknowledgement returned.
+func (s *Server) echoUserPromptV2(sessionID, messageID string, blocks []ContentBlock) {
+	for _, block := range blocks {
+		echo, ok := echoableContentBlock(block)
+		if !ok {
+			continue
+		}
+		_ = s.sendUpdate(sessionID, MessageChunkUpdate{
+			SessionUpdate: "user_message_chunk",
+			MessageID:     messageID,
+			Content:       echo,
+		}, nil)
+	}
+}
+
+// echoableContentBlock reports whether an incoming prompt block can be echoed
+// back verbatim as a user message chunk.
+func echoableContentBlock(block ContentBlock) (ContentBlock, bool) {
+	switch block.Type {
+	case "text":
+		if strings.TrimSpace(block.Text) == "" {
+			return ContentBlock{}, false
+		}
+		return ContentBlock{Type: "text", Text: block.Text}, true
+	case "image":
+		if block.Data == "" || block.MIMEType == "" {
+			return ContentBlock{}, false
+		}
+		return ContentBlock{Type: "image", Data: block.Data, MIMEType: block.MIMEType}, true
+	case "resource":
+		if block.Resource == nil {
+			return ContentBlock{}, false
+		}
+		return block, true
+	case "resource_link":
+		if block.URI == "" {
+			return ContentBlock{}, false
+		}
+		return block, true
+	default:
+		return ContentBlock{}, false
 	}
 }
 
 func (ms *managedSession) beginTurn(ctx context.Context) (context.Context, func(), *RPCError) {
-	turnCtx, cancelTurn := context.WithCancel(ctx)
-	turnDone := make(chan struct{})
 	ms.turnMu.Lock()
 	if ms.turnActive {
 		ms.turnMu.Unlock()
-		cancelTurn()
 		return nil, nil, &RPCError{Code: ErrCodeInternalError, Message: "session already has an active prompt"}
 	}
+	turnCtx, finish := ms.beginTurnLocked(ctx)
+	ms.turnMu.Unlock()
+	return turnCtx, finish, nil
+}
+
+func (ms *managedSession) beginTurnLocked(ctx context.Context) (context.Context, func()) {
+	turnCtx, cancelTurn := context.WithCancel(ctx)
+	turnDone := make(chan struct{})
 	ms.turnActive = true
 	ms.turnCancel = cancelTurn
 	ms.turnDone = turnDone
-	ms.turnMu.Unlock()
-
+	var finishOnce sync.Once
 	finish := func() {
-		cancelTurn()
-		ms.turnMu.Lock()
-		ms.turnActive = false
-		ms.turnCancel = nil
-		ms.turnDone = nil
-		ms.turnMu.Unlock()
-		close(turnDone)
+		finishOnce.Do(func() {
+			ms.turnMu.Lock()
+			ms.clearTurnLocked(cancelTurn, turnDone)
+			ms.turnMu.Unlock()
+		})
 	}
-	return turnCtx, finish, nil
+	ms.turnFinishLocked = func() {
+		finishOnce.Do(func() {
+			ms.clearTurnLocked(cancelTurn, turnDone)
+		})
+	}
+	return turnCtx, finish
+}
+
+func (ms *managedSession) clearTurnLocked(cancelTurn context.CancelFunc, turnDone chan struct{}) {
+	cancelTurn()
+	ms.turnActive = false
+	ms.turnCancel = nil
+	ms.turnDone = nil
+	ms.turnFinishLocked = nil
+	ms.deferredPrompts = nil
+	close(turnDone)
+}
+
+func (ms *managedSession) deferOrBeginTurn(ctx context.Context, next queuedPromptV2) (queued bool, turnCtx context.Context, finish func()) {
+	ms.turnMu.Lock()
+	defer ms.turnMu.Unlock()
+	if ms.turnActive {
+		ms.deferredPrompts = append(ms.deferredPrompts, next)
+		return true, nil, nil
+	}
+	turnCtx, finish = ms.beginTurnLocked(ctx)
+	return false, turnCtx, finish
+}
+
+func (ms *managedSession) popDeferredPrompt() (queuedPromptV2, bool) {
+	ms.turnMu.Lock()
+	defer ms.turnMu.Unlock()
+	if len(ms.deferredPrompts) == 0 {
+		return queuedPromptV2{}, false
+	}
+	next := ms.deferredPrompts[0]
+	ms.deferredPrompts = ms.deferredPrompts[1:]
+	return next, true
+}
+
+func (ms *managedSession) popDeferredOrFinish() (queuedPromptV2, bool) {
+	ms.turnMu.Lock()
+	defer ms.turnMu.Unlock()
+	if len(ms.deferredPrompts) > 0 {
+		next := ms.deferredPrompts[0]
+		ms.deferredPrompts = ms.deferredPrompts[1:]
+		return next, true
+	}
+	if ms.turnFinishLocked != nil {
+		ms.turnFinishLocked()
+	}
+	return queuedPromptV2{}, false
+}
+
+// activeTurn reports whether a foreground turn currently owns the session.
+func (ms *managedSession) activeTurn() bool {
+	ms.turnMu.Lock()
+	defer ms.turnMu.Unlock()
+	return ms.turnActive
+}
+
+// setForeground records the ACP v2 foreground state and pushes a state_update.
+func (ms *managedSession) setForeground(s *Server, state, stopReason string, usage *Usage, rpcErr *RPCError) {
+	ms.stateMu.Lock()
+	defer ms.stateMu.Unlock()
+	ms.foreground = state
+	ms.stopReason = stopReason
+	ms.usage = usage
+	ms.stateErr = rpcErr
+	if state == "idle" {
+		ms.requiresActionCount = 0
+	}
+	ms.sendStateUpdateLocked(s)
+}
+
+// beginRequiresAction moves the foreground to "requires_action" while the agent
+// waits for the client (tool approval, elicitation). Concurrent waiters are
+// ref-counted so the foreground only returns to "running" once every pending
+// request finishes; a late restore after the turn ended is a no-op.
+func (ms *managedSession) beginRequiresAction(s *Server) func() {
+	ms.stateMu.Lock()
+	defer ms.stateMu.Unlock()
+	if !ms.activeTurn() {
+		return func() {}
+	}
+	ms.requiresActionCount++
+	if ms.requiresActionCount == 1 {
+		ms.foreground = "requires_action"
+		ms.stopReason = ""
+		ms.usage = nil
+		ms.stateErr = nil
+		ms.sendStateUpdateLocked(s)
+	}
+	var restoreOnce sync.Once
+	return func() {
+		restoreOnce.Do(func() {
+			ms.stateMu.Lock()
+			defer ms.stateMu.Unlock()
+			if ms.requiresActionCount > 0 {
+				ms.requiresActionCount--
+			}
+			if ms.requiresActionCount != 0 || ms.foreground != "requires_action" || !ms.activeTurn() {
+				return
+			}
+			ms.foreground = "running"
+			ms.sendStateUpdateLocked(s)
+		})
+	}
+}
+
+// sendStateUpdateLocked writes one state_update frame. Callers must hold
+// stateMu so the frame order matches the state transitions.
+func (ms *managedSession) sendStateUpdateLocked(s *Server) {
+	state := ms.foreground
+	if state == "" {
+		state = "idle"
+	}
+	_ = s.sendUpdate(ms.handle.ID(), StateUpdateNotification{
+		SessionUpdate: "state_update",
+		State:         state,
+		StopReason:    ms.stopReason,
+		Usage:         ms.usage,
+		Error:         ms.stateErr,
+		Background:    ms.backgroundLocked(),
+	}, nil)
+}
+
+// backgroundLocked projects the live subagent set into a deterministically
+// ordered background list. Callers must hold stateMu.
+func (ms *managedSession) backgroundLocked() []BackgroundItem {
+	if len(ms.subagents) == 0 {
+		return []BackgroundItem{}
+	}
+	ids := make([]string, 0, len(ms.subagents))
+	for id := range ms.subagents {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	items := make([]BackgroundItem, 0, len(ids))
+	for _, id := range ids {
+		items = append(items, BackgroundItem{Type: "subagent", SessionID: id})
+	}
+	return items
+}
+
+// watchSubagents subscribes the session to its own lifecycle events for the
+// whole connection lifetime, so a subagent that finishes after its foreground
+// turn went idle still reaches the client.
+func (ms *managedSession) watchSubagents(s *Server) {
+	unsubscribe := ms.handle.Subscribe(func(ev agent.Event) {
+		if ev.Type != agent.EventSubagentStart && ev.Type != agent.EventSubagentEnd {
+			return
+		}
+		ms.handleSubagentEvent(s, ev)
+	})
+	ms.stateMu.Lock()
+	ms.subagentOff = unsubscribe
+	ms.stateMu.Unlock()
+}
+
+// releaseSubagentWatch detaches the lifecycle subscription.
+func (ms *managedSession) releaseSubagentWatch() {
+	ms.stateMu.Lock()
+	unsubscribe := ms.subagentOff
+	ms.subagentOff = nil
+	ms.stateMu.Unlock()
+	if unsubscribe != nil {
+		unsubscribe()
+	}
+}
+
+// handleSubagentEvent keeps the background set and the two frames it appears in
+// consistent: subagent_update first, then a state_update whose background names
+// the subagent.
+func (ms *managedSession) handleSubagentEvent(s *Server, ev agent.Event) {
+	subagentID := strings.TrimSpace(ev.SubagentID)
+	if subagentID == "" {
+		return
+	}
+	sessionID := ms.handle.ID()
+	ms.stateMu.Lock()
+	defer ms.stateMu.Unlock()
+
+	switch ev.Type {
+	case agent.EventSubagentStart:
+		title := ev.Title
+		if title == "" {
+			title = subagentID
+		}
+		_ = s.sendUpdate(sessionID, SubagentUpdateNotification{
+			SessionUpdate: "subagent_update",
+			SessionID:     subagentID,
+			Title:         title,
+			CWD:           ev.CWD,
+			State:         SubagentState{State: "running"},
+		}, nil)
+		if ms.subagents == nil {
+			ms.subagents = make(map[string]subagentBackground)
+		}
+		ms.subagents[subagentID] = subagentBackground{title: title, cwd: ev.CWD}
+		ms.sendStateUpdateLocked(s)
+	case agent.EventSubagentEnd:
+		tracked, known := ms.subagents[subagentID]
+		delete(ms.subagents, subagentID)
+		title, cwd := ev.Title, ev.CWD
+		if known {
+			if title == "" {
+				title = tracked.title
+			}
+			if cwd == "" {
+				cwd = tracked.cwd
+			}
+		}
+		if title == "" {
+			title = subagentID
+		}
+		state := SubagentState{State: "idle", StopReason: subagentStopReason(ev)}
+		if ev.Error != "" {
+			state.Error = &RPCError{Code: ErrCodeInternalError, Message: ev.Error}
+		}
+		_ = s.sendUpdate(sessionID, SubagentUpdateNotification{
+			SessionUpdate: "subagent_update",
+			SessionID:     subagentID,
+			Title:         title,
+			CWD:           cwd,
+			State:         state,
+		}, nil)
+		ms.sendStateUpdateLocked(s)
+	}
+}
+
+// subagentStopReason maps a subagent end event onto an ACP stop reason.
+func subagentStopReason(ev agent.Event) string {
+	switch strings.TrimSpace(ev.StopReason) {
+	case "end_turn", "max_tokens", "refusal", "cancelled", "error":
+		return strings.TrimSpace(ev.StopReason)
+	case "completed":
+		return "end_turn"
+	case "canceled", "cancelled_by_user":
+		return "cancelled"
+	}
+	if ev.Error != "" {
+		return "error"
+	}
+	return "end_turn"
 }
 
 func (s *Server) sendUpdate(sessionID string, update any, meta map[string]any) error {
@@ -1059,11 +1698,20 @@ func (s *Server) sendUpdate(sessionID string, update any, meta map[string]any) e
 }
 
 func (s *Server) putSession(handle SessionHandle) {
+	ms := &managedSession{handle: handle}
 	s.mu.Lock()
-	s.sessions[handle.ID()] = &managedSession{handle: handle}
+	prev := s.sessions[handle.ID()]
+	s.sessions[handle.ID()] = ms
 	s.mu.Unlock()
+	if prev != nil && prev != ms {
+		prev.releaseSubagentWatch()
+	}
 	if setter, ok := handle.(ClientBridgeSetter); ok {
 		setter.BindClientBridge(s)
+	}
+	if s.protocolV2() {
+		// ACP v2 reports subagent lifecycles for the session's whole lifetime.
+		ms.watchSubagents(s)
 	}
 }
 
@@ -1082,6 +1730,7 @@ func (s *Server) takeSession(id string) *managedSession {
 		if setter, ok := ms.handle.(ClientBridgeSetter); ok {
 			setter.BindClientBridge(nil)
 		}
+		ms.releaseSubagentWatch()
 	}
 	return ms
 }
@@ -1282,16 +1931,7 @@ func (ts *turnStreamer) onEvent(ev agent.Event) {
 		if len(locations) > 0 {
 			ts.toolLocations[id] = locations
 		}
-		_ = ts.server.sendUpdate(ts.sessionID, ToolCallUpdateNotification{
-			SessionUpdate: "tool_call",
-			ToolCallID:    id,
-			Title:         meta.title,
-			Name:          meta.name,
-			Kind:          meta.kind,
-			Status:        "in_progress",
-			Locations:     locations,
-			RawInput:      meta.rawInput,
-		}, nil)
+		_ = ts.server.sendUpdate(ts.sessionID, ts.toolCallOpenUpdate(id, meta, locations, "in_progress"), nil)
 
 	case agent.EventToolExecutionDelta:
 		id := ev.ToolCallID
@@ -1310,15 +1950,7 @@ func (ts *turnStreamer) onEvent(ev agent.Event) {
 				meta = buildToolCallMeta(ev.ToolName, nil)
 			}
 			ts.toolOpened[id] = true
-			_ = ts.server.sendUpdate(ts.sessionID, ToolCallUpdateNotification{
-				SessionUpdate: "tool_call",
-				ToolCallID:    id,
-				Title:         meta.title,
-				Name:          meta.name,
-				Kind:          meta.kind,
-				Status:        "in_progress",
-				RawInput:      meta.rawInput,
-			}, nil)
+			_ = ts.server.sendUpdate(ts.sessionID, ts.toolCallOpenUpdate(id, meta, nil, "in_progress"), nil)
 		}
 		_ = ts.server.sendUpdate(ts.sessionID, ToolCallUpdateNotification{
 			SessionUpdate: "tool_call_update",
@@ -1341,15 +1973,7 @@ func (ts *turnStreamer) onEvent(ev agent.Event) {
 				meta = buildToolCallMeta(ev.ToolName, nil)
 			}
 			ts.toolOpened[id] = true
-			_ = ts.server.sendUpdate(ts.sessionID, ToolCallUpdateNotification{
-				SessionUpdate: "tool_call",
-				ToolCallID:    id,
-				Title:         meta.title,
-				Name:          meta.name,
-				Kind:          meta.kind,
-				Status:        "in_progress",
-				RawInput:      meta.rawInput,
-			}, nil)
+			_ = ts.server.sendUpdate(ts.sessionID, ts.toolCallOpenUpdate(id, meta, nil, "in_progress"), nil)
 		}
 		status := "completed"
 		if ev.Error != "" || (ev.Message != nil && ev.Message.IsError) {
@@ -1433,6 +2057,27 @@ func (ts *turnStreamer) onEvent(ev agent.Event) {
 	}
 }
 
+// toolCallOpenUpdate builds the first notification a client receives about a
+// tool call. ACP v2 never opens a call with "tool_call": every tool frame is an
+// update keyed by toolCallId, so a client cannot double-insert the same call.
+// Callers must hold ts.mu.
+func (ts *turnStreamer) toolCallOpenUpdate(toolCallID string, meta toolCallMeta, locations []ToolCallLocation, status string) ToolCallUpdateNotification {
+	update := ToolCallUpdateNotification{
+		SessionUpdate: "tool_call",
+		ToolCallID:    toolCallID,
+		Title:         meta.title,
+		Name:          meta.name,
+		Kind:          meta.kind,
+		Status:        status,
+		Locations:     locations,
+		RawInput:      meta.rawInput,
+	}
+	if ts.server.protocolV2() {
+		update.SessionUpdate = "tool_call_update"
+	}
+	return update
+}
+
 // announceToolCallPending makes sure the client already knows the tool call a
 // permission request is about to reference. The returned metadata is what the
 // permission payload advertises. Callers must not hold ts.mu.
@@ -1458,22 +2103,7 @@ func (ts *turnStreamer) announceToolCallPending(toolCallID, toolName string, raw
 			ts.toolLocations[toolCallID] = locations
 		}
 		ts.toolOpened[toolCallID] = true
-		update := ToolCallUpdateNotification{
-			SessionUpdate: "tool_call",
-			ToolCallID:    toolCallID,
-			Title:         meta.title,
-			Name:          meta.name,
-			Kind:          meta.kind,
-			Status:        "pending",
-			Locations:     locations,
-			RawInput:      meta.rawInput,
-		}
-		if ts.server.protocolV2() {
-			// ACP v2 announces tool calls as per-call updates; 2A keeps the v1
-			// tool_call shape for the initial announcement.
-			update.SessionUpdate = "tool_call_update"
-		}
-		_ = ts.server.sendUpdate(ts.sessionID, update, nil)
+		_ = ts.server.sendUpdate(ts.sessionID, ts.toolCallOpenUpdate(toolCallID, meta, locations, "pending"), nil)
 	}
 	return meta.title, meta.kind, locations, meta.rawInput
 }

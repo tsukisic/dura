@@ -101,6 +101,12 @@ durad approve <session.db> --action ack-interrupted|unfreeze|retry
 
 ACP 侧另外三类增量更新：`session/fork` 从已打开或已落盘会话的活动分支复制出全新会话（源会话只读不落锁，新会话立即可 `session/prompt`）；`usage_update` 在已知金额时附带会话累计 `cost: {amount, currency: "USD"}`（费用未知时不填，绝不报 0）；`tool_call`/`tool_call_update` 携带绝对路径 `locations`（可选 1-based 行号），成功 `edit`/`write` 追加 `diff` 内容块（`oldText` 为 `nil` 表示新建文件，超过 256 KiB 自动省略）。
 
+**ACP v2（协议协商，v1 自动回退）**：`initialize` 按 `min(max(protocolVersion, 1), 2)` 协商。声明 `protocolVersion: 2`（或更高）的客户端拿到 v2 形态：`info`（而非 `agentInfo`）与 `capabilities.session.*` presence object；`session/new`、`session/fork`、`session/resume` 内联 `configOptions`（字段名 `configId`）与 `availableCommands`，不再返回 v1 `modes`/`models`；`session/load` 与 `session/set_mode` 返回 `method not found`，改用 `session/resume`（`replayFrom: {type: "start"}` 回放历史后发 `replay_complete`）与 `session/set_config_option`。省略版本号或声明 `1` 的连接行为与 v1 完全一致。
+
+**交互式审批、提问与计划**：`session/set_config_option` 的 `approval` 选择 `auto` / `ask`；`ask` 下每次写操作先经 `session/request_permission` 等客户端放行（v2 包成 `subject: {type: "tool_call"}`，任何非明确授权都按拒绝处理）。模型调用 `ask_user` 工具时通过 `elicitation/create`（`mode: "form"`）请求结构化表单，只接受 flat 标量 schema。模型调用 `update_plan` 时推送计划：v1 为 `plan`，v2 为 `plan_update` / `plan_removed`。等待用户期间 v2 会先把前台状态切到 `requires_action`，答复后回到 `running`。
+
+**v2 状态机与非阻塞 prompt**：`session/prompt` 立即返回 `{messageId}`，随后以 `user_message_chunk`（同 `messageId`）与 `state_update`（`running` → `idle`，携带 `stopReason` / `usage` / `error` 与始终存在的 `background` 数组）报告轮次；`tool_call` 一律以 `tool_call_update` 发布。前台轮进行中再次 `session/prompt` 不会被拒绝，而是排队为独立 generation 续跑，绝不回退已完成的回答。子代理通过 `subagent_update`（`running` / `idle` + `stopReason`）宣告，并同步出现在 `state_update.background`；即使前台已 `idle`，后台子代理结束时仍会实时推送。
+
 ### 4. 跨会话记忆、Hook 与 MCP 服务端
 
 ```sh

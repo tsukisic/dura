@@ -638,6 +638,35 @@ func planFrames(frames []map[string]any) []map[string]any {
 	return out
 }
 
+// readUntilPlanAndResponse reads frames until both the plan update and the
+// prompt response arrived. v1 streams the plan before the blocking response,
+// v2 answers first and streams the plan afterwards, so neither order is assumed.
+// When wantIdle is set it also waits for the closing state_update(idle), so no
+// frame is left unread when the harness shuts the connection down.
+func (h *rpcHarness) readUntilPlanAndResponse(id int, wantIdle bool) []map[string]any {
+	h.t.Helper()
+	var (
+		seen         []map[string]any
+		planSeen     bool
+		responseSeen bool
+		idleSeen     bool
+	)
+	for !planSeen || !responseSeen || (wantIdle && !idleSeen) {
+		frame := h.readFrame()
+		seen = append(seen, frame)
+		if len(planFrames([]map[string]any{frame})) > 0 {
+			planSeen = true
+		}
+		if rawID, ok := frame["id"].(float64); ok && int(rawID) == id && frame["method"] == nil {
+			responseSeen = true
+		}
+		if update, ok := frameUpdate(frame); ok && update["sessionUpdate"] == "state_update" && update["state"] == "idle" {
+			idleSeen = true
+		}
+	}
+	return seen
+}
+
 func frameUpdate(frame map[string]any) (map[string]any, bool) {
 	params, ok := frame["params"].(map[string]any)
 	if !ok {
@@ -686,13 +715,19 @@ func TestACPUpdatePlanNotifications(t *testing.T) {
 			wantEmpty: true,
 		},
 		{
-			name:     "v2 client negotiated to v1 still gets v1 plan",
+			name:     "v2 client gets plan_update",
 			protocol: 2,
 			preview: codingtools.PlanPreview{Entries: []codingtools.PlanEntry{
 				{Content: "ship it", Priority: "low", Status: "pending"},
 			}},
-			wantKind:  "plan",
+			wantKind:  "plan_update",
 			wantInUse: "ship it",
+		},
+		{
+			name:     "v2 clear removes the plan",
+			protocol: 2,
+			preview:  codingtools.PlanPreview{Clear: true},
+			wantKind: "plan_removed",
 		},
 	}
 	for _, tc := range cases {
@@ -718,7 +753,7 @@ func TestACPUpdatePlanNotifications(t *testing.T) {
 				"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
 				"params": map[string]any{"sessionId": sessionID, "prompt": []any{map[string]any{"type": "text", "text": "go"}}},
 			})
-			_, seen := h.readUntilResponse(3)
+			seen := h.readUntilPlanAndResponse(3, tc.protocol >= 2)
 			plans := planFrames(seen)
 			if len(plans) != 1 {
 				t.Fatalf("expected exactly one plan frame, got %v", plans)

@@ -168,7 +168,7 @@ func TestACPCommandEndToEndDurableSession(t *testing.T) {
 	}
 
 	// initialize
-	send(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 2}})
+	send(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
 	initRes := readFrame()["result"].(map[string]any)
 	if int(initRes["protocolVersion"].(float64)) != 1 {
 		t.Fatalf("expected protocolVersion=1, got %v", initRes)

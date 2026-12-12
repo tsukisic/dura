@@ -58,8 +58,12 @@ type sessionEntry struct {
 	activeDriverConnID string
 	turnCancel         context.CancelFunc
 	turnDone           chan struct{}
-	deleting           bool
-	closed             bool
+	// pendingFollowUps counts the user inputs queued through FollowUp while a
+	// turn was running; the driving prompt drains them into their own generations
+	// once the acknowledged turn settles.
+	pendingFollowUps int
+	deleting         bool
+	closed           bool
 }
 
 // SessionRegistry coordinates multi-connection ACP sessions inside durad with
@@ -1332,6 +1336,7 @@ var (
 	_ acp.TaskResumer         = (*connSessionHandle)(nil)
 	_ acp.ClientBridgeSetter  = (*connSessionHandle)(nil)
 	_ acp.ApprovalModeSetter  = (*connSessionHandle)(nil)
+	_ acp.FollowUpQueuer      = (*connSessionHandle)(nil)
 )
 
 // BindClientBridge stores the bridge the server exposes for this connection.
@@ -1390,6 +1395,63 @@ func (h *connSessionHandle) SignalTask(ctx context.Context, taskID int64, key st
 	}
 	result, err := h.entry.session.SignalTask(ctx, taskID, key, value)
 	return string(result), err
+}
+
+// FollowUp queues user input behind the turn this connection is driving. The
+// kernel answers it in a separate generation once the running one settles, so
+// the in-flight request is never retried or rewound.
+func (h *connSessionHandle) FollowUp(ctx context.Context, msg agent.Message) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := h.requireDriverForControl(); err != nil {
+		return err
+	}
+	queuer, ok := h.entry.session.(followUpSession)
+	if !ok {
+		return errors.New("daemon: session does not accept follow-up input")
+	}
+	if err := queuer.FollowUpMessage(msg); err != nil {
+		return err
+	}
+	h.entry.mu.Lock()
+	h.entry.pendingFollowUps++
+	h.entry.mu.Unlock()
+	return nil
+}
+
+// drainQueuedFollowUps drives the input queued through FollowUp while the turn
+// was running. Each drained batch settles as its own generation, so a failure
+// there can never rewrite the answer the acknowledged turn already produced.
+// The caller must still hold the driver slot.
+func (h *connSessionHandle) drainQueuedFollowUps(turnCtx, driveCtx context.Context) error {
+	for {
+		if err := turnCtx.Err(); err != nil {
+			return err
+		}
+		if err := driveCtx.Err(); err != nil {
+			return err
+		}
+		h.entry.mu.Lock()
+		pending := h.entry.pendingFollowUps
+		h.entry.pendingFollowUps = 0
+		h.entry.mu.Unlock()
+		if pending == 0 {
+			return nil
+		}
+		if err := h.entry.session.Resume(driveCtx); err != nil {
+			if !errors.Is(err, context.Canceled) && !errors.Is(err, sdk.ErrSessionParked) {
+				h.registry.daemon.recordPersistError(driveCtx, "acp", "FollowUpDrain", h.entry.sessionID, err, map[string]any{"queued": pending})
+			}
+			return err
+		}
+	}
+}
+
+// followUpSession is the optional capability behind connSessionHandle.FollowUp:
+// a ManagedSession that can queue input behind its running turn.
+type followUpSession interface {
+	FollowUpMessage(agent.Message) error
 }
 
 func (h *connSessionHandle) ResumeTurn(ctx context.Context) error {
@@ -1492,6 +1554,7 @@ func (h *connSessionHandle) withDriverTurn(ctx context.Context, fn func(context.
 			h.entry.activeDriverConnID = ""
 			h.entry.turnCancel = nil
 			h.entry.turnDone = nil
+			h.entry.pendingFollowUps = 0
 		}
 		h.entry.mu.Unlock()
 		close(done)
@@ -1666,6 +1729,7 @@ func (h *connSessionHandle) Prompt(ctx context.Context, msg agent.Message) error
 			h.entry.activeDriverConnID = ""
 			h.entry.turnCancel = nil
 			h.entry.turnDone = nil
+			h.entry.pendingFollowUps = 0
 		}
 		h.entry.mu.Unlock()
 		close(done)
@@ -1707,5 +1771,11 @@ func (h *connSessionHandle) Prompt(ctx context.Context, msg agent.Message) error
 		return promptErr
 	}
 	h.registry.daemon.handleTurnResult(context.Background(), h.entry.sessionID, turnKey, promptErr)
-	return promptErr
+	if promptErr != nil || turnCtx.Err() != nil {
+		return promptErr
+	}
+	// User input queued while this turn ran is acknowledged already; finish it
+	// in its own generation(s) before releasing the driver slot, without ever
+	// rewinding the primary turn's settled outcome above.
+	return h.drainQueuedFollowUps(turnCtx, driveCtx)
 }

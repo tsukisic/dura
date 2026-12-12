@@ -89,12 +89,23 @@ type TreeManager struct {
 	notifiedMu    sync.Mutex
 	notifiedStops map[string]bool
 	settledMeta   map[string]settledChildMeta
+
+	lifecycleMu    sync.Mutex
+	subagentEvents map[durable.TaskID]subagentGenLifecycle
 }
 
 type settledChildMeta struct {
 	parentID string
 	workDir  string
 	turn     int
+}
+
+type subagentGenLifecycle struct {
+	agentID string
+	title   string
+	cwd     string
+	started bool
+	settled bool
 }
 
 // NewTreeManager creates a TreeManager. Pass mgr.SessionOptions() to
@@ -555,8 +566,146 @@ func (m *TreeManager) onChildSettled(sub durable.TurnSubmission, summary string)
 		if err := root.CloseChild(sub.ConversationID); err != nil {
 			slog.Warn("orchestrate: close settled child", "conversation_id", sub.ConversationID, "error", err)
 		}
+		// Post-commit only: the settlement above is already durable, so the
+		// subscriber cannot observe an unsettled turn.
+		m.emitSubagentEnd(root, sub, workDir)
 	}
 	m.notifySubagentStopForSession(root, sub.ConversationID, parentLabel, turn, status, truncated, sub.Error, workDir, traceID)
+}
+
+// stageSubagentLifecycle records metadata for a subagent generation before its
+// admitting transaction commits, so a fast background settlement can never emit
+// EventSubagentEnd ahead of EventSubagentStart or lose the full prompt title.
+func (m *TreeManager) stageSubagentLifecycle(genID durable.TaskID, agentID, title, cwd string) {
+	if genID == 0 {
+		return
+	}
+	m.lifecycleMu.Lock()
+	if m.subagentEvents == nil {
+		m.subagentEvents = make(map[durable.TaskID]subagentGenLifecycle)
+	}
+	m.subagentEvents[genID] = subagentGenLifecycle{
+		agentID: agentID,
+		title:   title,
+		cwd:     cwd,
+	}
+	m.lifecycleMu.Unlock()
+}
+
+// discardSubagentLifecycle removes staged metadata if the admitting transaction
+// rolled back.
+func (m *TreeManager) discardSubagentLifecycle(genID durable.TaskID) {
+	if genID == 0 {
+		return
+	}
+	m.lifecycleMu.Lock()
+	delete(m.subagentEvents, genID)
+	m.lifecycleMu.Unlock()
+}
+
+// emitSubagentStart publishes EventSubagentStart once after commit. If a fast
+// child already settled and emitted both Start and End, this cleans up the
+// tombstone without double-emitting.
+func (m *TreeManager) emitSubagentStart(root *durablesession.Session, genID durable.TaskID, agentID, title, cwd string) {
+	if root == nil || genID == 0 {
+		return
+	}
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+	entry, ok := m.subagentEvents[genID]
+	if ok && entry.settled {
+		delete(m.subagentEvents, genID)
+		return
+	}
+	if ok && entry.started {
+		return
+	}
+	if !ok {
+		entry = subagentGenLifecycle{agentID: agentID, title: title, cwd: cwd}
+	}
+	entry.started = true
+	if m.subagentEvents == nil {
+		m.subagentEvents = make(map[durable.TaskID]subagentGenLifecycle)
+	}
+	m.subagentEvents[genID] = entry
+	root.EmitEvent(agent.Event{
+		Type:       agent.EventSubagentStart,
+		SubagentID: entry.agentID,
+		Title:      entry.title,
+		CWD:        entry.cwd,
+	})
+}
+
+// emitSubagentEnd publishes EventSubagentEnd after commit, emitting the paired
+// EventSubagentStart first if the child settled faster than its spawner returned.
+func (m *TreeManager) emitSubagentEnd(root *durablesession.Session, sub durable.TurnSubmission, workDir string) {
+	if root == nil {
+		return
+	}
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+	title := ""
+	cwd := workDir
+	if entry, ok := m.subagentEvents[sub.GenerationID]; ok {
+		title = entry.title
+		if cwd == "" {
+			cwd = entry.cwd
+		}
+		if !entry.started {
+			root.EmitEvent(agent.Event{
+				Type:       agent.EventSubagentStart,
+				SubagentID: entry.agentID,
+				Title:      entry.title,
+				CWD:        entry.cwd,
+			})
+			entry.started = true
+			entry.settled = true
+			m.subagentEvents[sub.GenerationID] = entry
+		} else {
+			delete(m.subagentEvents, sub.GenerationID)
+		}
+	}
+	root.EmitEvent(agent.Event{
+		Type:       agent.EventSubagentEnd,
+		SubagentID: sub.ConversationID,
+		Title:      title,
+		CWD:        cwd,
+		StopReason: mapSubagentStopReason(sub.Status),
+		Error:      sub.Error,
+	})
+}
+
+// subagentTitle renders a short readable title for a subagent lifecycle event:
+// the role and id followed by the truncated first line of its prompt.
+func subagentTitle(agentID, role, prompt string) string {
+	label := strings.TrimSpace(agentID)
+	if role = strings.TrimSpace(role); role != "" {
+		label = role + " " + label
+	}
+	line := strings.TrimSpace(prompt)
+	if idx := strings.IndexByte(line, '\n'); idx >= 0 {
+		line = strings.TrimSpace(line[:idx])
+	}
+	if line == "" {
+		return label
+	}
+	const maxTitlePromptRunes = 80
+	if runes := []rune(line); len(runes) > maxTitlePromptRunes {
+		line = string(runes[:maxTitlePromptRunes]) + "..."
+	}
+	return label + ": " + line
+}
+
+// mapSubagentStopReason maps a settled child submission onto an ACP stop reason.
+func mapSubagentStopReason(status durable.SubmissionStatus) string {
+	switch status {
+	case durable.SubmissionCompleted:
+		return "end_turn"
+	case durable.SubmissionCanceled:
+		return "cancelled"
+	default:
+		return "error"
+	}
 }
 
 func lastAssistantText(messages []agent.Message, limit int) (string, bool) {

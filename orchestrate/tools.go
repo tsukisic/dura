@@ -489,13 +489,18 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 		state.MaxOutputBytes = cfg.MaxOutputBytes
 		state.OpDedup[opKey] = assign
 		admitted = true
-		return writeTreeStateTx(tx, state)
+		if err := writeTreeStateTx(tx, state); err != nil {
+			return err
+		}
+		m.stageSubagentLifecycle(assign.GenerationID, assign.AgentID, subagentTitle(assign.AgentID, mode, args.Prompt), workDir)
+		return nil
 	})
 	if txErr != nil {
+		if admitted {
+			m.discardSubagentLifecycle(assign.GenerationID)
+		}
 		return durabletool.ToolExecution{}, txErr
 	}
-
-	root.EnsureBackgroundScheduler()
 
 	if admitted {
 		m.recordTrace(trace.Event{
@@ -507,7 +512,12 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 			Status:        "running",
 			Engine:        string(EngineDurable),
 		})
+		// Post-commit and before waking the background scheduler: the child
+		// generation is durable now and Start must precede any fast End.
+		m.emitSubagentStart(root, assign.GenerationID, assign.AgentID, subagentTitle(assign.AgentID, mode, args.Prompt), workDir)
 	}
+
+	root.EnsureBackgroundScheduler()
 
 	if !args.Wait {
 		return jsonToolResult(subagentOutcomeItem{
@@ -588,8 +598,10 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 	}
 
 	var (
-		assign   TurnAssignment
-		admitted bool
+		assign       TurnAssignment
+		admitted     bool
+		childMode    string
+		childWorkDir string
 	)
 	txErr := root.Transaction(ctx, func(tx *durable.Tx) error {
 		state, err := readTreeStateTx(tx)
@@ -664,6 +676,7 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 
 		rec.UpdatedAt = now
 		state.Agents[rec.ID] = rec
+		childMode, childWorkDir = rec.Mode, rec.WorkDir
 
 		assign = TurnAssignment{
 			AgentID:      rec.ID,
@@ -674,13 +687,18 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 		state.MaxOutputBytes = cfg.MaxOutputBytes
 		state.OpDedup[opKey] = assign
 		admitted = true
-		return writeTreeStateTx(tx, state)
+		if err := writeTreeStateTx(tx, state); err != nil {
+			return err
+		}
+		m.stageSubagentLifecycle(assign.GenerationID, assign.AgentID, subagentTitle(assign.AgentID, childMode, args.Prompt), childWorkDir)
+		return nil
 	})
 	if txErr != nil {
+		if admitted {
+			m.discardSubagentLifecycle(assign.GenerationID)
+		}
 		return durabletool.ToolExecution{}, txErr
 	}
-
-	root.EnsureBackgroundScheduler()
 
 	if admitted {
 		m.recordTrace(trace.Event{
@@ -692,7 +710,12 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 			Status:        "running",
 			Engine:        string(EngineDurable),
 		})
+		// Post-commit and before waking the background scheduler: the follow-up
+		// generation is durable now and Start must precede any fast End.
+		m.emitSubagentStart(root, assign.GenerationID, assign.AgentID, subagentTitle(assign.AgentID, childMode, args.Prompt), childWorkDir)
 	}
+
+	root.EnsureBackgroundScheduler()
 
 	if !args.Wait {
 		return jsonToolResult(subagentOutcomeItem{

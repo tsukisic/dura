@@ -348,11 +348,11 @@ func TestACPInitializePromptStreamAndConfig(t *testing.T) {
 	})
 	h := startHarness(t, backend)
 
-	// 1. Negotiating initialize (client sends v2 shape, server responds v1).
+	// 1. Negotiating initialize (v1 client, server responds with the v1 shape).
 	h.send(map[string]any{
 		"jsonrpc": "2.0", "id": 1, "method": "initialize",
 		"params": map[string]any{
-			"protocolVersion":    2,
+			"protocolVersion":    1,
 			"info":               map[string]any{"name": "t3-code", "version": "1.0"},
 			"clientCapabilities": map[string]any{},
 		},

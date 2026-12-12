@@ -1092,6 +1092,15 @@ func (s *Session) emit(event agent.Event) {
 	s.deliver(event)
 }
 
+// EmitEvent publishes an event to the root session's subscribers. Callers use
+// it for events that are not produced by a turn (such as subagent lifecycle
+// transitions) and must only call it after the transaction that produced the
+// event committed: emitting while a SQLite transaction is open would let
+// observers observe state the write has not committed yet.
+func (s *Session) EmitEvent(event agent.Event) {
+	s.Root().emit(event)
+}
+
 func (s *Session) deliver(event agent.Event) {
 	s.mu.Lock()
 	listeners := slices.Clone(s.listeners)

@@ -18,9 +18,13 @@ const (
 	EventToolExecutionEnd   EventType = "tool_execution_end"
 	EventCompactionStart    EventType = "compaction_start"
 	EventCompactionEnd      EventType = "compaction_end"
-	EventBranchChanged      EventType = "branch_changed"
-	EventAutoRetryStart     EventType = "auto_retry_start"
-	EventAutoRetryEnd       EventType = "auto_retry_end"
+	// Subagent lifecycle events report work that runs behind the foreground of
+	// the session that spawned it.
+	EventSubagentStart  EventType = "subagent_start"
+	EventSubagentEnd    EventType = "subagent_end"
+	EventBranchChanged  EventType = "branch_changed"
+	EventAutoRetryStart EventType = "auto_retry_start"
+	EventAutoRetryEnd   EventType = "auto_retry_end"
 	// Attempt events delimit low-level runs within one active prompt.
 	EventAgentAttemptStart        EventType = "agent_attempt_start"
 	EventAgentAttemptEnd          EventType = "agent_attempt_end"
@@ -43,6 +47,11 @@ type Event struct {
 	ToolPreview json.RawMessage `json:"-"`
 	StopReason  string          `json:"stopReason,omitempty"`
 	Usage       *Usage          `json:"usage,omitempty"`
+	// Subagent lifecycle fields: the spawned session id, a short display title,
+	// and its working directory.
+	SubagentID string `json:"subagentId,omitempty"`
+	Title      string `json:"title,omitempty"`
+	CWD        string `json:"cwd,omitempty"`
 	// CostUSD is the cost of the model request this event reports, when known.
 	// A nil amount means unknown; a present zero is a known free request.
 	CostUSD              *float64 `json:"costUsd,omitempty"`
