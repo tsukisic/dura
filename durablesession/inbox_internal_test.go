@@ -3,8 +3,10 @@ package durablesession
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/durable"
@@ -64,202 +66,90 @@ func makeCompactionWrite(tail, firstKept, summary string) compactionWrite {
 		Type:       transcript.EntryCompaction,
 		Compaction: &transcript.Compaction{FirstKeptID: firstKept, Summary: summary},
 	}
-	return compactionWrite{TaskID: 1, Tail: tail, Reason: "threshold", Entry: entry}
+	return compactionWrite{Tail: tail, Reason: "threshold", Entry: entry}
 }
 
-func TestPlaceInboxBoundaries(t *testing.T) {
-	prov := whiteboxProvider(func(context.Context, agent.Request, func(agent.Block) error) (agent.Reply, error) {
+func TestInboxWriteReceipts(t *testing.T) {
+	s, path := openInboxTestSession(t, inboxTestProvider())
+	ctx := t.Context()
+	convID := durable.RootConversationID
+	first, tail := seedInboxHistory(t, s, convID)
+	transact := func(fn func(*durable.Tx, *persistedState) error) {
+		t.Helper()
+		if err := s.Transaction(ctx, func(tx *durable.Tx) error {
+			state, err := readState(tx)
+			if err != nil {
+				return err
+			}
+			return fn(tx, &state)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	transact(func(tx *durable.Tx, state *persistedState) error {
+		for i, write := range []compactionWrite{
+			makeCompactionWrite(tail, first, "valid"),
+			makeCompactionWrite(tail, "missing-anchor", "stale"),
+		} {
+			id := durable.TaskID(i + 1)
+			for _, want := range []bool{true, false} {
+				added, err := enqueueWrite(tx, convID, state, id, write)
+				if err != nil || added != want {
+					t.Fatalf("enqueue write %d: %t, %v (want %t)", id, added, err, want)
+				}
+			}
+		}
+		state.Active = 42
+		for _, boundary := range []inboxBoundary{boundaryIdleFlush, boundaryRestore} {
+			res, err := placeInbox(ctx, tx, convID, state, inboxOptions{Boundary: boundary})
+			if err != nil || len(res.Placements) != 0 || len(state.Inbox) != 2 {
+				t.Fatalf("busy boundary %d: %+v, %v", boundary, res, err)
+			}
+		}
+		return nil
+	})
+	before, err := ReadTranscriptSnapshot(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transact(func(tx *durable.Tx, state *persistedState) error {
+		queued, err := tx.QueuedSubmissions(convID)
+		if err != nil || len(queued) != 2 || queued[0].Status != durable.SubmissionQueued || queued[1].Status != durable.SubmissionQueued {
+			t.Fatalf("queued writes: %+v, %v", queued, err)
+		}
+		res, err := placeInbox(ctx, tx, convID, state, inboxOptions{Boundary: boundaryIdleFlush})
+		if err != nil || len(res.Placements) != 2 || len(state.Inbox) != 0 {
+			t.Fatalf("placement: %+v, %v", res, err)
+		}
+		for i, status := range []durable.SubmissionStatus{durable.SubmissionCompleted, durable.SubmissionStale} {
+			sub, err := tx.SubmissionByID(queued[i].ID)
+			if err != nil || sub.Status != status || sub.Kind != durable.SubmissionKindWrite || sub.IsPrimary ||
+				sub.GenerationID != 0 || sub.CommitSeq <= sub.AdmittedSeq || sub.AdmittedSeq != queued[i].AdmittedSeq {
+				t.Fatalf("write receipt: %+v, %v", sub, err)
+			}
+			event := res.Placements[i].event()
+			if sub.Error != event.Error || sub.PlacedEntryID != event.EntryID ||
+				(status == durable.SubmissionCompleted && sub.PlacedEntryID != "cmp-valid") ||
+				(status == durable.SubmissionStale && (sub.Error == "" || sub.PlacedEntryID != "")) {
+				t.Fatalf("receipt %+v and event %+v", sub, event)
+			}
+		}
+		return nil
+	})
+	after, err := ReadTranscriptSnapshot(ctx, path)
+	if err != nil || after.WatermarkSeq <= before.WatermarkSeq || len(after.Entries) != len(before.Entries)+1 {
+		t.Fatalf("snapshot before=%+v after=%+v err=%v", before, after, err)
+	}
+}
+
+func inboxTestProvider() agent.Provider {
+	return whiteboxProvider(func(context.Context, agent.Request, func(agent.Block) error) (agent.Reply, error) {
 		return agent.Reply{Content: []agent.Block{{Type: "text", Text: "ok"}}, StopReason: "stop"}, nil
 	})
-	cases := []struct {
-		name           string
-		convID         string
-		active         durable.TaskID
-		turnCount      int
-		steer          []QueuedMessage
-		followUp       []QueuedMessage
-		addValidWrite  bool
-		addStaleWrite  bool
-		opts           inboxOptions
-		wantPlaced     int
-		wantStale      int
-		wantSelected   int
-		wantAppended   int
-		wantHasWork    bool
-		wantMaxTurns   bool
-		wantSteerLeft  int
-		wantFollowLeft int
-		wantWritesLeft int
-	}{
-		{
-			name:          "background_write_valid_and_stale",
-			convID:        durable.RootConversationID,
-			steer:         []QueuedMessage{{Message: textMessage("user", "s1")}},
-			addValidWrite: true,
-			addStaleWrite: true,
-			opts:          inboxOptions{Boundary: boundaryBackgroundWrite},
-			wantPlaced:    1, wantStale: 1, wantSteerLeft: 1,
-		},
-		{
-			name:           "idle_flush_skips_when_busy",
-			convID:         durable.RootConversationID,
-			active:         42,
-			addValidWrite:  true,
-			opts:           inboxOptions{Boundary: boundaryIdleFlush},
-			wantWritesLeft: 1,
-		},
-		{
-			name:           "restore_skips_when_busy",
-			convID:         durable.RootConversationID,
-			active:         42,
-			addValidWrite:  true,
-			opts:           inboxOptions{Boundary: boundaryRestore},
-			wantWritesLeft: 1,
-		},
-		{
-			name:          "restore_places_when_idle",
-			convID:        durable.RootConversationID,
-			addValidWrite: true,
-			opts:          inboxOptions{Boundary: boundaryRestore},
-			wantPlaced:    1,
-		},
-		{
-			name:           "child_settle_places_write_keeps_failed_user_queue",
-			convID:         "child-1",
-			active:         9,
-			steer:          []QueuedMessage{{Message: textMessage("user", "s1")}},
-			followUp:       []QueuedMessage{{Message: textMessage("user", "f1"), OnAbort: QueueOnAbortKeep}},
-			addValidWrite:  true,
-			opts:           inboxOptions{Boundary: boundaryChildSettle},
-			wantPlaced:     1,
-			wantSteerLeft:  1,
-			wantFollowLeft: 1,
-		},
-		{
-			name:           "turn_advance_steer_before_tools_and_followup",
-			convID:         durable.RootConversationID,
-			active:         7,
-			steer:          []QueuedMessage{{Message: textMessage("user", "s1")}, {Message: textMessage("user", "s2")}},
-			followUp:       []QueuedMessage{{Message: textMessage("user", "f1")}},
-			addValidWrite:  true,
-			opts:           inboxOptions{Boundary: boundaryTurnAdvance, SteeringMode: sdk.QueueOne, FollowUpMode: sdk.QueueOne, ContinueTools: true},
-			wantPlaced:     1,
-			wantSelected:   1,
-			wantAppended:   1,
-			wantHasWork:    true,
-			wantSteerLeft:  1,
-			wantFollowLeft: 1,
-		},
-		{
-			name:           "turn_advance_max_turns_preserves_keep_queue",
-			convID:         durable.RootConversationID,
-			active:         7,
-			turnCount:      2,
-			followUp:       []QueuedMessage{{Message: textMessage("user", "keep-msg"), OnAbort: QueueOnAbortKeep}},
-			addValidWrite:  true,
-			opts:           inboxOptions{Boundary: boundaryTurnAdvance, FollowUpMode: sdk.QueueAll, MaxTurns: 2},
-			wantPlaced:     1,
-			wantHasWork:    true,
-			wantMaxTurns:   true,
-			wantFollowLeft: 1,
-		},
-		{
-			name:           "admit_queued_empty_does_not_touch_writes",
-			convID:         durable.RootConversationID,
-			addValidWrite:  true,
-			opts:           inboxOptions{Boundary: boundaryAdmitQueued, SteeringMode: sdk.QueueOne, FollowUpMode: sdk.QueueAll},
-			wantWritesLeft: 1,
-		},
-		{
-			name:          "admit_queued_places_write_and_takes_followup_all",
-			convID:        durable.RootConversationID,
-			followUp:      []QueuedMessage{{Message: textMessage("user", "f1")}, {Message: textMessage("user", "f2")}},
-			addValidWrite: true,
-			opts:          inboxOptions{Boundary: boundaryAdmitQueued, SteeringMode: sdk.QueueOne, FollowUpMode: sdk.QueueAll},
-			wantPlaced:    1,
-			wantSelected:  2,
-			wantHasWork:   true,
-		},
-		{
-			name:           "admit_retry_places_write_without_consuming_queue",
-			convID:         durable.RootConversationID,
-			followUp:       []QueuedMessage{{Message: textMessage("user", "f1")}},
-			addValidWrite:  true,
-			opts:           inboxOptions{Boundary: boundaryAdmitRetry},
-			wantPlaced:     1,
-			wantFollowLeft: 1,
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			s, _ := openInboxTestSession(t, prov)
-			firstID, tailID := seedInboxHistory(t, s, tc.convID)
-
-			var res inboxResult
-			var after persistedState
-			if err := s.rt.Transaction(t.Context(), func(tx *durable.Tx) error {
-				state, err := readStateConv(tx, tc.convID)
-				if err != nil {
-					return err
-				}
-				state.Active = tc.active
-				state.TurnCount = tc.turnCount
-				state.Steer = tc.steer
-				state.FollowUp = tc.followUp
-				if tc.addValidWrite {
-					state.CompactionWrites = append(state.CompactionWrites, makeCompactionWrite(tailID, firstID, "valid"))
-				}
-				if tc.addStaleWrite {
-					state.CompactionWrites = append(state.CompactionWrites, makeCompactionWrite("missing-tail", firstID, "stale"))
-				}
-				res, err = placeInbox(t.Context(), tx, tc.convID, &state, tc.opts)
-				after = state
-				return err
-			}); err != nil {
-				t.Fatalf("placeInbox failed: %v", err)
-			}
-
-			if res.Placed != tc.wantPlaced || res.Stale != tc.wantStale ||
-				len(res.Selected) != tc.wantSelected || len(res.Entries) != tc.wantAppended ||
-				res.HasWork != tc.wantHasWork || res.MaxTurnsHit != tc.wantMaxTurns ||
-				len(after.Steer) != tc.wantSteerLeft || len(after.FollowUp) != tc.wantFollowLeft ||
-				len(after.CompactionWrites) != tc.wantWritesLeft {
-				t.Fatalf("got res=%+v after(steer=%d follow=%d writes=%d), want placed=%d stale=%d sel=%d app=%d work=%v max=%v steer=%d follow=%d writes=%d",
-					res, len(after.Steer), len(after.FollowUp), len(after.CompactionWrites),
-					tc.wantPlaced, tc.wantStale, tc.wantSelected, tc.wantAppended,
-					tc.wantHasWork, tc.wantMaxTurns, tc.wantSteerLeft, tc.wantFollowLeft, tc.wantWritesLeft)
-			}
-			if wantIDs := tc.wantPlaced + tc.wantAppended; len(res.EntryIDs) != wantIDs {
-				t.Fatalf("len(EntryIDs)=%d, want %d", len(res.EntryIDs), wantIDs)
-			}
-		})
-	}
-}
-
-func TestInboxAbortPrunesNormalAndKeepsFollowUpKeep(t *testing.T) {
-	state := persistedState{
-		Steer: []QueuedMessage{
-			{Message: textMessage("user", "drop-steer")},
-			{Message: textMessage("user", "keep-steer"), OnAbort: QueueOnAbortKeep},
-		},
-		FollowUp: []QueuedMessage{
-			{Message: textMessage("user", "drop-follow")},
-			{Message: textMessage("user", "keep-follow"), OnAbort: QueueOnAbortKeep},
-		},
-	}
-	state.pruneAbortedQueues()
-	if len(state.Steer) != 1 || state.Steer[0].Content[0].Text != "keep-steer" ||
-		len(state.FollowUp) != 1 || state.FollowUp[0].Content[0].Text != "keep-follow" {
-		t.Fatalf("unexpected pruned queues: steer=%+v follow=%+v", state.Steer, state.FollowUp)
-	}
 }
 
 func TestPromptWithKeyConflictAndChildIndependentPlacement(t *testing.T) {
-	prov := whiteboxProvider(func(context.Context, agent.Request, func(agent.Block) error) (agent.Reply, error) {
-		return agent.Reply{Content: []agent.Block{{Type: "text", Text: "ok"}}, StopReason: "stop"}, nil
-	})
-	s, path := openInboxTestSession(t, prov)
+	s, path := openInboxTestSession(t, inboxTestProvider())
 	ctx := t.Context()
 
 	if _, err := s.PromptWithKey(ctx, "k1", "hello"); err != nil {
@@ -278,12 +168,15 @@ func TestPromptWithKeyConflictAndChildIndependentPlacement(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			st.CompactionWrites = append(st.CompactionWrites, makeCompactionWrite(item.tail, item.first, item.name))
-			if item.convID == durable.RootConversationID {
-				st.FollowUp = append(st.FollowUp, QueuedMessage{Message: textMessage("user", "queued"), OnAbort: QueueOnAbortKeep})
-			}
-			if err := putStateConv(tx, item.convID, st); err != nil {
+			if _, err := enqueueWrite(tx, item.convID, &st, 1, makeCompactionWrite(item.tail, item.first, item.name)); err != nil {
 				return err
+			}
+			if item.convID == durable.RootConversationID {
+				if err := enqueueInput(tx, item.convID, &st, inboxFollowUp, QueuedMessage{
+					Message: textMessage("user", "queued"), OnAbort: QueueOnAbortKeep,
+				}); err != nil {
+					return err
+				}
 			}
 		}
 		return nil
@@ -309,8 +202,8 @@ func TestPromptWithKeyConflictAndChildIndependentPlacement(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if len(st.CompactionWrites) != 1 || len(st.FollowUp) != 1 {
-			t.Fatalf("replay/conflict mutated root inbox: writes=%d follow=%d", len(st.CompactionWrites), len(st.FollowUp))
+		if len(st.Inbox) != 2 || st.Inbox[0].Mode != inboxWrite || st.Inbox[1].Mode != inboxFollowUp {
+			t.Fatalf("replay/conflict mutated root inbox: %+v", st.Inbox)
 		}
 		return nil
 	}); err != nil {
@@ -335,9 +228,8 @@ func TestPromptWithKeyConflictAndChildIndependentPlacement(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if len(rootState.CompactionWrites) != 1 || len(childState.CompactionWrites) != 0 {
-			t.Fatalf("independent placement broken: rootWrites=%d childWrites=%d",
-				len(rootState.CompactionWrites), len(childState.CompactionWrites))
+		if !rootState.hasInboxMode(inboxWrite) || len(childState.Inbox) != 0 {
+			t.Fatalf("independent placement broken: root=%+v child=%+v", rootState.Inbox, childState.Inbox)
 		}
 		return nil
 	}); err != nil {
@@ -351,5 +243,82 @@ func TestPromptWithKeyConflictAndChildIndependentPlacement(t *testing.T) {
 	if snapAfterChild.WatermarkSeq != snapBefore.WatermarkSeq || len(snapAfterChild.Entries) != len(snapBefore.Entries) {
 		t.Fatalf("child placement changed root snapshot: before=(seq=%d entries=%d) after=(seq=%d entries=%d)",
 			snapBefore.WatermarkSeq, len(snapBefore.Entries), snapAfterChild.WatermarkSeq, len(snapAfterChild.Entries))
+	}
+}
+
+func TestInboxWithdrawalKeepsProtectedInputs(t *testing.T) {
+	for _, reason := range []string{"queue cleared", "aborted"} {
+		t.Run(reason, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			entered := make(chan struct{})
+			s, _ := openInboxTestSession(t, whiteboxProvider(
+				func(ctx context.Context, _ agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
+					close(entered)
+					<-ctx.Done()
+					return agent.Reply{}, ctx.Err()
+				},
+			))
+			done := make(chan error, 1)
+			go func() { done <- s.Prompt(ctx, "active") }()
+			select {
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			case <-entered:
+			}
+			if err := s.Steer("clear steer"); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.FollowUp("clear follow-up"); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.FollowUpKeep(textMessage("user", "keep")); err != nil {
+				t.Fatal(err)
+			}
+			if reason == "queue cleared" {
+				if _, err := s.Queue(ctx, true); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				s.Abort()
+				select {
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				case err := <-done:
+					if !errors.Is(err, context.Canceled) {
+						t.Fatalf("abort = %v", err)
+					}
+				}
+			}
+			if err := s.Transaction(ctx, func(tx *durable.Tx) error {
+				subs, err := tx.Submissions(durable.RootConversationID)
+				if err != nil {
+					return err
+				}
+				if len(subs) != 4 || !subs[0].IsPrimary || subs[3].Status != durable.SubmissionQueued {
+					return fmt.Errorf("unexpected receipts: %+v", subs)
+				}
+				for _, sub := range subs[1:3] {
+					if sub.Status != durable.SubmissionWithdrawn || sub.Error != reason || sub.GenerationID != 0 ||
+						sub.Kind != durable.SubmissionKindInput || sub.IsPrimary || sub.CommitSeq != subs[1].CommitSeq {
+						return fmt.Errorf("invalid withdrawal receipt: %+v", sub)
+					}
+				}
+				state, err := readState(tx)
+				if err != nil {
+					return err
+				}
+				if len(state.Inbox) != 1 || state.Inbox[0].SubmissionID != subs[3].ID {
+					return fmt.Errorf("retained inbox: %+v", state.Inbox)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if reason == "queue cleared" {
+				cancel()
+				<-done
+			}
+		})
 	}
 }

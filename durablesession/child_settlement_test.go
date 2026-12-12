@@ -29,7 +29,8 @@ func TestChildTurnLimitPreservesFollowUpAndDrainsHooks(t *testing.T) {
 				return agent.Reply{StopReason: "stop", Content: []agent.Block{{Type: "text", Text: "answer"}}}, nil
 			})
 			cfg := sdk.Config{CWD: t.TempDir(), Provider: prov, Model: "test", Controls: controls}
-			events := make(chan TurnEndEvent, 3)
+			events := make(chan TurnEndEvent, 6)
+			leaseReleases := make(chan durable.TaskID, 6)
 			evictions := make(chan *Session, 3)
 			open := func(limit int) *Session {
 				t.Helper()
@@ -46,6 +47,13 @@ func TestChildTurnLimitPreservesFollowUpAndDrainsHooks(t *testing.T) {
 								return nil
 							},
 						}}, nil
+					},
+					OnChildSettleTx: func(tx *durable.Tx, sub durable.TurnSubmission, _ string) error {
+						if err := tx.DeleteWriteLeasesByConversation(sub.ConversationID); err != nil {
+							return err
+						}
+						tx.AfterCommit(func() { leaseReleases <- sub.GenerationID })
+						return nil
 					},
 					OnChildSettled: func(sub durable.TurnSubmission, _ string) {
 						child := root.loadedConversation(sub.ConversationID)
@@ -68,7 +76,8 @@ func TestChildTurnLimitPreservesFollowUpAndDrainsHooks(t *testing.T) {
 			submit := func(root *Session, key string, queued ...string) {
 				t.Helper()
 				if err := root.Transaction(ctx, func(tx *durable.Tx) error {
-					if _, err := root.SubmitChildTurnTx(tx, ChildTurnRequest{ConversationID: childID, TurnKey: key, Prompt: key}); err != nil {
+					receipt, err := root.SubmitChildTurnTx(tx, ChildTurnRequest{ConversationID: childID, TurnKey: key, Prompt: key})
+					if err != nil {
 						return err
 					}
 					for _, input := range queued {
@@ -76,7 +85,9 @@ func TestChildTurnLimitPreservesFollowUpAndDrainsHooks(t *testing.T) {
 							return err
 						}
 					}
-					return nil
+					return tx.PutWriteLease(durable.WriteLease{
+						LeaseKey: key, ConversationID: childID, TaskID: receipt.Submission.GenerationID, Path: cfg.CWD,
+					})
 				}); err != nil {
 					t.Fatal(err)
 				}
@@ -119,8 +130,21 @@ func TestChildTurnLimitPreservesFollowUpAndDrainsHooks(t *testing.T) {
 				if err != nil {
 					return err
 				}
-				if got := sdk.QueueText(nil, queuedToMessages(state.FollowUp)).FollowUp; !slices.Equal(got, pending) {
+				var got []string
+				for _, item := range state.Inbox {
+					if item.Mode == inboxFollowUp {
+						got = append(got, item.Input.Content[0].Text)
+					}
+				}
+				if !slices.Equal(got, pending) {
 					return fmt.Errorf("reopened follow-ups = %v, want %v", got, pending)
+				}
+				queued, err := tx.QueuedSubmissions(childID)
+				if err != nil {
+					return err
+				}
+				if len(queued) != len(pending) {
+					return fmt.Errorf("maxTurns consumed queued receipts: %+v", queued)
 				}
 				return nil
 			}); err != nil {
@@ -130,10 +154,30 @@ func TestChildTurnLimitPreservesFollowUpAndDrainsHooks(t *testing.T) {
 			second := wait("second", "completed")
 			submit(root, "third")
 			third := wait("third", "completed")
+			if err := root.Transaction(ctx, func(tx *durable.Tx) error {
+				leases, err := tx.ListWriteLeases()
+				if err != nil {
+					return err
+				}
+				if len(leases) != 0 {
+					return fmt.Errorf("child leases survived settlement: %+v", leases)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
 			if err := root.Close(); err != nil {
 				t.Fatal(err)
 			}
 			for _, turn := range []TurnRecord{first, second, third} {
+				select {
+				case released := <-leaseReleases:
+					if released != turn.GenerationID {
+						t.Fatalf("released lease for generation %d, want %d", released, turn.GenerationID)
+					}
+				default:
+					t.Fatalf("missing lease release for generation %d", turn.GenerationID)
+				}
 				select {
 				case event := <-events:
 					if event.AgentID != childID || event.GenerationID != turn.GenerationID ||
@@ -144,8 +188,8 @@ func TestChildTurnLimitPreservesFollowUpAndDrainsHooks(t *testing.T) {
 					t.Fatal("root closed before delivering TurnEnd")
 				}
 			}
-			if len(events) != 0 {
-				t.Fatal("duplicate TurnEnd")
+			if len(events) != 0 || len(leaseReleases) != 0 {
+				t.Fatal("duplicate TurnEnd or lease release")
 			}
 			select {
 			case <-root.notify.done:

@@ -117,7 +117,11 @@ func TestHooksSessionStartPersistsAcrossTurnsAndReopen(t *testing.T) {
 }
 
 func TestHooksBeforePromptDeduplicatesToolLoopsAndReplaysAfterCrash(t *testing.T) {
-	ctx := context.Background()
+	t.Setenv("HOME", t.TempDir())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	afterRouteCtx, cancelAfterRoute := context.WithCancel(ctx)
+	defer cancelAfterRoute()
 	dbPath := filepath.Join(t.TempDir(), "before-prompt.sqlite")
 
 	var mu sync.Mutex
@@ -149,7 +153,13 @@ func TestHooksBeforePromptDeduplicatesToolLoopsAndReplaysAfterCrash(t *testing.T
 	}
 
 	var callNum atomic.Int32
+	var interruptAfterRoute atomic.Bool
+	interruptAfterRoute.Store(true)
 	prov := &scriptedProvider{handler: func(req agent.Request) (agent.Reply, []agent.Block) {
+		if interruptAfterRoute.Swap(false) {
+			cancelAfterRoute()
+			return textReply("interrupted model response")
+		}
 		mu.Lock()
 		modelReqs = append(modelReqs, req)
 		mu.Unlock()
@@ -184,22 +194,43 @@ func TestHooksBeforePromptDeduplicatesToolLoopsAndReplaysAfterCrash(t *testing.T
 	if err := s1.Prompt(runCtx, "route me"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected simulated interruption (context.Canceled), got %v", err)
 	}
-	_ = s1.Close()
+	if err := s1.Close(); err != nil {
+		t.Fatal(err)
+	}
 
-	// Reopen without fault injection and Resume.
+	// The provider interrupts this resume after the route and model checkpoint commit.
 	s2, err := durablesession.OpenWithOptions(ctx, dbPath, cfg, durablesession.Options{Hooks: hooks})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s2.Close()
-	if err := s2.Resume(ctx); err != nil {
-		t.Fatalf("Resume failed: %v", err)
+	if err := s2.Resume(afterRouteCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected post-checkpoint interruption, got %v", err)
+	}
+	if err := s2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := durable.ReadRecentConversationSnapshot(ctx, dbPath, "", func(view durable.ConversationSnapshot) error {
+		if len(view.Submissions) != 1 || !view.Submissions[0].Routed || view.Submissions[0].Status != durable.SubmissionRunning {
+			return fmt.Errorf("checkpoint did not persist the route: %+v", view.Submissions)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	s3, err := durablesession.OpenWithOptions(ctx, dbPath, cfg, durablesession.Options{Hooks: hooks})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s3.Close()
+	if err := s3.Resume(ctx); err != nil {
+		t.Fatalf("resume after committed routing: %v", err)
 	}
 
 	mu.Lock()
 	defer mu.Unlock()
 	// BeforePrompt was called twice (pre-crash + post-crash replay) with identical (SessionID, EventID),
-	// and NEVER called a third time when the tool loop returned to phasePrepare.
+	// and remains routed after the second reopen and through the tool loop.
 	if len(promptEvents) != 2 {
 		t.Fatalf("expected exactly 2 BeforePrompt calls (pre-crash + replay, not on tool loop), got %d: %+v", len(promptEvents), promptEvents)
 	}

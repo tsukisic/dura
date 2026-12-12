@@ -148,6 +148,9 @@ func (s *Session) promptKeyedMessage(ctx context.Context, turnKey string, messag
 	if turnKey == "" {
 		return TurnOutcome{}, nil, errors.New("durable session requires a non-empty turn key")
 	}
+	if strings.HasPrefix(turnKey, inboxKeyPrefix) {
+		return TurnOutcome{}, nil, fmt.Errorf("%w: turn key %q uses the reserved inbox prefix", durable.ErrConflict, turnKey)
+	}
 	if err := validatePrompt(message); err != nil {
 		return TurnOutcome{}, nil, err
 	}
@@ -305,6 +308,9 @@ func (s *Session) RetryFailedTurn(ctx context.Context, baseTurnKey, nextAttemptK
 	if baseTurnKey == "" || nextAttemptKey == "" {
 		return errors.New("durable session retry requires non-empty baseTurnKey and nextAttemptKey")
 	}
+	if strings.HasPrefix(nextAttemptKey, inboxKeyPrefix) {
+		return fmt.Errorf("%w: retry key %q uses the reserved inbox prefix", durable.ErrConflict, nextAttemptKey)
+	}
 	if baseTurnKey == nextAttemptKey {
 		return fmt.Errorf("%w: nextAttemptKey must differ from baseTurnKey %q", durable.ErrConflict, baseTurnKey)
 	}
@@ -400,11 +406,15 @@ func (s *Session) RetryFailedTurn(ctx context.Context, baseTurnKey, nextAttemptK
 		if state.Active != 0 {
 			return sdk.ErrBusy
 		}
+		routed, err := tx.UserEntryRouted(durable.RootConversationID, baseRec.UserEntryID)
+		if err != nil {
+			return err
+		}
 		admitted, placed, err := s.admitRootTurnTx(op.ctx, tx, &state, boundaryAdmitRetry, admission{
 			submission: durable.TurnSubmission{
 				ConversationID: durable.RootConversationID, TurnKey: nextAttemptKey,
 				Kind: durable.SubmissionKindContinue, SourceEntryID: baseRec.UserEntryID,
-				InputHash: baseRec.InputHash, UserEntryID: baseRec.UserEntryID,
+				InputHash: baseRec.InputHash, UserEntryID: baseRec.UserEntryID, Routed: routed,
 			},
 			start: generationStart{Request: request}, entries: incomplete,
 			traceID: agent.IdentityFromContext(ctx).TraceID,

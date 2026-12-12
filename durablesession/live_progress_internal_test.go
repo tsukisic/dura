@@ -264,7 +264,7 @@ func TestAbortIfCanceledReReadsStatePreservingKeepAndClear(t *testing.T) {
 		}
 	})
 
-	t.Run("does_not_resurrect_cleared_keep", func(t *testing.T) {
+	t.Run("does_not_resurrect_cleared_input", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
 
@@ -298,10 +298,7 @@ func TestAbortIfCanceledReReadsStatePreservingKeepAndClear(t *testing.T) {
 		done := make(chan error, 1)
 		go func() { done <- s.Prompt(ctx, "abort me") }()
 		<-entered
-		if err := s.FollowUpKeep(agent.Message{
-			Role:    "user",
-			Content: []agent.Block{{Type: "text", Text: "to-be-cleared"}},
-		}); err != nil {
+		if err := s.FollowUp("to-be-cleared"); err != nil {
 			t.Fatal(err)
 		}
 		s.Abort()
@@ -313,7 +310,7 @@ func TestAbortIfCanceledReReadsStatePreservingKeepAndClear(t *testing.T) {
 		}
 		q, err := s.Queue(ctx, false)
 		if err != nil || len(q.FollowUp) != 0 || len(q.Steering) != 0 {
-			t.Fatalf("cleared keep entry resurrected after abort settlement: queue=%+v err=%v", q, err)
+			t.Fatalf("cleared input resurrected after abort settlement: queue=%+v err=%v", q, err)
 		}
 	})
 }

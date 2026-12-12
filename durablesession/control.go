@@ -10,18 +10,32 @@ import (
 )
 
 // Queue reads or clears the pending steering and follow-up inputs in one
-// transaction. A paused task keeps the same queue after process restart.
+// transaction. Clearing preserves inputs marked QueueOnAbortKeep.
 func (s *Session) Queue(ctx context.Context, clear bool) (sdk.Queue, error) {
 	var queue sdk.Queue
 	err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
-		state, err := readState(tx)
+		state, err := s.readStateTx(tx)
 		if err != nil {
 			return err
 		}
-		queue = sdk.QueueText(queuedToMessages(state.Steer), queuedToMessages(state.FollowUp))
-		if clear && (len(state.Steer) > 0 || len(state.FollowUp) > 0) {
-			state.Steer, state.FollowUp = nil, nil
-			return tx.PutDocument(stateDocument, state)
+		var steering, followUp []agent.Message
+		for _, item := range state.Inbox {
+			switch item.Mode {
+			case inboxSteer:
+				steering = append(steering, item.Input.Message)
+			case inboxFollowUp:
+				followUp = append(followUp, item.Input.Message)
+			}
+		}
+		queue = sdk.QueueText(steering, followUp)
+		if clear {
+			before := len(state.Inbox)
+			if err := withdrawQueuedInputs(tx, s.conversationID(), &state, "queue cleared"); err != nil {
+				return err
+			}
+			if len(state.Inbox) != before {
+				return s.putStateTx(tx, state)
+			}
 		}
 		return nil
 	})

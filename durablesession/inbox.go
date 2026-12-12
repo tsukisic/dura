@@ -2,7 +2,10 @@ package durablesession
 
 import (
 	"context"
+	"crypto/rand"
+	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/durable"
@@ -20,52 +23,119 @@ type QueuedMessage struct {
 	OnAbort string `json:"onAbort,omitempty"`
 }
 
-func (state *persistedState) pruneAbortedQueues() {
-	state.Steer = pruneAbortedQueue(state.Steer)
-	state.FollowUp = pruneAbortedQueue(state.FollowUp)
+// Internal inbox keys occupy a reserved namespace in both submissions and tasks.
+const inboxKeyPrefix = "dura:inbox:"
+
+type inboxMode string
+
+const (
+	inboxSteer    inboxMode = "steer"
+	inboxFollowUp inboxMode = "followUp"
+	inboxWrite    inboxMode = "write"
+)
+
+type inboxItem struct {
+	SubmissionID int64            `json:"submissionId"`
+	Mode         inboxMode        `json:"mode"`
+	Input        *QueuedMessage   `json:"input,omitempty"`
+	Write        *compactionWrite `json:"write,omitempty"`
 }
 
-func pruneAbortedQueue(queue []QueuedMessage) []QueuedMessage {
-	var kept []QueuedMessage
-	for _, item := range queue {
-		if item.OnAbort == QueueOnAbortKeep {
+func (state *persistedState) hasInboxMode(mode inboxMode) bool {
+	return slices.ContainsFunc(state.Inbox, func(item inboxItem) bool { return item.Mode == mode })
+}
+
+func (state *persistedState) hasQueuedInput() bool {
+	return state.hasInboxMode(inboxSteer) || state.hasInboxMode(inboxFollowUp)
+}
+
+func enqueueInput(tx *durable.Tx, convID string, state *persistedState, mode inboxMode, input QueuedMessage) error {
+	hash, err := hashTurnMessage(input.Message)
+	if err != nil {
+		return err
+	}
+	sub, err := tx.PutSubmission(durable.TurnSubmission{
+		ConversationID: convID, TurnKey: inboxKeyPrefix + "input:" + rand.Text(),
+		Kind: durable.SubmissionKindInput, Status: durable.SubmissionQueued, InputHash: hash,
+	})
+	if err != nil {
+		return err
+	}
+	state.Inbox = append(state.Inbox, inboxItem{SubmissionID: sub.ID, Mode: mode, Input: &input})
+	return putStateConv(tx, convID, *state)
+}
+
+func enqueueWrite(tx *durable.Tx, convID string, state *persistedState, taskID durable.TaskID, write compactionWrite) (bool, error) {
+	key := fmt.Sprintf("%swrite:%d", inboxKeyPrefix, taskID)
+	if _, err := tx.FindSubmissionByKey(convID, key); err == nil {
+		return false, nil
+	} else if !errors.Is(err, durable.ErrNotFound) {
+		return false, err
+	}
+	sub, err := tx.PutSubmission(durable.TurnSubmission{
+		ConversationID: convID, TurnKey: key, Kind: durable.SubmissionKindWrite, Status: durable.SubmissionQueued,
+	})
+	if err != nil {
+		return false, err
+	}
+	state.Inbox = append(state.Inbox, inboxItem{SubmissionID: sub.ID, Mode: inboxWrite, Write: &write})
+	return true, putStateConv(tx, convID, *state)
+}
+
+func withdrawQueuedInputs(tx *durable.Tx, convID string, state *persistedState, reason string) error {
+	kept := state.Inbox[:0]
+	for _, item := range state.Inbox {
+		if item.Mode == inboxWrite || item.Input.OnAbort == QueueOnAbortKeep {
 			kept = append(kept, item)
+			continue
+		}
+		sub, err := queuedReceipt(tx, convID, item)
+		if err != nil {
+			return err
+		}
+		sub.Status, sub.Error = durable.SubmissionWithdrawn, reason
+		if _, err := tx.UpdateSubmission(sub); err != nil {
+			return err
 		}
 	}
-	return kept
+	clear(state.Inbox[len(kept):])
+	state.Inbox = kept
+	return nil
 }
 
-func queuedToMessages(queue []QueuedMessage) []agent.Message {
-	if len(queue) == 0 {
-		return nil
+func queuedReceipt(tx *durable.Tx, convID string, item inboxItem) (durable.TurnSubmission, error) {
+	sub, err := tx.SubmissionByID(item.SubmissionID)
+	if err != nil {
+		return sub, err
 	}
-	msgs := make([]agent.Message, len(queue))
-	for i, item := range queue {
-		msgs[i] = item.Message
+	kind := durable.SubmissionKindInput
+	if item.Mode == inboxWrite {
+		kind = durable.SubmissionKindWrite
 	}
-	return msgs
+	if sub.ConversationID != convID || sub.Status != durable.SubmissionQueued || sub.Kind != kind ||
+		sub.IsPrimary || sub.GenerationID != 0 || sub.PlacedEntryID != "" {
+		return sub, fmt.Errorf("%w: invalid inbox submission %d in %q", durable.ErrConflict, item.SubmissionID, convID)
+	}
+	return sub, nil
 }
 
-func takeQueuedMessages(queue *[]QueuedMessage, mode sdk.QueueMode) []agent.Message {
-	msgs := queuedToMessages(*queue)
-	taken := sdk.TakeQueued(&msgs, mode)
-	if mode == sdk.QueueAll {
-		*queue = nil
-	} else {
-		(*queue)[0] = QueuedMessage{}
-		if *queue = (*queue)[1:]; len(*queue) == 0 {
-			*queue = nil
-		}
+func attachQueuedInput(tx *durable.Tx, convID string, item inboxItem, generation durable.TaskID, entryID string, primary bool) (durable.TurnSubmission, error) {
+	sub, err := queuedReceipt(tx, convID, item)
+	if err != nil {
+		return sub, err
 	}
-	return taken
+	sub.GenerationID, sub.Status, sub.IsPrimary = generation, durable.SubmissionRunning, primary
+	sub.UserEntryID, sub.PlacedEntryID = entryID, entryID
+	return tx.UpdateSubmission(sub)
 }
 
 type compactionWrite struct {
-	TaskID durable.TaskID   `json:"taskId"`
 	Tail   string           `json:"tail"`
 	Reason string           `json:"reason"`
 	Entry  transcript.Entry `json:"entry"`
 }
+
+const staleCompaction = "compaction selection is stale"
 
 type compactionPlacement struct {
 	write    compactionWrite
@@ -76,7 +146,7 @@ func (p compactionPlacement) event() agent.Event {
 	entry := p.write.Entry
 	event := agent.Event{Type: agent.EventCompactionEnd, Reason: p.write.Reason, Background: true, Usage: entry.Usage}
 	if p.messages == nil {
-		event.Error = "compaction selection is stale"
+		event.Error = staleCompaction
 		return event
 	}
 	event.EntryID, event.StopReason, event.Message = entry.ID, entry.StopReason, &p.messages[0]
@@ -106,10 +176,8 @@ type inboxOptions struct {
 
 type inboxResult struct {
 	Placements           []compactionPlacement
-	Placed, Stale        int
-	Selected             []agent.Message
+	Selected             []inboxItem
 	Entries              []transcript.Entry
-	EntryIDs             []string
 	HasWork, MaxTurnsHit bool
 }
 
@@ -120,10 +188,10 @@ func placeInbox(ctx context.Context, tx *durable.Tx, convID string, state *persi
 	if (opts.Boundary == boundaryRestore || opts.Boundary == boundaryIdleFlush) && state.Active != 0 {
 		return res, nil
 	}
-	if opts.Boundary == boundaryAdmitQueued && len(state.Steer) == 0 && len(state.FollowUp) == 0 {
+	if opts.Boundary == boundaryAdmitQueued && !state.hasQueuedInput() {
 		return res, nil
 	}
-	if len(state.CompactionWrites) > 0 {
+	if state.hasInboxMode(inboxWrite) {
 		records, err := tx.Entries(convID)
 		if err != nil {
 			return res, err
@@ -139,8 +207,16 @@ func placeInbox(ctx context.Context, tx *durable.Tx, convID string, state *persi
 		if tree.Head() != state.head() {
 			return res, transcript.ErrStoreConflict
 		}
-		for _, write := range state.CompactionWrites {
-			placement := compactionPlacement{write: write}
+		for _, item := range state.Inbox {
+			if item.Mode != inboxWrite {
+				continue
+			}
+			sub, err := queuedReceipt(tx, convID, item)
+			if err != nil {
+				return res, err
+			}
+			write := item.Write
+			placement := compactionPlacement{write: *write}
 			if tree.CanPlaceCompaction(write.Tail, write.Entry.Compaction.FirstKeptID) {
 				entry := &placement.write.Entry
 				entry.ParentID = state.head()
@@ -152,21 +228,23 @@ func placeInbox(ctx context.Context, tx *durable.Tx, convID string, state *persi
 				}
 				tree.AppendValidated(*entry)
 				placement.messages = tree.Messages()
-				res.Placed++
-				res.EntryIDs = append(res.EntryIDs, entry.ID)
+				sub.Status, sub.PlacedEntryID = durable.SubmissionCompleted, entry.ID
 			} else {
-				res.Stale++
+				sub.Status, sub.Error = durable.SubmissionStale, staleCompaction
+			}
+			if _, err := tx.UpdateSubmission(sub); err != nil {
+				return res, err
 			}
 			res.Placements = append(res.Placements, placement)
 		}
-		state.CompactionWrites = nil
+		state.Inbox = slices.DeleteFunc(state.Inbox, func(item inboxItem) bool { return item.Mode == inboxWrite })
 		if err := putStateConv(tx, convID, *state); err != nil {
 			return res, err
 		}
 	}
 	switch opts.Boundary {
 	case boundaryTurnAdvance:
-		res.HasWork = len(state.Steer) > 0 || opts.ContinueTools || len(state.FollowUp) > 0
+		res.HasWork = state.hasQueuedInput() || opts.ContinueTools
 		if !res.HasWork {
 			return res, nil
 		}
@@ -179,19 +257,29 @@ func placeInbox(ctx context.Context, tx *durable.Tx, convID string, state *persi
 	default:
 		return res, nil
 	}
-	if len(state.Steer) > 0 {
-		res.Selected = takeQueuedMessages(&state.Steer, opts.SteeringMode)
-	} else if opts.Boundary == boundaryAdmitQueued || !opts.ContinueTools {
-		res.Selected = takeQueuedMessages(&state.FollowUp, opts.FollowUpMode)
+	mode, count := inboxFollowUp, opts.FollowUpMode
+	if state.hasInboxMode(inboxSteer) {
+		mode, count = inboxSteer, opts.SteeringMode
+	} else if opts.Boundary == boundaryTurnAdvance && opts.ContinueTools {
+		return res, nil
 	}
+	state.Inbox = slices.DeleteFunc(state.Inbox, func(item inboxItem) bool {
+		if item.Mode != mode || (count != sdk.QueueAll && len(res.Selected) > 0) {
+			return false
+		}
+		res.Selected = append(res.Selected, item)
+		return true
+	})
 	if opts.Boundary == boundaryTurnAdvance {
-		for _, input := range res.Selected {
-			entry := transcript.MessageEntry(input)
+		for _, item := range res.Selected {
+			entry := transcript.MessageEntry(item.Input.Message)
 			if err := appendEntryConv(tx, convID, state, &entry); err != nil {
 				return res, err
 			}
+			if _, err := attachQueuedInput(tx, convID, item, state.Active, entry.ID, false); err != nil {
+				return res, err
+			}
 			res.Entries = append(res.Entries, entry)
-			res.EntryIDs = append(res.EntryIDs, entry.ID)
 		}
 	}
 	return res, nil
@@ -248,7 +336,7 @@ func (s *Session) admitRootTurnTx(
 	return sub, res.Placements, nil
 }
 
-func (s *Session) flushIdleCompactionWrites(ctx context.Context) ([]compactionPlacement, error) {
+func (s *Session) flushIdleWrites(ctx context.Context) ([]compactionPlacement, error) {
 	var res inboxResult
 	err := s.rt.Transaction(ctx, func(tx *durable.Tx) error {
 		state, err := s.readStateTx(tx)

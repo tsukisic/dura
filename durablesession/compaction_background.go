@@ -108,26 +108,32 @@ func (s *Session) settleBackgroundCompaction(
 	s.mu.Unlock()
 	id := task.Task().ID
 	err := task.Commit(ctx, func(tx *durable.Tx) error {
-		if err := s.recordCompactionUsage(tx, input.Model, usage); err != nil {
-			return err
-		}
 		if entry == nil {
+			if err := s.recordCompactionUsage(tx, input.Model, usage); err != nil {
+				return err
+			}
 			return completeCompaction(tx, compactionResult{}, reason)
 		}
 		state, err := s.readStateTx(tx)
 		if err != nil {
 			return err
 		}
-		state.CompactionWrites = append(state.CompactionWrites, compactionWrite{
-			TaskID: id, Tail: input.Tail, Reason: input.Reason, Entry: *entry,
+		added, err := enqueueWrite(tx, s.conversationID(), &state, id, compactionWrite{
+			Tail: input.Tail, Reason: input.Reason, Entry: *entry,
 		})
-		if state.Active == 0 && (s.isChild() || idle) {
-			res, err = placeInbox(ctx, tx, s.conversationID(), &state, inboxOptions{Boundary: boundaryBackgroundWrite})
-		} else {
-			err = s.putStateTx(tx, state)
-		}
 		if err != nil {
 			return err
+		}
+		if added {
+			if err := s.recordCompactionUsage(tx, input.Model, usage); err != nil {
+				return err
+			}
+			if state.Active == 0 && (s.isChild() || idle) {
+				res, err = placeInbox(ctx, tx, s.conversationID(), &state, inboxOptions{Boundary: boundaryBackgroundWrite})
+				if err != nil {
+					return err
+				}
+			}
 		}
 		if len(res.Placements) > 0 {
 			placements := res.Placements

@@ -214,6 +214,9 @@ func TestClassifySettledRunUsesNativeSubmissionForUnkeyedGeneration(t *testing.T
 				raw.Submissions = append(raw.Submissions,
 					durable.TurnSubmission{Kind: durable.SubmissionKindWrite, ConversationID: durable.RootConversationID, TurnKey: "write", Status: durable.SubmissionCompleted},
 					durable.TurnSubmission{Kind: durable.SubmissionKindInput, ConversationID: durable.RootConversationID, TurnKey: "attached", GenerationID: gen, Status: durable.SubmissionRunning},
+					durable.TurnSubmission{Kind: durable.SubmissionKindWrite, ConversationID: durable.RootConversationID, TurnKey: "stale", Status: durable.SubmissionStale},
+					durable.TurnSubmission{Kind: durable.SubmissionKindInput, ConversationID: durable.RootConversationID, TurnKey: "queued", Status: durable.SubmissionQueued},
+					durable.TurnSubmission{Kind: durable.SubmissionKindInput, ConversationID: durable.RootConversationID, TurnKey: "withdrawn", Status: durable.SubmissionWithdrawn},
 				)
 			}
 

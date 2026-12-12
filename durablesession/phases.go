@@ -133,9 +133,9 @@ func (s *Session) prepare(ctx context.Context, task *durable.TaskContext) error 
 		request.System = appendPromptSection(*start.SystemPrompt, sessionCtx)
 	}
 
-	var routedEntryIDs []string
+	var routedSubmissionIDs []int64
 	if hooks := s.currentHooks(); hooks != nil {
-		sid, prompts, err := s.unroutedUserPrompts(ctx)
+		sid, prompts, err := s.unroutedUserPrompts(ctx, snapshot.ID)
 		if err != nil {
 			s.releasePin()
 			return err
@@ -160,7 +160,7 @@ func (s *Session) prepare(ctx context.Context, task *durable.TaskContext) error 
 				if text != "" {
 					contexts = append(contexts, text)
 				}
-				routedEntryIDs = append(routedEntryIDs, item.EntryID)
+				routedSubmissionIDs = append(routedSubmissionIDs, item.SubmissionID)
 			}
 			request.PromptContext = strings.Join(contexts, "\n\n")
 			if request.PromptContext != "" {
@@ -185,12 +185,11 @@ func (s *Session) prepare(ctx context.Context, task *durable.TaskContext) error 
 		if state.Aborted {
 			return s.finishTask(tx, &state, context.Canceled.Error())
 		}
-		if len(routedEntryIDs) > 0 {
-			if state.RoutedUserEntries == nil {
-				state.RoutedUserEntries = make(map[string]bool)
-			}
-			for _, id := range routedEntryIDs {
-				state.RoutedUserEntries[id] = true
+		if len(routedSubmissionIDs) > 0 {
+			for _, id := range routedSubmissionIDs {
+				if err := tx.MarkSubmissionRouted(snapshot.ID, id); err != nil {
+					return err
+				}
 			}
 			state.ActivePromptContext = request.PromptContext
 			state.PromptContextEntryID = request.PromptContextEntryID

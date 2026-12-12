@@ -13,6 +13,7 @@ type admission struct {
 	submission durable.TurnSubmission
 	start      generationStart
 	entries    []transcript.Entry
+	queued     []inboxItem
 	traceID    string
 }
 
@@ -56,6 +57,21 @@ func (s *Session) admitSubmission(tx *durable.Tx, state *persistedState, in admi
 		if err := appendEntryConv(tx, convID, state, entry); err != nil {
 			return durable.TurnSubmission{}, err
 		}
+	}
+	if len(in.queued) > 0 {
+		inputs := in.entries[len(in.entries)-len(in.queued):]
+		// Keep the final user entry as the turn anchor, including for a retry.
+		for i, item := range in.queued {
+			primary := i == len(inputs)-1
+			receipt, err := attachQueuedInput(tx, convID, item, id, inputs[i].ID, primary)
+			if err != nil {
+				return durable.TurnSubmission{}, err
+			}
+			if primary {
+				sub = receipt
+			}
+		}
+		return sub, nil
 	}
 	if len(in.entries) == 0 {
 		if err := putStateConv(tx, convID, *state); err != nil {

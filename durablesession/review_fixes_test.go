@@ -420,9 +420,11 @@ func TestPreToolUsePersistedDecisionEnforcedWithoutHooksOnReopen(t *testing.T) {
 // TestBeforePromptRoutesAllQueueAllEntriesInOrder verifies P1-Hook-4:
 // When QueueAll drains multiple Steer/FollowUp prompts in one commit, BeforePrompt
 // receives every new user entry in submission order, merges returned contexts,
-// and marks all entry IDs as routed in the same transaction.
+// and commits each submission route with its checkpoint.
 func TestBeforePromptRoutesAllQueueAllEntriesInOrder(t *testing.T) {
-	ctx := context.Background()
+	t.Setenv("HOME", t.TempDir())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	dbPath := filepath.Join(t.TempDir(), "queueall-hooks.sqlite")
 
 	var (
@@ -434,10 +436,14 @@ func TestBeforePromptRoutesAllQueueAllEntriesInOrder(t *testing.T) {
 	)
 	waitTool := rfSimpleTool{
 		name: "hold",
-		exec: func(_ context.Context, _ json.RawMessage) ([]agent.Block, error) {
+		exec: func(ctx context.Context, _ json.RawMessage) ([]agent.Block, error) {
 			close(toolEntered)
-			<-releaseTool
-			return []agent.Block{{Type: "text", Text: "held"}}, nil
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-releaseTool:
+				return []agent.Block{{Type: "text", Text: "held"}}, nil
+			}
 		},
 	}
 
@@ -451,7 +457,9 @@ func TestBeforePromptRoutesAllQueueAllEntriesInOrder(t *testing.T) {
 			}, nil
 		default:
 			mu.Lock()
-			secondReq = req
+			if len(secondReq.Messages) == 0 {
+				secondReq = req
+			}
 			mu.Unlock()
 			return agent.Reply{StopReason: "stop", Content: []agent.Block{{Type: "text", Text: "all-done"}}}, nil
 		}
@@ -475,13 +483,19 @@ func TestBeforePromptRoutesAllQueueAllEntriesInOrder(t *testing.T) {
 	defer s.Close()
 
 	// Enable QueueAll for steering so all queued steer prompts drain in one commit.
-	_ = s.Controls().SetQueueMode(true, sdk.QueueAll)
+	if err := s.Controls().SetQueueMode(true, sdk.QueueAll); err != nil {
+		t.Fatal(err)
+	}
 
 	done := make(chan error, 1)
 	go func() {
 		done <- s.Prompt(ctx, "initial")
 	}()
-	<-toolEntered
+	select {
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	case <-toolEntered:
+	}
 
 	if err := s.Steer("steer-1"); err != nil {
 		t.Fatal(err)
@@ -490,6 +504,9 @@ func TestBeforePromptRoutesAllQueueAllEntriesInOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := s.Steer("steer-3"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.FollowUp("follow-up"); err != nil {
 		t.Fatal(err)
 	}
 	close(releaseTool)
@@ -503,7 +520,30 @@ func TestBeforePromptRoutesAllQueueAllEntriesInOrder(t *testing.T) {
 	gotReq := secondReq
 	mu.Unlock()
 
-	want := []string{"initial", "steer-1", "steer-2", "steer-3"}
+	if err := s.Transaction(ctx, func(tx *durable.Tx) error {
+		primary, err := tx.LatestSubmission(durable.RootConversationID)
+		if err != nil {
+			return err
+		}
+		group, err := tx.GenerationSubmissions(primary.GenerationID)
+		if err != nil {
+			return err
+		}
+		if len(group) != 5 {
+			t.Fatalf("generation receipts: %+v", group)
+		}
+		for i, sub := range group {
+			if sub.IsPrimary != (i == 0) || sub.Status != durable.SubmissionCompleted ||
+				!sub.Routed || sub.PlacedEntryID == "" || sub.CommitSeq != primary.CommitSeq {
+				t.Fatalf("in-turn receipt: %+v", sub)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	want := []string{"initial", "steer-1", "steer-2", "steer-3", "follow-up"}
 	if len(gotPrompts) != len(want) {
 		t.Fatalf("BeforePrompt calls = %v, want %v", gotPrompts, want)
 	}
@@ -537,7 +577,9 @@ func TestBeforePromptRoutesAllQueueAllEntriesInOrder(t *testing.T) {
 // Prompt returns immediately, Close returns within the bounded drain (<1s),
 // and queue overflow drops non-blockingly with hook_notify_dropped trace events.
 func TestAsyncNotifyHooksNeverBlockPromptOrClose(t *testing.T) {
-	ctx := context.Background()
+	t.Setenv("HOME", t.TempDir())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
 	dbPath := filepath.Join(t.TempDir(), "notify-nonblock.sqlite")
 	tracePath := filepath.Join(t.TempDir(), "trace.jsonl")
 	rec, err := trace.OpenRecorder(tracePath)

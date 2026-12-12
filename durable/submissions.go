@@ -149,13 +149,19 @@ func (tx *Tx) PutSubmission(sub TurnSubmission) (TurnSubmission, error) {
 			error = excluded.error,
 			notify_task_id = excluded.notify_task_id,
 			notify_key = excluded.notify_key,
+			is_primary = excluded.is_primary,
 			placed_entry_id = excluded.placed_entry_id,
 			source_entry_id = excluded.source_entry_id,
 			routed = excluded.routed,
 			commit_seq = excluded.commit_seq
 		WHERE submissions.`+liveSubmission+`
 			AND submissions.kind = excluded.kind
-			AND submissions.is_primary = excluded.is_primary
+			AND (submissions.is_primary = excluded.is_primary OR (
+				submissions.kind = 'input' AND submissions.is_primary = 0 AND submissions.status = 'queued'
+				AND submissions.generation_id = 0 AND submissions.placed_entry_id = ''
+				AND excluded.is_primary = 1 AND excluded.status = 'running' AND excluded.generation_id <> 0
+				AND excluded.placed_entry_id <> '' AND excluded.placed_entry_id = excluded.user_entry_id
+			))
 			AND (submissions.generation_id = 0 OR submissions.generation_id = excluded.generation_id)
 			AND (submissions.status = 'queued' OR excluded.status <> 'queued')
 			AND (submissions.placed_entry_id = '' OR submissions.placed_entry_id = excluded.placed_entry_id)
@@ -194,7 +200,7 @@ func (tx *Tx) UpdateSubmission(sub TurnSubmission) (TurnSubmission, error) {
 		return TurnSubmission{}, err
 	}
 	if sub.ConversationID != stored.ConversationID || sub.TurnKey != stored.TurnKey ||
-		sub.Kind != stored.Kind || sub.IsPrimary != stored.IsPrimary {
+		sub.Kind != stored.Kind || (stored.IsPrimary && !sub.IsPrimary) {
 		return TurnSubmission{}, fmt.Errorf("%w: changed identity of submission %d", ErrConflict, sub.ID)
 	}
 	if sub.CommitSeq != stored.CommitSeq {
@@ -212,6 +218,18 @@ func (tx *Tx) SubmissionByKey(convID, turnKey string) (TurnSubmission, error) {
 		convID = RootConversationID
 	}
 	return scanSubmission(tx.row(submissionByKey, convID, turnKey))
+}
+
+// FindSubmissionByKey includes independent inbox items and their terminal receipts.
+func (tx *Tx) FindSubmissionByKey(convID, turnKey string) (TurnSubmission, error) {
+	if err := tx.check(); err != nil {
+		return TurnSubmission{}, err
+	}
+	if convID == "" {
+		convID = RootConversationID
+	}
+	return scanSubmission(tx.row("SELECT "+submissionColumns+` FROM submissions
+  WHERE conversation_id = ? AND turn_key = ?`, convID, turnKey))
 }
 
 // SubmissionByGeneration reads the submission that owns a generation task.
@@ -249,6 +267,48 @@ func (tx *Tx) QueuedSubmissions(convID string) ([]TurnSubmission, error) {
 func (tx *Tx) GenerationSubmissions(genID TaskID) ([]TurnSubmission, error) {
 	return tx.querySubmissions("SELECT "+submissionColumns+` FROM submissions
 		WHERE generation_id = ? AND generation_id <> 0 ORDER BY id ASC`, genID)
+}
+
+// UnroutedGenerationInputs returns user anchors in transcript placement order.
+func (tx *Tx) UnroutedGenerationInputs(genID TaskID) ([]TurnSubmission, error) {
+	return tx.querySubmissions("SELECT "+submissionColumns+` FROM submissions
+  WHERE generation_id = ? AND generation_id <> 0 AND status = 'running' AND routed = 0
+    AND user_entry_id <> '' AND (placed_entry_id <> '' OR source_entry_id <> '')
+  ORDER BY (SELECT seq FROM entries WHERE conversation_id = submissions.conversation_id
+              AND id = submissions.user_entry_id), id`, genID)
+}
+
+// MarkSubmissionRouted records a successful user route for the current generation.
+func (tx *Tx) MarkSubmissionRouted(genID TaskID, id int64) error {
+	if err := tx.check(); err != nil {
+		return err
+	}
+	seq, err := tx.commitSequence()
+	if err != nil {
+		return err
+	}
+	result, err := tx.exec(`UPDATE submissions SET routed = 1, commit_seq = ?
+  WHERE generation_id = ? AND id = ? AND status = 'running' AND routed = 0
+    AND user_entry_id <> '' AND (placed_entry_id <> '' OR source_entry_id <> '')`, seq, genID, id)
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err == nil && count != 1 {
+		return fmt.Errorf("%w: cannot route submission %d for generation %d", ErrConflict, id, genID)
+	}
+	return err
+}
+
+// UserEntryRouted reports whether any attempt has already routed this user anchor.
+func (tx *Tx) UserEntryRouted(convID, entryID string) (bool, error) {
+	if err := tx.check(); err != nil {
+		return false, err
+	}
+	var routed bool
+	err := tx.row(`SELECT EXISTS (SELECT 1 FROM submissions
+  WHERE conversation_id = ? AND user_entry_id = ? AND routed = 1)`, convID, entryID).Scan(&routed)
+	return routed, err
 }
 
 func (tx *Tx) querySubmissions(query string, args ...any) ([]TurnSubmission, error) {
@@ -342,7 +402,7 @@ func (tx *Tx) LatestSubmission(convID string) (TurnSubmission, error) {
 		convID = RootConversationID
 	}
 	return scanSubmission(tx.row("SELECT "+submissionColumns+` FROM submissions
-		WHERE conversation_id = ? AND is_primary = 1 ORDER BY id DESC LIMIT 1`, convID))
+		WHERE conversation_id = ? AND is_primary = 1 ORDER BY generation_id DESC, id DESC LIMIT 1`, convID))
 }
 
 // SubscribeSubmission binds a waiting task and signal key to a running submission.

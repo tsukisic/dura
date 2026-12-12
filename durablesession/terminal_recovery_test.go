@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -73,7 +74,7 @@ func TestTerminalGenerationRecovery(t *testing.T) {
 			if tc.task == durable.Canceled {
 				wantQueued = 0
 			}
-			if err != nil || state.Aborted || len(state.Steer) != wantQueued || len(state.FollowUp) != wantQueued {
+			if err != nil || state.Aborted || len(state.Inbox) != 2*wantQueued {
 				t.Fatalf("settled queues = %+v, %v", state, err)
 			}
 			progress, err := s.Progress(ctx)
@@ -129,9 +130,13 @@ func seedTerminalGeneration(t *testing.T, ctx context.Context, path string, stat
 	}
 	var id durable.TaskID
 	if err := rt.Transaction(ctx, func(tx *durable.Tx) error {
-		state := persistedState{
-			Steer:    []QueuedMessage{{Message: textMessage("user", "queued steer")}},
-			FollowUp: []QueuedMessage{{Message: textMessage("user", "queued follow-up")}},
+		var state persistedState
+		for _, mode := range []inboxMode{inboxSteer, inboxFollowUp} {
+			if err := enqueueInput(tx, durable.RootConversationID, &state, mode, QueuedMessage{
+				Message: textMessage("user", "queued "+string(mode)),
+			}); err != nil {
+				return err
+			}
 		}
 		sub, err := s.admitSubmission(tx, &state, admission{
 			submission: durable.TurnSubmission{ConversationID: durable.RootConversationID, TurnKey: "seed"},
@@ -358,6 +363,8 @@ func TestRetryAndQueueAllUseNativeSubmissionsAfterReopen(t *testing.T) {
 					t.Errorf("retry messages: %+v", request.Messages)
 				}
 			case 3:
+				return agent.Reply{}, errors.New("leave previously queued items pending")
+			case 4:
 				tail := request.Messages[len(request.Messages)-2:]
 				if tail[0].Content[0].Text != "queue one" || tail[1].Content[0].Text != "queue two" {
 					t.Errorf("queue order: %+v", tail)
@@ -366,7 +373,12 @@ func TestRetryAndQueueAllUseNativeSubmissionsAfterReopen(t *testing.T) {
 			return agent.Reply{Content: []agent.Block{{Type: "text", Text: "answer"}}, StopReason: "stop"}, nil
 		},
 	)}
-	s, err := Open(ctx, path, config)
+	var hookEvents []BeforePromptEvent
+	opts := Options{Hooks: HookFuncs{OnBeforePrompt: func(_ context.Context, event BeforePromptEvent) (BeforePromptResult, error) {
+		hookEvents = append(hookEvents, event)
+		return BeforePromptResult{}, nil
+	}}}
+	s, err := OpenWithOptions(ctx, path, config, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -390,20 +402,30 @@ func TestRetryAndQueueAllUseNativeSubmissionsAfterReopen(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// The queued rows predate this prompt, but their generation starts after it.
+	later, err := s.PromptWithKey(ctx, "later", "later prompt")
+	if err != nil || later.Status != "failed" {
+		t.Fatalf("later outcome: %+v, %v", later, err)
+	}
 	if err := s.Resume(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	reopened, err := Open(ctx, path, config)
+	reopened, err := OpenWithOptions(ctx, path, config, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
 	s = reopened
-	if err := s.RetryFailedTurn(ctx, "base", "retry"); err != nil || calls != 3 {
+	if err := s.RetryFailedTurn(ctx, "base", "retry"); err != nil || calls != 4 {
 		t.Fatalf("replay retry: provider calls=%d, %v", calls, err)
 	}
+	if len(hookEvents) != 4 || hookEvents[0].EventID != base.UserEntryID ||
+		hookEvents[1].EventID != later.UserEntryID || hookEvents[2].Prompt != "queue one" || hookEvents[3].Prompt != "queue two" {
+		t.Fatalf("hooks should route the original and each queued item once: %+v", hookEvents)
+	}
+	var latestGeneration durable.TaskID
 	if err := s.Transaction(ctx, func(tx *durable.Tx) error {
 		retry, err := tx.SubmissionByKey(durable.RootConversationID, "retry")
 		if err != nil {
@@ -412,6 +434,25 @@ func TestRetryAndQueueAllUseNativeSubmissionsAfterReopen(t *testing.T) {
 		queued, err := tx.LatestSubmission(durable.RootConversationID)
 		if err != nil {
 			return err
+		}
+		latestGeneration = queued.GenerationID
+		laterSubmission, err := tx.SubmissionByKey(durable.RootConversationID, "later")
+		if err != nil {
+			return err
+		}
+		group, err := tx.GenerationSubmissions(queued.GenerationID)
+		if err != nil {
+			return err
+		}
+		if len(group) != 2 || group[0].IsPrimary || !group[1].IsPrimary || group[1].ID != queued.ID {
+			t.Fatalf("QueueAll receipts: %+v", group)
+		}
+		for i, sub := range group {
+			if sub.Status != durable.SubmissionCompleted || sub.CommitSeq != queued.CommitSeq || sub.ID >= laterSubmission.ID ||
+				sub.UserEntryID != hookEvents[i+2].EventID || sub.PlacedEntryID != sub.UserEntryID ||
+				!sub.Routed || sub.AnswerEntryID != queued.AnswerEntryID || sub.AnswerEntryID == "" {
+				t.Fatalf("QueueAll settlement: %+v", sub)
+			}
 		}
 		user, err := tx.EntryByID(durable.RootConversationID, queued.UserEntryID)
 		if err != nil {
@@ -426,11 +467,21 @@ func TestRetryAndQueueAllUseNativeSubmissionsAfterReopen(t *testing.T) {
 			return err
 		}
 		if retry.Status != durable.SubmissionCompleted || retry.UserEntryID != base.UserEntryID ||
+			retry.Kind != durable.SubmissionKindContinue || retry.SourceEntryID != base.UserEntryID || retry.PlacedEntryID != "" || !retry.Routed ||
 			retry.InputHash != hashTurnPrompt("original") || queued.Status != durable.SubmissionCompleted ||
-			queued.TurnKey == "retry" || queued.InputHash != "" || entry.Message.Content[0].Text != "queue two" ||
-			state.Active != 0 || len(state.FollowUp) != 0 {
+			queued.TurnKey == "retry" || queued.InputHash == "" || entry.Message.Content[0].Text != "queue two" ||
+			state.Active != 0 || len(state.Inbox) != 0 {
 			t.Errorf("retry=%+v queued=%+v last user=%+v active=%d follow-ups=%d",
-				retry, queued, entry.Message, state.Active, len(state.FollowUp))
+				retry, queued, entry.Message, state.Active, len(state.Inbox))
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := durable.ReadRecentConversationSnapshot(ctx, path, durable.RootConversationID, func(view durable.ConversationSnapshot) error {
+		if len(view.Submissions) != 2 || view.Submissions[0].TurnKey != "later" ||
+			view.Submissions[1].GenerationID != latestGeneration {
+			return fmt.Errorf("recent generation receipts: %+v", view.Submissions)
 		}
 		return nil
 	}); err != nil {

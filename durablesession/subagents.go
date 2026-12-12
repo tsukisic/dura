@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -172,6 +173,10 @@ func (s *Session) SubmitChildTurnTx(tx *durable.Tx, req ChildTurnRequest) (Child
 	}
 	if req.TurnKey == "" {
 		return ChildTurnReceipt{}, errors.New("durablesession: child turn requires a turn key")
+	}
+
+	if strings.HasPrefix(req.TurnKey, inboxKeyPrefix) || strings.HasPrefix(req.ConversationID, inboxKeyPrefix) {
+		return ChildTurnReceipt{}, fmt.Errorf("%w: child turn uses the reserved inbox prefix", durable.ErrConflict)
 	}
 
 	inputHash := hashTurnPrompt(req.Prompt)
@@ -432,11 +437,13 @@ func EnqueueFollowUpKeepTx(tx *durable.Tx, convID string, text string) error {
 	if err != nil {
 		return err
 	}
-	state.FollowUp = append(state.FollowUp, QueuedMessage{
+	if convID == "" {
+		convID = durable.RootConversationID
+	}
+	return enqueueInput(tx, convID, &state, inboxFollowUp, QueuedMessage{
 		Message: textMessage("user", text),
 		OnAbort: QueueOnAbortKeep,
 	})
-	return putStateConv(tx, convID, state)
 }
 
 // SubmissionSummaryTx returns the assistant answer text for a settled submission.

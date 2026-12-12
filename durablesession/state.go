@@ -39,23 +39,20 @@ type TurnOutcome struct {
 }
 
 type persistedState struct {
-	Active               durable.TaskID    `json:"active,omitempty"`
-	TraceID              string            `json:"traceId,omitempty"`
-	SessionID            string            `json:"sessionId,omitempty"`
-	SessionHookApplied   bool              `json:"sessionHookApplied,omitempty"`
-	SessionContext       string            `json:"sessionContext,omitempty"`
-	ActivePromptContext  string            `json:"activePromptContext,omitempty"`
-	PromptContextEntryID string            `json:"promptContextEntryId,omitempty"`
-	RoutedUserEntries    map[string]bool   `json:"routedUserEntries,omitempty"`
-	NextModel            string            `json:"nextModel,omitempty"` // selection awaiting a transcript entry
-	Count                int               `json:"count"`
-	Head                 string            `json:"head,omitempty"`
-	Steer                []QueuedMessage   `json:"steer,omitempty"`
-	FollowUp             []QueuedMessage   `json:"followUp,omitempty"`
-	LastToolTasks        []durable.TaskID  `json:"lastToolTasks,omitempty"`
-	CompactionWrites     []compactionWrite `json:"compactionWrites,omitempty"`
-	Aborted              bool              `json:"aborted,omitempty"`
-	TurnCount            int               `json:"turnCount,omitempty"`
+	Inbox                []inboxItem      `json:"inbox,omitempty"`
+	Active               durable.TaskID   `json:"active,omitempty"`
+	TraceID              string           `json:"traceId,omitempty"`
+	SessionID            string           `json:"sessionId,omitempty"`
+	SessionHookApplied   bool             `json:"sessionHookApplied,omitempty"`
+	SessionContext       string           `json:"sessionContext,omitempty"`
+	ActivePromptContext  string           `json:"activePromptContext,omitempty"`
+	PromptContextEntryID string           `json:"promptContextEntryId,omitempty"`
+	NextModel            string           `json:"nextModel,omitempty"` // selection awaiting a transcript entry
+	Count                int              `json:"count"`
+	Head                 string           `json:"head,omitempty"`
+	LastToolTasks        []durable.TaskID `json:"lastToolTasks,omitempty"`
+	Aborted              bool             `json:"aborted,omitempty"`
+	TurnCount            int              `json:"turnCount,omitempty"`
 }
 
 func (state persistedState) head() string {
@@ -451,7 +448,9 @@ func (s *Session) settleGenerationTx(tx *durable.Tx, task durable.Task) error {
 	}
 	status := generationSubmissionStatus(task, state.Aborted)
 	if status == durable.SubmissionCanceled {
-		state.pruneAbortedQueues()
+		if err := withdrawQueuedInputs(tx, convID, &state, "aborted"); err != nil {
+			return err
+		}
 	}
 	if task.Status == durable.Faulted {
 		code := "task_faulted"

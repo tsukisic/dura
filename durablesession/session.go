@@ -479,7 +479,9 @@ func (s *Session) abortParked(id durable.TaskID) {
 			return err
 		}
 		state.Aborted = true
-		state.pruneAbortedQueues()
+		if err := withdrawQueuedInputs(tx, s.conversationID(), &state, "aborted"); err != nil {
+			return err
+		}
 		if err := s.putStateTx(tx, state); err != nil {
 			return err
 		}
@@ -671,7 +673,7 @@ func (s *Session) hasQueuedInput(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return len(state.Steer) > 0 || len(state.FollowUp) > 0, nil
+	return state.hasQueuedInput(), nil
 }
 
 func (s *Session) submitRoot(ctx context.Context, message *agent.Message, start generationStart) (durable.TaskID, []transcript.Entry, error) {
@@ -707,11 +709,16 @@ func (s *Session) submitRoot(ctx context.Context, message *agent.Message, start 
 		if res, err = placeInbox(ctx, tx, s.conversationID(), &state, opts); err != nil {
 			return err
 		}
-		inputs := res.Selected
+		var inputs []agent.Message
 		if message != nil {
 			inputs = []agent.Message{*message}
-		} else if !res.HasWork {
-			return nil
+		} else {
+			if len(res.Selected) == 0 {
+				return nil
+			}
+			for _, item := range res.Selected {
+				inputs = append(inputs, item.Input.Message)
+			}
 		}
 		entries = append(make([]transcript.Entry, 0, len(incomplete)+len(inputs)), incomplete...)
 		for i, input := range inputs {
@@ -721,9 +728,16 @@ func (s *Session) submitRoot(ctx context.Context, message *agent.Message, start 
 			}
 			entries = append(entries, entry)
 		}
+		submission := durable.TurnSubmission{ConversationID: s.conversationID(), TurnKey: rand.Text(), InputHash: inputHash}
+		if len(res.Selected) > 0 {
+			submission, err = queuedReceipt(tx, s.conversationID(), res.Selected[len(res.Selected)-1])
+			if err != nil {
+				return err
+			}
+		}
 		sub, err := s.admitSubmission(tx, &state, admission{
-			submission: durable.TurnSubmission{ConversationID: durable.RootConversationID, TurnKey: rand.Text(), InputHash: inputHash},
-			start:      start, entries: entries, traceID: agent.IdentityFromContext(ctx).TraceID,
+			submission: submission, queued: res.Selected, start: start, entries: entries,
+			traceID: agent.IdentityFromContext(ctx).TraceID,
 		})
 		if err != nil {
 			return err
@@ -821,7 +835,9 @@ func (s *Session) retire(ctx context.Context, task durable.Task) error {
 				return transcript.ErrStoreConflict
 			}
 			if task.Status == durable.Canceled || state.Aborted {
-				state.pruneAbortedQueues()
+				if err := withdrawQueuedInputs(tx, s.conversationID(), &state, "aborted"); err != nil {
+					return err
+				}
 			}
 			return s.putStateTx(tx, state.idle())
 		}); err != nil {
@@ -865,7 +881,9 @@ func (s *Session) markAborted(ctx context.Context, id durable.TaskID) error {
 			return err
 		}
 		state.Aborted = true
-		state.pruneAbortedQueues()
+		if err := withdrawQueuedInputs(tx, s.conversationID(), &state, "aborted"); err != nil {
+			return err
+		}
 		if err := s.putStateTx(tx, state); err != nil {
 			return err
 		}
@@ -888,7 +906,7 @@ func (s *Session) endOperation(op *operation, event agent.Event, err error) erro
 	s.transcriptMu.Lock()
 	var placements []compactionPlacement
 	if err == nil && op.life.Err() == nil && !op.skipIdleFlush {
-		placements, err = s.flushIdleCompactionWrites(op.life)
+		placements, err = s.flushIdleWrites(op.life)
 		if err == nil {
 			err = s.flushModelSelection(op.life)
 		}
@@ -929,6 +947,10 @@ func (s *Session) enqueueMessage(message agent.Message, steer bool, onAbort stri
 	}
 	message = transcript.CloneMessage(message)
 	keep := onAbort == QueueOnAbortKeep
+	mode := inboxFollowUp
+	if steer {
+		mode = inboxSteer
+	}
 
 	s.mu.Lock()
 	op, id := s.active, s.pending
@@ -958,13 +980,7 @@ func (s *Session) enqueueMessage(message agent.Message, steer bool, onAbort stri
 			if err != nil {
 				return err
 			}
-			item := QueuedMessage{Message: message, OnAbort: QueueOnAbortKeep}
-			if steer {
-				state.Steer = append(state.Steer, item)
-			} else {
-				state.FollowUp = append(state.FollowUp, item)
-			}
-			return s.putStateTx(tx, state)
+			return enqueueInput(tx, s.conversationID(), &state, mode, QueuedMessage{Message: message, OnAbort: onAbort})
 		})
 	}
 
@@ -997,13 +1013,7 @@ func (s *Session) enqueueMessage(message agent.Message, steer bool, onAbort stri
 		if !acceptsInput(task) {
 			return sdk.ErrIdle
 		}
-		item := QueuedMessage{Message: message, OnAbort: onAbort}
-		if steer {
-			state.Steer = append(state.Steer, item)
-		} else {
-			state.FollowUp = append(state.FollowUp, item)
-		}
-		return s.putStateTx(tx, state)
+		return enqueueInput(tx, s.conversationID(), &state, mode, QueuedMessage{Message: message, OnAbort: onAbort})
 	})
 	if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 		return sdk.ErrIdle

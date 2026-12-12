@@ -640,59 +640,48 @@ func (s *Session) ensureSessionStartHook(ctx context.Context) error {
 }
 
 type unroutedPrompt struct {
-	EntryID string
-	Text    string
+	SubmissionID int64
+	EntryID      string
+	Text         string
 }
 
-func (s *Session) unroutedUserPrompts(ctx context.Context) (sessionID string, prompts []unroutedPrompt, err error) {
+func (s *Session) unroutedUserPrompts(ctx context.Context, genID durable.TaskID) (sessionID string, prompts []unroutedPrompt, err error) {
 	err = s.rt.Transaction(ctx, func(tx *durable.Tx) error {
 		convID := s.conversationID()
 		state, err := readStateConv(tx, convID)
 		if err != nil {
 			return err
 		}
-		// QueueAll can admit several contiguous real user entries.
-		var reversed []unroutedPrompt
-		err = tx.WalkEntriesReverse(convID, func(record durable.EntryRecord) (bool, error) {
-			e, err := decodeEntry(record)
+		if state.Active != genID {
+			return transcript.ErrStoreConflict
+		}
+		subs, err := tx.UnroutedGenerationInputs(genID)
+		if err != nil {
+			return err
+		}
+		for _, sub := range subs {
+			record, err := tx.EntryByID(convID, sub.UserEntryID)
 			if err != nil {
-				return false, err
+				return err
 			}
-			if e.Type != transcript.EntryMessage || e.Message == nil || e.Message.Role != "user" ||
-				state.RoutedUserEntries[e.ID] {
-				return true, nil
+			entry, err := decodeEntry(record)
+			if err != nil {
+				return err
+			}
+			if entry.Type != transcript.EntryMessage || entry.Message == nil || entry.Message.Role != "user" {
+				return fmt.Errorf("durablesession: submission %d has invalid user anchor %q", sub.ID, sub.UserEntryID)
 			}
 			var texts []string
-			for _, block := range e.Message.Content {
+			for _, block := range entry.Message.Content {
 				if block.Type == "text" && strings.TrimSpace(block.Text) != "" {
 					texts = append(texts, block.Text)
 				}
 			}
-			reversed = append(reversed, unroutedPrompt{
-				EntryID: e.ID,
-				Text:    strings.Join(texts, "\n"),
-			})
-			return false, nil
-		})
-		if err != nil || len(reversed) == 0 {
-			return err
-		}
-		slices.Reverse(reversed)
-		prompts = reversed
-		if state.SessionID == "" {
-			state.SessionID = rand.Text()
-			if err := putStateConv(tx, convID, state); err != nil {
-				return err
-			}
+			prompts = append(prompts, unroutedPrompt{SubmissionID: sub.ID, EntryID: entry.ID, Text: strings.Join(texts, "\n")})
 		}
 		sessionID = state.SessionID
 		return nil
 	})
-	if err == nil && sessionID != "" {
-		s.mu.Lock()
-		s.sessionID = sessionID
-		s.mu.Unlock()
-	}
 	return sessionID, prompts, err
 }
 
