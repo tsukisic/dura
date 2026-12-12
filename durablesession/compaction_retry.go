@@ -11,10 +11,13 @@ import (
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/trace"
 )
 
-func (a *compactionAttempt) Stream(ctx context.Context, req agent.Request, emit func(agent.Block) error) (agent.Reply, error) {
-	reply, err := a.Provider.Stream(ctx, req, emit)
+func (a *compactionAttempt) Stream(ctx context.Context, req agent.Request, emit func(agent.Block) error) (reply agent.Reply, err error) {
+	started := time.Now()
+	defer func() { trace.Observe(ctx, "compaction", observationStatus(err), started) }()
+	reply, err = a.Provider.Stream(ctx, req, emit)
 	addUsage(&a.usage, reply.Usage)
 	if err == nil {
 		for _, block := range reply.Content {

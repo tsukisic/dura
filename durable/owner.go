@@ -43,7 +43,7 @@ type RawToolRecord struct {
 	CanonicalPath  string
 }
 
-// RawInspection captures a read-only view of a locked durable database without
+// RawInspection captures a read-only view of a durable database without
 // mutating SQLite or running resetRunningScope.
 type RawInspection struct {
 	Exists        bool
@@ -233,25 +233,25 @@ func (h *OwnerHandle) InspectRaw(ctx context.Context) (insp RawInspection, err e
 		return RawInspection{}, statErr
 	}
 
-	sqlitePath := filepath.ToSlash(h.absolute)
-	if !strings.HasPrefix(sqlitePath, "/") {
-		sqlitePath = "/" + sqlitePath
-	}
-	dsn := url.URL{Scheme: "file", Path: sqlitePath, RawQuery: "mode=ro&_pragma=busy_timeout%28200%29"}
-	db, err := sql.Open("sqlite", dsn.String())
-	if err != nil {
-		return RawInspection{}, err
-	}
-	defer func() { err = errors.Join(err, db.Close()) }()
+	return readRawSnapshot(ctx, h.absolute, true)
+}
 
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+// ReadRawSnapshot reads a transactionally consistent session snapshot without
+// taking the writer lock. Scheduler readiness is available only in InspectRaw.
+func ReadRawSnapshot(ctx context.Context, path string) (RawInspection, error) {
+	return readRawSnapshot(ctx, path, false)
+}
+
+func readRawSnapshot(ctx context.Context, path string, assessReadiness bool) (insp RawInspection, err error) {
+	db, tx, err := openReadOnly(ctx, path)
 	if err != nil {
 		return RawInspection{}, err
 	}
 	defer func() {
-		if rollbackErr := tx.Rollback(); rollbackErr != nil && !errors.Is(rollbackErr, sql.ErrTxDone) {
+		if rollbackErr := tx.Rollback(); !errors.Is(rollbackErr, sql.ErrTxDone) {
 			err = errors.Join(err, rollbackErr)
 		}
+		err = errors.Join(err, db.Close())
 	}()
 
 	version, err := readSchemaVersion(ctx, tx)
@@ -272,8 +272,6 @@ func (h *OwnerHandle) InspectRaw(ctx context.Context) (insp RawInspection, err e
 	if err != nil {
 		return RawInspection{}, err
 	}
-	parked := true
-	var parkUntil time.Time
 	var live []storedTask
 	for taskRows.Next() {
 		st, scanErr := scanTask(taskRows)
@@ -289,35 +287,11 @@ func (h *OwnerHandle) InspectRaw(ctx context.Context) (insp RawInspection, err e
 	if err := errors.Join(taskRows.Err(), taskRows.Close()); err != nil {
 		return RawInspection{}, err
 	}
-	readTx := &Tx{ctx: ctx, sql: tx}
-	now := time.Now()
-	for _, task := range live {
-		insp.CancelRequested = insp.CancelRequested || task.CancelRequested
-		var ready bool
-		if task.Status == Completing {
-			hasChildren, err := readTx.hasLiveChildren(task.ID)
-			if err != nil {
-				return RawInspection{}, err
-			}
-			ready = !hasChildren
-		} else {
-			canRun, _, err := readTx.ready(task, now)
-			if err != nil {
-				return RawInspection{}, err
-			}
-			targets, err := readTx.failFastTargets(task)
-			if err != nil {
-				return RawInspection{}, err
-			}
-			ready = canRun || len(targets) > 0
-		}
-		parked = parked && !ready && !task.CancelRequested
-		if until := task.park.Until; !until.IsZero() && (parkUntil.IsZero() || until.Before(parkUntil)) {
-			parkUntil = until
+	if assessReadiness {
+		if err := insp.assessReadiness(ctx, tx, live); err != nil {
+			return RawInspection{}, err
 		}
 	}
-	insp.Parked = parked && len(live) > 0
-	insp.ParkUntil = parkUntil
 
 	toolRows, err := tx.QueryContext(ctx, `SELECT task_id, key, conversation_id, intent_id, name, arguments,
 		replay, status, result, error, snapshot_ref, canonical_path FROM tools ORDER BY task_id, key`)
@@ -412,6 +386,42 @@ func (h *OwnerHandle) InspectRaw(ctx context.Context) (insp RawInspection, err e
 	}
 
 	return insp, nil
+}
+
+func (insp *RawInspection) assessReadiness(ctx context.Context, tx *sql.Tx, live []storedTask) error {
+	parked := true
+	var parkUntil time.Time
+	readTx := &Tx{ctx: ctx, sql: tx}
+	now := time.Now()
+	for _, task := range live {
+		insp.CancelRequested = insp.CancelRequested || task.CancelRequested
+		var ready bool
+		if task.Status == Completing {
+			hasChildren, err := readTx.hasLiveChildren(task.ID)
+			if err != nil {
+				return err
+			}
+			ready = !hasChildren
+		} else {
+			canRun, _, err := readTx.ready(task, now)
+			if err != nil {
+				return err
+			}
+			targets, err := readTx.failFastTargets(task)
+			if err != nil {
+				return err
+			}
+			ready = canRun || len(targets) > 0
+		}
+		parked = parked && !ready && !task.CancelRequested
+		if until := task.park.Until; !until.IsZero() && (parkUntil.IsZero() || until.Before(parkUntil)) {
+			parkUntil = until
+		}
+	}
+	insp.Parked = parked && len(live) > 0
+	insp.ParkUntil = parkUntil
+
+	return nil
 }
 
 // OpenWithOwner opens the SQLite durable Runtime using a pre-acquired

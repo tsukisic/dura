@@ -14,6 +14,7 @@ import (
 	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/internal/providercap"
 	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/trace"
 	"github.com/tsukisic/dura/transcript"
 )
 
@@ -303,7 +304,8 @@ func (s *Session) generate(ctx context.Context, task *durable.TaskContext) error
 		return err
 	}
 	emitted := false
-	modelCtx := s.identityContext(ctx)
+	modelCtx := s.observeStep(s.identityContext(ctx), task.Task().ID, trace.Event{StepID: request.ID, Attempt: request.Attempt + 1})
+	started := time.Now()
 	reply, streamErr := provider.Stream(modelCtx, modelRequest, func(block agent.Block) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -315,6 +317,7 @@ func (s *Session) generate(ctx context.Context, task *durable.TaskContext) error
 		s.emit(agent.Event{Type: agent.EventMessageDelta, Block: &block})
 		return ctx.Err()
 	})
+	trace.Observe(modelCtx, "model", observationStatus(streamErr), started)
 	if releaseSlot != nil {
 		releaseSlot()
 		releaseSlot = nil

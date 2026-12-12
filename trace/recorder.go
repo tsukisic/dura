@@ -6,6 +6,7 @@ package trace
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -18,26 +19,33 @@ import (
 
 // Event is a strictly whitelisted execution-side observability record.
 type Event struct {
-	Time          time.Time `json:"time"`
-	Kind          string    `json:"kind"`
-	TraceID       string    `json:"trace_id,omitempty"`
-	AgentID       string    `json:"agent_id,omitempty"`
-	ParentAgentID string    `json:"parent_agent_id,omitempty"`
-	ToolCallID    string    `json:"tool_call_id,omitempty"`
-	IntentID      string    `json:"intent_id,omitempty"`
-	ToolName      string    `json:"tool_name,omitempty"`
-	Phase         string    `json:"phase,omitempty"`
-	Disposition   string    `json:"disposition,omitempty"`
-	Status        string    `json:"status,omitempty"`
-	ExitCode      *int      `json:"exit_code,omitempty"`
-	KillReason    string    `json:"kill_reason,omitempty"`
-	DurationMS    int64     `json:"duration_ms,omitempty"`
-	Engine        string    `json:"engine,omitempty"`
-	ErrorKind     string    `json:"error_kind,omitempty"`
+	SessionID        string    `json:"session_id,omitempty"`
+	ConversationID   string    `json:"conversation_id,omitempty"`
+	TaskID           int64     `json:"task_id,omitempty"`
+	StepID           string    `json:"step_id,omitempty"`
+	Attempt          int       `json:"attempt,omitempty"`
+	GatewayRequestID string    `json:"gateway_request_id,omitempty"`
+	Time             time.Time `json:"time"`
+	Kind             string    `json:"kind"`
+	TraceID          string    `json:"trace_id,omitempty"`
+	AgentID          string    `json:"agent_id,omitempty"`
+	ParentAgentID    string    `json:"parent_agent_id,omitempty"`
+	ToolCallID       string    `json:"tool_call_id,omitempty"`
+	IntentID         string    `json:"intent_id,omitempty"`
+	ToolName         string    `json:"tool_name,omitempty"`
+	Phase            string    `json:"phase,omitempty"`
+	Disposition      string    `json:"disposition,omitempty"`
+	Status           string    `json:"status,omitempty"`
+	ExitCode         *int      `json:"exit_code,omitempty"`
+	KillReason       string    `json:"kill_reason,omitempty"`
+	DurationMS       int64     `json:"duration_ms,omitempty"`
+	Engine           string    `json:"engine,omitempty"`
+	ErrorKind        string    `json:"error_kind,omitempty"`
 }
 
 // Filter selects matching trace events.
 type Filter struct {
+	SessionID  string
 	TraceID    string
 	AgentID    string
 	ToolCallID string
@@ -46,6 +54,9 @@ type Filter struct {
 }
 
 func (f Filter) matches(e Event) bool {
+	if f.SessionID != "" && e.SessionID != f.SessionID {
+		return false
+	}
 	if f.TraceID != "" && e.TraceID != f.TraceID {
 		return false
 	}
@@ -138,20 +149,35 @@ func sanitizeToken(s string) string {
 // ReadFile reads trace events matching filter, tolerating a truncated final line
 // (e.g. if the process received SIGKILL mid-write).
 func ReadFile(path string, filter Filter) ([]Event, error) {
+	return ReadFileContext(context.Background(), path, filter)
+}
+
+// ReadFileContext reads matching trace events until EOF or cancellation.
+func ReadFileContext(ctx context.Context, path string, filter Filter) ([]Event, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
-	return Read(f, filter)
+	return read(ctx, f, filter)
 }
 
 // Read parses JSONL trace events from r, skipping a corrupt trailing line if any.
 func Read(r io.Reader, filter Filter) ([]Event, error) {
+	return read(context.Background(), r, filter)
+}
+
+func read(ctx context.Context, r io.Reader, filter Filter) ([]Event, error) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 16*1024), 1<<20)
 	var events []Event
 	for scanner.Scan() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
 			continue

@@ -16,6 +16,7 @@ import (
 
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/internal/redact"
+	"github.com/tsukisic/dura/trace"
 )
 
 // API selects the wire protocol.
@@ -234,6 +235,7 @@ func (c *Client) Stream(ctx context.Context, req agent.Request, emit func(agent.
 		return agent.Reply{}, redactSecrets(err, token, c.config.APIKey)
 	}
 	defer func() { _ = response.Body.Close() }()
+	trace.GatewayResponse(ctx, response.Header.Get("X-Request-Id"))
 
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		err := httpError(response)

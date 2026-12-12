@@ -11,6 +11,7 @@ import (
 
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/trace"
 	"github.com/tsukisic/dura/transcript"
 )
 
@@ -161,7 +162,12 @@ func (s *Session) compactTask(ctx context.Context, task *durable.TaskContext) er
 			s.emitCompactionEvent(start)
 		}
 		ctx = transcript.WithCompactionReason(transcript.WithCompactionInstructions(ctx, input.Instructions), input.Reason)
-		entry, err = transcript.BuildCompaction(s.identityContext(ctx), plan, input.Model, attempt.Stream, attempt.checkpointRange)
+		ev := trace.Event{}
+		if attempt.request != nil {
+			ev.Attempt = attempt.request.Attempt
+		}
+		ctx = s.observeStep(s.identityContext(ctx), snapshot.ID, ev)
+		entry, err = transcript.BuildCompaction(ctx, plan, input.Model, attempt.Stream, attempt.checkpointRange)
 	}
 	if errors.Is(err, errCompactionSelected) {
 		return nil

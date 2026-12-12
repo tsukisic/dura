@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/trace"
 )
 
 type handshakeSessionKey struct{}
@@ -180,6 +181,9 @@ func (t *httpTransport) close(ctx context.Context) error {
 			req.Header.Set("Authorization", "Bearer "+token)
 		}
 		resp, err := t.http.Do(req)
+		if err == nil {
+			trace.GatewayResponse(ctx, resp.Header.Get("X-Request-Id"))
+		}
 		if err != nil {
 			t.closeErr = redactSecrets(err, secrets...)
 			return
@@ -253,6 +257,9 @@ func (t *httpTransport) post(ctx context.Context, body []byte, withIdempotency b
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	resp, err := t.http.Do(req)
+	if err == nil {
+		trace.GatewayResponse(ctx, resp.Header.Get("X-Request-Id"))
+	}
 	return resp, token, sid, epoch, err
 }
 

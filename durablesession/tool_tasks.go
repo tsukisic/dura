@@ -16,6 +16,7 @@ import (
 	"github.com/tsukisic/dura/codingtools"
 	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/sdk/durabletool"
+	"github.com/tsukisic/dura/trace"
 	"github.com/tsukisic/dura/transcript"
 )
 
@@ -150,7 +151,9 @@ func (s *Session) runToolCallPhase(ctx context.Context, task *durable.TaskContex
 		return err
 	}
 	block := prep.input.Call.Block
-	eval, err := s.evalPreToolUse(ctx, preToolGateInput{
+	gateCtx := s.observeTool(ctx, prep.snapshot.ID, prep.input)
+	started := time.Now()
+	eval, err := s.evalPreToolUse(gateCtx, preToolGateInput{
 		EventID:  toolEntryID(prep.input.Request, prep.input.Index),
 		CallID:   block.ID,
 		ToolName: block.Name,
@@ -161,6 +164,13 @@ func (s *Session) runToolCallPhase(ctx context.Context, task *durable.TaskContex
 		Memo:     prep.point.Memos,
 		Wake:     prep.snapshot.Wake,
 	})
+	gateStatus := observationStatus(err)
+	if eval.Decision == PreToolDeny {
+		gateStatus = "denied"
+	} else if eval.Sleep != nil {
+		gateStatus = "waiting"
+	}
+	trace.Observe(gateCtx, "tool_gate", gateStatus, started)
 	if err != nil {
 		return err
 	}
@@ -481,7 +491,8 @@ func (s *Session) readToolRecord(ctx context.Context, taskID durable.TaskID, key
 func (s *Session) executeBoundTool(ctx context.Context, prep preparedToolTask, intent durable.ToolIntent) (agent.Message, error) {
 	block := prep.input.Call.Block
 	execCtx := agent.WithToolIdentity(s.identityContext(ctx), block.ID, intent.ID)
-	execCtx = durable.WithToolIntent(execCtx, intent)
+	execCtx = s.observeTool(durable.WithToolIntent(execCtx, intent), prep.snapshot.ID, prep.input)
+	started := time.Now()
 	var (
 		content []agent.Block
 		err     error
@@ -496,6 +507,7 @@ func (s *Session) executeBoundTool(ctx context.Context, prep preparedToolTask, i
 			s.reportToolProgress(ctx, prep.input.RequestID, prep.input.Index, block, update)
 		})
 	}()
+	trace.Observe(execCtx, "tool", observationStatus(err), started)
 	if err != nil {
 		var resultErr *agent.ToolResultError
 		if errors.As(err, &resultErr) {
@@ -522,7 +534,14 @@ func (s *Session) runDurableTool(ctx context.Context, task *durable.TaskContext,
 		return submit(ctx, submission)
 	}
 	execCtx := durable.WithToolIntent(agent.WithToolIdentity(s.identityContext(ctx), input.CallID, intent.ID), intent)
+	execCtx = s.observeTool(execCtx, prep.snapshot.ID, input)
+	started := time.Now()
 	execution, err := callDurableTool(execCtx, tool.ExecuteDurable, invocation)
+	status := observationStatus(err)
+	if err == nil && execution.Park != nil {
+		status = "parked"
+	}
+	trace.Observe(execCtx, "tool", status, started)
 	admission.Lock()
 	accepting = false
 	admission.Unlock()

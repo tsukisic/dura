@@ -107,6 +107,19 @@ ACP 侧另外三类增量更新：`session/fork` 从已打开或已落盘会话�
 
 **v2 状态机与非阻塞 prompt**：`session/prompt` 立即返回 `{messageId}`，随后以 `user_message_chunk`（同 `messageId`）与 `state_update`（`running` → `idle`，携带 `stopReason` / `usage` / `error` 与始终存在的 `background` 数组）报告轮次；`tool_call` 一律以 `tool_call_update` 发布。前台轮进行中再次 `session/prompt` 不会被拒绝，而是排队为独立 generation 续跑，绝不回退已完成的回答。子代理通过 `subagent_update`（`running` / `idle` + `stopReason`）宣告，并同步出现在 `state_update.background`；即使前台已 `idle`，后台子代理结束时仍会实时推送。
 
+### 会话观测
+
+`dura inspect` 读取单个 `*.sqlite` 会话库，可以在 durad 持有写锁时生成报告。HTML 和 JSON 记录会话拓扑、轮次、工具结果和门禁状态。需要模型、工具和审批的毫秒级耗时时，先打开执行 trace。直接使用 CLI 时传入 `--trace-file /path/to/trace.jsonl`，通过 ACP 使用 durad 时设置 Dura 家目录下 `settings.json` 的 `traceFile`。
+
+```bash
+dura inspect --trace /path/to/trace.jsonl /path/to/session.sqlite
+dura inspect --json --trace /path/to/trace.jsonl /path/to/session.sqlite
+dura inspect --trace /path/to/trace.jsonl --capgate-url http://127.0.0.1:8090 \
+  --capgate-project my-project --out /path/to/report.html /path/to/session.sqlite
+```
+
+HTML 默认落在会话库旁，已有文件保留，可用 `--out -` 输出到 stdout。`--trace` 默认读取 `DURA_TRACE_FILE` 环境变量。通过 `CAPGATE_ADMIN_TOKEN` 提供管理员凭证，报告用 trace ID 查询 CapGate，再用响应头 `X-Request-Id` 对应到具体的网关记录。报告包含会话和工具输出，请按对应数据的权限分享。
+
 ### 4. 跨会话记忆、Hook 与 MCP 服务端
 
 ```sh

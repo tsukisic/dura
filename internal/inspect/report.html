@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dura 会话观测</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f9f9fb; --panel: #fff; --border: #d9d9e0;
+    --text: #1c2024; --muted: #60646c; --accent: #0d74ce;
+    font: 15px/1.55 system-ui, sans-serif;
+    scroll-padding-top: 16px;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #111113; --panel: #18191b; --border: #363a3f;
+      --text: #edeef0; --muted: #b0b4ba; --accent: #70b8ff;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); overflow-wrap: anywhere; }
+  main { max-width: 1080px; margin: auto; padding: clamp(16px, 5vw, 52px); }
+  header, section { margin-bottom: 28px; }
+  h1, h2, h3, p { margin: 0; }
+  h1 { font-size: 30px; }
+  h2 { font-size: 19px; }
+  h3 { font-size: 15px; margin: 16px 0 6px; }
+  a, summary:hover { color: var(--accent); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+  small, time, .muted { color: var(--muted); font-size: 13px; }
+  code, pre, time, .ms { font-variant-numeric: tabular-nums; }
+  nav, article, .gateway { padding: 16px 20px; border: 0.5px solid var(--border); border-radius: 8px; background: var(--panel); }
+  article { margin: 12px 0; }
+  ol, ul { padding-inline-start: 22px; }
+  li { margin-block: 4px; }
+  dl { margin: 8px 0; }
+  dd { margin-left: 0; }
+  details { border-top: 0.5px solid var(--border); padding: 8px 0; }
+  summary { cursor: pointer; }
+  .events { list-style: none; padding: 0; margin: 4px 0; }
+  .events li { display: flex; flex-wrap: wrap; gap: 4px 12px; padding: 6px 0; border-bottom: 0.5px solid var(--border); }
+  .events li > * { min-width: 0; }
+  .ms { margin-inline-start: auto; }
+  pre { padding: 10px; border-radius: 4px; background: var(--bg); white-space: pre-wrap; margin: 8px 0; }
+</style>
+<main>
+  <header>
+    <h1>Dura 会话观测</h1>
+    <p class="muted">会话 {{.SessionID}} / SQLite schema {{.SchemaVersion}}</p>
+    {{range .Warnings}}<p class="muted">{{.}}</p>{{end}}
+  </header>
+  <section>
+    <nav aria-label="会话拓扑">
+      <h2>会话拓扑</h2>
+      <ul>
+        {{range .Conversations}}
+        <li>
+          {{if .ParentID}}<a href="#conv-{{.ParentID}}">{{.ParentID}}</a> → {{end}}<a href="#conv-{{.ID}}">{{.ID}}</a>
+          <span class="muted">{{.Kind}} / {{.Status}}</span>
+          {{if .OwnerTaskID}}<a href="#task-{{.OwnerTaskID}}">任务 #{{.OwnerTaskID}}</a>{{end}}
+        </li>
+        {{end}}
+      </ul>
+    </nav>
+    {{range .Conversations}}
+    <article id="conv-{{.ID}}">
+      <h2>{{.ID}}</h2>
+      {{if .Turns}}
+      <h3>运行</h3>
+      <ul>
+        {{range .Turns}}
+        <li id="generation-{{.GenerationID}}">
+          <strong>#{{.GenerationID}}</strong> {{.Status}}
+          {{if .DurationMS}}<span class="muted">消息 → 回答 {{duration .DurationMS}} ms</span>{{end}}
+          {{if .UserEntryID}}<a href="#entry-{{.UserEntryID}}">输入</a>{{end}}
+          {{if .AnswerEntryID}}<a href="#entry-{{.AnswerEntryID}}">回答</a>{{end}}
+          {{if .Error}}<p>{{.Error}}</p>{{end}}
+        </li>
+        {{end}}
+      </ul>
+      {{end}}
+      {{if .Events}}
+      <h3>模型与执行记录</h3>
+      {{template "events" .Events}}
+      {{end}}
+      {{if .Tools}}
+      <h3>工具调用</h3>
+      {{range .Tools}}
+      <details id="task-{{.TaskID}}">
+        <summary><strong>{{.Name}}</strong> <span class="muted">#{{.TaskID}} / {{.Status}}</span>
+          {{if .GateWaiting}} / 等待门禁{{end}}{{if .GateDenied}} / 门禁拒绝{{end}}
+        </summary>
+        <p class="muted">{{.CallID}} / <a href="#generation-{{.GenerationID}}">运行 #{{.GenerationID}}</a></p>
+        {{template "events" .Events}}
+        {{if .Error}}<p>{{.Error}}</p>{{end}}
+        {{with .Result}}<h3>工具结果</h3><pre>{{json .Content}}</pre>{{end}}
+      </details>
+      {{end}}
+      {{end}}
+      {{if .Entries}}
+      <h3>会话记录</h3>
+      {{range .Entries}}
+      <details id="entry-{{.ID}}">
+        <summary>{{timestamp .Time}} {{if .Message}}{{.Message.Role}}{{else}}{{.Type}}{{end}} <span class="muted">{{.Model}}</span></summary>
+        {{if .Message}}<pre>{{json .Message.Content}}</pre>{{else}}<pre>{{json .}}</pre>{{end}}
+      </details>
+      {{end}}
+      {{end}}
+    </article>
+    {{end}}
+  </section>
+  {{if .TraceIDs}}
+  <section class="gateway">
+    <h2>网关追踪</h2>
+    <dl>{{range .TraceIDs}}<dd id="trace-{{.}}"><code>{{.}}</code></dd>{{end}}</dl>
+    {{range .Gateway}}
+      <div>
+        <h3>{{.TraceID}}{{if .Error}} / 查询失败{{end}}</h3>
+        {{if .Error}}<p>{{.Error}}</p>{{else}}
+          <ul>
+            {{$id := .TraceID}}
+            {{range .Requests}}
+            <li id="{{gatewayAnchor $id .ID}}"><code>{{.ID}}</code> {{.Kind}} {{.Capability}} / {{.Status}}</li>
+            {{end}}
+          </ul>
+          <details><summary>CapGate trace JSON</summary><pre>{{json .Detail}}</pre></details>
+        {{end}}
+      </div>
+    {{end}}
+  </section>
+  {{end}}
+</main>
+{{define "events"}}
+<ul class="events">
+  {{range .}}
+  <li>
+    <time datetime="{{.Time}}">{{timestamp .Time}}</time>
+    <strong>{{if eq .Kind "approval"}}审批{{else if eq .Kind "tool_gate"}}门禁{{else if eq .Kind "tool"}}工具执行{{else if eq .Kind "model"}}模型调用{{else if eq .Kind "compaction"}}上下文压缩{{else if eq .Kind "branch_summary"}}分支摘要{{else if eq .Kind "gateway_response"}}网关响应{{else}}{{.Kind}}{{end}}</strong>
+    {{if .Status}}<span>{{.Status}}</span>{{end}}
+    {{if .Attempt}}<span class="muted">尝试 {{.Attempt}}</span>{{end}}
+    {{if .TraceID}}<a href="#trace-{{.TraceID}}">Trace</a>{{end}}
+    {{if .GatewayRequestID}}
+    {{if (gatewayLink .TraceID .GatewayRequestID)}}<a href="#{{gatewayLink .TraceID .GatewayRequestID}}"><code>{{.GatewayRequestID}}</code></a>
+    {{else}}<code>{{.GatewayRequestID}}</code>{{end}}
+    {{else}}<span class="ms">{{.DurationMS}} ms</span>{{end}}
+  </li>
+  {{end}}
+</ul>
+{{end}}
+</html>
