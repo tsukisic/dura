@@ -92,12 +92,13 @@ type stage1LessonSpec struct {
 }
 
 type stage1SessionBatch struct {
-	Agent     string
-	SessionID string
-	Scope     string
-	Cwd       string
-	LatestTS  string
-	Bodies    []string
+	Agent          string
+	SessionID      string
+	Scope          string
+	Cwd            string
+	LatestTS       string
+	LastEventRowID int64
+	Bodies         []string
 }
 
 type existingSessionSummary struct {
@@ -305,7 +306,7 @@ func (e *MemoryEngine) runTwoStagePipeline(ctx context.Context, client *ChatClie
 // runStage1SessionSummaries turns each unsummarized session in events into one
 // Markdown archive under summaries/.
 func (e *MemoryEngine) runStage1SessionSummaries(ctx context.Context, client *ChatClient, now time.Time, onProgress func(done, total int, scope string)) ([]string, int, error) {
-	batches, err := e.pendingStage1Sessions()
+	batches, err := e.pendingStage1Sessions(ctx)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -343,11 +344,11 @@ func (e *MemoryEngine) runStage1SessionSummaries(ctx context.Context, client *Ch
 
 		}
 		if err := saveWatermark(e.store, watermark{
-			JobID:     stage1SummaryJob,
-			Key:       key,
-			CursorTS:  batch.LatestTS,
-			Status:    sessionStatusOK,
-			UpdatedAt: now.UTC().Format(time.RFC3339),
+			JobID:        stage1SummaryJob,
+			Key:          key,
+			CursorOffset: batch.LastEventRowID,
+			Status:       sessionStatusOK,
+			UpdatedAt:    now.UTC().Format(time.RFC3339),
 		}); err != nil {
 			return written, calls, err
 		}
@@ -355,51 +356,32 @@ func (e *MemoryEngine) runStage1SessionSummaries(ctx context.Context, client *Ch
 	return written, calls, nil
 }
 
-func (e *MemoryEngine) pendingStage1Sessions() ([]stage1SessionBatch, error) {
+func (e *MemoryEngine) pendingStage1Sessions(ctx context.Context) (_ []stage1SessionBatch, err error) {
 	if e.store == nil {
 		return nil, nil
 	}
-	wmRows, err := e.store.db.Query(`SELECT key, COALESCE(cursor_ts, '') FROM watermarks WHERE job_id = ?`, stage1SummaryJob)
+	// events is append-only. Keep rowids when backing up or rebuilding this
+	// store. Origin timestamps can be older than the last consumed event.
+	rows, err := e.store.db.QueryContext(ctx, `SELECT e.rowid, substr(e.source, length('session:') + 1), e.session_id,
+  COALESCE(e.scope, ''), COALESCE(e.cwd, ''), COALESCE(e.ts, e.created_at), COALESCE(e.body, '')
+  FROM events e LEFT JOIN watermarks w
+    ON w.job_id = ? AND w.key = substr(e.source, length('session:') + 1) || '/' || e.session_id
+  WHERE e.source LIKE 'session:%' AND e.session_id <> '' AND e.rowid > COALESCE(w.cursor_offset, 0)
+  ORDER BY COALESCE(e.ts, e.created_at) ASC, e.rowid ASC`, stage1SummaryJob)
 	if err != nil {
 		return nil, err
 	}
-	done := make(map[string]time.Time)
-	for wmRows.Next() {
-		var key, ts string
-		if err := wmRows.Scan(&key, &ts); err != nil {
-			_ = wmRows.Close()
-			return nil, err
-		}
-		done[key] = parseSessionTime(ts)
-	}
-	if err := wmRows.Err(); err != nil {
-		_ = wmRows.Close()
-		return nil, err
-	}
-	_ = wmRows.Close()
-
-	rows, err := e.store.db.Query(`SELECT id, COALESCE(source, ''), COALESCE(session_id, ''),
-			COALESCE(scope, ''), COALESCE(cwd, ''), COALESCE(ts, created_at), COALESCE(body, '')
-		FROM events WHERE source LIKE 'session:%' AND COALESCE(session_id, '') != ''
-		ORDER BY COALESCE(ts, created_at) ASC`)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
+	defer func() { err = errors.Join(err, rows.Close()) }()
 
 	byKey := make(map[string]*stage1SessionBatch)
 	var order []string
 	for rows.Next() {
-		var id, source, sessionID, scope, cwd, ts, body string
-		if err := rows.Scan(&id, &source, &sessionID, &scope, &cwd, &ts, &body); err != nil {
+		var rowID int64
+		var agent, sessionID, scope, cwd, ts, body string
+		if err := rows.Scan(&rowID, &agent, &sessionID, &scope, &cwd, &ts, &body); err != nil {
 			return nil, err
 		}
-		agent := strings.TrimPrefix(source, "session:")
 		key := agent + "/" + sessionID
-		eventTime := parseSessionTime(ts)
-		if cutoff, ok := done[key]; ok && !cutoff.IsZero() && !eventTime.IsZero() && !eventTime.After(cutoff) {
-			continue
-		}
 		batch, ok := byKey[key]
 		if !ok {
 			if len(order) >= stage1MaxSessions {
@@ -418,6 +400,7 @@ func (e *MemoryEngine) pendingStage1Sessions() ([]stage1SessionBatch, error) {
 		if ts > batch.LatestTS {
 			batch.LatestTS = ts
 		}
+		batch.LastEventRowID = max(batch.LastEventRowID, rowID)
 		batch.Bodies = append(batch.Bodies, body)
 	}
 	if err := rows.Err(); err != nil {

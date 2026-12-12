@@ -733,7 +733,7 @@ func (s *sessionScanner) writeEvents(ctx context.Context, transcript SessionTran
 		}
 		repo := strings.TrimPrefix(scope, "project:")
 		repo = strings.TrimPrefix(repo, "dir:")
-		result, err := s.engine.store.db.Exec(`INSERT OR IGNORE INTO events
+		result, err := s.engine.store.db.ExecContext(ctx, `INSERT OR IGNORE INTO events
 				(id, source, kind, scope, repo, cwd, branch, commit_sha, session_id, turn_seq, ts, payload_ref, body, created_at)
 			VALUES (?, ?, 'transcript', ?, ?, ?, '', '', ?, ?, ?, ?, ?, ?)`,
 			id, "session:"+transcript.Agent, scope, repo, transcript.Cwd,

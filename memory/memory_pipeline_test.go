@@ -412,6 +412,69 @@ func TestStage2TruncatedReplyDoesNotOverwriteSummaryOrWatermark(t *testing.T) {
 	}
 }
 
+func TestStage1ConsumesLateEventsByIngestOrder(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	engine, store, _ := sessionEngine(t)
+	ctx := t.Context()
+	stamp := "2026-11-27T10:00:00Z"
+	now := mustTime(t, "2026-11-27T11:00:00Z")
+	insert := func(ctx context.Context, id, ts, body string) error {
+		_, err := store.db.ExecContext(ctx, `INSERT OR IGNORE INTO events (id, source, session_id, ts, body)
+     VALUES (?, 'session:dura', 's1', ?, ?)`, id, ts, body)
+		return err
+	}
+	if err := insert(ctx, "first", stamp, "first scan"); err != nil {
+		t.Fatal(err)
+	}
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ Messages []ChatMessage }
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Messages) != 2 {
+			t.Errorf("invalid Stage 1 request: %v", err)
+			return
+		}
+		text := req.Messages[1].Content
+		switch requests.Add(1) {
+		case 1:
+			if !strings.Contains(text, "first scan") {
+				t.Error("missing first scan")
+			}
+			// Both events commit after this batch was read.
+			if err := insert(r.Context(), "same", stamp, "same second entry"); err != nil {
+				t.Error(err)
+			}
+			if err := insert(r.Context(), "branch", "2026-11-27T09:00:00Z", "older branch entry"); err != nil {
+				t.Error(err)
+			}
+		case 2:
+			older, same := strings.Index(text, "older branch entry"), strings.Index(text, "same second entry")
+			if older < 0 || same <= older || strings.Contains(text, "first scan") {
+				t.Error("late evidence missing, out of timestamp order, or includes previously consumed evidence")
+			}
+		default:
+			t.Error("unexpected repeat model request")
+		}
+		if err := json.NewEncoder(w).Encode(map[string]any{"choices": []map[string]any{
+			{"message": map[string]any{"content": `{"skip":true}`}},
+		}}); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer server.Close()
+	client := newChatClient(server.URL, "", "stub")
+	for i, want := range []int{1, 1, 0} {
+		if i == 2 {
+			if err := insert(ctx, "branch", "2026-11-27T09:00:00Z", "older branch entry"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_, calls, err := engine.runStage1SessionSummaries(ctx, client, now, nil)
+		if calls != want || err != nil {
+			t.Fatalf("pass %d: calls=%d want=%d err=%v", i, calls, want, err)
+		}
+	}
+}
+
 func TestStage1SummaryFilesKeepSessionIdentity(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	engine, _, root := sessionEngine(t)
