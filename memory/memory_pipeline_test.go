@@ -3,6 +3,7 @@ package memory
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -226,6 +227,91 @@ func TestSessionScanFallsBackToRouteScope(t *testing.T) {
 	}
 }
 
+func TestStage2RejectsUnreadableSummaryAndRetriesWithSnapshot(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	engine, store, root := sessionEngine(t)
+	ctx := t.Context()
+	now := mustTime(t, "2026-11-27T12:00:00Z")
+	dir := filepath.Join(root, memorySummariesDir)
+	path := filepath.Join(dir, "evidence.md")
+	outside := filepath.Join(t.TempDir(), "fixture.md")
+	if err := os.WriteFile(outside, []byte("isolated fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.findExistingSessionSummary(ctx, "codex", "evidence"); !errors.Is(err, errSymlinkPath) {
+		t.Fatalf("Stage 1 prior must reject symbolic links: %v", err)
+	}
+	oldTS := "2026-11-27T09:00:00Z"
+	if err := saveTimeKeyCursor(store, stage2SummaryJob, stage2SummariesKey, oldTS, "old.md", oldTS); err != nil {
+		t.Fatal(err)
+	}
+	updated, calls, err := engine.runStage2MemorySummary(ctx, nil, now, nil)
+	if !errors.Is(err, errSymlinkPath) || updated || calls != 0 {
+		t.Fatalf("Stage 2 read failure: updated=%v calls=%d err=%v", updated, calls, err)
+	}
+	wm, found, err := loadWatermark(store, stage2SummaryJob, stage2SummariesKey)
+	if err != nil || !found || wm.CursorTS != oldTS {
+		t.Fatalf("summary cursor changed: %+v, %v", wm, err)
+	}
+	if err := os.Rename(path, filepath.Join(dir, "rejected-link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.ListSessionSummaries(ctx, 0); !errors.Is(err, errNotRegular) {
+		t.Fatalf("summary directory entry accepted as Markdown: %v", err)
+	}
+	if err := os.Rename(path, filepath.Join(dir, "rejected-directory")); err != nil {
+		t.Fatal(err)
+	}
+	stamp := "2026-11-27T10:00:00Z"
+	if err := os.WriteFile(path, []byte("---\nupdated_at: "+stamp+"\n---\n\noriginal summary evidence"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var observed atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ Messages []ChatMessage }
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Messages) < 2 ||
+			!strings.Contains(req.Messages[1].Content, "original summary evidence") {
+			t.Errorf("stage request missing collected evidence: %v", err)
+		}
+		if observed.Add(1) == 1 {
+			if err := json.NewEncoder(w).Encode(map[string]any{"choices": []map[string]any{
+				{"message": map[string]any{"content": `{"update_summary":true,"topic_updates":[]}`}},
+			}}); err != nil {
+				t.Error(err)
+			}
+			return
+		}
+		writeBoardToolCallsSSE(w,
+			testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Profile", "body": "- restored"}},
+			testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Preferences", "body": "- restored"}},
+			testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "General Tips", "body": "- restored"}},
+			testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "Topic Map", "body": "- restored"}},
+			testToolCallSpec{Name: "finish"},
+		)
+	}))
+	defer server.Close()
+	updated, calls, err = engine.runStage2MemorySummary(ctx, newChatClient(server.URL, "", "stub"), now, func(_, _ int, scope string) {
+		if strings.HasPrefix(scope, "规划") {
+			if err := os.Rename(path, filepath.Join(dir, "collected-evidence")); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	if err != nil || !updated || calls != 2 || observed.Load() != 2 {
+		t.Fatalf("retry did not use captured evidence: updated=%v calls=%d err=%v", updated, calls, err)
+	}
+	wm, found, err = loadWatermark(store, stage2SummaryJob, stage2SummariesKey)
+	if err != nil || !found || wm.CursorTS != stamp {
+		t.Fatalf("summary cursor did not advance on successful retry: %+v, %v", wm, err)
+	}
+}
+
 func TestStage2CompactsWhenOverBudget(t *testing.T) {
 	engine, store, memRoot := sessionEngine(t)
 	if _, err := store.db.Exec(`INSERT INTO events (id, source, kind, scope, ts, body, created_at)
@@ -415,9 +501,9 @@ func TestStage1FollowUpMergesInPlaceWithoutDuplicatingPitfalls(t *testing.T) {
 		t.Fatalf("first pass unexpected report: %+v", first)
 	}
 	firstPath := first.SummaryFiles[0]
-	prior, ok := engine.findExistingSessionSummary("antigravity", "sess-merge-01")
-	if !ok || len(prior.LessonLines) != 2 {
-		t.Fatalf("expected 2 lesson lines from first pass: ok=%v prior=%+v", ok, prior)
+	prior, err := engine.findExistingSessionSummary(t.Context(), "antigravity", "sess-merge-01")
+	if err != nil || prior == nil || len(prior.LessonLines) != 2 {
+		t.Fatalf("expected 2 lesson lines from first pass: err=%v prior=%+v", err, prior)
 	}
 
 	// Append follow-up turns for the SAME session, now with resolved project scope.

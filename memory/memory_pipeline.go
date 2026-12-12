@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -14,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // Stage 1 archives quiet sessions as Markdown. Stage 2 compiles that evidence
@@ -65,6 +68,7 @@ type SessionSummaryMeta struct {
 	Domain    string `json:"domain,omitempty"`
 	UpdatedAt string `json:"updatedAt,omitempty"`
 	Preview   string `json:"preview,omitempty"`
+	content   string
 }
 
 type stage1SessionOutput struct {
@@ -319,7 +323,10 @@ func (e *MemoryEngine) runStage1SessionSummaries(ctx context.Context, client *Ch
 			label := batch.Agent + "/" + shortSessionTag(batch.SessionID)
 			onProgress(idx+1, len(batches), "归档会话 "+label)
 		}
-		prior, _ := e.findExistingSessionSummary(batch.Agent, batch.SessionID)
+		prior, err := e.findExistingSessionSummary(ctx, batch.Agent, batch.SessionID)
+		if err != nil {
+			return written, calls, err
+		}
 		out, err := askStage1Summary(ctx, client, batch, prior, existingTopics)
 		calls++
 		if err != nil {
@@ -426,68 +433,27 @@ func (e *MemoryEngine) pendingStage1Sessions() ([]stage1SessionBatch, error) {
 // findExistingSessionSummary looks up the newest Stage 1 summary already on
 // disk for (agent, sessionID) so incremental follow-up turns merge in place
 // instead of spawning fragmented duplicate files.
-func (e *MemoryEngine) findExistingSessionSummary(agent, sessionID string) (*existingSessionSummary, bool) {
-	if e == nil || e.root == "" || strings.TrimSpace(sessionID) == "" {
-		return nil, false
-	}
-	dir := filepath.Join(e.root, memorySummariesDir)
-	entries, err := os.ReadDir(dir)
+func (e *MemoryEngine) findExistingSessionSummary(ctx context.Context, agent, sessionID string) (*existingSessionSummary, error) {
+	summaries, err := e.ListSessionSummaries(ctx, 0)
 	if err != nil {
-		return nil, false
+		return nil, err
 	}
-	var best *existingSessionSummary
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
+	for _, meta := range summaries {
+		if meta.SessionID != sessionID || meta.Agent != agent {
 			continue
 		}
-		path := filepath.Join(dir, entry.Name())
-		data, err := os.ReadFile(path)
-		if err != nil {
-			continue
-		}
-		front, body, ok := splitFrontmatter(string(data))
-		if !ok {
-			continue
-		}
-		var fmSession, fmAgent, fmScope, fmTopic, fmDomain, fmUpdated string
-		walkFrontmatterKV(front, func(key, value string) {
-			switch key {
-			case "session_id":
-				fmSession = value
-			case "agent":
-				fmAgent = value
-			case "scope":
-				fmScope = value
-			case "topic":
-				fmTopic = value
-			case "domain":
-				fmDomain = value
-			case "updated_at":
-				fmUpdated = value
-
-			}
-		})
-		if fmSession != sessionID {
-			continue
-		}
-		if fmAgent != "" && agent != "" && fmAgent != agent {
-			continue
-		}
-		rel := filepath.ToSlash(filepath.Join(memorySummariesDir, entry.Name()))
-		cand := &existingSessionSummary{
-			RelPath:     rel,
-			Topic:       fmTopic,
-			Domain:      fmDomain,
-			Scope:       fmScope,
-			UpdatedAt:   fmUpdated,
+		_, body, _ := splitFrontmatter(meta.content)
+		return &existingSessionSummary{
+			RelPath:     meta.Path,
+			Topic:       meta.Topic,
+			Domain:      meta.Domain,
+			Scope:       meta.Scope,
+			UpdatedAt:   meta.UpdatedAt,
 			LessonLines: extractSummaryLessonLines(body),
 			Body:        strings.TrimSpace(body),
-		}
-		if best == nil || cand.UpdatedAt > best.UpdatedAt || (cand.UpdatedAt == best.UpdatedAt && cand.RelPath > best.RelPath) {
-			best = cand
-		}
+		}, nil
 	}
-	return best, best != nil
+	return nil, nil
 }
 
 func extractSummaryLessonLines(body string) []string {
@@ -818,7 +784,7 @@ func (st *stage2State) collect(ctx context.Context) (bool, error) {
 		sumCur, expCur, actCur = timeKeyCursor{}, timeKeyCursor{}, timeKeyCursor{}
 		maxFiles, maxActivity = stage2RebuildMaxFiles, stage2RebuildMaxActivity
 	}
-	st.newSummaries, err = e.summariesSinceCursor(sumCur.TS, sumCur.AfterKey, maxFiles)
+	st.newSummaries, err = e.summariesSinceCursor(ctx, sumCur.TS, sumCur.AfterKey, maxFiles)
 	if err != nil {
 		return false, err
 	}
@@ -852,7 +818,6 @@ func (st *stage2State) collect(ctx context.Context) (bool, error) {
 }
 
 func (st *stage2State) runPlan(ctx context.Context) error {
-	e := st.engine
 	remainingSlots := max(0, memoryMaxTopics-len(st.existingCards))
 	var prompt strings.Builder
 	prompt.WriteString("## 当前全局记忆总览（memory_summary.md）\n\n")
@@ -880,15 +845,11 @@ func (st *stage2State) runPlan(ctx context.Context) error {
 	if len(st.newSummaries) > 0 {
 		prompt.WriteString("## 新增会话档案（summaries/）\n\n")
 		for _, file := range st.newSummaries {
-			data, err := os.ReadFile(filepath.Join(e.root, filepath.FromSlash(file.Path)))
-			if err != nil {
-				continue
-			}
 			header := file.Path
 			if file.TopicSlug != "" {
 				header += " (suggested_topic=" + file.TopicSlug + ")"
 			}
-			fmt.Fprintf(&prompt, "### %s\n\n%s\n\n", header, truncateBytes(strings.TrimSpace(string(data)), stage2FileBytes))
+			fmt.Fprintf(&prompt, "### %s\n\n%s\n\n", header, truncateBytes(strings.TrimSpace(file.content), stage2FileBytes))
 		}
 	}
 	if len(st.newActivity) > 0 {
@@ -1229,15 +1190,11 @@ func (st *stage2State) compileSummary(ctx context.Context) error {
 	if len(st.newSummaries) > 0 {
 		prompt.WriteString("## 本轮新增会话档案（summaries/）\n\n")
 		for _, file := range st.newSummaries {
-			data, err := os.ReadFile(filepath.Join(st.engine.root, filepath.FromSlash(file.Path)))
-			if err != nil {
-				continue
-			}
 			header := file.Path
 			if file.TopicSlug != "" {
 				header += " (topic=" + file.TopicSlug + ")"
 			}
-			fmt.Fprintf(&prompt, "### %s\n\n%s\n\n", header, truncateBytes(strings.TrimSpace(string(data)), stage2FileBytes))
+			fmt.Fprintf(&prompt, "### %s\n\n%s\n\n", header, truncateBytes(strings.TrimSpace(file.content), stage2FileBytes))
 		}
 	}
 	if len(st.newActivity) > 0 {
@@ -1692,20 +1649,13 @@ func (e *MemoryEngine) compileTopicCard(
 		if !strings.HasPrefix(cleaned, memorySummariesDir+"/") {
 			cleaned = memorySummariesDir + "/" + filepath.Base(cleaned)
 		}
-		if slices.Contains(addedFiles, cleaned) {
+		// The planner may refer only to evidence collected for this pass.
+		meta, ok := summaryByPath[cleaned]
+		if !ok || slices.Contains(addedFiles, cleaned) {
 			continue
 		}
-		// Only read whitelisted files inside summaries/.
-		base := filepath.Base(strings.TrimPrefix(cleaned, memorySummariesDir+"/"))
-		if base == "" || base == "." || base == ".." || !strings.HasSuffix(base, ".md") {
-			continue
-		}
-		rel := memorySummariesDir + "/" + base
-		data, err := os.ReadFile(filepath.Join(e.root, filepath.FromSlash(rel)))
-		if err != nil {
-			continue
-		}
-		snippet := truncateBytes(strings.TrimSpace(string(data)), stage2TopicFileBytes)
+		rel := meta.Path
+		snippet := truncateBytes(strings.TrimSpace(meta.content), stage2TopicFileBytes)
 		if totalFileBytes > 0 && totalFileBytes+len(snippet) > stage2TopicTotalFileBytes {
 			break
 		}
@@ -1735,11 +1685,7 @@ func (e *MemoryEngine) compileTopicCard(
 			if !acceptedSlugs[meta.TopicSlug] {
 				continue
 			}
-			data, err := os.ReadFile(filepath.Join(e.root, filepath.FromSlash(meta.Path)))
-			if err != nil {
-				continue
-			}
-			snippet := truncateBytes(strings.TrimSpace(string(data)), stage2TopicFileBytes)
+			snippet := truncateBytes(strings.TrimSpace(meta.content), stage2TopicFileBytes)
 			if totalFileBytes > 0 && totalFileBytes+len(snippet) > stage2TopicTotalFileBytes {
 				break
 			}
@@ -2436,11 +2382,14 @@ func (e *MemoryEngine) syncSummaryFileTopicMap() error {
 }
 
 // ListSessionSummaries lists Stage 1 summary files in summaries/, newest first.
-func (e *MemoryEngine) ListSessionSummaries(limit int) ([]SessionSummaryMeta, error) {
+func (e *MemoryEngine) ListSessionSummaries(ctx context.Context, limit int) ([]SessionSummaryMeta, error) {
 	if e == nil || e.root == "" {
 		return nil, nil
 	}
-	dir := filepath.Join(e.root, memorySummariesDir)
+	dir, err := resolveNoSymlinkDir(e.root, memorySummariesDir)
+	if err != nil {
+		return nil, err
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -2450,12 +2399,12 @@ func (e *MemoryEngine) ListSessionSummaries(limit int) ([]SessionSummaryMeta, er
 	}
 	var out []SessionSummaryMeta
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
+		if !strings.HasSuffix(entry.Name(), ".md") {
 			continue
 		}
-		meta, err := e.readSummaryMeta(filepath.Join(dir, entry.Name()))
+		meta, err := e.readSummaryMeta(ctx, entry.Name())
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("读取会话摘要 %q: %w", entry.Name(), err)
 		}
 		out = append(out, meta)
 	}
@@ -2471,8 +2420,8 @@ func (e *MemoryEngine) ListSessionSummaries(limit int) ([]SessionSummaryMeta, er
 	return out, nil
 }
 
-func (e *MemoryEngine) summariesSinceCursor(cutoff time.Time, afterFile string, limit int) ([]SessionSummaryMeta, error) {
-	all, err := e.ListSessionSummaries(0)
+func (e *MemoryEngine) summariesSinceCursor(ctx context.Context, cutoff time.Time, afterFile string, limit int) ([]SessionSummaryMeta, error) {
+	all, err := e.ListSessionSummaries(ctx, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -2561,17 +2510,45 @@ func (e *MemoryEngine) activityDigestsSinceCursor(ctx context.Context, cutoff ti
 		cutoff, afterKey, limit, latestOnly)
 }
 
-func (e *MemoryEngine) readSummaryMeta(path string) (SessionSummaryMeta, error) {
-	data, err := os.ReadFile(path)
+func (e *MemoryEngine) readSummaryMeta(ctx context.Context, name string) (meta SessionSummaryMeta, err error) {
+	if err := ctx.Err(); err != nil {
+		return SessionSummaryMeta{}, err
+	}
+	path, err := e.files.VerifyScopedRegularFile(e.root, memorySummariesDir, name)
 	if err != nil {
 		return SessionSummaryMeta{}, err
 	}
-	name := filepath.Base(path)
-	meta := SessionSummaryMeta{
-		File: name,
-		Path: filepath.ToSlash(filepath.Join(memorySummariesDir, name)),
+	// Open both the summary directory and the file without following links,
+	// including if either changes after SafeFS verification.
+	dirFD, err := unix.Open(filepath.Dir(path), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return SessionSummaryMeta{}, err
 	}
-	front, body, ok := splitFrontmatter(string(data))
+	defer func() { err = errors.Join(err, unix.Close(dirFD)) }()
+	fd, err := unix.Openat(dirFD, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return SessionSummaryMeta{}, err
+	}
+	file := os.NewFile(uintptr(fd), path)
+	defer func() { err = errors.Join(err, file.Close()) }()
+	info, err := file.Stat()
+	if err != nil {
+		return SessionSummaryMeta{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return SessionSummaryMeta{}, errNotRegular
+	}
+	data, err := io.ReadAll(file)
+	if err != nil {
+		return SessionSummaryMeta{}, err
+	}
+
+	meta = SessionSummaryMeta{
+		content: string(data),
+		File:    name,
+		Path:    filepath.ToSlash(filepath.Join(memorySummariesDir, name)),
+	}
+	front, body, ok := splitFrontmatter(meta.content)
 	if ok {
 		walkFrontmatterKV(front, func(key, value string) {
 			switch key {
@@ -2593,9 +2570,7 @@ func (e *MemoryEngine) readSummaryMeta(path string) (SessionSummaryMeta, error) 
 		})
 	}
 	if meta.UpdatedAt == "" {
-		if info, err := os.Stat(path); err == nil {
-			meta.UpdatedAt = info.ModTime().UTC().Format(time.RFC3339)
-		}
+		meta.UpdatedAt = info.ModTime().UTC().Format(time.RFC3339)
 	}
 	for _, line := range strings.Split(body, "\n") {
 		trimmed := strings.TrimSpace(line)
