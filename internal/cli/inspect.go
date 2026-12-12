@@ -24,7 +24,7 @@ func inspectCommand(ctx context.Context, args []string, out, stderr io.Writer) e
 	gateway := fs.String("capgate-url", "", "CapGate admin base URL")
 	project := fs.String("capgate-project", "", "CapGate project ID")
 	fs.Usage = func() {
-		fmt.Fprintln(stderr, "usage: dura inspect [flags] <session.sqlite>")
+		_, _ = fmt.Fprintln(stderr, "usage: dura inspect [flags] <session.sqlite>")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {

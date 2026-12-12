@@ -17,6 +17,7 @@ import (
 	"github.com/tsukisic/dura/codingtools"
 	"github.com/tsukisic/dura/daemon"
 	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/internal/inspect"
 )
 
 // lastPromptText returns the text of the newest message in the request.
@@ -426,7 +427,8 @@ func TestACPApprovalAskGatesWritableSubagentWithShellHooks(t *testing.T) {
 
 	// Install a shell PreToolUse hook that allows every tool so rt.hookAdapter
 	// is non-nil; interactive approval must still wrap it on the child tree.
-	settings := `{"hooks":{"preToolUse":[{"name":"allow-all","command":"/bin/sh","args":["-c","printf '{\"decision\":\"allow\"}'"]}]}}`
+	tracePath := filepath.Join(root, "trace.jsonl")
+	settings := fmt.Sprintf(`{"traceFile":%q,"hooks":{"preToolUse":[{"name":"allow-all","command":"/bin/sh","args":["-c","printf '{\"decision\":\"allow\"}'"]}]}}`, tracePath)
 	if err := os.WriteFile(filepath.Join(home, "settings.json"), []byte(settings), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -549,4 +551,35 @@ func TestACPApprovalAskGatesWritableSubagentWithShellHooks(t *testing.T) {
 	if _, statErr := os.Stat(filepath.Join(workDir, "child-blocked.txt")); !os.IsNotExist(statErr) {
 		t.Fatalf("rejected child write must not create file, stat err = %v", statErr)
 	}
+	// The database is still write-owned by durad when inspect reads it.
+	path := filepath.Join(daemon.SessionDirectory(home, workDir), sessionID+".sqlite")
+	report, err := inspect.Build(t.Context(), path, tracePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Conversations) != 2 || len(report.TraceIDs) != 1 || len(report.Warnings) != 0 {
+		t.Fatalf("report topology or trace scope: %+v", report)
+	}
+	rootReport, child := report.Conversations[0], report.Conversations[1]
+	if child.ParentID != rootReport.ID || child.ID != "worker-1" ||
+		len(rootReport.Tools) != 1 || child.OwnerTaskID != rootReport.Tools[0].TaskID {
+		t.Fatalf("root and child linkage: %+v -> %+v", rootReport, child)
+	}
+	if len(child.Tools) != 1 || !child.Tools[0].GateDenied || child.Tools[0].Result == nil || !child.Tools[0].Result.IsError {
+		t.Fatalf("child ToolTask result: %+v", child.Tools)
+	}
+	var childModel, childReject, rootAllow bool
+	for _, ev := range child.Events {
+		childModel = childModel || ev.Kind == "model" && ev.ConversationID == child.ID
+	}
+	for _, ev := range child.Tools[0].Events {
+		childReject = childReject || ev.Kind == "approval" && ev.Status == "reject_once"
+	}
+	for _, ev := range rootReport.Tools[0].Events {
+		rootAllow = rootAllow || ev.Kind == "approval" && ev.Status == "allow_once"
+	}
+	if !childModel || !childReject || !rootAllow {
+		t.Fatalf("missing model or approval events: child model=%v, child rejection=%v, root approval=%v", childModel, childReject, rootAllow)
+	}
+
 }

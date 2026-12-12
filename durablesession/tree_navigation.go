@@ -3,9 +3,11 @@ package durablesession
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/trace"
 	"github.com/tsukisic/dura/transcript"
 )
 
@@ -50,7 +52,11 @@ func (s *Session) NavigateTree(ctx context.Context, id string, options transcrip
 
 func (s *Session) summarizeBranch(ctx context.Context, provider agent.Provider, request agent.Request) (agent.Reply, error) {
 	reply, err := s.controls.StreamWithRetry(ctx, func(ctx context.Context, emit func(agent.Block) error) (agent.Reply, error) {
-		return provider.Stream(ctx, request, emit)
+		modelCtx := s.observeStep(s.identityContext(ctx), 0, trace.Event{})
+		started := time.Now()
+		reply, err := provider.Stream(modelCtx, request, emit)
+		trace.Observe(modelCtx, "branch_summary", observationStatus(err), started)
+		return reply, err
 	}, func(agent.Block) error { return ctx.Err() }, sdk.RetryEvents{Emit: s.emit, SummaryReason: "branchSummary"})
 	if ctx.Err() != nil {
 		return reply, ctx.Err()

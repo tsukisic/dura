@@ -88,8 +88,8 @@ func projectInspectionTool(task durable.Task) (InspectedTool, error) {
 		CallID: input.CallID, Name: input.Name, Status: task.Status, Error: task.Error,
 	}
 	if task.Phase == toolCallPhase && task.Status == durable.Sleeping {
-		var point toolCheckpoint
-		if err := json.Unmarshal(task.Checkpoint, &point); err != nil {
+		point, err := decodeToolTaskCheckpoint(task)
+		if err != nil {
 			return InspectedTool{}, err
 		}
 		tool.GateWaiting = point.WasGated

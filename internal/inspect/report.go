@@ -1,9 +1,11 @@
 package inspect
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/tsukisic/dura/durable"
@@ -58,6 +60,9 @@ func Build(ctx context.Context, path, tracePath string) (*Report, error) {
 	report := &Report{Version: 1, SchemaVersion: view.SchemaVersion, SessionID: view.SessionID}
 	conversations := make(map[string]*Conversation, len(view.Conversations))
 	times := make(map[string]map[string]time.Time, len(view.Conversations))
+	slices.SortStableFunc(view.Conversations, func(a, b durable.Conversation) int {
+		return cmp.Compare(a.CreatedAt, b.CreatedAt)
+	})
 	for _, conv := range view.Conversations {
 		node := &Conversation{
 			ID: conv.ID, ParentID: conv.ParentID, OwnerTaskID: conv.OwnerTaskID,
@@ -76,6 +81,9 @@ func Build(ctx context.Context, path, tracePath string) (*Report, error) {
 			continue
 		}
 		node := conversations[sub.ConversationID]
+		if node == nil {
+			return nil, fmt.Errorf("submission %d has unknown conversation %q", sub.ID, sub.ConversationID)
+		}
 		turn := Turn{
 			Key: sub.TurnKey, GenerationID: sub.GenerationID, Status: sub.Status,
 			UserEntryID: sub.UserEntryID, AnswerEntryID: sub.AnswerEntryID, Error: sub.Error,
@@ -92,6 +100,9 @@ func Build(ctx context.Context, path, tracePath string) (*Report, error) {
 	for _, tool := range view.Tools {
 		detail := &Tool{InspectedTool: tool}
 		node := conversations[tool.ConversationID]
+		if node == nil {
+			return nil, fmt.Errorf("tool task %d has unknown conversation %q", tool.TaskID, tool.ConversationID)
+		}
 		node.Tools = append(node.Tools, detail)
 		tools[int64(tool.TaskID)] = detail
 	}
@@ -134,7 +145,15 @@ func Build(ctx context.Context, path, tracePath string) (*Report, error) {
 }
 
 type GatewayTrace struct {
-	TraceID string          `json:"traceId"`
-	Detail  json.RawMessage `json:"detail,omitempty"`
-	Error   string          `json:"error,omitempty"`
+	TraceID  string           `json:"traceId"`
+	Detail   json.RawMessage  `json:"detail,omitempty"`
+	Error    string           `json:"error,omitempty"`
+	Requests []gatewayRequest `json:"-"`
+}
+
+type gatewayRequest struct {
+	ID         string `json:"id"`
+	Kind       string `json:"kind"`
+	Capability string `json:"capability"`
+	Status     string `json:"status"`
 }

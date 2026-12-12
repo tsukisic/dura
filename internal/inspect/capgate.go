@@ -26,11 +26,11 @@ func EnrichGateway(ctx context.Context, report *Report, baseURL, project, token 
 		},
 	}
 	for _, id := range report.TraceIDs {
-		detail, err := fetchGatewayTrace(ctx, client, base, id, project, token)
+		row := GatewayTrace{TraceID: id}
+		err := fetchGatewayTrace(ctx, client, base, project, token, &row)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		row := GatewayTrace{TraceID: id, Detail: detail}
 		if err != nil {
 			row.Error = err.Error()
 		}
@@ -39,9 +39,10 @@ func EnrichGateway(ctx context.Context, report *Report, baseURL, project, token 
 	return nil
 }
 
-func fetchGatewayTrace(ctx context.Context, client *http.Client, base *url.URL, id, project, token string) (json.RawMessage, error) {
+func fetchGatewayTrace(ctx context.Context, client *http.Client, base *url.URL, project, token string, row *GatewayTrace) error {
+	id := row.TraceID
 	if id == "." || id == ".." {
-		return nil, fmt.Errorf("无效 trace ID")
+		return fmt.Errorf("无效 trace ID")
 	}
 	path := strings.TrimRight(base.String(), "/") + "/admin/traces/" + url.PathEscape(id)
 	if project != "" {
@@ -49,7 +50,7 @@ func fetchGatewayTrace(ctx context.Context, client *http.Client, base *url.URL, 
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, path, nil)
 	if err != nil {
-		return nil, fmt.Errorf("构造 CapGate 请求: %w", err)
+		return fmt.Errorf("构造 CapGate 请求: %w", err)
 	}
 	req.Header.Set("Accept", "application/json")
 	if token != "" {
@@ -57,27 +58,30 @@ func fetchGatewayTrace(ctx context.Context, client *http.Client, base *url.URL, 
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("CapGate 请求失败: %w", err)
+		return fmt.Errorf("CapGate 请求失败: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("CapGate 返回 HTTP %d", resp.StatusCode)
+		return fmt.Errorf("CapGate 返回 HTTP %d", resp.StatusCode)
 	}
 	const maxSize = 16 << 20
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxSize+1))
 	if err != nil {
-		return nil, fmt.Errorf("读取 CapGate 响应: %w", err)
+		return fmt.Errorf("读取 CapGate 响应: %w", err)
 	}
 	if len(data) > maxSize {
-		return nil, fmt.Errorf("CapGate trace 响应超过 16 MiB")
+		return fmt.Errorf("CapGate trace 响应超过 16 MiB")
 	}
 	var identity struct {
-		TraceID   string `json:"trace_id"`
-		ProjectID string `json:"project_id"`
+		TraceID   string           `json:"trace_id"`
+		ProjectID string           `json:"project_id"`
+		Requests  []gatewayRequest `json:"requests"`
 	}
 	if err := json.Unmarshal(data, &identity); err != nil || identity.TraceID != id ||
 		(project != "" && identity.ProjectID != project) {
-		return nil, fmt.Errorf("CapGate 返回的 trace 或项目标识不匹配")
+		return fmt.Errorf("CapGate 返回的 trace 或项目标识不匹配")
 	}
-	return data, nil
+	row.Detail = data
+	row.Requests = identity.Requests
+	return nil
 }

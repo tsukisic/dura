@@ -555,6 +555,8 @@ func (f *StandardSessionFactory) prepareRuntime(ctx context.Context, params Sess
 	if createJournal && strings.TrimSpace(eff.TraceFile) != "" {
 		if rec, tErr := trace.OpenRecorder(eff.TraceFile); tErr == nil {
 			traceRec = rec
+		} else {
+			slog.Warn("durad: open execution trace", "path", eff.TraceFile, "error", tErr)
 		}
 	}
 	var hookAdapter *hooks.CommandAdapter

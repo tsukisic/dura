@@ -7,11 +7,15 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/trace"
 )
 
 func TestHTTPCustomHeadersRedactionAndCloseDelete(t *testing.T) {
@@ -495,4 +499,38 @@ func TestHTTP404RetryBoundariesWriteUntrustedAndContractChange(t *testing.T) {
 			t.Fatalf("initCount = %d, want 2", initCount.Load())
 		}
 	})
+}
+
+func TestHTTPGatewayResponseRecordsRejectedToolRequest(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Trace-Id") != "trace-1" || r.Header.Get("X-Tool-Call-Id") != "call-1" {
+			t.Error("missing outbound tool correlation")
+		}
+		w.Header().Set("X-Request-Id", "gateway-1")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+	path := filepath.Join(t.TempDir(), "trace.jsonl")
+	rec, err := trace.OpenRecorder(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := rec.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	ctx := agent.WithIdentity(t.Context(), agent.RequestIdentity{TraceID: "trace-1", ToolCallID: "call-1"})
+	ctx = trace.WithStep(ctx, rec, trace.Event{TraceID: "trace-1", ToolCallID: "call-1", TaskID: 42})
+	transport := newHTTPTransport(Config{Endpoint: srv.URL, HTTPClient: srv.Client()}, httpSessionHooks{})
+	_, _, err = transport.do(ctx, []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call"}`), true)
+	var status *httpStatusError
+	if !errors.As(err, &status) || status.code != http.StatusTooManyRequests {
+		t.Fatalf("tool call error: %v", err)
+	}
+	events, err := trace.ReadFileContext(ctx, path, trace.Filter{ToolCallID: "call-1"})
+	if err != nil || len(events) != 1 || events[0].GatewayRequestID != "gateway-1" || events[0].TaskID != 42 {
+		t.Fatalf("gateway trace events: %+v, err: %v", events, err)
+	}
 }

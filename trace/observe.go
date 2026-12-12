@@ -3,9 +3,12 @@ package trace
 import (
 	"context"
 	"log/slog"
+	"regexp"
 	"strings"
 	"time"
 )
+
+var gatewayRequestIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
 
 type observerKey struct{}
 
@@ -40,9 +43,7 @@ func GatewayResponse(ctx context.Context, requestID string) {
 		return
 	}
 	requestID = strings.TrimSpace(requestID)
-	if requestID == "" || len(requestID) > 128 || strings.ContainsFunc(requestID, func(r rune) bool {
-		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.')
-	}) {
+	if !gatewayRequestIDPattern.MatchString(requestID) {
 		return
 	}
 	e := o.step

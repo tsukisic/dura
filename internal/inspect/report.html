@@ -114,10 +114,18 @@
     <h2>网关追踪</h2>
     <dl>{{range .TraceIDs}}<dd id="trace-{{.}}"><code>{{.}}</code></dd>{{end}}</dl>
     {{range .Gateway}}
-      <details>
-        <summary>{{.TraceID}}{{if .Error}} / 查询失败{{end}}</summary>
-        {{if .Error}}<p>{{.Error}}</p>{{else}}<pre>{{json .Detail}}</pre>{{end}}
-      </details>
+      <div>
+        <h3>{{.TraceID}}{{if .Error}} / 查询失败{{end}}</h3>
+        {{if .Error}}<p>{{.Error}}</p>{{else}}
+          <ul>
+            {{$id := .TraceID}}
+            {{range .Requests}}
+            <li id="{{gatewayAnchor $id .ID}}"><code>{{.ID}}</code> {{.Kind}} {{.Capability}} / {{.Status}}</li>
+            {{end}}
+          </ul>
+          <details><summary>CapGate trace JSON</summary><pre>{{json .Detail}}</pre></details>
+        {{end}}
+      </div>
     {{end}}
   </section>
   {{end}}
@@ -127,11 +135,14 @@
   {{range .}}
   <li>
     <time datetime="{{.Time}}">{{timestamp .Time}}</time>
-    <strong>{{if eq .Kind "approval"}}审批{{else if eq .Kind "tool_gate"}}门禁{{else if eq .Kind "tool"}}工具执行{{else if eq .Kind "model"}}模型调用{{else if eq .Kind "gateway_response"}}网关响应{{else}}{{.Kind}}{{end}}</strong>
+    <strong>{{if eq .Kind "approval"}}审批{{else if eq .Kind "tool_gate"}}门禁{{else if eq .Kind "tool"}}工具执行{{else if eq .Kind "model"}}模型调用{{else if eq .Kind "compaction"}}上下文压缩{{else if eq .Kind "branch_summary"}}分支摘要{{else if eq .Kind "gateway_response"}}网关响应{{else}}{{.Kind}}{{end}}</strong>
     {{if .Status}}<span>{{.Status}}</span>{{end}}
     {{if .Attempt}}<span class="muted">尝试 {{.Attempt}}</span>{{end}}
     {{if .TraceID}}<a href="#trace-{{.TraceID}}">Trace</a>{{end}}
-    {{if .GatewayRequestID}}<code>{{.GatewayRequestID}}</code>{{else}}<span class="ms">{{.DurationMS}} ms</span>{{end}}
+    {{if .GatewayRequestID}}
+    {{if (gatewayLink .TraceID .GatewayRequestID)}}<a href="#{{gatewayLink .TraceID .GatewayRequestID}}"><code>{{.GatewayRequestID}}</code></a>
+    {{else}}<code>{{.GatewayRequestID}}</code>{{end}}
+    {{else}}<span class="ms">{{.DurationMS}} ms</span>{{end}}
   </li>
   {{end}}
 </ul>
