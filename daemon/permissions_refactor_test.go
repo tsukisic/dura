@@ -593,7 +593,7 @@ func TestDaemonStoreMigratesLegacySupervisedRunsSchema(t *testing.T) {
 	}
 	_ = rawDB.Close()
 
-	store, err := daemon.OpenStore(dbPath)
+	store, err := daemon.OpenStore(ctx, dbPath)
 	if err != nil {
 		t.Fatalf("OpenStore migration failed: %v", err)
 	}
@@ -611,7 +611,7 @@ func TestDaemonStoreMigratesLegacySupervisedRunsSchema(t *testing.T) {
 func TestDaemonStoreRejectsRetiredImageColumns(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	dbPath := filepath.Join(t.TempDir(), "daemon.db")
-	store, err := daemon.OpenStore(dbPath)
+	store, err := daemon.OpenStore(t.Context(), dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -627,7 +627,7 @@ func TestDaemonStoreRejectsRetiredImageColumns(t *testing.T) {
 	if err := errors.Join(alterErr, db.Close()); err != nil {
 		t.Fatal(err)
 	}
-	store, err = daemon.OpenStore(dbPath)
+	store, err = daemon.OpenStore(t.Context(), dbPath)
 	if err == nil {
 		t.Fatalf("OpenStore accepted a retired schema: %v", store.Close())
 	}
@@ -779,7 +779,7 @@ func TestLegacyDaemonDBRowsDecodeToOrthogonalPolicyWithV3Roles(t *testing.T) {
 		}
 	}
 
-	store, err := daemon.OpenStore(filepath.Join(root, daemon.DaemonDBFilename))
+	store, err := daemon.OpenStore(ctx, filepath.Join(root, daemon.DaemonDBFilename))
 	if err != nil {
 		t.Fatal(err)
 	}

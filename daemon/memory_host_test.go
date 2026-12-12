@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -41,30 +43,47 @@ func TestDaemonWithoutMemoryHost(t *testing.T) {
 }
 
 type stubMemoryHost struct {
-	sink    func(daemon.MemoryEvent)
-	started chan struct{}
-	stopped chan struct{}
-	close   func() error
+	sink        func(daemon.MemoryEvent)
+	started     chan struct{}
+	stopped     chan struct{}
+	close       func() error
+	registerMux func(*http.ServeMux)
 }
 
 func (h *stubMemoryHost) WriterLockHeld() bool                       { return true }
 func (h *stubMemoryHost) SetEventSink(sink func(daemon.MemoryEvent)) { h.sink = sink }
 func (h *stubMemoryHost) RegisterHTTPHandlers(mux *http.ServeMux) {
+	if h.registerMux != nil {
+		h.registerMux(mux)
+		return
+	}
 	mux.HandleFunc("GET /memory/test", func(w http.ResponseWriter, _ *http.Request) {
 		h.sink(daemon.MemoryEvent{Component: "memory-test", Kind: "ping", Message: "bridged", Err: "detail"})
 		w.WriteHeader(http.StatusNoContent)
 	})
 }
 func (h *stubMemoryHost) RunBackgroundLoop(ctx context.Context) {
-	close(h.started)
+	if h.started != nil {
+		close(h.started)
+	}
 	<-ctx.Done()
-	close(h.stopped)
+	if h.stopped != nil {
+		close(h.stopped)
+	}
 }
-func (h *stubMemoryHost) StatusSnapshot() (json.RawMessage, error) {
+func (h *stubMemoryHost) StatusSnapshot(ctx context.Context) (json.RawMessage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return json.RawMessage(`{"activeRevisions":17,"memoryDir":"test"}`), nil
 }
 func (h *stubMemoryHost) ReadOnlyTools(string) []agent.Tool { return nil }
-func (h *stubMemoryHost) Close() error                      { return h.close() }
+func (h *stubMemoryHost) Close() error {
+	if h.close != nil {
+		return h.close()
+	}
+	return nil
+}
 
 func TestDaemonMemoryHostLifecycle(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
@@ -180,9 +199,180 @@ func TestDaemonMemoryHostStartupRollback(t *testing.T) {
 	if d != nil || !errors.Is(err, io.ErrUnexpectedEOF) || !errors.As(err, &pathErr) || pathErr.Path != acpPath {
 		t.Fatalf("Start = %v, %v, want both bind and host-close errors", d, err)
 	}
-	for _, path := range []string{daemon.DefaultDaemonSocketPath(dir), filepath.Join(dir, daemon.DaemonLockFilename)} {
-		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("startup leaked %q, stat error = %v", path, err)
+	if _, err := os.Stat(daemon.DefaultDaemonSocketPath(dir)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("startup leaked socket, stat error = %v", err)
+	}
+	// durad.lock stays as a stable inode on disk and must be immediately re-acquirable.
+	if err := os.RemoveAll(acpPath); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := daemon.Start(ctx, daemon.Config{DataDir: dir})
+	if err != nil {
+		t.Fatalf("daemon.Start after rollback failed (lock leaked): %v", err)
+	}
+	if err := restarted.Close(); err != nil {
+		t.Fatalf("restarted.Close: %v", err)
+	}
+}
+
+// TestDaemonLockStableInodePreventsConcurrentHolders verifies that closing a
+// daemon does not unlink durad.lock: a waiter that opened the lock file before
+// shutdown cannot flock the old inode concurrently with a newly started daemon.
+func TestDaemonLockStableInodePreventsConcurrentHolders(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx := t.Context()
+	dir := shortTempDir(t)
+
+	first, err := daemon.Start(ctx, daemon.Config{DataDir: dir})
+	if err != nil {
+		t.Fatalf("first Start: %v", err)
+	}
+	lockPath := filepath.Join(dir, daemon.DaemonLockFilename)
+	// Simulate contender B opening the existing durad.lock before A exits.
+	contenderFD, err := os.OpenFile(lockPath, os.O_RDWR, 0o600)
+	if err != nil {
+		_ = first.Close()
+		t.Fatalf("open lock file: %v", err)
+	}
+	defer func() { _ = contenderFD.Close() }()
+
+	if err := first.Close(); err != nil {
+		t.Fatalf("first Close: %v", err)
+	}
+
+	// Start contender C cleanly on the same DataDir (no memory host).
+	second, err := daemon.Start(ctx, daemon.Config{DataDir: dir})
+	if err != nil {
+		t.Fatalf("second Start: %v", err)
+	}
+	defer func() { _ = second.Close() }()
+
+	// Contender B's pre-opened FD MUST contend on the exact same inode held by C.
+	err = syscall.Flock(int(contenderFD.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
+		if err == nil {
+			_ = syscall.Flock(int(contenderFD.Fd()), syscall.LOCK_UN)
 		}
+		t.Fatalf("pre-opened FD unexpectedly acquired flock while second daemon runs: err=%v", err)
+	}
+
+	if err := second.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	// After C releases the lock, B can acquire it cleanly.
+	if err := syscall.Flock(int(contenderFD.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatalf("pre-opened FD failed to acquire flock after second daemon closed: %v", err)
+	}
+	if err := syscall.Flock(int(contenderFD.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatalf("unlock contenderFD: %v", err)
+	}
+}
+
+// TestDaemonCloseDrainsInFlightHTTPHandlerBeforeMemoryHostClose verifies that
+// even when http.Server.Shutdown times out and falls back to Server.Close,
+// daemon.Close waits for already-admitted HTTP handlers to exit before closing
+// MemoryHost and daemon.db.
+func TestDaemonCloseDrainsInFlightHTTPHandlerBeforeMemoryHostClose(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	dir := shortTempDir(t)
+
+	handlerEntered := make(chan struct{})
+	handlerRelease := make(chan struct{})
+	handlerCanceled := make(chan struct{})
+	var handlerExited atomic.Bool
+	var hostClosedBeforeExit atomic.Bool
+
+	host := &stubMemoryHost{
+		registerMux: func(mux *http.ServeMux) {
+			mux.HandleFunc("GET /memory/slow", func(w http.ResponseWriter, r *http.Request) {
+				close(handlerEntered)
+				select {
+				case <-r.Context().Done():
+					close(handlerCanceled)
+				case <-time.After(2 * time.Second):
+				}
+				<-handlerRelease
+				handlerExited.Store(true)
+				w.WriteHeader(http.StatusNoContent)
+			})
+		},
+		close: func() error {
+			if !handlerExited.Load() {
+				hostClosedBeforeExit.Store(true)
+			}
+			return nil
+		},
+	}
+
+	d, err := daemon.Start(ctx, daemon.Config{
+		DataDir:            dir,
+		DisableMemoryLoops: true,
+		OpenMemoryHost: func(context.Context, string) (daemon.MemoryHost, error) {
+			return host, nil
+		},
+		TestHooks: daemon.TestHooks{
+			HTTPShutdownTimeout: 40 * time.Millisecond,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", d.DaemonSocketPath())
+	}}
+	defer transport.CloseIdleConnections()
+
+	reqDone := make(chan struct{})
+	go func() {
+		defer close(reqDone)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://unix/memory/slow", nil)
+		if err != nil {
+			return
+		}
+		if resp, err := transport.RoundTrip(req); err == nil {
+			_ = resp.Body.Close()
+		}
+	}()
+
+	select {
+	case <-handlerEntered:
+	case <-ctx.Done():
+		t.Fatal("slow handler did not start")
+	}
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- d.Close()
+	}()
+
+	// Shutdown should cancel the handler's request context via BaseContext and
+	// wait past the 40ms HTTPShutdownTimeout without closing MemoryHost early.
+	select {
+	case <-handlerCanceled:
+	case <-ctx.Done():
+		t.Fatal("in-flight HTTP handler context was not canceled on Close")
+	}
+	select {
+	case err := <-closeDone:
+		t.Fatalf("d.Close returned before in-flight HTTP handler exited: %v", err)
+	case <-time.After(120 * time.Millisecond):
+	}
+
+	close(handlerRelease)
+	select {
+	case err := <-closeDone:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected forced HTTP shutdown DeadlineExceeded, got %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("d.Close did not finish after handler exited")
+	}
+	<-reqDone
+
+	if hostClosedBeforeExit.Load() {
+		t.Fatal("MemoryHost.Close ran before in-flight HTTP handler exited")
 	}
 }

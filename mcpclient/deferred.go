@@ -240,30 +240,85 @@ func FormatDeferredCatalogBlock(tools []agent.Tool) string {
 }
 
 const (
-	deferredCatalogOpen  = "<deferred_mcp_tools>"
-	deferredCatalogClose = "</deferred_mcp_tools>"
-	deferredCatalogHint  = "\nFor tools listed above, call mcp_tool_search first to inspect their input schemas, then mcp_tool_call to execute them."
+	deferredCatalogOpen       = "<deferred_mcp_tools>"
+	deferredCatalogClose      = "</deferred_mcp_tools>"
+	deferredCatalogHintText   = "For tools listed above, call mcp_tool_search first to inspect their input schemas, then mcp_tool_call to execute them."
+	deferredCatalogLegacyHint = "Use mcp_tool_search to inspect input schemas and mcp_tool_call to execute tools listed in <deferred_mcp_tools>."
+	deferredCatalogHint       = "\n" + deferredCatalogHintText
 )
 
-// WithDeferredCatalog replaces any inherited catalog with one derived from
-// the effective tools. A child with no deferred tools gets no catalog.
+func isGeneratedDeferredCatalogBody(body string) bool {
+	count := 0
+	for _, raw := range strings.Split(body, "\n") {
+		line := strings.TrimSuffix(raw, "\r")
+		if line == "" {
+			continue
+		}
+		if !strings.HasPrefix(line, "- ") || !strings.Contains(line, ": ") {
+			return false
+		}
+		count++
+	}
+	return count > 0
+}
+
+func stripDeferredCatalogHint(after string) string {
+	for _, nl := range []string{"\r\n", "\n"} {
+		for _, hint := range []string{deferredCatalogHintText, deferredCatalogLegacyHint} {
+			if rest, ok := strings.CutPrefix(after, nl+hint); ok {
+				return rest
+			}
+		}
+	}
+	return after
+}
+
+// WithDeferredCatalog replaces any generated catalog with one derived from
+// the effective tools. Unclosed or non-catalog tags leave surrounding prompt
+// text intact, and a child with no deferred tools gets no catalog.
 func WithDeferredCatalog(prompt string, tools []agent.Tool) string {
+	var out strings.Builder
+	rest := prompt
 	for {
-		before, rest, found := strings.Cut(prompt, deferredCatalogOpen+"\n")
-		if !found {
+		idx := strings.Index(rest, deferredCatalogOpen)
+		if idx < 0 {
+			out.WriteString(rest)
 			break
 		}
-		_, after, _ := strings.Cut(rest, deferredCatalogClose)
-		after = strings.TrimPrefix(after, deferredCatalogHint)
-		after = strings.TrimPrefix(after, "\nUse mcp_tool_search to inspect input schemas and mcp_tool_call to execute tools listed in <deferred_mcp_tools>.")
-		prompt = before + after
+		afterOpen := rest[idx+len(deferredCatalogOpen):]
+		var nlLen int
+		switch {
+		case strings.HasPrefix(afterOpen, "\r\n"):
+			nlLen = 2
+		case strings.HasPrefix(afterOpen, "\n"):
+			nlLen = 1
+		default:
+			out.WriteString(rest[:idx+len(deferredCatalogOpen)])
+			rest = afterOpen
+			continue
+		}
+		body := afterOpen[nlLen:]
+		inner, afterClose, closed := strings.Cut(body, deferredCatalogClose)
+		if !closed {
+			out.WriteString(rest)
+			break
+		}
+		if !isGeneratedDeferredCatalogBody(inner) {
+			end := idx + len(deferredCatalogOpen) + nlLen + len(inner) + len(deferredCatalogClose)
+			out.WriteString(rest[:end])
+			rest = afterClose
+			continue
+		}
+		out.WriteString(rest[:idx])
+		rest = stripDeferredCatalogHint(afterClose)
 	}
+	prompt = out.String()
 	block := FormatDeferredCatalogBlock(tools)
 	if block == "" {
 		return prompt
 	}
 	if prompt != "" {
-		prompt = strings.TrimRight(prompt, "\n") + "\n\n"
+		prompt = strings.TrimRight(prompt, "\r\n") + "\n\n"
 	}
 	return prompt + block + deferredCatalogHint
 }
@@ -615,6 +670,9 @@ func (t deferredCallTool) HookTargetAliases(args json.RawMessage) []string {
 		if entry, err := t.reg.resolve(server, tool); err == nil {
 			add(entry.fullName)
 			add(entry.remoteName)
+			if entry.server != "" && entry.remoteName != "" {
+				add(entry.server + "__" + entry.remoteName)
+			}
 			add(tool)
 			return out
 		}

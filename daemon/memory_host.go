@@ -14,7 +14,7 @@ type MemoryHost interface {
 	SetEventSink(func(MemoryEvent))
 	RegisterHTTPHandlers(*http.ServeMux)
 	RunBackgroundLoop(context.Context)
-	StatusSnapshot() (json.RawMessage, error)
+	StatusSnapshot(context.Context) (json.RawMessage, error)
 	ReadOnlyTools(defaultCWD string) []agent.Tool
 	Close() error
 }

@@ -1,6 +1,7 @@
 package memoryhost
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -9,6 +10,25 @@ import (
 
 	"github.com/tsukisic/dura/memory"
 )
+
+func TestHostStatusSnapshotHonorsCanceledContext(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("DURA_MEMORY_DIR", t.TempDir())
+	host, err := Open(t.Context(), t.TempDir(), Options{MemoryDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := host.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := host.StatusSnapshot(canceled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("StatusSnapshot(canceled) = %v, want context.Canceled", err)
+	}
+}
 
 func TestOpenReleasesWriterLockOnEngineError(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())

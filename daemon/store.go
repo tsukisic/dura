@@ -238,11 +238,7 @@ type Store struct {
 }
 
 // OpenStore opens or creates <path> (daemon.db) with WAL mode and 0600 permissions.
-func OpenStore(path string) (*Store, error) {
-	return openStore(context.Background(), path)
-}
-
-func openStore(ctx context.Context, path string) (*Store, error) {
+func OpenStore(ctx context.Context, path string) (*Store, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

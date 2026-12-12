@@ -54,6 +54,7 @@ func DefaultACPSocketPath(dataDir string) string {
 type TestHooks struct {
 	AfterQueueClaimBeforeDBCreate      func(ev QueueEvent) error
 	AfterPromptSubmitBeforeQueueUpdate func(ev QueueEvent) error
+	HTTPShutdownTimeout                time.Duration
 }
 
 // Config configures a durad Daemon instance.
@@ -119,6 +120,7 @@ type Daemon struct {
 	registry   *SessionRegistry
 
 	httpServer  *http.Server
+	httpGate    httpShutdownGate
 	acpListener net.Listener
 
 	loopCtx    context.Context
@@ -213,7 +215,7 @@ func Start(ctx context.Context, cfg Config) (_ *Daemon, err error) {
 		}
 	}
 
-	store, err := openStore(ctx, filepath.Join(cfg.DataDir, DaemonDBFilename))
+	store, err := OpenStore(ctx, filepath.Join(cfg.DataDir, DaemonDBFilename))
 	if err != nil {
 		return nil, fmt.Errorf("daemon: open daemon.db: %w", err)
 	}
@@ -280,7 +282,8 @@ func Start(ctx context.Context, cfg Config) (_ *Daemon, err error) {
 	}
 	d.registerDaemonHTTPHandlers(mux)
 	d.httpServer = &http.Server{
-		Handler:           mux,
+		Handler:           d.httpGate.wrap(mux),
+		BaseContext:       func(net.Listener) context.Context { return loopCtx },
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
@@ -381,7 +384,7 @@ func (d *Daemon) Status(ctx context.Context) (StatusResponse, error) {
 	var memoryStatus json.RawMessage
 	var writerLockHeld bool
 	if d.memoryHost != nil {
-		memoryStatus, err = d.memoryHost.StatusSnapshot()
+		memoryStatus, err = d.memoryHost.StatusSnapshot(ctx)
 		if err != nil {
 			return StatusResponse{}, fmt.Errorf("daemon: read memory status: %w", err)
 		}
@@ -414,15 +417,21 @@ func (d *Daemon) Close() error {
 		cleanupCtx := context.WithoutCancel(d.loopCtx)
 		d.store.RecordEvent(cleanupCtx, "daemon", "stopping", "", "durad shutting down", "", nil)
 
+		d.httpGate.closeGate()
 		d.loopCancel()
 		acpCloseErr := d.acpListener.Close()
 		connCloseErr := d.closeActiveACPConns()
-		shutCtx, cancel := context.WithTimeout(cleanupCtx, 5*time.Second)
+		shutTimeout := d.cfg.TestHooks.HTTPShutdownTimeout
+		if shutTimeout <= 0 {
+			shutTimeout = 5 * time.Second
+		}
+		shutCtx, cancel := context.WithTimeout(cleanupCtx, shutTimeout)
 		httpCloseErr := d.httpServer.Shutdown(shutCtx)
 		cancel()
 		if httpCloseErr != nil {
 			httpCloseErr = errors.Join(httpCloseErr, d.httpServer.Close())
 		}
+		d.httpGate.wait()
 		d.wg.Wait()
 		registryCloseErr := d.registry.CloseAll()
 
@@ -590,22 +599,53 @@ func acquireDaemonLock(path string) (*os.File, error) {
 	if err := f.Truncate(0); err != nil {
 		return nil, errors.Join(err, releaseDaemonLock(f))
 	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return nil, errors.Join(err, releaseDaemonLock(f))
+	}
 	if _, err := fmt.Fprintf(f, "%d\n", os.Getpid()); err != nil {
 		return nil, errors.Join(err, releaseDaemonLock(f))
 	}
 	return f, nil
 }
 
+// Keep durad.lock as a stable inode on disk so concurrent openers always
+// contend on the same flock instead of racing across an unlink/recreate boundary.
 func releaseDaemonLock(f *os.File) error {
-	opened, openedErr := f.Stat()
-	current, currentErr := os.Stat(f.Name())
-	switch {
-	case errors.Is(currentErr, os.ErrNotExist):
-		currentErr = nil
-	case openedErr == nil && currentErr == nil && os.SameFile(opened, current):
-		currentErr = os.Remove(f.Name())
+	if f == nil {
+		return nil
 	}
-	return errors.Join(openedErr, currentErr, syscall.Flock(int(f.Fd()), syscall.LOCK_UN), f.Close())
+	return errors.Join(syscall.Flock(int(f.Fd()), syscall.LOCK_UN), f.Close())
+}
+
+type httpShutdownGate struct {
+	mu       sync.Mutex
+	closed   bool
+	inFlight sync.WaitGroup
+}
+
+func (g *httpShutdownGate) wrap(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		g.mu.Lock()
+		if g.closed {
+			g.mu.Unlock()
+			http.Error(w, "daemon is shutting down", http.StatusServiceUnavailable)
+			return
+		}
+		g.inFlight.Add(1)
+		g.mu.Unlock()
+		defer g.inFlight.Done()
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (g *httpShutdownGate) closeGate() {
+	g.mu.Lock()
+	g.closed = true
+	g.mu.Unlock()
+}
+
+func (g *httpShutdownGate) wait() {
+	g.inFlight.Wait()
 }
 
 func removeSocket(sockPath string) error {

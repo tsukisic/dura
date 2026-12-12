@@ -437,12 +437,15 @@ func (f *StandardSessionFactory) buildCandidate(
 			return nil, err
 		}
 	}
-	if strings.TrimSpace(params.JournalDir) != "" {
-		journal, err := filepath.Abs(params.JournalDir)
+	if strings.TrimSpace(params.JournalDir) != "" ||
+		(eff.AgentsEnabled && eff.SandboxMode != policy.SandboxReadOnly && strings.TrimSpace(params.SessionDB) != "") {
+		journal, err := orchestrate.ResolveProtectedJournalPath(ctx, params.SessionDB, params.JournalDir)
 		if err != nil {
 			return nil, err
 		}
-		protectedPaths = append(protectedPaths, journal)
+		if journal != "" {
+			protectedPaths = append(protectedPaths, journal)
+		}
 	}
 
 	return toolruntime.Build(ctx, toolruntime.BuildRequest{

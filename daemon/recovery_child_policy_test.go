@@ -166,8 +166,46 @@ func testRecoveryChildPolicyParity(t *testing.T, configuredJournal bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Contains(policies[1].ProtectedPaths, filepath.Join(canonical, journalName)) {
-		t.Errorf("child journal was left out of the protected paths: %v", policies[1].ProtectedPaths)
+	journalPath := filepath.Join(canonical, journalName)
+	for i, actual := range policies {
+		if !slices.Contains(actual.ProtectedPaths, journalPath) {
+			t.Errorf("policy %d omitted journal %q from protected paths: %v", i, journalPath, actual.ProtectedPaths)
+		}
+		for _, target := range []string{journalPath, filepath.Join(journalPath, "entries")} {
+			if err := actual.CheckRead(target); !errors.Is(err, codingtools.ErrSandboxPolicyDenied) {
+				t.Errorf("policy %d allowed read of journal target %s: %v", i, target, err)
+			}
+			if err := actual.CheckWrite(target); !errors.Is(err, codingtools.ErrSandboxPolicyDenied) {
+				t.Errorf("policy %d allowed write of journal target %s: %v", i, target, err)
+			}
+		}
+	}
+	if !configuredJournal {
+		// On Linux bwrap, a missing default journal inside the writable workspace
+		// must fail closed under strict missing-deny enforcement, and mount read-only
+		// tmpfs once present.
+		bwrapPol := codingtools.WorkspaceWriteSandboxPolicy(work, false, nil)
+		bwrapPol.ProtectedPaths = []string{journalPath}
+		normBwrap, err := codingtools.NormalizeSandboxPolicy(bwrapPol)
+		if err != nil {
+			t.Fatalf("NormalizeSandboxPolicy(journal): %v", err)
+		}
+		args, err := codingtools.BuildBwrapArgs(normBwrap, work, "true")
+		if err != nil {
+			t.Fatalf("BuildBwrapArgs with existing journal failed: %v", err)
+		}
+		if !slices.Contains(args, "--remount-ro") || !slices.Contains(args, journalPath) {
+			t.Fatalf("BuildBwrapArgs missing read-only journal hide mount: %v", args)
+		}
+		missingJournal := filepath.Join(canonicalWork, "uncreated.journal")
+		bwrapPol.ProtectedPaths = []string{missingJournal}
+		normMissing, err := codingtools.NormalizeSandboxPolicy(bwrapPol)
+		if err != nil {
+			t.Fatalf("NormalizeSandboxPolicy(missing journal): %v", err)
+		}
+		if _, err := codingtools.BuildBwrapArgs(normMissing, work, "true"); !errors.Is(err, codingtools.ErrSandboxPolicyUnenforceable) {
+			t.Fatalf("BuildBwrapArgs with missing default journal in writable root = %v, want ErrSandboxPolicyUnenforceable", err)
+		}
 	}
 	drift := params
 	network := pol

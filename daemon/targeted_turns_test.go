@@ -238,7 +238,7 @@ func TestClassifySettledRunUsesNativeSubmissionForUnkeyedGeneration(t *testing.T
 func newTurnReconcileFixture(t *testing.T) (*Daemon, QueueEvent, SupervisedRun) {
 	t.Helper()
 	root := t.TempDir()
-	store, err := OpenStore(filepath.Join(root, DaemonDBFilename))
+	store, err := OpenStore(t.Context(), filepath.Join(root, DaemonDBFilename))
 	if err != nil {
 		t.Fatal(err)
 	}

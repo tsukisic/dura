@@ -179,6 +179,7 @@ func TestFilterBuiltinToolNamesAcrossAllModes(t *testing.T) {
 }
 
 func TestDecodeStoredModeAndPolicySnapshot(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	cases := []struct {
 		raw      string
 		wantMode SandboxMode

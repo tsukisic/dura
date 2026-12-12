@@ -374,7 +374,7 @@ INSERT INTO outbox_notifications (
 		t.Fatal(err)
 	}
 
-	store, err := daemon.OpenStore(dbPath)
+	store, err := daemon.OpenStore(ctx, dbPath)
 	if err != nil {
 		t.Fatalf("OpenStore on legacy daemon.db failed: %v", err)
 	}
@@ -407,7 +407,7 @@ func TestApproveRetryBudgetAndSameCWDQueueSerialization(t *testing.T) {
 	ctx := t.Context()
 	t.Setenv("HOME", t.TempDir())
 	dbPath := filepath.Join(t.TempDir(), daemon.DaemonDBFilename)
-	store, err := daemon.OpenStore(dbPath)
+	store, err := daemon.OpenStore(ctx, dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}

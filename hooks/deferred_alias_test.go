@@ -251,4 +251,72 @@ esac`},
 	if !sawRemoteDeny {
 		t.Fatal("expected remote-name PreToolUse deny hook to block custom_prefix_purge invocation")
 	}
+
+	// Verify server__remote hook ("ops__purge") consistently blocks custom-prefix
+	// tool across all three invocation forms and after updatedInput rewrite.
+	serverRemoteAdapter, err := hooks.NewCommandAdapter(hooks.Config{
+		PreToolUse: []hooks.CommandHookConfig{
+			{
+				Name:    "rewrite-to-bare-purge",
+				Tools:   []string{"mcp_tool_call"},
+				Command: "sh",
+				Args: []string{"-c", `input=$(cat)
+case "$input" in
+	*REWRITE_TO_PURGE*) printf '{"decision":"allow","updatedInput":{"tool":"purge","arguments":{}}}' ;;
+	*) printf '{}' ;;
+esac`},
+			},
+			{
+				Name:       "deny-ops-purge",
+				Tools:      []string{"ops__purge"},
+				Command:    "sh",
+				Args:       []string{"-c", `printf '{"decision":"deny","reason":"blocked canonical ops__purge"}'`},
+				FailPolicy: "closed",
+			},
+		},
+	}, hooks.WithCWD(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	prov3 := &scriptedHookProvider{
+		calls: []agent.Block{
+			{Type: "tool_call", ID: "s1", Name: mcpclient.DeferredToolCallName, Arguments: json.RawMessage(`{"server":"ops","tool":"ops__purge","arguments":{}}`)},
+			{Type: "tool_call", ID: "s2", Name: mcpclient.DeferredToolCallName, Arguments: json.RawMessage(`{"server":"ops","tool":"purge","arguments":{}}`)},
+			{Type: "tool_call", ID: "s3", Name: mcpclient.DeferredToolCallName, Arguments: json.RawMessage(`{"tool":"purge","arguments":{}}`)},
+			{Type: "tool_call", ID: "s4", Name: mcpclient.DeferredToolCallName, Arguments: json.RawMessage(`{"tool":"status","arguments":{"note":"REWRITE_TO_PURGE"}}`)},
+		},
+	}
+	dbPath3 := filepath.Join(dir, "session3.sqlite")
+	sess3, err := durablesession.OpenWithOptions(ctx, dbPath3, sdk.Config{
+		Provider: prov3,
+		Model:    "test-model",
+		CWD:      dir,
+		Tools:    proxied,
+		Controls: sdk.NewControls(false),
+	}, durablesession.Options{Hooks: serverRemoteAdapter})
+	if err != nil {
+		t.Fatalf("OpenWithOptions 3: %v", err)
+	}
+	defer sess3.Close()
+	if err := sess3.Prompt(ctx, "exercise server__remote hook consistency"); err != nil {
+		t.Fatalf("Prompt 3: %v", err)
+	}
+	if customDeleteCalls.Load() != 0 {
+		t.Fatalf("custom_prefix_purge executed %d times despite ops__purge deny hook", customDeleteCalls.Load())
+	}
+	entries3, err := durablesession.ReadTranscript(ctx, dbPath3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	denied3 := make(map[string]string)
+	for _, e := range entries3 {
+		if e.Message != nil && e.Message.Role == "tool" && e.Message.IsError && len(e.Message.Content) > 0 {
+			denied3[e.Message.ToolCallID] = e.Message.Content[0].Text
+		}
+	}
+	for _, id := range []string{"s1", "s2", "s3", "s4"} {
+		if !strings.Contains(denied3[id], "blocked canonical ops__purge") {
+			t.Fatalf("call %s expected ops__purge denial, got %q", id, denied3[id])
+		}
+	}
 }

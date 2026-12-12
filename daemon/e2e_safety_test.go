@@ -166,7 +166,7 @@ func TestE2E2_ReplayUnsafeSIGKILLAndIntentApprove(t *testing.T) {
 	intentID1 := inFlight[0].IntentID
 
 	// Register session as active in daemon.db.
-	preStore, err := daemon.OpenStore(filepath.Join(dataDir, daemon.DaemonDBFilename))
+	preStore, err := daemon.OpenStore(ctx, filepath.Join(dataDir, daemon.DaemonDBFilename))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -247,7 +247,7 @@ func TestE2E2_ReplayUnsafeSIGKILLAndIntentApprove(t *testing.T) {
 	runUnsafeSIGKILLSubproc(t, workDir, dbPath, logFile, "second", "turn-unsafe-2", "call-u2")
 
 	// Mark run active again in daemon.db.
-	reStore, err := daemon.OpenStore(filepath.Join(dataDir, daemon.DaemonDBFilename))
+	reStore, err := daemon.OpenStore(ctx, filepath.Join(dataDir, daemon.DaemonDBFilename))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -328,7 +328,7 @@ func TestE2E2_FailedCanceledEphemeralMCPAndFingerprintMismatch(t *testing.T) {
 	seedLiveSessionWithHostTools(t, workDir, liveDB2)
 
 	// Pre-register all 4 runs in daemon.db.
-	preStore, err := daemon.OpenStore(filepath.Join(dataDir, daemon.DaemonDBFilename))
+	preStore, err := daemon.OpenStore(ctx, filepath.Join(dataDir, daemon.DaemonDBFilename))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -332,7 +332,7 @@ func TestE2E1_SIGKILLReplayContainedAutoResume(t *testing.T) {
 	}
 
 	// Pre-register the crashed session in daemon.db so durad takes it over on startup.
-	preStore, err := daemon.OpenStore(filepath.Join(dataDir, daemon.DaemonDBFilename))
+	preStore, err := daemon.OpenStore(ctx, filepath.Join(dataDir, daemon.DaemonDBFilename))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -439,7 +439,7 @@ func TestE2E1_SIGKILLWindow1FirstSubagentDispatch(t *testing.T) {
 	}
 
 	// 2. Pre-register root run in daemon.db and start durad.
-	preStore, err := daemon.OpenStore(filepath.Join(dataDir, daemon.DaemonDBFilename))
+	preStore, err := daemon.OpenStore(ctx, filepath.Join(dataDir, daemon.DaemonDBFilename))
 	if err != nil {
 		t.Fatal(err)
 	}

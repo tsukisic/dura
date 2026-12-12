@@ -101,8 +101,9 @@ func TestDeferredCallResolution(t *testing.T) {
 		args, result, err string
 		aliases           []string
 	}{
-		{args: `{"tool":"update"}`, result: "x_update:{}", aliases: []string{"x_update", "update"}},
-		{args: `{"tool":"x_x_update"}`, result: "x_x_update:{}", aliases: []string{"x_x_update", "x_update"}},
+		{args: `{"tool":"update"}`, result: "x_update:{}", aliases: []string{"x_update", "update", "ops__update"}},
+		{args: `{"server":"ops","tool":"update"}`, result: "x_update:{}", aliases: []string{"x_update", "update", "ops__update"}},
+		{args: `{"tool":"x_x_update"}`, result: "x_x_update:{}", aliases: []string{"x_x_update", "x_update", "ops__x_update"}},
 		{args: `{"server":"ops","tool":"ops__update"}`, result: "x_update:{}", aliases: []string{"x_update", "update", "ops__update"}},
 		{args: `{"server":"ops","tool":"status"}`, result: "ops__status:{}", aliases: []string{"ops__status", "status"}},
 		{args: `{"tool":"other__status"}`, result: "other__status:{}", aliases: []string{"other__status", "status"}},
@@ -317,5 +318,33 @@ func TestWithDeferredCatalogReplacesInheritedBlock(t *testing.T) {
 	}
 	if strings.Contains(WithDeferredCatalog(prompt, nil), "<deferred_mcp_tools>") {
 		t.Fatal("catalog survived an empty effective tool set")
+	}
+
+	// Unclosed tag must not truncate trailing rules even when tools is nil.
+	const unclosed = "Intro\n<deferred_mcp_tools>\nExample\nMust keep trailing rules."
+	if got := WithDeferredCatalog(unclosed, nil); got != unclosed {
+		t.Fatalf("unclosed tag truncated prompt: got %q, want %q", got, unclosed)
+	}
+	if got := WithDeferredCatalog(unclosed, proxy); !strings.Contains(got, "Must keep trailing rules.") || !strings.Contains(got, wantBlock) {
+		t.Fatalf("unclosed tag with proxy lost trailing rules or catalog: %q", got)
+	}
+
+	// Non-catalog prose block must remain intact.
+	const prose = "Intro\n<deferred_mcp_tools>\nExample description only\n</deferred_mcp_tools>\nTrailing rule."
+	if got := WithDeferredCatalog(prose, nil); got != prose {
+		t.Fatalf("non-catalog prose altered: got %q, want %q", got, prose)
+	}
+
+	// CRLF and multiple generated blocks must all be replaced cleanly while preserving trailing rules.
+	const multiCRLF = "Start\r\n\r\n<deferred_mcp_tools>\r\n- p1: secret1\r\n</deferred_mcp_tools>\r\n" +
+		deferredCatalogHintText + "\r\n\r\nMiddle\r\n<deferred_mcp_tools>\r\n- p2: secret2\r\n</deferred_mcp_tools>\r\n\r\nEnd rules."
+	stripped := WithDeferredCatalog(multiCRLF, nil)
+	if strings.Contains(stripped, "secret1") || strings.Contains(stripped, "secret2") ||
+		!strings.Contains(stripped, "Start") || !strings.Contains(stripped, "Middle") || !strings.Contains(stripped, "End rules.") {
+		t.Fatalf("CRLF/multi-block strip failed: %q", stripped)
+	}
+	replaced := WithDeferredCatalog(multiCRLF, proxy)
+	if strings.Count(replaced, "<deferred_mcp_tools>") != 1 || !strings.Contains(replaced, wantBlock) || !strings.Contains(replaced, "End rules.") {
+		t.Fatalf("CRLF/multi-block replace failed: %q", replaced)
 	}
 }

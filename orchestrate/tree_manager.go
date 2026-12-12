@@ -311,7 +311,7 @@ func (m *TreeManager) rootJournal(root *durablesession.Session, cfg TreeConfig) 
 		if err != nil {
 			return nil, err
 		}
-		journalDir = defaultRootJournalDir(abs)
+		journalDir = DefaultJournalDir(abs)
 	} else if strings.TrimSpace(cfg.StateDir) != "" {
 		abs, err := filepath.Abs(cfg.StateDir)
 		if err != nil {
@@ -582,8 +582,41 @@ func lastAssistantText(messages []agent.Message, limit int) (string, bool) {
 	return "", false
 }
 
-func defaultRootJournalDir(dbPath string) string {
+// DefaultJournalDir returns the default file journal directory derived from a
+// persisted session database path.
+func DefaultJournalDir(dbPath string) string {
 	return strings.TrimSuffix(dbPath, filepath.Ext(dbPath)) + ".journal"
+}
+
+// ResolveProtectedJournalPath resolves the canonical filesystem path for the
+// session file journal (explicit journalDir, or DefaultJournalDir(absDB) when
+// journalDir is empty and dbPath is non-empty) for sandbox ProtectedPaths.
+func ResolveProtectedJournalPath(ctx context.Context, dbPath, journalDir string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	journalDir = strings.TrimSpace(journalDir)
+	if journalDir == "" {
+		if strings.TrimSpace(dbPath) == "" {
+			return "", nil
+		}
+		absDB, err := filepath.Abs(dbPath)
+		if err != nil {
+			return "", err
+		}
+		journalDir = DefaultJournalDir(absDB)
+	}
+	journal, err := filepath.Abs(journalDir)
+	if err != nil {
+		return "", err
+	}
+	// Match filejournal.Open for existing journals, including workspace links.
+	if resolved, err := filepath.EvalSymlinks(journal); err == nil {
+		return resolved, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	return journal, nil
 }
 
 func appendSubagentProtectedPaths(ctx context.Context, policy *codingtools.SandboxPolicy, dbPath, journalDir string) error {
@@ -594,17 +627,8 @@ func appendSubagentProtectedPaths(ctx context.Context, policy *codingtools.Sandb
 	if err != nil {
 		return err
 	}
-	if strings.TrimSpace(journalDir) == "" {
-		journalDir = defaultRootJournalDir(paths[0])
-	}
-	journal, err := filepath.Abs(journalDir)
+	journal, err := ResolveProtectedJournalPath(ctx, paths[0], journalDir)
 	if err != nil {
-		return err
-	}
-	// Match filejournal.Open for existing journals, including workspace links.
-	if resolved, err := filepath.EvalSymlinks(journal); err == nil {
-		journal = resolved
-	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	policy.ProtectedPaths = append(append(policy.ProtectedPaths, paths...), journal)

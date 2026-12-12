@@ -102,7 +102,10 @@ func (h *Host) RegisterHTTPHandlers(mux *http.ServeMux) { h.engine.RegisterHTTPH
 
 func (h *Host) RunBackgroundLoop(ctx context.Context) { h.engine.RunConsolidatorLoop(ctx) }
 
-func (h *Host) StatusSnapshot() (json.RawMessage, error) {
+func (h *Host) StatusSnapshot(ctx context.Context) (json.RawMessage, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return json.Marshal(h.engine.StatusSnapshot())
 }
 
