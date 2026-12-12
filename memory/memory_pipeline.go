@@ -15,9 +15,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
-
-	"golang.org/x/sys/unix"
 )
 
 // Stage 1 archives quiet sessions as Markdown. Stage 2 compiles that evidence
@@ -2489,25 +2488,53 @@ func (e *MemoryEngine) readSummaryMeta(ctx context.Context, name string) (meta S
 	if err != nil {
 		return SessionSummaryMeta{}, err
 	}
-	// Open both the summary directory and the file without following links,
-	// including if either changes after SafeFS verification.
-	dirFD, err := unix.Open(filepath.Dir(path), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	// Pin the directory inside the verified memory root. Check the opened
+	// directory and file against their lstat identities before reading bytes.
+	root, err := os.OpenRoot(filepath.Dir(filepath.Dir(path)))
 	if err != nil {
 		return SessionSummaryMeta{}, err
 	}
-	defer func() { err = errors.Join(err, unix.Close(dirFD)) }()
-	fd, err := unix.Openat(dirFD, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	defer func() { err = errors.Join(err, root.Close()) }()
+	expectedDir, err := root.Lstat(memorySummariesDir)
 	if err != nil {
 		return SessionSummaryMeta{}, err
 	}
-	file := os.NewFile(uintptr(fd), path)
+	if !expectedDir.IsDir() {
+		return SessionSummaryMeta{}, errSymlinkPath
+	}
+	dir, err := root.OpenRoot(memorySummariesDir)
+	if err != nil {
+		return SessionSummaryMeta{}, err
+	}
+	defer func() { err = errors.Join(err, dir.Close()) }()
+	openedDir, err := dir.Stat(".")
+	if err != nil {
+		return SessionSummaryMeta{}, err
+	}
+	if !os.SameFile(expectedDir, openedDir) {
+		return SessionSummaryMeta{}, errSymlinkPath
+	}
+	expectedFile, err := dir.Lstat(name)
+	if err != nil {
+		return SessionSummaryMeta{}, err
+	}
+	if expectedFile.Mode()&os.ModeSymlink != 0 {
+		return SessionSummaryMeta{}, errSymlinkPath
+	}
+	if !expectedFile.Mode().IsRegular() {
+		return SessionSummaryMeta{}, errNotRegular
+	}
+	file, err := dir.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return SessionSummaryMeta{}, err
+	}
 	defer func() { err = errors.Join(err, file.Close()) }()
 	info, err := file.Stat()
 	if err != nil {
 		return SessionSummaryMeta{}, err
 	}
-	if !info.Mode().IsRegular() {
-		return SessionSummaryMeta{}, errNotRegular
+	if !os.SameFile(expectedFile, info) {
+		return SessionSummaryMeta{}, errSymlinkPath
 	}
 	data, err := io.ReadAll(file)
 	if err != nil {
