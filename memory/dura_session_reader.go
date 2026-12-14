@@ -151,8 +151,27 @@ func (s *sessionScanner) scanDuraSession(ctx context.Context, source sessionSour
 		return item
 	}
 
+	fallbackKey := "dura/" + item.SessionID
+	prev, prevFound, err := loadWatermark(ctx, s.engine.store, sessionScanJob, fallbackKey)
+	if err != nil {
+		return failItem(err, false)
+	}
+	if prevFound && !s.force &&
+		(prev.Status == sessionStatusGaveUp || (prev.Status == sessionStatusRetry && prev.RetryCount >= sessionMaxRetry)) {
+		item.Status = sessionStatusGaveUp
+		item.Error = prev.LastError
+		return item
+	}
+
 	snap, err := durablesession.ReadTranscriptSnapshot(ctx, source.Path)
 	if err != nil {
+		if errors.Is(err, durable.ErrUnsupportedSchema) {
+			item.Status = sessionStatusGaveUp
+			err = errors.Join(err, recordWatermarkFailure(ctx, s.engine.store, sessionScanJob,
+				fallbackKey, sessionStatusGaveUp, err, s.now))
+			item.Error = err.Error()
+			return item
+		}
 		return failItem(err, true)
 	}
 	if snap.Uninitialized {
@@ -171,7 +190,7 @@ func (s *sessionScanner) scanDuraSession(ctx context.Context, source sessionSour
 	if err != nil {
 		return failItem(err, false)
 	}
-	if found && previous.Status == sessionStatusRetry && previous.RetryCount >= sessionMaxRetry && !s.force {
+	if found && !s.force && (previous.Status == sessionStatusGaveUp || (previous.Status == sessionStatusRetry && previous.RetryCount >= sessionMaxRetry)) {
 		item.Status = sessionStatusGaveUp
 		item.Error = previous.LastError
 		return item

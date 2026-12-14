@@ -518,3 +518,63 @@ func TestDuraSessionScanExcludesPromptContext(t *testing.T) {
 		t.Fatalf("memory scanner ingested ephemeral <prompt_context>: %s", joined)
 	}
 }
+
+func TestDuraSessionScanGivesUpImmediatelyOnUnsupportedSchema(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx := context.Background()
+	engine, store, _ := sessionEngine(t)
+
+	sessionsRoot := t.TempDir()
+	dbPath := filepath.Join(sessionsRoot, "legacy-v7.sqlite")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `PRAGMA user_version = 7; CREATE TABLE dummy (id INT);`); err != nil {
+		_ = db.Close()
+		t.Fatalf("init legacy v7 sqlite: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close sqlite: %v", err)
+	}
+
+	roots := &SessionSourceRoots{Dura: []string{sessionsRoot}}
+	report1, err := engine.ScanSessions(ctx, SessionScanOptions{
+		Roots:       roots,
+		QuietPeriod: 0,
+		Now:         time.Now(),
+	})
+	if err != nil {
+		t.Fatalf("first ScanSessions: %v", err)
+	}
+	if report1.GaveUp != 1 || report1.Retryable != 0 || report1.Scanned != 0 {
+		t.Fatalf("expected immediate gave_up on v7 schema, got %+v", report1)
+	}
+
+	wm1, found, err := loadWatermark(ctx, store, sessionScanJob, "dura/legacy-v7")
+	if err != nil || !found {
+		t.Fatalf("expected watermark row, found=%v err=%v", found, err)
+	}
+	if wm1.Status != sessionStatusGaveUp || wm1.RetryCount != 1 {
+		t.Fatalf("unexpected watermark after first scan: %+v", wm1)
+	}
+
+	report2, err := engine.ScanSessions(ctx, SessionScanOptions{
+		Roots:       roots,
+		QuietPeriod: 0,
+		Now:         time.Now().Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("second ScanSessions: %v", err)
+	}
+	if report2.GaveUp != 1 || report2.Retryable != 0 {
+		t.Fatalf("expected second scan to stay gave_up, got %+v", report2)
+	}
+	wm2, found, err := loadWatermark(ctx, store, sessionScanJob, "dura/legacy-v7")
+	if err != nil || !found {
+		t.Fatalf("expected watermark row on second scan, found=%v err=%v", found, err)
+	}
+	if wm2.Status != sessionStatusGaveUp || wm2.RetryCount != 1 {
+		t.Fatalf("expected gave_up without incrementing retry_count, got %+v", wm2)
+	}
+}
