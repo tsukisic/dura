@@ -37,16 +37,17 @@ import (
 
 // SessionOpenParams configures opening or creating a managed durable session.
 type SessionOpenParams struct {
-	SessionID             string
-	SessionDB             string
-	JournalDir            string
-	CWD                   string
-	Source                string // "acp" | "queue" | ""
-	ExecMode              string
-	Model                 string
-	System                string
-	MCPServers            []acp.MCPServerConfig
-	AdditionalDirectories []string
+	projectTrusted, networkAccess, subagents *bool
+	SessionID                                string
+	SessionDB                                string
+	JournalDir                               string
+	CWD                                      string
+	Source                                   string // "acp" | "queue" | ""
+	ExecMode                                 string
+	Model                                    string
+	System                                   string
+	MCPServers                               []acp.MCPServerConfig
+	AdditionalDirectories                    []string
 	// ClientCapabilities is what the ACP connection declared during initialize;
 	// it decides which interactive tools the session exposes to the model.
 	ClientCapabilities  acp.ClientCapabilities
@@ -319,7 +320,13 @@ func (f *StandardSessionFactory) resolveSessionPolicy(params SessionOpenParams, 
 		DefaultApprovalMode:   params.defaultApprovalMode,
 		AdditionalDirectories: params.AdditionalDirectories,
 	}
-	if params.EnableSubagents {
+	resolveIn.ProjectTrusted = params.projectTrusted
+	if params.networkAccess != nil {
+		resolveIn.FlagNetworkAccess = params.networkAccess
+	}
+	if params.subagents != nil {
+		resolveIn.FlagSubagents = params.subagents
+	} else if params.EnableSubagents {
 		v := true
 		resolveIn.FlagSubagents = &v
 	} else if f.cfg.EnableSubagentsSet {
@@ -362,45 +369,6 @@ func (f *StandardSessionFactory) resolveSessionPolicy(params SessionOpenParams, 
 	}
 
 	return policy.Resolve(resolveIn)
-}
-
-func (f *StandardSessionFactory) connectSessionMCP(
-	ctx context.Context,
-	resolved policy.ResolvedConfig,
-	hostMCP []acp.MCPServerConfig,
-	cwd string,
-) (*mcpclient.Manager, []agent.Tool, error) {
-	cfgs := mergeSessionMCPConfigs(resolved.MCPServers, hostMCP, cwd)
-	var mgr *mcpclient.Manager
-	if len(cfgs) > 0 || strings.TrimSpace(resolved.Policy.MCPURL) != "" {
-		var err error
-		mgr, err = mcpclient.NewManager(ctx, cfgs, mcpclient.WithReservedToolNames(toolruntime.ReservedBuiltinToolNames()...))
-		if err != nil {
-			return nil, nil, fmt.Errorf("daemon: discover MCP servers: %w", err)
-		}
-		if mcpURL := strings.TrimSpace(resolved.Policy.MCPURL); mcpURL != "" {
-			c, err := mcpclient.New(mcpclient.Config{
-				Endpoint:    mcpURL,
-				Trusted:     true,
-				BearerToken: os.Getenv(strings.TrimSpace(resolved.Policy.MCPTokenEnv)),
-			})
-			if err == nil {
-				if err := c.Initialize(ctx); err == nil {
-					if tools, err := c.Tools(ctx); err == nil {
-						if err := mgr.AttachClient("mcp-url", c, tools); err != nil {
-							_ = c.Close(context.Background())
-						}
-					} else {
-						_ = c.Close(context.Background())
-					}
-				} else {
-					_ = c.Close(context.Background())
-				}
-			}
-		}
-		return mgr, mgr.Tools(), nil
-	}
-	return nil, nil, nil
 }
 
 func (f *StandardSessionFactory) runtimeDenyReadPaths() []string {
@@ -546,10 +514,15 @@ func (f *StandardSessionFactory) prepareRuntime(ctx context.Context, params Sess
 		return nil, err
 	}
 
-	mcpMgr, mcpTools, err := f.connectSessionMCP(ctx, resolved, params.MCPServers, cwd)
+	var route provider.Model
+	if reg != nil {
+		route, _ = reg.Resolve(model)
+	}
+	mcpMgr, err := toolruntime.ConnectMCP(ctx, resolved, mergeSessionMCPConfigs(resolved.MCPServers, params.MCPServers, cwd), route)
 	if err != nil {
 		return nil, err
 	}
+	mcpTools := mcpMgr.Tools()
 
 	var traceRec *trace.Recorder
 	if createJournal && strings.TrimSpace(eff.TraceFile) != "" {
@@ -1033,6 +1006,17 @@ func (s *standardManagedSession) PromptMessageWithKey(ctx context.Context, turnK
 
 // FollowUpMessage queues user input that a running turn answers in its own
 // generation, so a mid-run ACP prompt never has to abort or restart the turn.
+func (s *standardManagedSession) SteerMessage(msg agent.Message) error {
+	if err := s.checkTainted(); err != nil {
+		return err
+	}
+	return s.ds.SteerMessage(msg)
+}
+
+func (s *standardManagedSession) SessionStatus(ctx context.Context) (sdk.SessionStatus, error) {
+	return s.ds.SessionStatus(ctx)
+}
+
 func (s *standardManagedSession) FollowUpMessage(msg agent.Message) error {
 	if err := s.checkTainted(); err != nil {
 		return err

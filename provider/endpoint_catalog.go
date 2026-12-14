@@ -20,9 +20,10 @@ import (
 
 // EndpointProfile describes a personal discoverable model endpoint.
 type EndpointProfile struct {
-	BaseURL   string `json:"baseUrl"`
-	API       API    `json:"api,omitempty"`
-	APIKeyEnv string `json:"apiKeyEnv,omitempty"`
+	SameOriginMCP bool   `json:"sameOriginMCP,omitempty"`
+	BaseURL       string `json:"baseUrl"`
+	API           API    `json:"api,omitempty"`
+	APIKeyEnv     string `json:"apiKeyEnv,omitempty"`
 }
 
 type endpointProfiles struct {

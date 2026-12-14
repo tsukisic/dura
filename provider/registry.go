@@ -42,6 +42,7 @@ func ParseThinkingLevel(value string) (ThinkingLevel, error) {
 
 // Model describes a model and its route. Config resolves credentials when called.
 type Model struct {
+	SameOriginMCP    bool            `json:"sameOriginMCP,omitempty"`
 	Provider         string          `json:"provider"`
 	ID               string          `json:"id"`
 	Name             string          `json:"name"`
@@ -141,6 +142,7 @@ type providerEntry struct {
 }
 
 type routeEntry struct {
+	SameOriginMCP    *bool      `json:"sameOriginMCP"`
 	API              API        `json:"api"`
 	BaseURL          string     `json:"baseUrl"`
 	APIKey           string     `json:"apiKey"`
@@ -218,7 +220,7 @@ func loadRegistry(ctx context.Context, paths []string, discover bool) (*Registry
 	var discoveryErrors []error
 	for _, name := range slices.Sorted(maps.Keys(r.profiles)) {
 		profile := r.profiles[name]
-		route := Model{Provider: name, API: profile.API, BaseURL: profile.BaseURL, endpointProfile: &profile}
+		route := Model{Provider: name, API: profile.API, BaseURL: profile.BaseURL, SameOriginMCP: profile.SameOriginMCP, endpointProfile: &profile}
 		r.routes[name] = route
 		if discover && ctx != nil {
 			entries, err := fetchEndpointModels(ctx, name, profile, nil)
@@ -292,7 +294,7 @@ func (r *Registry) apply(file registryFile) error {
 		}
 		configured := r.routes[name]
 		defaults := Model{
-			Provider: name, API: configured.API, BaseURL: configured.BaseURL,
+			Provider: name, API: configured.API, BaseURL: configured.BaseURL, SameOriginMCP: configured.SameOriginMCP,
 			apiKey: configured.apiKey, apiKeyEnv: configured.apiKeyEnv,
 			DeepSeekThinking: configured.DeepSeekThinking, MaxTokens: configured.MaxTokens,
 			ContextWindow:   configured.ContextWindow,
@@ -358,8 +360,12 @@ func applyRoute(model *Model, entry routeEntry) {
 	if entry.BaseURL != "" {
 		if strings.TrimRight(model.BaseURL, "/") != strings.TrimRight(entry.BaseURL, "/") {
 			model.apiKey, model.apiKeyEnv = "", ""
+			model.SameOriginMCP = false
 		}
 		model.BaseURL = entry.BaseURL
+	}
+	if entry.SameOriginMCP != nil {
+		model.SameOriginMCP = *entry.SameOriginMCP
 	}
 	if entry.APIKey != "" {
 		model.apiKey, model.apiKeyEnv = entry.APIKey, ""

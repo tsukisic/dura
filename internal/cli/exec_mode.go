@@ -25,6 +25,7 @@ import (
 	"github.com/tsukisic/dura/internal/toolruntime"
 	"github.com/tsukisic/dura/mcpclient"
 	"github.com/tsukisic/dura/orchestrate"
+	"github.com/tsukisic/dura/provider"
 	"github.com/tsukisic/dura/resources"
 	"github.com/tsukisic/dura/sdk"
 	"github.com/tsukisic/dura/trace"
@@ -346,84 +347,25 @@ func (h *toolHost) publishHooks(adapter *hooks.CommandAdapter, diags []hooks.Dia
 	}
 }
 
-func reservedBuiltinToolNames() []string {
-	return toolruntime.ReservedBuiltinToolNames()
-}
-
 func (h *toolHost) discoverMCPManager(ctx context.Context, resolved policy.ResolvedConfig, routes *modelRoutes) (*mcpclient.Manager, error) {
-	serverConfigs := resolved.MCPServers
-	mgr, err := mcpclient.NewManager(ctx, serverConfigs, mcpclient.WithReservedToolNames(reservedBuiltinToolNames()...))
+	var model provider.Model
+	if routes != nil && h.target != nil {
+		if reg := routes.registry.Load(); reg != nil {
+			model, _ = reg.Resolve(h.target.Model())
+		}
+	}
+	mgr, err := toolruntime.ConnectMCP(ctx, resolved, resolved.MCPServers, model)
 	if err != nil {
 		return nil, err
 	}
-	for _, d := range resolved.MCPDiagnostics {
-		mgr.AddDiagnostic(d)
-	}
-
-	mcpURL := resolved.Policy.MCPURL
-	tokenEnv := resolved.Policy.MCPTokenEnv
-	if mcpURL != "" {
-		c, err := mcpclient.New(mcpclient.Config{
-			Endpoint:    mcpURL,
-			Trusted:     true,
-			BearerToken: os.Getenv(tokenEnv),
-		})
-		if err != nil {
-			mgr.AddDiagnostic(mcpclient.Diagnostic{Server: mcpURL, Stage: "config", Err: err})
-		} else if err := c.Initialize(ctx); err != nil {
-			_ = c.Close(context.Background())
-			mgr.AddDiagnostic(mcpclient.Diagnostic{Server: mcpURL, Stage: "initialize", Err: err})
-		} else if tools, err := c.Tools(ctx); err != nil {
-			_ = c.Close(context.Background())
-			mgr.AddDiagnostic(mcpclient.Diagnostic{Server: mcpURL, Stage: "list_tools", Err: err})
-		} else if err := mgr.AttachClient("mcp-url", c, tools); err != nil {
-			_ = c.Close(context.Background())
-		}
-	} else if routes != nil && h.target != nil {
-		// Automatic same-origin /mcp discovery is limited to local loopback endpoints
-		// (404 silently skipped); non-loopback third-party endpoints are never probed
-		// or implicitly trusted.
-		if reg := routes.registry.Load(); reg != nil {
-			if model, err := reg.Resolve(h.target.Model()); err == nil && model.UsesEndpointProfile() && model.BaseURL != "" && mcpclient.IsLoopbackEndpoint(model.BaseURL) {
-				sameOriginEP, epErr := mcpclient.SameOriginEndpoint(model.BaseURL)
-				if epErr == nil && !hasConfiguredEndpoint(serverConfigs, sameOriginEP) {
-					c, tools, probeErr := mcpclient.ProbeSameOrigin(ctx, model.BaseURL, mcpclient.Config{
-						Trusted:     true,
-						BearerToken: model.Config().APIKey,
-					})
-					if probeErr != nil {
-						if h.options.verbose {
-							_, _ = fmt.Fprintf(h.stderr, "mcp probe (%s): %v\n", model.BaseURL, probeErr)
-						}
-					} else if c != nil {
-						if err := mgr.AttachClient("same-origin", c, tools); err != nil {
-							_ = c.Close(context.Background())
-						}
-					}
-				}
+	if h.stderr != nil {
+		for _, d := range mgr.Diagnostics() {
+			if d.Server != "same-origin" || h.options.verbose {
+				_, _ = fmt.Fprintln(h.stderr, d.Error())
 			}
 		}
 	}
-
-	if h.stderr != nil {
-		for _, d := range mgr.Diagnostics() {
-			_, _ = fmt.Fprintln(h.stderr, d.Error())
-		}
-	}
 	return mgr, nil
-}
-
-func hasConfiguredEndpoint(configs map[string]mcpclient.Config, endpoint string) bool {
-	target := strings.TrimRight(strings.TrimSpace(endpoint), "/")
-	if target == "" {
-		return false
-	}
-	for _, cfg := range configs {
-		if strings.TrimRight(strings.TrimSpace(cfg.Endpoint), "/") == target {
-			return true
-		}
-	}
-	return false
 }
 
 // modeSystemPrompt is called while holding the runtime lock or during project setup.

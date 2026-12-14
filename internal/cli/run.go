@@ -133,6 +133,9 @@ func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer,
 	if err != nil {
 		return err
 	}
+	if mode == "tui" && options.useDaemon(home, cwd) {
+		return runDaemonTUI(ctx, options, home, cwd, in, out, stderr, runTUI)
+	}
 	routes, model, err := modelSetup(ctx, options, cwd, home, stderr)
 	if err != nil {
 		return err

@@ -56,6 +56,7 @@ type TestHooks struct {
 	AfterQueueClaimBeforeDBCreate      func(ev QueueEvent) error
 	AfterPromptSubmitBeforeQueueUpdate func(ev QueueEvent) error
 	HTTPShutdownTimeout                time.Duration
+	Build                              *BuildIdentity
 }
 
 // Config configures a durad Daemon instance.
@@ -81,6 +82,8 @@ type Config struct {
 
 // StatusResponse is the JSON payload returned by GET /daemon/status.
 type StatusResponse struct {
+	BuildIdentity
+	ActiveCount         int                `json:"activeCount"`
 	PID                 int                `json:"pid"`
 	StartedAt           string             `json:"startedAt"`
 	DataDir             string             `json:"dataDir"`
@@ -113,8 +116,12 @@ func (s StatusResponse) MemoryActiveRevisions() int {
 // Daemon is the durad background supervisor, scheduler, memory host,
 // and multiplexed ACP v1 daemon.
 type Daemon struct {
-	cfg       Config
-	startedAt time.Time
+	cfg         Config
+	startedAt   time.Time
+	build       BuildIdentity
+	workMu      sync.Mutex
+	stopping    bool
+	activeTurns int
 
 	daemonLock *os.File
 	memoryHost MemoryHost
@@ -166,6 +173,15 @@ func Start(ctx context.Context, cfg Config) (_ *Daemon, err error) {
 			return nil, err
 		}
 		cfg.DataDir = dir
+	}
+	var build BuildIdentity
+	if cfg.TestHooks.Build != nil {
+		build = *cfg.TestHooks.Build
+	} else {
+		build, err = CurrentBuild(ctx)
+		if err != nil {
+			return nil, err
+		}
 	}
 	absData, err := filepath.Abs(cfg.DataDir)
 	if err != nil {
@@ -273,6 +289,7 @@ func Start(ctx context.Context, cfg Config) (_ *Daemon, err error) {
 	loopCtx, loopCancel := context.WithCancel(context.WithoutCancel(ctx))
 	d := &Daemon{
 		cfg:            cfg,
+		build:          build,
 		startedAt:      time.Now().UTC(),
 		daemonLock:     daemonLock,
 		memoryHost:     memoryHost,
@@ -351,7 +368,10 @@ func Start(ctx context.Context, cfg Config) (_ *Daemon, err error) {
 
 // Run blocks until ctx is canceled, then cleanly shuts down the daemon.
 func (d *Daemon) Run(ctx context.Context) error {
-	<-ctx.Done()
+	select {
+	case <-ctx.Done():
+	case <-d.loopCtx.Done():
+	}
 	return d.Close()
 }
 
@@ -418,6 +438,8 @@ func (d *Daemon) Status(ctx context.Context) (StatusResponse, error) {
 		}
 	}
 	return StatusResponse{
+		BuildIdentity:       d.build,
+		ActiveCount:         d.activeCount(),
 		ActiveProcesses:     active,
 		BackgroundProcesses: append(background[:active], lost...),
 		PID:                 os.Getpid(),
@@ -563,6 +585,12 @@ func (d *Daemon) recordPersistError(ctx context.Context, component, op, sessionI
 }
 
 func (d *Daemon) claimBackgroundWorker(sessionID string) bool {
+	d.workMu.Lock()
+	defer d.workMu.Unlock()
+	if d.stopping {
+		return false
+	}
+
 	d.workerMu.Lock()
 	defer d.workerMu.Unlock()
 	if d.activeWorkers[sessionID] {
@@ -585,6 +613,12 @@ func (d *Daemon) isOwnedByBackgroundWorker(sessionID string) bool {
 }
 
 func (d *Daemon) claimQueueEventWorker(eventID string) bool {
+	d.workMu.Lock()
+	defer d.workMu.Unlock()
+	if d.stopping {
+		return false
+	}
+
 	d.workerMu.Lock()
 	defer d.workerMu.Unlock()
 	if d.activeQueueEvs[eventID] {

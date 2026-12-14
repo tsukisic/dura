@@ -19,14 +19,17 @@ import (
 )
 
 func (d *Daemon) registerDaemonHTTPHandlers(mux *http.ServeMux) {
-	mux.HandleFunc("GET /daemon/status", func(w http.ResponseWriter, r *http.Request) {
+	statusHandler := func(w http.ResponseWriter, r *http.Request) {
 		status, err := d.Status(r.Context())
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
 		writeDaemonJSON(w, status)
-	})
+	}
+	mux.HandleFunc("GET /daemon/status", statusHandler)
+	mux.HandleFunc("GET /status", statusHandler)
+	mux.HandleFunc("POST /daemon/shutdown_idle", d.handleIdleShutdown)
 
 	mux.HandleFunc("GET /daemon/logs", func(w http.ResponseWriter, r *http.Request) {
 		tail := 50

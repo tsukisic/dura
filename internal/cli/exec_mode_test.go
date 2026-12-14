@@ -25,6 +25,8 @@ func TestModeHotSwitchHostContainedJournalReadOnlyAndTrace(t *testing.T) {
 	ctx := context.Background()
 	cwd := t.TempDir()
 	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("DURA_HOME", home)
 
 	// No git repo or container required: single-file ReplayContained works in arbitrary directories.
 	if err := os.WriteFile(filepath.Join(cwd, "app.txt"), []byte("hello\n"), 0o644); err != nil {
@@ -61,14 +63,25 @@ func TestModeHotSwitchHostContainedJournalReadOnlyAndTrace(t *testing.T) {
 	}))
 	defer gwSrv.Close()
 
-	reg, err := provider.LoadRegistry()
+	modelsJSON, err := json.Marshal(map[string]any{
+		"endpoints": map[string]any{
+			"gateway": map[string]any{
+				"baseUrl":       gwSrv.URL + "/v1",
+				"sameOriginMCP": true,
+				"api":           "openai-responses",
+			},
+		},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reg.ConfigureCLI(ctx, "gateway", provider.Config{
-		API: provider.OpenAIResponses, BaseURL: gwSrv.URL + "/v1",
-	}, true, false); err != nil {
+	modelsPath := provider.ModelConfigPath(home)
+	if err := os.WriteFile(modelsPath, modelsJSON, 0o600); err != nil {
 		t.Fatal(err)
+	}
+	reg, discErr, err := provider.LoadDiscoveredRegistry(ctx, modelsPath)
+	if err != nil || discErr != nil {
+		t.Fatalf("LoadDiscoveredRegistry: err=%v discErr=%v", err, discErr)
 	}
 	routes := newModelRoutes(reg)
 
@@ -201,6 +214,8 @@ func TestCLIModePolicyAndRewind(t *testing.T) {
 	ctx := context.Background()
 	cwd := t.TempDir()
 	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("DURA_HOME", home)
 	t.Setenv("HOME", home)
 
 	reg, err := provider.LoadRegistry()

@@ -19,6 +19,7 @@ type options struct {
 	sessionTrust projectTrust
 	resourceOptions
 	version                                            bool
+	standalone, providerOverride                       bool
 	offline                                            bool
 	tuiMode                                            string
 	tuiModeExplicit                                    bool
@@ -50,6 +51,7 @@ func newOptionsFlagSet(o *options, stderr io.Writer) *flag.FlagSet {
 	f := flag.NewFlagSet("dura", flag.ContinueOnError)
 	f.SetOutput(stderr)
 	o.resourceFlags(f)
+	f.BoolVar(&o.standalone, "standalone", false, "run the interactive session in-process")
 	f.StringVar(&o.sourceFork, "fork", "", "start a new session from a saved transcript")
 	f.StringVar(&o.sessionName, "name", "", "display name for this session")
 	f.IntVar(&o.compactTokens, "compact-at", 0, "override the model's automatic compaction threshold in input tokens (0 disables proactive compaction)")
@@ -126,7 +128,14 @@ func parseOptions(args []string, stderr io.Writer) (options, error) {
 	if o.apiKey == "" {
 		o.apiKey = os.Getenv("DURA_API_KEY")
 	}
+	if strings.TrimSpace(o.endpoint) != "" || strings.TrimSpace(o.apiKey) != "" {
+		o.providerOverride = true
+	}
 	f.Visit(func(opt *flag.Flag) {
+		switch opt.Name {
+		case "api", "base-url", "api-key":
+			o.providerOverride = true
+		}
 		if opt.Name == "compact-at" {
 			o.compactTokensExplicit = true
 		}

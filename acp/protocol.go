@@ -156,6 +156,7 @@ type CapabilitiesV2 struct {
 // clients probe for the "info" field, so the agent identity is never nested
 // under "agentInfo" here.
 type InitializeResultV2 struct {
+	DuraLocal       bool            `json:"duraLocal,omitempty"`
 	ProtocolVersion int             `json:"protocolVersion"`
 	Info            *Implementation `json:"info"`
 	Capabilities    CapabilitiesV2  `json:"capabilities"`
@@ -265,10 +266,20 @@ func toConfigOptionsV2(options []SessionConfigOption) []SessionConfigOptionV2 {
 }
 
 // NewSessionParams is the request payload for "session/new".
+type LocalSessionOptions struct {
+	Model          string `json:"model,omitempty"`
+	Sandbox        string `json:"sandbox,omitempty"`
+	Approval       string `json:"approval,omitempty"`
+	Network        *bool  `json:"network,omitempty"`
+	Subagents      *bool  `json:"subagents,omitempty"`
+	ProjectTrusted *bool  `json:"projectTrusted,omitempty"`
+}
+
 type NewSessionParams struct {
-	CWD                   string            `json:"cwd"`
-	AdditionalDirectories []string          `json:"additionalDirectories,omitempty"`
-	MCPServers            []MCPServerConfig `json:"mcpServers"`
+	Local                 *LocalSessionOptions `json:"duraLocal,omitempty"`
+	CWD                   string               `json:"cwd"`
+	AdditionalDirectories []string             `json:"additionalDirectories,omitempty"`
+	MCPServers            []MCPServerConfig    `json:"mcpServers"`
 }
 
 // NewSessionResult is the response payload for "session/new".
@@ -281,6 +292,8 @@ type NewSessionResult struct {
 
 // ForkSessionParams is the request payload for "session/fork".
 type ForkSessionParams struct {
+	EntryID               string            `json:"entryId,omitempty"`
+	BeforeEntry           bool              `json:"beforeEntry,omitempty"`
 	SessionID             string            `json:"sessionId"`
 	CWD                   string            `json:"cwd,omitempty"`
 	AdditionalDirectories []string          `json:"additionalDirectories,omitempty"`
@@ -443,6 +456,7 @@ type ContentBlock struct {
 
 // PromptParams is the request payload for "session/prompt".
 type PromptParams struct {
+	Delivery  string         `json:"delivery,omitempty"`
 	SessionID string         `json:"sessionId"`
 	Prompt    []ContentBlock `json:"prompt"`
 }
@@ -667,7 +681,9 @@ type AvailableCommandsUpdateNotification struct {
 // initialize. Only features the client advertised explicitly are enabled, so a
 // missing or null declaration never enables an RPC the client cannot answer.
 type ClientCapabilities struct {
-	ElicitationForm bool `json:"elicitationForm,omitempty"`
+	DuraLocal          bool `json:"duraLocal,omitempty"`
+	DetachOnDisconnect bool `json:"detachOnDisconnect,omitempty"`
+	ElicitationForm    bool `json:"elicitationForm,omitempty"`
 }
 
 // Standard permission option kinds offered by session/request_permission.

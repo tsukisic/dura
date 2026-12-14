@@ -123,6 +123,8 @@ func (h *connSessionHandle) ExecuteSlashCommand(ctx context.Context, cmdLine str
 	case "compact":
 		text, err := h.cmdCompact(ctx, args)
 		return acp.SlashCommandResult{Text: text}, true, err
+	case "name":
+		return h.sessionNameCommand(ctx, args)
 	default:
 		return acp.SlashCommandResult{}, false, nil
 	}
@@ -181,17 +183,7 @@ func (h *connSessionHandle) cmdMode(ctx context.Context, args string) (acp.Slash
 }
 
 func (h *connSessionHandle) cmdCompact(ctx context.Context, args string) (string, error) {
-	ext, ok := h.entry.session.(slashCommandSession)
-	if !ok {
-		if err := h.requireAttached(); err != nil {
-			return "", err
-		}
-		return "", errors.New("/compact is unavailable for this session")
-	}
-	instructions := strings.TrimSpace(args)
-	err := h.withDriverTurn(ctx, func(turnCtx context.Context) error {
-		return ext.Compact(turnCtx, compactKeepLast, instructions)
-	})
+	err := h.Compact(ctx, compactKeepLast, strings.TrimSpace(args))
 	if errors.Is(err, transcript.ErrNothingToCompact) {
 		return "Nothing to compact.", nil
 	}
