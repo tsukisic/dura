@@ -224,7 +224,7 @@ func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer,
 			_, _ = fmt.Fprintf(stderr, "%v; select one with /model\n", err)
 		}
 	}
-	resolvedPol, err := resolvePolicyFromCLI(options, base, home, nil)
+	resolvedPol, err := resolvePolicyFromCLI(options, base, home, nil, mode == "tui")
 	if err != nil {
 		return err
 	}

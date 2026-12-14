@@ -235,15 +235,15 @@ func TestCLIModePolicyAndRewind(t *testing.T) {
 		t.Fatalf("installExecution: %v", err)
 	}
 
-	// 1. Bare /mode prints all interactive policy dimensions.
+	// 1. Bare /mode prints all interactive policy dimensions (including approval).
 	bare, err := commands.Run(ctx, "mode", "")
-	if err != nil || bare != "mode=workspace-write net=off agents=on" {
+	if err != nil || bare != "mode=workspace-write net=off agents=on approval=auto" {
 		t.Fatalf("bare /mode = %q, err=%v", bare, err)
 	}
 
 	// 2. Policy hot-switch toggles mode, net, and agents simultaneously.
 	sw, err := commands.Run(ctx, "mode", "read-only net=on agents=off")
-	if err != nil || sw != "mode=read-only net=on agents=off" {
+	if err != nil || sw != "mode=read-only net=on agents=off approval=auto" {
 		t.Fatalf("policy /mode = %q, err=%v", sw, err)
 	}
 	tools, err := host.buildModeTools(ctx, res, routes)

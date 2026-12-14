@@ -41,8 +41,8 @@ func (h *connSessionHandle) AvailableCommands() []acp.AvailableCommand {
 	return []acp.AvailableCommand{
 		{
 			Name:        "mode",
-			Description: "Show or hot-switch execution policy (sandbox mode, network, agents)",
-			Input:       &acp.AvailableCommandInput{Hint: "[read-only|workspace-write|danger-full-access] [net=on|off] [agents=on|off]"},
+			Description: "Show or hot-switch execution policy (sandbox mode, network, agents, approval)",
+			Input:       &acp.AvailableCommandInput{Hint: "[read-only|workspace-write|danger-full-access] [net=on|off] [agents=on|off] [approval=auto|external|ask]"},
 		},
 		{
 			Name:        "loop",
@@ -142,6 +142,10 @@ func (h *connSessionHandle) sessionPolicy() policy.EffectivePolicy {
 	}
 }
 
+func (h *connSessionHandle) sessionApprovalMode() string {
+	return firstNonEmpty(extractApprovalMode(h.entry.session), approvalModeAuto)
+}
+
 func (h *connSessionHandle) cmdMode(ctx context.Context, args string) (acp.SlashCommandResult, error) {
 	if err := h.requireAttached(); err != nil {
 		return acp.SlashCommandResult{}, err
@@ -153,16 +157,25 @@ func (h *connSessionHandle) cmdMode(ctx context.Context, args string) (acp.Slash
 	if patch.IsEmpty() {
 		eff := h.sessionPolicy()
 		return acp.SlashCommandResult{
-			Text: "Policy: " + eff.FormatSummary(),
+			Text: fmt.Sprintf("Policy: %s approval=%s", eff.FormatSummary(), h.sessionApprovalMode()),
 		}, nil
 	}
-	snap, err := h.UpdatePolicy(ctx, patch)
-	if err != nil {
-		return acp.SlashCommandResult{}, err
+	var snap acp.SessionSnapshot
+	if patch.HasExecutionChanges() {
+		snap, err = h.UpdatePolicy(ctx, patch)
+		if err != nil {
+			return acp.SlashCommandResult{}, err
+		}
+	}
+	if patch.ApprovalMode != nil {
+		snap, err = h.SetApprovalMode(ctx, string(*patch.ApprovalMode))
+		if err != nil {
+			return acp.SlashCommandResult{}, err
+		}
 	}
 	eff := h.sessionPolicy()
 	return acp.SlashCommandResult{
-		Text:     "Updated policy: " + eff.FormatSummary(),
+		Text:     fmt.Sprintf("Updated policy: %s approval=%s", eff.FormatSummary(), h.sessionApprovalMode()),
 		Snapshot: &snap,
 	}, nil
 }

@@ -173,13 +173,26 @@ func (s *Server) deliverRPCResponse(id json.RawMessage, resp incomingRPCResponse
 	}
 }
 
-// permissionOptions lists the four standard approval answers.
-func permissionOptions() []PermissionOption {
+// permissionOptions lists the approval answers for a permission request.
+// When disallowRemember is true (e.g. bash), only single-use options are offered.
+func permissionOptions(disallowRemember bool, rememberLabel string) []PermissionOption {
+	if disallowRemember {
+		return []PermissionOption{
+			{OptionID: PermissionKindAllowOnce, Name: "Allow once", Kind: PermissionKindAllowOnce},
+			{OptionID: PermissionKindRejectOnce, Name: "Reject once", Kind: PermissionKindRejectOnce},
+		}
+	}
+	allowAlwaysName := "Always allow"
+	rejectAlwaysName := "Always reject"
+	if label := strings.TrimSpace(rememberLabel); label != "" {
+		allowAlwaysName = "Always allow (" + label + ")"
+		rejectAlwaysName = "Always reject (" + label + ")"
+	}
 	return []PermissionOption{
 		{OptionID: PermissionKindAllowOnce, Name: "Allow once", Kind: PermissionKindAllowOnce},
-		{OptionID: PermissionKindAllowAlways, Name: "Always allow", Kind: PermissionKindAllowAlways},
+		{OptionID: PermissionKindAllowAlways, Name: allowAlwaysName, Kind: PermissionKindAllowAlways},
 		{OptionID: PermissionKindRejectOnce, Name: "Reject once", Kind: PermissionKindRejectOnce},
-		{OptionID: PermissionKindRejectAlways, Name: "Always reject", Kind: PermissionKindRejectAlways},
+		{OptionID: PermissionKindRejectAlways, Name: rejectAlwaysName, Kind: PermissionKindRejectAlways},
 	}
 }
 
@@ -208,7 +221,7 @@ func (s *Server) RequestPermission(ctx context.Context, req PermissionRequest) (
 		Locations:  locations,
 		RawInput:   rawInput,
 	}
-	options := permissionOptions()
+	options := permissionOptions(req.DisallowRemember, req.RememberLabel)
 	params := any(RequestPermissionParams{
 		SessionID: req.SessionID,
 		ToolCall:  toolCall,

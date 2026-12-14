@@ -92,15 +92,21 @@ type ReadOnlyTool interface {
 	IsReadOnly() bool
 }
 
+// IsReadOnlyTool reports whether t declares itself a trusted read-only MCP tool.
+func IsReadOnlyTool(t agent.Tool) bool {
+	if t == nil {
+		return false
+	}
+	ro, ok := t.(ReadOnlyTool)
+	return ok && ro.IsReadOnly()
+}
+
 // FilterReadOnlyTools returns the subset of tools implementing ReadOnlyTool
 // with IsReadOnly() == true, preserving original tool instances and order.
 func FilterReadOnlyTools(tools []agent.Tool) []agent.Tool {
 	var out []agent.Tool
 	for _, t := range tools {
-		if t == nil {
-			continue
-		}
-		if ro, ok := t.(ReadOnlyTool); ok && ro.IsReadOnly() {
+		if IsReadOnlyTool(t) {
 			out = append(out, t)
 		}
 	}

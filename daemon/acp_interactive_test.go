@@ -129,9 +129,22 @@ func TestACPToolApprovalAskMode(t *testing.T) {
 	sessionID := newResp["result"].(map[string]any)["sessionId"].(string)
 	_ = c.readNextNotification() // available_commands_update
 
-	// The approval option is advertised and switches to interactive mode.
-	if option := configOption(t, newResp, "approval"); option["currentValue"] != "auto" {
-		t.Fatalf("default approval mode = %v, want auto", option["currentValue"])
+	// The approval option defaults to external for new ACP sessions, advertises
+	// all 3 modes (auto, external, ask), and switches cleanly to ask.
+	option := configOption(t, newResp, "approval")
+	if option["currentValue"] != "external" {
+		t.Fatalf("default approval mode = %v, want external", option["currentValue"])
+	}
+	var values []string
+	for _, raw := range option["options"].([]any) {
+		if m, ok := raw.(map[string]any); ok {
+			if v, ok := m["value"].(string); ok {
+				values = append(values, v)
+			}
+		}
+	}
+	if !slices.Equal(values, []string{"auto", "external", "ask"}) {
+		t.Fatalf("approval config options = %v, want [auto external ask]", values)
 	}
 	setResp, _ := c.call("session/set_config_option", map[string]any{"sessionId": sessionID, "configId": "approval", "value": "ask"})
 	if setResp["error"] != nil {

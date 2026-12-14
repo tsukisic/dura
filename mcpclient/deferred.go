@@ -85,6 +85,13 @@ type DeferredCatalogProvider interface {
 	DeferredCatalog() []DeferredToolSummary
 }
 
+// DeferredTargetResolver is implemented by mcp_tool_call so PreToolUse approval
+// gates can resolve the inner deferred MCP tool and its trusted read-only status
+// before prompting or executing.
+type DeferredTargetResolver interface {
+	ResolveDeferredTarget(args json.RawMessage) (fullName string, isReadOnly bool, ok bool)
+}
+
 func toolSchemaBytes(t agent.Tool) int {
 	spec := t.Spec()
 	return len(spec.Name) + len(spec.Description) + len(compactSchema(spec.Parameters))
@@ -642,6 +649,25 @@ func (t deferredCallTool) DurableToolVersion() string {
 		return "1/mcp/tool_call/ro/" + digest
 	}
 	return "1/mcp/tool_call/" + digest
+}
+
+// ResolveDeferredTarget resolves the inner MCP tool targeted by mcp_tool_call
+// arguments using the exact same registry resolution as Execute, and reports
+// whether that inner tool is a trusted read-only MCP tool.
+func (t deferredCallTool) ResolveDeferredTarget(args json.RawMessage) (fullName string, isReadOnly bool, ok bool) {
+	trimmed := bytes.TrimSpace(args)
+	if len(trimmed) == 0 || t.reg == nil {
+		return "", false, false
+	}
+	var in deferredCallArgs
+	if err := json.Unmarshal(trimmed, &in); err != nil {
+		return "", false, false
+	}
+	entry, err := t.reg.resolve(in.Server, in.Tool)
+	if err != nil {
+		return "", false, false
+	}
+	return entry.fullName, IsReadOnlyTool(entry.tool), true
 }
 
 // HookTargetAliases resolves the canonical public name and remote tool name

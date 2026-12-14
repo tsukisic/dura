@@ -343,6 +343,7 @@ func (r *SessionRegistry) CreateSession(ctx context.Context, connID string, req 
 		MCPServers:            req.MCPServers,
 		AdditionalDirectories: additionalDirs,
 		ClientCapabilities:    req.ClientCapabilities,
+		defaultApprovalMode:   policy.ApprovalExternal,
 		approvalStore:         r.daemon.store,
 		Owner:                 owner,
 	})
@@ -379,6 +380,7 @@ func (r *SessionRegistry) CreateSession(ctx context.Context, connID string, req 
 		Source:                  "acp",
 		State:                   RunStateIdle,
 		Model:                   sess.Model(),
+		ApprovalMode:            extractApprovalMode(sess),
 		ActiveExecMode:          sess.ExecMode(),
 		ActiveSandboxPolicyJSON: sess.SandboxPolicyJSON(),
 		PolicySnapshotVersion:   snapVer,
@@ -398,11 +400,12 @@ func (r *SessionRegistry) CreateSession(ctx context.Context, connID string, req 
 
 // forkSource is the read-only view of a session a fork branches from.
 type forkSource struct {
-	entries  []transcript.Entry
-	head     string
-	cwd      string
-	model    string
-	execMode string
+	entries      []transcript.Entry
+	head         string
+	cwd          string
+	model        string
+	execMode     string
+	approvalMode string
 }
 
 // ForkSession creates a brand new session seeded with the active branch of
@@ -459,6 +462,7 @@ func (r *SessionRegistry) ForkSession(ctx context.Context, connID string, req ac
 	if strings.TrimSpace(execMode) == "" {
 		execMode = r.daemon.cfg.DefaultSandboxMode
 	}
+	approvalMode := firstNonEmpty(src.approvalMode, approvalModeAuto)
 	sess, err := r.factory.OpenSession(ctx, SessionOpenParams{
 		SessionID:             sessionID,
 		SessionDB:             sessionDB,
@@ -470,6 +474,7 @@ func (r *SessionRegistry) ForkSession(ctx context.Context, connID string, req ac
 		MCPServers:            req.MCPServers,
 		AdditionalDirectories: additionalDirs,
 		ClientCapabilities:    req.ClientCapabilities,
+		approvalMode:          approvalMode,
 		approvalStore:         r.daemon.store,
 		Owner:                 owner,
 	})
@@ -504,6 +509,7 @@ func (r *SessionRegistry) ForkSession(ctx context.Context, connID string, req ac
 		Source:                  "acp",
 		State:                   RunStateIdle,
 		Model:                   sess.Model(),
+		ApprovalMode:            firstNonEmpty(extractApprovalMode(sess), approvalMode),
 		ActiveExecMode:          sess.ExecMode(),
 		ActiveSandboxPolicyJSON: sess.SandboxPolicyJSON(),
 		PolicySnapshotVersion:   snapVer,
@@ -548,12 +554,19 @@ func (r *SessionRegistry) readForkSource(ctx context.Context, sessionID, cwdHint
 				entries = existing.session.Entries()
 				head = existing.session.Head()
 			}
+			srcApproval := extractApprovalMode(existing.session)
+			if srcApproval == "" {
+				if run, ok, runErr := r.daemon.store.GetSupervisedRun(ctx, sessionID); runErr == nil && ok {
+					srcApproval = run.ApprovalMode
+				}
+			}
 			return forkSource{
-				entries:  entries,
-				head:     head,
-				cwd:      existing.cwd,
-				model:    existing.session.Model(),
-				execMode: existing.session.ExecMode(),
+				entries:      entries,
+				head:         head,
+				cwd:          existing.cwd,
+				model:        existing.session.Model(),
+				execMode:     existing.session.ExecMode(),
+				approvalMode: firstNonEmpty(srcApproval, approvalModeAuto),
 			}, nil
 		}
 	}
@@ -578,6 +591,9 @@ func (r *SessionRegistry) readForkSource(ctx context.Context, sessionID, cwdHint
 		src.cwd = firstNonEmpty(src.cwd, run.CWD)
 		src.model = firstNonEmpty(src.model, run.Model)
 		src.execMode = run.ActiveExecMode
+		src.approvalMode = firstNonEmpty(run.ApprovalMode, approvalModeAuto)
+	} else {
+		src.approvalMode = approvalModeAuto
 	}
 	return src, nil
 }
@@ -807,7 +823,7 @@ func (r *SessionRegistry) OpenSession(ctx context.Context, connID string, req ac
 		AdditionalDirectories: additionalDirs,
 		ClientCapabilities:    req.ClientCapabilities,
 		approvalStore:         r.daemon.store,
-		approvalMode:          run.ApprovalMode,
+		approvalMode:          firstNonEmpty(run.ApprovalMode, approvalModeAuto),
 		Policy:                activePol,
 		Owner:                 owner,
 		AcknowledgedIntents:   ackIntents,
@@ -839,6 +855,7 @@ func (r *SessionRegistry) OpenSession(ctx context.Context, connID string, req ac
 	snapVer, snapJSON := extractPolicySnapshot(sess)
 	run.SessionID, run.SessionDB, run.JournalDir, run.CWD = id, path, journalDir, resolvedCWD
 	run.Source, run.Model = "acp", sess.Model()
+	run.ApprovalMode = firstNonEmpty(extractApprovalMode(sess), run.ApprovalMode, approvalModeAuto)
 	run.ActiveExecMode, run.ActiveSandboxPolicyJSON = sess.ExecMode(), sess.SandboxPolicyJSON()
 	run.PolicySnapshotVersion, run.ActivePolicyJSON = snapVer, snapJSON
 	run.EphemeralMCPBound = ephemeralMCP
@@ -1259,6 +1276,13 @@ func extractPolicySnapshot(sess ManagedSession) (int, string) {
 		return p.ActivePolicySnapshot()
 	}
 	return 0, ""
+}
+
+func extractApprovalMode(sess ManagedSession) string {
+	if p, ok := sess.(approvalModeProvider); ok {
+		return p.ApprovalMode()
+	}
+	return ""
 }
 
 func canonicalPath(p string) string {

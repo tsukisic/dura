@@ -143,11 +143,18 @@ type PolicyPatch struct {
 	SandboxMode   *SandboxMode
 	NetworkAccess *bool
 	AgentsEnabled *bool
+	ApprovalMode  *ApprovalMode
 }
 
 // IsEmpty reports whether patch specifies no changes.
 func (p PolicyPatch) IsEmpty() bool {
-	return p.SandboxMode == nil && p.NetworkAccess == nil && p.AgentsEnabled == nil
+	return p.SandboxMode == nil && p.NetworkAccess == nil && p.AgentsEnabled == nil && p.ApprovalMode == nil
+}
+
+// HasExecutionChanges reports whether patch modifies sandbox, network, or
+// subagent execution dimensions (requiring a runtime/catalog rebuild).
+func (p PolicyPatch) HasExecutionChanges() bool {
+	return p.SandboxMode != nil || p.NetworkAccess != nil || p.AgentsEnabled != nil
 }
 
 func isRetiredLegacyModeToken(tok string) bool {
@@ -208,8 +215,14 @@ func ParseModePatch(args string) (PolicyPatch, error) {
 					return PolicyPatch{}, fmt.Errorf("%s: %w", key, err)
 				}
 				patch.AgentsEnabled = &b
+			case "approval":
+				am, err := ParseApprovalMode(val)
+				if err != nil {
+					return PolicyPatch{}, fmt.Errorf("%s: %w", key, err)
+				}
+				patch.ApprovalMode = &am
 			default:
-				return PolicyPatch{}, fmt.Errorf("unknown /mode option %q (use read-only|workspace-write|danger-full-access, net=on|off, agents=on|off)", raw)
+				return PolicyPatch{}, fmt.Errorf("unknown /mode option %q (use read-only|workspace-write|danger-full-access, net=on|off, agents=on|off, approval=auto|external|ask)", raw)
 			}
 			continue
 		}
@@ -221,7 +234,7 @@ func ParseModePatch(args string) (PolicyPatch, error) {
 			patch.SandboxMode = &sm
 			continue
 		}
-		return PolicyPatch{}, fmt.Errorf("unknown /mode argument %q (use read-only|workspace-write|danger-full-access, net=on|off, agents=on|off)", raw)
+		return PolicyPatch{}, fmt.Errorf("unknown /mode argument %q (use read-only|workspace-write|danger-full-access, net=on|off, agents=on|off, approval=auto|external|ask)", raw)
 	}
 	return patch, nil
 }
@@ -322,6 +335,9 @@ type ResolveInput struct {
 	Resources             *resources.Resources
 	ProjectTrusted        *bool
 	FlagSandboxMode       string
+	FlagApprovalMode      string
+	DefaultApprovalMode   ApprovalMode
+	NonInteractive        bool
 	FlagNetworkAccess     *bool
 	FlagSubagents         *bool
 	FlagTraceFile         string
@@ -336,6 +352,7 @@ type ResolveInput struct {
 // ResolvedConfig is the complete resolved security policy and extension config.
 type ResolvedConfig struct {
 	Policy          EffectivePolicy
+	ApprovalMode    ApprovalMode
 	UserSettings    map[string]json.RawMessage
 	ProjectSettings map[string]json.RawMessage
 	ProjectTrusted  bool
@@ -451,6 +468,46 @@ func Resolve(in ResolveInput) (ResolvedConfig, error) {
 		}
 	}
 
+	// 4b. Resolve approvalMode (queue & non-interactive default to auto unless
+	// explicitly flagged; interactive CLI TUI and ACP CreateSession pass
+	// DefaultApprovalMode=external, overridable by user settings.json).
+	approvalMode := ApprovalAuto
+	if strings.TrimSpace(string(in.DefaultApprovalMode)) != "" {
+		parsed, err := ParseApprovalMode(string(in.DefaultApprovalMode))
+		if err != nil {
+			return ResolvedConfig{}, fmt.Errorf("default approvalMode: %w", err)
+		}
+		if !isQueue && !in.NonInteractive {
+			approvalMode = parsed
+		}
+	}
+	if raw := rawStringSetting(userSettings, "approvalMode"); raw != "" {
+		mode, err := ParseApprovalMode(raw)
+		if err != nil {
+			return ResolvedConfig{}, fmt.Errorf("user settings approvalMode: %w", err)
+		}
+		if !isQueue && !in.NonInteractive {
+			approvalMode = mode
+		}
+	}
+	hasExplicitApprovalFlag := strings.TrimSpace(in.FlagApprovalMode) != ""
+	if hasExplicitApprovalFlag {
+		mode, err := ParseApprovalMode(in.FlagApprovalMode)
+		if err != nil {
+			return ResolvedConfig{}, err
+		}
+		approvalMode = mode
+	}
+	if raw := rawStringSetting(projectSettings, "approvalMode"); raw != "" {
+		mode, err := ParseApprovalMode(raw)
+		if err != nil {
+			return ResolvedConfig{}, fmt.Errorf("project settings approvalMode: %w", err)
+		}
+		if !hasExplicitApprovalFlag && !isQueue && !in.NonInteractive && ApprovalStrictnessRank(mode) > ApprovalStrictnessRank(approvalMode) {
+			approvalMode = mode
+		}
+	}
+
 	// 5. Resolve networkAccess (queue defaults to false; project can only narrow true -> false).
 	networkAccess := false
 	if isQueue {
@@ -554,6 +611,7 @@ func Resolve(in ResolveInput) (ResolvedConfig, error) {
 
 	return ResolvedConfig{
 		Policy:          eff,
+		ApprovalMode:    approvalMode,
 		UserSettings:    userSettings,
 		ProjectSettings: projectSettings,
 		ProjectTrusted:  projectTrusted,

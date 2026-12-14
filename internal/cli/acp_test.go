@@ -568,14 +568,32 @@ func TestACPBackendTracePropagationAndHostInjectedMCP(t *testing.T) {
 			"prompt":    []any{map[string]any{"type": "text", "text": "ping host and spawn child"}},
 		},
 	})
+	permRequests := 0
 	for {
 		f := readFrame()
+		if f["method"] == "session/request_permission" && f["id"] != nil {
+			permRequests++
+			send(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      f["id"],
+				"result": map[string]any{
+					"outcome": map[string]any{
+						"outcome":  "selected",
+						"optionId": "allow_once",
+					},
+				},
+			})
+			continue
+		}
 		if f["id"] != nil {
 			if f["error"] != nil {
 				t.Fatalf("prompt error: %v (stderr=%s)", f["error"], stderr.String())
 			}
 			break
 		}
+	}
+	if permRequests != 1 {
+		t.Fatalf("expected 1 permission request for non-read-only host MCP tool (and 0 for spawn_subagent in external mode), got %d", permRequests)
 	}
 	if !seenHostTool {
 		t.Fatalf("expected host-injected MCP tool ping_host to be advertised to LLM")

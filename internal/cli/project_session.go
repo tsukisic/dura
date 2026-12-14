@@ -131,6 +131,7 @@ type toolHost struct {
 	runtime              *modeRuntime
 	runtimeInitialized   bool
 	sandboxRunnerFactory toolruntime.SandboxRunnerFunc
+	approvalPrompter     toolruntime.ApprovalPrompter
 }
 
 func (h *toolHost) close() error {

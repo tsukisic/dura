@@ -596,9 +596,15 @@ func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTermi
 		return sub.IsPrimary && sub.ConversationID == durable.RootConversationID && sub.TurnKey == run.ActiveAttemptKey && sub.Status == durable.SubmissionCompleted
 	})
 
-	// An interrupted interactive turn must be driven by an attached ACP
-	// client. Leave the kernel checkpoint available for explicit resume.
-	if (hasLiveRoot || queuedACP) && isSupervisedRunLive(run.State) && run.ApprovalMode == approvalModeAsk && !rootAborted {
+	// An interrupted interactive turn (approval mode "external" or "ask") must
+	// be driven by an attached ACP client. Leave the kernel checkpoint available
+	// for explicit resume so unattended background replay never fails closed on
+	// missing approval bridge.
+	effectiveApproval := strings.ToLower(strings.TrimSpace(run.ApprovalMode))
+	if effectiveApproval == "" {
+		effectiveApproval = approvalModeAuto
+	}
+	if (hasLiveRoot || queuedACP) && isSupervisedRunLive(run.State) && effectiveApproval != approvalModeAuto && !rootAborted {
 		const reason = "acp_client_required"
 		if run.State != RunStateParked || run.Reason != reason {
 			if err := d.store.TransitionParked(ctx, run.SessionID, reason, time.Time{}); err != nil {

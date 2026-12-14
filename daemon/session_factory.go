@@ -56,9 +56,10 @@ type SessionOpenParams struct {
 
 	// interaction is the live approval/bridge state of this session. It is
 	// created by OpenSession and threaded into catalog builds of the same open.
-	interaction   *acpInteractionState
-	approvalMode  string
-	approvalStore *Store
+	interaction         *acpInteractionState
+	approvalMode        string
+	defaultApprovalMode policy.ApprovalMode
+	approvalStore       *Store
 }
 
 // errPolicyVersionConflict is returned when a prepared policy switch loses a
@@ -311,6 +312,8 @@ func (f *StandardSessionFactory) resolveSessionPolicy(params SessionOpenParams, 
 		CWD:                   cwd,
 		Source:                source,
 		FlagNetworkAccess:     f.cfg.DefaultNetworkAccess,
+		FlagApprovalMode:      params.approvalMode,
+		DefaultApprovalMode:   params.defaultApprovalMode,
 		AdditionalDirectories: params.AdditionalDirectories,
 	}
 	if params.EnableSubagents {
@@ -732,6 +735,11 @@ func (f *StandardSessionFactory) OpenSession(ctx context.Context, params Session
 	if err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(params.approvalMode) == "" {
+		if err := interaction.initMode(rt.resolved.ApprovalMode); err != nil {
+			return nil, errors.Join(err, rt.closeResources(ctx))
+		}
+	}
 	params.CWD = rt.cwd
 	params.ExecMode = rt.effPolicy.StoredModeString()
 
@@ -770,17 +778,22 @@ func (f *StandardSessionFactory) OpenSession(ctx context.Context, params Session
 	sOpts := rt.treeMgr.SessionOptions()
 	// Interactive approval wraps the configured shell hooks so the two gates
 	// compose. Sessions without shell hooks still install it when they are ACP
-	// sessions, because "ask" mode has to work on its own.
+	// sessions, because "external" and "ask" modes have to work on their own.
 	if rt.hookAdapter != nil || params.Source == "acp" {
-		middleware := &sessionHookMiddleware{
-			state:        params.interaction,
-			readOnlyTool: session.toolIsReadOnly,
-		}
+		var base durablesession.HookMiddleware
 		// Assign through the interface only when present: a nil concrete pointer
 		// stored in the interface would defeat the nil checks in the middleware.
 		if rt.hookAdapter != nil {
-			middleware.base = rt.hookAdapter
+			base = rt.hookAdapter
 		}
+		middleware := toolruntime.NewApprovalMiddleware(toolruntime.ApprovalMiddlewareConfig{
+			Base:        base,
+			State:       params.interaction.approval,
+			Prompter:    acpApprovalPrompter{state: params.interaction},
+			SandboxMode: session.currentSandboxMode,
+			LookupTool:  session.lookupTool,
+			SessionID:   params.SessionID,
+		})
 		sOpts.Hooks = middleware
 		rt.treeMgr.SetHooks(middleware)
 	}
@@ -818,6 +831,10 @@ func (f *StandardSessionFactory) OpenSession(ctx context.Context, params Session
 
 type policySnapshotProvider interface {
 	ActivePolicySnapshot() (int, string)
+}
+
+type approvalModeProvider interface {
+	ApprovalMode() string
 }
 
 type slashCommandSession interface {
@@ -960,22 +977,40 @@ func (s *standardManagedSession) BindClientBridge(bridge acp.ClientBridge) {
 	s.interaction.bindBridge(bridge)
 }
 
-// toolIsReadOnly reports whether the live catalog declares this tool read-only.
-// MCP servers advertise this, so their queries never need user approval.
-func (s *standardManagedSession) toolIsReadOnly(name string) bool {
+// ApprovalMode returns the session's active approval mode ("auto", "external", or "ask").
+func (s *standardManagedSession) ApprovalMode() string {
+	return s.interaction.mode()
+}
+
+func (s *standardManagedSession) currentSandboxMode() policy.SandboxMode {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.effPolicy.SandboxMode != "" {
+		return s.effPolicy.SandboxMode
+	}
+	return policy.SandboxWorkspaceWrite
+}
+
+// lookupTool returns the live tool instance by name from the active catalog,
+// falling back to the raw discovered MCP tool list so subagents that expose
+// direct MCP tools while the parent uses deferred mcp_tool_call still resolve
+// their RemoteToolInfo and trusted ReadOnlyTool metadata accurately.
+func (s *standardManagedSession) lookupTool(name string) agent.Tool {
 	s.mu.Lock()
 	tools := slices.Clone(s.tools)
+	mcpTools := slices.Clone(s.mcpTools)
 	s.mu.Unlock()
 	for _, tool := range tools {
-		if tool.Spec().Name != name {
-			continue
+		if tool != nil && tool.Spec().Name == name {
+			return tool
 		}
-		if readOnly, ok := tool.(interface{ IsReadOnly() bool }); ok {
-			return readOnly.IsReadOnly()
-		}
-		return false
 	}
-	return false
+	for _, tool := range mcpTools {
+		if tool != nil && tool.Spec().Name == name {
+			return tool
+		}
+	}
+	return nil
 }
 
 func (s *standardManagedSession) checkTainted() error {
@@ -1219,6 +1254,7 @@ func (s *standardManagedSession) CommitModeSwitch(
 		}
 		backend, journal, _, _ := prep.cand.TakeResources()
 		s.mu.Lock()
+		prevSandboxMode := s.effPolicy.SandboxMode
 		oldBackend = s.backend
 		s.backend = backend
 		s.journal = journal
@@ -1233,6 +1269,9 @@ func (s *standardManagedSession) CommitModeSwitch(
 		s.tools = slices.Clone(prep.Tools)
 		s.policyVersion++
 		s.mu.Unlock()
+		if prevSandboxMode != prep.effPolicy.SandboxMode && s.interaction != nil {
+			s.interaction.clearMemory()
+		}
 
 		toolruntime.SyncTreeManager(s.treeMgr, s.provider, s.ds.Model(), s.cwd, prep.effPolicy, prep.cand.AllowedBuiltins, s.mcpTools)
 		if drained != nil {
@@ -1344,6 +1383,7 @@ func (s *standardManagedSession) Snapshot() acp.SessionSnapshot {
 		CurrentValue: s.interaction.mode(),
 		Options: []acp.SessionConfigSelectOption{
 			{Value: approvalModeAuto, Name: "Auto (sandbox enforced)"},
+			{Value: approvalModeExternal, Name: "External (approve external & unsandboxed)"},
 			{Value: approvalModeAsk, Name: "Ask before mutating/executing"},
 		},
 	})

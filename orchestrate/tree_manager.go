@@ -254,7 +254,7 @@ func (m *TreeManager) SetJournal(j *filejournal.Journal) {
 	m.mu.Unlock()
 }
 
-// SetHooks updates the hook middleware inherited by writable subagents (PreToolUse policy)
+// SetHooks updates the hook middleware inherited by subagents (PreToolUse policy)
 // and used for SubagentStop notifications.
 func (m *TreeManager) SetHooks(hooks durablesession.HookMiddleware) {
 	m.mu.Lock()
@@ -433,10 +433,7 @@ func (m *TreeManager) resolveChild(ctx context.Context, root *durablesession.Ses
 		return durablesession.ChildSpec{}, err
 	}
 
-	var policyHooks durablesession.HookMiddleware
-	if isWritableSubagentMode(rec.Mode) {
-		policyHooks = parentPolicyHooks(root, cfg)
-	}
+	policyHooks := parentPolicyHooks(root, cfg, childTools)
 
 	return durablesession.ChildSpec{
 		Config: sdk.Config{
@@ -1183,13 +1180,28 @@ func (w childPreToolPolicyHooks) SubagentStop(context.Context, durablesession.Su
 	return nil
 }
 
-func parentPolicyHooks(root *durablesession.Session, cfg TreeConfig) durablesession.HookMiddleware {
+type toolLookupBindableHooks interface {
+	WithToolLookup(func(string) agent.Tool) durablesession.HookMiddleware
+}
+
+func parentPolicyHooks(root *durablesession.Session, cfg TreeConfig, childTools []agent.Tool) durablesession.HookMiddleware {
 	parent := cfg.Hooks
 	if parent == nil && root != nil {
 		parent = root.Hooks()
 	}
 	if parent == nil {
 		return nil
+	}
+	if bindable, ok := parent.(toolLookupBindableHooks); ok {
+		tools := slices.Clone(childTools)
+		parent = bindable.WithToolLookup(func(name string) agent.Tool {
+			for _, tl := range tools {
+				if tl != nil && tl.Spec().Name == name {
+					return tl
+				}
+			}
+			return nil
+		})
 	}
 	return childPreToolPolicyHooks{parent: parent}
 }
