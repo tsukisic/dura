@@ -188,6 +188,12 @@ func buildBwrapArgsWithStat(
 			}
 			return nil, fmt.Errorf("codingtools: lstat protected/deny-read %q: %w", p, err)
 		}
+		if target.optional && info.Mode()&os.ModeSymlink != 0 {
+			// The canonical target of an OptionalDenyRead symlink is also normalized into
+			// OptionalDenyRead and masked there; skip mounting over the symlink itself so
+			// bwrap never tries to --ro-bind /dev/null onto a symlink pointing at a directory.
+			continue
+		}
 		if info.IsDir() {
 			args = append(args, "--tmpfs", p, "--remount-ro", p)
 		} else {

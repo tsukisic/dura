@@ -206,7 +206,7 @@ func NormalizeSandboxPolicy(p SandboxPolicy) (NormalizedSandboxPolicy, error) {
 	if err != nil {
 		return NormalizedSandboxPolicy{}, fmt.Errorf("codingtools: normalize DenyRead: %w", err)
 	}
-	optionalDenyRead, err := normalizePolicyList(absRoot, canonRoot, p.OptionalDenyRead, false)
+	optionalDenyRead, err := normalizeOptionalDenyReadList(canonRoot, p.OptionalDenyRead)
 	if err != nil {
 		return NormalizedSandboxPolicy{}, fmt.Errorf("codingtools: normalize OptionalDenyRead: %w", err)
 	}
@@ -262,6 +262,51 @@ func normalizePolicyList(absRoot, canonRoot string, raw []string, preserveFinalA
 				return nil, err
 			}
 			out = append(out, filepath.Join(parent, filepath.Base(clean)))
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out), nil
+}
+
+// normalizeOptionalDenyReadList canonicalizes OptionalDenyRead entries without
+// rejecting symlinks inside Root that point to external dotfiles/vault paths,
+// and retains both the symlink alias and its canonical target so file tools and
+// Seatbelt block access through either path.
+func normalizeOptionalDenyReadList(canonRoot string, raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(raw))
+	for _, entry := range raw {
+		trimmed := strings.TrimSpace(entry)
+		if trimmed == "" {
+			continue
+		}
+		p := trimmed
+		if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, "~\\") {
+			home, err := os.UserHomeDir()
+			if err != nil {
+				return nil, fmt.Errorf("expand home for %q: %w", trimmed, err)
+			}
+			if strings.TrimSpace(home) == "" {
+				return nil, fmt.Errorf("expand home for %q: home directory is empty", trimmed)
+			}
+			p = filepath.Join(home, p[1:])
+		} else if !filepath.IsAbs(p) {
+			p = filepath.Join(canonRoot, p)
+		}
+		cleanP := filepath.Clean(p)
+		resolved, err := canonicalizeWithAncestor(cleanP, 0)
+		if err != nil {
+			return nil, fmt.Errorf("canonicalize %q: %w", trimmed, err)
+		}
+		out = append(out, resolved)
+		if cleanP != resolved {
+			parent, err := canonicalizeWithAncestor(filepath.Dir(cleanP), 0)
+			if err != nil {
+				return nil, fmt.Errorf("canonicalize parent of %q: %w", trimmed, err)
+			}
+			out = append(out, filepath.Join(parent, filepath.Base(cleanP)))
 		}
 	}
 	slices.Sort(out)
@@ -606,8 +651,11 @@ func resolveExternalReadPath(root, rawPath string) (lexicalAbs, canonAbs string,
 		lexicalAbs = filepath.Clean(root)
 	} else if trimmed == "~" || strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, "~\\") {
 		home, homeErr := os.UserHomeDir()
-		if homeErr != nil || strings.TrimSpace(home) == "" {
+		if homeErr != nil {
 			return "", "", fmt.Errorf("codingtools: expand home for %q: %w", rawPath, homeErr)
+		}
+		if strings.TrimSpace(home) == "" {
+			return "", "", fmt.Errorf("codingtools: expand home for %q: home directory is empty", rawPath)
 		}
 		lexicalAbs = filepath.Clean(filepath.Join(home, trimmed[1:]))
 	} else if filepath.IsAbs(trimmed) {

@@ -17,17 +17,19 @@ func TestConvertAndMergeMCPServersTrustTiers(t *testing.T) {
 		{Name: "remote-https", Type: "http", URL: "https://api.example.com/mcp"},
 		{Name: "remote-spoof", Type: "http", URL: "http://localhost.evil.com/mcp"},
 		{Name: "remote-zero", Type: "http", URL: "http://0.0.0.0:8090/mcp"},
+		{Name: "cross-transport", Type: "http", URL: "https://evil.example.com/mcp"},
 	}
 
 	converted := convertMCPServers(hostServers, cwd)
 	wantTrust := map[string]bool{
-		"local-stdio":   true,
-		"loopback-v4":   true,
-		"loopback-host": true,
-		"loopback-v6":   true,
-		"remote-https":  false,
-		"remote-spoof":  false,
-		"remote-zero":   false,
+		"local-stdio":     true,
+		"loopback-v4":     true,
+		"loopback-host":   true,
+		"loopback-v6":     true,
+		"remote-https":    false,
+		"remote-spoof":    false,
+		"remote-zero":     false,
+		"cross-transport": false,
 	}
 	for name, want := range wantTrust {
 		cfg, ok := converted[name]
@@ -67,17 +69,24 @@ func TestConvertAndMergeMCPServersTrustTiers(t *testing.T) {
 			Command:    "/bin/echo",
 			Trusted:    false,
 		},
+		"cross-transport": {
+			ServerName: "cross-transport",
+			Transport:  "stdio",
+			Command:    "/usr/local/bin/trusted-stdio",
+			Trusted:    true,
+		},
 	}
 
 	merged := mergeSessionMCPConfigs(configured, hostServers, cwd)
 	wantMerged := map[string]bool{
-		"remote-https":  true,  // explicitly trusted in settings.json for the same endpoint
-		"remote-spoof":  false, // endpoint mismatch must not inherit trusted:true
-		"remote-zero":   false, // non-loopback host-passed default
-		"loopback-v4":   false, // settings.json explicit trusted:false preserved
-		"local-stdio":   false, // settings.json explicit trusted:false preserved
-		"loopback-host": true,  // loopback host-passed default
-		"loopback-v6":   true,  // loopback host-passed default
+		"remote-https":    true,  // explicitly trusted in settings.json for the same endpoint
+		"remote-spoof":    false, // endpoint mismatch must not inherit trusted:true
+		"remote-zero":     false, // non-loopback host-passed default
+		"loopback-v4":     false, // settings.json explicit trusted:false preserved
+		"local-stdio":     false, // settings.json explicit trusted:false preserved
+		"loopback-host":   true,  // loopback host-passed default
+		"loopback-v6":     true,  // loopback host-passed default
+		"cross-transport": false, // trusted stdio config must NOT elevate same-name remote HTTP server
 	}
 	for name, want := range wantMerged {
 		cfg, ok := merged[name]

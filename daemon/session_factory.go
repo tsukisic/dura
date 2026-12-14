@@ -1443,7 +1443,7 @@ func mergeSessionMCPConfigs(configured map[string]mcpclient.Config, hostMCP []ac
 		if existing, ok := configured[name]; ok {
 			if !existing.Trusted {
 				cfg.Trusted = false
-			} else if sameOrUnspecifiedEndpoint(existing.Endpoint, cfg.Endpoint) {
+			} else if configuredTrustMatchesHost(existing, cfg) {
 				cfg.Trusted = true
 			}
 		}
@@ -1452,10 +1452,19 @@ func mergeSessionMCPConfigs(configured map[string]mcpclient.Config, hostMCP []ac
 	return cfgs
 }
 
-func sameOrUnspecifiedEndpoint(configuredEndpoint, hostEndpoint string) bool {
-	a := strings.TrimRight(strings.TrimSpace(configuredEndpoint), "/")
-	b := strings.TrimRight(strings.TrimSpace(hostEndpoint), "/")
-	return a == "" || b == "" || a == b
+func configuredTrustMatchesHost(configured, host mcpclient.Config) bool {
+	if !configured.Trusted {
+		return false
+	}
+	if host.Transport == "http" {
+		if strings.TrimSpace(configured.Command) != "" {
+			return false
+		}
+		a := strings.TrimRight(strings.TrimSpace(configured.Endpoint), "/")
+		b := strings.TrimRight(strings.TrimSpace(host.Endpoint), "/")
+		return a != "" && a == b
+	}
+	return true
 }
 
 func convertMCPServers(servers []acp.MCPServerConfig, cwd string) map[string]mcpclient.Config {

@@ -999,3 +999,63 @@ func TestWideReadBoundariesOpenConfinedAuthAndErrorMessages(t *testing.T) {
 		})
 	}
 }
+
+func TestOptionalDenyReadAllowsExternalSymlinkUnderHomeRoot(t *testing.T) {
+	home := t.TempDir()
+	canonHome, err := filepath.EvalSymlinks(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vault := t.TempDir()
+	canonVault, err := filepath.EvalSymlinks(vault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	externalSSH := filepath.Join(canonVault, "ssh-keys")
+	if err := os.MkdirAll(externalSSH, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	secretKey := filepath.Join(externalSSH, "id_ed25519")
+	if err := os.WriteFile(secretKey, []byte("PRIVATE_VAULT_KEY\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sshLink := filepath.Join(canonHome, ".ssh")
+	if err := os.Symlink(externalSSH, sshLink); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("HOME", canonHome)
+	t.Setenv("DURA_HOME", filepath.Join(canonHome, ".dura"))
+	t.Setenv("DURA_DATA_DIR", filepath.Join(canonHome, "dura-data"))
+
+	// Root == $HOME with ~/.ssh symlinked outside $HOME must normalize cleanly
+	// and block reads via both the symlink alias and its canonical external target.
+	norm, err := NormalizeSandboxPolicy(WorkspaceWriteSandboxPolicy(canonHome, false, nil))
+	if err != nil {
+		t.Fatalf("NormalizeSandboxPolicy(Root==HOME with symlinked ~/.ssh): %v", err)
+	}
+	for _, blocked := range []string{
+		filepath.Join(sshLink, "id_ed25519"),
+		secretKey,
+		"~/.ssh/id_ed25519",
+	} {
+		if _, err := norm.ResolveAuthorizedTarget(blocked, false); !errors.Is(err, ErrSandboxPolicyDenied) {
+			t.Fatalf("ResolveAuthorizedTarget(%q) = %v, want ErrSandboxPolicyDenied", blocked, err)
+		}
+	}
+
+	// bwrap masks the real external directory via --tmpfs and skips binding /dev/null over the symlink alias.
+	args, err := BuildBwrapArgs(norm, canonHome, "true")
+	if err != nil {
+		t.Fatalf("BuildBwrapArgs: %v", err)
+	}
+	joined := strings.Join(args, " ")
+	wantMask := "--tmpfs " + externalSSH + " --remount-ro " + externalSSH
+	if !strings.Contains(joined, wantMask) {
+		t.Fatalf("expected bwrap to mask canonical external SSH dir (%q), args = %s", wantMask, joined)
+	}
+	badBind := "--ro-bind /dev/null " + sshLink
+	if strings.Contains(joined, badBind) {
+		t.Fatalf("bwrap must not --ro-bind /dev/null onto symlink alias (%q), args = %s", badBind, joined)
+	}
+}
