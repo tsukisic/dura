@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"image"
 	"image/png"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -21,6 +23,7 @@ import (
 	"github.com/tsukisic/dura/internal/policy"
 	"github.com/tsukisic/dura/mcpclient"
 	"github.com/tsukisic/dura/orchestrate"
+	"github.com/tsukisic/dura/provider"
 )
 
 type fakeMCPTool struct {
@@ -616,5 +619,26 @@ func TestSandboxedReadReturnsPNGAndAuthorizesFallback(t *testing.T) {
 				t.Fatalf("%s read PNG = %+v, err = %v", mode, blocks, err)
 			}
 		}
+	}
+}
+
+func TestConnectExplicitMCPZeroToolsDiagnostic(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		if req["id"] != nil {
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req["id"], "result": map[string]any{"protocolVersion": "2025-03-26", "tools": []any{}}})
+		}
+	}))
+	defer srv.Close()
+	mgr, err := ConnectMCP(t.Context(), policy.ResolvedConfig{Policy: policy.EffectivePolicy{MCPURL: srv.URL}}, nil, provider.Model{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mgr.Close(context.Background()) }()
+	_, ok := mgr.Client("mcp-url")
+	if diags := mgr.Diagnostics(); !ok || len(diags) != 1 || diags[0].Server != srv.URL || diags[0].Stage != "list_tools" || !strings.Contains(diags[0].Error(), "0 tools") {
+		t.Fatalf("diagnostics = %+v, attached = %t", diags, ok)
 	}
 }

@@ -73,6 +73,10 @@ func connectExplicitMCP(ctx context.Context, mgr *mcpclient.Manager, endpoint, t
 	}
 	if err != nil {
 		mgr.AddDiagnostic(mcpclient.Diagnostic{Server: endpoint, Stage: "list_tools", Err: errors.Join(err, client.Close(context.WithoutCancel(ctx)))})
+		return
+	}
+	if len(tools) == 0 {
+		mgr.AddDiagnostic(mcpclient.Diagnostic{Server: endpoint, Stage: "list_tools", Err: errors.New("mcp server returned 0 tools")})
 	}
 }
 
