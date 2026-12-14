@@ -32,6 +32,7 @@ type options struct {
 	excludeTools                                       string
 	mode, api, endpoint, model, session, system, tools string
 	sandboxMode                                        string
+	approvalMode                                       string
 	networkAccess, networkAccessExplicit               bool
 	mcpURL, mcpTokenEnv, mcpConfig, traceFile          string
 	hooksConfig                                        string
@@ -67,6 +68,7 @@ func newOptionsFlagSet(o *options, stderr io.Writer) *flag.FlagSet {
 	f.StringVar(&o.system, "system-prompt", "", "use system text or a file in place of the default prompt")
 	f.StringVar(&o.toolExecution, "tool-execution", "", "tool batch policy: parallel (default) or sequential")
 	f.StringVar(&o.sandboxMode, "sandbox", "", "sandbox mode: workspace-write (default), read-only, or danger-full-access")
+	f.StringVar(&o.approvalMode, "approval", "", "tool approval mode: auto, external, or ask (default: external in TUI, auto in non-interactive mode)")
 	f.BoolVar(&o.networkAccess, "network-access", false, "allow network access inside workspace-write sandbox")
 	f.StringVar(&o.mcpURL, "mcp-url", os.Getenv("DURA_MCP_URL"), "external Streamable HTTP MCP endpoint URL")
 	f.StringVar(&o.mcpTokenEnv, "mcp-token-env", os.Getenv("DURA_MCP_TOKEN_ENV"), "environment variable holding bearer token for --mcp-url")
@@ -164,6 +166,11 @@ func parseOptions(args []string, stderr io.Writer) (options, error) {
 	}
 	if strings.TrimSpace(o.sandboxMode) != "" {
 		if _, err := policy.ParseSandboxMode(o.sandboxMode); err != nil {
+			return o, err
+		}
+	}
+	if strings.TrimSpace(o.approvalMode) != "" {
+		if _, err := policy.ParseApprovalMode(o.approvalMode); err != nil {
 			return o, err
 		}
 	}

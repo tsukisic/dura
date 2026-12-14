@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -44,6 +45,8 @@ func isRetiredLegacyModeArg(token string) bool {
 
 type modeRuntime struct {
 	effPolicy       *policy.EffectivePolicy
+	approvalState   *toolruntime.ApprovalState
+	tools           []agent.Tool
 	sandboxBackend  *codingtools.RestrictedHostBackend
 	journal         *filejournal.Journal
 	journalTempDir  string
@@ -157,10 +160,14 @@ func (o options) buildToolFilter(res *resources.Resources) (policy.ToolFilter, e
 	return tf, nil
 }
 
-func resolvePolicyFromCLI(o options, res *resources.Resources, home string, additionalDirs []string) (policy.ResolvedConfig, error) {
+func resolvePolicyFromCLI(o options, res *resources.Resources, home string, additionalDirs []string, interactive bool) (policy.ResolvedConfig, error) {
 	tf, err := o.buildToolFilter(res)
 	if err != nil {
 		return policy.ResolvedConfig{}, err
+	}
+	defaultApproval := policy.ApprovalAuto
+	if interactive {
+		defaultApproval = policy.ApprovalExternal
 	}
 	in := policy.ResolveInput{
 		HomeDir:               home,
@@ -168,6 +175,9 @@ func resolvePolicyFromCLI(o options, res *resources.Resources, home string, addi
 		Source:                "cli",
 		Resources:             res,
 		FlagSandboxMode:       o.sandboxMode,
+		FlagApprovalMode:      o.approvalMode,
+		DefaultApprovalMode:   defaultApproval,
+		NonInteractive:        !interactive,
 		FlagTraceFile:         o.traceFile,
 		FlagMCPURL:            o.mcpURL,
 		FlagMCPTokenEnv:       o.mcpTokenEnv,
@@ -194,7 +204,8 @@ func (h *toolHost) initRuntimeFromSettings(ctx context.Context, res *resources.R
 	if h.runtime == nil {
 		h.runtime = &modeRuntime{}
 	}
-	resolved, err := resolvePolicyFromCLI(h.options, res, h.home, nil)
+	interactive := h.commands != nil && h.commands.interactive
+	resolved, err := resolvePolicyFromCLI(h.options, res, h.home, nil, interactive)
 	if err != nil {
 		return err
 	}
@@ -206,6 +217,16 @@ func (h *toolHost) initRuntimeFromSettings(ctx context.Context, res *resources.R
 	} else {
 		// On project switch, refresh toolFilter (e.g. trusted project defaultTools) while preserving active mode.
 		h.runtime.effPolicy.ToolFilter = eff.ToolFilter
+	}
+	if !h.runtimeInitialized || h.runtime.approvalState == nil {
+		approvalState, err := toolruntime.NewApprovalState(resolved.ApprovalMode)
+		if err != nil {
+			return err
+		}
+		h.runtime.approvalState = approvalState
+	} else {
+		// Switching projects clears remembered approvals so prior directory/MCP approvals do not leak.
+		h.runtime.approvalState.ClearMemory()
 	}
 	if h.runtime.tracePath == "" {
 		h.runtime.tracePath = eff.TraceFile
@@ -289,9 +310,27 @@ func (h *toolHost) publishHooks(adapter *hooks.CommandAdapter, diags []hooks.Dia
 		h.runtime.hookAdapter = adapter
 		h.runtime.hooksConfigured = true
 	}
-	var mw durablesession.HookMiddleware
+	var base durablesession.HookMiddleware
 	if adapter != nil {
-		mw = adapter
+		base = adapter
+	}
+	var prompter toolruntime.ApprovalPrompter
+	if h.approvalPrompter != nil {
+		prompter = h.approvalPrompter
+	} else if h.ui != nil {
+		prompter = toolruntime.NewTUIApprovalPrompter(h.ui)
+	}
+	var mw durablesession.HookMiddleware
+	if h.runtime != nil && h.runtime.approvalState != nil {
+		mw = toolruntime.NewApprovalMiddleware(toolruntime.ApprovalMiddlewareConfig{
+			Base:        base,
+			State:       h.runtime.approvalState,
+			Prompter:    prompter,
+			SandboxMode: h.currentSandboxMode,
+			LookupTool:  h.lookupTool,
+		})
+	} else if base != nil {
+		mw = base
 	}
 	if h.target != nil {
 		h.target.SetHooks(mw)
@@ -478,9 +517,17 @@ func (h *toolHost) commitCandidateLocked(cand *toolruntime.Candidate, res *resou
 	if h.runtime == nil {
 		h.runtime = &modeRuntime{}
 	}
+	var prevSandbox policy.SandboxMode
+	if h.runtime.effPolicy != nil {
+		prevSandbox = h.runtime.effPolicy.SandboxMode
+	}
 	oldBackend := h.runtime.sandboxBackend
 	effCopy := cand.Policy
 	h.runtime.effPolicy = &effCopy
+	h.runtime.tools = slices.Clone(cand.Tools)
+	if prevSandbox != "" && prevSandbox != effCopy.SandboxMode && h.runtime.approvalState != nil {
+		h.runtime.approvalState.ClearMemory()
+	}
 	backend, journal, journalTempDir, journalOwned := cand.TakeResources()
 	h.runtime.sandboxBackend = backend
 	if journal != nil {
@@ -549,6 +596,56 @@ func (h *toolHost) currentSandboxMode() policy.SandboxMode {
 	return policy.SandboxWorkspaceWrite
 }
 
+func (h *toolHost) currentApprovalMode() policy.ApprovalMode {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.runtime != nil && h.runtime.approvalState != nil {
+		return h.runtime.approvalState.Mode()
+	}
+	return policy.ApprovalAuto
+}
+
+func (h *toolHost) setApprovalMode(mode policy.ApprovalMode) error {
+	h.mu.Lock()
+	if h.runtime == nil {
+		h.runtime = &modeRuntime{}
+	}
+	if h.runtime.approvalState == nil {
+		st, err := toolruntime.NewApprovalState(mode)
+		if err != nil {
+			h.mu.Unlock()
+			return err
+		}
+		h.runtime.approvalState = st
+		adapter := h.runtime.hookAdapter
+		h.mu.Unlock()
+		h.publishHooks(adapter, nil)
+		return nil
+	}
+	st := h.runtime.approvalState
+	h.mu.Unlock()
+	return st.SetMode(mode)
+}
+
+func (h *toolHost) lookupTool(name string) agent.Tool {
+	h.mu.Lock()
+	var tools []agent.Tool
+	if h.runtime != nil {
+		tools = slices.Clone(h.runtime.tools)
+	}
+	h.mu.Unlock()
+	for _, tl := range tools {
+		if tl != nil && tl.Spec().Name == name {
+			return tl
+		}
+	}
+	return nil
+}
+
+func (h *toolHost) formatPolicySummary() string {
+	return fmt.Sprintf("%s approval=%s", h.currentEffectivePolicySnapshot().FormatSummary(), h.currentApprovalMode())
+}
+
 func (h *toolHost) currentEffectivePolicySnapshot() policy.EffectivePolicy {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -572,20 +669,26 @@ func (h *toolHost) statusBadge() string {
 
 func (h *toolHost) modeCommand(ctx context.Context, args string) (string, error) {
 	if strings.TrimSpace(args) == "" {
-		return h.currentEffectivePolicySnapshot().FormatSummary(), nil
+		return h.formatPolicySummary(), nil
 	}
 	patch, err := policy.ParseModePatch(args)
 	if err != nil {
 		return "", err
 	}
 	if patch.IsEmpty() {
-		return h.currentEffectivePolicySnapshot().FormatSummary(), nil
+		return h.formatPolicySummary(), nil
 	}
-	nextPol, err := h.applyPolicyPatch(ctx, patch)
-	if err != nil {
-		return "", err
+	if patch.HasExecutionChanges() {
+		if _, err := h.applyPolicyPatch(ctx, patch); err != nil {
+			return "", err
+		}
 	}
-	return nextPol.FormatSummary(), nil
+	if patch.ApprovalMode != nil {
+		if err := h.setApprovalMode(*patch.ApprovalMode); err != nil {
+			return "", err
+		}
+	}
+	return h.formatPolicySummary(), nil
 }
 
 func (h *toolHost) switchPolicyMode(ctx context.Context, rawMode string) (string, error) {
