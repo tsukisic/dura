@@ -280,6 +280,8 @@ except OSError as e:
 
 func TestMacOSSeatbeltNonInteractiveEnvPropagation(t *testing.T) {
 	ctx := t.Context()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	root := t.TempDir()
 	canonRoot, err := filepath.EvalSymlinks(root)
 	if err != nil {
@@ -287,6 +289,7 @@ func TestMacOSSeatbeltNonInteractiveEnvPropagation(t *testing.T) {
 	}
 	unsetEnvForTest(t, "GIT_TERMINAL_PROMPT")
 	unsetEnvForTest(t, "GIT_SSH_COMMAND")
+	unsetEnvForTest(t, "GIT_SSH")
 	unsetEnvForTest(t, "GCM_INTERACTIVE")
 	t.Setenv("DURA_SEATBELT_KEEP", "seatbelt-preserved")
 
@@ -312,7 +315,7 @@ func TestMacOSSeatbeltNonInteractiveEnvPropagation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("runner.Run: %v", err)
 	}
-	want := "seatbelt-preserved|0|never|ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=2|has_path"
+	want := "seatbelt-preserved|0|never|" + defaultGitSSHCommand + "|has_path"
 	if res.ExitCode != 0 || strings.TrimSpace(res.Output) != want {
 		t.Fatalf("seatbelt env = code=%d out=%q, want %q", res.ExitCode, res.Output, want)
 	}
@@ -324,5 +327,14 @@ func TestMacOSSeatbeltNonInteractiveEnvPropagation(t *testing.T) {
 	}
 	if res.ExitCode != 0 || strings.TrimSpace(res.Output) != "1" {
 		t.Fatalf("seatbelt env override = code=%d out=%q, want 1", res.ExitCode, res.Output)
+	}
+
+	t.Setenv("GIT_SSH", "/custom/seatbelt-ssh")
+	res, err = runner.Run(ctx, canonRoot, `printf '%s|%s\n' "$GIT_SSH" "${GIT_SSH_COMMAND-UNSET}"`, 10*time.Second, nil)
+	if err != nil {
+		t.Fatalf("runner.Run with GIT_SSH: %v", err)
+	}
+	if res.ExitCode != 0 || strings.TrimSpace(res.Output) != "/custom/seatbelt-ssh|UNSET" {
+		t.Fatalf("seatbelt GIT_SSH override = code=%d out=%q, want /custom/seatbelt-ssh|UNSET", res.ExitCode, res.Output)
 	}
 }

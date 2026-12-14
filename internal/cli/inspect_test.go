@@ -455,6 +455,20 @@ func TestInspectCommandCapGateURLInference(t *testing.T) {
 		}
 	})
 
+	t.Run("cancelled context aborts capgate URL inference", func(t *testing.T) {
+		setupEnv(t, "secret-admin-token", map[string]any{
+			"endpoints": map[string]provider.EndpointProfile{
+				"capgate": {BaseURL: capgateSrv.URL + "/v1"},
+			},
+		})
+		canceledCtx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		if _, err := inferCapGateAdminURL(canceledCtx, os.Getenv("DURA_HOME")); !errors.Is(err, context.Canceled) {
+			t.Fatalf("inferCapGateAdminURL(canceledCtx) err = %v, want context.Canceled", err)
+		}
+	})
+
 	t.Run("trimCapGateV1Suffix edge cases", func(t *testing.T) {
 		cases := map[string]string{
 			"http://127.0.0.1:8090/v1":        "http://127.0.0.1:8090",

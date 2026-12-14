@@ -23,28 +23,34 @@ const DefaultBashTimeout = 120 * time.Second
 // defaultBashTimeout can be overridden by package tests to shorten timeout tests.
 var defaultBashTimeout = DefaultBashTimeout
 
+const (
+	defaultGitSSHCommand  = "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=2"
+	gitConfigProbeTimeout = 500 * time.Millisecond
+)
+
 var nonInteractiveEnvDefaults = []struct {
 	key   string
 	value string
 }{
 	{key: "GIT_TERMINAL_PROMPT", value: "0"},
-	{key: "GIT_SSH_COMMAND", value: "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=2"},
 	{key: "GCM_INTERACTIVE", value: "never"},
 }
 
 // nonInteractiveCommandEnv returns a copy of base (or os.Environ() when base is
-// empty) with non-interactive Git/SSH defaults injected only for keys not
-// already present in the environment.
-func nonInteractiveCommandEnv(base []string) []string {
+// empty) with non-interactive Git/SSH defaults injected only when they do not
+// override explicitly configured values. GIT_SSH_COMMAND is omitted whenever
+// GIT_SSH_COMMAND, non-empty GIT_SSH, or Git's core.sshCommand is already set
+// for cwd.
+func nonInteractiveCommandEnv(ctx context.Context, cwd string, base []string) []string {
 	if len(base) == 0 {
 		base = os.Environ()
 	}
-	env := make([]string, len(base), len(base)+len(nonInteractiveEnvDefaults))
+	env := make([]string, len(base), len(base)+len(nonInteractiveEnvDefaults)+1)
 	copy(env, base)
-	present := make(map[string]struct{}, len(nonInteractiveEnvDefaults))
+	present := make(map[string]string, len(env))
 	for _, entry := range env {
-		if key, _, ok := strings.Cut(entry, "="); ok {
-			present[key] = struct{}{}
+		if key, val, ok := strings.Cut(entry, "="); ok {
+			present[key] = val
 		}
 	}
 	for _, def := range nonInteractiveEnvDefaults {
@@ -52,7 +58,30 @@ func nonInteractiveCommandEnv(base []string) []string {
 			env = append(env, def.key+"="+def.value)
 		}
 	}
+	_, hasSSHCommand := present["GIT_SSH_COMMAND"]
+	hasGitSSH := strings.TrimSpace(present["GIT_SSH"]) != ""
+	if !hasSSHCommand && !hasGitSSH && !hasConfiguredGitSSHCommand(ctx, cwd, env) {
+		env = append(env, "GIT_SSH_COMMAND="+defaultGitSSHCommand)
+	}
 	return env
+}
+
+// hasConfiguredGitSSHCommand reports whether Git resolves a non-empty
+// core.sshCommand in cwd under env. Probe failures (e.g. git unavailable,
+// key unset, or timeout) return false so the non-interactive fallback still applies.
+func hasConfiguredGitSSHCommand(ctx context.Context, cwd string, env []string) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, gitConfigProbeTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(probeCtx, "git", "config", "--get", "core.sshCommand")
+	if strings.TrimSpace(cwd) != "" {
+		cmd.Dir = cwd
+	}
+	cmd.Env = env
+	out, err := cmd.Output()
+	return err == nil && strings.TrimSpace(string(out)) != ""
 }
 
 type bashArgs struct {
@@ -185,7 +214,7 @@ func runBashOutput(ctx context.Context, cwd, command string, output bashOutput) 
 	}
 	cmd := exec.Command("bash", "-c", command)
 	cmd.Dir = cwd
-	cmd.Env = nonInteractiveCommandEnv(cmd.Env)
+	cmd.Env = nonInteractiveCommandEnv(ctx, cwd, cmd.Env)
 	return runExecOutput(ctx, cmd, output)
 }
 

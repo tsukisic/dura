@@ -80,8 +80,11 @@ func inspectCommand(ctx context.Context, args []string, out, stderr io.Writer) e
 	gatewayURL := strings.TrimSpace(*gateway)
 	token := os.Getenv("CAPGATE_ADMIN_TOKEN")
 	if gatewayURL == "" && strings.TrimSpace(token) != "" && reportUsesCapGateModel(report) {
-		inferred, inferErr := inferCapGateAdminURL(home)
+		inferred, inferErr := inferCapGateAdminURL(ctx, home)
 		if inferErr != nil {
+			if ctx.Err() != nil && errors.Is(inferErr, ctx.Err()) {
+				return inferErr
+			}
 			_, _ = fmt.Fprintf(stderr, "warning: capgate URL inference: %v\n", inferErr)
 		} else {
 			gatewayURL = inferred
@@ -132,13 +135,19 @@ func reportUsesCapGateModel(report *inspect.Report) bool {
 	return false
 }
 
-func inferCapGateAdminURL(home string) (string, error) {
+func inferCapGateAdminURL(ctx context.Context, home string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	modelsPath := provider.ModelConfigPath(home)
 	data, err := os.ReadFile(modelsPath)
 	if errors.Is(err, os.ErrNotExist) {
-		return "", nil
+		return "", ctx.Err()
 	}
 	if err != nil {
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 	data = bytes.TrimPrefix(data, []byte("\ufeff"))
@@ -147,6 +156,9 @@ func inferCapGateAdminURL(home string) (string, error) {
 	}
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return "", fmt.Errorf("parse %s: %w", modelsPath, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 	ep, ok := cfg.Endpoints["capgate"]
 	if !ok {

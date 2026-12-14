@@ -100,7 +100,7 @@ func (r *SeatbeltRunner) Run(ctx context.Context, cwd, command string, timeout t
 		}
 	}
 	cmd.Dir = workDir
-	cmd.Env = nonInteractiveCommandEnv(cmd.Env)
+	cmd.Env = nonInteractiveCommandEnv(ctx, workDir, cmd.Env)
 	return runExecCmd(ctx, cmd, timeout, update)
 }
 

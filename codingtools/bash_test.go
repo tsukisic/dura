@@ -3,6 +3,8 @@ package codingtools
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -38,6 +40,8 @@ func envMap(env []string) map[string]string {
 }
 
 func TestBashToolAndBackendDefaultTimeout(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	prev := defaultBashTimeout
 	defaultBashTimeout = 200 * time.Millisecond
 	t.Cleanup(func() { defaultBashTimeout = prev })
@@ -123,12 +127,15 @@ func TestBashToolAndBackendDefaultTimeout(t *testing.T) {
 
 func TestNonInteractiveCommandEnv(t *testing.T) {
 	t.Run("nil base falls back to os.Environ and injects defaults", func(t *testing.T) {
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 		t.Setenv("DURA_TEST_PRESERVE", "keep-me")
 		unsetEnvForTest(t, "GIT_TERMINAL_PROMPT")
 		unsetEnvForTest(t, "GIT_SSH_COMMAND")
+		unsetEnvForTest(t, "GIT_SSH")
 		unsetEnvForTest(t, "GCM_INTERACTIVE")
 
-		got := envMap(nonInteractiveCommandEnv(nil))
+		got := envMap(nonInteractiveCommandEnv(t.Context(), t.TempDir(), nil))
 		if got["DURA_TEST_PRESERVE"] != "keep-me" {
 			t.Fatalf("DURA_TEST_PRESERVE = %q, want keep-me", got["DURA_TEST_PRESERVE"])
 		}
@@ -147,13 +154,16 @@ func TestNonInteractiveCommandEnv(t *testing.T) {
 	})
 
 	t.Run("does not overwrite explicitly provided variables including empty value", func(t *testing.T) {
+		home := t.TempDir()
 		base := []string{
+			"HOME=" + home,
+			"GIT_CONFIG_NOSYSTEM=1",
 			"PATH=/custom/bin",
 			"GIT_TERMINAL_PROMPT=1",
 			"GIT_SSH_COMMAND=",
 			"GCM_INTERACTIVE=auto",
 		}
-		got := envMap(nonInteractiveCommandEnv(base))
+		got := envMap(nonInteractiveCommandEnv(t.Context(), t.TempDir(), base))
 		if got["PATH"] != "/custom/bin" {
 			t.Fatalf("PATH = %q, want /custom/bin", got["PATH"])
 		}
@@ -168,17 +178,95 @@ func TestNonInteractiveCommandEnv(t *testing.T) {
 		}
 	})
 
+	t.Run("preserves explicit GIT_SSH without injecting GIT_SSH_COMMAND", func(t *testing.T) {
+		home := t.TempDir()
+		base := []string{
+			"HOME=" + home,
+			"GIT_CONFIG_NOSYSTEM=1",
+			"GIT_SSH=/usr/local/bin/custom-ssh-wrapper",
+		}
+		got := envMap(nonInteractiveCommandEnv(t.Context(), t.TempDir(), base))
+		if got["GIT_SSH"] != "/usr/local/bin/custom-ssh-wrapper" {
+			t.Fatalf("GIT_SSH = %q, want custom wrapper", got["GIT_SSH"])
+		}
+		if v, exists := got["GIT_SSH_COMMAND"]; exists {
+			t.Fatalf("GIT_SSH_COMMAND unexpectedly injected (%q) when GIT_SSH is set", v)
+		}
+		if got["GIT_TERMINAL_PROMPT"] != "0" || got["GCM_INTERACTIVE"] != "never" {
+			t.Fatalf("expected non-SSH git defaults to remain injected: %+v", got)
+		}
+	})
+
+	t.Run("preserves repository and global core.sshCommand without injecting GIT_SSH_COMMAND", func(t *testing.T) {
+		if _, err := exec.LookPath("git"); err != nil {
+			t.Skip("git binary unavailable")
+		}
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+		unsetEnvForTest(t, "GIT_TERMINAL_PROMPT")
+		unsetEnvForTest(t, "GIT_SSH_COMMAND")
+		unsetEnvForTest(t, "GIT_SSH")
+		unsetEnvForTest(t, "GCM_INTERACTIVE")
+
+		// Repository-local core.sshCommand suppresses default GIT_SSH_COMMAND.
+		repoDir := t.TempDir()
+		initCmd := exec.CommandContext(t.Context(), "git", "init", "-q")
+		initCmd.Dir = repoDir
+		if out, err := initCmd.CombinedOutput(); err != nil {
+			t.Fatalf("git init: %v: %s", err, out)
+		}
+		cfgCmd := exec.CommandContext(t.Context(), "git", "config", "core.sshCommand", "ssh -i /custom/repo_key")
+		cfgCmd.Dir = repoDir
+		if out, err := cfgCmd.CombinedOutput(); err != nil {
+			t.Fatalf("git config core.sshCommand: %v: %s", err, out)
+		}
+
+		res, err := RunBash(t.Context(), repoDir, `printf '%s|%s\n' "${GIT_SSH_COMMAND-UNSET}" "$GIT_TERMINAL_PROMPT"`, nil)
+		if err != nil {
+			t.Fatalf("RunBash in repo with core.sshCommand: %v", err)
+		}
+		if strings.TrimSpace(res.Output) != "UNSET|0" {
+			t.Fatalf("repo core.sshCommand output = %q, want UNSET|0", res.Output)
+		}
+
+		// Empty core.sshCommand does not block the non-interactive default.
+		emptyCfg := exec.CommandContext(t.Context(), "git", "config", "core.sshCommand", "")
+		emptyCfg.Dir = repoDir
+		if out, err := emptyCfg.CombinedOutput(); err != nil {
+			t.Fatalf("git config empty core.sshCommand: %v: %s", err, out)
+		}
+		gotEmpty := envMap(nonInteractiveCommandEnv(t.Context(), repoDir, nil))
+		if gotEmpty["GIT_SSH_COMMAND"] != defaultGitSSHCommand {
+			t.Fatalf("GIT_SSH_COMMAND with empty core.sshCommand = %q, want default", gotEmpty["GIT_SSH_COMMAND"])
+		}
+
+		// Global ~/.gitconfig core.sshCommand suppresses default GIT_SSH_COMMAND even outside a git repo.
+		globalCfg := filepath.Join(home, ".gitconfig")
+		if err := os.WriteFile(globalCfg, []byte("[core]\n\tsshCommand = ssh -i /custom/global_key\n"), 0o600); err != nil {
+			t.Fatalf("write global gitconfig: %v", err)
+		}
+		nonRepoDir := t.TempDir()
+		gotGlobal := envMap(nonInteractiveCommandEnv(t.Context(), nonRepoDir, nil))
+		if v, exists := gotGlobal["GIT_SSH_COMMAND"]; exists {
+			t.Fatalf("GIT_SSH_COMMAND unexpectedly injected (%q) when global core.sshCommand is set", v)
+		}
+	})
+
 	t.Run("runBashOutput propagates defaults and honors explicit env overrides", func(t *testing.T) {
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 		dir := t.TempDir()
 		unsetEnvForTest(t, "GIT_TERMINAL_PROMPT")
 		unsetEnvForTest(t, "GIT_SSH_COMMAND")
+		unsetEnvForTest(t, "GIT_SSH")
 		unsetEnvForTest(t, "GCM_INTERACTIVE")
 
 		res, err := RunBash(t.Context(), dir, `printf '%s|%s|%s\n' "$GIT_TERMINAL_PROMPT" "$GCM_INTERACTIVE" "$GIT_SSH_COMMAND"`, nil)
 		if err != nil {
 			t.Fatalf("RunBash: %v", err)
 		}
-		if !strings.Contains(res.Output, "0|never|ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=2") {
+		if !strings.Contains(res.Output, "0|never|"+defaultGitSSHCommand) {
 			t.Fatalf("RunBash env output = %q", res.Output)
 		}
 
@@ -189,6 +277,16 @@ func TestNonInteractiveCommandEnv(t *testing.T) {
 		}
 		if strings.TrimSpace(res.Output) != "ssh -F /custom/config" {
 			t.Fatalf("RunBash override output = %q, want custom GIT_SSH_COMMAND", res.Output)
+		}
+
+		unsetEnvForTest(t, "GIT_SSH_COMMAND")
+		t.Setenv("GIT_SSH", "/custom/git-ssh-wrapper")
+		res, err = RunBash(t.Context(), dir, `printf '%s|%s\n' "$GIT_SSH" "${GIT_SSH_COMMAND-UNSET}"`, nil)
+		if err != nil {
+			t.Fatalf("RunBash with GIT_SSH: %v", err)
+		}
+		if strings.TrimSpace(res.Output) != "/custom/git-ssh-wrapper|UNSET" {
+			t.Fatalf("RunBash GIT_SSH output = %q, want /custom/git-ssh-wrapper|UNSET", res.Output)
 		}
 	})
 }
