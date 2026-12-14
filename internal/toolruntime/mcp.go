@@ -3,7 +3,9 @@ package toolruntime
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strings"
 	"time"
@@ -42,7 +44,7 @@ func ConnectMCP(ctx context.Context, resolved policy.ResolvedConfig, configs map
 	}
 	client, tools, err := mcpclient.ProbeSameOrigin(ctx, model.BaseURL, mcpclient.Config{
 		Trusted: true, BearerToken: model.Config().APIKey,
-		HTTPClient: &http.Client{Timeout: 3 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+		HTTPClient: &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{DialContext: dialLoopbackMCP, DisableKeepAlives: true}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	})
 	if err == nil && client != nil {
 		if err = mgr.AttachClient("same-origin", client, tools); err != nil {
@@ -72,4 +74,24 @@ func connectExplicitMCP(ctx context.Context, mgr *mcpclient.Manager, endpoint, t
 	if err != nil {
 		mgr.AddDiagnostic(mcpclient.Diagnostic{Server: endpoint, Stage: "list_tools", Err: errors.Join(err, client.Close(context.WithoutCancel(ctx)))})
 	}
+}
+
+func dialLoopbackMCP(ctx context.Context, network, address string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	var dial net.Dialer
+	if strings.EqualFold(strings.TrimSuffix(host, "."), "localhost") {
+		conn, err := dial.DialContext(ctx, network, net.JoinHostPort("127.0.0.1", port))
+		if err == nil {
+			return conn, nil
+		}
+		return dial.DialContext(ctx, network, net.JoinHostPort("::1", port))
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil || !ip.Unmap().IsLoopback() {
+		return nil, errors.New("same-origin MCP must connect to loopback")
+	}
+	return dial.DialContext(ctx, network, address)
 }

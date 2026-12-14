@@ -24,21 +24,36 @@ func (c *daemonConversation) selectSession(ctx context.Context, method string, p
 	if err := c.rpc.call(ctx, method, params, &result); err != nil {
 		return "", err
 	}
-	// Fetch the authoritative background projection even if its first state
-	// update raced the session/new or session/resume response.
-	snap, err := c.snapshot(ctx, result.SessionID)
+	c.mu.Lock()
+	c.selecting = result.SessionID
+	c.selectionUpdate, c.selectionSettled = nil, false
+	c.mu.Unlock()
+	snap, err := c.snapshot(ctx, result.SessionID, false)
+	c.mu.Lock()
+	old := c.id
+	if result.SessionID != old && err == nil {
+		c.selection++
+		c.id, c.cwd = result.SessionID, snap.CWD
+		c.running, c.background = snap.Running, snap.Background
+		if c.selectionUpdate != nil {
+			c.background = c.selectionUpdate.Background
+			if c.selectionUpdate.State != "idle" {
+				c.running = true
+			} else if c.selectionUpdate.StopReason != "" {
+				c.running = false
+			}
+		}
+		if c.selectionSettled {
+			c.running = false
+		}
+		c.config, c.commands = result.ConfigOptions, result.AvailableCommands
+	}
+	c.selecting, c.selectionUpdate, c.selectionSettled = "", nil, false
+	c.mu.Unlock()
 	if err != nil {
 		return "", err
 	}
-	c.mu.Lock()
-	old := c.id
-	if result.SessionID != old {
-		c.selection++
-	}
-	c.id, c.cwd = result.SessionID, snap.CWD
-	c.running, c.background = snap.Running, snap.Background
-	c.config, c.commands = snap.ConfigOptions, result.AvailableCommands
-	c.mu.Unlock()
+
 	if old != "" && old != result.SessionID {
 		detachCtx, cancel := c.rpc.controlContext()
 		defer cancel()

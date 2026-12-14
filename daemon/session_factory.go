@@ -209,7 +209,7 @@ func (p registryProvider) ModelRouteVersion(selector string) string {
 	return p.reg.ModelRouteVersion(selector)
 }
 
-func (f *StandardSessionFactory) loadModelRegistry(ctx context.Context) (*provider.Registry, error) {
+func (f *StandardSessionFactory) loadModelRegistry(ctx context.Context, cwd string, trusted, local bool) (*provider.Registry, error) {
 	homeDir := strings.TrimSpace(f.cfg.HomeDir)
 	if homeDir == "" {
 		if env := strings.TrimSpace(os.Getenv("DURA_HOME")); env != "" {
@@ -221,24 +221,24 @@ func (f *StandardSessionFactory) loadModelRegistry(ctx context.Context) (*provid
 	if homeDir == "" {
 		return nil, errors.New("daemon: model and provider/base-url are required")
 	}
-	modelPath := provider.ModelConfigPath(homeDir)
-	if _, err := os.Stat(modelPath); err != nil {
-		return nil, errors.New("daemon: model and provider/base-url are required")
+	paths := toolruntime.ModelConfigPaths(cwd, homeDir, trusted)
+	if !local && len(paths) == 1 {
+		if _, err := os.Stat(paths[0]); err != nil {
+			return nil, errors.New("daemon: model and provider/base-url are required")
+		}
 	}
 	discCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	reg, _, err := provider.LoadDiscoveredRegistry(discCtx, modelPath)
-	if err != nil || reg == nil {
-		reg, err = provider.LoadRegistry(modelPath)
-		if err != nil || reg == nil {
-			return nil, fmt.Errorf("daemon: load models.json: %w", err)
-		}
+	reg, _, err := provider.LoadDiscoveredRegistry(discCtx, paths...)
+	if err != nil {
+		return nil, fmt.Errorf("daemon: load models.json: %w", err)
 	}
+
 	return reg, nil
 }
 
-func (f *StandardSessionFactory) resolveProviderAndModel(ctx context.Context, requestedModel string) (agent.Provider, string, *provider.Registry, error) {
-	model := strings.TrimSpace(requestedModel)
+func (f *StandardSessionFactory) resolveProviderAndModel(ctx context.Context, params SessionOpenParams, trusted bool) (agent.Provider, string, *provider.Registry, error) {
+	model := strings.TrimSpace(params.Model)
 	if model == "" {
 		model = strings.TrimSpace(f.cfg.Model)
 	}
@@ -264,9 +264,9 @@ func (f *StandardSessionFactory) resolveProviderAndModel(ctx context.Context, re
 		model = strings.TrimSpace(os.Getenv("DURA_MODEL"))
 	}
 	if baseURL == "" {
-		reg, regErr := f.loadModelRegistry(ctx)
+		reg, regErr := f.loadModelRegistry(ctx, params.CWD, trusted, params.ClientCapabilities.DuraLocal)
 		if regErr != nil {
-			return nil, "", nil, errors.New("daemon: model and provider/base-url are required")
+			return nil, "", nil, regErr
 		}
 		if model == "" {
 			if ep := reg.DefaultEndpoint(); ep != "" {
@@ -277,12 +277,24 @@ func (f *StandardSessionFactory) resolveProviderAndModel(ctx context.Context, re
 					model = listed[0].Selector()
 				}
 			}
+		} else if reg.HasProvider(model) {
+			model = strings.TrimSpace(reg.PreferredEndpointModel(model))
 		}
 		if model == "" {
+			if params.ClientCapabilities.DuraLocal {
+				return registryProvider{reg: reg}, "", reg, nil
+			}
 			return nil, "", nil, errors.New("daemon: model and provider/base-url are required")
 		}
-		if _, err := reg.Resolve(model); err != nil {
+		if params.ClientCapabilities.DuraLocal {
+			model = reg.DefaultSelector(model)
+		}
+		route, err := reg.Resolve(model)
+		if err != nil {
 			return nil, "", nil, err
+		}
+		if params.ClientCapabilities.DuraLocal {
+			model = route.Selector()
 		}
 		return registryProvider{reg: reg}, model, reg, nil
 	}
@@ -494,10 +506,6 @@ func (r *preparedRuntime) closeResources(ctx context.Context) error {
 }
 
 func (f *StandardSessionFactory) prepareRuntime(ctx context.Context, params SessionOpenParams, createJournal bool) (*preparedRuntime, error) {
-	prov, model, reg, err := f.resolveProviderAndModel(ctx, params.Model)
-	if err != nil {
-		return nil, err
-	}
 	cwd, err := toolruntime.ResolveCWD(params.CWD)
 	if err != nil {
 		return nil, err
@@ -505,6 +513,10 @@ func (f *StandardSessionFactory) prepareRuntime(ctx context.Context, params Sess
 	params.CWD = cwd
 
 	resolved, err := f.resolveSessionPolicy(params, cwd)
+	if err != nil {
+		return nil, err
+	}
+	prov, model, reg, err := f.resolveProviderAndModel(ctx, params, resolved.ProjectTrusted)
 	if err != nil {
 		return nil, err
 	}
@@ -1072,6 +1084,13 @@ func (s *standardManagedSession) SetModel(_ context.Context, modelID string) (ac
 	if err := s.checkTainted(); err != nil {
 		return acp.SessionSnapshot{}, err
 	}
+	if s.registry != nil {
+		model, err := s.registry.Resolve(s.registry.DefaultSelector(modelID))
+		if err != nil {
+			return acp.SessionSnapshot{}, err
+		}
+		modelID = model.Selector()
+	}
 	if err := s.ds.SetModel(modelID); err != nil {
 		return acp.SessionSnapshot{}, err
 	}
@@ -1116,6 +1135,13 @@ func (s *standardManagedSession) SetThinking(_ context.Context, level string) (a
 	next := base
 	if trimmed != "" && trimmed != "default" {
 		next = base + ":" + trimmed
+	}
+	if s.registry != nil {
+		model, err := s.registry.Resolve(next)
+		if err != nil {
+			return acp.SessionSnapshot{}, err
+		}
+		next = model.Selector()
 	}
 	if err := s.ds.SetModel(next); err != nil {
 		return acp.SessionSnapshot{}, err

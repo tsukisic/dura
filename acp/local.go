@@ -14,7 +14,7 @@ import (
 )
 
 type detachingBackend interface {
-	DetachRunningSession(context.Context, string) error
+	DetachRunningSession(context.Context, string, <-chan struct{}) error
 }
 
 func (s *Server) turnContext(ctx context.Context) context.Context {
@@ -60,18 +60,17 @@ type LocalEvent struct {
 }
 
 type LocalSnapshot struct {
-	CWD           string
-	Messages      []agent.Message
-	Entries       []transcript.Entry
-	Head          string
-	Status        sdk.SessionStatus
-	Running       bool
-	ConfigOptions []SessionConfigOptionV2
-	Background    []BackgroundItem
+	CWD        string
+	Messages   []agent.Message
+	Entries    []transcript.Entry
+	Head       string
+	Status     sdk.SessionStatus
+	Running    bool
+	Background []BackgroundItem
 }
 
 type localSession interface {
-	LocalSnapshot(context.Context) (LocalSnapshot, error)
+	LocalSnapshot(context.Context, bool) (LocalSnapshot, error)
 	Compact(context.Context, int, string) error
 }
 
@@ -84,6 +83,7 @@ type LocalTurnFinished struct {
 
 type LocalSessionParams struct {
 	SessionID    string `json:"sessionId"`
+	History      bool   `json:"history,omitempty"`
 	KeepLast     int    `json:"keepLast,omitempty"`
 	Instructions string `json:"instructions,omitempty"`
 	Command      string `json:"command,omitempty"`
@@ -112,16 +112,15 @@ func (s *Server) handleLocal(ctx context.Context, method string, params json.Raw
 		if !ok {
 			return nil, &RPCError{Code: ErrCodeMethodNotFound, Message: "detach running session unavailable"}
 		}
-		err = detacher.DetachRunningSession(ctx, p.SessionID)
+		err = detacher.DetachRunningSession(ctx, p.SessionID, ms.runningDone())
 		if err == nil {
 			s.takeSession(p.SessionID)
 			return nil, nil
 		}
 	case "dura/snapshot":
 		var snap LocalSnapshot
-		snap, err = local.LocalSnapshot(ctx)
+		snap, err = local.LocalSnapshot(ctx, p.History)
 		if err == nil {
-			snap.ConfigOptions = toConfigOptionsV2(ms.handle.Snapshot().ConfigOptions)
 			ms.stateMu.Lock()
 			snap.Background = ms.backgroundLocked()
 			ms.stateMu.Unlock()
@@ -141,6 +140,9 @@ func (s *Server) handleLocal(ctx context.Context, method string, params json.Raw
 			result, handled, cmdErr := handler.ExecuteSlashCommand(ctx, p.Command)
 			err = cmdErr
 			if handled && err == nil {
+				if result.Snapshot != nil {
+					s.sendConfigOptionsV2(p.SessionID, result.Snapshot.ConfigOptions)
+				}
 				return result.Text, nil
 			}
 		}
@@ -188,4 +190,10 @@ func (ms *managedSession) waitForAdmission() {
 	if ready != nil {
 		<-ready
 	}
+}
+
+func (ms *managedSession) runningDone() <-chan struct{} {
+	ms.turnMu.Lock()
+	defer ms.turnMu.Unlock()
+	return ms.turnDone
 }

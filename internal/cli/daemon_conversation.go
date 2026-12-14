@@ -21,20 +21,23 @@ import (
 // daemonConversation keeps the terminal's selection and subscriptions. The
 // daemon owns execution, including when the terminal closes its socket.
 type daemonConversation struct {
-	rpc         *daemonRPC
-	warning     string
-	mu          sync.Mutex
-	id, cwd     string
-	selection   uint64
-	commands    []acp.AvailableCommand
-	config      []acp.SessionConfigOptionV2
-	running     bool
-	background  []acp.BackgroundItem
-	promptDone  chan acp.LocalTurnFinished
-	resuming    bool
-	nextSub     uint64
-	subscribers map[uint64]func(agent.Event)
-	eventQueue  chan sessionEvent
+	rpc              *daemonRPC
+	warning          string
+	mu               sync.Mutex
+	id, cwd          string
+	selection        uint64
+	selecting        string
+	selectionUpdate  *acp.StateUpdateNotification
+	selectionSettled bool
+	commands         []acp.AvailableCommand
+	config           []acp.SessionConfigOptionV2
+	running          bool
+	background       []acp.BackgroundItem
+	promptDone       chan acp.LocalTurnFinished
+	resuming         bool
+	nextSub          uint64
+	subscribers      map[uint64]func(agent.Event)
+	eventQueue       chan sessionEvent
 }
 
 type sessionEvent struct {
@@ -99,10 +102,24 @@ func (c *daemonConversation) update(frame daemonFrame) {
 	}
 
 	c.mu.Lock()
+	if envelope.ID == c.selecting && envelope.ID != c.id {
+		switch kind.SessionUpdate {
+		case "state_update":
+			var update acp.StateUpdateNotification
+			if json.Unmarshal(envelope.Update, &update) == nil {
+				c.selectionUpdate = &update
+			}
+		case "dura_attached_idle":
+			c.selectionSettled = true
+		}
+		c.mu.Unlock()
+		return
+	}
 	if envelope.ID != c.id {
 		c.mu.Unlock()
 		return
 	}
+
 	switch kind.SessionUpdate {
 	case "state_update":
 		var update acp.StateUpdateNotification
@@ -113,6 +130,9 @@ func (c *daemonConversation) update(frame daemonFrame) {
 			} else if update.StopReason != "" {
 				c.running = false
 			}
+			c.mu.Unlock()
+			c.enqueueEvent(envelope.ID, agent.Event{Type: "dura_background_update"})
+			return
 		}
 	case "dura_turn_finished":
 		var update acp.LocalTurnFinished
@@ -124,6 +144,9 @@ func (c *daemonConversation) update(frame daemonFrame) {
 		}
 	case "dura_attached_idle":
 		c.running = false
+		c.mu.Unlock()
+		c.enqueueEvent(envelope.ID, agent.Event{Type: "dura_background_update"})
+		return
 	case "config_option_update":
 		var update acp.ConfigOptionUpdateNotificationV2
 		if json.Unmarshal(envelope.Update, &update) == nil {
@@ -287,12 +310,12 @@ func (c *daemonConversation) FollowUpMessage(message agent.Message) error {
 	return c.queue(message, "follow_up")
 }
 
-func (c *daemonConversation) snapshot(ctx context.Context, id string) (acp.LocalSnapshot, error) {
+func (c *daemonConversation) snapshot(ctx context.Context, id string, history bool) (acp.LocalSnapshot, error) {
 	var snap acp.LocalSnapshot
 	if id == "" {
 		return snap, errors.New("no durad session selected")
 	}
-	err := c.rpc.call(ctx, "dura/snapshot", acp.LocalSessionParams{SessionID: id}, &snap)
+	err := c.rpc.call(ctx, "dura/snapshot", acp.LocalSessionParams{SessionID: id, History: history}, &snap)
 	return snap, err
 }
 
@@ -300,7 +323,7 @@ func (c *daemonConversation) readHistory() acp.LocalSnapshot {
 	id, _ := c.session()
 	ctx, cancel := c.rpc.controlContext()
 	defer cancel()
-	snap, err := c.snapshot(ctx, id)
+	snap, err := c.snapshot(ctx, id, true)
 	if err != nil && c.rpc.ctx.Err() == nil {
 		_, _ = fmt.Fprintf(c.rpc.stderr, "read durad transcript: %v\n", err)
 	}
@@ -311,9 +334,17 @@ func (c *daemonConversation) Messages() []agent.Message   { return c.readHistory
 func (c *daemonConversation) Entries() []transcript.Entry { return c.readHistory().Entries }
 func (c *daemonConversation) Head() string                { return c.readHistory().Head }
 
+func (c *daemonConversation) Fork(ctx context.Context, entryID string) error {
+	if entryID == "" {
+		return errors.New("entryId is required")
+	}
+	_, err := c.Run(ctx, "rewind", entryID)
+	return err
+}
+
 func (c *daemonConversation) SessionStatus(ctx context.Context) (sdk.SessionStatus, error) {
 	id, selection := c.session()
-	snap, err := c.snapshot(ctx, id)
+	snap, err := c.snapshot(ctx, id, false)
 	if err != nil {
 		return sdk.SessionStatus{}, err
 	}
@@ -362,7 +393,7 @@ func (c *daemonConversation) CompactWithInstructions(ctx context.Context, keepLa
 func (c *daemonConversation) Names() []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	names := []string{"new", "clone", "effort", "name"}
+	names := []string{"new", "clone", "effort", "name", "diff"}
 	for _, command := range c.commands {
 		names = append(names, command.Name)
 	}
@@ -375,6 +406,13 @@ func (c *daemonConversation) Run(ctx context.Context, name, args string) (string
 		return c.newSession(ctx, acp.NewSessionParams{CWD: c.WorkingDirectory()})
 	case "clone":
 		return c.fork(ctx, "", false)
+	case "diff":
+		id, _ := c.session()
+		snap, err := c.snapshot(ctx, id, true)
+		if err != nil {
+			return "", err
+		}
+		return transcriptDiff(snap.Entries, snap.Head, args)
 	case "effort":
 		if args == "" {
 			return c.CurrentModel().Selector(), nil

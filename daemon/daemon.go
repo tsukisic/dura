@@ -141,7 +141,7 @@ type Daemon struct {
 	stderrMu       sync.Mutex
 	workerMu       sync.Mutex
 	activeWorkers  map[string]bool
-	activeQueueEvs map[string]bool
+	activeQueueEvs map[string]string
 
 	acpConnMu sync.Mutex
 	acpConns  map[net.Conn]struct{}
@@ -300,7 +300,7 @@ func Start(ctx context.Context, cfg Config) (_ *Daemon, err error) {
 		loopCtx:        loopCtx,
 		loopCancel:     loopCancel,
 		activeWorkers:  make(map[string]bool),
-		activeQueueEvs: make(map[string]bool),
+		activeQueueEvs: make(map[string]string),
 		acpConns:       make(map[net.Conn]struct{}),
 	}
 	d.registry = newSessionRegistry(d, factory)
@@ -612,7 +612,7 @@ func (d *Daemon) isOwnedByBackgroundWorker(sessionID string) bool {
 	return d.activeWorkers[sessionID]
 }
 
-func (d *Daemon) claimQueueEventWorker(eventID string) bool {
+func (d *Daemon) claimQueueEventWorker(eventID, sessionID string) bool {
 	d.workMu.Lock()
 	defer d.workMu.Unlock()
 	if d.stopping {
@@ -621,10 +621,10 @@ func (d *Daemon) claimQueueEventWorker(eventID string) bool {
 
 	d.workerMu.Lock()
 	defer d.workerMu.Unlock()
-	if d.activeQueueEvs[eventID] {
+	if _, active := d.activeQueueEvs[eventID]; active {
 		return false
 	}
-	d.activeQueueEvs[eventID] = true
+	d.activeQueueEvs[eventID] = sessionID
 	return true
 }
 
@@ -637,7 +637,8 @@ func (d *Daemon) releaseQueueEventWorker(eventID string) {
 func (d *Daemon) isQueueEventWorkerActive(eventID string) bool {
 	d.workerMu.Lock()
 	defer d.workerMu.Unlock()
-	return d.activeQueueEvs[eventID]
+	_, active := d.activeQueueEvs[eventID]
+	return active
 }
 
 func acquireDaemonLock(path string) (*os.File, error) {

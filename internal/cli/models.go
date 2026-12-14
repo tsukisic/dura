@@ -6,14 +6,13 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
 
 	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/internal/toolruntime"
 	"github.com/tsukisic/dura/provider"
-	"github.com/tsukisic/dura/resources"
 	"github.com/tsukisic/dura/workspace"
 )
 
@@ -35,7 +34,7 @@ func modelSetup(ctx context.Context, o options, cwd, home string, stderr io.Writ
 	if err != nil {
 		return nil, "", err
 	}
-	paths := modelConfigPaths(cwd, home, trusted)
+	paths := toolruntime.ModelConfigPaths(cwd, home, trusted)
 	var reg *provider.Registry
 	if o.offline {
 		reg, err = provider.LoadRegistry(paths...)
@@ -176,14 +175,6 @@ func (r *modelRoutes) availableModels(current provider.Model) []provider.Model {
 		models = append([]provider.Model{current}, models...)
 	}
 	return models
-}
-
-func modelConfigPaths(cwd, home string, trusted bool) []string {
-	paths := []string{provider.ModelConfigPath(home)}
-	if trusted {
-		paths = append(paths, provider.ModelConfigPath(filepath.Join(cwd, resources.ProjectDir)))
-	}
-	return paths
 }
 
 func (r *modelRoutes) execution() modelExecution {

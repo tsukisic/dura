@@ -76,7 +76,12 @@ func (d *Daemon) activeCount() int {
 
 func (d *Daemon) activeCountLocked() int {
 	d.workerMu.Lock()
-	workers := max(len(d.activeWorkers), len(d.activeQueueEvs))
+	workers := len(d.activeWorkers)
+	for _, sessionID := range d.activeQueueEvs {
+		if !d.activeWorkers[sessionID] {
+			workers++
+		}
+	}
 	d.workerMu.Unlock()
 	count := d.activeTurns + workers
 	for _, info := range d.processes.Snapshot("", false) {

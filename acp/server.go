@@ -328,7 +328,7 @@ func (s *Server) shutdownAll(ctx context.Context) {
 		}
 		ms.releaseSubagentWatch()
 		if hasRunDetacher && s.ClientCapabilities().DetachOnDisconnect {
-			if err := runDetacher.DetachRunningSession(ctx, ms.handle.ID()); err != nil {
+			if err := runDetacher.DetachRunningSession(ctx, ms.handle.ID(), ms.runningDone()); err != nil {
 				_, _ = fmt.Fprintf(s.stderr, "acp detach running session %s: %v\n", ms.handle.ID(), err)
 			}
 			continue

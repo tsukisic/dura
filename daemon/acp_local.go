@@ -30,20 +30,22 @@ func (h *connSessionHandle) Running() bool { return h.TurnDone() != nil }
 func (h *connSessionHandle) TurnDone() <-chan struct{} {
 	h.entry.mu.Lock()
 	defer h.entry.mu.Unlock()
+	if h.entry.detachedTurnPendingLocked() {
+		return h.entry.detachedTurnDone
+	}
 	return h.entry.turnDone
 }
 
-func (h *connSessionHandle) LocalSnapshot(ctx context.Context) (acp.LocalSnapshot, error) {
+func (h *connSessionHandle) LocalSnapshot(ctx context.Context, history bool) (acp.LocalSnapshot, error) {
 	if err := h.requireAttached(); err != nil {
 		return acp.LocalSnapshot{}, err
 	}
 	sess := h.entry.session
 	snap := acp.LocalSnapshot{CWD: sess.CWD(), Running: h.Running()}
-	if ext, ok := sess.(slashCommandSession); ok {
-		state := ext.TranscriptStateSnapshot()
+	if history {
+		state := h.transcriptSnapshot()
 		snap.Entries, snap.Head, snap.Messages = state.Entries, state.Head, state.Messages
-	} else {
-		snap.Entries, snap.Head, snap.Messages = sess.Entries(), sess.Head(), sess.Messages()
+		return snap, nil
 	}
 	if status, ok := sess.(sdk.SessionStatusProvider); ok {
 		var err error

@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -126,6 +128,8 @@ func TestDaemonConversationSurvivesDetach(t *testing.T) {
 				}
 			}
 			return daemonTestText(text, emit)
+		case text == "follow after detach":
+			return daemonTestText("settled queued input", emit)
 		case text == "start":
 			return daemonTestTool("start", "bash", map[string]any{"background": true, "command": `printf started; until [ -f reload ]; do sleep 0.04; done; printf reloaded; exec sleep 30`})
 		case strings.HasPrefix(text, "poll "), strings.HasPrefix(text, "kill "):
@@ -155,6 +159,9 @@ func TestDaemonConversationSurvivesDetach(t *testing.T) {
 		t.Fatalf("running turn + process: %+v, %v", status, err)
 	}
 	proc := status.BackgroundProcesses[0].ID
+	if err := first.FollowUp("follow after detach"); err != nil {
+		t.Fatal(err)
+	}
 	first.Close()
 	if err := <-finished; !errors.Is(err, io.ErrClosedPipe) {
 		t.Fatalf("detached waiter: %v", err)
@@ -178,6 +185,11 @@ func TestDaemonConversationSurvivesDetach(t *testing.T) {
 		}
 	}
 	messages := second.Messages()
+	if !slices.ContainsFunc(messages, func(m agent.Message) bool {
+		return m.Role == "assistant" && daemonMessageText(m) == "settled queued input"
+	}) {
+		t.Fatal("detached follow-up did not settle")
+	}
 	if !slices.ContainsFunc(messages, func(m agent.Message) bool {
 		if m.Role != "tool" || m.ToolCallID != "poll" {
 			return false
@@ -221,6 +233,9 @@ func TestDaemonConversationControls(t *testing.T) {
 				return agent.Reply{}, ctx.Err()
 			}
 			return daemonTestTool("working", "bash", map[string]any{"command": "printf held"})
+		}
+		if text == "change" && req.Messages[len(req.Messages)-1].Role == "user" {
+			return daemonTestTool("edit-diff", "edit", map[string]any{"path": "wave.txt", "content": "new preview"})
 		}
 		if text == "steer" {
 			steeredImage.Store(slices.ContainsFunc(user.Content, func(b agent.Block) bool { return b.Type == "image" && b.Data == "aGVsbG8=" }))
@@ -308,6 +323,13 @@ func TestDaemonConversationControls(t *testing.T) {
 	if text, err := c.Run(ctx, "rewind", "list"); err != nil || text == "" {
 		t.Fatalf("rewind: %q, %v", text, err)
 	}
+	if err := c.PromptMessage(ctx, testDaemonUser("change")); err != nil {
+		t.Fatal(err)
+	}
+	if diff, err := c.Run(ctx, "diff", "wave.txt"); err != nil || !strings.Contains(diff, "+ 1 new preview") {
+		t.Fatalf("edit preview: %q, %v", diff, err)
+	}
+
 	if err := c.setConfig(ctx, "approval", "ask"); err != nil {
 		t.Fatal(err)
 	}
@@ -509,5 +531,99 @@ func TestUseDaemonRouting(t *testing.T) {
 	}
 	if envOverride.useDaemon(home, cwd) {
 		t.Fatal("DURA_BASE_URL override must fall back to standalone")
+	}
+}
+
+func TestInteractiveEntrySelectsDaemon(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	cfg := daemonTestConfig(t)
+	t.Chdir(cfg.DefaultCWD)
+	build, err := daemon.CurrentBuild(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.TestHooks.Build = &build
+	cfg.DefaultSandboxMode = "danger-full-access"
+	// An empty installation can reach the terminal and choose a model later.
+	for _, name := range []string{"DURA_OFFLINE", "DURA_MODEL", "DURA_MCP_URL", "DURA_MCP_CONFIG", "DURA_HOOKS_CONFIG", "DURA_TRACE_FILE", "OPENAI_API_KEY", "DEEPSEEK_API_KEY"} {
+		t.Setenv(name, "")
+	}
+	d, err := daemon.Start(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	in, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := in.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	invoked := false
+	err = run(ctx, []string{"--mode", "tui"}, in, in, io.Discard, func(ctx context.Context, session sdk.Conversation, _ io.Reader, _ io.Writer, _ []agent.Message, _ tui.Options, commands ...sdk.Commands) error {
+		invoked = true
+		c, ok := session.(*daemonConversation)
+		if !ok || commands[0] != c {
+			return fmt.Errorf("unexpected conversation %T", session)
+		}
+		status, err := c.SessionStatus(ctx)
+		if err != nil || status.Engine != "durable" || c.Path() == "" {
+			return fmt.Errorf("default TUI session: %+v, %w", status, err)
+		}
+		return nil
+	})
+	if err != nil || !invoked {
+		t.Fatalf("default TUI: invoked=%v, %v", invoked, err)
+	}
+}
+
+func TestDaemonConversationModelAndModeControls(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	cfg := daemonTestConfig(t)
+	cfg.DefaultSandboxMode = "danger-full-access"
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(gateway.Close)
+	raw := fmt.Sprintf(`{"providers":{"fixture":{"api":"openai-completions","apiKey":"fixture","baseUrl":%q,"models":[{"id":"one"},{"id":"two","thinkingLevels":["off","low","high"]}]}}}`, gateway.URL+"/v1")
+	if err := os.WriteFile(filepath.Join(cfg.HomeDir, "models.json"), []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	d, err := daemon.Start(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	c := dialTestConversation(t, ctx, d, cfg.DefaultCWD, nil)
+	if _, err := c.newSession(ctx, acp.NewSessionParams{CWD: cfg.DefaultCWD}); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.AvailableModels()) != 2 {
+		t.Fatalf("models: %+v", c.AvailableModels())
+	}
+	if model, err := c.SetRPCModel("fixture", "two"); err != nil || model.ID != "two" {
+		t.Fatalf("model: %+v, %v", model, err)
+	}
+	if err := c.SetEffort("high"); err != nil || c.CurrentModel().Thinking != "high" {
+		t.Fatalf("thinking: %v / %+v", err, c.CurrentModel())
+	}
+	if _, err := c.Run(ctx, "mode", "approval=ask"); err != nil || c.configOption("approval").CurrentValue != "ask" {
+		t.Fatalf("mode command: %v, %s", err, c.configOption("approval").CurrentValue)
+	}
+	if err := c.setConfig(ctx, "mode", "read-only"); err != nil || c.configOption("mode").CurrentValue != "read-only" {
+		t.Fatalf("sandbox switch: %v, %s", err, c.configOption("mode").CurrentValue)
 	}
 }

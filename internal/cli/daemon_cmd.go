@@ -178,7 +178,7 @@ func daemonStatusCommand(ctx context.Context, args []string, out, stderr io.Writ
 		enc.SetIndent("", "  ")
 		return enc.Encode(status)
 	}
-	_, _ = fmt.Fprintf(out, "durad pid=%d started=%s\n", status.PID, status.StartedAt)
+	_, _ = fmt.Fprintf(out, "durad pid=%d started=%s version=%s build=%s active=%d\n", status.PID, status.StartedAt, status.Version, status.BuildHash, status.ActiveCount)
 	_, _ = fmt.Fprintf(out, "  data_dir:     %s\n", status.DataDir)
 	_, _ = fmt.Fprintf(out, "  durad.sock:   %s\n", status.DaemonSocket)
 	_, _ = fmt.Fprintf(out, "  acp.sock:     %s\n", status.ACPSocket)

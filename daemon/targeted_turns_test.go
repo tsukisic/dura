@@ -258,7 +258,7 @@ func newTurnReconcileFixture(t *testing.T) (*Daemon, QueueEvent, SupervisedRun) 
 	if err != nil || !ok {
 		t.Fatalf("claimed=%t, %v", ok, err)
 	}
-	d := &Daemon{store: store, activeWorkers: make(map[string]bool), activeQueueEvs: make(map[string]bool)}
+	d := &Daemon{store: store, activeWorkers: make(map[string]bool), activeQueueEvs: make(map[string]string)}
 	run := SupervisedRun{
 		SessionID: ev.SessionID, SessionDB: ev.SessionDB, CWD: ev.CWD, Source: "queue",
 		State: RunStateActive, BaseTurnKey: ev.ID, ActiveAttemptKey: ev.ID,
@@ -509,7 +509,7 @@ func TestSupervisorRestartRecoversDetachedBackgroundAfterRootSettled(t *testing.
 				store:          d1.store,
 				factory:        f2,
 				activeWorkers:  make(map[string]bool),
-				activeQueueEvs: make(map[string]bool),
+				activeQueueEvs: make(map[string]string),
 			}
 			d2.registry = newSessionRegistry(d2, f2)
 			d2.loopCtx, d2.loopCancel = context.WithCancel(ctx)

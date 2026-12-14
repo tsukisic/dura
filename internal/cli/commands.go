@@ -49,7 +49,7 @@ func (c *commandSet) StatusBadge() string {
 }
 
 func (c *commandSet) builtinCommandNames() []string {
-	return []string{"session", "export", "trust", "new", "clone", "effort", "name", "mode", "trace", "agents", "rewind"}
+	return []string{"session", "export", "trust", "new", "clone", "effort", "name", "mode", "trace", "agents", "rewind", "diff"}
 }
 
 // CanRunWithoutArgs reports which commands offer a default action from the menu.
@@ -104,6 +104,8 @@ func (c *commandSet) Run(ctx context.Context, name, args string) (string, error)
 		return c.host.agentsCommand(ctx, args)
 	case "rewind":
 		return c.rewindCommand(ctx, args)
+	case "diff":
+		return transcriptDiff(c.session.Entries(), c.session.Head(), args)
 	case "new", "clone":
 		var requestedMode string
 		var hasRequestedMode bool
