@@ -108,7 +108,7 @@ func TestSendSubagentMultiTurnMemoryAndWaitAny(t *testing.T) {
 				}
 				for _, sub := range []durable.TurnSubmission{
 					{TurnKey: subagentTurnKey("alpha", 3), Kind: durable.SubmissionKindInput, GenerationID: view.GenerationID},
-					{TurnKey: "write", Kind: durable.SubmissionKindWrite, Status: durable.SubmissionCompleted},
+					{TurnKey: "edit", Kind: durable.SubmissionKindWrite, Status: durable.SubmissionCompleted},
 				} {
 					sub.ConversationID = "alpha"
 					if _, err := tx.PutSubmission(sub); err != nil {
@@ -277,7 +277,7 @@ func TestMaxDepth1HardBlockAndReadOnlyParentDeniesHostChild(t *testing.T) {
 		switch rootStep.Add(1) {
 		case 1:
 			// Readonly parent attempting to spawn a host child must be rejected.
-			return toolCallReply(makeToolBlock("c1", "spawn_subagent", `{"id":"bad-host","prompt":"write","mode":"host","wait":true}`)), nil
+			return toolCallReply(makeToolBlock("c1", "spawn_subagent", `{"id":"bad-host","prompt":"edit","mode":"host","wait":true}`)), nil
 		case 2:
 			for _, m := range req.Messages {
 				if m.Role == "tool" && m.ToolCallID == "c1" && len(m.Content) > 0 {
@@ -514,12 +514,12 @@ func TestUnifiedWriteDirectoryLeasesAliasesAndFileJournalRecovery(t *testing.T) 
 				}
 			}
 			if childStepA.Add(1) == 1 {
-				return toolCallReply(makeToolBlock("wa1", "write", `{"path":"a.txt","content":"from-A"}`)), nil
+				return toolCallReply(makeToolBlock("wa1", "edit", `{"path":"a.txt","content":"from-A"}`)), nil
 			}
 			return stopTextReply("A-wrote"), nil
 		case "writerB":
 			if childStepB.Add(1) == 1 {
-				return toolCallReply(makeToolBlock("wb1", "write", `{"path":"b.txt","content":"from-B"}`)), nil
+				return toolCallReply(makeToolBlock("wb1", "edit", `{"path":"b.txt","content":"from-B"}`)), nil
 			}
 			return stopTextReply("B-wrote"), nil
 		case "holder":
@@ -558,7 +558,7 @@ func TestUnifiedWriteDirectoryLeasesAliasesAndFileJournalRecovery(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	rawParentTools, err := codingtools.New(workDir, []string{"read", "write", "edit", "bash"})
+	rawParentTools, err := codingtools.New(workDir, []string{"read", "edit", "bash"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -591,7 +591,7 @@ func TestUnifiedWriteDirectoryLeasesAliasesAndFileJournalRecovery(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	// Case (2): Active host child holds lease on dirA -> parent write/edit/bash/FileJournal Recover MUST conflict.
+	// Case (2): Active host child holds lease on dirA -> parent edit/bash/FileJournal Recover MUST conflict.
 	if _, err := spawnTool.ExecuteDurable(ctx, durabletool.ToolInvocation{
 		TaskID:    102,
 		Arguments: json.RawMessage(`{"id":"holder","prompt":"hold","mode":"host","work_dir":"dirA","wait":false}`),
@@ -601,10 +601,10 @@ func TestUnifiedWriteDirectoryLeasesAliasesAndFileJournalRecovery(t *testing.T) 
 	<-childEntered
 
 	// Parent write inside dirA (and via symlink linkA) rejected.
-	if _, err := toolByName["write"].Execute(ctx, json.RawMessage(`{"path":"dirA/p.txt","content":"nope"}`), nil); !errors.Is(err, ErrWriteLeaseConflict) {
+	if _, err := toolByName["edit"].Execute(ctx, json.RawMessage(`{"path":"dirA/p.txt","content":"nope"}`), nil); !errors.Is(err, ErrWriteLeaseConflict) {
 		t.Fatalf("expected parent write to dirA conflict, got %v", err)
 	}
-	if _, err := toolByName["write"].Execute(ctx, json.RawMessage(`{"path":"linkA/p.txt","content":"nope"}`), nil); !errors.Is(err, ErrWriteLeaseConflict) {
+	if _, err := toolByName["edit"].Execute(ctx, json.RawMessage(`{"path":"linkA/p.txt","content":"nope"}`), nil); !errors.Is(err, ErrWriteLeaseConflict) {
 		t.Fatalf("expected parent write via symlink linkA conflict, got %v", err)
 	}
 	// Parent bash occupies whole workDir -> conflicts with active host child in dirA.
@@ -612,7 +612,7 @@ func TestUnifiedWriteDirectoryLeasesAliasesAndFileJournalRecovery(t *testing.T) 
 		t.Fatalf("expected parent bash conflict with active host child, got %v", err)
 	}
 	// Parent FileJournal Recover on dirA also goes through WriteLeases and conflicts!
-	if ct, ok := toolByName["write"].(containedTool); ok && ct.ToolRecovery() != nil {
+	if ct, ok := toolByName["edit"].(containedTool); ok && ct.ToolRecovery() != nil {
 		err := ct.ToolRecovery().Recover(ctx, durable.ToolIntent{
 			Arguments:   json.RawMessage(`{"path":"dirA/p.txt","content":"x"}`),
 			SnapshotRef: "dummy",
@@ -625,7 +625,7 @@ func TestUnifiedWriteDirectoryLeasesAliasesAndFileJournalRecovery(t *testing.T) 
 	}
 
 	// Disjoint dirB write by parent succeeds while holder holds dirA!
-	if _, err := toolByName["write"].Execute(ctx, json.RawMessage(`{"path":"dirB/parent.txt","content":"parent-ok"}`), nil); err != nil {
+	if _, err := toolByName["edit"].Execute(ctx, json.RawMessage(`{"path":"dirB/parent.txt","content":"parent-ok"}`), nil); err != nil {
 		t.Fatalf("disjoint parent write to dirB should succeed, got %v", err)
 	}
 
@@ -690,7 +690,7 @@ func TestUnifiedWriteDirectoryLeasesAliasesAndFileJournalRecovery(t *testing.T) 
 	if err := os.WriteFile(targetFile, []byte("original-content"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	recHooks := toolByName["write"].(containedTool).ToolRecovery()
+	recHooks := toolByName["edit"].(containedTool).ToolRecovery()
 	snapRef, err := recHooks.Prepare(ctx, "k1", json.RawMessage(`{"path":"dirB/recover.txt","content":"corrupted"}`))
 	if err != nil {
 		t.Fatalf("FileJournal Prepare: %v", err)

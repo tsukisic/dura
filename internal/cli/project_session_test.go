@@ -30,7 +30,7 @@ func TestCrossProjectResume(t *testing.T) {
 			t.Setenv("HOME", t.TempDir())
 			home := t.TempDir()
 			a := projectTestDir(t, "A", "read")
-			b := projectTestDir(t, "B", "ls")
+			b := projectTestDir(t, "B", "bash")
 			if err := resources.SetTrust(a, home, false); err != nil {
 				t.Fatal(err)
 			}
@@ -47,8 +47,8 @@ func TestCrossProjectResume(t *testing.T) {
 				}
 				requests <- request
 				w.Header().Set("Content-Type", "text/event-stream")
-				if len(request.Tools) == 1 && request.Tools[0].Function.Name == "ls" && len(request.Messages) > 0 && request.Messages[len(request.Messages)-1].Role == "user" {
-					fmt.Fprint(w, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"list","function":{"name":"ls","arguments":"{\"path\":\".\"}"}}]},"finish_reason":"tool_calls"}]}`+"\n\ndata: [DONE]\n\n")
+				if len(request.Tools) == 1 && request.Tools[0].Function.Name == "bash" && len(request.Messages) > 0 && request.Messages[len(request.Messages)-1].Role == "user" {
+					fmt.Fprint(w, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"list","function":{"name":"bash","arguments":"{\"command\":\"ls only-*.txt\"}"}}]},"finish_reason":"tool_calls"}]}`+"\n\ndata: [DONE]\n\n")
 					return
 				}
 				fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"answer"},"finish_reason":"stop"}]}`+"\n\ndata: [DONE]\n\n")
@@ -120,7 +120,7 @@ func TestCrossProjectResume(t *testing.T) {
 			if w.Path() != aPath || c.WorkingDirectory() != a || c.dir != aDir {
 				t.Fatalf("failed switch changed path=%s cwd=%s storage=%s", w.Path(), c.WorkingDirectory(), c.dir)
 			}
-			writeResourceJSON(t, bSettings, map[string]any{"defaultTools": []string{"ls"}})
+			writeResourceJSON(t, bSettings, map[string]any{"defaultTools": []string{"bash"}})
 			if err := c.OpenSession(ctx, bPath); err != nil {
 				t.Fatal(err)
 			}
@@ -133,7 +133,7 @@ func TestCrossProjectResume(t *testing.T) {
 			if err := w.Prompt(ctx, "list workspace"); err != nil {
 				t.Fatal(err)
 			}
-			if req := receiveProjectRequest(t, requests); len(req.Tools) != 1 || req.Tools[0].Function.Name != "ls" {
+			if req := receiveProjectRequest(t, requests); len(req.Tools) != 1 || req.Tools[0].Function.Name != "bash" {
 				t.Fatalf("destination tool selection = %+v", req.Tools)
 			}
 			req := receiveProjectRequest(t, requests)
@@ -157,7 +157,7 @@ func TestCrossProjectResume(t *testing.T) {
 			if err := w.Prompt(ctx, "list tools"); err != nil {
 				t.Fatal(err)
 			}
-			if req := receiveProjectRequest(t, requests); len(req.Tools) != 7 {
+			if req := receiveProjectRequest(t, requests); len(req.Tools) != 3 {
 				t.Fatalf("untrusted project loaded its defaultTools: %+v", req.Tools)
 			}
 			path, err := c.NewSession(ctx, "")

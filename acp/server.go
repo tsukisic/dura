@@ -2006,7 +2006,7 @@ func (ts *turnStreamer) onEvent(ev agent.Event) {
 				// Keep the diff anchored even when the preview has no line number.
 				previewPath = absPath
 			}
-			mutating := preview.Name == "edit" || preview.Name == "write"
+			mutating := preview.Name == "edit"
 			if status == "completed" && mutating && previewPath != "" && preview.NewText != nil {
 				content = append(content, ToolCallContent{
 					Type:    "diff",
@@ -2308,11 +2308,11 @@ func classifyToolKind(name string) string {
 	switch lower {
 	case "read", "read_file":
 		return "read"
-	case "write", "edit", "write_file", "edit_file":
+	case "edit", "write_file", "edit_file":
 		return "edit"
 	case "bash", "shell", "exec", "run_command":
 		return "execute"
-	case "grep", "glob", "find", "ls", "search":
+	case "glob", "search":
 		return "search"
 	default:
 		if strings.Contains(lower, "read") {

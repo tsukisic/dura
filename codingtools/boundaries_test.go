@@ -111,7 +111,7 @@ func TestEditReportsPermissionBeforeMatching(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = executeTool(t, tools[0], map[string]any{"path": "locked", "oldText": "absent", "newText": "replacement"})
+	_, err = executeTool(t, tools[0], map[string]any{"path": "locked", "edits": []map[string]string{{"oldText": "absent", "newText": "replacement"}}})
 	if !errors.Is(err, fs.ErrPermission) {
 		t.Fatalf("edit error = %v, want permission error", err)
 	}
@@ -163,44 +163,4 @@ func TestReadLargeFileAndContinue(t *testing.T) {
 			t.Errorf("read result has %d bytes, want %q, error %v", len(got), test.want, err)
 		}
 	}
-}
-
-func TestSearchWithRealExecutables(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.Mkdir(filepath.Join(dir, "src"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	writeFixture(t, filepath.Join(dir, ".gitignore"), "skipped.txt\n")
-	writeFixture(t, filepath.Join(dir, "skipped.txt"), "needle")
-	writeFixture(t, filepath.Join(dir, "src", ".hidden.txt"), "before\nneedle\nafter\n")
-	tools, err := New(dir, []string{"grep", "find"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Run("ripgrep", func(t *testing.T) {
-		if _, err := exec.LookPath("rg"); err != nil {
-			t.Skip("requires rg")
-		}
-		got, err := executeTool(t, tools[0], map[string]any{"pattern": "needle", "glob": "./src/*.txt", "context": 1, "limit": 1})
-		want := "src/.hidden.txt-1- before\nsrc/.hidden.txt:2: needle\nsrc/.hidden.txt-3- after"
-		if err != nil || got != want {
-			t.Fatalf("grep output %q, error %v", got, err)
-		}
-	})
-	t.Run("fd", func(t *testing.T) {
-		available := false
-		for _, candidate := range []string{"fd", "fdfind"} {
-			if exec.Command(candidate, "--version").Run() == nil {
-				available = true
-				break
-			}
-		}
-		if !available {
-			t.Skip("requires working fd or fdfind")
-		}
-		got, err := executeTool(t, tools[1], map[string]any{"pattern": "*.txt", "limit": 1})
-		if err != nil || got != "src/.hidden.txt" {
-			t.Fatalf("find output %q, error %v", got, err)
-		}
-	})
 }

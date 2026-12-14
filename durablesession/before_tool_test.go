@@ -38,7 +38,7 @@ func TestContainedToolReleasesLockAfterIntentCommitFails(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tools, err := codingtools.New(workDir, []string{"write"})
+	tools, err := codingtools.New(workDir, []string{"edit"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,14 +76,14 @@ func TestContainedToolReleasesLockAfterIntentCommitFails(t *testing.T) {
 		return target, nil
 	}}
 	provider := &scriptedProvider{handler: func(agent.Request) (agent.Reply, []agent.Block) {
-		return toolReply("call", "write", `{"path":"out","content":"changed"}`)
+		return toolReply("call", "edit", `{"path":"out","content":"changed"}`)
 	}}
 	path := filepath.Join(t.TempDir(), "failed-intent.sqlite")
 	session, err := durablesession.Open(ctx, path, sdk.Config{Provider: provider, Model: "test", Tools: []agent.Tool{tool}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := session.Prompt(promptCtx, "write"); !errors.Is(err, context.Canceled) {
+	if err := session.Prompt(promptCtx, "edit"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("prompt = %v", err)
 	}
 	if err := session.Close(); err != nil {
@@ -124,7 +124,7 @@ func TestBeforeToolGateReopenPreservesMemoAndDeadline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tools, err := codingtools.New(workDir, []string{"write"})
+	tools, err := codingtools.New(workDir, []string{"edit"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +132,7 @@ func TestBeforeToolGateReopenPreservesMemoAndDeadline(t *testing.T) {
 	provider := &scriptedProvider{handler: func(agent.Request) (agent.Reply, []agent.Block) {
 		calls++
 		if calls == 1 {
-			return toolReply("write-call", "write", `{"path":"out.txt","content":"approved"}`)
+			return toolReply("write-call", "edit", `{"path":"out.txt","content":"approved"}`)
 		}
 		return textReply("done")
 	}}
@@ -184,7 +184,7 @@ func TestBeforeToolGateReopenPreservesMemoAndDeadline(t *testing.T) {
 		return raw
 	}
 	session := open()
-	if err := session.Prompt(ctx, "write"); !errors.Is(err, sdk.ErrSessionParked) {
+	if err := session.Prompt(ctx, "edit"); !errors.Is(err, sdk.ErrSessionParked) {
 		t.Fatalf("prompt = %v", err)
 	}
 	if err := session.Close(); err != nil {

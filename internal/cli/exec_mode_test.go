@@ -88,7 +88,7 @@ func TestModeHotSwitchHostContainedJournalReadOnlyAndTrace(t *testing.T) {
 		sandboxMode: "danger-full-access",
 		traceFile:   tracePath,
 		subagents:   true,
-		tools:       "read,write,edit,bash",
+		tools:       "read,edit,bash",
 	}
 	host := &toolHost{cwd: cwd, home: home, options: opts, stderr: io.Discard, target: s, commands: commands}
 	defer host.close()
@@ -108,7 +108,7 @@ func TestModeHotSwitchHostContainedJournalReadOnlyAndTrace(t *testing.T) {
 	}
 
 	// Default host mode exposes 3-tier durable replay policies out of the box:
-	// read -> ReplaySafe, write/edit -> ReplayContained (file-journal), bash -> ReplayUnsafe.
+	// read -> ReplaySafe, edit -> ReplayContained (file-journal), bash -> ReplayUnsafe.
 	hostTools, err := host.buildModeTools(ctx, res, routes)
 	if err != nil {
 		t.Fatal(err)
@@ -120,7 +120,7 @@ func TestModeHotSwitchHostContainedJournalReadOnlyAndTrace(t *testing.T) {
 	if rp, ok := byName["read"].(agent.ReplaySafeTool); !ok || !rp.ReplaySafe() {
 		t.Fatal("host read must be ReplaySafe")
 	}
-	for _, name := range []string{"write", "edit"} {
+	for _, name := range []string{"edit"} {
 		rp, ok := byName[name].(durable.ToolReplayPolicy)
 		if !ok || rp.ReplayPolicy() != durable.ReplayContained {
 			t.Fatalf("host %s must declare ReplayContained", name)
@@ -137,7 +137,7 @@ func TestModeHotSwitchHostContainedJournalReadOnlyAndTrace(t *testing.T) {
 		t.Fatalf("host edit did not update file: %q", string(realBytes))
 	}
 
-	// Hot-switch danger-full-access -> read-only: write/edit/bash and write MCP tool must disappear.
+	// Hot-switch danger-full-access -> read-only: edit and writable MCP tool must disappear.
 	out, err := commands.Run(ctx, "mode", "read-only")
 	if err != nil || !strings.Contains(out, "mode=read-only") || commands.StatusBadge() != "[read-only]" {
 		t.Fatalf("/mode read-only: out=%q badge=%q err=%v", out, commands.StatusBadge(), err)
@@ -150,7 +150,7 @@ func TestModeHotSwitchHostContainedJournalReadOnlyAndTrace(t *testing.T) {
 	for _, tl := range roTools {
 		roSet[tl.Spec().Name] = true
 	}
-	if roSet["bash"] || roSet["write"] || roSet["edit"] || roSet["save_knowledge"] {
+	if roSet["edit"] || roSet["save_knowledge"] {
 		t.Fatalf("read-only mode leaked write tools: %+v", roSet)
 	}
 	if !roSet["read"] || !roSet["search_knowledge"] || !roSet["spawn_subagent"] || !roSet["wait_subagents"] || !roSet["inspect_subagent"] || !roSet["cancel_subagent"] || !roSet["send_subagent"] {

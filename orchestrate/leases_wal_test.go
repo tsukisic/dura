@@ -84,7 +84,7 @@ func TestSubagentsDocumentHistorySnapshotAndNoWriteWithoutSubagents(t *testing.T
 		Journal:    parentJournal,
 	})
 
-	rawTools, err := codingtools.New(canonWork, []string{"read", "write", "edit", "bash"})
+	rawTools, err := codingtools.New(canonWork, []string{"read", "edit", "bash"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +105,7 @@ func TestSubagentsDocumentHistorySnapshotAndNoWriteWithoutSubagents(t *testing.T
 	}
 	defer s.Close()
 
-	writeTool := byName["write"]
+	writeTool := byName["edit"]
 	editTool := byName["edit"]
 	bashTool := byName["bash"]
 	writeRec := writeTool.(containedTool).ToolRecovery()
@@ -294,7 +294,7 @@ func TestW3B3b_WriteLeaseConflictAndParentIntentBlocksSubagent(t *testing.T) {
 	// records tools(status='intent', canonical_path) in SQLite.
 	intentEntered := make(chan struct{}, 1)
 	releaseIntent := make(chan struct{})
-	rawWrite, err := codingtools.New(canonWork, []string{"write"})
+	rawWrite, err := codingtools.New(canonWork, []string{"edit"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -312,7 +312,7 @@ func TestW3B3b_WriteLeaseConflictAndParentIntentBlocksSubagent(t *testing.T) {
 				Content: []agent.Block{{
 					Type:      "tool_call",
 					ID:        "tc-root-write",
-					Name:      "write",
+					Name:      "edit",
 					Arguments: json.RawMessage(`{"path":"dirA/file.txt","content":"from-root"}`),
 				}},
 			}, nil
@@ -430,7 +430,7 @@ func TestW3B3b_SharedRootJournalFreezeBlocksParentAndSubagent(t *testing.T) {
 		MaxDepth:   1,
 		Journal:    rootJournal,
 	})
-	rawParent, err := codingtools.New(canonWork, []string{"read", "write", "edit"})
+	rawParent, err := codingtools.New(canonWork, []string{"read", "edit"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -464,12 +464,12 @@ func TestW3B3b_SharedRootJournalFreezeBlocksParentAndSubagent(t *testing.T) {
 
 	var parentWrite, childWrite agent.Tool
 	for _, tl := range parentTools {
-		if tl.Spec().Name == "write" {
+		if tl.Spec().Name == "edit" {
 			parentWrite = tl
 		}
 	}
 	for _, tl := range childTools {
-		if tl.Spec().Name == "write" {
+		if tl.Spec().Name == "edit" {
 			childWrite = tl
 		}
 	}
@@ -574,7 +574,7 @@ type prepareWindowRaceTool struct {
 }
 
 func (t *prepareWindowRaceTool) Spec() agent.ToolSpec {
-	return agent.ToolSpec{Name: "write", Description: "race test write"}
+	return agent.ToolSpec{Name: "edit", Description: "race test write"}
 }
 
 func (t *prepareWindowRaceTool) ReplayPolicy() durable.ReplayPolicy {
@@ -632,7 +632,7 @@ func TestParentToolIntentCommitRechecksWriteLeaseOverlap(t *testing.T) {
 	prov := providerFunc(func(_ context.Context, req agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
 		calls++
 		if calls == 1 {
-			return toolCallReply(makeToolBlock("w1", "write", `{"path":"target.txt","content":"hello"}`)), nil
+			return toolCallReply(makeToolBlock("w1", "edit", `{"path":"target.txt","content":"hello"}`)), nil
 		}
 		return stopTextReply("done"), nil
 	})

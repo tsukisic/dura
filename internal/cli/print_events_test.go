@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,6 +22,9 @@ import (
 
 func TestCLIJSONEventsV4(t *testing.T) {
 	home := connectTestHome(t)
+	if err := os.WriteFile("fixture.txt", []byte("fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/chat/completions" {
@@ -31,9 +35,9 @@ func TestCLIJSONEventsV4(t *testing.T) {
 		case 1:
 			w.WriteHeader(http.StatusTooManyRequests)
 		case 2:
-			fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"checking","tool_calls":[{"index":0,"id":"call","function":{"name":"ls","arguments":"{\"path\":\".\"}"}}]},"finish_reason":"tool_calls"}]}`+"\n\ndata: [DONE]\n\n")
+			fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"checking","tool_calls":[{"index":0,"id":"call","function":{"name":"read","arguments":"{\"path\":\"fixture.txt\"}"}}]},"finish_reason":"tool_calls"}]}`+"\n\ndata: [DONE]\n\n")
 		case 3:
-			fmt.Fprint(w, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"truncated","function":{"name":"ls","arguments":"{\"path\":"}}]},"finish_reason":"length"}],"usage":{"completion_tokens":5}}`+"\n\ndata: [DONE]\n\n")
+			fmt.Fprint(w, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"truncated","function":{"name":"read","arguments":"{\"path\":"}}]},"finish_reason":"length"}],"usage":{"completion_tokens":5}}`+"\n\ndata: [DONE]\n\n")
 		case 4:
 			fmt.Fprint(w, `data: {"choices":[{"delta":{"content":"finished"},"finish_reason":"stop"}]}`+"\n\ndata: [DONE]\n\n")
 		default:
@@ -48,7 +52,7 @@ func TestCLIJSONEventsV4(t *testing.T) {
 			"models": []map[string]any{{"id": "model", "maxTokens": 128}},
 		},
 	}})
-	out, stderr, err := runConnectTestCLI(t, t.Context(), "--offline", "--mode", "json", "--no-session", "--tools", "ls", "--model", "fixture/model", "hello")
+	out, stderr, err := runConnectTestCLI(t, t.Context(), "--offline", "--mode", "json", "--no-session", "--tools", "read", "--model", "fixture/model", "hello")
 	if err != nil || calls.Load() != 4 {
 		t.Fatalf("run = %v, calls=%d, stderr=%q, events=%s", err, calls.Load(), stderr, out)
 	}
@@ -79,7 +83,7 @@ func TestCLIJSONEventsV4(t *testing.T) {
 		case agent.EventMessageDelta:
 			if block := event.Block; block != nil {
 				text = text || block.Type == "text" && block.Text == "checking"
-				tool = tool || block.ID == "call" && string(block.Arguments) == `{"path":"."}`
+				tool = tool || block.ID == "call" && string(block.Arguments) == `{"path":"fixture.txt"}`
 			}
 		case agent.EventToolExecutionEnd:
 			toolEnd = toolEnd || event.ToolCallID == "call" && event.Error == ""

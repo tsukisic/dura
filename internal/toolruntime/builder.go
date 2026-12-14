@@ -54,14 +54,16 @@ type BuildRequest struct {
 // outside session commit locks. Call TakeResources upon successful commit to
 // transfer ownership; Cleanup releases uncommitted resources safely.
 type Candidate struct {
-	Policy            policy.EffectivePolicy
-	AllowedBuiltins   []string
-	Tools             []agent.Tool
-	SandboxBackend    *codingtools.RestrictedHostBackend
-	SandboxPolicyJSON string
-	Journal           *filejournal.Journal
-	JournalTempDir    string
-	JournalOwned      bool
+	CWD                        string
+	Policy                     policy.EffectivePolicy
+	AllowedBuiltins            []string
+	Tools                      []agent.Tool
+	SandboxBackend             *codingtools.RestrictedHostBackend
+	SandboxPolicyJSON          string
+	ReadOnlySandboxUnavailable bool
+	Journal                    *filejournal.Journal
+	JournalTempDir             string
+	JournalOwned               bool
 
 	cleanupOnce sync.Once
 	cleanupErr  error
@@ -194,7 +196,7 @@ func Build(ctx context.Context, req BuildRequest) (_ *Candidate, err error) {
 	}
 
 	eff := req.Policy
-	cand := &Candidate{Policy: eff}
+	cand := &Candidate{CWD: cwd, Policy: eff}
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, cand.Close())
@@ -216,12 +218,38 @@ func Build(ctx context.Context, req BuildRequest) (_ *Candidate, err error) {
 		if err != nil {
 			return nil, err
 		}
-		cand.AllowedBuiltins = names
 		roPolicy := codingtools.ReadOnlySandboxPolicy(cwd, eff.ReadableRoots)
 		roPolicy.ProtectedPaths = append(roPolicy.ProtectedPaths, req.ProtectedPaths...)
 		roPolicy.OptionalDenyRead = append(roPolicy.OptionalDenyRead, req.OptionalDenyRead...)
-		rb, err := codingtools.NewRestrictedHostBackendWithSandbox(cwd, true, nil, roPolicy)
+		var runner codingtools.CommandRunner
+		if slices.Contains(names, "bash") {
+			norm, err := codingtools.NormalizeSandboxPolicy(roPolicy)
+			if err != nil {
+				return nil, err
+			}
+			runner, err = newSandboxRunner(req, eff, norm)
+			if err != nil {
+				if runner != nil {
+					if closeErr := runner.Close(); closeErr != nil {
+						return nil, errors.Join(err, closeErr)
+					}
+					runner = nil
+				}
+				if !errors.Is(err, codingtools.ErrSandboxUnsupported) {
+					return nil, err
+				}
+				cand.ReadOnlySandboxUnavailable = true
+				names = slices.DeleteFunc(names, func(name string) bool { return name == "bash" })
+			} else if runner == nil {
+				return nil, fmt.Errorf("%w: read-only sandbox factory returned no runner", codingtools.ErrSandboxUnavailable)
+			}
+		}
+		cand.AllowedBuiltins = names
+		rb, err := codingtools.NewRestrictedHostBackendWithSandbox(cwd, true, runner, roPolicy)
 		if err != nil {
+			if runner != nil {
+				err = errors.Join(err, runner.Close())
+			}
 			return nil, err
 		}
 		cand.SandboxBackend = rb
@@ -243,9 +271,6 @@ func Build(ctx context.Context, req BuildRequest) (_ *Candidate, err error) {
 		if err != nil {
 			return nil, err
 		}
-		// Unify danger-full-access default built-in tools to all 7 execute tools
-		// (read/bash/edit/write/grep/find/ls) across CLI and daemon so explorer
-		// subagent intersection retains grep/find/ls.
 		names, err := policy.FilterBuiltinToolNames(allExec, allExec, eff.ToolFilter)
 		if err != nil {
 			return nil, err
@@ -283,12 +308,7 @@ func Build(ctx context.Context, req BuildRequest) (_ *Candidate, err error) {
 		if err != nil {
 			return nil, err
 		}
-		var runner codingtools.CommandRunner
-		if req.SandboxRunner != nil {
-			runner, err = req.SandboxRunner(eff, norm)
-		} else {
-			runner, err = codingtools.NewOSSandboxRunner(norm)
-		}
+		runner, err := newSandboxRunner(req, eff, norm)
 		if err != nil {
 			if runner != nil {
 				err = errors.Join(err, runner.Close())
@@ -358,6 +378,13 @@ func Build(ctx context.Context, req BuildRequest) (_ *Candidate, err error) {
 	}
 	cand.Tools = tools
 	return cand, nil
+}
+
+func newSandboxRunner(req BuildRequest, eff policy.EffectivePolicy, norm codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
+	if req.SandboxRunner != nil {
+		return req.SandboxRunner(eff, norm)
+	}
+	return codingtools.NewOSSandboxRunner(norm)
 }
 
 func buildWorkspaceWriteSandboxPolicy(

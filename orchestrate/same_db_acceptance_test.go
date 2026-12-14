@@ -216,7 +216,7 @@ func TestPR3a_SubagentBeforeToolParkReleasesPoolSlot(t *testing.T) {
 
 	hooks := durablesession.HookFuncs{
 		OnPreToolUse: func(_ context.Context, ev durablesession.PreToolUseEvent) (durablesession.PreToolUseResult, error) {
-			if ev.ToolName != "write" {
+			if ev.ToolName != "edit" {
 				return durablesession.PreToolUseResult{Decision: durablesession.PreToolAllow}, nil
 			}
 			// Signal park for sig.txt; timed park for timed.txt.
@@ -253,12 +253,12 @@ func TestPR3a_SubagentBeforeToolParkReleasesPoolSlot(t *testing.T) {
 		switch agent.IdentityFromContext(ctx).AgentID {
 		case "sig-child":
 			if stepSig.Add(1) == 1 {
-				return toolCallReply(makeToolBlock("w-sig", "write", `{"path":"sig.txt","content":"approved-content"}`)), nil
+				return toolCallReply(makeToolBlock("w-sig", "edit", `{"path":"sig.txt","content":"approved-content"}`)), nil
 			}
 			return stopTextReply("sig-child-done"), nil
 		case "timed-child":
 			if stepT.Add(1) == 1 {
-				return toolCallReply(makeToolBlock("w-timed", "write", `{"path":"timed.txt","content":"timed-content"}`)), nil
+				return toolCallReply(makeToolBlock("w-timed", "edit", `{"path":"timed.txt","content":"timed-content"}`)), nil
 			}
 			return stopTextReply("timed-child-done"), nil
 		case "other-child":

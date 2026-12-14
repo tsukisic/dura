@@ -396,7 +396,7 @@ func TestHooksPreToolUseDenyOverwriteFailPoliciesAndFingerprint(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		rawTools, err := codingtools.NewWithBackend(backend, []string{"write"})
+		rawTools, err := codingtools.NewWithBackend(backend, []string{"edit"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -427,7 +427,7 @@ func TestHooksPreToolUseDenyOverwriteFailPoliciesAndFingerprint(t *testing.T) {
 		hooks := durablesession.HookFuncs{
 			OnPreToolUse: func(_ context.Context, ev durablesession.PreToolUseEvent) (durablesession.PreToolUseResult, error) {
 				switch ev.ToolName {
-				case "write":
+				case "edit":
 					rewritten, _ := json.Marshal(map[string]any{
 						"path":    "rewritten.txt",
 						"content": "rewritten-body",
@@ -453,7 +453,7 @@ func TestHooksPreToolUseDenyOverwriteFailPoliciesAndFingerprint(t *testing.T) {
 				return agent.Reply{
 					StopReason: "tool_use",
 					Content: []agent.Block{
-						{Type: "tool_call", ID: "c-write", Name: "write", Arguments: json.RawMessage(`{"path":"original.txt","content":"bad"}`)},
+						{Type: "tool_call", ID: "c-write", Name: "edit", Arguments: json.RawMessage(`{"path":"original.txt","content":"bad"}`)},
 						{Type: "tool_call", ID: "c-park", Name: "parkable", Arguments: json.RawMessage(`{"target":"orig"}`)},
 					},
 				}, nil

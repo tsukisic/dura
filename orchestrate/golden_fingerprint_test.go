@@ -165,9 +165,6 @@ func TestGoldenSubagentToolFingerprints(t *testing.T) {
 	}
 	assertGoldenSubagentTools(t, "subagent_readonly", roTools, canonCWD, []goldenSubagentToolRecord{
 		{Name: "read", Type: "codingtools.backendTool", Version: "subagent/2/sandbox-ro/<policy-hash>//golden-cwd", Replay: durable.ReplaySafe, Fingerprint: "4434ef65a7871070c3763dcbdf36accbd4719dbdcdeef23da07b756ef6670e7f"},
-		{Name: "grep", Type: "codingtools.backendTool", Version: "subagent/2/sandbox-ro/<policy-hash>//golden-cwd", Replay: durable.ReplaySafe, Fingerprint: "2ddba7146c6e68f89165f9e17b82b609613839685fcf0e104adf49551bf94738"},
-		{Name: "find", Type: "codingtools.backendTool", Version: "subagent/2/sandbox-ro/<policy-hash>//golden-cwd", Replay: durable.ReplaySafe, Fingerprint: "2aa6294c8c5ed51a03040ea3027c0341e7a3b965df8c23db239d2443d4b27e72"},
-		{Name: "ls", Type: "codingtools.backendTool", Version: "subagent/2/sandbox-ro/<policy-hash>//golden-cwd", Replay: durable.ReplaySafe, Fingerprint: "81274cbdd30dbd7b8915c2f412a357f34571fcd3c5f16f9f0150ce32f8d9eb3e"},
 		{Name: "spawn_subagent", Type: "durabletool.ToolRegistration", Version: "1/tree/spawn_subagent", Replay: durable.ReplaySafe, Resumable: true, Fingerprint: "81ef29bf6ae26ae1dd47220ba1266edbec14906b66da3c58b9870c9df4cb2e00"},
 		{Name: "send_subagent", Type: "durabletool.ToolRegistration", Version: "1/tree/send_subagent", Replay: durable.ReplaySafe, Resumable: true, Fingerprint: "8d3428ef43dfad7b0b044b44e755db17055bd020ed543e4fae2848f1a3a6d6d1"},
 		{Name: "wait_subagents", Type: "durabletool.ToolRegistration", Version: "1/tree/wait_subagents", Replay: durable.ReplaySafe, Resumable: true, Fingerprint: "8dc71295759fe6bf5882f7c9446b267cb3f43f0ffa558e3512e66ab32eb30135"},
@@ -175,7 +172,7 @@ func TestGoldenSubagentToolFingerprints(t *testing.T) {
 		{Name: "cancel_subagent", Type: "durabletool.ToolRegistration", Version: "1/tree/cancel_subagent", Replay: durable.ReplaySafe, Resumable: true, Fingerprint: "ed06a87e0eb809a01dc615ac7be44297b10c5eeb5ec4be434c060fa4e707a60d"},
 	})
 
-	// 2. Subagent host (confined read/write/edit with guardedSubagentFileTool + nested subagent tools)
+	// 2. Subagent host (confined read/edit with guardedSubagentFileTool + nested subagent tools)
 	hostTools, err := buildTestChildTools(t, mgr, t.Context(), nil, SubagentRecord{
 		ID:      "sa-host",
 		Depth:   1,
@@ -187,8 +184,7 @@ func TestGoldenSubagentToolFingerprints(t *testing.T) {
 	}
 	assertGoldenSubagentTools(t, "subagent_host", hostTools, canonCWD, []goldenSubagentToolRecord{
 		{Name: "read", Type: "codingtools.backendTool", Version: "subagent/2/restricted-rw//golden-cwd", Replay: durable.ReplaySafe, Fingerprint: "9f82b1d7dc5ad0bbbf6578baaf69dff910300601460918cec8390f006db37f21"},
-		{Name: "write", Type: "orchestrate.guardedSubagentFileTool", Version: "subagent/2/restricted-rw//golden-cwd/filejournal/confined", Replay: durable.ReplayContained, Fingerprint: "311b13fbc6105c0f28faba201c2474d004665385385246bb33ca37cce48316e9"},
-		{Name: "edit", Type: "orchestrate.guardedSubagentFileTool", Version: "subagent/2/restricted-rw//golden-cwd/filejournal/confined", Replay: durable.ReplayContained, Fingerprint: "1388940362238eb78c1cd1406c3aeeb6f1e87c1152d494bcf30fb562d061acdb"},
+		{Name: "edit", Type: "orchestrate.guardedSubagentFileTool", Version: "subagent/2/restricted-rw//golden-cwd/filejournal/confined", Replay: durable.ReplayContained, Fingerprint: "e4dd9fcbba5d1d2492bb3aff4ee3c79b322d6cdb38eafab1631388c57adc9842"},
 		{Name: "spawn_subagent", Type: "durabletool.ToolRegistration", Version: "1/tree/spawn_subagent", Replay: durable.ReplaySafe, Resumable: true, Fingerprint: "81ef29bf6ae26ae1dd47220ba1266edbec14906b66da3c58b9870c9df4cb2e00"},
 		{Name: "send_subagent", Type: "durabletool.ToolRegistration", Version: "1/tree/send_subagent", Replay: durable.ReplaySafe, Resumable: true, Fingerprint: "8d3428ef43dfad7b0b044b44e755db17055bd020ed543e4fae2848f1a3a6d6d1"},
 		{Name: "wait_subagents", Type: "durabletool.ToolRegistration", Version: "1/tree/wait_subagents", Replay: durable.ReplaySafe, Resumable: true, Fingerprint: "8dc71295759fe6bf5882f7c9446b267cb3f43f0ffa558e3512e66ab32eb30135"},

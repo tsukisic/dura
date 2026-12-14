@@ -191,7 +191,8 @@ func (h *toolHost) installExecution(ctx context.Context, res *resources.Resource
 			h.runtime.mcpDiscovered = true
 		}
 	}
-	if err := h.initRuntimeFromSettings(ctx, res, routes); err != nil {
+	resolved, err := h.initRuntimeFromSettings(ctx, res, routes)
+	if err != nil {
 		restorePrevMCP()
 		return err
 	}
@@ -201,7 +202,8 @@ func (h *toolHost) installExecution(ctx context.Context, res *resources.Resource
 		hookDiags      []hooks.Diagnostic
 	)
 	if needHooks {
-		candidateHooks, hookDiags, err = h.buildCandidateHookAdapter(res)
+		candidateHooks, err = h.buildCandidateHookAdapter(resolved, res.CWD)
+		hookDiags = resolved.HookDiagnostics
 		if err != nil {
 			restorePrevMCP()
 			return err
@@ -229,7 +231,7 @@ func (h *toolHost) installExecution(ctx context.Context, res *resources.Resource
 	defer c.mu.Unlock()
 	registry := routes.registry.Load()
 	execution := routes.execution()
-	system := h.modeSystemPrompt(res, cand.Tools)
+	system := h.modeSystemPrompt(res, cand)
 	var drained <-chan struct{}
 	if switchSession != nil {
 		drained, err = switchSession(model, execution, system, cand.Tools)
@@ -240,6 +242,7 @@ func (h *toolHost) installExecution(ctx context.Context, res *resources.Resource
 		restorePrevMCP()
 		return err
 	}
+	h.runtime.systemPrompt = system
 	oldSandboxBackend := h.commitCandidateLocked(cand, res, routes)
 	if needHooks {
 		h.publishHooks(candidateHooks, hookDiags)

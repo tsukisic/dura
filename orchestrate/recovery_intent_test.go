@@ -50,7 +50,7 @@ func TestParentAndChildStaleIntentRollback(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		raw, err := codingtools.New(canonWork, []string{"write"})
+		raw, err := codingtools.New(canonWork, []string{"edit"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -87,7 +87,7 @@ func TestParentAndChildStaleIntentRollback(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		built, err := codingtools.NewWithBackend(backend, []string{"write"})
+		built, err := codingtools.NewWithBackend(backend, []string{"edit"})
 		if err != nil {
 			t.Fatal(err)
 		}

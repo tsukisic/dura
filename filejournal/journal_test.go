@@ -52,7 +52,7 @@ func TestJournalPrepareRestoreAndFreeze(t *testing.T) {
 	}
 	j.CleanupFile(snap1)
 
-	// 2. Host absolute path outside cwd works identically to codingtools host write/edit.
+	// 2. Host absolute path outside cwd works identically to codingtools host edit.
 	snapAbs, err := j.PrepareFile(ctx, outsideFile)
 	if err != nil {
 		t.Fatalf("PrepareFile abs: %v", err)
@@ -105,7 +105,7 @@ func TestJournalPrepareRestoreAndFreeze(t *testing.T) {
 	}
 
 	// Frozen journal must refuse subsequent wrapped tool writes.
-	rawTools, err := codingtools.New(cwd, []string{"write"})
+	rawTools, err := codingtools.New(cwd, []string{"edit"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +121,7 @@ func TestWrapThreeTierReplayPolicies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, err := codingtools.New(cwd, []string{"read", "write", "edit", "bash", "grep", "find", "ls"})
+	raw, err := codingtools.New(cwd, []string{"read", "edit", "bash"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,15 +132,15 @@ func TestWrapThreeTierReplayPolicies(t *testing.T) {
 	}
 
 	// Tier 1: read-only tools remain ReplaySafe.
-	for _, name := range []string{"read", "grep", "find", "ls"} {
+	for _, name := range []string{"read"} {
 		rp, ok := byName[name].(agent.ReplaySafeTool)
 		if !ok || !rp.ReplaySafe() {
 			t.Fatalf("%s must remain ReplaySafe", name)
 		}
 	}
 
-	// Tier 2: single-file write/edit upgrade to ReplayContained + sequential execution.
-	for _, name := range []string{"write", "edit"} {
+	// Tier 2: single-file edit upgrade to ReplayContained + sequential execution.
+	for _, name := range []string{"edit"} {
 		tl := byName[name]
 		rp, ok := tl.(durable.ToolReplayPolicy)
 		if !ok || rp.ReplayPolicy() != durable.ReplayContained {
@@ -581,6 +581,59 @@ func TestFileJournalOpenRetryAfterSyncDirFailurePersistsAncestors(t *testing.T) 
 	} {
 		if synced[filepath.Clean(want)] == 0 {
 			t.Fatalf("Open after high-level crash missed syncDir on %q; synced=%v", want, synced)
+		}
+	}
+}
+
+func TestContentEditRollsBackUnreceiptedCreateAndOverwrite(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	for _, exists := range []bool{true, false} {
+		cwd, journalDir := t.TempDir(), t.TempDir()
+		target := filepath.Join(cwd, "target.txt")
+		if exists {
+			if err := os.WriteFile(target, []byte("original"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		openEdit := func() agent.Tool {
+			t.Helper()
+			j, err := Open(cwd, journalDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tools, err := codingtools.New(cwd, []string{"edit"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return Wrap(tools, j)[0]
+		}
+		recovery := func(tool agent.Tool) *durable.ToolRecovery {
+			return tool.(interface{ ToolRecovery() *durable.ToolRecovery }).ToolRecovery()
+		}
+		edit := openEdit()
+		raw := json.RawMessage(`{"path":"target.txt","content":"dirty"}`)
+		snapshot, err := recovery(edit).Prepare(t.Context(), "edit/0", raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := edit.Execute(t.Context(), raw, nil); err != nil {
+			t.Fatal(err)
+		}
+		if data, err := os.ReadFile(target); err != nil || string(data) != "dirty" {
+			t.Fatalf("unreceipted content edit = %q, err = %v", data, err)
+		}
+		reopened := openEdit()
+		intent := durable.ToolIntent{Key: "edit/0", Name: "edit", Arguments: raw, Replay: durable.ReplayContained, SnapshotRef: snapshot}
+		if err := recovery(reopened).Recover(t.Context(), intent); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(target)
+		if exists {
+			if err != nil || string(data) != "original" {
+				t.Fatalf("rollback restored %q, err = %v", data, err)
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("rollback must remove newly created file: %v", err)
 		}
 	}
 }

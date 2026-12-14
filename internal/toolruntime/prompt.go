@@ -2,17 +2,18 @@ package toolruntime
 
 import (
 	"fmt"
+	"html"
 	"slices"
 	"strings"
 
 	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/internal/policy"
 	"github.com/tsukisic/dura/mcpclient"
 	"github.com/tsukisic/dura/orchestrate"
 	"github.com/tsukisic/dura/resources"
 )
 
-// SkillReader returns the preferred tool name for loading skill files from the
-// active tool catalog ("read", "bash", or "").
+// SkillReader chooses a tool that can load the skills listed in the prompt.
 func SkillReader(tools []agent.Tool) string {
 	reader := ""
 	for _, tool := range tools {
@@ -29,114 +30,130 @@ func SkillReader(tools []agent.Tool) string {
 	return reader
 }
 
-// DefaultHarnessPrompt builds Dura's lightweight built-in harness system prompt
-// describing the runtime identity, configured built-in tools, any static
-// deferred MCP bare-name catalog, and tool usage rules.
-//
-// Deferred MCP Hook boundary: when large MCP servers are folded behind
-// mcp_tool_search and mcp_tool_call, durablesession fires PreToolUse and
-// PostToolUse hooks on the outer mcp_tool_call invocation (carrying
-// {"server": "...", "tool": "...", "arguments": {...}}), rather than on inner
-// delegated <server>__<tool> executions.
-func DefaultHarnessPrompt(tools []agent.Tool) string {
-	return mcpclient.WithDeferredCatalog(harnessPrompt(tools), tools)
+// AssembleSystemPrompt renders the current tool catalog and its effective runtime policy.
+func AssembleSystemPrompt(res *resources.Resources, cand *Candidate, approval policy.ApprovalMode, mcpMgr *mcpclient.Manager) string {
+	var b strings.Builder
+	mode := cand.Policy.StoredModeString()
+	fmt.Fprintf(&b, "<runtime>\n<sandbox>%s</sandbox>\n<network>%t</network>\n<approval>%s</approval>\n<cwd>%s</cwd>\n",
+		html.EscapeString(mode),
+		cand.Policy.SandboxMode == policy.SandboxDangerFullAccess || (cand.Policy.SandboxMode != policy.SandboxReadOnly && cand.Policy.NetworkAccess),
+		html.EscapeString(string(approval)), html.EscapeString(cand.CWD))
+	if res == nil || res.System == "" {
+		b.WriteString("You are a coding assistant running inside Dura.\n")
+	}
+	if cand.Policy.SandboxMode == policy.SandboxReadOnly {
+		b.WriteString("The filesystem is read-only.\n")
+		for _, tool := range cand.Tools {
+			if tool != nil && tool.Spec().Name == "bash" {
+				b.WriteString("Sandboxed bash can write to its private temporary directory.\n")
+				break
+			}
+		}
+	}
+	if cand.ReadOnlySandboxUnavailable {
+		b.WriteString("OS sandbox unavailable. Only read is available among built-in coding tools.\n")
+	}
+	b.WriteString("</runtime>")
+
+	appendToolRules(&b, cand.Tools)
+	if res != nil {
+		if res.System != "" || res.AppendSystem != "" || len(res.Context) > 0 {
+			b.WriteString("\n\n<project_context>\n")
+			for _, prompt := range []string{res.System, res.AppendSystem} {
+				if prompt != "" {
+					fmt.Fprintln(&b, prompt)
+				}
+			}
+			for _, file := range res.Context {
+				fmt.Fprintf(&b, "<file path=\"%s\">\n%s\n</file>\n", html.EscapeString(file.Path), file.Content)
+			}
+			b.WriteString("</project_context>")
+		}
+		if skills := res.AvailableSkillsPrompt(SkillReader(cand.Tools)); skills != "" {
+			b.WriteString("\n\n" + skills)
+		}
+	}
+	prompt := mcpclient.WithDeferredCatalog(b.String(), cand.Tools)
+	if mcpMgr != nil {
+		if instr := strings.TrimSpace(mcpMgr.Instructions()); instr != "" {
+			prompt += "\n\n<mcp_instructions>\n" + instr + "\n</mcp_instructions>"
+		}
+	}
+	return prompt
 }
 
-func harnessPrompt(tools []agent.Tool) string {
-	var b strings.Builder
-	b.WriteString("You are a coding assistant running inside Dura. Help the user inspect their project, run commands, and modify code.")
-
-	subagentNames := orchestrate.ReservedSubagentToolNames()
-	var (
-		hasRead, hasBash, hasSearch, hasEdit, hasWrite bool
-		hasSubagents, hasMCP                           bool
-		readOnlyNames                                  []string
-		descriptions                                   []string
-	)
+func appendToolRules(b *strings.Builder, tools []agent.Tool) {
+	enabled := make(map[string]bool, len(tools))
+	subagents := orchestrate.ReservedSubagentToolNames()
+	var mcpNames []string
+	b.WriteString("\n\n<tools>\n")
 	for _, tool := range tools {
 		if tool == nil {
 			continue
 		}
 		spec := tool.Spec()
+		enabled[spec.Name] = true
+		var usage string
 		switch spec.Name {
 		case "read":
-			hasRead = true
-			if !slices.Contains(readOnlyNames, spec.Name) {
-				readOnlyNames = append(readOnlyNames, spec.Name)
-			}
-		case "bash":
-			hasBash = true
-		case "find", "ls", "grep":
-			hasSearch = true
-			if !slices.Contains(readOnlyNames, spec.Name) {
-				readOnlyNames = append(readOnlyNames, spec.Name)
-			}
+			usage = "Read text by line or view an image. Continue with offset when truncated."
 		case "edit":
-			hasEdit = true
-		case "write":
-			hasWrite = true
-		case mcpclient.DeferredToolSearchName, mcpclient.DeferredToolCallName:
-			hasMCP = true
-			continue
+			usage = "Atomically change one file. Use content to create or overwrite, or edits with unique oldText matches."
+		case "bash":
+			usage = "Run shell commands. Default timeout is 120 seconds."
+		case mcpclient.DeferredToolSearchName:
+			usage = "Find a deferred MCP tool and inspect its schema."
+		case mcpclient.DeferredToolCallName:
+			usage = "Call a deferred MCP tool with its validated arguments."
 		default:
-			if slices.Contains(subagentNames, spec.Name) {
-				hasSubagents = true
-				descriptions = append(descriptions, fmt.Sprintf("- %s: %s", spec.Name, spec.Description))
-				continue
+			if slices.Contains(subagents, spec.Name) {
+				usage = spec.Description
+			} else {
+				mcpNames = append(mcpNames, spec.Name)
 			}
-			if strings.Contains(spec.Name, "__") {
-				hasMCP = true
-			}
-			continue
 		}
-		descriptions = append(descriptions, fmt.Sprintf("- %s: %s", spec.Name, spec.Description))
+		if usage != "" {
+			fmt.Fprintf(b, "- %s: %s\n", html.EscapeString(spec.Name), html.EscapeString(usage))
+		}
 	}
-
-	if len(descriptions) > 0 {
-		b.WriteString("\n\n<tools>\n")
-		b.WriteString(strings.Join(descriptions, "\n"))
-		b.WriteString("\n</tools>")
+	if len(mcpNames) != 0 {
+		fmt.Fprintf(b, "Additional tools (see their schemas): %s\n", html.EscapeString(strings.Join(mcpNames, ", ")))
 	}
-	b.WriteString("\n\n<rules>\nUse the tools available for the current request.")
-	if hasBash && hasSearch {
-		b.WriteString("\nPrefer dedicated read-only tools (" + strings.Join(readOnlyNames, "/") + ") over bash for reading, listing, and searching files; reserve bash for running commands, builds, tests, or mutations.")
-	} else if hasBash && hasRead {
-		b.WriteString("\nPrefer read over bash for reading files. Use bash for listing and searching files with ls, rg, or find.")
-	} else if hasBash && !hasSearch {
-		b.WriteString("\nUse bash for listing and searching files with ls, rg, or find.")
+	b.WriteString("</tools>\n\n<rules>\n")
+	if enabled["edit"] {
+		b.WriteString("Create and modify source text with edit. Do not use shell redirection, sed -i, or python -c for source edits.\n")
 	}
-	if hasEdit {
-		b.WriteString("\nFor a targeted edit, match the original text exactly and include enough context for a unique match.")
+	if enabled["bash"] {
+		if enabled["edit"] {
+			b.WriteString("Use bash for builds, package management, git, and code generation.\n")
+		}
+		b.WriteString("Batch code searches, directory listings, and git inspection in bash.\n")
 	}
-	if hasWrite {
-		b.WriteString("\nUse write to create a file or replace its entire contents.")
+	if enabled["read"] {
+		b.WriteString("Use read to view images.\n")
 	}
-	if hasSubagents {
-		b.WriteString("\nUse subagent tools only when parallel exploration or isolated delegation clearly helps, and wait for or cancel subagents before finishing.")
+	if enabled["spawn_subagent"] {
+		b.WriteString("Before finishing, use wait_subagents or cancel_subagent to settle any outstanding subagents.\n")
 	}
-	if hasMCP {
-		b.WriteString("\nUse configured MCP tools according to their schemas and server instructions.")
-	}
-	b.WriteString("\nBe concise and give clear file paths when reporting changes.\n</rules>")
-	return b.String()
+	b.WriteString("</rules>")
 }
 
-// AssembleSystemPrompt builds the effective system prompt from loaded resources
-// (when non-nil), Dura's lightweight harness prompt, any static deferred MCP
-// bare-name catalog, and any active MCP server instructions.
-func AssembleSystemPrompt(res *resources.Resources, tools []agent.Tool, mcpMgr *mcpclient.Manager) string {
-	prompt := harnessPrompt(tools)
-	if res != nil {
-		prompt = res.SystemPromptWithReader(prompt, SkillReader(tools))
+// UpdatePromptApproval keeps the runtime section current across approval-only switches.
+func UpdatePromptApproval(prompt string, mode policy.ApprovalMode) string {
+	if !strings.HasPrefix(prompt, "<runtime>\n<sandbox>") {
+		return prompt
 	}
-	prompt = mcpclient.WithDeferredCatalog(prompt, tools)
-	if mcpMgr != nil {
-		if instr := strings.TrimSpace(mcpMgr.Instructions()); instr != "" {
-			if prompt != "" {
-				prompt += "\n\n"
-			}
-			prompt += "<mcp_instructions>\n" + instr + "\n</mcp_instructions>"
-		}
+	runtime, rest, ok := strings.Cut(prompt, "</runtime>")
+	if !ok {
+		return prompt
 	}
-	return prompt
+	before, value, ok := strings.Cut(runtime, "<approval>")
+	if !ok {
+		return prompt
+	}
+	_, after, ok := strings.Cut(value, "</approval>")
+	if !ok {
+		return prompt
+	}
+	return before + "<approval>" + html.EscapeString(string(mode)) + "</approval>" + after + "</runtime>" + rest
 }

@@ -113,13 +113,13 @@ func TestCLISlashModeApprovalAndTUIDialogAndNonInteractiveFailClosed(t *testing.
 			}
 			id := "c" + string(rune('0'+toolCallSeq.Add(1)))
 			switch strings.TrimSpace(last.Content[0].Text) {
-			case "write":
+			case "edit":
 				return agent.Reply{
 					StopReason: "tool_use",
 					Content: []agent.Block{{
 						Type:      "tool_call",
 						ID:        id,
-						Name:      "write",
+						Name:      "edit",
 						Arguments: json.RawMessage(`{"path":"hello.txt","content":"from-tui"}`),
 					}},
 				}
@@ -213,11 +213,11 @@ func TestCLISlashModeApprovalAndTUIDialogAndNonInteractiveFailClosed(t *testing.
 	}()
 
 	// 1. In external + danger-full-access, write triggers 4-option TUI dialog and remembers directory.
-	if err := ws.PromptMessage(ctx, agent.Message{Role: "user", Content: []agent.Block{{Type: "text", Text: "write"}}}); err != nil {
+	if err := ws.PromptMessage(ctx, agent.Message{Role: "user", Content: []agent.Block{{Type: "text", Text: "edit"}}}); err != nil {
 		t.Fatalf("first write prompt: %v", err)
 	}
 	// Second write hits remembered allow (no new dialog).
-	if err := ws.PromptMessage(ctx, agent.Message{Role: "user", Content: []agent.Block{{Type: "text", Text: "write"}}}); err != nil {
+	if err := ws.PromptMessage(ctx, agent.Message{Role: "user", Content: []agent.Block{{Type: "text", Text: "edit"}}}); err != nil {
 		t.Fatalf("second write prompt: %v", err)
 	}
 	// Bash triggers 2-option TUI dialog ONLY.
@@ -231,7 +231,7 @@ func TestCLISlashModeApprovalAndTUIDialogAndNonInteractiveFailClosed(t *testing.
 		t.Fatalf("/mode approval=ask = %q, err=%v", out, err)
 	}
 	// Write must prompt AGAIN after approval mode switch!
-	if err := ws.PromptMessage(ctx, agent.Message{Role: "user", Content: []agent.Block{{Type: "text", Text: "write"}}}); err != nil {
+	if err := ws.PromptMessage(ctx, agent.Message{Role: "user", Content: []agent.Block{{Type: "text", Text: "edit"}}}); err != nil {
 		t.Fatalf("write after /mode approval=ask: %v", err)
 	}
 
@@ -289,7 +289,7 @@ func TestCLISlashModeApprovalAndTUIDialogAndNonInteractiveFailClosed(t *testing.
 	if err := niHost.installExecution(ctx, &resources.Resources{CWD: niDir, Home: home, Settings: map[string]json.RawMessage{}}, routes, trustAllowed, "", nil); err != nil {
 		t.Fatalf("ni installExecution: %v", err)
 	}
-	if err := niWS.PromptMessage(ctx, agent.Message{Role: "user", Content: []agent.Block{{Type: "text", Text: "write"}}}); err != nil {
+	if err := niWS.PromptMessage(ctx, agent.Message{Role: "user", Content: []agent.Block{{Type: "text", Text: "edit"}}}); err != nil {
 		t.Fatalf("ni prompt: %v", err)
 	}
 	if _, statErr := os.Stat(filepath.Join(niDir, "hello.txt")); !os.IsNotExist(statErr) {
@@ -363,7 +363,7 @@ func TestCLIProjectSwitchApprovalNarrowingAndMCPFallbackLookup(t *testing.T) {
 	}
 
 	// Start in projA -> approval=auto from user settings.json.
-	if err := host.initRuntimeFromSettings(ctx, loadRes(projA), nil); err != nil {
+	if _, err := host.initRuntimeFromSettings(ctx, loadRes(projA), nil); err != nil {
 		t.Fatalf("init projA: %v", err)
 	}
 	if host.currentApprovalMode() != policy.ApprovalAuto {
@@ -372,7 +372,7 @@ func TestCLIProjectSwitchApprovalNarrowingAndMCPFallbackLookup(t *testing.T) {
 	host.runtime.approvalState.Remember("mcp:srv__op", true)
 
 	// Switch to projB (no project approvalMode) -> clears memory, preserves active mode.
-	if err := host.initRuntimeFromSettings(ctx, loadRes(projB), nil); err != nil {
+	if _, err := host.initRuntimeFromSettings(ctx, loadRes(projB), nil); err != nil {
 		t.Fatalf("switch projB: %v", err)
 	}
 	if host.currentApprovalMode() != policy.ApprovalAuto {
@@ -383,7 +383,7 @@ func TestCLIProjectSwitchApprovalNarrowingAndMCPFallbackLookup(t *testing.T) {
 	}
 
 	// Switch to projC (project approvalMode=ask) -> narrows auto -> ask.
-	if err := host.initRuntimeFromSettings(ctx, loadRes(projC), nil); err != nil {
+	if _, err := host.initRuntimeFromSettings(ctx, loadRes(projC), nil); err != nil {
 		t.Fatalf("switch projC: %v", err)
 	}
 	if host.currentApprovalMode() != policy.ApprovalAsk {
@@ -391,7 +391,7 @@ func TestCLIProjectSwitchApprovalNarrowingAndMCPFallbackLookup(t *testing.T) {
 	}
 
 	// Switch to projD (project approvalMode=auto) -> must NOT relax ask -> auto.
-	if err := host.initRuntimeFromSettings(ctx, loadRes(projD), nil); err != nil {
+	if _, err := host.initRuntimeFromSettings(ctx, loadRes(projD), nil); err != nil {
 		t.Fatalf("switch projD: %v", err)
 	}
 	if host.currentApprovalMode() != policy.ApprovalAsk {

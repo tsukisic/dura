@@ -22,7 +22,7 @@ type toolHeading struct {
 
 func (args toolArguments) title(name string) toolHeading {
 	switch name {
-	case "read", "write", "edit":
+	case "read", "edit":
 		return toolHeading{action: name + " ", target: args.Path}
 	case "bash":
 		if args.Command != "" {
@@ -38,7 +38,7 @@ func (args toolArguments) title(name string) toolHeading {
 
 func isPreviewTool(name string) bool {
 	switch name {
-	case "read", "write", "edit", "bash":
+	case "read", "edit", "bash":
 		return true
 	}
 	return false
@@ -159,13 +159,6 @@ func (tool *toolRun) resultPreview(width int, thinking, expanded bool, colors pa
 		if len(tool.message.Content) == 1 && tool.message.Content[0].Type == "text" {
 			text := strings.TrimSuffix(textOf(*tool.message), preview.Notice)
 			return renderFilePreview(text, strings.TrimSpace(preview.Notice), preview.StartLine, width, expanded, colors)
-		}
-	case "write":
-		if !expanded {
-			return nil
-		}
-		if tool.hasPreview && (preview.Content != "" || preview.Notice != "") {
-			return renderFilePreview(preview.Content, preview.Notice, 1, width, true, colors)
 		}
 	case "edit":
 		if preview.Diff != "" {

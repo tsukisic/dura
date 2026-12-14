@@ -4,6 +4,7 @@ package codingtools
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -37,7 +38,10 @@ func newSeatbeltRunner(policy NormalizedSandboxPolicy, sandboxExecPath string) (
 		return nil, err
 	}
 	if _, statErr := os.Stat(sandboxExecPath); statErr != nil {
-		if !policy.AllowFallback {
+		if policy.ReadOnly || !policy.AllowFallback {
+			if errors.Is(statErr, os.ErrNotExist) {
+				statErr = errors.Join(ErrSandboxUnsupported, statErr)
+			}
 			return nil, fmt.Errorf("%w: %s: %w", ErrSandboxUnavailable, sandboxExecPath, statErr)
 		}
 		sandboxExecPath = ""
@@ -63,7 +67,7 @@ func (r *SeatbeltRunner) Profile() string { return r.profile }
 
 func (r *SeatbeltRunner) Close() error { return nil }
 
-func (r *SeatbeltRunner) Run(ctx context.Context, cwd, command string, timeout time.Duration, update func(string)) (CommandResult, error) {
+func (r *SeatbeltRunner) Run(ctx context.Context, cwd, command string, timeout time.Duration, update func(string)) (_ CommandResult, retErr error) {
 	workDir := r.policy.Root
 	if strings.TrimSpace(cwd) != "" {
 		rel, err := ConfineRelativePath(r.policy.Root, cwd)
@@ -83,25 +87,57 @@ func (r *SeatbeltRunner) Run(ctx context.Context, cwd, command string, timeout t
 		bashPath = "/bin/bash"
 	}
 
+	var sandboxArgs []string
+	var privateTmp string
+	if r.policy.ReadOnly {
+		var cleanup func() error
+		var err error
+		privateTmp, cleanup, err = seatbeltPrivateTemp(ctx)
+		if err != nil {
+			return CommandResult{}, err
+		}
+		defer func() { retErr = errors.Join(retErr, cleanup()) }()
+		sandboxArgs = append(sandboxArgs, "-D", "DURA_PRIVATE_TMP="+privateTmp)
+	}
+
 	var cmd *exec.Cmd
 	if r.sandboxExecPath == "" {
-		if !r.policy.AllowFallback {
+		if r.policy.ReadOnly || !r.policy.AllowFallback {
 			return CommandResult{}, ErrSandboxUnavailable
 		}
 		cmd = exec.Command(bashPath, "-c", command)
 	} else {
 		if _, err := os.Stat(r.sandboxExecPath); err != nil {
-			if !r.policy.AllowFallback {
+			if r.policy.ReadOnly || !r.policy.AllowFallback {
 				return CommandResult{}, fmt.Errorf("%w: %s: %w", ErrSandboxUnavailable, r.sandboxExecPath, err)
 			}
 			cmd = exec.Command(bashPath, "-c", command)
 		} else {
-			cmd = exec.Command(r.sandboxExecPath, "-p", r.profile, bashPath, "-c", command)
+			cmd = exec.Command(r.sandboxExecPath, append(sandboxArgs, "-p", r.profile, bashPath, "-c", command)...)
 		}
 	}
 	cmd.Dir = workDir
 	cmd.Env = nonInteractiveCommandEnv(ctx, workDir, cmd.Env)
+	if privateTmp != "" {
+		cmd.Env = append(cmd.Env, "TMPDIR="+privateTmp)
+	}
 	return runExecCmd(ctx, cmd, timeout, update)
+}
+
+func seatbeltPrivateTemp(ctx context.Context) (string, func() error, error) {
+	if err := ctx.Err(); err != nil {
+		return "", nil, err
+	}
+	dir, err := os.MkdirTemp("", "dura-ro-tmp-*")
+	if err != nil {
+		return "", nil, err
+	}
+	cleanup := func() error { return os.RemoveAll(dir) }
+	canon, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", nil, errors.Join(err, cleanup())
+	}
+	return canon, cleanup, nil
 }
 
 func buildSeatbeltProfile(policy NormalizedSandboxPolicy) (string, error) {
@@ -146,6 +182,10 @@ func buildSeatbeltProfile(policy NormalizedSandboxPolicy) (string, error) {
 			return "", err
 		}
 		fmt.Fprintf(&b, "(deny file-write* (subpath \"%s\"))\n", esc)
+	}
+
+	if policy.ReadOnly {
+		b.WriteString("(allow file-write* (subpath (param \"DURA_PRIVATE_TMP\")))\n")
 	}
 
 	// Network: blocked by (deny default) unless explicitly enabled.

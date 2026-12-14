@@ -101,12 +101,12 @@ func TestV3RolesWorkerInheritsWorkspaceWriteNetworkAndToolCeiling(t *testing.T) 
 	for _, tl := range expTools {
 		expNames = append(expNames, tl.Spec().Name)
 	}
-	for _, want := range []string{"read", "grep", "find", "ls", "ro_mcp"} {
+	for _, want := range []string{"read", "ro_mcp"} {
 		if !slices.Contains(expNames, want) {
 			t.Fatalf("explorer missing %q: %v", want, expNames)
 		}
 	}
-	for _, forbid := range []string{"write", "edit", "bash", "rw_mcp"} {
+	for _, forbid := range []string{"edit", "bash", "rw_mcp"} {
 		if slices.Contains(expNames, forbid) {
 			t.Fatalf("explorer must not expose %q: %v", forbid, expNames)
 		}
@@ -138,7 +138,7 @@ func TestV3RolesWorkerInheritsWorkspaceWriteNetworkAndToolCeiling(t *testing.T) 
 	for _, tl := range workerTools {
 		workerNames = append(workerNames, tl.Spec().Name)
 	}
-	for _, want := range []string{"read", "bash", "edit", "write", "grep", "find", "ls", "ro_mcp", "rw_mcp"} {
+	for _, want := range []string{"read", "bash", "edit", "ro_mcp", "rw_mcp"} {
 		if !slices.Contains(workerNames, want) {
 			t.Fatalf("worker missing %q: %v", want, workerNames)
 		}
@@ -149,7 +149,7 @@ func TestV3RolesWorkerInheritsWorkspaceWriteNetworkAndToolCeiling(t *testing.T) 
 		ParentMode:          "workspace-write",
 		ParentSandboxMode:   "workspace-write",
 		ParentNetworkAccess: true,
-		ParentAllowedTools:  []string{"read", "write", "edit", "grep"},
+		ParentAllowedTools:  []string{"read", "edit"},
 		EnableV3Roles:       true,
 		SchemaVersion:       3,
 	})
@@ -182,12 +182,12 @@ func TestV3RolesWorkerInheritsWorkspaceWriteNetworkAndToolCeiling(t *testing.T) 
 		t.Fatal("read-only parent must not be allowed to spawn worker")
 	}
 
-	// 6. danger-full-access parent with unified 7 built-ins: explorer keeps grep/find/ls;
+	// 6. danger-full-access parent with three built-ins: explorer keeps read;
 	//    legacy host subagent never gets bash.
 	mgr.UpdateRuntimePolicy(TreeRuntimePolicy{
 		ParentMode:         "danger-full-access",
 		ParentSandboxMode:  "danger-full-access",
-		ParentAllowedTools: []string{"read", "bash", "edit", "write", "grep", "find", "ls"},
+		ParentAllowedTools: []string{"read", "bash", "edit"},
 		EnableV3Roles:      true,
 		SchemaVersion:      3,
 	})
@@ -204,7 +204,7 @@ func TestV3RolesWorkerInheritsWorkspaceWriteNetworkAndToolCeiling(t *testing.T) 
 	for _, tl := range dfaExplorerTools {
 		dfaExpNames = append(dfaExpNames, tl.Spec().Name)
 	}
-	for _, want := range []string{"read", "grep", "find", "ls"} {
+	for _, want := range []string{"read"} {
 		if !slices.Contains(dfaExpNames, want) {
 			t.Fatalf("danger-full-access explorer missing %q: %v", want, dfaExpNames)
 		}
@@ -613,7 +613,7 @@ func TestExplorerUsesReadOnlySandboxPolicyWideReadAndDenyBlacklist(t *testing.T)
 		byName[tl.Spec().Name] = tl
 	}
 
-	// Explorer can read/grep/find/ls non-sensitive external files (absolute and ~/).
+	// Explorer can read non-sensitive external files (absolute and ~/).
 	for _, tc := range []struct {
 		path string
 		want string
@@ -627,15 +627,6 @@ func TestExplorerUsesReadOnlySandboxPolicyWideReadAndDenyBlacklist(t *testing.T)
 			t.Fatalf("explorer read(%q) = (%+v, %v), want %q", tc.path, out, err, tc.want)
 		}
 	}
-	grepArgs, _ := json.Marshal(map[string]string{"pattern": "EXPLORER_", "path": canonOutside})
-	grepOut, err := byName["grep"].Execute(ctx, grepArgs, nil)
-	if err != nil || len(grepOut) == 0 || !strings.Contains(grepOut[0].Text, "EXPLORER_OUTSIDE_OK") {
-		t.Fatalf("explorer grep outside = (%+v, %v)", grepOut, err)
-	}
-	if strings.Contains(grepOut[0].Text, "SESSION_DB_SECRET") {
-		t.Fatalf("explorer grep leaked parent session DB:\n%s", grepOut[0].Text)
-	}
-
 	// Explorer rejects blacklisted paths, parent session DB, and symlinks to blacklisted files.
 	for _, denied := range []string{modelsFile, "~/.dura/models.json", sessionDB, linkToModels} {
 		raw, _ := json.Marshal(map[string]string{"path": denied})

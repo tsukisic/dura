@@ -276,7 +276,7 @@ func TestDaemonACPAdditionalDirectoriesAndPeerCompatibility(t *testing.T) {
 			args2, _ := json.Marshal(map[string]any{"path": extraFile, "content": "hack"})
 			return agent.Reply{
 				Content: []agent.Block{
-					{Type: "tool_call", ID: "c2", Name: "write", Arguments: args2},
+					{Type: "tool_call", ID: "c2", Name: "edit", Arguments: args2},
 				},
 				StopReason: "tool_use",
 			}, nil
@@ -512,7 +512,7 @@ func TestDaemonUnifiedUserSettingsAndQueueIsolation(t *testing.T) {
 	if !acpPol.AllowNetwork {
 		t.Fatal("expected ACP session to inherit networkAccess=true from ~/.dura/settings.json")
 	}
-	if !strings.Contains(sysPrompt, "running inside Dura") || !strings.Contains(sysPrompt, "Prefer dedicated read-only tools") {
+	if !strings.Contains(sysPrompt, "running inside Dura") || !strings.Contains(sysPrompt, "Batch code searches") {
 		t.Fatalf("expected durad ACP session to include Dura harness prompt, got system=%q", sysPrompt)
 	}
 	if !strings.Contains(sysPrompt, "USER_GLOBAL_AGENTS_MARKER") {

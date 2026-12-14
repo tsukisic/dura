@@ -21,8 +21,8 @@ type BwrapRunner struct {
 func NewOSSandboxRunner(policy NormalizedSandboxPolicy) (CommandRunner, error) {
 	bwrapPath, err := exec.LookPath("bwrap")
 	if err != nil {
-		if !policy.AllowFallback {
-			return nil, fmt.Errorf("%w: bwrap not found on PATH: %w", ErrSandboxUnavailable, err)
+		if policy.ReadOnly || !policy.AllowFallback {
+			return nil, fmt.Errorf("%w: %w: bwrap not found on PATH: %w", ErrSandboxUnavailable, ErrSandboxUnsupported, err)
 		}
 		bwrapPath = ""
 	}
@@ -62,7 +62,7 @@ func (r *BwrapRunner) Run(ctx context.Context, cwd, command string, timeout time
 		}
 	}
 	if r.bwrapPath == "" {
-		if !r.policy.AllowFallback {
+		if r.policy.ReadOnly || !r.policy.AllowFallback {
 			return CommandResult{}, ErrSandboxUnavailable
 		}
 		cmd := exec.Command("/bin/bash", "-c", command)

@@ -44,7 +44,7 @@ func openChildRootNoFollow(parent *os.Root, seg string) (*os.Root, error) {
 	return child, nil
 }
 
-func openFileNoFollow(parent *os.Root, name string) (*os.File, error) {
+func openFileNoFollow(parent *os.Root, name string, flags int) (*os.File, error) {
 	info, err := parent.Lstat(name)
 	if err != nil {
 		return nil, err
@@ -52,5 +52,5 @@ func openFileNoFollow(parent *os.Root, name string) (*os.File, error) {
 	if info.Mode()&os.ModeSymlink != 0 {
 		return nil, fmt.Errorf("refusing symlink file %q", name)
 	}
-	return parent.Open(name)
+	return parent.OpenFile(name, flags, 0)
 }

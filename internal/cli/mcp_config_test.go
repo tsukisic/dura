@@ -135,7 +135,7 @@ func TestUntrustedProjectRejectsProjectStdioMCP(t *testing.T) {
 	host := &toolHost{cwd: cwd, home: home, stderr: &stderr, options: options{tools: "read"}}
 	defer host.close()
 
-	if err := host.initRuntimeFromSettings(ctx, resUntrusted, nil); err != nil {
+	if _, err := host.initRuntimeFromSettings(ctx, resUntrusted, nil); err != nil {
 		t.Fatalf("initRuntimeFromSettings untrusted: %v", err)
 	}
 	if len(host.runtime.mcpTools) != 0 {
@@ -155,7 +155,7 @@ func TestUntrustedProjectRejectsProjectStdioMCP(t *testing.T) {
 	}
 	hostTrusted := &toolHost{cwd: cwd, home: home, stderr: io.Discard, options: options{tools: "read"}}
 	defer hostTrusted.close()
-	if err := hostTrusted.initRuntimeFromSettings(ctx, resTrusted, nil); err != nil {
+	if _, err := hostTrusted.initRuntimeFromSettings(ctx, resTrusted, nil); err != nil {
 		t.Fatalf("initRuntimeFromSettings trusted: %v", err)
 	}
 	if len(hostTrusted.runtime.mcpTools) != 4 {
@@ -265,7 +265,7 @@ func TestCLIMCPConfigReadOnlyAllowlistPromptAndClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sysPrompt := host.modeSystemPrompt(res, hostTools)
+	sysPrompt := host.runtime.systemPrompt
 	if !strings.Contains(sysPrompt, "<mcp_instructions>") ||
 		!strings.Contains(sysPrompt, "Control memory instructions: recall before guessing.") ||
 		!strings.Contains(sysPrompt, "Web search instructions.") {
@@ -443,7 +443,11 @@ func TestSameOriginDiscoveryLoopbackOnly(t *testing.T) {
 		}
 	}()
 	remoteHost := &toolHost{cwd: cwd, home: home, stderr: io.Discard, target: remoteSess}
-	remoteMgr, err := remoteHost.discoverMCPManager(ctx, res, routes)
+	resolved, err := resolvePolicyFromCLI(remoteHost.options, res, home, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteMgr, err := remoteHost.discoverMCPManager(ctx, resolved, routes)
 	if err != nil {
 		t.Fatalf("discoverMCPManager(remote): %v", err)
 	}
@@ -470,7 +474,7 @@ func TestSameOriginDiscoveryLoopbackOnly(t *testing.T) {
 		}
 	}()
 	localHost := &toolHost{cwd: cwd, home: home, stderr: io.Discard, target: localSess}
-	localMgr, err := localHost.discoverMCPManager(ctx, res, routes)
+	localMgr, err := localHost.discoverMCPManager(ctx, resolved, routes)
 	if err != nil {
 		t.Fatalf("discoverMCPManager(loopback): %v", err)
 	}

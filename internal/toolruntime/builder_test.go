@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	"image/png"
 	"os"
 	"path/filepath"
 	"slices"
@@ -56,97 +58,19 @@ func toolNames(tools []agent.Tool) []string {
 	return out
 }
 
-func TestDangerFullAccessUnified7ToolsAndMissingRgFdBehavior(t *testing.T) {
-	ctx := context.Background()
-	cwd := t.TempDir()
-	if err := os.WriteFile(filepath.Join(cwd, "alpha.txt"), []byte("needle-line\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	// Preserve codingtools.New(cwd, nil) returning 4 default tools for SDK callers.
-	raw4, err := codingtools.New(cwd, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := toolNames(raw4); !slices.Equal(got, []string{"read", "bash", "edit", "write"}) {
-		t.Fatalf("codingtools.New(cwd, nil) = %v, want 4 defaults", got)
-	}
-
-	// Empty PATH: danger-full-access toolset must NOT drift from the 7 canonical tools.
-	t.Setenv("PATH", "")
-
-	eff := policy.EffectivePolicy{
-		Version:     policy.PolicySnapshotVersion,
-		SandboxMode: policy.SandboxDangerFullAccess,
-	}
-	cand, err := Build(ctx, BuildRequest{
-		CWD:    cwd,
-		Policy: eff,
+func TestDangerFullAccessThreeTools(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	cand, err := Build(t.Context(), BuildRequest{
+		CWD:    t.TempDir(),
+		Policy: policy.EffectivePolicy{SandboxMode: policy.SandboxDangerFullAccess},
 	})
 	if err != nil {
-		t.Fatalf("Build danger-full-access: %v", err)
+		t.Fatal(err)
 	}
 	defer cand.Cleanup()
-
-	want7 := []string{"read", "bash", "edit", "write", "grep", "find", "ls"}
-	if got := toolNames(cand.Tools); !slices.Equal(got, want7) {
-		t.Fatalf("danger-full-access tools = %v, want %v", got, want7)
-	}
-	if !slices.Equal(cand.AllowedBuiltins, want7) {
-		t.Fatalf("AllowedBuiltins = %v, want %v", cand.AllowedBuiltins, want7)
-	}
-
-	byName := make(map[string]agent.Tool, len(cand.Tools))
-	for _, tl := range cand.Tools {
-		byName[tl.Spec().Name] = tl
-	}
-
-	// Without rg on PATH, invoking grep returns an explicit error.
-	if _, err := byName["grep"].Execute(ctx, json.RawMessage(`{"pattern":"needle"}`), nil); err == nil || !strings.Contains(err.Error(), "rg") {
-		t.Fatalf("grep without rg: got err=%v, want explicit rg error", err)
-	}
-
-	// Without fd/fdfind on PATH, find falls back to pure-Go walk and finds alpha.txt.
-	findBlocks, err := byName["find"].Execute(ctx, json.RawMessage(`{"pattern":"*.txt"}`), nil)
-	if err != nil || len(findBlocks) == 0 || !strings.Contains(findBlocks[0].Text, "alpha.txt") {
-		t.Fatalf("find fallback without fd: blocks=%+v err=%v", findBlocks, err)
-	}
-
-	// ls uses os.ReadDir directly and works with empty PATH.
-	lsBlocks, err := byName["ls"].Execute(ctx, json.RawMessage(`{}`), nil)
-	if err != nil || len(lsBlocks) == 0 || !strings.Contains(lsBlocks[0].Text, "alpha.txt") {
-		t.Fatalf("ls without PATH: blocks=%+v err=%v", lsBlocks, err)
-	}
-
-	// With sandbox policy present (workspace-write), find and grep dispatch to pure-Go
-	// sandboxFind/sandboxGrep and succeed even when PATH is empty (no rg/fd).
-	sbRunner := &fakeRunner{kind: "os"}
-	sbCand, err := Build(ctx, BuildRequest{
-		CWD: cwd,
-		Policy: policy.EffectivePolicy{
-			Version:     policy.PolicySnapshotVersion,
-			SandboxMode: policy.SandboxWorkspaceWrite,
-		},
-		SandboxRunner: func(policy.EffectivePolicy, codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
-			return sbRunner, nil
-		},
-	})
-	if err != nil {
-		t.Fatalf("Build workspace-write: %v", err)
-	}
-	defer sbCand.Cleanup()
-
-	sbByName := make(map[string]agent.Tool, len(sbCand.Tools))
-	for _, tl := range sbCand.Tools {
-		sbByName[tl.Spec().Name] = tl
-	}
-	sbGrep, err := sbByName["grep"].Execute(ctx, json.RawMessage(`{"pattern":"needle"}`), nil)
-	if err != nil || len(sbGrep) == 0 || !strings.Contains(sbGrep[0].Text, "needle-line") {
-		t.Fatalf("sandboxGrep without PATH: blocks=%+v err=%v", sbGrep, err)
-	}
-	sbFind, err := sbByName["find"].Execute(ctx, json.RawMessage(`{"pattern":"*.txt"}`), nil)
-	if err != nil || len(sbFind) == 0 || !strings.Contains(sbFind[0].Text, "alpha.txt") {
-		t.Fatalf("sandboxFind without PATH: blocks=%+v err=%v", sbFind, err)
+	want := []string{"read", "edit", "bash"}
+	if !slices.Equal(toolNames(cand.Tools), want) || !slices.Equal(cand.AllowedBuiltins, want) {
+		t.Fatalf("tools = %v, builtins = %v, want %v", toolNames(cand.Tools), cand.AllowedBuiltins, want)
 	}
 }
 
@@ -178,10 +102,10 @@ func TestReadOnlyMCPFilterAndTreeRuntimePolicyMapping(t *testing.T) {
 	}
 	defer candRO.Cleanup()
 
-	if got := toolNames(candRO.Tools); !slices.Equal(got, []string{"read", "grep", "find", "ls", "mcp__ro_1", "mcp__ro_2"}) {
+	if got := toolNames(candRO.Tools); !slices.Equal(got, []string{"read", "bash", "mcp__ro_1", "mcp__ro_2"}) {
 		t.Fatalf("read-only tools = %v", got)
 	}
-	if candRO.Tools[4] != ro1 || candRO.Tools[5] != ro2 {
+	if candRO.Tools[2] != ro1 || candRO.Tools[3] != ro2 {
 		t.Fatalf("read-only MCP tools were not preserved by identity")
 	}
 
@@ -198,8 +122,7 @@ func TestReadOnlyMCPFilterAndTreeRuntimePolicyMapping(t *testing.T) {
 		t.Fatalf("expected non-nil empty ParentAllowedTools, got %#v", tpEmpty.ParentAllowedTools)
 	}
 
-	// Verify danger-full-access parent (7 builtins) synced to TreeManager lets
-	// explorer keep grep/find/ls, while host subagent has no bash and worker has bash.
+	// Verify danger-full-access parent builtins sync to the TreeManager.
 	effDFA := policy.EffectivePolicy{
 		Version:       policy.PolicySnapshotVersion,
 		SandboxMode:   policy.SandboxDangerFullAccess,
@@ -225,7 +148,7 @@ func TestReadOnlyMCPFilterAndTreeRuntimePolicyMapping(t *testing.T) {
 	if !tp.EnableV3Roles || tp.SchemaVersion != 3 {
 		t.Fatalf("AgentsEnabled=true should yield EnableV3Roles=true SchemaVersion=3, got %+v", tp)
 	}
-	for _, want := range []string{"read", "grep", "find", "ls"} {
+	for _, want := range []string{"read", "bash"} {
 		if !slices.Contains(tp.ParentAllowedTools, want) {
 			t.Fatalf("danger-full-access ParentAllowedTools missing %q (would strip explorer): %v", want, tp.ParentAllowedTools)
 		}
@@ -536,8 +459,6 @@ func TestReadOnlyBuildEnforcesWideReadAndDenyBlacklist(t *testing.T) {
 	t.Setenv("HOME", canonHome)
 	t.Setenv("DURA_HOME", duraHome)
 	t.Setenv("DURA_DATA_DIR", dataDir)
-	// Empty PATH proves read-only grep/find dispatch to pure-Go sandbox search (never host rg/fd).
-	t.Setenv("PATH", "")
 
 	cwd := t.TempDir()
 	outside := t.TempDir()
@@ -588,11 +509,6 @@ func TestReadOnlyBuildEnforcesWideReadAndDenyBlacklist(t *testing.T) {
 		t.Fatal("read-only candidate policy must enable AllowExternalRead")
 	}
 
-	var probed []string
-	cand.SandboxBackend.SetOpenProbe(func(p string) {
-		probed = append(probed, filepath.Clean(p))
-	})
-
 	byName := make(map[string]agent.Tool, len(cand.Tools))
 	for _, tl := range cand.Tools {
 		byName[tl.Spec().Name] = tl
@@ -612,15 +528,6 @@ func TestReadOnlyBuildEnforcesWideReadAndDenyBlacklist(t *testing.T) {
 			t.Fatalf("read-only read(%q) = (%+v, %v), want %q", tc.path, out, err, tc.want)
 		}
 	}
-	grepArgs, _ := json.Marshal(map[string]string{"pattern": "TOKEN", "path": canonOutside})
-	grepOut, err := byName["grep"].Execute(ctx, grepArgs, nil)
-	if err != nil || len(grepOut) == 0 || !strings.Contains(grepOut[0].Text, "EXT_READABLE_TOKEN") {
-		t.Fatalf("read-only grep outside: out=%+v err=%v", grepOut, err)
-	}
-	if strings.Contains(grepOut[0].Text, "PROTECTED_SECRET_TOKEN") {
-		t.Fatalf("read-only grep leaked protected file:\n%s", grepOut[0].Text)
-	}
-
 	// Blacklisted and symlink-to-blacklisted targets are rejected with ErrSandboxPolicyDenied.
 	for _, denied := range []string{modelsFile, "~/.dura/models.json", protectedFile, symToModels} {
 		raw, _ := json.Marshal(map[string]string{"path": denied})
@@ -628,9 +535,90 @@ func TestReadOnlyBuildEnforcesWideReadAndDenyBlacklist(t *testing.T) {
 			t.Errorf("read-only read(%q) = %v, want ErrSandboxPolicyDenied", denied, err)
 		}
 	}
-	for _, p := range probed {
-		if strings.HasPrefix(p, protectedDir) || p == modelsFile {
-			t.Fatalf("openProbe observed forbidden path %q", p)
+}
+
+func TestReadOnlyBashRunnerAndUnsupportedFallback(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	runner := &fakeRunner{kind: "readonly-test"}
+	for _, unavailable := range []bool{false, true} {
+		cand, err := Build(t.Context(), BuildRequest{
+			CWD:    t.TempDir(),
+			Policy: policy.EffectivePolicy{SandboxMode: policy.SandboxReadOnly},
+			SandboxRunner: func(_ policy.EffectivePolicy, norm codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
+				if !norm.ReadOnly || norm.AllowNetwork || len(norm.WritableRoots) != 0 {
+					t.Fatalf("read-only runner policy = %+v", norm)
+				}
+				if unavailable {
+					return nil, fmt.Errorf("missing runner: %w", codingtools.ErrSandboxUnsupported)
+				}
+				return runner, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(cand.Cleanup)
+		if unavailable {
+			if !cand.ReadOnlySandboxUnavailable || !slices.Equal(toolNames(cand.Tools), []string{"read"}) {
+				t.Fatalf("fallback tools = %v, unavailable = %t", toolNames(cand.Tools), cand.ReadOnlySandboxUnavailable)
+			}
+			continue
+		}
+		if !slices.Equal(toolNames(cand.Tools), []string{"read", "bash"}) {
+			t.Fatalf("read-only tools = %v", toolNames(cand.Tools))
+		}
+		bash := cand.Tools[1]
+		if bash.(agent.ReplaySafeTool).ReplaySafe() {
+			t.Fatal("read-only bash must remain ReplayUnsafe")
+		}
+		blocks, err := bash.Execute(t.Context(), json.RawMessage(`{"command":"true"}`), nil)
+		if err != nil || len(blocks) == 0 || !strings.Contains(blocks[0].Text, "ok-readonly-test") {
+			t.Fatalf("read-only bash did not use runner: %v, err = %v", blocks, err)
+		}
+	}
+}
+
+func TestSandboxedReadReturnsPNGAndAuthorizesFallback(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	cwd := t.TempDir()
+	filename := "Capture’s 4.20.22\u202fPM.png"
+	full := filepath.Join(cwd, filename)
+	file, err := os.Create(full)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(png.Encode(file, image.NewRGBA(image.Rect(0, 0, 1, 1))), file.Close()); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []policy.SandboxMode{policy.SandboxWorkspaceWrite, policy.SandboxReadOnly} {
+		for _, deny := range []bool{false, true} {
+			req := BuildRequest{
+				CWD:    cwd,
+				Policy: policy.EffectivePolicy{SandboxMode: mode},
+				SandboxRunner: func(policy.EffectivePolicy, codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
+					return &fakeRunner{kind: "os"}, nil
+				},
+			}
+			if deny {
+				req.ProtectedPaths = []string{full}
+			}
+			cand, err := Build(t.Context(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(cand.Cleanup)
+			blocks, err := cand.Tools[0].Execute(t.Context(), json.RawMessage(`{"path":"Capture's 4.20.22 PM.png"}`), nil)
+			if deny {
+				if !errors.Is(err, codingtools.ErrSandboxPolicyDenied) {
+					t.Fatalf("%s fallback to a denied path = %v", mode, err)
+				}
+				continue
+			}
+			if err != nil || !slices.ContainsFunc(blocks, func(b agent.Block) bool {
+				return b.Type == "image" && b.MIMEType == "image/png" && b.Data != ""
+			}) {
+				t.Fatalf("%s read PNG = %+v, err = %v", mode, blocks, err)
+			}
 		}
 	}
 }

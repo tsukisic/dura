@@ -144,7 +144,7 @@ func (m *TreeManager) withRootLease(ctx context.Context, toolName, workDir strin
 	return fn()
 }
 
-// WrapParentTools wraps parent mutating tools ("write", "edit", "bash") and any
+// WrapParentTools wraps parent mutating tools ("edit", "bash") and any
 // FileJournal ReplayContained recovery hooks against the unified write_leases table.
 func WrapParentTools(tools []agent.Tool, mgr *TreeManager, workDir string) []agent.Tool {
 	if mgr == nil || len(tools) == 0 {
@@ -152,7 +152,7 @@ func WrapParentTools(tools []agent.Tool, mgr *TreeManager, workDir string) []age
 	}
 	wrapped := make([]agent.Tool, len(tools))
 	for i, t := range tools {
-		if t != nil && (t.Spec().Name == "write" || t.Spec().Name == "edit" || t.Spec().Name == "bash") {
+		if t != nil && (t.Spec().Name == "edit" || t.Spec().Name == "bash") {
 			wrapped[i] = newLeasedParentTool(t, mgr, workDir)
 		} else {
 			wrapped[i] = t

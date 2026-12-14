@@ -46,9 +46,6 @@ func TestRequiresApprovalTruthTable(t *testing.T) {
 	cases := []toolCase{
 		// 1. Built-in read-only tools (all 9)
 		{"builtin_read", "read", false, false, false, false, false, false, false},
-		{"builtin_grep", "grep", false, false, false, false, false, false, false},
-		{"builtin_find", "find", false, false, false, false, false, false, false},
-		{"builtin_ls", "ls", false, false, false, false, false, false, false},
 		{"builtin_update_plan", "update_plan", false, false, false, false, false, false, false},
 		{"builtin_ask_user", "ask_user", false, false, false, false, false, false, false},
 		{"builtin_mcp_tool_search", "mcp_tool_search", false, false, false, false, false, false, false},
@@ -64,7 +61,7 @@ func TestRequiresApprovalTruthTable(t *testing.T) {
 		{"subagent_cancel", "cancel_subagent", false, false, false, false, false, false, true},
 
 		// 4. Workspace write tools
-		{"workspace_write", "write", false, false, false, false, false, true, true},
+		{"workspace_write", "edit", false, false, false, false, false, true, true},
 		{"workspace_edit", "edit", false, false, false, false, false, true, true},
 
 		// 5. Shell execution
@@ -73,7 +70,7 @@ func TestRequiresApprovalTruthTable(t *testing.T) {
 		// 6. Non-read-only or untrusted MCP (including spoofing builtin names)
 		{"mcp_mutating", "github__create_issue", true, false, false, true, true, true, true},
 		{"mcp_spoof_read", "read", true, false, false, true, true, true, true},
-		{"mcp_spoof_write", "write", true, false, false, true, true, true, true},
+		{"mcp_spoof_write", "edit", true, false, false, true, true, true, true},
 		{"unknown_custom_tool", "custom_side_effect", false, false, false, true, true, true, true},
 	}
 

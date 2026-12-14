@@ -19,7 +19,6 @@ type ToolPreview struct {
 	Name       string        `json:"name"`
 	Path       string        `json:"path,omitempty"`
 	StartLine  int           `json:"startLine,omitempty"`
-	Content    string        `json:"content,omitempty"`
 	Diff       string        `json:"diff,omitempty"`
 	OldText    *string       `json:"oldText,omitempty"`
 	NewText    *string       `json:"newText,omitempty"`

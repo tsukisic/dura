@@ -863,11 +863,7 @@ func (m *TreeManager) buildChildToolsWithCloser(ctx context.Context, root *durab
 		if err != nil {
 			return nil, nil, err
 		}
-		names, err := codingtools.ToolNames(codingtools.ModeReadOnly)
-		if err != nil {
-			return nil, nil, err
-		}
-		names = filterChildBuiltinNames(names, cfg)
+		names := filterChildBuiltinNames([]string{"read"}, cfg)
 		if len(names) > 0 {
 			built, err := codingtools.NewWithBackend(backend, names)
 			if err != nil {
@@ -881,7 +877,7 @@ func (m *TreeManager) buildChildToolsWithCloser(ctx context.Context, root *durab
 		if err != nil {
 			return nil, nil, err
 		}
-		names := filterChildBuiltinNames([]string{"read", "write", "edit"}, cfg)
+		names := filterChildBuiltinNames([]string{"read", "edit"}, cfg)
 		if len(names) > 0 {
 			built, err := codingtools.NewWithBackend(backend, names)
 			if err != nil {

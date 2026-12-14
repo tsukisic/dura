@@ -92,7 +92,7 @@ func TestP0_1_SubagentSymlinkProtectedFilesAndJournalRecoveryBlocked(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	rawTools, err := codingtools.NewWithBackend(backend, []string{"read", "write", "edit"})
+	rawTools, err := codingtools.NewWithBackend(backend, []string{"read", "edit"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,13 +111,13 @@ func TestP0_1_SubagentSymlinkProtectedFilesAndJournalRecoveryBlocked(t *testing.
 		if _, err := byName["read"].Execute(ctx, json.RawMessage(`{"path":"`+alias+`"}`), nil); err == nil {
 			t.Fatalf("read via symlink %q must be rejected", alias)
 		}
-		if _, err := byName["write"].Execute(ctx, json.RawMessage(`{"path":"`+alias+`","content":"PWNED"}`), nil); err == nil {
+		if _, err := byName["edit"].Execute(ctx, json.RawMessage(`{"path":"`+alias+`","content":"PWNED"}`), nil); err == nil {
 			t.Fatalf("write via symlink %q must be rejected", alias)
 		}
-		if _, err := byName["edit"].Execute(ctx, json.RawMessage(`{"path":"`+alias+`","oldText":"INTACT","newText":"PWNED"}`), nil); err == nil {
+		if _, err := byName["edit"].Execute(ctx, json.RawMessage(`{"path":"`+alias+`","edits":[{"oldText":"INTACT","newText":"PWNED"}]}`), nil); err == nil {
 			t.Fatalf("edit via symlink %q must be rejected", alias)
 		}
-		rec := byName["write"].(containedTool).ToolRecovery()
+		rec := byName["edit"].(containedTool).ToolRecovery()
 		if _, err := rec.Prepare(ctx, "k", json.RawMessage(`{"path":"`+alias+`","content":"PWNED"}`)); err == nil {
 			t.Fatalf("journal Prepare via symlink %q must be rejected", alias)
 		}
@@ -139,7 +139,7 @@ func TestP0_1_SubagentSymlinkProtectedFilesAndJournalRecoveryBlocked(t *testing.
 
 	// Test journal Recover tamper defense: prepare on safe.txt, then tamper meta.json
 	// to point to sub.sqlite and ../root.sqlite -> Recover MUST reject and leave files untouched.
-	writeRec := byName["write"].(containedTool).ToolRecovery()
+	writeRec := byName["edit"].(containedTool).ToolRecovery()
 	snapRef, err := writeRec.Prepare(ctx, "k-safe", json.RawMessage(`{"path":"safe.txt","content":"updated"}`))
 	if err != nil {
 		t.Fatalf("Prepare safe.txt: %v", err)
@@ -162,7 +162,7 @@ func TestP0_1_SubagentSymlinkProtectedFilesAndJournalRecoveryBlocked(t *testing.
 		}
 		err := writeRec.Recover(ctx, durable.ToolIntent{
 			ID:          "i1",
-			Name:        "write",
+			Name:        "edit",
 			Arguments:   json.RawMessage(`{"path":"safe.txt","content":"updated"}`),
 			SnapshotRef: snapRef,
 		})
@@ -542,7 +542,7 @@ func TestP1_Tree_3_ParentJournalPrepareHoldsLeaseUntilCleanup(t *testing.T) {
 				Content: []agent.Block{{
 					Type:      "tool_call",
 					ID:        "tc-p1-tree-3",
-					Name:      "write",
+					Name:      "edit",
 					Arguments: json.RawMessage(`{"path":"target.txt","content":"v2"}`),
 				}},
 			}, nil
@@ -556,7 +556,7 @@ func TestP1_Tree_3_ParentJournalPrepareHoldsLeaseUntilCleanup(t *testing.T) {
 	mgr := NewTreeManager(TreeConfig{
 		Provider: prov, Model: "m", WorkDir: workDir, ParentMode: "host", MaxDepth: 1, Journal: j,
 	})
-	rawWrite, err := codingtools.New(workDir, []string{"write"})
+	rawWrite, err := codingtools.New(workDir, []string{"edit"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -584,7 +584,7 @@ func TestP1_Tree_3_ParentJournalPrepareHoldsLeaseUntilCleanup(t *testing.T) {
 	spawnTool := mgr.spawnTool(callerScope{}, mgr.config().effectiveSchemaVersion())
 	_, spawnErr := spawnTool.ExecuteDurable(ctx, durabletool.ToolInvocation{
 		TaskID:    100,
-		Arguments: json.RawMessage(`{"id":"child-conflict","mode":"host","prompt":"write"}`),
+		Arguments: json.RawMessage(`{"id":"child-conflict","mode":"host","prompt":"edit"}`),
 	})
 	if !errors.Is(spawnErr, ErrWriteLeaseConflict) {
 		close(release)
@@ -695,7 +695,7 @@ func TestP1_Hook_3_HostSubagentInheritsParentPreToolUsePolicy(t *testing.T) {
 			mu.Lock()
 			hookEvents = append(hookEvents, ev)
 			mu.Unlock()
-			if ev.ToolName == "write" && strings.Contains(string(ev.Arguments), "forbidden.txt") {
+			if ev.ToolName == "edit" && strings.Contains(string(ev.Arguments), "forbidden.txt") {
 				return durablesession.PreToolUseResult{
 					Decision: durablesession.PreToolDeny,
 					Reason:   "parent policy forbids writing forbidden.txt",
@@ -722,7 +722,7 @@ func TestP1_Hook_3_HostSubagentInheritsParentPreToolUsePolicy(t *testing.T) {
 					Content: []agent.Block{{
 						Type:      "tool_call",
 						ID:        "c-w",
-						Name:      "write",
+						Name:      "edit",
 						Arguments: json.RawMessage(`{"path":"forbidden.txt","content":"bypass"}`),
 					}},
 				}, nil
@@ -775,7 +775,7 @@ func TestP1_Hook_3_HostSubagentInheritsParentPreToolUsePolicy(t *testing.T) {
 	rootSID := s.SessionID()
 	sawChildWrite := false
 	for _, ev := range hookEvents {
-		if ev.ToolName == "write" {
+		if ev.ToolName == "edit" {
 			sawChildWrite = true
 			if ev.SessionID == "" || ev.SessionID == rootSID {
 				t.Fatalf("expected child PreToolUseEvent to carry child's own SessionID distinct from root %q, got %q", rootSID, ev.SessionID)

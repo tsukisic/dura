@@ -48,7 +48,7 @@ func ApprovalStrictnessRank(m ApprovalMode) int {
 // host-interactive tool that never requires approval.
 func IsReadOnlyBuiltinTool(name string) bool {
 	switch name {
-	case "read", "grep", "find", "ls",
+	case "read",
 		"update_plan", "ask_user",
 		"mcp_tool_search",
 		"wait_subagents", "inspect_subagent":
@@ -73,7 +73,7 @@ func IsSubagentControlTool(name string) bool {
 // IsWorkspaceWriteTool reports whether name is a built-in workspace file
 // mutation tool.
 func IsWorkspaceWriteTool(name string) bool {
-	return name == "write" || name == "edit"
+	return name == "edit"
 }
 
 // IsShellTool reports whether name is the built-in shell execution tool.

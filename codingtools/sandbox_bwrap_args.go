@@ -54,15 +54,22 @@ func buildBwrapArgsWithStat(
 		"--dev", "/dev",
 		"--proc", "/proc",
 		"--tmpfs", "/tmp",
-		"--bind", policy.Root, policy.Root,
 	)
+
+	if policy.Root == "/tmp" {
+		return nil, fmt.Errorf("%w: workspace overlaps the private /tmp mount", ErrSandboxPolicyUnenforceable)
+	}
+	if policy.ReadOnly && pathMatchesOrWithin("/tmp", policy.Root) {
+		args = append(args, "--ro-bind", policy.Root, policy.Root)
+	}
+	args = append(args, "--setenv", "TMPDIR", "/tmp")
 
 	// Track which host roots are mounted read-write inside the bwrap namespace.
 	// /tmp (and host os.TempDir()) is replaced by the private --tmpfs /tmp.
 	canonTemp, _ := canonicalizeWithAncestor(os.TempDir(), 0)
-	boundWritable := []string{policy.Root}
+	var boundWritable []string
 	for _, w := range policy.WritableRoots {
-		if w == policy.Root || w == "/tmp" || (canonTemp != "" && w == canonTemp) {
+		if w == "/tmp" || w == canonTemp {
 			continue
 		}
 		info, err := lstat(w)
@@ -99,6 +106,9 @@ func buildBwrapArgsWithStat(
 	var hideTargets []bwrapHideTarget
 	for _, list := range [][]string{policy.DenyRead, policy.ProtectedPaths} {
 		for _, p := range list {
+			if p == "/tmp" {
+				continue // The host directory is already hidden by the private mount.
+			}
 			if _, ok := hideSet[p]; !ok {
 				hideSet[p] = struct{}{}
 				hideTargets = append(hideTargets, bwrapHideTarget{path: p, optional: false})
@@ -106,6 +116,9 @@ func buildBwrapArgsWithStat(
 		}
 	}
 	for _, p := range policy.OptionalDenyRead {
+		if p == "/tmp" {
+			continue
+		}
 		if _, ok := hideSet[p]; !ok {
 			hideSet[p] = struct{}{}
 			hideTargets = append(hideTargets, bwrapHideTarget{path: p, optional: true})
@@ -121,7 +134,7 @@ func buildBwrapArgsWithStat(
 	strictROSet := make(map[string]struct{}, len(policy.DenyWrite))
 	var roPaths []string
 	for _, p := range policy.DenyWrite {
-		if _, hidden := hideSet[p]; hidden {
+		if _, hidden := hideSet[p]; hidden || p == "/tmp" {
 			continue
 		}
 		strictROSet[p] = struct{}{}
@@ -131,7 +144,7 @@ func buildBwrapArgsWithStat(
 
 	var optROPaths []string
 	for _, p := range policy.OptionalDenyWrite {
-		if _, hidden := hideSet[p]; hidden {
+		if _, hidden := hideSet[p]; hidden || p == "/tmp" {
 			continue
 		}
 		if _, strict := strictROSet[p]; strict {

@@ -1,5 +1,5 @@
 // Package filejournal provides zero-copy single-file pre-image crash recovery
-// (durable.ReplayContained) for local write/edit tools without requiring containers.
+// (durable.ReplayContained) for the local edit tool without requiring containers.
 package filejournal
 
 import (
@@ -27,7 +27,7 @@ import (
 var ErrJournalFrozen = errors.New("filejournal: journal is frozen")
 
 // Journal stores single-file pre-images and SHA-256 digests under stateDir so
-// durable ReplayContained write/edit intents can roll back partial or unreceipted
+// durable ReplayContained edit intents can roll back partial or unreceipted
 // mutations and replay cleanly after a crash.
 type Journal struct {
 	mu                      sync.Mutex
@@ -688,8 +688,7 @@ func (j *Journal) CleanupFile(snapID string) {
 	}
 }
 
-// Wrap attaches single-file ReplayContained crash recovery hooks to "write" and
-// "edit" tools while leaving read-only tools ReplaySafe and shell/external tools
+// Wrap attaches single-file ReplayContained crash recovery hooks to "edit" tools while leaving read-only tools ReplaySafe and shell/external tools
 // ReplayUnsafe.
 func Wrap(tools []agent.Tool, j *Journal) []agent.Tool {
 	if j == nil {
@@ -717,7 +716,7 @@ func Wrap(tools []agent.Tool, j *Journal) []agent.Tool {
 	wrapped := make([]agent.Tool, len(tools))
 	for i, t := range tools {
 		switch t.Spec().Name {
-		case "write", "edit":
+		case "edit":
 			wrapped[i] = containedFileTool{inner: t, journal: j, recovery: recovery}
 		default:
 			wrapped[i] = t

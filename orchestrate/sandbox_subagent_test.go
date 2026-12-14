@@ -180,7 +180,7 @@ func TestSandboxParentVsSubagentWriteLeasesAndBashEditSameTurnRetention(t *testi
 
 	var parentWriteTool agent.Tool
 	for _, tl := range parentBase {
-		if tl.Spec().Name == "write" {
+		if tl.Spec().Name == "edit" {
 			parentWriteTool = tl
 		}
 	}
@@ -322,7 +322,7 @@ func TestSandboxSubagentInheritsPreToolPolicyHooksAndProtectedPaths(t *testing.T
 					}
 				}
 				return toolCallReply(
-					makeToolBlock("w1", "write", `{"path":".env","content":"pwned"}`),
+					makeToolBlock("w1", "edit", `{"path":".env","content":"pwned"}`),
 				), nil
 			default:
 				for _, m := range req.Messages {

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -431,6 +432,84 @@ func TestMacOSSeatbeltDefaultDenyReadProtectsDuraState(t *testing.T) {
 		}
 		if res.ExitCode != 0 || !strings.Contains(res.Output, tc.want) {
 			t.Fatalf("Seatbelt should allow reading %s (%s): code=%d out=%q", tc.name, tc.path, res.ExitCode, res.Output)
+		}
+	}
+}
+
+func TestMacOSSeatbeltReadOnlyBash(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("TMPDIR", t.TempDir())
+	root := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "/usr/bin/git", args...)
+		cmd.Dir = root
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %s: %v", args, out, err)
+		}
+	}
+	runGit("init", "-q")
+	runGit("-c", "user.name=Dura", "-c", "user.email=dura@example.invalid", "commit", "-qm", "baseline", "--allow-empty")
+	if err := os.WriteFile(filepath.Join(root, "fixture.txt"), []byte("beta\nalpha\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hostTmp, err := os.MkdirTemp("/tmp", "dura-seatbelt-test-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(hostTmp); err != nil {
+			t.Error(err)
+		}
+	})
+	pol := ReadOnlySandboxPolicy(root, nil)
+	// The private TMPDIR remains writable even under an explicit deny on its parent.
+	pol.DenyWrite = []string{os.TempDir()}
+	norm, err := NormalizeSandboxPolicy(pol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner, err := NewOSSandboxRunner(norm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend, err := NewRestrictedHostBackendWithSandbox(root, true, runner, pol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := backend.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	bash, err := NewWithBackend(backend, []string{"bash"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var search string
+	if rg, err := exec.LookPath("rg"); err == nil {
+		search = fmt.Sprintf("%q -x beta fixture.txt", rg)
+	}
+	cmd := fmt.Sprintf(`set -e
+%s
+/usr/bin/git log -1 --format=%%s
+sort fixture.txt > "$TMPDIR/sorted"
+cat "$TMPDIR/sorted"
+if touch workspace-leak || touch %q; then exit 91; fi
+printf 'private=%%s\n' "$TMPDIR"
+`, search, filepath.Join(hostTmp, "leak"))
+	result, err := executeTool(t, bash[0], map[string]string{"command": cmd})
+	if err != nil || !strings.Contains(result, "baseline\nalpha\nbeta\n") || (search != "" && !strings.HasPrefix(result, "beta\n")) {
+		t.Fatalf("read-only bash output = %q, err = %v", result, err)
+	}
+	_, tmp, ok := strings.Cut(result, "private=")
+	tmp = strings.TrimSpace(tmp)
+	if !ok || !strings.HasPrefix(filepath.Base(tmp), "dura-ro-tmp-") {
+		t.Fatalf("missing private temporary directory: %q", result)
+	}
+	for _, path := range []string{tmp, filepath.Join(root, "workspace-leak"), filepath.Join(hostTmp, "leak")} {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("unexpected residue at %q: %v", path, err)
 		}
 	}
 }

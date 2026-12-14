@@ -440,15 +440,27 @@ func TestCLISymlinkSessionProtectsCanonicalSidecars(t *testing.T) {
 		if backend == nil {
 			t.Fatalf("%s: expected active RestrictedHostBackend", stage)
 		}
+		tools, err := codingtools.NewWithBackend(backend, []string{"edit"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		edit := func(path, content string) error {
+			raw, err := json.Marshal(map[string]string{"path": path, "content": content})
+			if err != nil {
+				return err
+			}
+			_, err = tools[0].Execute(ctx, raw, nil)
+			return err
+		}
 		for _, rel := range []string{
 			"alias.sqlite", "alias.sqlite-wal", "alias.sqlite-shm", "alias.sqlite.dura-owner.lock",
 			"real.sqlite", "real.sqlite-wal", "real.sqlite-shm", "real.sqlite.dura-owner.lock",
 		} {
-			if err := backend.WriteFile(ctx, rel, []byte("tamper")); err == nil {
-				t.Fatalf("%s: expected WriteFile(%q) to be blocked", stage, rel)
+			if err := edit(rel, "tamper"); err == nil {
+				t.Fatalf("%s: expected edit(%q) to be blocked", stage, rel)
 			}
 		}
-		if err := backend.WriteFile(ctx, "ok.txt", []byte("ok")); err != nil {
+		if err := edit("ok.txt", "ok"); err != nil {
 			t.Fatalf("%s: expected normal workspace write to succeed: %v", stage, err)
 		}
 	}

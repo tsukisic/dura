@@ -4,6 +4,7 @@ package codingtools
 
 import (
 	"context"
+	"errors"
 	"os/exec"
 	"strings"
 	"time"
@@ -15,8 +16,8 @@ type fallbackHostRunner struct {
 
 // NewOSSandboxRunner fails closed on platforms without Seatbelt or bwrap unless AllowFallback is true.
 func NewOSSandboxRunner(policy NormalizedSandboxPolicy) (CommandRunner, error) {
-	if !policy.AllowFallback {
-		return nil, ErrSandboxUnavailable
+	if policy.ReadOnly || !policy.AllowFallback {
+		return nil, errors.Join(ErrSandboxUnavailable, ErrSandboxUnsupported)
 	}
 	return &fallbackHostRunner{policy: policy}, nil
 }

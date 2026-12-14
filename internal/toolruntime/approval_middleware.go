@@ -393,7 +393,7 @@ func (m *ApprovalMiddleware) PreToolUse(ctx context.Context, ev durablesession.P
 // gated tool call.
 //   - bash: never rememberable (single-use only).
 //   - MCP tools (including resolved mcp_tool_call): "mcp:<fullName>".
-//   - write/edit: "file:<toolName>:<cleanParentDir>" when path resolves cleanly.
+//   - edit: "file:<toolName>:<cleanParentDir>" when path resolves cleanly.
 //   - subagent control tools: "subagent:<toolName>".
 //   - unknown tools / unresolvable paths: not rememberable.
 func deriveApprovalMemoryKey(targetToolName string, isMCP bool, args json.RawMessage, cwd string) (key, label string, rememberable bool) {

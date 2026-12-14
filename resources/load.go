@@ -174,16 +174,6 @@ func (r *Resources) SystemPrompt(base string) string {
 	return r.assembleSystemPrompt(base, "read")
 }
 
-// SystemPromptWithReader uses the configured prompt or the default preamble.
-// The selected reader determines how models can access the skill files.
-func (r *Resources) SystemPromptWithReader(defaultPrompt, reader string) string {
-	base := r.System
-	if base == "" {
-		base = defaultPrompt
-	}
-	return r.assembleSystemPrompt(base, reader)
-}
-
 func (r *Resources) assembleSystemPrompt(base, reader string) string {
 	var sections []string
 	if base == "" {
@@ -198,31 +188,32 @@ func (r *Resources) assembleSystemPrompt(base, reader string) string {
 	for _, context := range r.Context {
 		sections = append(sections, "## Project context: "+context.Path+"\n\n"+context.Content)
 	}
-	if reader != "" {
-		var skills []string
-		for _, skill := range r.Skills {
-			if !skill.DisableModelInvocation {
-				skills = append(skills, fmt.Sprintf("  <skill>\n    <name>%s</name>\n    <description>%s</description>\n    <location>%s</location>\n  </skill>",
-					html.EscapeString(skill.Name), html.EscapeString(skill.Description), html.EscapeString(skill.Path)))
-			}
-		}
-		if len(skills) != 0 {
-			instruction := "Load a skill's file when the task matches its description."
-			switch reader {
-			case "read":
-				instruction = "Use the read tool to load a skill's file when the task matches its description."
-			case "bash":
-				instruction = "Use bash to load a skill's file when the task matches its description."
-			}
-			sections = append(sections, "The following skills provide specialized instructions for specific tasks.\n"+instruction+
-				"\nResolve relative paths against the skill's directory (parent of SKILL.md). Use absolute paths in tool calls.\n\n"+
-				"<available_skills>\n"+strings.Join(skills, "\n")+"\n</available_skills>")
-		}
+	if skills := r.AvailableSkillsPrompt(reader); skills != "" {
+		sections = append(sections, skills)
 	}
 	if r.CWD != "" {
 		sections = append(sections, "<cwd>\n"+filepath.ToSlash(r.CWD)+"\n</cwd>")
 	}
 	return strings.Join(sections, "\n\n")
+}
+
+// AvailableSkillsPrompt formats the invocable skills for the active file reader.
+func (r *Resources) AvailableSkillsPrompt(reader string) string {
+	if reader == "" {
+		return ""
+	}
+	var skills []string
+	for _, skill := range r.Skills {
+		if !skill.DisableModelInvocation {
+			skills = append(skills, fmt.Sprintf("  <skill>\n    <name>%s</name>\n    <description>%s</description>\n    <location>%s</location>\n  </skill>",
+				html.EscapeString(skill.Name), html.EscapeString(skill.Description), html.EscapeString(skill.Path)))
+		}
+	}
+	if len(skills) == 0 {
+		return ""
+	}
+	return "<available_skills>\nLoad matching skills with " + reader + ". Use absolute paths. Resolve relative references from the skill's directory.\n" +
+		strings.Join(skills, "\n") + "\n</available_skills>"
 }
 
 func (r *Resources) loadContext() {

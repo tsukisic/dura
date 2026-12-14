@@ -227,7 +227,7 @@ func TestApprovalMiddlewareFileParentDirMemoryAndModeClear(t *testing.T) {
 
 	// 1. write in workDir/src/a.go -> remembers file:write:<workDir>/src
 	res, err := mw.PreToolUse(ctx, durablesession.PreToolUseEvent{
-		ToolName:  "write",
+		ToolName:  "edit",
 		CWD:       workDir,
 		Arguments: json.RawMessage(`{"path":"src/a.go","content":"a"}`),
 	})
@@ -241,7 +241,7 @@ func TestApprovalMiddlewareFileParentDirMemoryAndModeClear(t *testing.T) {
 
 	// 2. write in same parent dir workDir/src/b.go -> uses memory (no prompt).
 	res, err = mw.PreToolUse(ctx, durablesession.PreToolUseEvent{
-		ToolName:  "write",
+		ToolName:  "edit",
 		CWD:       workDir,
 		Arguments: json.RawMessage(`{"path":"src/b.go","content":"b"}`),
 	})
@@ -251,7 +251,7 @@ func TestApprovalMiddlewareFileParentDirMemoryAndModeClear(t *testing.T) {
 
 	// 3. write in different parent dir workDir/other/c.go -> prompts again.
 	res, err = mw.PreToolUse(ctx, durablesession.PreToolUseEvent{
-		ToolName:  "write",
+		ToolName:  "edit",
 		CWD:       workDir,
 		Arguments: json.RawMessage(`{"path":"other/c.go","content":"c"}`),
 	})
@@ -261,7 +261,7 @@ func TestApprovalMiddlewareFileParentDirMemoryAndModeClear(t *testing.T) {
 
 	// 4. write with missing path -> DisallowRemember=true, never remembered.
 	res, err = mw.PreToolUse(ctx, durablesession.PreToolUseEvent{
-		ToolName:  "write",
+		ToolName:  "edit",
 		CWD:       workDir,
 		Arguments: json.RawMessage(`{"content":"no path"}`),
 	})
@@ -277,7 +277,7 @@ func TestApprovalMiddlewareFileParentDirMemoryAndModeClear(t *testing.T) {
 		t.Fatal(err)
 	}
 	res, err = mw.PreToolUse(ctx, durablesession.PreToolUseEvent{
-		ToolName:  "write",
+		ToolName:  "edit",
 		CWD:       workDir,
 		Arguments: json.RawMessage(`{"path":"src/a.go","content":"again"}`),
 	})
@@ -288,7 +288,7 @@ func TestApprovalMiddlewareFileParentDirMemoryAndModeClear(t *testing.T) {
 	// 6. ClearMemory (on SandboxMode switch) clears memory.
 	state.ClearMemory()
 	res, err = mw.PreToolUse(ctx, durablesession.PreToolUseEvent{
-		ToolName:  "write",
+		ToolName:  "edit",
 		CWD:       workDir,
 		Arguments: json.RawMessage(`{"path":"src/a.go","content":"again2"}`),
 	})
@@ -320,7 +320,7 @@ func TestApprovalMiddlewareShellHookPriorityAndFailClosed(t *testing.T) {
 		Prompter: prompter,
 	})
 	res, err := mwDeny.PreToolUse(ctx, durablesession.PreToolUseEvent{
-		ToolName:  "write",
+		ToolName:  "edit",
 		Arguments: json.RawMessage(`{"path":"a.txt"}`),
 	})
 	if err != nil || res.Decision != durablesession.PreToolDeny || res.Reason != "blocked by shell hook" || prompter.count() != 0 {
@@ -333,7 +333,7 @@ func TestApprovalMiddlewareShellHookPriorityAndFailClosed(t *testing.T) {
 		Prompter: prompter,
 	})
 	res, err = mwVal.PreToolUse(ctx, durablesession.PreToolUseEvent{
-		ToolName:  "write",
+		ToolName:  "edit",
 		Arguments: json.RawMessage(`{"path":123}`),
 		ValidateArguments: func(json.RawMessage) error {
 			return errors.New("path must be string")
@@ -349,7 +349,7 @@ func TestApprovalMiddlewareShellHookPriorityAndFailClosed(t *testing.T) {
 		Prompter: nil,
 	})
 	res, err = mwNoUI.PreToolUse(ctx, durablesession.PreToolUseEvent{
-		ToolName:  "write",
+		ToolName:  "edit",
 		Arguments: json.RawMessage(`{"path":"a.txt"}`),
 	})
 	if err != nil || res.Decision != durablesession.PreToolDeny {
@@ -567,7 +567,7 @@ func TestApprovalMiddlewareWritePathResolutionMatchesCodingtools(t *testing.T) {
 				t.Fatal(err)
 			}
 			res, err := mw.PreToolUse(ctx, durablesession.PreToolUseEvent{
-				ToolName:  "write",
+				ToolName:  "edit",
 				CWD:       tc.cwd,
 				Arguments: rawArgs,
 			})
@@ -579,11 +579,11 @@ func TestApprovalMiddlewareWritePathResolutionMatchesCodingtools(t *testing.T) {
 				t.Fatalf("DisallowRemember = %v, want %v (req=%+v)", req.DisallowRemember, !tc.wantRememberable, req)
 			}
 			if tc.wantRememberable {
-				wantLabel := "write in " + tc.wantDir
+				wantLabel := "edit in " + tc.wantDir
 				if req.RememberLabel != wantLabel {
 					t.Fatalf("RememberLabel = %q, want %q", req.RememberLabel, wantLabel)
 				}
-				wantKey := "file:write:" + tc.wantDir
+				wantKey := "file:edit:" + tc.wantDir
 				if approved, _ := state.Lookup(wantKey); !approved {
 					t.Fatalf("expected remembered key %q to be stored", wantKey)
 				}

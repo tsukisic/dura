@@ -16,6 +16,8 @@ import (
 )
 
 var (
+	// ErrSandboxUnsupported indicates there is no OS sandbox executable on this host.
+	ErrSandboxUnsupported = errors.New("codingtools: OS sandbox unsupported")
 	// ErrSandboxUnavailable is returned fail-closed when the requested sandbox
 	// backend (sandbox-exec, bwrap) is unavailable and AllowFallback is false.
 	ErrSandboxUnavailable = errors.New("codingtools: sandbox unavailable")
@@ -23,15 +25,16 @@ var (
 	// cannot enforce a declared policy rule (e.g. missing DenyWrite target inside
 	// a writable root on bwrap when StrictMissingDenyWrite is true).
 	ErrSandboxPolicyUnenforceable = errors.New("codingtools: sandbox policy unenforceable")
-	// ErrSandboxPolicyDenied is returned when a file or search operation violates
+	// ErrSandboxPolicyDenied is returned when a file operation violates
 	// DenyRead, DenyWrite, ProtectedPaths, or WritableRoots.
 	ErrSandboxPolicyDenied = errors.New("codingtools: path denied by sandbox policy")
 )
 
 // SandboxPolicy declares the unified target-authorization policy enforced by
-// file tools, pure-Go search, filejournal recovery, and OS sandboxes. Zero values are strict (AllowNetwork: false, AllowFallback: false).
+// file tools, filejournal recovery, and OS sandboxes. Zero values are strict (AllowNetwork: false, AllowFallback: false).
 type SandboxPolicy struct {
 	Root                   string   `json:"root"`
+	ReadOnly               bool     `json:"read_only,omitempty"`
 	WritableRoots          []string `json:"writable_roots,omitempty"`
 	ReadableRoots          []string `json:"readable_roots,omitempty"`
 	DenyRead               []string `json:"deny_read,omitempty"`
@@ -138,7 +141,7 @@ func ReadOnlySandboxPolicy(root string, readableRoots []string) SandboxPolicy {
 		Root:                   root,
 		ReadableRoots:          slices.Clone(readableRoots),
 		OptionalDenyRead:       defaultDenyReadPaths(),
-		DenyWrite:              []string{root, os.TempDir()},
+		ReadOnly:               true,
 		AllowExternalRead:      true,
 		AllowNetwork:           false,
 		AllowFallback:          false,
@@ -150,6 +153,7 @@ func ReadOnlySandboxPolicy(root string, readableRoots []string) SandboxPolicy {
 // SandboxPolicy ready for deterministic hashing and enforcement.
 type NormalizedSandboxPolicy struct {
 	Root                   string   `json:"root"`
+	ReadOnly               bool     `json:"read_only,omitempty"`
 	WritableRoots          []string `json:"writable_roots"`
 	ReadableRoots          []string `json:"readable_roots,omitempty"`
 	DenyRead               []string `json:"deny_read"`
@@ -196,14 +200,17 @@ func NormalizeSandboxPolicy(p SandboxPolicy) (NormalizedSandboxPolicy, error) {
 	}
 
 	rawWritable := p.WritableRoots
-	if len(rawWritable) == 0 {
+	if p.ReadOnly && (len(rawWritable) != 0 || p.AllowNetwork || p.AllowFallback) {
+		return NormalizedSandboxPolicy{}, errors.New("codingtools: read-only policy cannot grant writable roots, network, or host fallback")
+	}
+	if !p.ReadOnly && len(rawWritable) == 0 {
 		rawWritable = []string{canonRoot, os.TempDir()}
 	}
 	writableRoots, err := normalizePolicyList(absRoot, canonRoot, rawWritable, false)
 	if err != nil {
 		return NormalizedSandboxPolicy{}, fmt.Errorf("codingtools: normalize WritableRoots: %w", err)
 	}
-	if !slices.Contains(writableRoots, canonRoot) {
+	if !p.ReadOnly && !slices.Contains(writableRoots, canonRoot) {
 		writableRoots = append(writableRoots, canonRoot)
 		slices.Sort(writableRoots)
 	}
@@ -234,6 +241,7 @@ func NormalizeSandboxPolicy(p SandboxPolicy) (NormalizedSandboxPolicy, error) {
 
 	return NormalizedSandboxPolicy{
 		Root:                   canonRoot,
+		ReadOnly:               p.ReadOnly,
 		WritableRoots:          writableRoots,
 		ReadableRoots:          readableRoots,
 		DenyRead:               denyRead,
@@ -455,6 +463,7 @@ func normalizeExternalPathList(absRoot, canonRoot string, raw []string) ([]strin
 func (p NormalizedSandboxPolicy) PolicyHash() string {
 	payload, _ := json.Marshal(struct {
 		Root                   string   `json:"root"`
+		ReadOnly               bool     `json:"read_only,omitempty"`
 		WritableRoots          []string `json:"writable_roots"`
 		ReadableRoots          []string `json:"readable_roots,omitempty"`
 		DenyRead               []string `json:"deny_read"`
@@ -468,6 +477,7 @@ func (p NormalizedSandboxPolicy) PolicyHash() string {
 		StrictMissingDenyWrite bool     `json:"strict_missing_deny_write"`
 	}{
 		Root:                   p.Root,
+		ReadOnly:               p.ReadOnly,
 		WritableRoots:          nonNilSlice(p.WritableRoots),
 		ReadableRoots:          p.ReadableRoots,
 		DenyRead:               nonNilSlice(p.DenyRead),

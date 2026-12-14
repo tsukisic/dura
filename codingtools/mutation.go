@@ -3,12 +3,11 @@ package codingtools
 import (
 	"container/list"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"unicode/utf8"
 
@@ -84,14 +83,6 @@ func LockMutationPath(ctx context.Context, key string) (context.Context, func(),
 	return context.WithValue(ctx, mutationLockContextKey{}, key), release, nil
 }
 
-func mutateFile(ctx context.Context, path string, run func() error) error {
-	key, err := CanonicalMutationKey(path)
-	if err != nil {
-		return err
-	}
-	return mutateFileWithKey(ctx, key, run)
-}
-
 func mutateFileWithKey(ctx context.Context, key string, run func() error) error {
 	if bound, ok := BoundMutationTarget(ctx); ok {
 		if bound != key {
@@ -141,90 +132,56 @@ func mutationKey(path string, links int) (string, error) {
 	return filepath.Join(key, filepath.Base(path)), nil
 }
 
-func writeTool(ctx context.Context, cwd string, raw json.RawMessage, _ func(string)) ([]agent.Block, error) {
-	path, content, err := decodeWriteArgs(raw)
-	if err != nil {
+// overwriteInParent captures a bounded preview and atomically replaces the file
+// under the same pinned parent used for targeted edits.
+func overwriteInParent(ctx context.Context, parent *os.Root, base, path, content string) ([]agent.Block, error) {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	target := resolvePath(cwd, path)
-	var pre filePreImage
-	err = mutateFile(ctx, target, func() error {
-		if err := os.MkdirAll(filepath.Dir(target), 0o777); err != nil {
-			return err
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		var preErr error
-		if pre, preErr = readPreImage(target); preErr != nil {
-			return preErr
-		}
-		if err := os.WriteFile(target, []byte(content), 0o666); err != nil {
-			return err
-		}
-		return ctx.Err()
-	})
-	if err != nil {
+	var before *string
+	info, err := parent.Lstat(base)
+	exists := err == nil
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+	case err != nil:
 		return nil, err
-	}
-	return writeSuccessResult(path, content, pre), nil
-}
-
-// filePreImage is the pre-write state of a write target. Content stays nil when
-// the target exists but is too large or not valid UTF-8 to embed in a preview.
-type filePreImage struct {
-	exists  bool
-	content *string
-}
-
-// readPreImage captures the current regular file at target for preview purposes.
-func readPreImage(target string) (filePreImage, error) {
-	info, err := os.Stat(target)
-	if errors.Is(err, os.ErrNotExist) {
-		return filePreImage{}, nil
-	}
-	if err != nil {
-		return filePreImage{}, err
-	}
-	if !info.Mode().IsRegular() || info.Size() > maxPreviewDiffBytes {
-		return filePreImage{exists: true}, nil
-	}
-	raw, err := os.ReadFile(target)
-	if err != nil {
-		return filePreImage{}, err
-	}
-	return newPreImage(raw), nil
-}
-
-func newPreImage(raw []byte) filePreImage {
-	if len(raw) > maxPreviewDiffBytes || !utf8.Valid(raw) {
-		return filePreImage{exists: true}
-	}
-	content := strings.TrimPrefix(string(raw), "\ufeff")
-	return filePreImage{exists: true, content: &content}
-}
-
-func writeSuccessResult(path, content string, pre filePreImage) []agent.Block {
-	output := &headOutput{maxLines: maxLines}
-	for line := range strings.SplitSeq(strings.TrimSuffix(content, "\n"), "\n") {
-		output.add(line, len(line))
-		if output.limitedBy != "" {
+	case !info.Mode().IsRegular():
+		return nil, fmt.Errorf("cannot overwrite %s: expected a regular file", path)
+	case info.Size() <= maxPreviewDiffBytes:
+		f, err := openFileNoFollow(parent, base, os.O_RDONLY)
+		if errors.Is(err, os.ErrPermission) {
 			break
 		}
-	}
-	var notice string
-	if output.limitedBy != "" {
-		notice = fmt.Sprintf("[Showing first %d lines of the written file]", output.lineCount)
-	}
-	preview := ToolPreview{Name: "write", Path: path, Content: output.text.String(), Notice: notice}
-	switch {
-	case !pre.exists:
-		// A new file has no pre-image; an empty NewText marks it explicitly.
-		if len(content) <= maxPreviewDiffBytes && utf8.ValidString(content) {
-			preview.NewText = &content
+		if err != nil {
+			return nil, err
 		}
-	case pre.content != nil && previewTextFits(*pre.content, content):
-		preview.OldText, preview.NewText = pre.content, &content
+		raw, err := io.ReadAll(io.LimitReader(f, maxPreviewDiffBytes+1))
+		if err := errors.Join(err, f.Close()); err != nil {
+			return nil, err
+		}
+		if len(raw) <= maxPreviewDiffBytes && utf8.Valid(raw) {
+			text := string(raw)
+			before = &text
+		}
 	}
-	return previewResult("Successfully wrote to "+path, preview)
+	var perm os.FileMode
+	if exists {
+		perm = info.Mode().Perm()
+	}
+	if err := atomicWriteInParentRoot(ctx, parent, base, []byte(content), perm, exists); err != nil {
+		return nil, err
+	}
+
+	preview := ToolPreview{Name: "edit", Path: path, StartLine: 1}
+	if !exists || before != nil {
+		oldText := ""
+		if before != nil {
+			oldText = *before
+		}
+		if previewTextFits(oldText, content) {
+			preview.OldText, preview.NewText = before, &content
+		}
+		preview.Diff = editDiff(oldText, content, []editSpan{{0, len(oldText), 0, len(content)}})
+	}
+	return previewResult("Successfully wrote to "+path, preview), nil
 }

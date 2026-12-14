@@ -611,7 +611,7 @@ func (f *StandardSessionFactory) prepareRuntime(ctx context.Context, params Sess
 
 	var system string
 	if createJournal {
-		system = f.renderSystemPrompt(params, resolved.ProjectTrusted, cand.Tools, mcpMgr)
+		system = f.renderSystemPrompt(params, resolved.ProjectTrusted, cand, resolved.ApprovalMode, mcpMgr)
 	}
 
 	return &preparedRuntime{
@@ -632,13 +632,13 @@ func (f *StandardSessionFactory) prepareRuntime(ctx context.Context, params Sess
 	}, nil
 }
 
-func (f *StandardSessionFactory) renderSystemPrompt(params SessionOpenParams, projectTrusted bool, tools []agent.Tool, mcpMgr *mcpclient.Manager) string {
+func (f *StandardSessionFactory) renderSystemPrompt(params SessionOpenParams, projectTrusted bool, cand *toolruntime.Candidate, approval policy.ApprovalMode, mcpMgr *mcpclient.Manager) string {
 	system := params.System
 	if system == "" {
 		system = f.cfg.System
 	}
 	if system != "" {
-		return mcpclient.WithDeferredCatalog(system, tools)
+		return mcpclient.WithDeferredCatalog(system, cand.Tools)
 	}
 	var res *resources.Resources
 	if strings.TrimSpace(f.cfg.HomeDir) != "" {
@@ -646,7 +646,7 @@ func (f *StandardSessionFactory) renderSystemPrompt(params SessionOpenParams, pr
 			res = loaded
 		}
 	}
-	return toolruntime.AssembleSystemPrompt(res, tools, mcpMgr)
+	return toolruntime.AssembleSystemPrompt(res, cand, approval, mcpMgr)
 }
 
 // BuildToolCatalog constructs a candidate live tool catalog for fingerprint
@@ -1107,7 +1107,16 @@ func (s *standardManagedSession) SetApprovalMode(ctx context.Context, mode strin
 	if s.interaction == nil {
 		return acp.SessionSnapshot{}, errors.New("daemon: session has no interactive approval state")
 	}
-	if err := s.interaction.setApprovalMode(ctx, mode); err != nil {
+	if err := s.ds.WithTurnAdmissionLock(func(_ bool) error {
+		if err := s.interaction.setApprovalMode(ctx, mode); err != nil {
+			return err
+		}
+		s.mu.Lock()
+		s.system = toolruntime.UpdatePromptApproval(s.system, policy.ApprovalMode(s.interaction.mode()))
+		s.ds.SetSystemPrompt(s.system)
+		s.mu.Unlock()
+		return nil
+	}); err != nil {
 		return acp.SessionSnapshot{}, err
 	}
 	return s.Snapshot(), nil
@@ -1174,7 +1183,7 @@ func (s *standardManagedSession) preparePolicyCandidate(ctx context.Context, nex
 	if err != nil {
 		return nil, err
 	}
-	nextSystem := s.factory.renderSystemPrompt(s.params, s.projectTrusted, cand.Tools, s.mcpMgr)
+	nextSystem := s.factory.renderSystemPrompt(s.params, s.projectTrusted, cand, policy.ApprovalMode(s.ApprovalMode()), s.mcpMgr)
 	return &PreparedModeSwitch{
 		Mode:                 nextPol.StoredModeString(),
 		SandboxPolicyJSON:    cand.SandboxPolicyJSON,
@@ -1222,7 +1231,8 @@ func (s *standardManagedSession) CommitModeSwitch(
 			}
 		}
 		var setErr error
-		drained, setErr = s.setExecution(s.provider, prep.System, prep.Tools)
+		nextSystem := toolruntime.UpdatePromptApproval(prep.System, policy.ApprovalMode(s.interaction.mode()))
+		drained, setErr = s.setExecution(s.provider, nextSystem, prep.Tools)
 		var postErr error
 		if afterSetExec != nil {
 			postErr = afterSetExec(setErr)
@@ -1261,7 +1271,7 @@ func (s *standardManagedSession) CommitModeSwitch(
 		if s.treeMgr != nil {
 			s.treeMgr.SetJournal(s.journal)
 		}
-		s.system = prep.System
+		s.system = nextSystem
 		s.mode = prep.Mode
 		s.effPolicy = prep.effPolicy
 		s.policySnapshotJSON = prep.PolicyJSON

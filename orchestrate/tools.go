@@ -282,7 +282,7 @@ func (m *TreeManager) spawnTool(scope callerScope, schemaVersion int) durabletoo
 				"properties": {
 					"id": {"type": "string", "description": "Optional unique subagent identifier"},
 					"prompt": {"type": "string", "description": "Initial task instruction for the subagent"},
-					"role": {"type": "string", "enum": ["explorer", "worker"], "description": "Subagent role: explorer (default, read-only + search + read-only MCP) or worker (inherits parent sandbox, network, and tools with bash)"},
+					"role": {"type": "string", "enum": ["explorer", "worker"], "description": "Subagent role: explorer (default, read-only + read-only MCP) or worker (inherits parent sandbox, network, and tools with bash)"},
 					"mode": {"type": "string", "enum": ["explorer", "worker", "readonly", "sandbox", "host"], "description": "Optional alias for role (default explorer)"},
 					"work_dir": {"type": "string", "description": "Working directory inside parent work_dir (default parent work_dir)"},
 					"wait": {"type": "boolean", "description": "Wait for the first turn to finish before returning (default false)"}

@@ -1023,7 +1023,7 @@ func TestACPSlashCommandsLoopPolicyInheritanceOnExecution(t *testing.T) {
 	if slices.Contains(gotTools, "spawn_agent") {
 		t.Fatalf("scheduled job re-enabled agents=on despite session agents=off: tools=%v", gotTools)
 	}
-	if slices.Contains(gotTools, "write") || slices.Contains(gotTools, "edit") {
+	if slices.Contains(gotTools, "edit") {
 		t.Fatalf("scheduled job lost read-only mode: tools=%v", gotTools)
 	}
 

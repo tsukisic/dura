@@ -83,7 +83,11 @@ func isForbiddenSubagentPath(rel string) bool {
 
 func (b *confinedSubagentBackend) resolveAuthorizedPath(rawPath string, write bool) (string, error) {
 	if pol := b.inner.SandboxPolicy(); pol != nil {
-		canonAbs, err := b.inner.ResolveAuthorizedTarget(rawPath, write)
+		resolve := func(path string) (string, error) { return b.inner.ResolveAuthorizedTarget(path, false) }
+		if write {
+			resolve = b.inner.ResolveAuthorizedWriteTarget
+		}
+		canonAbs, err := resolve(rawPath)
 		if err != nil {
 			return "", err
 		}
@@ -190,19 +194,10 @@ func (b *confinedSubagentBackend) ResolveAuthorizedWriteTarget(rawPath string) (
 	return b.validateAbsolutePath(rawPath)
 }
 
-func (b *confinedSubagentBackend) Root() string            { return b.inner.Root() }
-func (b *confinedSubagentBackend) ReadOnly() bool          { return b.inner.ReadOnly() }
-func (b *confinedSubagentBackend) ReadableRoots() []string { return b.inner.ReadableRoots() }
+func (b *confinedSubagentBackend) Root() string   { return b.inner.Root() }
+func (b *confinedSubagentBackend) ReadOnly() bool { return b.inner.ReadOnly() }
 func (b *confinedSubagentBackend) Version() string {
 	return "subagent/" + b.inner.Version()
-}
-
-func (b *confinedSubagentBackend) SandboxPolicy() *codingtools.NormalizedSandboxPolicy {
-	return b.inner.SandboxPolicy()
-}
-
-func (b *confinedSubagentBackend) SearchOpenProbe() func(string) {
-	return b.inner.SearchOpenProbe()
 }
 
 func (b *confinedSubagentBackend) Close() error {
@@ -212,20 +207,15 @@ func (b *confinedSubagentBackend) Close() error {
 	return b.inner.Close()
 }
 
-func (b *confinedSubagentBackend) ReadFile(ctx context.Context, relPath string) ([]byte, error) {
-	rel, err := b.resolveAuthorizedPath(relPath, false)
-	if err != nil {
-		return nil, err
+func (b *confinedSubagentBackend) OpenRead(ctx context.Context, path string) (*os.File, string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
 	}
-	return b.inner.ReadFile(ctx, rel)
-}
-
-func (b *confinedSubagentBackend) WriteFile(ctx context.Context, relPath string, data []byte) error {
-	rel, err := b.resolveAuthorizedPath(relPath, true)
+	rel, err := b.resolveAuthorizedPath(path, false)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
-	return b.inner.WriteFile(ctx, rel, data)
+	return b.inner.OpenRead(ctx, rel)
 }
 
 func (b *confinedSubagentBackend) validateLockedWriteRel(boundRel string) (string, error) {
@@ -242,20 +232,12 @@ func (b *confinedSubagentBackend) validateLockedWriteRel(boundRel string) (strin
 	return rel, nil
 }
 
-func (b *confinedSubagentBackend) WriteLockedRel(ctx context.Context, boundRel string, data []byte) error {
+func (b *confinedSubagentBackend) OverwriteLockedRel(ctx context.Context, boundRel, displayPath, content string) ([]agent.Block, error) {
 	rel, err := b.validateLockedWriteRel(boundRel)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return b.inner.WriteLockedRel(ctx, rel, data)
-}
-
-func (b *confinedSubagentBackend) EditFile(ctx context.Context, relPath string, transform func([]byte) ([]byte, error)) error {
-	rel, err := b.resolveAuthorizedPath(relPath, true)
-	if err != nil {
-		return err
-	}
-	return b.inner.EditFile(ctx, rel, transform)
+	return b.inner.OverwriteLockedRel(ctx, rel, displayPath, content)
 }
 
 func (b *confinedSubagentBackend) EditLockedRel(ctx context.Context, boundRel string, transform func([]byte) ([]byte, error)) error {
@@ -264,40 +246,6 @@ func (b *confinedSubagentBackend) EditLockedRel(ctx context.Context, boundRel st
 		return err
 	}
 	return b.inner.EditLockedRel(ctx, rel, transform)
-}
-
-func (b *confinedSubagentBackend) Stat(ctx context.Context, relPath string) (os.FileInfo, error) {
-	rel, err := b.resolveAuthorizedPath(relPath, false)
-	if err != nil {
-		return nil, err
-	}
-	return b.inner.Stat(ctx, rel)
-}
-
-func (b *confinedSubagentBackend) ReadDir(ctx context.Context, relPath string) ([]os.DirEntry, error) {
-	rel, err := b.resolveAuthorizedPath(relPath, false)
-	if err != nil {
-		return nil, err
-	}
-	entries, err := b.inner.ReadDir(ctx, rel)
-	if err != nil {
-		return nil, err
-	}
-	if b.inner.SandboxPolicy() == nil {
-		return entries, nil
-	}
-	filtered := make([]os.DirEntry, 0, len(entries))
-	for _, entry := range entries {
-		childRel := entry.Name()
-		if rel != "." {
-			childRel = filepath.Join(rel, entry.Name())
-		}
-		if isForbiddenSubagentPath(childRel) {
-			continue
-		}
-		filtered = append(filtered, entry)
-	}
-	return filtered, nil
 }
 
 func (b *confinedSubagentBackend) RunCommand(ctx context.Context, command string, timeout time.Duration, update func(string)) (codingtools.CommandResult, error) {
@@ -323,7 +271,7 @@ func wrapSubagentJournalTools(tools []agent.Tool, backend *confinedSubagentBacke
 	out := make([]agent.Tool, len(wrapped))
 	for i, t := range wrapped {
 		name := t.Spec().Name
-		if name != "write" && name != "edit" {
+		if name != "edit" {
 			out[i] = t
 			continue
 		}
