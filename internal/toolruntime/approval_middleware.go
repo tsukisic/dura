@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -13,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/codingtools"
 	"github.com/tsukisic/dura/durablesession"
 	"github.com/tsukisic/dura/internal/policy"
 	"github.com/tsukisic/dura/mcpclient"
@@ -188,6 +190,18 @@ func NewApprovalMiddleware(cfg ApprovalMiddlewareConfig) *ApprovalMiddleware {
 // PreToolFailPolicy keeps the approval gate fail-closed on middleware error.
 func (m *ApprovalMiddleware) PreToolFailPolicy() durablesession.FailPolicy {
 	return durablesession.FailClosed
+}
+
+// WithToolLookup returns a shallow copy of the middleware sharing the same
+// ApprovalState, Prompter, SandboxMode, SessionID, and Base hooks while
+// resolving tools against lookup (e.g. a subagent's own filtered catalog).
+func (m *ApprovalMiddleware) WithToolLookup(lookup func(string) agent.Tool) durablesession.HookMiddleware {
+	if m == nil {
+		return nil
+	}
+	cp := *m
+	cp.lookupTool = lookup
+	return &cp
 }
 
 func (m *ApprovalMiddleware) SessionStart(ctx context.Context, ev durablesession.SessionStartEvent) (durablesession.SessionStartResult, error) {
@@ -414,19 +428,34 @@ func resolveTargetParentDir(args json.RawMessage, cwd string) (string, bool) {
 	if err := json.Unmarshal(args, &parsed); err != nil {
 		return "", false
 	}
-	rawPath := strings.TrimSpace(parsed.Path)
+	rawPath := parsed.Path
 	if rawPath == "" {
 		return "", false
 	}
-	p := rawPath
-	if !filepath.IsAbs(p) {
-		cwd = strings.TrimSpace(cwd)
-		if cwd == "" {
+	// Mirror codingtools.ResolvePath checks without trimming meaningful filename
+	// whitespace so empty-after-@, unexpandable ~, or relative paths with no CWD
+	// remain non-rememberable instead of resolving to an inaccurate directory.
+	normalized := strings.TrimPrefix(rawPath, "@")
+	if normalized == "" {
+		return "", false
+	}
+	normalized = strings.Map(func(r rune) rune {
+		if r == '\u00a0' || r >= '\u2000' && r <= '\u200a' || r == '\u202f' || r == '\u205f' || r == '\u3000' {
+			return ' '
+		}
+		return r
+	}, normalized)
+	isTilde := normalized == "~" || strings.HasPrefix(normalized, "~"+string(filepath.Separator))
+	if isTilde {
+		if _, err := os.UserHomeDir(); err != nil {
 			return "", false
 		}
-		p = filepath.Join(cwd, p)
 	}
-	abs, err := filepath.Abs(p)
+	if !isTilde && !filepath.IsAbs(normalized) && strings.TrimSpace(cwd) == "" {
+		return "", false
+	}
+	resolved := codingtools.ResolvePath(cwd, rawPath)
+	abs, err := filepath.Abs(resolved)
 	if err != nil {
 		return "", false
 	}

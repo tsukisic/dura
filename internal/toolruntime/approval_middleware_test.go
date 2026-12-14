@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/codingtools"
 	"github.com/tsukisic/dura/durablesession"
 	"github.com/tsukisic/dura/internal/policy"
 	"github.com/tsukisic/dura/mcpclient"
@@ -477,5 +478,120 @@ func TestApprovalSummaryOnlyUnwrapsDeferredArguments(t *testing.T) {
 	}
 	if !strings.Contains(prompter.last().Summary, `"target":"prod"`) {
 		t.Fatalf("direct MCP summary dropped sibling fields: %q", prompter.last().Summary)
+	}
+}
+
+func TestApprovalMiddlewareWritePathResolutionMatchesCodingtools(t *testing.T) {
+	home := t.TempDir()
+	workDir := t.TempDir()
+	t.Setenv("HOME", home)
+	ctx := t.Context()
+
+	state, err := NewApprovalState(policy.ApprovalAsk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompter := &stubApprovalPrompter{
+		handler: func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+			return ApprovalAllowAlways, nil
+		},
+	}
+	mw := NewApprovalMiddleware(ApprovalMiddlewareConfig{
+		State:       state,
+		Prompter:    prompter,
+		SandboxMode: func() policy.SandboxMode { return policy.SandboxDangerFullAccess },
+	})
+
+	cases := []struct {
+		name             string
+		rawPath          string
+		cwd              string
+		wantRememberable bool
+		wantDir          string
+	}{
+		{
+			name:             "tilde_expands_to_home",
+			rawPath:          "~/config/file.txt",
+			cwd:              workDir,
+			wantRememberable: true,
+			wantDir:          filepath.Join(home, "config"),
+		},
+		{
+			name:             "at_prefix_with_tilde",
+			rawPath:          "@~/config/other.txt",
+			cwd:              workDir,
+			wantRememberable: true,
+			wantDir:          filepath.Join(home, "config"),
+		},
+		{
+			name:             "at_prefix_relative",
+			rawPath:          "@src/file.go",
+			cwd:              workDir,
+			wantRememberable: true,
+			wantDir:          filepath.Join(workDir, "src"),
+		},
+		{
+			name:             "unicode_nbsp_normalized",
+			rawPath:          "my\u00a0dir/file.go",
+			cwd:              workDir,
+			wantRememberable: true,
+			wantDir:          filepath.Join(workDir, "my dir"),
+		},
+		{
+			name:             "leading_space_preserved",
+			rawPath:          " leadingspace/file.go",
+			cwd:              workDir,
+			wantRememberable: true,
+			wantDir:          filepath.Join(workDir, " leadingspace"),
+		},
+		{
+			name:             "bare_at_not_rememberable",
+			rawPath:          "@",
+			cwd:              workDir,
+			wantRememberable: false,
+		},
+		{
+			name:             "relative_without_cwd_not_rememberable",
+			rawPath:          "src/file.go",
+			cwd:              "",
+			wantRememberable: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			state.ClearMemory()
+			before := prompter.count()
+			rawArgs, err := json.Marshal(map[string]any{"path": tc.rawPath, "content": "x"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := mw.PreToolUse(ctx, durablesession.PreToolUseEvent{
+				ToolName:  "write",
+				CWD:       tc.cwd,
+				Arguments: rawArgs,
+			})
+			if err != nil || res.Decision != durablesession.PreToolAllow || prompter.count() != before+1 {
+				t.Fatalf("PreToolUse(%q): res=%+v err=%v prompts=%d", tc.rawPath, res, err, prompter.count()-before)
+			}
+			req := prompter.last()
+			if req.DisallowRemember == tc.wantRememberable {
+				t.Fatalf("DisallowRemember = %v, want %v (req=%+v)", req.DisallowRemember, !tc.wantRememberable, req)
+			}
+			if tc.wantRememberable {
+				wantLabel := "write in " + tc.wantDir
+				if req.RememberLabel != wantLabel {
+					t.Fatalf("RememberLabel = %q, want %q", req.RememberLabel, wantLabel)
+				}
+				wantKey := "file:write:" + tc.wantDir
+				if approved, _ := state.Lookup(wantKey); !approved {
+					t.Fatalf("expected remembered key %q to be stored", wantKey)
+				}
+				// Verify exact parity with codingtools.ResolvePath for the target directory.
+				if gotExecDir := filepath.Dir(filepath.Clean(codingtools.ResolvePath(tc.cwd, tc.rawPath))); gotExecDir != tc.wantDir {
+					t.Fatalf("codingtools.ResolvePath dir = %q, want %q", gotExecDir, tc.wantDir)
+				}
+			}
+		})
 	}
 }
