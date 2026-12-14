@@ -19,8 +19,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const daemonSchema = `
-CREATE TABLE IF NOT EXISTS supervised_runs (
+const supervisedRunsTableColumnsDDL = `
 	session_id TEXT PRIMARY KEY,
 	session_db TEXT NOT NULL UNIQUE,
 	journal_dir TEXT NOT NULL DEFAULT '',
@@ -32,7 +31,7 @@ CREATE TABLE IF NOT EXISTS supervised_runs (
 	acknowledged_intents_json TEXT NOT NULL DEFAULT '[]',
 	model TEXT NOT NULL DEFAULT '',
 	thinking_level TEXT NOT NULL DEFAULT '',
-	approval_mode TEXT NOT NULL DEFAULT 'auto' CHECK (approval_mode IN ('auto', 'ask')),
+	approval_mode TEXT NOT NULL DEFAULT 'auto' CHECK (approval_mode IN ('auto', 'external', 'ask')),
 	active_exec_mode TEXT NOT NULL DEFAULT 'workspace-write',
 	active_sandbox_policy_json TEXT NOT NULL DEFAULT '',
 	pending_exec_mode TEXT NOT NULL DEFAULT '',
@@ -48,7 +47,10 @@ CREATE TABLE IF NOT EXISTS supervised_runs (
 	last_error TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL
-);
+`
+
+const daemonSchema = `
+CREATE TABLE IF NOT EXISTS supervised_runs (` + supervisedRunsTableColumnsDDL + `);
 
 CREATE TABLE IF NOT EXISTS scheduled_jobs (
 	id TEXT PRIMARY KEY,
@@ -335,11 +337,14 @@ func migrateTableColumns(ctx context.Context, db *sql.DB, table string, alters [
 
 func migrateDaemonPolicyColumns(ctx context.Context, db *sql.DB) error {
 	if err := migrateTableColumns(ctx, db, "supervised_runs", []columnMigration{
-		{"approval_mode", `ALTER TABLE supervised_runs ADD COLUMN approval_mode TEXT NOT NULL DEFAULT 'auto' CHECK (approval_mode IN ('auto', 'ask'))`},
+		{"approval_mode", `ALTER TABLE supervised_runs ADD COLUMN approval_mode TEXT NOT NULL DEFAULT 'auto' CHECK (approval_mode IN ('auto', 'external', 'ask'))`},
 		{"policy_snapshot_version", `ALTER TABLE supervised_runs ADD COLUMN policy_snapshot_version INTEGER NOT NULL DEFAULT 0`},
 		{"active_policy_json", `ALTER TABLE supervised_runs ADD COLUMN active_policy_json TEXT NOT NULL DEFAULT ''`},
 		{"pending_policy_json", `ALTER TABLE supervised_runs ADD COLUMN pending_policy_json TEXT NOT NULL DEFAULT ''`},
 	}); err != nil {
+		return err
+	}
+	if err := ensureSupervisedRunsApprovalCheck(ctx, db); err != nil {
 		return err
 	}
 	if err := migrateTableColumns(ctx, db, "scheduled_jobs", []columnMigration{
@@ -350,6 +355,60 @@ func migrateDaemonPolicyColumns(ctx context.Context, db *sql.DB) error {
 	return migrateTableColumns(ctx, db, "event_queue", []columnMigration{
 		{"policy_json", `ALTER TABLE event_queue ADD COLUMN policy_json TEXT NOT NULL DEFAULT ''`},
 	})
+}
+
+// ensureSupervisedRunsApprovalCheck losslessly rebuilds legacy supervised_runs
+// tables whose CHECK constraint only permitted ('auto', 'ask') so that
+// 'external' can be stored without breaking databases whose physical column
+// order shifted via historical ALTER TABLE ADD COLUMN statements.
+func ensureSupervisedRunsApprovalCheck(ctx context.Context, db *sql.DB) error {
+	var tableSQL string
+	if err := db.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'supervised_runs'`).Scan(&tableSQL); err != nil {
+		return fmt.Errorf("read supervised_runs schema: %w", err)
+	}
+	if strings.Contains(tableSQL, "'external'") {
+		return nil
+	}
+
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire sqlite connection for approval_mode migration: %w", err)
+	}
+	defer func() {
+		if closeErr := conn.Close(); closeErr != nil {
+			slog.Warn("daemon: close migration sqlite conn", "error", closeErr)
+		}
+	}()
+
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return fmt.Errorf("begin supervised_runs migration: %w", err)
+	}
+	rollback := func(cause error) error {
+		if _, rbErr := conn.ExecContext(context.WithoutCancel(ctx), `ROLLBACK`); rbErr != nil {
+			return errors.Join(cause, fmt.Errorf("rollback supervised_runs migration: %w", rbErr))
+		}
+		return cause
+	}
+
+	if _, err := conn.ExecContext(ctx, `DROP TABLE IF EXISTS supervised_runs_v2`); err != nil {
+		return rollback(fmt.Errorf("drop stale supervised_runs_v2: %w", err))
+	}
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE supervised_runs_v2 (`+supervisedRunsTableColumnsDDL+`)`); err != nil {
+		return rollback(fmt.Errorf("create supervised_runs_v2: %w", err))
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO supervised_runs_v2 (`+supervisedRunCols+`) SELECT `+supervisedRunCols+` FROM supervised_runs`); err != nil {
+		return rollback(fmt.Errorf("copy supervised_runs rows: %w", err))
+	}
+	if _, err := conn.ExecContext(ctx, `DROP TABLE supervised_runs`); err != nil {
+		return rollback(fmt.Errorf("drop legacy supervised_runs: %w", err))
+	}
+	if _, err := conn.ExecContext(ctx, `ALTER TABLE supervised_runs_v2 RENAME TO supervised_runs`); err != nil {
+		return rollback(fmt.Errorf("rename supervised_runs_v2: %w", err))
+	}
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return rollback(fmt.Errorf("commit supervised_runs migration: %w", err))
+	}
+	return nil
 }
 
 // Close closes the underlying SQLite handle.
@@ -435,16 +494,25 @@ func (s *Store) UpsertSupervisedRun(ctx context.Context, r SupervisedRun) error 
 	if r.State == "" {
 		r.State = RunStateIdle
 	}
+	explicitApproval := strings.TrimSpace(r.ApprovalMode) != ""
+	approvalMode := string(policy.ApprovalAuto)
+	if explicitApproval {
+		parsed, err := policy.ParseApprovalMode(r.ApprovalMode)
+		if err != nil {
+			return fmt.Errorf("daemon: invalid approval_mode %q: %w", r.ApprovalMode, err)
+		}
+		approvalMode = string(parsed)
+	}
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO supervised_runs (
 			session_id, session_db, journal_dir, cwd, source, state, reason,
-			incident_seq, acknowledged_intents_json, model, thinking_level,
+			incident_seq, acknowledged_intents_json, model, thinking_level, approval_mode,
 			active_exec_mode, active_sandbox_policy_json,
 			pending_exec_mode, pending_sandbox_policy_json,
 			policy_snapshot_version, active_policy_json, pending_policy_json,
 			base_turn_key, active_attempt_key, attempt_count, next_retry_at,
 			ephemeral_mcp_bound, last_error, created_at, updated_at
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(session_id) DO UPDATE SET
 			session_db = excluded.session_db,
 			journal_dir = excluded.journal_dir,
@@ -454,6 +522,7 @@ func (s *Store) UpsertSupervisedRun(ctx context.Context, r SupervisedRun) error 
 			reason = excluded.reason,
 			model = CASE WHEN excluded.model <> '' THEN excluded.model ELSE supervised_runs.model END,
 			thinking_level = CASE WHEN excluded.thinking_level <> '' THEN excluded.thinking_level ELSE supervised_runs.thinking_level END,
+			approval_mode = CASE WHEN ? <> 0 THEN excluded.approval_mode ELSE supervised_runs.approval_mode END,
 			active_exec_mode = excluded.active_exec_mode,
 			active_sandbox_policy_json = excluded.active_sandbox_policy_json,
 			pending_exec_mode = excluded.pending_exec_mode,
@@ -469,12 +538,13 @@ func (s *Store) UpsertSupervisedRun(ctx context.Context, r SupervisedRun) error 
 			last_error = excluded.last_error,
 			updated_at = excluded.updated_at`,
 		r.SessionID, r.SessionDB, r.JournalDir, r.CWD, r.Source, r.State, r.Reason,
-		r.IncidentSeq, r.AcknowledgedIntentsJSON, r.Model, r.ThinkingLevel,
+		r.IncidentSeq, r.AcknowledgedIntentsJSON, r.Model, r.ThinkingLevel, approvalMode,
 		r.ActiveExecMode, r.ActiveSandboxPolicyJSON,
 		r.PendingExecMode, r.PendingSandboxPolicyJSON,
 		r.PolicySnapshotVersion, r.ActivePolicyJSON, r.PendingPolicyJSON,
 		r.BaseTurnKey, r.ActiveAttemptKey, r.AttemptCount, r.NextRetryAt,
 		boolToInt(r.EphemeralMCPBound), r.LastError, r.CreatedAt, r.UpdatedAt,
+		boolToInt(explicitApproval),
 	)
 	return err
 }
@@ -627,9 +697,13 @@ func (s *Store) RollbackModeSwitchPending(ctx context.Context, sessionID string)
 
 // SetApprovalMode persists a session's explicit policy independently of turn state.
 func (s *Store) SetApprovalMode(ctx context.Context, sessionID, mode string) error {
+	parsed, err := policy.ParseApprovalMode(mode)
+	if err != nil {
+		return fmt.Errorf("daemon: unsupported approval mode %q: %w", mode, err)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	result, err := s.db.ExecContext(ctx, "UPDATE supervised_runs SET approval_mode = ? WHERE session_id = ?", mode, sessionID)
+	result, err := s.db.ExecContext(ctx, "UPDATE supervised_runs SET approval_mode = ? WHERE session_id = ?", string(parsed), sessionID)
 	if err != nil {
 		return err
 	}

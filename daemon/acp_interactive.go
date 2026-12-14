@@ -9,109 +9,96 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/tsukisic/dura/acp"
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/codingtools"
-	"github.com/tsukisic/dura/durablesession"
+	"github.com/tsukisic/dura/internal/policy"
 	"github.com/tsukisic/dura/internal/toolruntime"
-	"github.com/tsukisic/dura/mcpclient"
-	"github.com/tsukisic/dura/trace"
 )
 
 // Approval modes exposed as the ACP "approval" config option.
 const (
-	approvalModeAuto = "auto"
-	approvalModeAsk  = "ask"
+	approvalModeAuto     = string(policy.ApprovalAuto)
+	approvalModeExternal = string(policy.ApprovalExternal)
+	approvalModeAsk      = string(policy.ApprovalAsk)
 )
 
-// readOnlyToolNames are the tools that never need interactive approval: they
-// cannot mutate the workspace or execute commands.
-var readOnlyToolNames = []string{
-	"read",
-	"grep",
-	"find",
-	"ls",
-	mcpclient.DeferredToolSearchName,
-	toolruntime.UpdatePlanToolName,
-	toolruntime.AskUserToolName,
-}
-
-func isReadOnlyToolName(name string) bool {
-	return slices.Contains(readOnlyToolNames, name)
-}
-
-// acpInteractionState holds the per-session interactive ACP state: the approval
-// mode, the user's remembered per-tool decisions, and the bridge of the
-// connection currently driving a turn.
+// acpInteractionState holds the per-session interactive ACP state: the shared
+// approval state (mode + remembered decisions) and the bridge of the connection
+// currently driving a turn.
 type acpInteractionState struct {
 	sessionID string
 	store     *Store
+	approval  *toolruntime.ApprovalState
 
-	mu            sync.Mutex
-	approvalMode  string
-	approvedTools map[string]bool
-	rejectedTools map[string]bool
-	activeBridge  acp.ClientBridge
+	mu           sync.Mutex
+	activeBridge acp.ClientBridge
 }
 
 func newACPInteractionState(sessionID, mode string, store *Store) (*acpInteractionState, error) {
-	if mode == "" {
+	if strings.TrimSpace(mode) == "" {
 		mode = approvalModeAuto
 	}
-	if mode != approvalModeAuto && mode != approvalModeAsk {
+	parsed, err := policy.ParseApprovalMode(mode)
+	if err != nil {
 		return nil, fmt.Errorf("daemon: unsupported saved approval mode %q", mode)
 	}
+	approval, err := toolruntime.NewApprovalState(parsed)
+	if err != nil {
+		return nil, err
+	}
 	return &acpInteractionState{
-		sessionID:     sessionID,
-		approvalMode:  mode,
-		store:         store,
-		approvedTools: make(map[string]bool),
-		rejectedTools: make(map[string]bool),
+		sessionID: sessionID,
+		store:     store,
+		approval:  approval,
 	}, nil
 }
 
-func (s *acpInteractionState) mode() string {
-	if s == nil {
-		return approvalModeAuto
+func (s *acpInteractionState) initMode(mode policy.ApprovalMode) error {
+	if s == nil || s.approval == nil {
+		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.approvalMode
+	if mode == "" {
+		mode = policy.ApprovalAuto
+	}
+	return s.approval.SetMode(mode)
 }
 
-// setApprovalMode switches between "auto" and "ask" and forgets remembered
-// decisions so a new mode never inherits an old blanket approval.
+func (s *acpInteractionState) mode() string {
+	if s == nil || s.approval == nil {
+		return approvalModeAuto
+	}
+	return string(s.approval.Mode())
+}
+
+// setApprovalMode switches between "auto", "external", and "ask", persists the
+// new mode in daemon.db, and forgets remembered decisions so a new mode never
+// inherits stale approvals.
 func (s *acpInteractionState) setApprovalMode(ctx context.Context, mode string) error {
-	trimmed := strings.ToLower(strings.TrimSpace(mode))
-	if trimmed != approvalModeAuto && trimmed != approvalModeAsk {
+	parsed, err := policy.ParseApprovalMode(mode)
+	if err != nil {
 		return fmt.Errorf("daemon: unsupported approval mode %q", mode)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.approvalMode == trimmed {
+	if s.approval.Mode() == parsed {
 		return nil
 	}
 	if s.store == nil {
 		return errors.New("daemon: no approval mode store")
 	}
-	if err := s.store.SetApprovalMode(ctx, s.sessionID, trimmed); err != nil {
+	if err := s.store.SetApprovalMode(ctx, s.sessionID, string(parsed)); err != nil {
 		return fmt.Errorf("persist approval mode: %w", err)
 	}
-	s.approvalMode = trimmed
-	s.approvedTools = make(map[string]bool)
-	s.rejectedTools = make(map[string]bool)
-	return nil
+	return s.approval.SetMode(parsed)
 }
 
-func (s *acpInteractionState) isAskMode() bool {
-	if s == nil {
-		return false
+func (s *acpInteractionState) clearMemory() {
+	if s == nil || s.approval == nil {
+		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.approvalMode == approvalModeAsk
+	s.approval.ClearMemory()
 }
 
 func (s *acpInteractionState) bindBridge(bridge acp.ClientBridge) {
@@ -132,156 +119,42 @@ func (s *acpInteractionState) bridge() acp.ClientBridge {
 	return s.activeBridge
 }
 
-// toolMemory reports the remembered always-allow / always-reject decision.
-func (s *acpInteractionState) toolMemory(toolName string) (approved, rejected bool) {
-	if s == nil {
-		return false, false
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.approvedTools[toolName], s.rejectedTools[toolName]
+// acpApprovalPrompter adapts an attached ACP ClientBridge to the shared
+// toolruntime.ApprovalPrompter interface.
+type acpApprovalPrompter struct {
+	state *acpInteractionState
 }
 
-func (s *acpInteractionState) rememberTool(toolName string, approved bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if approved {
-		s.approvedTools[toolName] = true
-		delete(s.rejectedTools, toolName)
-		return
+func (p acpApprovalPrompter) RequestApproval(ctx context.Context, req toolruntime.ApprovalRequest) (toolruntime.ApprovalDecision, error) {
+	if p.state == nil {
+		return toolruntime.ApprovalCancelled, fmt.Errorf("%w: no ACP client is attached", toolruntime.ErrApprovalPrompterUnavailable)
 	}
-	s.rejectedTools[toolName] = true
-	delete(s.approvedTools, toolName)
-}
-
-// sessionHookMiddleware wraps the configured shell hooks with interactive tool
-// approval. Shell hooks keep priority: only an explicit allow reaches the user.
-type sessionHookMiddleware struct {
-	base         durablesession.HookMiddleware
-	state        *acpInteractionState
-	readOnlyTool func(string) bool
-}
-
-var _ durablesession.HookMiddleware = (*sessionHookMiddleware)(nil)
-var _ durablesession.PreToolFailPolicyProvider = (*sessionHookMiddleware)(nil)
-
-// PreToolFailPolicy keeps a broken gate closed: an approval that cannot be
-// evaluated must never let a mutating tool through.
-func (m *sessionHookMiddleware) PreToolFailPolicy() durablesession.FailPolicy {
-	return durablesession.FailClosed
-}
-
-func (m *sessionHookMiddleware) SessionStart(ctx context.Context, ev durablesession.SessionStartEvent) (durablesession.SessionStartResult, error) {
-	if m.base == nil {
-		return durablesession.SessionStartResult{}, nil
-	}
-	return m.base.SessionStart(ctx, ev)
-}
-
-func (m *sessionHookMiddleware) BeforePrompt(ctx context.Context, ev durablesession.BeforePromptEvent) (durablesession.BeforePromptResult, error) {
-	if m.base == nil {
-		return durablesession.BeforePromptResult{}, nil
-	}
-	return m.base.BeforePrompt(ctx, ev)
-}
-
-func (m *sessionHookMiddleware) PostToolUse(ctx context.Context, ev durablesession.PostToolUseEvent) (durablesession.PostToolUseResult, error) {
-	if m.base == nil {
-		return durablesession.PostToolUseResult{}, nil
-	}
-	return m.base.PostToolUse(ctx, ev)
-}
-
-func (m *sessionHookMiddleware) TurnEnd(ctx context.Context, ev durablesession.TurnEndEvent) error {
-	if m.base == nil {
-		return nil
-	}
-	return m.base.TurnEnd(ctx, ev)
-}
-
-func (m *sessionHookMiddleware) SubagentStop(ctx context.Context, ev durablesession.SubagentStopEvent) error {
-	if m.base == nil {
-		return nil
-	}
-	return m.base.SubagentStop(ctx, ev)
-}
-
-// PreToolUse gates a tool call on the user's approval when the session runs in
-// "ask" mode. Anything that is not a recognized approval is denied.
-func (m *sessionHookMiddleware) PreToolUse(ctx context.Context, ev durablesession.PreToolUseEvent) (durablesession.PreToolUseResult, error) {
-	allow := durablesession.PreToolUseResult{Decision: durablesession.PreToolAllow}
-	effectiveArgs := ev.Arguments
-	if m.base != nil {
-		res, err := m.base.PreToolUse(ctx, ev)
-		// A shell hook that denies, parks or errors outranks user approval.
-		if err != nil || (res.Decision != "" && res.Decision != durablesession.PreToolAllow) || res.Sleep != nil {
-			return res, err
-		}
-		allow = res
-		if allow.Decision == "" {
-			allow.Decision = durablesession.PreToolAllow
-		}
-		if updated := bytes.TrimSpace(res.UpdatedInput); len(updated) > 0 && !bytes.Equal(updated, []byte("null")) {
-			effectiveArgs = updated
-		}
-	}
-	if !m.state.isAskMode() {
-		return allow, nil
-	}
-	deny := func(reason string) (durablesession.PreToolUseResult, error) {
-		return durablesession.PreToolUseResult{Decision: durablesession.PreToolDeny, Reason: reason}, nil
-	}
-	if isReadOnlyToolName(ev.ToolName) {
-		return allow, nil
-	}
-	if m.readOnlyTool != nil && m.readOnlyTool(ev.ToolName) {
-		return allow, nil
-	}
-	if !json.Valid(effectiveArgs) {
-		return deny("invalid tool arguments: expected valid JSON")
-	}
-	if ev.ValidateArguments != nil {
-		if err := ev.ValidateArguments(effectiveArgs); err != nil {
-			return deny("invalid tool arguments: " + err.Error())
-		}
-	}
-	started := time.Now()
-	approved, rejected := m.state.toolMemory(ev.ToolName)
-	if approved {
-		trace.Observe(ctx, "approval", "remembered_allow", started)
-		return allow, nil
-	}
-	if rejected {
-		trace.Observe(ctx, "approval", "remembered_reject", started)
-		return deny("tool call rejected by user")
-	}
-	bridge := m.state.bridge()
+	bridge := p.state.bridge()
 	if bridge == nil {
-		trace.Observe(ctx, "approval", "client_unavailable", started)
-		return deny("interactive approval required but no ACP client is attached")
+		return toolruntime.ApprovalCancelled, fmt.Errorf("%w: no ACP client is attached", toolruntime.ErrApprovalPrompterUnavailable)
 	}
 	decision, err := bridge.RequestPermission(ctx, acp.PermissionRequest{
-		SessionID:  m.state.sessionID,
-		ToolCallID: ev.ToolCallID,
-		ToolName:   ev.ToolName,
-		RawInput:   effectiveArgs,
+		SessionID:        p.state.sessionID,
+		ToolCallID:       req.ToolCallID,
+		ToolName:         req.ToolName,
+		RawInput:         req.RawInput,
+		DisallowRemember: req.DisallowRemember,
+		RememberLabel:    req.RememberLabel,
 	})
 	if err != nil {
-		trace.Observe(ctx, "approval", "error", started)
-		return deny("tool call approval failed: " + err.Error())
+		return toolruntime.ApprovalCancelled, err
 	}
-	trace.Observe(ctx, "approval", string(decision), started)
 	switch decision {
 	case acp.PermissionAllowOnce:
-		return allow, nil
+		return toolruntime.ApprovalAllowOnce, nil
 	case acp.PermissionAllowAlways:
-		m.state.rememberTool(ev.ToolName, true)
-		return allow, nil
+		return toolruntime.ApprovalAllowAlways, nil
+	case acp.PermissionRejectOnce:
+		return toolruntime.ApprovalRejectOnce, nil
 	case acp.PermissionRejectAlways:
-		m.state.rememberTool(ev.ToolName, false)
-		return deny("tool call rejected by user")
+		return toolruntime.ApprovalRejectAlways, nil
 	default:
-		return deny("tool call rejected by user")
+		return toolruntime.ApprovalCancelled, nil
 	}
 }
 

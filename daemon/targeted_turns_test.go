@@ -315,7 +315,7 @@ func (s recoverySessionCloseProbe) Close() error {
 }
 
 func TestSupervisorRecoverySerializesACPAttachment(t *testing.T) {
-	for _, mode := range []string{approvalModeAsk, approvalModeAuto} {
+	for _, mode := range []string{approvalModeAsk, approvalModeExternal, approvalModeAuto} {
 		t.Run(mode, func(t *testing.T) {
 			checkACPRecoveryHandoff(t, mode)
 		})

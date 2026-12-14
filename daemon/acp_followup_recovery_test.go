@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -60,6 +61,11 @@ func TestACPFollowUpKeepsOwnSupervisedReceiptAcrossRestart(t *testing.T) {
 	t.Setenv("HOME", home)
 	t.Setenv("DURA_DATA_DIR", dataDir)
 	t.Setenv("DURA_MEMORY_DIR", t.TempDir())
+	// Follow-up recovery tests unattended turn adoption without an interactive
+	// ACP client bridge; configure approvalMode=auto via user settings.
+	if err := os.WriteFile(filepath.Join(home, "settings.json"), []byte(`{"approvalMode":"auto"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	entered, release := make(chan struct{}), make(chan struct{})
 	committed, returnFollowUp := make(chan struct{}), make(chan struct{})
 	defer close(returnFollowUp)
