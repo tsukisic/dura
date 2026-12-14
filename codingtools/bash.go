@@ -16,9 +16,55 @@ import (
 	"github.com/tsukisic/dura/agent"
 )
 
+// DefaultBashTimeout is the fallback execution timeout applied by the bash tool
+// when the caller does not specify an explicit timeout.
+const DefaultBashTimeout = 120 * time.Second
+
+// defaultBashTimeout can be overridden by package tests to shorten timeout tests.
+var defaultBashTimeout = DefaultBashTimeout
+
+var nonInteractiveEnvDefaults = []struct {
+	key   string
+	value string
+}{
+	{key: "GIT_TERMINAL_PROMPT", value: "0"},
+	{key: "GIT_SSH_COMMAND", value: "ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=2"},
+	{key: "GCM_INTERACTIVE", value: "never"},
+}
+
+// nonInteractiveCommandEnv returns a copy of base (or os.Environ() when base is
+// empty) with non-interactive Git/SSH defaults injected only for keys not
+// already present in the environment.
+func nonInteractiveCommandEnv(base []string) []string {
+	if len(base) == 0 {
+		base = os.Environ()
+	}
+	env := make([]string, len(base), len(base)+len(nonInteractiveEnvDefaults))
+	copy(env, base)
+	present := make(map[string]struct{}, len(nonInteractiveEnvDefaults))
+	for _, entry := range env {
+		if key, _, ok := strings.Cut(entry, "="); ok {
+			present[key] = struct{}{}
+		}
+	}
+	for _, def := range nonInteractiveEnvDefaults {
+		if _, exists := present[def.key]; !exists {
+			env = append(env, def.key+"="+def.value)
+		}
+	}
+	return env
+}
+
 type bashArgs struct {
 	Command *string
 	Timeout *float64
+}
+
+func (args bashArgs) effectiveTimeout() time.Duration {
+	if args.Timeout != nil {
+		return time.Duration(*args.Timeout * float64(time.Second))
+	}
+	return defaultBashTimeout
 }
 
 func decodeBashArgs(raw json.RawMessage) (bashArgs, error) {
@@ -40,10 +86,11 @@ func decodeBashArgs(raw json.RawMessage) (bashArgs, error) {
 }
 
 func (args bashArgs) context(ctx context.Context) (context.Context, context.CancelFunc) {
-	if args.Timeout == nil {
+	timeout := args.effectiveTimeout()
+	if timeout <= 0 {
 		return ctx, func() {}
 	}
-	return context.WithTimeoutCause(ctx, time.Duration(*args.Timeout*float64(time.Second)), errBashTimeout)
+	return context.WithTimeoutCause(ctx, timeout, errBashTimeout)
 }
 
 func bashTool(ctx context.Context, cwd string, raw json.RawMessage, update func(string)) ([]agent.Block, error) {
@@ -84,7 +131,7 @@ func (args bashArgs) interruptionStatus(ctx context.Context, result processResul
 	if !errors.Is(context.Cause(ctx), errBashTimeout) {
 		return "Command aborted"
 	}
-	status := fmt.Sprintf("Command timed out after %g seconds", *args.Timeout)
+	status := fmt.Sprintf("Command timed out after %g seconds", args.effectiveTimeout().Seconds())
 	if result.exitObserved {
 		status += fmt.Sprintf(". The shell exited with code %d, but background processes it started kept the output open until the timeout.", exitCode(result.waitErr))
 	}
@@ -138,6 +185,7 @@ func runBashOutput(ctx context.Context, cwd, command string, output bashOutput) 
 	}
 	cmd := exec.Command("bash", "-c", command)
 	cmd.Dir = cwd
+	cmd.Env = nonInteractiveCommandEnv(cmd.Env)
 	return runExecOutput(ctx, cmd, output)
 }
 

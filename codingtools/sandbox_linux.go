@@ -60,6 +60,7 @@ func (r *BwrapRunner) Run(ctx context.Context, cwd, command string, timeout time
 		} else {
 			cmd.Dir = r.policy.Root
 		}
+		cmd.Env = nonInteractiveCommandEnv(cmd.Env)
 		return runExecCmd(ctx, cmd, timeout, update)
 	}
 	args, err := BuildBwrapArgs(r.policy, cwd, command)
@@ -67,5 +68,6 @@ func (r *BwrapRunner) Run(ctx context.Context, cwd, command string, timeout time
 		return CommandResult{}, err
 	}
 	cmd := exec.Command(r.bwrapPath, args...)
+	cmd.Env = nonInteractiveCommandEnv(cmd.Env)
 	return runExecCmd(ctx, cmd, timeout, update)
 }
