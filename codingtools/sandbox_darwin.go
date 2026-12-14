@@ -119,9 +119,9 @@ func buildSeatbeltProfile(policy NormalizedSandboxPolicy) (string, error) {
 	b.WriteString("(allow file-ioctl)\n")
 	b.WriteString("(allow pseudo-tty)\n")
 
-	// File reads: allow globally first, then explicitly deny DenyRead + ProtectedPaths.
+	// File reads: allow globally first, then explicitly deny DenyRead + OptionalDenyRead + ProtectedPaths.
 	b.WriteString("(allow file-read*)\n")
-	readDenies := mergeSortedUnique(policy.DenyRead, policy.ProtectedPaths)
+	readDenies := mergeSortedUnique(mergeSortedUnique(policy.DenyRead, policy.OptionalDenyRead), policy.ProtectedPaths)
 	for _, p := range readDenies {
 		esc, err := escapeSBPLString(p)
 		if err != nil {

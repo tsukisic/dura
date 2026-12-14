@@ -534,3 +534,154 @@ func TestBwrapWorkspaceWriteEmptyRepoAndReadableRoots(t *testing.T) {
 		t.Fatalf("sandbox grep leaked DenyRead inside ReadableRoot: out=%+v err=%v", grepDeniedOut, err)
 	}
 }
+
+func TestDefaultDenyReadPathsAndOptionalDenyReadBwrap(t *testing.T) {
+	home := t.TempDir()
+	canonHome, err := filepath.EvalSymlinks(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", canonHome)
+	unsetEnvForTest(t, "DURA_HOME")
+	unsetEnvForTest(t, "DURA_DATA_DIR")
+	xdgConfig := filepath.Join(canonHome, ".xdg-config")
+	t.Setenv("XDG_CONFIG_HOME", xdgConfig)
+	memDir := filepath.Join(canonHome, ".agents", "memory")
+	t.Setenv("DURA_MEMORY_DIR", memDir)
+
+	userCfgDir, err := os.UserConfigDir()
+	if err != nil {
+		t.Fatalf("os.UserConfigDir: %v", err)
+	}
+	wantDefaultDataDir, err := canonicalizeWithAncestor(filepath.Join(userCfgDir, "dura"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Default env: covers original 5 + ~/.dura/{models.json,sessions,journals} + UserConfigDir/dura.
+	pol := WorkspaceWriteSandboxPolicy(canonHome, false, nil)
+	if len(pol.DenyRead) != 0 {
+		t.Fatalf("default credentials should live in OptionalDenyRead, got DenyRead=%v", pol.DenyRead)
+	}
+	norm, err := NormalizeSandboxPolicy(pol)
+	if err != nil {
+		t.Fatalf("NormalizeSandboxPolicy: %v", err)
+	}
+	for _, want := range []string{
+		filepath.Join(canonHome, ".ssh"),
+		filepath.Join(canonHome, ".aws"),
+		filepath.Join(canonHome, ".gnupg"),
+		filepath.Join(canonHome, ".config", "gh"),
+		filepath.Join(canonHome, ".netrc"),
+		filepath.Join(canonHome, ".dura", "models.json"),
+		filepath.Join(canonHome, ".dura", "sessions"),
+		filepath.Join(canonHome, ".dura", "journals"),
+		wantDefaultDataDir,
+	} {
+		if !slices.Contains(norm.OptionalDenyRead, want) {
+			t.Errorf("OptionalDenyRead missing %q; got %v", want, norm.OptionalDenyRead)
+		}
+		if err := norm.CheckRead(want); !errors.Is(err, ErrSandboxPolicyDenied) {
+			t.Errorf("CheckRead(%q) = %v, want ErrSandboxPolicyDenied", want, err)
+		}
+	}
+	// AGENTS.md, skills/, settings.json, and markdown memory dir remain readable.
+	for _, allowed := range []string{
+		filepath.Join(canonHome, ".dura", "AGENTS.md"),
+		filepath.Join(canonHome, ".dura", "skills", "demo", "SKILL.md"),
+		filepath.Join(canonHome, ".dura", "settings.json"),
+		filepath.Join(memDir, "notes.md"),
+	} {
+		if err := norm.CheckRead(allowed); err != nil {
+			t.Errorf("CheckRead(%q) should be allowed, got %v", allowed, err)
+		}
+	}
+
+	// 2. Custom DURA_HOME & DURA_DATA_DIR override default paths.
+	customDuraHome := filepath.Join(canonHome, "custom-dura")
+	customDataDir := filepath.Join(canonHome, "custom-data")
+	t.Setenv("DURA_HOME", customDuraHome)
+	t.Setenv("DURA_DATA_DIR", customDataDir)
+
+	customPol := WorkspaceWriteSandboxPolicy(canonHome, false, nil)
+	customNorm, err := NormalizeSandboxPolicy(customPol)
+	if err != nil {
+		t.Fatalf("NormalizeSandboxPolicy custom env: %v", err)
+	}
+	for _, want := range []string{
+		filepath.Join(customDuraHome, "models.json"),
+		filepath.Join(customDuraHome, "sessions"),
+		filepath.Join(customDuraHome, "journals"),
+		customDataDir,
+	} {
+		if !slices.Contains(customNorm.OptionalDenyRead, want) {
+			t.Errorf("custom OptionalDenyRead missing %q; got %v", want, customNorm.OptionalDenyRead)
+		}
+	}
+
+	// 3. PolicyHash includes OptionalDenyRead and preserves legacy 9-field hash when empty.
+	legacyBase := SandboxPolicy{
+		Root:                   canonHome,
+		WritableRoots:          []string{canonHome, os.TempDir()},
+		DenyRead:               []string{filepath.Join(canonHome, "explicit-secret")},
+		DenyWrite:              []string{filepath.Join(canonHome, ".env")},
+		ProtectedPaths:         []string{filepath.Join(canonHome, "db.sqlite")},
+		AllowNetwork:           false,
+		AllowFallback:          false,
+		StrictMissingDenyWrite: true,
+	}
+	legacyNorm, err := NormalizeSandboxPolicy(legacyBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withOptRead := legacyBase
+	withOptRead.OptionalDenyRead = []string{filepath.Join(customDuraHome, "models.json")}
+	withOptReadNorm, err := NormalizeSandboxPolicy(withOptRead)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if withOptReadNorm.PolicyHash() == legacyNorm.PolicyHash() {
+		t.Fatalf("PolicyHash did not change when OptionalDenyRead was set")
+	}
+
+	// 4. Linux bwrap with Root == $HOME succeeds when most OptionalDenyRead entries are ENOENT,
+	//    while hiding the ones that DO exist (file -> /dev/null, dir -> tmpfs remount-ro).
+	if err := os.MkdirAll(filepath.Join(customDuraHome, "sessions"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	modelsFile := filepath.Join(customDuraHome, "models.json")
+	if err := os.WriteFile(modelsFile, []byte(`{"endpoints":{}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(customDataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	args, err := BuildBwrapArgs(customNorm, canonHome, "echo ok")
+	if err != nil {
+		t.Fatalf("BuildBwrapArgs(Root == HOME with missing OptionalDenyRead): %v", err)
+	}
+	joined := strings.Join(args, " ")
+	for _, want := range []string{
+		"--ro-bind /dev/null " + modelsFile,
+		"--tmpfs " + filepath.Join(customDuraHome, "sessions") + " --remount-ro " + filepath.Join(customDuraHome, "sessions"),
+		"--tmpfs " + customDataDir + " --remount-ro " + customDataDir,
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("bwrap args missing %q\nfull args: %s", want, joined)
+		}
+	}
+	// Missing OptionalDenyRead (e.g. ~/.aws) must be skipped, not mounted.
+	if strings.Contains(joined, filepath.Join(canonHome, ".aws")) {
+		t.Errorf("missing OptionalDenyRead ~/.aws should be skipped in bwrap args: %s", joined)
+	}
+	// Explicit missing DenyRead under Root == $HOME still fails closed.
+	strictPol := customPol
+	strictPol.DenyRead = []string{filepath.Join(canonHome, "explicit-missing-secret")}
+	strictNorm, err := NormalizeSandboxPolicy(strictPol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := BuildBwrapArgs(strictNorm, canonHome, "echo ok"); !errors.Is(err, ErrSandboxPolicyUnenforceable) {
+		t.Fatalf("missing explicit DenyRead must still fail closed with ErrSandboxPolicyUnenforceable, got %v", err)
+	}
+}

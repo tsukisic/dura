@@ -35,6 +35,7 @@ type SandboxPolicy struct {
 	WritableRoots          []string `json:"writable_roots,omitempty"`
 	ReadableRoots          []string `json:"readable_roots,omitempty"`
 	DenyRead               []string `json:"deny_read,omitempty"`
+	OptionalDenyRead       []string `json:"optional_deny_read,omitempty"`
 	DenyWrite              []string `json:"deny_write,omitempty"`
 	OptionalDenyWrite      []string `json:"optional_deny_write,omitempty"`
 	ProtectedPaths         []string `json:"protected_paths,omitempty"`
@@ -43,53 +44,77 @@ type SandboxPolicy struct {
 	StrictMissingDenyWrite bool     `json:"strict_missing_deny_write"`
 }
 
+// defaultDenyReadPaths returns the default credential and Dura runtime state
+// paths blocked from reads across sandboxed modes. Missing paths are skipped on
+// bwrap (via OptionalDenyRead) while remaining strictly denied in file tools
+// and macOS Seatbelt.
+func defaultDenyReadPaths() []string {
+	var paths []string
+	home, homeErr := os.UserHomeDir()
+	home = strings.TrimSpace(home)
+	if homeErr == nil && home != "" {
+		paths = append(paths,
+			filepath.Join(home, ".ssh"),
+			filepath.Join(home, ".aws"),
+			filepath.Join(home, ".gnupg"),
+			filepath.Join(home, ".config", "gh"),
+			filepath.Join(home, ".netrc"),
+		)
+	}
+
+	duraHome := strings.TrimSpace(os.Getenv("DURA_HOME"))
+	if duraHome == "" && homeErr == nil && home != "" {
+		duraHome = filepath.Join(home, ".dura")
+	}
+	if duraHome != "" {
+		paths = append(paths,
+			filepath.Join(duraHome, "models.json"),
+			filepath.Join(duraHome, "sessions"),
+			filepath.Join(duraHome, "journals"),
+		)
+	}
+
+	dataDir := strings.TrimSpace(os.Getenv("DURA_DATA_DIR"))
+	if dataDir == "" {
+		if cfgDir, err := os.UserConfigDir(); err == nil && strings.TrimSpace(cfgDir) != "" {
+			dataDir = filepath.Join(cfgDir, "dura")
+		}
+	}
+	if dataDir != "" {
+		paths = append(paths, dataDir)
+	}
+	return paths
+}
+
 // DefaultSandboxPolicy builds a strict default SandboxPolicy anchored at root.
 func DefaultSandboxPolicy(root string) SandboxPolicy {
-	p := SandboxPolicy{
+	return SandboxPolicy{
 		Root:                   root,
 		WritableRoots:          []string{root, os.TempDir()},
+		OptionalDenyRead:       defaultDenyReadPaths(),
 		DenyWrite:              []string{filepath.Join(root, ".git", "hooks"), filepath.Join(root, ".dura"), filepath.Join(root, ".env")},
 		AllowNetwork:           false,
 		AllowFallback:          false,
 		StrictMissingDenyWrite: true,
 	}
-	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
-		p.DenyRead = []string{
-			filepath.Join(home, ".ssh"),
-			filepath.Join(home, ".aws"),
-			filepath.Join(home, ".gnupg"),
-			filepath.Join(home, ".config", "gh"),
-			filepath.Join(home, ".netrc"),
-		}
-	}
-	return p
 }
 
 // WorkspaceWriteSandboxPolicy builds the standard workspace-write SandboxPolicy
-// where the 3 default workspace metadata paths (.git/hooks, .dura, .env) are
-// enforced when present (and blocked in file tools/Seatbelt even when missing)
-// while skipping only ENOENT mounts on bwrap for fresh empty repos.
+// where the 3 default workspace metadata paths (.git/hooks, .dura, .env) and
+// default credential/Dura read-deny paths are enforced when present (and always
+// blocked in file tools/Seatbelt) while skipping only ENOENT mounts on bwrap.
 // Explicit DenyWrite, DenyRead, and ProtectedPaths still fail closed.
 func WorkspaceWriteSandboxPolicy(root string, allowNetwork bool, readableRoots []string) SandboxPolicy {
-	p := SandboxPolicy{
+	return SandboxPolicy{
 		Root:                   root,
 		WritableRoots:          []string{root, os.TempDir()},
 		ReadableRoots:          slices.Clone(readableRoots),
+		OptionalDenyRead:       defaultDenyReadPaths(),
 		OptionalDenyWrite:      []string{filepath.Join(root, ".git", "hooks"), filepath.Join(root, ".dura"), filepath.Join(root, ".env")},
 		AllowNetwork:           allowNetwork,
 		AllowFallback:          false,
 		StrictMissingDenyWrite: true,
 	}
-	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
-		p.DenyRead = []string{
-			filepath.Join(home, ".ssh"),
-			filepath.Join(home, ".aws"),
-			filepath.Join(home, ".gnupg"),
-			filepath.Join(home, ".config", "gh"),
-			filepath.Join(home, ".netrc"),
-		}
-	}
-	return p
 }
 
 // NormalizedSandboxPolicy is the canonical, deduplicated, sorted form of a
@@ -99,6 +124,7 @@ type NormalizedSandboxPolicy struct {
 	WritableRoots          []string `json:"writable_roots"`
 	ReadableRoots          []string `json:"readable_roots,omitempty"`
 	DenyRead               []string `json:"deny_read"`
+	OptionalDenyRead       []string `json:"optional_deny_read,omitempty"`
 	DenyWrite              []string `json:"deny_write"`
 	OptionalDenyWrite      []string `json:"optional_deny_write,omitempty"`
 	ProtectedPaths         []string `json:"protected_paths"`
@@ -159,6 +185,10 @@ func NormalizeSandboxPolicy(p SandboxPolicy) (NormalizedSandboxPolicy, error) {
 	if err != nil {
 		return NormalizedSandboxPolicy{}, fmt.Errorf("codingtools: normalize DenyRead: %w", err)
 	}
+	optionalDenyRead, err := normalizePolicyList(absRoot, canonRoot, p.OptionalDenyRead, false)
+	if err != nil {
+		return NormalizedSandboxPolicy{}, fmt.Errorf("codingtools: normalize OptionalDenyRead: %w", err)
+	}
 	denyWrite, err := normalizePolicyList(absRoot, canonRoot, p.DenyWrite, false)
 	if err != nil {
 		return NormalizedSandboxPolicy{}, fmt.Errorf("codingtools: normalize DenyWrite: %w", err)
@@ -177,6 +207,7 @@ func NormalizeSandboxPolicy(p SandboxPolicy) (NormalizedSandboxPolicy, error) {
 		WritableRoots:          writableRoots,
 		ReadableRoots:          readableRoots,
 		DenyRead:               denyRead,
+		OptionalDenyRead:       optionalDenyRead,
 		DenyWrite:              denyWrite,
 		OptionalDenyWrite:      optionalDenyWrite,
 		ProtectedPaths:         protectedPaths,
@@ -342,14 +373,16 @@ func normalizeExternalPathList(absRoot, canonRoot string, raw []string) ([]strin
 }
 
 // PolicyHash computes a deterministic 16-hex SHA-256 digest covering all
-// effective fields of NormalizedSandboxPolicy. When ReadableRoots and
-// OptionalDenyWrite are empty, the JSON payload is identical to the legacy 9-field hash.
+// effective fields of NormalizedSandboxPolicy. When ReadableRoots,
+// OptionalDenyRead, and OptionalDenyWrite are empty, the JSON payload is
+// identical to the legacy 9-field hash.
 func (p NormalizedSandboxPolicy) PolicyHash() string {
 	payload, _ := json.Marshal(struct {
 		Root                   string   `json:"root"`
 		WritableRoots          []string `json:"writable_roots"`
 		ReadableRoots          []string `json:"readable_roots,omitempty"`
 		DenyRead               []string `json:"deny_read"`
+		OptionalDenyRead       []string `json:"optional_deny_read,omitempty"`
 		DenyWrite              []string `json:"deny_write"`
 		OptionalDenyWrite      []string `json:"optional_deny_write,omitempty"`
 		ProtectedPaths         []string `json:"protected_paths"`
@@ -361,6 +394,7 @@ func (p NormalizedSandboxPolicy) PolicyHash() string {
 		WritableRoots:          nonNilSlice(p.WritableRoots),
 		ReadableRoots:          p.ReadableRoots,
 		DenyRead:               nonNilSlice(p.DenyRead),
+		OptionalDenyRead:       p.OptionalDenyRead,
 		DenyWrite:              nonNilSlice(p.DenyWrite),
 		OptionalDenyWrite:      p.OptionalDenyWrite,
 		ProtectedPaths:         nonNilSlice(p.ProtectedPaths),
@@ -412,6 +446,9 @@ func (p NormalizedSandboxPolicy) CheckRead(absPath string) error {
 	if rule, hit := matchesAnyRule(p.DenyRead, canon); hit {
 		return fmt.Errorf("%w: read blocked by deny-read rule %q", ErrSandboxPolicyDenied, rule)
 	}
+	if rule, hit := matchesAnyRule(p.OptionalDenyRead, canon); hit {
+		return fmt.Errorf("%w: read blocked by deny-read rule %q", ErrSandboxPolicyDenied, rule)
+	}
 	// Also check unfollowed lexical path in case a protected/deny-read path is itself a symlink.
 	cleanAbs := filepath.Clean(absPath)
 	if cleanAbs != canon {
@@ -419,6 +456,9 @@ func (p NormalizedSandboxPolicy) CheckRead(absPath string) error {
 			return fmt.Errorf("%w: read blocked by protected path %q", ErrSandboxPolicyDenied, rule)
 		}
 		if rule, hit := matchesAnyRule(p.DenyRead, cleanAbs); hit {
+			return fmt.Errorf("%w: read blocked by deny-read rule %q", ErrSandboxPolicyDenied, rule)
+		}
+		if rule, hit := matchesAnyRule(p.OptionalDenyRead, cleanAbs); hit {
 			return fmt.Errorf("%w: read blocked by deny-read rule %q", ErrSandboxPolicyDenied, rule)
 		}
 	}
@@ -512,6 +552,9 @@ func (p NormalizedSandboxPolicy) ResolveAuthorizedTarget(rawPath string, write b
 				return "", fmt.Errorf("%w: read blocked by protected path %q", ErrSandboxPolicyDenied, rule)
 			}
 			if rule, hit := matchesAnyRule(p.DenyRead, lexicalAbs); hit {
+				return "", fmt.Errorf("%w: read blocked by deny-read rule %q", ErrSandboxPolicyDenied, rule)
+			}
+			if rule, hit := matchesAnyRule(p.OptionalDenyRead, lexicalAbs); hit {
 				return "", fmt.Errorf("%w: read blocked by deny-read rule %q", ErrSandboxPolicyDenied, rule)
 			}
 		}
