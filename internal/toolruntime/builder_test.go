@@ -109,14 +109,12 @@ func TestReadOnlyMCPFilterAndTreeRuntimePolicyMapping(t *testing.T) {
 		t.Fatalf("read-only MCP tools were not preserved by identity")
 	}
 
-	// TreeRuntimePolicy preserves nil vs non-nil empty whitelist and drives EnableV3Roles from AgentsEnabled.
+	// TreeRuntimePolicy preserves nil vs non-nil empty whitelist.
 	tpNil := TreeRuntimePolicy(effRO, nil)
 	if tpNil.ParentAllowedTools != nil {
 		t.Fatalf("expected nil ParentAllowedTools, got %#v", tpNil.ParentAllowedTools)
 	}
-	if tpNil.EnableV3Roles || tpNil.SchemaVersion != 1 {
-		t.Fatalf("AgentsEnabled=false should yield EnableV3Roles=false SchemaVersion=1, got %+v", tpNil)
-	}
+
 	tpEmpty := TreeRuntimePolicy(effRO, []string{})
 	if tpEmpty.ParentAllowedTools == nil || len(tpEmpty.ParentAllowedTools) != 0 {
 		t.Fatalf("expected non-nil empty ParentAllowedTools, got %#v", tpEmpty.ParentAllowedTools)
@@ -145,9 +143,7 @@ func TestReadOnlyMCPFilterAndTreeRuntimePolicyMapping(t *testing.T) {
 	SyncTreeManager(treeMgr, nil, "test-model", cwd, effDFA, candDFA.AllowedBuiltins, allMCP)
 
 	tp := TreeRuntimePolicy(effDFA, candDFA.AllowedBuiltins)
-	if !tp.EnableV3Roles || tp.SchemaVersion != 3 {
-		t.Fatalf("AgentsEnabled=true should yield EnableV3Roles=true SchemaVersion=3, got %+v", tp)
-	}
+
 	for _, want := range []string{"read", "bash"} {
 		if !slices.Contains(tp.ParentAllowedTools, want) {
 			t.Fatalf("danger-full-access ParentAllowedTools missing %q (would strip explorer): %v", want, tp.ParentAllowedTools)

@@ -49,8 +49,12 @@ func buildBwrapArgsWithStat(
 	if !policy.AllowNetwork {
 		args = append(args, "--unshare-net")
 	}
+	rootBind := "--ro-bind"
+	if slices.Contains(policy.WritableRoots, "/") {
+		rootBind = "--bind"
+	}
 	args = append(args,
-		"--ro-bind", "/", "/",
+		rootBind, "/", "/",
 		"--dev", "/dev",
 		"--proc", "/proc",
 		"--tmpfs", "/tmp",
@@ -68,8 +72,11 @@ func buildBwrapArgsWithStat(
 	// /tmp (and host os.TempDir()) is replaced by the private --tmpfs /tmp.
 	canonTemp, _ := canonicalizeWithAncestor(os.TempDir(), 0)
 	var boundWritable []string
+	if rootBind == "--bind" {
+		boundWritable = append(boundWritable, "/")
+	}
 	for _, w := range policy.WritableRoots {
-		if w == "/tmp" || w == canonTemp {
+		if w == "/" || w == "/tmp" || w == canonTemp {
 			continue
 		}
 		info, err := lstat(w)
@@ -81,8 +88,15 @@ func buildBwrapArgsWithStat(
 	}
 
 	isUnderWritable := func(p string) bool {
-		_, hit := matchesAnyRule(boundWritable, p)
-		return hit
+		for _, root := range boundWritable {
+			if root == "/" && pathMatchesOrWithin("/tmp", p) {
+				continue // The private /tmp mount covers the writable host root here.
+			}
+			if pathMatchesOrWithin(root, p) {
+				return true
+			}
+		}
+		return false
 	}
 
 	// Extra declared ReadableRoots outside writable roots: explicit --ro-bind if existing dir.
@@ -186,8 +200,12 @@ func buildBwrapArgsWithStat(
 	//    existing dir -> --tmpfs <p> --remount-ro <p>
 	//    existing file -> --ro-bind /dev/null <p>
 	//    OptionalDenyRead skips ENOENT even under writable roots (e.g. Root == $HOME).
+	var maskedDirectories []string
 	for _, target := range hideTargets {
 		p := target.path
+		if _, hidden := matchesAnyRule(maskedDirectories, p); hidden {
+			continue
+		}
 		info, err := lstat(p)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
@@ -209,6 +227,7 @@ func buildBwrapArgsWithStat(
 		}
 		if info.IsDir() {
 			args = append(args, "--tmpfs", p, "--remount-ro", p)
+			maskedDirectories = append(maskedDirectories, p)
 		} else {
 			args = append(args, "--ro-bind", "/dev/null", p)
 		}

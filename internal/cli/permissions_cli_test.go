@@ -23,6 +23,7 @@ func TestCLIStandardSandboxFlagsAndCrossModeToolFiltering(t *testing.T) {
 	ctx := context.Background()
 	cwd := t.TempDir()
 	home := t.TempDir()
+	t.Setenv("HOME", home)
 
 	// 1. Parse --sandbox and --network-access and reject retired --exec-mode.
 	opts, err := parseOptions([]string{"--sandbox", "workspace-write", "--network-access"}, io.Discard)
@@ -66,7 +67,6 @@ func TestCLIStandardSandboxFlagsAndCrossModeToolFiltering(t *testing.T) {
 	}
 
 	// workspace-write with --exclude-tools bash -> excludes bash and propagates networkAccess=true.
-	var capturedNet bool
 	wwOpts, err := parseOptions([]string{"--sandbox", "workspace-write", "--network-access", "--exclude-tools", "bash", "--offline"}, io.Discard)
 	if err != nil {
 		t.Fatal(err)
@@ -76,8 +76,7 @@ func TestCLIStandardSandboxFlagsAndCrossModeToolFiltering(t *testing.T) {
 		home:    home,
 		options: wwOpts,
 		stderr:  io.Discard,
-		sandboxRunnerFactory: func(_ policy.EffectivePolicy, p codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
-			capturedNet = p.AllowNetwork
+		sandboxRunnerFactory: func(policy.EffectivePolicy, codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
 			return &cliTestRunner{kind: "fake-os"}, nil
 		},
 	}
@@ -89,7 +88,7 @@ func TestCLIStandardSandboxFlagsAndCrossModeToolFiltering(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildModeTools ww: %v", err)
 	}
-	if !capturedNet {
+	if !wwHost.runtime.sandboxBackend.SandboxPolicy().AllowNetwork {
 		t.Fatal("expected --network-access to propagate AllowNetwork=true to workspace-write policy")
 	}
 	for _, tl := range wwTools {

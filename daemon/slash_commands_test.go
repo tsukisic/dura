@@ -361,13 +361,13 @@ func TestACPSlashCommandsAdvertiseAndModePolicyHotSwitch(t *testing.T) {
 	if resp, _, _ := c.promptText(sessionID, "/mode agents=on"); resp["error"] != nil {
 		t.Fatalf("enable agents: %v", resp)
 	}
-	if resp, _, _ := c.promptText(sessionID, "check agent roles"); resp["error"] != nil {
+	if resp, _, _ := c.promptText(sessionID, "check agent sandbox"); resp["error"] != nil {
 		t.Fatalf("prompt with agents enabled: %v", resp)
 	}
 	mu.Lock()
 	defer mu.Unlock()
 	for _, spec := range seenTools {
-		if spec.Name == "spawn_subagent" && bytes.Contains(spec.Parameters, []byte(`"role"`)) {
+		if spec.Name == "spawn_subagent" && bytes.Contains(spec.Parameters, []byte(`"sandbox"`)) {
 			return
 		}
 	}

@@ -481,7 +481,7 @@ func TestACPApprovalAskGatesWritableSubagentWithShellHooks(t *testing.T) {
 						Type:      "tool_call",
 						ID:        "root-spawn-1",
 						Name:      "spawn_subagent",
-						Arguments: json.RawMessage(`{"id":"worker-1","role":"worker","prompt":"write child-blocked.txt","wait":true}`),
+						Arguments: json.RawMessage(`{"id":"worker-1","sandbox":"workspace-write","prompt":"write child-blocked.txt","wait":true}`),
 					}},
 				}, nil
 			}

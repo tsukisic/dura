@@ -68,12 +68,12 @@ func TestP1_Hook_2_FailedProjectSwitchPreservesOriginalHooksAndPool(t *testing.T
 		AllowedMode:    codingtools.ModeExecute,
 	})
 	treeMgr := orchestrate.NewTreeManager(orchestrate.TreeConfig{
-		Pool:       initialPool,
-		Provider:   cliStubProvider{text: "ok"},
-		Model:      "m",
-		WorkDir:    projA,
-		ParentMode: "host",
-		MaxDepth:   1,
+		Pool:              initialPool,
+		Provider:          cliStubProvider{text: "ok"},
+		Model:             "m",
+		WorkDir:           projA,
+		ParentSandboxMode: "danger-full-access",
+		MaxDepth:          1,
 	})
 
 	dbPath := filepath.Join(t.TempDir(), "a.sqlite")

@@ -5,8 +5,10 @@ package codingtools
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -70,11 +72,47 @@ func (r *BwrapRunner) Run(ctx context.Context, cwd, command string, timeout time
 		cmd.Env = nonInteractiveCommandEnv(ctx, workDir, cmd.Env)
 		return runExecCmd(ctx, cmd, timeout, update)
 	}
-	args, err := BuildBwrapArgs(r.policy, cwd, command)
+	policy, err := maskRuntimeStorage(ctx, r.policy)
+	if err != nil {
+		return CommandResult{}, err
+	}
+	args, err := BuildBwrapArgs(policy, cwd, command)
 	if err != nil {
 		return CommandResult{}, err
 	}
 	cmd := exec.Command(r.bwrapPath, args...)
 	cmd.Env = nonInteractiveCommandEnv(ctx, workDir, cmd.Env)
 	return runExecCmd(ctx, cmd, timeout, update)
+}
+
+// bwrap masks paths at mount time. Discover existing matching workspace
+// entries just before launch, without changing the persistent policy identity.
+// Known session storage paths stay in ProtectedPaths even before creation.
+func maskRuntimeStorage(ctx context.Context, policy NormalizedSandboxPolicy) (NormalizedSandboxPolicy, error) {
+	if !policy.ProtectRuntimeFiles {
+		return policy, nil
+	}
+	paths := slices.Clone(policy.OptionalDenyRead)
+	err := filepath.WalkDir(policy.Root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if path == policy.Root || !IsRuntimeStoragePath(entry.Name()) {
+			return nil
+		}
+		canonical, err := canonicalizeWithAncestor(path, 0)
+		if err != nil {
+			return err
+		}
+		paths = append(paths, canonical)
+		if entry.IsDir() {
+			return fs.SkipDir
+		}
+		return nil
+	})
+	policy.OptionalDenyRead = paths
+	return policy, err
 }

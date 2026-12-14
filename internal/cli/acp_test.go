@@ -422,7 +422,7 @@ func TestACPBackendTracePropagationAndHostInjectedMCP(t *testing.T) {
 		case 1:
 			fmt.Fprint(w, `data: {"id":"chatcmpl-1","object":"chat.completion.chunk","model":"mock-model","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"host_mcp__ping_host","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`+"\n\n")
 		case 2:
-			fmt.Fprint(w, `data: {"id":"chatcmpl-2","object":"chat.completion.chunk","model":"mock-model","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_2","type":"function","function":{"name":"spawn_subagent","arguments":"{\"role\":\"explorer\",\"prompt\":\"trace probe\"}"}}]},"finish_reason":"tool_calls"}]}`+"\n\n")
+			fmt.Fprint(w, `data: {"id":"chatcmpl-2","object":"chat.completion.chunk","model":"mock-model","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_2","type":"function","function":{"name":"spawn_subagent","arguments":"{\"prompt\":\"trace probe\"}"}}]},"finish_reason":"tool_calls"}]}`+"\n\n")
 		default:
 			fmt.Fprint(w, `data: {"id":"chatcmpl-3","object":"chat.completion.chunk","model":"mock-model","choices":[{"index":0,"delta":{"role":"assistant","content":"host mcp ok"},"finish_reason":"stop"}]}`+"\n\n")
 		}

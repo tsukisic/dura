@@ -1,11 +1,12 @@
 package orchestrate
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
+	"io"
 	"strings"
 
 	"github.com/tsukisic/dura/agent"
@@ -27,9 +28,9 @@ func ReservedSubagentToolNames() []string {
 	}
 }
 
-func (m *TreeManager) toolsForCaller(scope callerScope, schemaVersion int) []agent.Tool {
+func (m *TreeManager) toolsForCaller(scope callerScope) []agent.Tool {
 	return []agent.Tool{
-		m.spawnTool(scope, schemaVersion),
+		m.spawnTool(scope),
 		m.sendTool(scope),
 		m.waitTool(scope),
 		m.inspectTool(scope),
@@ -65,236 +66,97 @@ func jsonToolResult(v any) (durabletool.ToolExecution, error) {
 	}, nil
 }
 
-func poolModeCeiling(pool *Pool) codingtools.Mode {
-	if pool == nil {
-		return codingtools.ModeExecute
-	}
-	return pool.allowedMode
+const (
+	readOnly         = "read-only"
+	workspaceWrite   = "workspace-write"
+	dangerFullAccess = "danger-full-access"
+)
+
+type subagentPolicy struct {
+	sandbox string
+	network bool
 }
 
-func isWritableSubagentMode(mode string) bool {
-	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "host", "sandbox", "worker":
-		return true
-	default:
-		return false
-	}
-}
-
-func isReadOnlySubagentMode(mode string) bool {
-	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "readonly", "explorer", "read-only":
-		return true
-	default:
-		return false
-	}
-}
-
-func effectiveParentSandboxMode(cfg TreeConfig) string {
-	mode := strings.ToLower(strings.TrimSpace(cfg.ParentSandboxMode))
-	switch strings.ToLower(strings.TrimSpace(cfg.ParentMode)) {
-	case "", "host", "danger-full-access":
-		if mode == "" {
-			mode = "danger-full-access"
-		}
-	case "readonly", "read-only", "ro", "explorer":
-		if mode == "" {
-			mode = "read-only"
-		}
-	case "sandbox", "workspace-write":
-		if mode == "" {
-			mode = "workspace-write"
-		}
-	default:
-		return ""
-	}
-
-	switch mode {
-	case "read-only", "readonly":
-		return "read-only"
-	case "workspace-write", "danger-full-access":
-		return mode
-	default:
-		return ""
-	}
-}
-
-func subagentHasUnsandboxedBash(cfg TreeConfig, mode string) bool {
-	if strings.ToLower(strings.TrimSpace(mode)) != "worker" {
-		return false
-	}
-	if effectiveParentSandboxMode(cfg) != "danger-full-access" {
-		return false
-	}
-	if cfg.ParentNoBuiltins {
-		return false
-	}
-	if cfg.ParentAllowedTools != nil && !slices.Contains(cfg.ParentAllowedTools, "bash") {
-		return false
-	}
-	return true
-}
-
-func writeLeasePathForSubagent(cfg TreeConfig, mode, childWorkDir string) string {
-	if subagentHasUnsandboxedBash(cfg, mode) {
-		if root := strings.TrimSpace(cfg.WorkDir); root != "" {
-			if canon, err := CanonicalLeasePath(root); err == nil {
-				return canon
-			}
-			return root
-		}
-	}
-	return childWorkDir
-}
-
-func subagentModeRank(mode string) int {
-	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "host", "danger-full-access":
-		return 2
-	case "sandbox", "workspace-write", "worker":
+func sandboxRank(level string) int {
+	switch level {
+	case readOnly:
+		return 0
+	case workspaceWrite:
 		return 1
-	case "readonly", "explorer", "read-only":
-		return 0
+	case dangerFullAccess:
+		return 2
 	default:
-		return 0
+		return -1
 	}
 }
 
-func effectiveWriteCallerMode(callerMode, rootParentMode string) string {
-	callerMode = strings.ToLower(strings.TrimSpace(callerMode))
-	rootParentMode = strings.ToLower(strings.TrimSpace(rootParentMode))
-	if subagentModeRank(callerMode) == 0 || subagentModeRank(rootParentMode) == 0 {
-		return "readonly"
-	}
-	if subagentModeRank(callerMode) <= subagentModeRank(rootParentMode) {
-		return callerMode
-	}
-	return rootParentMode
-}
-
-func checkSubagentModeAllowed(callerMode string, poolCeiling codingtools.Mode, targetMode string, allowSandbox bool) error {
-	switch targetMode {
-	case "readonly", "explorer":
-		return nil
-	case "worker":
-		if isReadOnlySubagentMode(callerMode) {
-			return fmt.Errorf("orchestrate: %s parent cannot spawn a worker subagent or resume a writable turn", callerMode)
-		}
-		if poolCeiling == codingtools.ModeReadOnly {
-			return errors.New("orchestrate: pool policy ceiling is readonly; worker subagent denied")
-		}
-		return nil
-	case "sandbox":
-		if !allowSandbox {
-			return errors.New("orchestrate: sandbox subagent mode is not enabled")
-		}
-		if isReadOnlySubagentMode(callerMode) {
-			return fmt.Errorf("orchestrate: %s parent cannot spawn a sandbox subagent or resume a writable turn", callerMode)
-		}
-		if poolCeiling == codingtools.ModeReadOnly {
-			return errors.New("orchestrate: pool policy ceiling is readonly; sandbox subagent denied")
-		}
-		return nil
-	case "host":
-		if callerMode != "host" && callerMode != "danger-full-access" {
-			return fmt.Errorf("orchestrate: %s parent cannot spawn a host subagent or resume a writable turn", callerMode)
-		}
-		if poolCeiling == codingtools.ModeReadOnly {
-			return errors.New("orchestrate: pool policy ceiling is readonly; host subagent denied")
-		}
-		return nil
+// narrow returns the requested effective policy under the parent's current
+// ceiling. Persisted policies are validated separately so inherit cannot grow
+// with a later parent policy change.
+func narrow(parent subagentPolicy, req subagentPolicy) (subagentPolicy, error) {
+	switch req.sandbox {
+	case "":
+		req.sandbox = readOnly
+	case "inherit":
+		req.sandbox = parent.sandbox
+	case readOnly, workspaceWrite:
 	default:
-		return fmt.Errorf("orchestrate: unsupported subagent mode %q", targetMode)
+		return subagentPolicy{}, fmt.Errorf("orchestrate: invalid requested sandbox %q", req.sandbox)
 	}
+	if err := checkChildPolicy(parent, req); err != nil {
+		return subagentPolicy{}, err
+	}
+	return req, nil
 }
 
-func rootPolicyMode(cfg TreeConfig) string {
-	if cfg.ParentSandboxMode != "" {
-		return cfg.ParentSandboxMode
+func checkChildPolicy(parent, child subagentPolicy) error {
+	rank := sandboxRank(child.sandbox)
+	if rank < 0 || rank > sandboxRank(parent.sandbox) {
+		return fmt.Errorf("orchestrate: child sandbox %q exceeds or violates parent sandbox %q", child.sandbox, parent.sandbox)
 	}
-	return cfg.ParentMode
+	if child.network && (!parent.network || child.sandbox == readOnly) {
+		return errors.New("orchestrate: child network requires a writable sandbox and parent network access")
+	}
+	return nil
 }
 
-func checkSubagentModeAllowedWithConfig(callerMode string, cfg TreeConfig, targetMode string, allowSandbox, allowV3 bool) error {
-	parentSandbox := effectiveParentSandboxMode(cfg)
-	if parentSandbox == "" {
-		return fmt.Errorf("orchestrate: unsupported parent mode %q (sandbox mode %q)", cfg.ParentMode, cfg.ParentSandboxMode)
+func rootChildCeiling(cfg TreeConfig) subagentPolicy {
+	level := cfg.ParentSandboxMode
+	if sandboxRank(level) > 0 && cfg.Pool.allowedMode == codingtools.ModeReadOnly {
+		level = readOnly
 	}
-	switch targetMode {
-	case "explorer":
-		if !allowV3 {
-			return errors.New("orchestrate: explorer subagent role is not enabled")
-		}
-		return nil
-	case "worker":
-		if !allowV3 {
-			return errors.New("orchestrate: worker subagent role is not enabled")
-		}
-		if isReadOnlySubagentMode(callerMode) {
-			return fmt.Errorf("orchestrate: %s parent cannot spawn a worker subagent or resume a writable turn", callerMode)
-		}
-		if parentSandbox == "read-only" {
-			return errors.New("orchestrate: read-only parent cannot spawn a worker subagent or resume a writable turn")
-		}
-		if poolModeCeiling(cfg.Pool) == codingtools.ModeReadOnly {
-			return errors.New("orchestrate: pool policy ceiling is readonly; worker subagent denied")
-		}
-		return nil
-	default:
-		return checkSubagentModeAllowed(effectiveWriteCallerMode(callerMode, rootPolicyMode(cfg)), poolModeCeiling(cfg.Pool), targetMode, allowSandbox)
+	return subagentPolicy{sandbox: level, network: cfg.ParentNetworkAccess && level != readOnly}
+}
+
+func writeLeasePathForSubagent(cfg TreeConfig, sandbox, childWorkDir string) (string, error) {
+	if sandbox == dangerFullAccess {
+		return CanonicalLeasePath(cfg.WorkDir)
 	}
+	return childWorkDir, nil
 }
 
 func subagentSignalKey(taskID durable.TaskID, agentID, turnKey string) string {
 	return fmt.Sprintf("sub:%d:%s:%s", taskID, agentID, turnKey)
 }
 
-func (m *TreeManager) spawnTool(scope callerScope, schemaVersion int) durabletool.DurableTool {
+func (m *TreeManager) spawnTool(scope callerScope) durabletool.DurableTool {
 	params := json.RawMessage(`{
-				"type": "object",
-				"properties": {
-					"id": {"type": "string", "description": "Optional unique subagent identifier"},
-					"prompt": {"type": "string", "description": "Initial task instruction for the subagent"},
-					"mode": {"type": "string", "enum": ["readonly", "host"], "description": "Permission mode (default readonly)"},
-					"work_dir": {"type": "string", "description": "Working directory inside parent work_dir (default parent work_dir)"},
-					"wait": {"type": "boolean", "description": "Wait for the first turn to finish before returning (default false)"}
-				},
-				"required": ["prompt"]
-			}`)
-	version := "1/tree/spawn_subagent"
-	switch schemaVersion {
-	case 2:
-		params = json.RawMessage(`{
-				"type": "object",
-				"properties": {
-					"id": {"type": "string", "description": "Optional unique subagent identifier"},
-					"prompt": {"type": "string", "description": "Initial task instruction for the subagent"},
-					"mode": {"type": "string", "enum": ["readonly", "sandbox", "host"], "description": "Permission mode (default readonly)"},
-					"work_dir": {"type": "string", "description": "Working directory inside parent work_dir (default parent work_dir)"},
-					"wait": {"type": "boolean", "description": "Wait for the first turn to finish before returning (default false)"}
-				},
-				"required": ["prompt"]
-			}`)
-		version = "2/tree/spawn_subagent"
-	case 3:
-		params = json.RawMessage(`{
-				"type": "object",
-				"properties": {
-					"id": {"type": "string", "description": "Optional unique subagent identifier"},
-					"prompt": {"type": "string", "description": "Initial task instruction for the subagent"},
-					"role": {"type": "string", "enum": ["explorer", "worker"], "description": "Subagent role: explorer (default, read-only + read-only MCP) or worker (inherits parent sandbox, network, and tools with bash)"},
-					"mode": {"type": "string", "enum": ["explorer", "worker", "readonly", "sandbox", "host"], "description": "Optional alias for role (default explorer)"},
-					"work_dir": {"type": "string", "description": "Working directory inside parent work_dir (default parent work_dir)"},
-					"wait": {"type": "boolean", "description": "Wait for the first turn to finish before returning (default false)"}
-				},
-				"required": ["prompt"]
-			}`)
-		version = "3/tree/spawn_subagent"
-	}
+		"type": "object",
+		"additionalProperties": false,
+		"properties": {
+			"prompt": {"type": "string", "description": "Initial task instruction for the subagent"},
+			"id": {"type": "string", "description": "Optional unique subagent identifier"},
+			"work_dir": {"type": "string", "description": "Directory within the parent's work_dir (defaults to that directory)"},
+			"sandbox": {"type": "string", "enum": ["read-only", "workspace-write", "inherit"], "default": "read-only"},
+			"network": {"type": "boolean", "default": false, "description": "Enable shell networking only if the parent allows it and the child is writable"},
+			"wait": {"type": "boolean", "default": false, "description": "Wait for the first turn to settle"}
+		},
+		"required": ["prompt"]
+	}`)
 	return durabletool.ToolRegistration{
 		Definition: agent.ToolSpec{
 			Name:        "spawn_subagent",
-			Description: "Create and launch a persistent isolated subagent session with optional blocking wait.",
+			Description: "Launch a persistent subagent. Defaults to read-only with shell networking disabled. Set sandbox to workspace-write or inherit within the parent ceiling.",
 			Parameters:  params,
 		},
 		OutputSchema: json.RawMessage(`{
@@ -310,7 +172,7 @@ func (m *TreeManager) spawnTool(scope callerScope, schemaVersion int) durabletoo
 			"required": ["subagent_id", "turn", "status"]
 		}`),
 		Replay:  durable.ReplaySafe,
-		Version: version,
+		Version: "4/tree/spawn_subagent",
 		Run: func(ctx context.Context, inv durabletool.ToolInvocation) (durabletool.ToolExecution, error) {
 			return m.execSpawn(ctx, scope, inv)
 		},
@@ -329,68 +191,32 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 	var args struct {
 		ID      string `json:"id"`
 		Prompt  string `json:"prompt"`
-		Role    string `json:"role"`
-		Mode    string `json:"mode"`
+		Sandbox string `json:"sandbox"`
+		Network bool   `json:"network"`
 		WorkDir string `json:"work_dir"`
 		Wait    bool   `json:"wait"`
 	}
-	if err := json.Unmarshal(inv.Arguments, &args); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(inv.Arguments))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&args); err != nil {
 		return durabletool.ToolExecution{}, fmt.Errorf("orchestrate: decode spawn_subagent args: %w", err)
+	}
+	if err := dec.Decode(new(json.RawMessage)); !errors.Is(err, io.EOF) {
+		return durabletool.ToolExecution{}, errors.New("orchestrate: spawn_subagent expects one JSON object")
 	}
 	if strings.TrimSpace(args.Prompt) == "" {
 		return durabletool.ToolExecution{}, errors.New("orchestrate: spawn_subagent prompt must not be empty")
 	}
 	cfg := m.config()
 	callerID, callerDepth := scope.agentID, scope.depth
-	callerMode, callerWorkDir := scope.policyContext(cfg)
-	schemaVer := cfg.effectiveSchemaVersion()
-	sandboxEnabled := schemaVer >= 2
-	v3Enabled := schemaVer >= 3
-
-	roleArg := strings.ToLower(strings.TrimSpace(args.Role))
-	modeArg := strings.ToLower(strings.TrimSpace(args.Mode))
-	if roleArg != "" && modeArg != "" && roleArg != modeArg {
-		return durabletool.ToolExecution{}, fmt.Errorf("orchestrate: conflicting role %q and mode %q", args.Role, args.Mode)
-	}
-	mode := roleArg
-	if mode == "" {
-		mode = modeArg
-	}
-	if mode == "" {
-		if v3Enabled {
-			mode = "explorer"
-		} else {
-			mode = "readonly"
-		}
-	}
-	switch mode {
-	case "readonly", "host", "sandbox", "explorer", "worker":
-	default:
-		if v3Enabled {
-			return durabletool.ToolExecution{}, fmt.Errorf("orchestrate: invalid subagent role/mode %q (use explorer or worker)", mode)
-		}
-		if sandboxEnabled {
-			return durabletool.ToolExecution{}, fmt.Errorf("orchestrate: invalid subagent mode %q (use readonly, sandbox, or host)", args.Mode)
-		}
-		return durabletool.ToolExecution{}, fmt.Errorf("orchestrate: invalid subagent mode %q (use readonly or host)", args.Mode)
-	}
-
 	if callerDepth+1 > cfg.MaxDepth {
 		return durabletool.ToolExecution{}, fmt.Errorf("orchestrate: subagent depth %d exceeds maxDepth %d", callerDepth+1, cfg.MaxDepth)
-	}
-	if err := checkSubagentModeAllowedWithConfig(callerMode, cfg, mode, sandboxEnabled, v3Enabled); err != nil {
-		return durabletool.ToolExecution{}, err
 	}
 
 	if args.ID != "" {
 		if err := validateSubagentID(args.ID); err != nil {
 			return durabletool.ToolExecution{}, err
 		}
-	}
-
-	workDir, err := validateChildWorkDir(callerWorkDir, args.WorkDir)
-	if err != nil {
-		return durabletool.ToolExecution{}, err
 	}
 
 	opKey := subagentOpKey(callerID, inv.TaskID)
@@ -402,13 +228,30 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 	var (
 		assign   TurnAssignment
 		admitted bool
+		child    subagentPolicy
+		workDir  string
 	)
 	txErr := root.Transaction(ctx, func(tx *durable.Tx) error {
 		state, err := readTreeStateTx(tx)
 		if err != nil {
 			return err
 		}
+		parent, parentDir, err := childCeiling(state, cfg, callerID)
+		if err != nil {
+			return err
+		}
+		child, err = narrow(parent, subagentPolicy{sandbox: args.Sandbox, network: args.Network})
+		if err != nil {
+			return err
+		}
+		workDir, err = validateChildWorkDir(ctx, parentDir, args.WorkDir)
+		if err != nil {
+			return err
+		}
 		if existing, ok := state.OpDedup[opKey]; ok {
+			if _, _, err := childCeiling(state, cfg, existing.AgentID); err != nil {
+				return err
+			}
 			assign = existing
 			if args.Wait {
 				sigKey := subagentSignalKey(inv.TaskID, existing.AgentID, existing.TurnKey)
@@ -417,11 +260,6 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 				}
 			}
 			return nil
-		}
-		if callerID != "" {
-			if parentRec, ok := state.Agents[callerID]; ok && parentRec.Cancelled {
-				return fmt.Errorf("orchestrate: parent subagent %q is canceled", callerID)
-			}
 		}
 		id := args.ID
 		if id == "" {
@@ -457,8 +295,11 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 		if err != nil {
 			return err
 		}
-		if isWritableSubagentMode(mode) {
-			leasePath := writeLeasePathForSubagent(cfg, mode, workDir)
+		if child.sandbox != readOnly {
+			leasePath, err := writeLeasePathForSubagent(cfg, child.sandbox, workDir)
+			if err != nil {
+				return err
+			}
 			if err := acquireWriteLeaseTx(tx, durable.WriteLease{
 				LeaseKey:       id,
 				ConversationID: id,
@@ -475,7 +316,8 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 			ID:        id,
 			ParentID:  callerID,
 			Depth:     callerDepth + 1,
-			Mode:      mode,
+			Sandbox:   child.sandbox,
+			Network:   child.network,
 			WorkDir:   workDir,
 			CreatedAt: now,
 			UpdatedAt: now,
@@ -492,7 +334,7 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 		if err := writeTreeStateTx(tx, state); err != nil {
 			return err
 		}
-		m.stageSubagentLifecycle(assign.GenerationID, assign.AgentID, subagentTitle(assign.AgentID, mode, args.Prompt), workDir)
+		m.stageSubagentLifecycle(assign.GenerationID, assign.AgentID, subagentTitle(assign.AgentID, child.sandbox, args.Prompt), workDir)
 		return nil
 	})
 	if txErr != nil {
@@ -514,7 +356,7 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 		})
 		// Post-commit and before waking the background scheduler: the child
 		// generation is durable now and Start must precede any fast End.
-		m.emitSubagentStart(root, assign.GenerationID, assign.AgentID, subagentTitle(assign.AgentID, mode, args.Prompt), workDir)
+		m.emitSubagentStart(root, assign.GenerationID, assign.AgentID, subagentTitle(assign.AgentID, child.sandbox, args.Prompt), workDir)
 	}
 
 	root.EnsureBackgroundScheduler()
@@ -573,7 +415,6 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 	}
 	callerID := scope.agentID
 	cfg := m.config()
-	callerMode, _ := scope.policyContext(cfg)
 
 	if len(inv.Checkpoint) > 0 && inv.Wake != nil {
 		return m.resumeSingleTargetWake(ctx, root, inv, "send")
@@ -609,6 +450,9 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 			return err
 		}
 		if existing, ok := state.OpDedup[opKey]; ok {
+			if _, _, err := childCeiling(state, cfg, existing.AgentID); err != nil {
+				return err
+			}
 			assign = existing
 			if args.Wait {
 				sigKey := subagentSignalKey(inv.TaskID, existing.AgentID, existing.TurnKey)
@@ -635,7 +479,7 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 		if view.running() {
 			return fmt.Errorf("orchestrate: subagent %q is already running turn %d", args.ID, view.Turn)
 		}
-		if err := checkSubagentModeAllowedWithConfig(callerMode, cfg, rec.Mode, true, true); err != nil {
+		if _, _, err := childCeiling(state, cfg, rec.ID); err != nil {
 			return err
 		}
 
@@ -660,8 +504,11 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 		if err != nil {
 			return err
 		}
-		if isWritableSubagentMode(rec.Mode) {
-			leasePath := writeLeasePathForSubagent(cfg, rec.Mode, rec.WorkDir)
+		if rec.Sandbox != readOnly {
+			leasePath, err := writeLeasePathForSubagent(cfg, rec.Sandbox, rec.WorkDir)
+			if err != nil {
+				return err
+			}
 			if err := acquireWriteLeaseTx(tx, durable.WriteLease{
 				LeaseKey:       rec.ID,
 				ConversationID: rec.ID,
@@ -676,7 +523,7 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 
 		rec.UpdatedAt = now
 		state.Agents[rec.ID] = rec
-		childMode, childWorkDir = rec.Mode, rec.WorkDir
+		childMode, childWorkDir = rec.Sandbox, rec.WorkDir
 
 		assign = TurnAssignment{
 			AgentID:      rec.ID,

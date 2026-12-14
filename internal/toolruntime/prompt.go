@@ -133,7 +133,7 @@ func appendToolRules(b *strings.Builder, tools []agent.Tool) {
 		b.WriteString("Use read to view images.\n")
 	}
 	if enabled["spawn_subagent"] {
-		b.WriteString("Before finishing, use wait_subagents or cancel_subagent to settle any outstanding subagents.\n")
+		b.WriteString("Keep subagents read-only and offline by default. Set sandbox and network only as the task requires within the parent limits. Before finishing, use wait_subagents or cancel_subagent to settle any outstanding subagents.\n")
 	}
 	b.WriteString("</rules>")
 }

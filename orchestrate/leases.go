@@ -240,3 +240,60 @@ func resolveToolLeaseTarget(toolName, workDir string, raw json.RawMessage) (stri
 	}
 	return codingtools.ResolvePath(workDir, rawPath), nil
 }
+
+func validateChildWorkDir(ctx context.Context, parentWorkDir, requested string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	parentCanon, err := CanonicalLeasePath(parentWorkDir)
+	if err != nil {
+		return "", fmt.Errorf("orchestrate: invalid parent workDir: %w", err)
+	}
+	var target string
+	if strings.TrimSpace(requested) == "" {
+		target = parentCanon
+	} else {
+		rel, err := codingtools.ConfineRelativePath(parentCanon, requested)
+		if err != nil {
+			return "", fmt.Errorf("orchestrate: work_dir %q escapes parent workDir: %w", requested, err)
+		}
+		if rel == "." {
+			target = parentCanon
+		} else {
+			target = filepath.Join(parentCanon, rel)
+		}
+	}
+	targetCanon, err := CanonicalLeasePath(target)
+	if err != nil {
+		return "", err
+	}
+	if targetCanon != parentCanon && !isPathAncestor(parentCanon, targetCanon) {
+		return "", fmt.Errorf("orchestrate: work_dir %q escapes parent workDir %q", requested, parentCanon)
+	}
+	relToParent, err := filepath.Rel(parentCanon, targetCanon)
+	if err == nil && codingtools.IsRuntimeStoragePath(relToParent) {
+		return "", fmt.Errorf("orchestrate: work_dir %q targets protected database or journal directory", requested)
+	}
+	info, err := os.Stat(targetCanon)
+	if err != nil {
+		return "", fmt.Errorf("orchestrate: work_dir %q: %w", requested, err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("orchestrate: work_dir %q is not a directory", requested)
+	}
+	return targetCanon, nil
+}
+func appendToolVersion(inner agent.Tool, suffix string) string {
+	if v, ok := inner.(interface{ DurableToolVersion() string }); ok {
+		return v.DurableToolVersion() + suffix
+	}
+	return "1" + suffix
+}
+
+func decodeToolPathArg(raw json.RawMessage) (string, error) {
+	var args struct {
+		Path string `json:"path"`
+	}
+	err := json.Unmarshal(raw, &args)
+	return args.Path, err
+}

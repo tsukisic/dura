@@ -16,11 +16,11 @@ import (
 
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/codingtools"
-	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/durablesession"
 	"github.com/tsukisic/dura/filejournal"
 	"github.com/tsukisic/dura/hooks"
 	"github.com/tsukisic/dura/internal/policy"
+	"github.com/tsukisic/dura/internal/sandboxfactory"
 	"github.com/tsukisic/dura/internal/toolruntime"
 	"github.com/tsukisic/dura/mcpclient"
 	"github.com/tsukisic/dura/orchestrate"
@@ -123,15 +123,12 @@ func newSubagentTreeManagerForPolicy(prov agent.Provider, model, workDir, duraHo
 		Model:                 model,
 		WorkDir:               workDir,
 		ExtraOptionalDenyRead: codingtools.DuraRuntimeDenyReadPaths(duraHome, ""),
-		ParentMode:            treePol.ParentMode,
 		ParentSandboxMode:     treePol.ParentSandboxMode,
 		ParentNetworkAccess:   treePol.ParentNetworkAccess,
 		ParentReadableRoots:   treePol.ParentReadableRoots,
 		ParentNoBuiltins:      treePol.ParentNoBuiltins,
 		MaxDepth:              1,
 		Trace:                 rec,
-		EnableV3Roles:         treePol.EnableV3Roles,
-		SchemaVersion:         treePol.SchemaVersion,
 	})
 }
 
@@ -433,22 +430,23 @@ func (h *toolHost) modeSystemPrompt(res *resources.Resources, cand *toolruntime.
 	return toolruntime.AssembleSystemPrompt(res, cand, approval, mcpMgr)
 }
 
-func (h *toolHost) sessionProtectedPaths(ctx context.Context) ([]string, error) {
-	if h.target == nil || h.target.Path() == "" {
-		return nil, nil
+func (h *toolHost) sessionProtectedPaths(ctx context.Context, cwd string) ([]string, error) {
+	var db, journalDir string
+	if h.target != nil {
+		db = h.target.Path()
 	}
-	return durable.DatabaseProtectedPaths(ctx, h.target.Path())
+	switch {
+	case h.runtime != nil && h.runtime.journal != nil:
+		journalDir = h.runtime.journal.StateDir()
+	case db != "":
+		journalDir, _ = h.journalStateDir(cwd)
+	}
+	return sandboxfactory.ProtectedPaths(ctx, db, journalDir)
 }
 
 func (h *toolHost) openCandidateJournal(cwd string) (*filejournal.Journal, string, bool, error) {
 	if h.runtime != nil && h.runtime.journal != nil && h.runtime.journal.CWD() == cwd {
-		// Open a fresh handle over the same stateDir so installing a candidate
-		// target validator never mutates the live journal before commit.
-		j, err := filejournal.Open(cwd, h.runtime.journal.StateDir())
-		if err != nil {
-			return nil, "", false, err
-		}
-		return j, "", false, nil
+		return h.runtime.journal, "", false, nil
 	}
 	stateDir, ephemeral := h.journalStateDir(cwd)
 	j, err := filejournal.Open(cwd, stateDir)
@@ -496,7 +494,7 @@ func (h *toolHost) buildCandidatePolicyTools(ctx context.Context, res *resources
 		mcpTools = h.runtime.mcpTools
 		treeMgr = h.runtime.treeMgr
 	}
-	protectedPaths, err := h.sessionProtectedPaths(ctx)
+	protectedPaths, err := h.sessionProtectedPaths(ctx, res.CWD)
 	if err != nil {
 		return nil, err
 	}

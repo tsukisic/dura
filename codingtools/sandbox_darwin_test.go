@@ -513,3 +513,48 @@ printf 'private=%%s\n' "$TMPDIR"
 		}
 	}
 }
+
+func TestMacOSSeatbeltProtectRuntimeFilesScopedToRoot(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	tmpDir := t.TempDir()
+	t.Setenv("TMPDIR", tmpDir)
+	root := t.TempDir()
+	secretDB := filepath.Join(root, "nested.sqlite")
+	if err := os.WriteFile(secretDB, []byte("SECRET_SQLITE"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	pol := WorkspaceWriteSandboxPolicy(root, false, nil)
+	pol.ProtectRuntimeFiles = true
+	norm, err := NormalizeSandboxPolicy(pol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner, err := NewOSSandboxRunner(norm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := runner.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	// Runtime storage files inside policy.Root must be blocked.
+	res, err := runner.Run(t.Context(), norm.Root, fmt.Sprintf("cat %q", filepath.Join(norm.Root, "nested.sqlite")), 10*time.Second, nil)
+	if err != nil {
+		t.Fatalf("runner.Run workspace sqlite: %v", err)
+	}
+	if res.ExitCode == 0 || strings.Contains(res.Output, "SECRET_SQLITE") {
+		t.Fatalf("expected Seatbelt to block workspace sqlite, got code=%d out=%q", res.ExitCode, res.Output)
+	}
+
+	// Temporary test databases in TMPDIR (e.g. go test ./durable/...) must still work.
+	res, err = runner.Run(t.Context(), norm.Root, `echo ok > "$TMPDIR/unit.db" && cat "$TMPDIR/unit.db"`, 10*time.Second, nil)
+	if err != nil {
+		t.Fatalf("runner.Run tmpdb: %v", err)
+	}
+	if res.ExitCode != 0 || strings.TrimSpace(res.Output) != "ok" {
+		t.Fatalf("expected TMPDIR unit.db to remain writable, got code=%d out=%q", res.ExitCode, res.Output)
+	}
+}

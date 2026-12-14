@@ -137,13 +137,13 @@ func TestPR3a_ThreeConcurrentSubagentsWithToolsWaitAnyAndAllSettled(t *testing.T
 	})
 
 	mgr := NewTreeManager(TreeConfig{
-		Pool:            NewPool(PoolConfig{MaxConcurrency: 4, AllowedMode: codingtools.ModeReadOnly}),
-		Provider:        prov,
-		Model:           "m",
-		WorkDir:         workDir,
-		ParentMode:      "readonly",
-		MaxDepth:        1,
-		ExtraChildTools: []agent.Tool{echoTool},
+		Pool:              NewPool(PoolConfig{MaxConcurrency: 4, AllowedMode: codingtools.ModeReadOnly}),
+		Provider:          prov,
+		Model:             "m",
+		WorkDir:           workDir,
+		ParentSandboxMode: "read-only",
+		MaxDepth:          1,
+		ExtraChildTools:   []agent.Tool{echoTool},
 	})
 	s, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
 		Provider: prov, Model: "m", CWD: workDir, Tools: mgr.Tools(),
@@ -195,7 +195,7 @@ func TestPR3a_ThreeConcurrentSubagentsWithToolsWaitAnyAndAllSettled(t *testing.T
 }
 
 // TestPR3a_SubagentBeforeToolParkReleasesPoolSlot verifies W2 #5 regression:
-// On a 1-slot Pool, a host subagent whose tool parks on beforeTool (both signal
+// On a 1-slot Pool, a writable subagent whose tool parks on beforeTool (both signal
 // and timed sleep) does not fail, releases its Pool slot while parked so another
 // subagent can run and complete on the same 1-slot Pool, and then wakes cleanly.
 func TestPR3a_SubagentBeforeToolParkReleasesPoolSlot(t *testing.T) {
@@ -267,19 +267,19 @@ func TestPR3a_SubagentBeforeToolParkReleasesPoolSlot(t *testing.T) {
 			switch rootStep.Add(1) {
 			case 1:
 				return toolCallReply(
-					makeToolBlock("sp-sig", "spawn_subagent", `{"id":"sig-child","mode":"host","work_dir":"d1","prompt":"write sig","wait":false}`),
+					makeToolBlock("sp-sig", "spawn_subagent", `{"id":"sig-child","sandbox":"workspace-write","work_dir":"d1","prompt":"write sig","wait":false}`),
 				), nil
 			case 2:
 				return stopTextReply("spawned-sig"), nil
 			case 3:
 				return toolCallReply(
-					makeToolBlock("sp-other", "spawn_subagent", `{"id":"other-child","mode":"readonly","prompt":"prove 1-slot free","wait":true}`),
+					makeToolBlock("sp-other", "spawn_subagent", `{"id":"other-child","prompt":"prove 1-slot free","wait":true}`),
 				), nil
 			case 4:
 				return stopTextReply("other-finished"), nil
 			case 5:
 				return toolCallReply(
-					makeToolBlock("sp-timed", "spawn_subagent", `{"id":"timed-child","mode":"host","work_dir":"d2","prompt":"write timed","wait":true}`),
+					makeToolBlock("sp-timed", "spawn_subagent", `{"id":"timed-child","sandbox":"workspace-write","work_dir":"d2","prompt":"write timed","wait":true}`),
 				), nil
 			default:
 				return stopTextReply("timed-finished"), nil
@@ -295,13 +295,13 @@ func TestPR3a_SubagentBeforeToolParkReleasesPoolSlot(t *testing.T) {
 	}
 
 	mgr := NewTreeManager(TreeConfig{
-		Pool:       NewPool(PoolConfig{MaxConcurrency: 1, AllowedMode: codingtools.ModeExecute}),
-		Provider:   prov,
-		Model:      "m",
-		WorkDir:    workDir,
-		ParentMode: "host",
-		MaxDepth:   1,
-		Hooks:      hooks,
+		Pool:              NewPool(PoolConfig{MaxConcurrency: 1, AllowedMode: codingtools.ModeExecute}),
+		Provider:          prov,
+		Model:             "m",
+		WorkDir:           workDir,
+		ParentSandboxMode: "danger-full-access",
+		MaxDepth:          1,
+		Hooks:             hooks,
 	})
 	s, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
 		Provider: prov, Model: "m", CWD: workDir, Tools: mgr.Tools(),
@@ -433,12 +433,12 @@ func TestPR3a_ParentAbortCancelsForegroundKeepsBackgroundAndCancelAllCancelsAll(
 	})
 
 	mgr := NewTreeManager(TreeConfig{
-		Pool:       NewPool(PoolConfig{MaxConcurrency: 4, AllowedMode: codingtools.ModeReadOnly}),
-		Provider:   prov,
-		Model:      "m",
-		WorkDir:    workDir,
-		ParentMode: "readonly",
-		MaxDepth:   2,
+		Pool:              NewPool(PoolConfig{MaxConcurrency: 4, AllowedMode: codingtools.ModeReadOnly}),
+		Provider:          prov,
+		Model:             "m",
+		WorkDir:           workDir,
+		ParentSandboxMode: "read-only",
+		MaxDepth:          2,
 	})
 	s, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
 		Provider: prov, Model: "m", CWD: workDir, Tools: mgr.Tools(),
@@ -508,7 +508,7 @@ func TestPR3a_ParentAbortCancelsForegroundKeepsBackgroundAndCancelAllCancelsAll(
 	}
 
 	// Part B: CancelAllActive cancels background subagent too!
-	spawnTool := mgr.spawnTool(callerScope{}, mgr.config().effectiveSchemaVersion())
+	spawnTool := mgr.spawnTool(callerScope{})
 	if _, err := spawnTool.ExecuteDurable(ctx, durabletool.ToolInvocation{
 		TaskID:    901,
 		Arguments: json.RawMessage(`{"id":"bg-all","prompt":"block","wait":false}`),
@@ -552,12 +552,12 @@ func TestPR3a_R1_F1_ChildFaultWithoutProviderSettlesWithoutDeadlock(t *testing.T
 
 	// Intentionally omit Provider on TreeConfig so resolveChild fails and faults the child task.
 	mgr := NewTreeManager(TreeConfig{
-		Pool:       NewPool(PoolConfig{MaxConcurrency: 2, AllowedMode: codingtools.ModeReadOnly}),
-		Provider:   nil,
-		Model:      "m",
-		WorkDir:    workDir,
-		ParentMode: "readonly",
-		MaxDepth:   1,
+		Pool:              NewPool(PoolConfig{MaxConcurrency: 2, AllowedMode: codingtools.ModeReadOnly}),
+		Provider:          nil,
+		Model:             "m",
+		WorkDir:           workDir,
+		ParentSandboxMode: "read-only",
+		MaxDepth:          1,
 	})
 	s, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
 		Provider: rootProv, Model: "m", CWD: workDir, Tools: mgr.Tools(),
@@ -643,12 +643,12 @@ func TestPR3a_R1_F2_ConcurrentWaiterConflictAndDirectChildOnly(t *testing.T) {
 	})
 
 	mgr := NewTreeManager(TreeConfig{
-		Pool:       NewPool(PoolConfig{MaxConcurrency: 4, AllowedMode: codingtools.ModeReadOnly}),
-		Provider:   prov,
-		Model:      "m",
-		WorkDir:    workDir,
-		ParentMode: "readonly",
-		MaxDepth:   2,
+		Pool:              NewPool(PoolConfig{MaxConcurrency: 4, AllowedMode: codingtools.ModeReadOnly}),
+		Provider:          prov,
+		Model:             "m",
+		WorkDir:           workDir,
+		ParentSandboxMode: "read-only",
+		MaxDepth:          2,
 	})
 	s, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
 		Provider: prov, Model: "m", CWD: workDir, Tools: mgr.Tools(),
@@ -799,12 +799,12 @@ func TestPR3a_R1_F3_WaitAnyRemainingSubagentSurvivesAbortAndInjectsResult(t *tes
 	})
 
 	mgr := NewTreeManager(TreeConfig{
-		Pool:       NewPool(PoolConfig{MaxConcurrency: 4, AllowedMode: codingtools.ModeReadOnly}),
-		Provider:   prov,
-		Model:      "m",
-		WorkDir:    workDir,
-		ParentMode: "readonly",
-		MaxDepth:   1,
+		Pool:              NewPool(PoolConfig{MaxConcurrency: 4, AllowedMode: codingtools.ModeReadOnly}),
+		Provider:          prov,
+		Model:             "m",
+		WorkDir:           workDir,
+		ParentSandboxMode: "read-only",
+		MaxDepth:          1,
 	})
 	s, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
 		Provider: prov, Model: "m", CWD: workDir, Tools: mgr.Tools(),
@@ -896,7 +896,7 @@ func TestPR3a_R1_F4_ChildContextOverflowDoesNotAutoCompactRoot(t *testing.T) {
 	})
 	mgr := NewTreeManager(TreeConfig{
 		Pool:     NewPool(PoolConfig{MaxConcurrency: 2, AllowedMode: codingtools.ModeReadOnly}),
-		Provider: prov, Model: "m", WorkDir: workDir, ParentMode: "readonly", MaxDepth: 1,
+		Provider: prov, Model: "m", WorkDir: workDir, ParentSandboxMode: "read-only", MaxDepth: 1,
 	})
 	s, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
 		Provider: prov, Model: "m", CWD: workDir, Tools: mgr.Tools(),

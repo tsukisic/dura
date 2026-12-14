@@ -184,6 +184,14 @@ func buildSeatbeltProfile(policy NormalizedSandboxPolicy) (string, error) {
 		fmt.Fprintf(&b, "(deny file-write* (subpath \"%s\"))\n", esc)
 	}
 
+	if policy.ProtectRuntimeFiles {
+		escRoot, err := escapeSBPLString(policy.Root)
+		if err != nil {
+			return "", err
+		}
+		fmt.Fprintf(&b, `(deny file-read* file-write* (require-all (subpath "%s") (regex #"%s")))`+"\n", escRoot, runtimeStoragePattern)
+	}
+
 	if policy.ReadOnly {
 		b.WriteString("(allow file-write* (subpath (param \"DURA_PRIVATE_TMP\")))\n")
 	}

@@ -139,8 +139,8 @@ func NewRestrictedHostBackendWithSandbox(root string, readOnly bool, runner Comm
 	if readOnly && runner != nil && (!norm.ReadOnly || norm.AllowNetwork || norm.AllowFallback || len(norm.WritableRoots) != 0 || runner.Kind() == "host-fallback") {
 		return nil, errors.New("codingtools: read-only backend requires a read-only sandbox runner policy")
 	}
-	if !readOnly && runner == nil {
-		return nil, fmt.Errorf("%w: sandbox runner is required for writable sandbox backend", ErrSandboxUnavailable)
+	if runner != nil && (norm.AllowFallback || runner.Kind() == "host-fallback") {
+		return nil, errors.New("codingtools: confined backend requires an OS sandbox runner")
 	}
 	rootInfo, err := os.Stat(norm.Root)
 	if err != nil {
@@ -224,7 +224,7 @@ func (b *RestrictedHostBackend) ResolveAuthorizedTarget(rawPath string, write bo
 	return "", err
 }
 
-// ResolveAuthorizedWriteTarget matches filejournal.Journal.SetTargetValidator.
+// ResolveAuthorizedWriteTarget validates targets used by scoped file journals.
 func (b *RestrictedHostBackend) ResolveAuthorizedWriteTarget(rawPath string) (string, error) {
 	if b.readOnly {
 		return "", errors.New("workspace is read-only")
@@ -649,12 +649,12 @@ func (b *RestrictedHostBackend) EditLockedRel(ctx context.Context, boundRel stri
 
 // CanRunCommand reports whether bash can run under this backend's restrictions.
 func (b *RestrictedHostBackend) CanRunCommand() bool {
-	return !b.readOnly || b.runner != nil
+	return b.runner != nil || (!b.readOnly && b.policy == nil)
 }
 
 func (b *RestrictedHostBackend) RunCommand(ctx context.Context, command string, timeout time.Duration, update func(string)) (CommandResult, error) {
 	if !b.CanRunCommand() {
-		return CommandResult{}, fmt.Errorf("%w: read-only bash requires OS sandboxing", ErrSandboxUnavailable)
+		return CommandResult{}, fmt.Errorf("%w: bash requires an OS sandbox runner for this backend", ErrSandboxUnavailable)
 	}
 	if b.runner != nil {
 		return b.runner.Run(ctx, b.root, command, timeout, update)
@@ -694,7 +694,10 @@ func NewWithBackend(backend Backend, names []string) ([]agent.Tool, error) {
 		return nil, errors.New("codingtools: backend is nil")
 	}
 	commandBackend, hasCommandCapability := backend.(interface{ CanRunCommand() bool })
-	canRun := !backend.ReadOnly() || (hasCommandCapability && commandBackend.CanRunCommand())
+	canRun := !backend.ReadOnly()
+	if hasCommandCapability {
+		canRun = commandBackend.CanRunCommand()
+	}
 	if names == nil {
 		mode := ModeExecute
 		if backend.ReadOnly() {

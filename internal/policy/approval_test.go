@@ -61,7 +61,6 @@ func TestRequiresApprovalTruthTable(t *testing.T) {
 		{"subagent_cancel", "cancel_subagent", false, false, false, false, false, false, true},
 
 		// 4. Workspace write tools
-		{"workspace_write", "edit", false, false, false, false, false, true, true},
 		{"workspace_edit", "edit", false, false, false, false, false, true, true},
 
 		// 5. Shell execution
@@ -81,8 +80,9 @@ func TestRequiresApprovalTruthTable(t *testing.T) {
 				if got := RequiresApproval(ApprovalAuto, sb, tc.toolName, tc.isMCP, tc.isReadOnlyMC); got != tc.wantAuto {
 					t.Errorf("auto/%s: got %v, want %v", sb, got, tc.wantAuto)
 				}
-				if got := RequiresApproval(ApprovalAsk, sb, tc.toolName, tc.isMCP, tc.isReadOnlyMC); got != tc.wantAsk {
-					t.Errorf("ask/%s: got %v, want %v", sb, got, tc.wantAsk)
+				wantAsk := tc.wantAsk && (tc.toolName != "bash" || sb != SandboxReadOnly)
+				if got := RequiresApproval(ApprovalAsk, sb, tc.toolName, tc.isMCP, tc.isReadOnlyMC); got != wantAsk {
+					t.Errorf("ask/%s: got %v, want %v", sb, got, wantAsk)
 				}
 			}
 			if got := RequiresApproval(ApprovalExternal, SandboxReadOnly, tc.toolName, tc.isMCP, tc.isReadOnlyMC); got != tc.wantExtRO {

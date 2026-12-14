@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"syscall"
@@ -41,6 +42,7 @@ type SandboxPolicy struct {
 	OptionalDenyRead       []string `json:"optional_deny_read,omitempty"`
 	DenyWrite              []string `json:"deny_write,omitempty"`
 	OptionalDenyWrite      []string `json:"optional_deny_write,omitempty"`
+	ProtectRuntimeFiles    bool     `json:"protect_runtime_files,omitempty"`
 	ProtectedPaths         []string `json:"protected_paths,omitempty"`
 	AllowExternalRead      bool     `json:"allow_external_read,omitempty"`
 	AllowNetwork           bool     `json:"allow_network"`
@@ -160,6 +162,7 @@ type NormalizedSandboxPolicy struct {
 	OptionalDenyRead       []string `json:"optional_deny_read,omitempty"`
 	DenyWrite              []string `json:"deny_write"`
 	OptionalDenyWrite      []string `json:"optional_deny_write,omitempty"`
+	ProtectRuntimeFiles    bool     `json:"protect_runtime_files,omitempty"`
 	ProtectedPaths         []string `json:"protected_paths"`
 	AllowExternalRead      bool     `json:"allow_external_read,omitempty"`
 	AllowNetwork           bool     `json:"allow_network"`
@@ -248,6 +251,7 @@ func NormalizeSandboxPolicy(p SandboxPolicy) (NormalizedSandboxPolicy, error) {
 		OptionalDenyRead:       optionalDenyRead,
 		DenyWrite:              denyWrite,
 		OptionalDenyWrite:      optionalDenyWrite,
+		ProtectRuntimeFiles:    p.ProtectRuntimeFiles,
 		ProtectedPaths:         protectedPaths,
 		AllowExternalRead:      p.AllowExternalRead,
 		AllowNetwork:           p.AllowNetwork,
@@ -470,6 +474,7 @@ func (p NormalizedSandboxPolicy) PolicyHash() string {
 		OptionalDenyRead       []string `json:"optional_deny_read,omitempty"`
 		DenyWrite              []string `json:"deny_write"`
 		OptionalDenyWrite      []string `json:"optional_deny_write,omitempty"`
+		ProtectRuntimeFiles    bool     `json:"protect_runtime_files,omitempty"`
 		ProtectedPaths         []string `json:"protected_paths"`
 		AllowExternalRead      bool     `json:"allow_external_read,omitempty"`
 		AllowNetwork           bool     `json:"allow_network"`
@@ -484,6 +489,7 @@ func (p NormalizedSandboxPolicy) PolicyHash() string {
 		OptionalDenyRead:       p.OptionalDenyRead,
 		DenyWrite:              nonNilSlice(p.DenyWrite),
 		OptionalDenyWrite:      p.OptionalDenyWrite,
+		ProtectRuntimeFiles:    p.ProtectRuntimeFiles,
 		ProtectedPaths:         nonNilSlice(p.ProtectedPaths),
 		AllowExternalRead:      p.AllowExternalRead,
 		AllowNetwork:           p.AllowNetwork,
@@ -519,6 +525,28 @@ func matchesAnyRule(rules []string, candidate string) (string, bool) {
 	return "", false
 }
 
+// Use ASCII case classes so the same expression works in Go and Seatbelt.
+const runtimeStoragePattern = `(^|/)([Jj][Oo][Uu][Rr][Nn][Aa][Ll][Ss]|[^/]*([.][Ss][Qq][Ll][Ii][Tt][Ee][^/]*|[.][Dd][Bb](-[^/]*|[.][Ww][Aa][Ll]|[.][Ss][Hh][Mm])?|[.][Jj][Oo][Uu][Rr][Nn][Aa][Ll]|[.][Ss][Uu][Bb][Aa][Gg][Ee][Nn][Tt][Ss]|[.][Dd][Uu][Rr][Aa]-[Oo][Ww][Nn][Ee][Rr][.][Ll][Oo][Cc][Kk]))(/|$)`
+
+var runtimeStorageRE = regexp.MustCompile(runtimeStoragePattern)
+
+// IsRuntimeStoragePath reports whether any component identifies a runtime
+// database, its sidecars, an owner lock or a journal directory.
+func IsRuntimeStoragePath(path string) bool {
+	return runtimeStorageRE.MatchString(filepath.ToSlash(filepath.Clean(path)))
+}
+
+func (p NormalizedSandboxPolicy) checkRuntimeStorage(paths ...string) error {
+	if p.ProtectRuntimeFiles {
+		for _, path := range paths {
+			if IsRuntimeStoragePath(path) {
+				return fmt.Errorf("%w: path %q targets a protected database or journal location", ErrSandboxPolicyDenied, path)
+			}
+		}
+	}
+	return nil
+}
+
 // CheckRead verifies that absPath is permitted for reading under the policy.
 func (p NormalizedSandboxPolicy) CheckRead(absPath string) error {
 	if strings.TrimSpace(absPath) == "" {
@@ -527,6 +555,9 @@ func (p NormalizedSandboxPolicy) CheckRead(absPath string) error {
 	canon, err := canonicalizeWithAncestor(absPath, 0)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrSandboxPolicyDenied, err)
+	}
+	if err := p.checkRuntimeStorage(absPath, canon); err != nil {
+		return err
 	}
 	if rule, hit := matchesAnyRule(p.ProtectedPaths, canon); hit {
 		return fmt.Errorf("%w: read blocked by protected path %q", ErrSandboxPolicyDenied, rule)
@@ -561,6 +592,9 @@ func (p NormalizedSandboxPolicy) CheckWrite(absPath string) error {
 	canon, err := canonicalizeWithAncestor(absPath, 0)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrSandboxPolicyDenied, err)
+	}
+	if err := p.checkRuntimeStorage(absPath, canon); err != nil {
+		return err
 	}
 	if rule, hit := matchesAnyRule(p.ProtectedPaths, canon); hit {
 		return fmt.Errorf("%w: write blocked by protected path %q", ErrSandboxPolicyDenied, rule)
@@ -626,6 +660,9 @@ func (p NormalizedSandboxPolicy) ResolveAuthorizedTarget(rawPath string, write b
 			return "", extErr
 		}
 	} else {
+		return "", err
+	}
+	if err := p.checkRuntimeStorage(lexicalAbs); err != nil {
 		return "", err
 	}
 	// Check both the canonical target and any lexical path (before symlink deref)

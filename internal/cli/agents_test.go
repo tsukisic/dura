@@ -71,12 +71,12 @@ func TestWorkspaceReopenAutoRegistersSubagentDriverAndCLIAgentsCommands(t *testi
 
 	// Open session 1 through workspace.OpenWithOptions (exact same wiring as internal/cli/run.go).
 	mgr1 := orchestrate.NewTreeManager(orchestrate.TreeConfig{
-		Pool:       orchestrate.NewPool(orchestrate.PoolConfig{MaxConcurrency: 2, AllowedMode: codingtools.ModeExecute}),
-		Provider:   prov,
-		Model:      "test/m",
-		WorkDir:    cwd,
-		ParentMode: "host",
-		MaxDepth:   1,
+		Pool:              orchestrate.NewPool(orchestrate.PoolConfig{MaxConcurrency: 2, AllowedMode: codingtools.ModeExecute}),
+		Provider:          prov,
+		Model:             "test/m",
+		WorkDir:           cwd,
+		ParentSandboxMode: "danger-full-access",
+		MaxDepth:          1,
 	})
 	ws1, err := workspace.OpenWithOptions(ctx, dbPath, "durable", sdk.Config{
 		CWD:      cwd,
@@ -113,12 +113,12 @@ func TestWorkspaceReopenAutoRegistersSubagentDriverAndCLIAgentsCommands(t *testi
 	// and Resume completes worker-1 without manual task registration!
 	childRunningPhase.Store(1)
 	mgr2 := orchestrate.NewTreeManager(orchestrate.TreeConfig{
-		Pool:       orchestrate.NewPool(orchestrate.PoolConfig{MaxConcurrency: 2, AllowedMode: codingtools.ModeExecute}),
-		Provider:   prov,
-		Model:      "test/m",
-		WorkDir:    cwd,
-		ParentMode: "host",
-		MaxDepth:   1,
+		Pool:              orchestrate.NewPool(orchestrate.PoolConfig{MaxConcurrency: 2, AllowedMode: codingtools.ModeExecute}),
+		Provider:          prov,
+		Model:             "test/m",
+		WorkDir:           cwd,
+		ParentSandboxMode: "danger-full-access",
+		MaxDepth:          1,
 	})
 	ws2, err := workspace.OpenWithOptions(ctx, dbPath, "durable", sdk.Config{
 		CWD:      cwd,

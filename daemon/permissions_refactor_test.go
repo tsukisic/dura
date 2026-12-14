@@ -888,7 +888,7 @@ func (noopSandboxRunner) Run(_ context.Context, _, _ string, _ time.Duration, _ 
 }
 func (noopSandboxRunner) Close() error { return nil }
 
-func TestLegacyDaemonDBRowsDecodeToOrthogonalPolicyWithV3Roles(t *testing.T) {
+func TestLegacyDaemonDBRowsDecodeToOrthogonalPolicyWithSubagentTools(t *testing.T) {
 	ctx := context.Background()
 	t.Setenv("HOME", t.TempDir())
 	root := shortTempDir(t)
@@ -1019,19 +1019,19 @@ func TestLegacyDaemonDBRowsDecodeToOrthogonalPolicyWithV3Roles(t *testing.T) {
 		if err != nil {
 			t.Fatalf("BuildToolCatalog(%s): %v", tc.legacyMode, err)
 		}
-		foundV3 := false
+		foundSpawn := false
 		for _, tl := range tools {
 			if tl.Spec().Name == "spawn_subagent" {
-				if v, ok := tl.(durablesession.ToolVersion); ok && v.DurableToolVersion() == "3/tree/spawn_subagent" {
-					foundV3 = true
+				if v, ok := tl.(durablesession.ToolVersion); ok && v.DurableToolVersion() == "4/tree/spawn_subagent" {
+					foundSpawn = true
 				}
 			}
 		}
 		if closer != nil {
 			_ = closer()
 		}
-		if !foundV3 {
-			t.Fatalf("legacy %q: expected v3 spawn_subagent (3/tree/spawn_subagent) to stay enabled", tc.legacyMode)
+		if !foundSpawn {
+			t.Fatalf("legacy %q: expected scoped spawn_subagent (4/tree/spawn_subagent) to stay enabled", tc.legacyMode)
 		}
 	}
 }

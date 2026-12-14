@@ -40,65 +40,6 @@ func (r *fakeChildSandboxRunner) Close() error {
 	return nil
 }
 
-func TestSubagentSchemaVersioningAndPermissionCeilings(t *testing.T) {
-	workDir := t.TempDir()
-
-	// 1. Default TreeConfig preserves v1 schema (["readonly","host"], Version "1/tree/spawn_subagent").
-	mgrV1 := NewTreeManager(TreeConfig{WorkDir: workDir, ParentMode: "host"})
-	spawnV1 := mgrV1.spawnTool(callerScope{}, mgrV1.config().effectiveSchemaVersion())
-	if ver := spawnV1.(durablesession.ToolVersion).DurableToolVersion(); ver != "1/tree/spawn_subagent" {
-		t.Fatalf("v1 version = %q, want 1/tree/spawn_subagent", ver)
-	}
-	if strings.Contains(string(spawnV1.Spec().Parameters), `"sandbox"`) {
-		t.Fatalf("v1 schema must not expose sandbox enum: %s", spawnV1.Spec().Parameters)
-	}
-
-	// 2. EnableSandboxedSubagents: true (or SchemaVersion: 2) emits v2 schema with "sandbox".
-	mgrV2 := NewTreeManager(TreeConfig{WorkDir: workDir, ParentMode: "sandbox", EnableSandboxedSubagents: true})
-	spawnV2 := mgrV2.spawnTool(callerScope{}, mgrV2.config().effectiveSchemaVersion())
-	if ver := spawnV2.(durablesession.ToolVersion).DurableToolVersion(); ver != "2/tree/spawn_subagent" {
-		t.Fatalf("v2 version = %q, want 2/tree/spawn_subagent", ver)
-	}
-	if !strings.Contains(string(spawnV2.Spec().Parameters), `"sandbox"`) {
-		t.Fatalf("v2 schema must expose sandbox enum: %s", spawnV2.Spec().Parameters)
-	}
-
-	// 3. Ceiling matrix across readonly / sandbox / host + nested.
-	cases := []struct {
-		name      string
-		caller    string
-		rootMode  string
-		poolMode  codingtools.Mode
-		target    string
-		allowSbx  bool
-		wantAllow bool
-	}{
-		{"readonly->readonly", "readonly", "readonly", codingtools.ModeReadOnly, "readonly", true, true},
-		{"readonly->sandbox", "readonly", "readonly", codingtools.ModeExecute, "sandbox", true, false},
-		{"readonly->host", "readonly", "readonly", codingtools.ModeExecute, "host", true, false},
-		{"sandbox->readonly", "sandbox", "sandbox", codingtools.ModeExecute, "readonly", true, true},
-		{"sandbox->sandbox", "sandbox", "sandbox", codingtools.ModeExecute, "sandbox", true, true},
-		{"sandbox->host", "sandbox", "sandbox", codingtools.ModeExecute, "host", true, false},
-		{"host->sandbox(enabled)", "host", "host", codingtools.ModeExecute, "sandbox", true, true},
-		{"host->sandbox(disabled)", "host", "host", codingtools.ModeExecute, "sandbox", false, false},
-		{"host->host", "host", "host", codingtools.ModeExecute, "host", true, true},
-		{"nested host->sandbox->host", "sandbox", "host", codingtools.ModeExecute, "host", true, false},
-		{"nested host->sandbox->sandbox", "sandbox", "host", codingtools.ModeExecute, "sandbox", true, true},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			eff := effectiveWriteCallerMode(tc.caller, tc.rootMode)
-			err := checkSubagentModeAllowed(eff, tc.poolMode, tc.target, tc.allowSbx)
-			if tc.wantAllow && err != nil {
-				t.Fatalf("expected allowed, got %v", err)
-			}
-			if !tc.wantAllow && err == nil {
-				t.Fatalf("expected denied, got nil")
-			}
-		})
-	}
-}
-
 func TestSandboxParentVsSubagentWriteLeasesAndBashEditSameTurnRetention(t *testing.T) {
 	ctx := context.Background()
 	workDir := t.TempDir()
@@ -141,18 +82,17 @@ func TestSandboxParentVsSubagentWriteLeasesAndBashEditSameTurnRetention(t *testi
 		}
 		switch rootStep.Add(1) {
 		case 1:
-			return toolCallReply(makeToolBlock("s1", "spawn_subagent", `{"id":"sbx-worker","prompt":"bash then edit","mode":"sandbox","wait":false}`)), nil
+			return toolCallReply(makeToolBlock("s1", "spawn_subagent", `{"id":"sbx-worker","prompt":"bash then edit","sandbox":"workspace-write","wait":false}`)), nil
 		default:
 			return stopTextReply("spawned"), nil
 		}
 	})
 
 	mgr := NewTreeManager(TreeConfig{
-		Provider:                 prov,
-		Model:                    "mock",
-		WorkDir:                  canonWork,
-		ParentMode:               "sandbox",
-		EnableSandboxedSubagents: true,
+		Provider:          prov,
+		Model:             "mock",
+		WorkDir:           canonWork,
+		ParentSandboxMode: "workspace-write",
 		SandboxRunnerFactory: func(_ codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
 			return childRunner, nil
 		},
@@ -174,8 +114,7 @@ func TestSandboxParentVsSubagentWriteLeasesAndBashEditSameTurnRetention(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	parentJournal.SetTargetValidator(parentBackend.ResolveAuthorizedWriteTarget)
-	parentBase = filejournal.Wrap(parentBase, parentJournal)
+	parentBase = filejournal.Wrap(parentBase, parentJournal.Scoped(canonWork, parentBackend.ResolveAuthorizedWriteTarget))
 	parentBase = WrapParentTools(parentBase, mgr, canonWork)
 
 	var parentWriteTool agent.Tool
@@ -217,10 +156,10 @@ func TestSandboxParentVsSubagentWriteLeasesAndBashEditSameTurnRetention(t *testi
 	}
 
 	// 2. Second sandbox subagent targeting same directory MUST also be rejected by WriteLeases!
-	spawnTool := mgr.spawnTool(callerScope{}, mgr.config().effectiveSchemaVersion())
+	spawnTool := mgr.spawnTool(callerScope{})
 	_, secondErr := spawnTool.ExecuteDurable(ctx, durabletool.ToolInvocation{
 		TaskID:    999,
-		Arguments: json.RawMessage(`{"id":"sbx-worker-2","prompt":"conflict","mode":"sandbox","wait":false}`),
+		Arguments: json.RawMessage(`{"id":"sbx-worker-2","prompt":"conflict","sandbox":"workspace-write","wait":false}`),
 	})
 	if !errors.Is(secondErr, ErrWriteLeaseConflict) {
 		t.Fatalf("second sandbox subagent conflict: got %v, want ErrWriteLeaseConflict", secondErr)
@@ -336,18 +275,17 @@ func TestSandboxSubagentInheritsPreToolPolicyHooksAndProtectedPaths(t *testing.T
 			}
 		}
 		if rootStep.Add(1) == 1 {
-			return toolCallReply(makeToolBlock("s1", "spawn_subagent", `{"id":"sbx-policy","prompt":"check policy","mode":"sandbox","wait":true}`)), nil
+			return toolCallReply(makeToolBlock("s1", "spawn_subagent", `{"id":"sbx-policy","prompt":"check policy","sandbox":"workspace-write","wait":true}`)), nil
 		}
 		return stopTextReply("done"), nil
 	})
 
 	mgr := NewTreeManager(TreeConfig{
-		Provider:                 prov,
-		Model:                    "mock",
-		WorkDir:                  canonWork,
-		ParentMode:               "sandbox",
-		EnableSandboxedSubagents: true,
-		Hooks:                    hooks,
+		Provider:          prov,
+		Model:             "mock",
+		WorkDir:           canonWork,
+		ParentSandboxMode: "workspace-write",
+		Hooks:             hooks,
 		SandboxRunnerFactory: func(_ codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
 			return &fakeChildSandboxRunner{}, nil
 		},

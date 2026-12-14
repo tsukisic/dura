@@ -23,6 +23,7 @@ import (
 	"github.com/tsukisic/dura/filejournal"
 	"github.com/tsukisic/dura/hooks"
 	"github.com/tsukisic/dura/internal/policy"
+	"github.com/tsukisic/dura/internal/sandboxfactory"
 	"github.com/tsukisic/dura/internal/toolruntime"
 	"github.com/tsukisic/dura/mcpclient"
 	"github.com/tsukisic/dura/orchestrate"
@@ -449,23 +450,13 @@ func (f *StandardSessionFactory) buildCandidate(
 		}
 	}
 
-	var protectedPaths []string
-	if strings.TrimSpace(params.SessionDB) != "" {
-		var err error
-		protectedPaths, err = durable.DatabaseProtectedPaths(ctx, params.SessionDB)
-		if err != nil {
-			return nil, err
-		}
+	journalDir := params.JournalDir
+	if journalDir == "" && eff.AgentsEnabled && params.SessionDB != "" {
+		journalDir = orchestrate.DefaultJournalDir(params.SessionDB)
 	}
-	if strings.TrimSpace(params.JournalDir) != "" ||
-		(eff.AgentsEnabled && eff.SandboxMode != policy.SandboxReadOnly && strings.TrimSpace(params.SessionDB) != "") {
-		journal, err := orchestrate.ResolveProtectedJournalPath(ctx, params.SessionDB, params.JournalDir)
-		if err != nil {
-			return nil, err
-		}
-		if journal != "" {
-			protectedPaths = append(protectedPaths, journal)
-		}
+	protectedPaths, err := sandboxfactory.ProtectedPaths(ctx, params.SessionDB, journalDir)
+	if err != nil {
+		return nil, err
 	}
 
 	return toolruntime.Build(ctx, toolruntime.BuildRequest{
@@ -576,14 +567,17 @@ func (f *StandardSessionFactory) prepareRuntime(ctx context.Context, params Sess
 		childMCP = mcpclient.FilterReadOnlyTools(mcpTools)
 	}
 	treePol := toolruntime.TreeRuntimePolicy(eff, nil)
+	journalDir := params.JournalDir
+	if journalDir == "" && params.SessionDB != "" {
+		journalDir = orchestrate.DefaultJournalDir(params.SessionDB)
+	}
 	treeCfg := orchestrate.TreeConfig{
 		Provider:              prov,
 		Model:                 model,
 		WorkDir:               cwd,
 		SessionDB:             params.SessionDB,
-		JournalDir:            params.JournalDir,
+		JournalDir:            journalDir,
 		ExtraOptionalDenyRead: f.runtimeDenyReadPaths(),
-		ParentMode:            treePol.ParentMode,
 		ParentSandboxMode:     treePol.ParentSandboxMode,
 		ParentNetworkAccess:   treePol.ParentNetworkAccess,
 		ParentReadableRoots:   treePol.ParentReadableRoots,
@@ -592,8 +586,6 @@ func (f *StandardSessionFactory) prepareRuntime(ctx context.Context, params Sess
 		MCPTools:              childMCP,
 		Trace:                 traceRec,
 		SandboxRunnerFactory:  f.cfg.SandboxRunnerFactory,
-		EnableV3Roles:         treePol.EnableV3Roles,
-		SchemaVersion:         treePol.SchemaVersion,
 	}
 	if hookAdapter != nil {
 		treeCfg.Hooks = hookAdapter
@@ -696,7 +688,7 @@ func (f *StandardSessionFactory) BuildToolCandidate(
 		if !ok {
 			continue
 		}
-		if journal == nil && rec.Mode != "readonly" && rec.Mode != "explorer" {
+		if journal == nil && rec.Sandbox != string(policy.SandboxReadOnly) {
 			j, tempDir, err := openFingerprintJournal(ctx, rt.cwd)
 			if err != nil {
 				return ToolCandidate{}, nil, errors.Join(err, closeAll())
@@ -705,7 +697,7 @@ func (f *StandardSessionFactory) BuildToolCandidate(
 			rt.treeMgr.SetJournal(j)
 			closers = append(closers, func() error { return os.RemoveAll(tempDir) })
 		}
-		childTools, closer, err := rt.treeMgr.BuildChildToolCatalog(ctx, rec)
+		childTools, closer, err := rt.treeMgr.BuildChildToolCatalog(ctx, records, cid)
 		if err != nil {
 			return ToolCandidate{}, nil, errors.Join(fmt.Errorf("subagent %q tool catalog: %w", cid, err), closeAll())
 		}
@@ -1083,7 +1075,7 @@ func (s *standardManagedSession) syncTreeConfigLocked() {
 		}
 		childMCP = filtered
 	}
-	s.treeMgr.UpdateConfig(s.provider, s.ds.Model(), s.effPolicy.StoredModeString(), s.cwd, childMCP)
+	s.treeMgr.UpdateConfig(s.provider, s.ds.Model(), s.cwd, childMCP)
 }
 
 func (s *standardManagedSession) SetModel(_ context.Context, modelID string) (acp.SessionSnapshot, error) {

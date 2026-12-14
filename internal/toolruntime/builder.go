@@ -19,6 +19,7 @@ import (
 	"github.com/tsukisic/dura/codingtools"
 	"github.com/tsukisic/dura/filejournal"
 	"github.com/tsukisic/dura/internal/policy"
+	"github.com/tsukisic/dura/internal/sandboxfactory"
 	"github.com/tsukisic/dura/mcpclient"
 	"github.com/tsukisic/dura/orchestrate"
 )
@@ -131,23 +132,16 @@ func ReservedBuiltinToolNames() []string {
 // tool slice to orchestrate.TreeRuntimePolicy, preserving the distinction
 // between nil (unrestricted) and non-nil empty []string{} (empty whitelist).
 func TreeRuntimePolicy(eff policy.EffectivePolicy, allowedBuiltins []string) orchestrate.TreeRuntimePolicy {
-	schemaVer := 1
-	if eff.AgentsEnabled {
-		schemaVer = 3
-	}
 	var allowed []string
 	if allowedBuiltins != nil {
 		allowed = slices.Clone(allowedBuiltins)
 	}
 	return orchestrate.TreeRuntimePolicy{
-		ParentMode:          eff.StoredModeString(),
 		ParentSandboxMode:   string(eff.SandboxMode),
 		ParentNetworkAccess: eff.NetworkAccess,
 		ParentReadableRoots: slices.Clone(eff.ReadableRoots),
 		ParentAllowedTools:  allowed,
 		ParentNoBuiltins:    eff.ToolFilter.NoBuiltins || eff.ToolFilter.NoTools,
-		EnableV3Roles:       eff.AgentsEnabled,
-		SchemaVersion:       schemaVer,
 	}
 }
 
@@ -172,7 +166,7 @@ func SyncTreeManager(
 		}
 		childMCP = filtered
 	}
-	treeMgr.UpdateConfig(prov, model, eff.StoredModeString(), cwd, childMCP)
+	treeMgr.UpdateConfig(prov, model, cwd, childMCP)
 	treeMgr.UpdateRuntimePolicy(TreeRuntimePolicy(eff, allowedBuiltins))
 }
 
@@ -209,62 +203,50 @@ func Build(ctx context.Context, req BuildRequest) (_ *Candidate, err error) {
 	var tools []agent.Tool
 
 	switch eff.SandboxMode {
-	case policy.SandboxReadOnly:
-		allRO, err := codingtools.ToolNames(codingtools.ModeReadOnly)
-		if err != nil {
-			return nil, err
-		}
-		names, err := policy.FilterBuiltinToolNames(allRO, allRO, eff.ToolFilter)
-		if err != nil {
-			return nil, err
-		}
-		roPolicy := codingtools.ReadOnlySandboxPolicy(cwd, eff.ReadableRoots)
-		roPolicy.ProtectedPaths = append(roPolicy.ProtectedPaths, req.ProtectedPaths...)
-		roPolicy.OptionalDenyRead = append(roPolicy.OptionalDenyRead, req.OptionalDenyRead...)
-		var runner codingtools.CommandRunner
-		if slices.Contains(names, "bash") {
-			norm, err := codingtools.NormalizeSandboxPolicy(roPolicy)
+	case policy.SandboxReadOnly, policy.SandboxWorkspaceWrite:
+		mode := codingtools.ModeExecute
+		sandbox := codingtools.WorkspaceWriteSandboxPolicy(cwd, eff.NetworkAccess, eff.ReadableRoots)
+		if eff.SandboxMode == policy.SandboxReadOnly {
+			mode = codingtools.ModeReadOnly
+			sandbox = codingtools.ReadOnlySandboxPolicy(cwd, eff.ReadableRoots)
+		} else if req.OpenJournal != nil {
+			j, tempDir, owned, err := req.OpenJournal(cwd)
+			cand.Journal, cand.JournalTempDir, cand.JournalOwned = j, tempDir, owned
 			if err != nil {
 				return nil, err
 			}
-			runner, err = newSandboxRunner(req, eff, norm)
-			if err != nil {
-				if runner != nil {
-					if closeErr := runner.Close(); closeErr != nil {
-						return nil, errors.Join(err, closeErr)
-					}
-					runner = nil
-				}
-				if !errors.Is(err, codingtools.ErrSandboxUnsupported) {
-					return nil, err
-				}
-				cand.ReadOnlySandboxUnavailable = true
-				names = slices.DeleteFunc(names, func(name string) bool { return name == "bash" })
-			} else if runner == nil {
-				return nil, fmt.Errorf("%w: read-only sandbox factory returned no runner", codingtools.ErrSandboxUnavailable)
-			}
 		}
-		cand.AllowedBuiltins = names
-		rb, err := codingtools.NewRestrictedHostBackendWithSandbox(cwd, true, runner, roPolicy)
+		all, err := codingtools.ToolNames(mode)
 		if err != nil {
-			if runner != nil {
-				err = errors.Join(err, runner.Close())
-			}
 			return nil, err
 		}
-		cand.SandboxBackend = rb
-		rawPolicy, err := json.Marshal(rb.SandboxPolicy())
+		names, err := policy.FilterBuiltinToolNames(all, all, eff.ToolFilter)
+		if err != nil {
+			return nil, err
+		}
+		sandbox.ProtectedPaths = append(sandbox.ProtectedPaths, req.ProtectedPaths...)
+		sandbox.OptionalDenyRead = append(sandbox.OptionalDenyRead, req.OptionalDenyRead...)
+		if req.ProtectJournalDir && cand.Journal != nil {
+			sandbox.ProtectedPaths = append(sandbox.ProtectedPaths, cand.Journal.StateDir())
+		}
+		built, err := sandboxfactory.Build(ctx, sandboxfactory.Config{
+			Policy: sandbox, Names: names, Journal: cand.Journal,
+			Runner: func(norm codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
+				return newSandboxRunner(req, eff, norm)
+			},
+		})
+		if err != nil {
+			return nil, err
+		}
+		cand.SandboxBackend = built.Backend
+		cand.AllowedBuiltins = built.Names
+		cand.ReadOnlySandboxUnavailable = built.ReadOnlySandboxUnavailable
+		rawPolicy, err := json.Marshal(built.Backend.SandboxPolicy())
 		if err != nil {
 			return nil, err
 		}
 		cand.SandboxPolicyJSON = string(rawPolicy)
-		if len(names) > 0 {
-			base, err := codingtools.NewWithBackend(rb, names)
-			if err != nil {
-				return nil, err
-			}
-			tools = append(tools, base...)
-		}
+		tools = built.Tools
 
 	case policy.SandboxDangerFullAccess:
 		allExec, err := codingtools.ToolNames(codingtools.ModeExecute)
@@ -288,65 +270,8 @@ func Build(ctx context.Context, req BuildRequest) (_ *Candidate, err error) {
 					return nil, err
 				}
 				if j != nil {
-					base = filejournal.Wrap(base, j)
+					base = filejournal.Wrap(base, j.Scoped(cwd, nil))
 				}
-			}
-			tools = append(tools, base...)
-		}
-
-	case policy.SandboxWorkspaceWrite:
-		if req.OpenJournal != nil {
-			j, tempDir, owned, err := req.OpenJournal(cwd)
-			cand.Journal, cand.JournalTempDir, cand.JournalOwned = j, tempDir, owned
-			if err != nil {
-				return nil, err
-			}
-		}
-
-		sbPolicy := buildWorkspaceWriteSandboxPolicy(cwd, eff, req.ProtectedPaths, req.OptionalDenyRead, cand.Journal, req.ProtectJournalDir)
-		norm, err := codingtools.NormalizeSandboxPolicy(sbPolicy)
-		if err != nil {
-			return nil, err
-		}
-		runner, err := newSandboxRunner(req, eff, norm)
-		if err != nil {
-			if runner != nil {
-				err = errors.Join(err, runner.Close())
-			}
-			return nil, err
-		}
-		sb, err := codingtools.NewRestrictedHostBackendWithSandbox(cwd, false, runner, sbPolicy)
-		if err != nil {
-			if runner != nil {
-				err = errors.Join(err, runner.Close())
-			}
-
-			return nil, err
-		}
-		cand.SandboxBackend = sb
-		rawPolicy, err := json.Marshal(sb.SandboxPolicy())
-		if err != nil {
-			return nil, err
-		}
-		cand.SandboxPolicyJSON = string(rawPolicy)
-
-		allExec, err := codingtools.ToolNames(codingtools.ModeExecute)
-		if err != nil {
-			return nil, err
-		}
-		names, err := policy.FilterBuiltinToolNames(allExec, allExec, eff.ToolFilter)
-		if err != nil {
-			return nil, err
-		}
-		cand.AllowedBuiltins = names
-		if len(names) > 0 {
-			base, err := codingtools.NewWithBackend(sb, names)
-			if err != nil {
-				return nil, err
-			}
-			if cand.Journal != nil {
-				cand.Journal.SetTargetValidator(sb.ResolveAuthorizedWriteTarget)
-				base = filejournal.Wrap(base, cand.Journal)
 			}
 			tools = append(tools, base...)
 		}
@@ -367,14 +292,8 @@ func Build(ctx context.Context, req BuildRequest) (_ *Candidate, err error) {
 	if len(req.ExtraTools) > 0 {
 		tools = append(tools, req.ExtraTools...)
 	}
-	if req.TreeManager != nil {
-		switch {
-		case eff.AgentsEnabled:
-			runtimePolicy := TreeRuntimePolicy(eff, cand.AllowedBuiltins)
-			tools = append(tools, req.TreeManager.ToolsForSchema(runtimePolicy.SchemaVersion)...)
-		case req.EnableSubagents:
-			tools = append(tools, req.TreeManager.Tools()...)
-		}
+	if req.TreeManager != nil && (eff.AgentsEnabled || req.EnableSubagents) {
+		tools = append(tools, req.TreeManager.Tools()...)
 	}
 	cand.Tools = tools
 	return cand, nil
@@ -385,23 +304,4 @@ func newSandboxRunner(req BuildRequest, eff policy.EffectivePolicy, norm codingt
 		return req.SandboxRunner(eff, norm)
 	}
 	return codingtools.NewOSSandboxRunner(norm)
-}
-
-func buildWorkspaceWriteSandboxPolicy(
-	cwd string,
-	eff policy.EffectivePolicy,
-	protectedPaths []string,
-	optionalDenyRead []string,
-	journal *filejournal.Journal,
-	protectJournalDir bool,
-) codingtools.SandboxPolicy {
-	sbPolicy := codingtools.WorkspaceWriteSandboxPolicy(cwd, eff.NetworkAccess, eff.ReadableRoots)
-	sbPolicy.ProtectedPaths = append(sbPolicy.ProtectedPaths, protectedPaths...)
-	sbPolicy.OptionalDenyRead = append(sbPolicy.OptionalDenyRead, optionalDenyRead...)
-	if protectJournalDir && journal != nil {
-		if jDir := strings.TrimSpace(journal.StateDir()); jDir != "" && !slices.Contains(sbPolicy.ProtectedPaths, jDir) {
-			sbPolicy.ProtectedPaths = append(sbPolicy.ProtectedPaths, jDir)
-		}
-	}
-	return sbPolicy
 }

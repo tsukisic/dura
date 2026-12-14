@@ -40,7 +40,7 @@ func testRecoveryChildPolicyParity(t *testing.T, configuredJournal bool) {
 		}
 		return agent.Reply{StopReason: "tool_call", Content: []agent.Block{{
 			Type: "tool_call", ID: "spawn", Name: "spawn_subagent",
-			Arguments: []byte(`{"id":"policy-child","prompt":"inspect","mode":"worker","wait":false}`),
+			Arguments: []byte(`{"id":"policy-child","prompt":"inspect","sandbox":"workspace-write","wait":false}`),
 		}}}, nil
 	}}
 	var mu sync.Mutex
@@ -211,7 +211,7 @@ func testRecoveryChildPolicyParity(t *testing.T, configuredJournal bool) {
 	network := pol
 	network.NetworkAccess = true
 	drift.Policy = &network
-	check(drift, false)
+	check(drift, true)
 	drift = params
 	drift.JournalDir = filepath.Join(dir, "different-journal")
 	check(drift, false)

@@ -179,10 +179,10 @@ func TestGoldenToolFingerprintsRunAndExec(t *testing.T) {
 		AllowedMode:    codingtools.ModeExecute,
 	})
 	treeMgr := orchestrate.NewTreeManager(orchestrate.TreeConfig{
-		Pool:       pool,
-		WorkDir:    canonCWD,
-		ParentMode: string(policy.SandboxDangerFullAccess),
-		MaxDepth:   1,
+		Pool:              pool,
+		WorkDir:           canonCWD,
+		ParentSandboxMode: string(policy.SandboxDangerFullAccess),
+		MaxDepth:          1,
 	})
 	host := &toolHost{
 		cwd:     canonCWD,
@@ -222,7 +222,7 @@ func TestGoldenToolFingerprintsRunAndExec(t *testing.T) {
 		{Name: "read", Type: "codingtools.tool", Version: "1//golden-cwd", Replay: durable.ReplaySafe, Fingerprint: "a6bdd87fb5213e4004a2d4b6f7b794be2d37acf1aed424c33b893e55393db25d"},
 		{Name: "edit", Type: "*orchestrate.leasedParentTool", Version: "1//golden-cwd/filejournal/writelease", Replay: durable.ReplayContained, Fingerprint: "7b2cc26328ece18e19fe0b6f07b435f402ea1d4000890381f54fb7a7eb4a413e"},
 		{Name: "bash", Type: "*orchestrate.leasedParentTool", Version: "1//golden-cwd/writelease", Replay: durable.ReplayUnsafe, Fingerprint: "a9b531b206712d0f54616d6240e253036126423872ccf1ff836766b783e66e48"},
-		{Name: "spawn_subagent", Type: "durabletool.ToolRegistration", Version: "1/tree/spawn_subagent", Replay: durable.ReplaySafe, Resumable: true, Fingerprint: "81ef29bf6ae26ae1dd47220ba1266edbec14906b66da3c58b9870c9df4cb2e00"},
+		{Name: "spawn_subagent", Type: "durabletool.ToolRegistration", Version: "4/tree/spawn_subagent", Replay: durable.ReplaySafe, Resumable: true, Fingerprint: "4e5c17c4b6354a2eaf6841a53f32dcfddcfd5f7ec9db829fb7edc432e3a8a608"},
 		{Name: "send_subagent", Type: "durabletool.ToolRegistration", Version: "1/tree/send_subagent", Replay: durable.ReplaySafe, Resumable: true, Fingerprint: "8d3428ef43dfad7b0b044b44e755db17055bd020ed543e4fae2848f1a3a6d6d1"},
 		{Name: "wait_subagents", Type: "durabletool.ToolRegistration", Version: "1/tree/wait_subagents", Replay: durable.ReplaySafe, Resumable: true, Fingerprint: "8dc71295759fe6bf5882f7c9446b267cb3f43f0ffa558e3512e66ab32eb30135"},
 		{Name: "inspect_subagent", Type: "durabletool.ToolRegistration", Version: "1/tree/inspect_subagent", Replay: durable.ReplaySafe, Resumable: true, Fingerprint: "c1dd1700a1fffac3e32e8858f8f89cd672a2bfbab2135a70ef6a2976927bcee5"},
@@ -241,7 +241,7 @@ func TestGoldenToolFingerprintsRunAndExec(t *testing.T) {
 	assertGoldenTools(t, "exec_readonly", roTools, canonCWD, []goldenToolRecord{
 		{Name: "read", Type: "codingtools.backendTool", Version: "2/sandbox-ro/<policy-hash>//golden-cwd", Replay: durable.ReplaySafe, Fingerprint: "c8c0412d2bbd7d25f379a70b2e1afea7ae898193b42b26befc0c0b19bdb587c0"},
 		{Name: "bash", Type: "codingtools.backendTool", Version: "2/sandbox-ro/<policy-hash>//golden-cwd", Replay: durable.ReplayUnsafe, Fingerprint: "4195020481c94827ff41ecc959a2ebd1c7e47a1c738d8528a888a28482a89386"},
-		{Name: "spawn_subagent", Type: "durabletool.ToolRegistration", Version: "1/tree/spawn_subagent", Replay: durable.ReplaySafe, Resumable: true, Fingerprint: "81ef29bf6ae26ae1dd47220ba1266edbec14906b66da3c58b9870c9df4cb2e00"},
+		{Name: "spawn_subagent", Type: "durabletool.ToolRegistration", Version: "4/tree/spawn_subagent", Replay: durable.ReplaySafe, Resumable: true, Fingerprint: "4e5c17c4b6354a2eaf6841a53f32dcfddcfd5f7ec9db829fb7edc432e3a8a608"},
 		{Name: "send_subagent", Type: "durabletool.ToolRegistration", Version: "1/tree/send_subagent", Replay: durable.ReplaySafe, Resumable: true, Fingerprint: "8d3428ef43dfad7b0b044b44e755db17055bd020ed543e4fae2848f1a3a6d6d1"},
 		{Name: "wait_subagents", Type: "durabletool.ToolRegistration", Version: "1/tree/wait_subagents", Replay: durable.ReplaySafe, Resumable: true, Fingerprint: "8dc71295759fe6bf5882f7c9446b267cb3f43f0ffa558e3512e66ab32eb30135"},
 		{Name: "inspect_subagent", Type: "durabletool.ToolRegistration", Version: "1/tree/inspect_subagent", Replay: durable.ReplaySafe, Resumable: true, Fingerprint: "c1dd1700a1fffac3e32e8858f8f89cd672a2bfbab2135a70ef6a2976927bcee5"},

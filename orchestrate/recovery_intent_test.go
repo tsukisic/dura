@@ -20,6 +20,7 @@ import (
 // settlement (simulating crash between file write and receipt commit).
 func TestParentAndChildStaleIntentRollback(t *testing.T) {
 	ctx := t.Context()
+	t.Setenv("HOME", t.TempDir())
 	workDir := t.TempDir()
 	canonWork, err := filepath.EvalSymlinks(workDir)
 	if err != nil {
@@ -32,10 +33,10 @@ func TestParentAndChildStaleIntentRollback(t *testing.T) {
 			t.Fatal(err)
 		}
 		mgr := NewTreeManager(TreeConfig{
-			Pool:       NewPool(PoolConfig{MaxConcurrency: 1, AllowedMode: codingtools.ModeExecute}),
-			WorkDir:    canonWork,
-			ParentMode: "host",
-			MaxDepth:   1,
+			Pool:              NewPool(PoolConfig{MaxConcurrency: 1, AllowedMode: codingtools.ModeExecute}),
+			WorkDir:           canonWork,
+			ParentSandboxMode: "danger-full-access",
+			MaxDepth:          1,
 		})
 		s, err := durablesession.OpenMemoryWithOptions(ctx, sdk.Config{
 			Model:    "m",
@@ -83,19 +84,15 @@ func TestParentAndChildStaleIntentRollback(t *testing.T) {
 		if err := os.WriteFile(target, []byte("original-child\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		backend, err := newConfinedSubagentBackend(canonWork, false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		built, err := codingtools.NewWithBackend(backend, []string{"edit"})
-		if err != nil {
-			t.Fatal(err)
-		}
 		j, err := filejournal.Open(canonWork, t.TempDir())
 		if err != nil {
 			t.Fatal(err)
 		}
-		wrapped := wrapSubagentJournalTools(built, backend, j)
+		mgr := NewTreeManager(TreeConfig{WorkDir: canonWork, ParentSandboxMode: workspaceWrite, Journal: j, ParentAllowedTools: []string{"edit"}})
+		wrapped, err := buildTestChildTools(t, mgr, ctx, nil, SubagentRecord{Sandbox: workspaceWrite, WorkDir: canonWork, Depth: 1}, mgr.config())
+		if err != nil {
+			t.Fatal(err)
+		}
 		rec := wrapped[0].(containedTool).ToolRecovery()
 		args := json.RawMessage(`{"path":"child.txt","content":"dirty-child\n"}`)
 		snapRef, err := rec.Prepare(ctx, "k2", args)

@@ -921,3 +921,35 @@ func TestBwrapReadOnlyToolMounts(t *testing.T) {
 		t.Fatal("read-only policy accepted a writable root")
 	}
 }
+
+func TestBwrapStorageFilesCoveredByDirectoryMask(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	root := t.TempDir()
+	storage := filepath.Join(root, "sessions")
+	if err := os.Mkdir(storage, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	db := filepath.Join(storage, "session.db")
+	if err := os.WriteFile(db, []byte("protected"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := WorkspaceWriteSandboxPolicy(root, false, nil)
+	p.WritableRoots = []string{"/"}
+	p.OptionalDenyRead = append(p.OptionalDenyRead, storage)
+	p.ProtectedPaths = []string{db, db + "-wal"}
+	norm, err := NormalizeSandboxPolicy(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args, err := BuildBwrapArgs(norm, root, "true")
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonicalStorage := filepath.Join(norm.Root, "sessions")
+	if !slices.Contains(args, canonicalStorage) || slices.Contains(args, filepath.Join(canonicalStorage, "session.db")) {
+		t.Fatalf("expected only the covering directory mask for storage: %v", args)
+	}
+	if !strings.Contains(strings.Join(args, " "), "--bind / / --dev") {
+		t.Fatalf("expected inherited writable host root before the private mounts: %v", args)
+	}
+}

@@ -173,13 +173,13 @@ func TestSendSubagentMultiTurnMemoryAndWaitAny(t *testing.T) {
 	})
 
 	mgr := NewTreeManager(TreeConfig{
-		Provider:       prov,
-		Model:          "m",
-		WorkDir:        workDir,
-		ParentMode:     "host",
-		MaxDepth:       1,
-		MaxOutputBytes: 19,
-		Trace:          rec,
+		Provider:          prov,
+		Model:             "m",
+		WorkDir:           workDir,
+		ParentSandboxMode: "danger-full-access",
+		MaxDepth:          1,
+		MaxOutputBytes:    19,
+		Trace:             rec,
 	})
 	s, err = durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
 		Provider: prov,
@@ -247,7 +247,7 @@ func TestSendSubagentMultiTurnMemoryAndWaitAny(t *testing.T) {
 	}
 }
 
-func TestMaxDepth1HardBlockAndReadOnlyParentDeniesHostChild(t *testing.T) {
+func TestMaxDepth1HardBlockAndReadOnlyParentDeniesWritableChild(t *testing.T) {
 	ctx := context.Background()
 	workDir := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "depth1.sqlite")
@@ -277,25 +277,25 @@ func TestMaxDepth1HardBlockAndReadOnlyParentDeniesHostChild(t *testing.T) {
 		switch rootStep.Add(1) {
 		case 1:
 			// Readonly parent attempting to spawn a host child must be rejected.
-			return toolCallReply(makeToolBlock("c1", "spawn_subagent", `{"id":"bad-host","prompt":"edit","mode":"host","wait":true}`)), nil
+			return toolCallReply(makeToolBlock("c1", "spawn_subagent", `{"id":"bad-host","prompt":"edit","sandbox":"workspace-write","wait":true}`)), nil
 		case 2:
 			for _, m := range req.Messages {
 				if m.Role == "tool" && m.ToolCallID == "c1" && len(m.Content) > 0 {
 					hostSpawnErr = m.Content[0].Text
 				}
 			}
-			return toolCallReply(makeToolBlock("c2", "spawn_subagent", `{"id":"ro-child","prompt":"read","mode":"readonly","wait":true}`)), nil
+			return toolCallReply(makeToolBlock("c2", "spawn_subagent", `{"id":"ro-child","prompt":"read","wait":true}`)), nil
 		default:
 			return stopTextReply("done"), nil
 		}
 	})
 
 	mgr := NewTreeManager(TreeConfig{
-		Provider:   prov,
-		Model:      "m",
-		WorkDir:    workDir,
-		ParentMode: "readonly",
-		MaxDepth:   1,
+		Provider:          prov,
+		Model:             "m",
+		WorkDir:           workDir,
+		ParentSandboxMode: "read-only",
+		MaxDepth:          1,
 		MCPTools: []agent.Tool{
 			fakeReadOnlyMCPTool{name: "mcp_ro", readOnly: true},
 			fakeReadOnlyMCPTool{name: "mcp_rw", readOnly: false},
@@ -314,7 +314,7 @@ func TestMaxDepth1HardBlockAndReadOnlyParentDeniesHostChild(t *testing.T) {
 	if err := s.Prompt(ctx, "test depth and readonly constraints"); err != nil {
 		t.Fatalf("Prompt: %v", err)
 	}
-	if !strings.Contains(hostSpawnErr, "readonly parent cannot spawn a host subagent") {
+	if !strings.Contains(hostSpawnErr, "exceeds or violates parent sandbox") {
 		t.Fatalf("expected readonly parent host-spawn rejection, got %q", hostSpawnErr)
 	}
 	if childSawSpawnTool.Load() {
@@ -325,7 +325,7 @@ func TestMaxDepth1HardBlockAndReadOnlyParentDeniesHostChild(t *testing.T) {
 	}
 
 	// Also verify direct execSpawn depth enforcement when depth+1 > MaxDepth.
-	deepTool := mgr.spawnTool(callerScope{agentID: "ro-child", depth: 1, mode: "readonly", workDir: workDir}, mgr.config().effectiveSchemaVersion())
+	deepTool := mgr.spawnTool(callerScope{agentID: "ro-child", depth: 1})
 	if _, err := deepTool.ExecuteDurable(ctx, durabletool.ToolInvocation{
 		TaskID:    999,
 		Arguments: json.RawMessage(`{"id":"grand","prompt":"forbidden"}`),
@@ -387,12 +387,12 @@ func TestMaxDepth2MaxConcurrency1NestedWaitAndSignalRecovery(t *testing.T) {
 
 	// Phase 1: Interrupt right after grandchild finishes its turn (before child wakes & delivers signal).
 	mgr1 := NewTreeManager(TreeConfig{
-		Pool:       NewPool(PoolConfig{MaxConcurrency: 1, AllowedMode: codingtools.ModeReadOnly}),
-		Provider:   prov,
-		Model:      "m",
-		WorkDir:    workDir,
-		ParentMode: "readonly",
-		MaxDepth:   2,
+		Pool:              NewPool(PoolConfig{MaxConcurrency: 1, AllowedMode: codingtools.ModeReadOnly}),
+		Provider:          prov,
+		Model:             "m",
+		WorkDir:           workDir,
+		ParentSandboxMode: "read-only",
+		MaxDepth:          2,
 	})
 	s1, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
 		Provider: prov,
@@ -447,12 +447,12 @@ func TestMaxDepth2MaxConcurrency1NestedWaitAndSignalRecovery(t *testing.T) {
 	// Phase 2: Reopen with MaxDepth=2, MaxConcurrency=1 and Resume.
 	// Grandchild must NOT re-run (calls==1); signal must be delivered to child; grand -> child -> root settle!
 	mgr2 := NewTreeManager(TreeConfig{
-		Pool:       NewPool(PoolConfig{MaxConcurrency: 1, AllowedMode: codingtools.ModeReadOnly}),
-		Provider:   prov,
-		Model:      "m",
-		WorkDir:    workDir,
-		ParentMode: "readonly",
-		MaxDepth:   2,
+		Pool:              NewPool(PoolConfig{MaxConcurrency: 1, AllowedMode: codingtools.ModeReadOnly}),
+		Provider:          prov,
+		Model:             "m",
+		WorkDir:           workDir,
+		ParentSandboxMode: "read-only",
+		MaxDepth:          2,
 	})
 	s2, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
 		Provider: prov,
@@ -498,8 +498,8 @@ func TestUnifiedWriteDirectoryLeasesAliasesAndFileJournalRecovery(t *testing.T) 
 	dbPath := filepath.Join(t.TempDir(), "leases.sqlite")
 
 	// 1. Subagent A writes dirA, Subagent B writes dirB concurrently (disjoint dirs -> BOTH succeed).
-	// Also verify host subagent has NO bash tool and cannot access .sqlite files.
-	var sawBashOnHostChild atomic.Bool
+	// Also verify a writable child receives sandboxed bash and cannot access .sqlite files.
+	var sawBashOnWritableChild atomic.Bool
 	var childStepA, childStepB atomic.Int32
 	childHoldGate := make(chan struct{})
 	childEntered := make(chan struct{})
@@ -510,7 +510,7 @@ func TestUnifiedWriteDirectoryLeasesAliasesAndFileJournalRecovery(t *testing.T) 
 		case "writerA":
 			for _, spec := range req.Tools {
 				if spec.Name == "bash" {
-					sawBashOnHostChild.Store(true)
+					sawBashOnWritableChild.Store(true)
 				}
 			}
 			if childStepA.Add(1) == 1 {
@@ -536,12 +536,12 @@ func TestUnifiedWriteDirectoryLeasesAliasesAndFileJournalRecovery(t *testing.T) 
 	})
 
 	mgr := NewTreeManager(TreeConfig{
-		Pool:       NewPool(PoolConfig{MaxConcurrency: 4, AllowedMode: codingtools.ModeExecute}),
-		Provider:   prov,
-		Model:      "m",
-		WorkDir:    workDir,
-		ParentMode: "host",
-		MaxDepth:   1,
+		Pool:              NewPool(PoolConfig{MaxConcurrency: 4, AllowedMode: codingtools.ModeExecute}),
+		Provider:          prov,
+		Model:             "m",
+		WorkDir:           workDir,
+		ParentSandboxMode: "danger-full-access",
+		MaxDepth:          1,
 	})
 	s, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
 		Provider: prov,
@@ -573,17 +573,17 @@ func TestUnifiedWriteDirectoryLeasesAliasesAndFileJournalRecovery(t *testing.T) 
 	if err != nil {
 		t.Fatalf("parent AcquireWriteLease: %v", err)
 	}
-	spawnTool := mgr.spawnTool(callerScope{}, mgr.config().effectiveSchemaVersion())
+	spawnTool := mgr.spawnTool(callerScope{})
 	if _, err := spawnTool.ExecuteDurable(ctx, durabletool.ToolInvocation{
 		TaskID:    100,
-		Arguments: json.RawMessage(`{"id":"conflict1","prompt":"hi","mode":"host","work_dir":"dirA"}`),
+		Arguments: json.RawMessage(`{"id":"conflict1","prompt":"hi","sandbox":"workspace-write","work_dir":"dirA"}`),
 	}); !errors.Is(err, ErrWriteLeaseConflict) {
 		t.Fatalf("expected ErrWriteLeaseConflict when parent holds dirA, got %v", err)
 	}
 	// Symlink alias linkA -> dirA must also conflict!
 	if _, err := spawnTool.ExecuteDurable(ctx, durabletool.ToolInvocation{
 		TaskID:    101,
-		Arguments: json.RawMessage(`{"id":"conflict2","prompt":"hi","mode":"host","work_dir":"linkA"}`),
+		Arguments: json.RawMessage(`{"id":"conflict2","prompt":"hi","sandbox":"workspace-write","work_dir":"linkA"}`),
 	}); !errors.Is(err, ErrWriteLeaseConflict) {
 		t.Fatalf("expected ErrWriteLeaseConflict on symlink alias linkA, got %v", err)
 	}
@@ -594,7 +594,7 @@ func TestUnifiedWriteDirectoryLeasesAliasesAndFileJournalRecovery(t *testing.T) 
 	// Case (2): Active host child holds lease on dirA -> parent edit/bash/FileJournal Recover MUST conflict.
 	if _, err := spawnTool.ExecuteDurable(ctx, durabletool.ToolInvocation{
 		TaskID:    102,
-		Arguments: json.RawMessage(`{"id":"holder","prompt":"hold","mode":"host","work_dir":"dirA","wait":false}`),
+		Arguments: json.RawMessage(`{"id":"holder","prompt":"hold","sandbox":"workspace-write","work_dir":"dirA","wait":false}`),
 	}); err != nil {
 		t.Fatalf("spawn holder: %v", err)
 	}
@@ -640,17 +640,17 @@ func TestUnifiedWriteDirectoryLeasesAliasesAndFileJournalRecovery(t *testing.T) 
 		time.Sleep(15 * time.Millisecond)
 	}
 
-	// Case (3): Two disjoint host subagents (dirA and dirB) write concurrently and both succeed.
+	// Case (3): Two disjoint writable subagents (dirA and dirB) write concurrently and both succeed.
 	execA, err := spawnTool.ExecuteDurable(ctx, durabletool.ToolInvocation{
 		TaskID:    103,
-		Arguments: json.RawMessage(`{"id":"writerA","prompt":"write a","mode":"host","work_dir":"dirA","wait":false}`),
+		Arguments: json.RawMessage(`{"id":"writerA","prompt":"write a","sandbox":"workspace-write","work_dir":"dirA","wait":false}`),
 	})
 	if err != nil {
 		t.Fatalf("spawn writerA: %v", err)
 	}
 	execB, err := spawnTool.ExecuteDurable(ctx, durabletool.ToolInvocation{
 		TaskID:    104,
-		Arguments: json.RawMessage(`{"id":"writerB","prompt":"write b","mode":"host","work_dir":"dirB","wait":false}`),
+		Arguments: json.RawMessage(`{"id":"writerB","prompt":"write b","sandbox":"workspace-write","work_dir":"dirB","wait":false}`),
 	})
 	if err != nil {
 		t.Fatalf("spawn writerB: %v", err)
@@ -665,8 +665,8 @@ func TestUnifiedWriteDirectoryLeasesAliasesAndFileJournalRecovery(t *testing.T) 
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	if sawBashOnHostChild.Load() {
-		t.Fatal("host subagent must NOT receive bash tool")
+	if !sawBashOnWritableChild.Load() {
+		t.Fatal("writable subagent must receive sandboxed bash")
 	}
 	gotA, err := os.ReadFile(filepath.Join(dirA, "a.txt"))
 	if err != nil || string(gotA) != "from-A" {
@@ -737,12 +737,12 @@ func TestCancelAbortCloseResumeAndLockFreeInspect(t *testing.T) {
 		return stopTextReply("ok"), nil
 	})
 	mgr1 := NewTreeManager(TreeConfig{
-		Pool:       NewPool(PoolConfig{MaxConcurrency: 2, AllowedMode: codingtools.ModeExecute}),
-		Provider:   prov1,
-		Model:      "m",
-		WorkDir:    workDir,
-		ParentMode: "host",
-		Trace:      rec,
+		Pool:              NewPool(PoolConfig{MaxConcurrency: 2, AllowedMode: codingtools.ModeExecute}),
+		Provider:          prov1,
+		Model:             "m",
+		WorkDir:           workDir,
+		ParentSandboxMode: "danger-full-access",
+		Trace:             rec,
 	})
 	s1, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
 		Provider: prov1,
@@ -757,10 +757,10 @@ func TestCancelAbortCloseResumeAndLockFreeInspect(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	spawnTool := mgr1.spawnTool(callerScope{}, mgr1.config().effectiveSchemaVersion())
+	spawnTool := mgr1.spawnTool(callerScope{})
 	if _, err := spawnTool.ExecuteDurable(ctx, durabletool.ToolInvocation{
 		TaskID:    201,
-		Arguments: json.RawMessage(`{"id":"c-cancel","prompt":"block forever","mode":"host","wait":false}`),
+		Arguments: json.RawMessage(`{"id":"c-cancel","prompt":"block forever","sandbox":"workspace-write","wait":false}`),
 	}); err != nil {
 		t.Fatalf("spawn c-cancel: %v", err)
 	}
@@ -835,7 +835,7 @@ func TestCancelAbortCloseResumeAndLockFreeInspect(t *testing.T) {
 		}
 		return stopTextReply("root-finished-after-close"), nil
 	})
-	mgr2 := NewTreeManager(TreeConfig{Provider: prov2, Model: "m", WorkDir: workDir, ParentMode: "host"})
+	mgr2 := NewTreeManager(TreeConfig{Provider: prov2, Model: "m", WorkDir: workDir, ParentSandboxMode: "danger-full-access"})
 	s2, err := durablesession.OpenWithOptions(ctx, dbPath2, sdk.Config{
 		Provider: prov2, Model: "m", Tools: mgr2.Tools(),
 	}, mgr2.SessionOptions())
@@ -855,7 +855,7 @@ func TestCancelAbortCloseResumeAndLockFreeInspect(t *testing.T) {
 
 	// Reopen and Resume -> child runs to completion and parent finishes!
 	phase.Store(1)
-	mgr3 := NewTreeManager(TreeConfig{Provider: prov2, Model: "m", WorkDir: workDir, ParentMode: "host"})
+	mgr3 := NewTreeManager(TreeConfig{Provider: prov2, Model: "m", WorkDir: workDir, ParentSandboxMode: "danger-full-access"})
 	s3, err := durablesession.OpenWithOptions(ctx, dbPath2, sdk.Config{
 		Provider: prov2, Model: "m", Tools: mgr3.Tools(),
 	}, mgr3.SessionOptions())
@@ -884,13 +884,13 @@ func TestCancelAbortCloseResumeAndLockFreeInspect(t *testing.T) {
 			return agent.Reply{}, ctx.Err()
 		}
 		if rootAbortCalls.Add(1) == 1 {
-			return toolCallReply(makeToolBlock("a1", "spawn_subagent", `{"id":"c-abort","prompt":"hold","mode":"host","wait":true}`)), nil
+			return toolCallReply(makeToolBlock("a1", "spawn_subagent", `{"id":"c-abort","prompt":"hold","sandbox":"workspace-write","wait":true}`)), nil
 		}
 		return stopTextReply("aborted"), nil
 	})
 	mgr4 := NewTreeManager(TreeConfig{
 		Pool:     NewPool(PoolConfig{MaxConcurrency: 2, AllowedMode: codingtools.ModeExecute}),
-		Provider: prov3, Model: "m", WorkDir: workDir, ParentMode: "host",
+		Provider: prov3, Model: "m", WorkDir: workDir, ParentSandboxMode: "danger-full-access",
 	})
 	s4, err := durablesession.OpenWithOptions(ctx, dbPath3, sdk.Config{
 		Provider: prov3, Model: "m", Tools: mgr4.Tools(),
@@ -941,7 +941,7 @@ func TestCancelVsCompleteRaceConsistency(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 		return stopTextReply("fast-complete"), nil
 	})
-	mgr := NewTreeManager(TreeConfig{Provider: prov, Model: "m", WorkDir: workDir, ParentMode: "host"})
+	mgr := NewTreeManager(TreeConfig{Provider: prov, Model: "m", WorkDir: workDir, ParentSandboxMode: "danger-full-access"})
 	s, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
 		Provider: prov, Model: "m", Tools: mgr.Tools(),
 	}, mgr.SessionOptions())
@@ -950,7 +950,7 @@ func TestCancelVsCompleteRaceConsistency(t *testing.T) {
 	}
 	defer s.Close()
 
-	spawnTool := mgr.spawnTool(callerScope{}, mgr.config().effectiveSchemaVersion())
+	spawnTool := mgr.spawnTool(callerScope{})
 	for i := 1; i <= 5; i++ {
 		id := fmt.Sprintf("race-%d", i)
 		if _, err := spawnTool.ExecuteDurable(ctx, durabletool.ToolInvocation{
