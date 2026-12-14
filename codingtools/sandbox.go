@@ -45,6 +45,25 @@ type SandboxPolicy struct {
 	StrictMissingDenyWrite bool     `json:"strict_missing_deny_write"`
 }
 
+// DuraRuntimeDenyReadPaths returns the sensitive Dura runtime state paths
+// (models.json, sessions, journals under duraHome, plus dataDir) to protect
+// from sandboxed reads. Callers with explicit HomeDir or DataDir overrides
+// should append these paths to SandboxPolicy.OptionalDenyRead.
+func DuraRuntimeDenyReadPaths(duraHome, dataDir string) []string {
+	var paths []string
+	if h := strings.TrimSpace(duraHome); h != "" {
+		paths = append(paths,
+			filepath.Join(h, "models.json"),
+			filepath.Join(h, "sessions"),
+			filepath.Join(h, "journals"),
+		)
+	}
+	if d := strings.TrimSpace(dataDir); d != "" {
+		paths = append(paths, d)
+	}
+	return paths
+}
+
 // defaultDenyReadPaths returns the default credential and Dura runtime state
 // paths blocked from reads across sandboxed modes. Missing paths are skipped on
 // bwrap (via OptionalDenyRead) while remaining strictly denied in file tools
@@ -67,13 +86,6 @@ func defaultDenyReadPaths() []string {
 	if duraHome == "" && homeErr == nil && home != "" {
 		duraHome = filepath.Join(home, ".dura")
 	}
-	if duraHome != "" {
-		paths = append(paths,
-			filepath.Join(duraHome, "models.json"),
-			filepath.Join(duraHome, "sessions"),
-			filepath.Join(duraHome, "journals"),
-		)
-	}
 
 	dataDir := strings.TrimSpace(os.Getenv("DURA_DATA_DIR"))
 	if dataDir == "" {
@@ -81,10 +93,7 @@ func defaultDenyReadPaths() []string {
 			dataDir = filepath.Join(cfgDir, "dura")
 		}
 	}
-	if dataDir != "" {
-		paths = append(paths, dataDir)
-	}
-	return paths
+	return append(paths, DuraRuntimeDenyReadPaths(duraHome, dataDir)...)
 }
 
 // DefaultSandboxPolicy builds a strict default SandboxPolicy anchored at root.

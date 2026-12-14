@@ -228,7 +228,7 @@ func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer,
 	if err != nil {
 		return err
 	}
-	treeMgr := newSubagentTreeManagerForPolicy(routes.execution(), model, base.CWD, resolvedPol.Policy, nil)
+	treeMgr := newSubagentTreeManagerForPolicy(routes.execution(), model, base.CWD, home, resolvedPol.Policy, nil)
 	cfg := sdk.Config{CWD: base.CWD, Provider: routes, Controls: controls, Model: model, AutoCompaction: compaction}
 	if fork {
 		if err := forkSavedSession(ctx, source.path, path, cfg); err != nil {

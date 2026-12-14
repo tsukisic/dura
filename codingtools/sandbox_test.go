@@ -1059,3 +1059,105 @@ func TestOptionalDenyReadAllowsExternalSymlinkUnderHomeRoot(t *testing.T) {
 		t.Fatalf("bwrap must not --ro-bind /dev/null onto symlink alias (%q), args = %s", badBind, joined)
 	}
 }
+
+func TestSandboxGrepStreamingBinaryProbeAndLineBounds(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("DURA_HOME", filepath.Join(home, ".dura"))
+	t.Setenv("DURA_DATA_DIR", filepath.Join(home, "data"))
+
+	work := t.TempDir()
+	canonWork, err := filepath.EvalSymlinks(work)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Multi-megabyte binary file with a NUL byte in the header and a matching needle later.
+	binBuf := make([]byte, 2*1024*1024)
+	binBuf[16] = 0
+	copy(binBuf[1024*1024:], []byte("NEEDLE_IN_BINARY"))
+	if err := os.WriteFile(filepath.Join(canonWork, "artifact.bin"), binBuf, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Overlong single line (> sandboxGrepMaxLineBytes) followed by a normal matching line.
+	var longBuilder strings.Builder
+	longBuilder.Grow(sandboxGrepMaxLineBytes + 64*1024)
+	longBuilder.WriteString("prefix ")
+	longBuilder.WriteString(strings.Repeat("x", sandboxGrepMaxLineBytes+32*1024))
+	longBuilder.WriteString(" TAIL_PAST_CAP\nsecond line NEEDLE_AFTER_LONG\n")
+	if err := os.WriteFile(filepath.Join(canonWork, "long.txt"), []byte(longBuilder.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Multi-match text file testing overlapping context lines and limit enforcement.
+	notesContent := strings.Join([]string{
+		"line1",
+		"line2",
+		"line3 HIT_ONE",
+		"line4",
+		"line5 HIT_TWO",
+		"line6",
+		"line7",
+		"line8 HIT_THREE",
+		"line9",
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(canonWork, "notes.txt"), []byte(notesContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	norm, err := NormalizeSandboxPolicy(ReadOnlySandboxPolicy(canonWork, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Binary file must be skipped on its 8KB header probe.
+	blocks, err := sandboxGrep(t.Context(), norm, nil, canonWork, "NEEDLE_IN_BINARY", "", false, true, 0, 50)
+	if err != nil {
+		t.Fatalf("sandboxGrep binary: %v", err)
+	}
+	if len(blocks) == 0 || !strings.Contains(blocks[0].Text, "No matches found") {
+		t.Fatalf("binary file needle should not match, got: %+v", blocks)
+	}
+
+	// Overlong line is bounded without shifting subsequent line numbers.
+	blocks, err = sandboxGrep(t.Context(), norm, nil, filepath.Join(canonWork, "long.txt"), "NEEDLE_AFTER_LONG", "", false, true, 0, 50)
+	if err != nil {
+		t.Fatalf("sandboxGrep long.txt: %v", err)
+	}
+	if len(blocks) == 0 || !strings.Contains(blocks[0].Text, ":2: second line NEEDLE_AFTER_LONG") {
+		t.Fatalf("expected accurate line 2 match after overlong line, got: %+v", blocks)
+	}
+	blocks, err = sandboxGrep(t.Context(), norm, nil, filepath.Join(canonWork, "long.txt"), "TAIL_PAST_CAP", "", false, true, 0, 50)
+	if err != nil {
+		t.Fatalf("sandboxGrep tail past cap: %v", err)
+	}
+	if len(blocks) == 0 || !strings.Contains(blocks[0].Text, "No matches found") {
+		t.Fatalf("content past line cap should not match, got: %+v", blocks)
+	}
+
+	// Overlapping context lines + limit=2 stops cleanly with limit notice and no duplicate lines.
+	blocks, err = sandboxGrep(t.Context(), norm, nil, filepath.Join(canonWork, "notes.txt"), "HIT_", "", false, true, 1, 2)
+	if err != nil {
+		t.Fatalf("sandboxGrep notes.txt: %v", err)
+	}
+	out := blocks[0].Text
+	for _, want := range []string{
+		"-2- line2",
+		":3: line3 HIT_ONE",
+		"-4- line4",
+		":5: line5 HIT_TWO",
+		"-6- line6",
+		"2 matches limit reached",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("notes.txt grep output missing %q\noutput:\n%s", want, out)
+		}
+	}
+	if strings.Count(out, "-4- line4") != 1 {
+		t.Errorf("overlapping context line 4 duplicated:\n%s", out)
+	}
+	if strings.Contains(out, "HIT_THREE") {
+		t.Errorf("match beyond limit should not appear:\n%s", out)
+	}
+}

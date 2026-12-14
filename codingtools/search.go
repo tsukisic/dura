@@ -703,64 +703,93 @@ func sandboxGrep(
 			return nil
 		}
 		defer func() { _ = f.Close() }()
-		data, err := io.ReadAll(f)
-		if err != nil {
+		st, err := f.Stat()
+		if err != nil || !st.Mode().IsRegular() {
 			return nil
 		}
-		probeLen := min(len(data), 8192)
-		if bytes.IndexByte(data[:probeLen], 0) >= 0 {
+		var probe [sandboxGrepBinaryProbeBytes]byte
+		n, probeErr := io.ReadFull(f, probe[:])
+		if probeErr != nil && !errors.Is(probeErr, io.EOF) && !errors.Is(probeErr, io.ErrUnexpectedEOF) {
 			return nil
 		}
-		text := strings.ToValidUTF8(string(data), "")
-		lines := strings.Split(text, "\n")
-		if len(lines) > 0 && lines[len(lines)-1] == "" {
-			lines = lines[:len(lines)-1]
-		}
-		matchedIdx := make([]bool, len(lines))
-		anyMatch := false
-		for i, line := range lines {
-			cleanLine := strings.TrimSuffix(line, "\r")
-			if re.MatchString(cleanLine) {
-				matchedIdx[i] = true
-				anyMatch = true
-			}
-		}
-		if !anyMatch {
+		if n == 0 {
 			return nil
 		}
-		include := make([]bool, len(lines))
-		for i, m := range matchedIdx {
-			if !m {
-				continue
-			}
-			lo := max(0, i-contextLines)
-			hi := min(len(lines)-1, i+contextLines)
-			for j := lo; j <= hi; j++ {
-				include[j] = true
-			}
+		head := probe[:n]
+		if bytes.IndexByte(head, 0) >= 0 {
+			return nil
 		}
-		for i, line := range lines {
-			if !include[i] {
-				continue
+
+		limited := io.LimitReader(io.MultiReader(bytes.NewReader(head), f), sandboxGrepMaxFileBytes)
+		br := bufio.NewReaderSize(limited, 64*1024)
+		var before []grepNumberedLine
+		if contextLines > 0 {
+			before = make([]grepNumberedLine, 0, contextLines)
+		}
+		lastPrintedLine := 0
+		afterRemaining := 0
+		lineNum := 0
+		for {
+			if err := ctx.Err(); err != nil {
+				return err
 			}
-			lineNum := i + 1
-			isMatch := matchedIdx[i]
-			if matches.count < matches.limit {
-				matches.addLine(filePath, lineNum, line, isMatch)
-				if isMatch {
+			rawLine, ok, readErr := readBoundedLine(br, sandboxGrepMaxLineBytes)
+			if !ok {
+				break
+			}
+			lineNum++
+			line := strings.ToValidUTF8(rawLine, "")
+			isMatch := re.MatchString(line)
+
+			if isMatch {
+				if matches.count < matches.limit {
+					for _, prev := range before {
+						if prev.num > lastPrintedLine {
+							matches.addLine(filePath, prev.num, prev.text, false)
+							lastPrintedLine = prev.num
+						}
+					}
+					before = before[:0]
+					matches.addLine(filePath, lineNum, line, true)
+					lastPrintedLine = lineNum
 					matches.count++
 					matches.lastFile = filePath
 					matches.trailingEnd = lineNum + matches.context
+					afterRemaining = contextLines
+				} else {
+					inContext := filePath == matches.lastFile && lineNum <= matches.trailingEnd
+					if inContext && lineNum > lastPrintedLine {
+						matches.addLine(filePath, lineNum, line, false)
+						lastPrintedLine = lineNum
+						if afterRemaining > 0 {
+							afterRemaining--
+						}
+					}
+					matches.extraMatch = true
+					if !inContext || lineNum == matches.trailingEnd {
+						return errStopSandboxWalk
+					}
 				}
-				continue
+			} else if afterRemaining > 0 {
+				if lineNum > lastPrintedLine {
+					matches.addLine(filePath, lineNum, line, false)
+					lastPrintedLine = lineNum
+				}
+				afterRemaining--
+				if matches.extraMatch && afterRemaining == 0 {
+					return errStopSandboxWalk
+				}
+			} else if contextLines > 0 {
+				if len(before) == contextLines {
+					copy(before, before[1:])
+					before[len(before)-1] = grepNumberedLine{num: lineNum, text: line}
+				} else {
+					before = append(before, grepNumberedLine{num: lineNum, text: line})
+				}
 			}
-			inContext := filePath == matches.lastFile && lineNum <= matches.trailingEnd
-			if inContext {
-				matches.addLine(filePath, lineNum, line, false)
-			}
-			matches.extraMatch = matches.extraMatch || isMatch
-			if matches.extraMatch && (!inContext || lineNum == matches.trailingEnd) {
-				return errStopSandboxWalk
+
+			if errors.Is(readErr, io.EOF) {
+				break
 			}
 		}
 		return nil
@@ -811,4 +840,51 @@ func sandboxGrep(
 		return nil, err
 	}
 	return textResult(matches.result()), nil
+}
+
+const (
+	sandboxGrepBinaryProbeBytes = 8192
+	sandboxGrepMaxLineBytes     = 1 << 20  // 1 MiB cap per line
+	sandboxGrepMaxFileBytes     = 32 << 20 // 32 MiB cap per file
+)
+
+type grepNumberedLine struct {
+	num  int
+	text string
+}
+
+// readBoundedLine reads one newline-delimited line from br, retaining at most
+// maxBytes while still consuming the remainder of an overlong line up to '\n'
+// so subsequent line numbers remain accurate.
+func readBoundedLine(br *bufio.Reader, maxBytes int) (line string, ok bool, err error) {
+	var buf []byte
+	truncated := false
+	for {
+		frag, readErr := br.ReadSlice('\n')
+		if len(frag) > 0 && !truncated {
+			room := maxBytes - len(buf)
+			if room > 0 {
+				if len(frag) > room {
+					buf = append(buf, frag[:room]...)
+					truncated = true
+				} else {
+					buf = append(buf, frag...)
+				}
+			} else {
+				truncated = true
+			}
+		}
+		if errors.Is(readErr, bufio.ErrBufferFull) {
+			continue
+		}
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return "", false, readErr
+		}
+		if len(buf) == 0 && errors.Is(readErr, io.EOF) {
+			return "", false, io.EOF
+		}
+		buf = bytes.TrimSuffix(buf, []byte{'\n'})
+		buf = bytes.TrimSuffix(buf, []byte{'\r'})
+		return string(buf), true, readErr
+	}
 }

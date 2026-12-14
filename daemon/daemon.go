@@ -229,6 +229,7 @@ func Start(ctx context.Context, cfg Config) (_ *Daemon, err error) {
 	if factory == nil {
 		fCfg := StandardFactoryConfig{
 			HomeDir:              cfg.HomeDir,
+			DataDir:              cfg.DataDir,
 			Model:                cfg.Model,
 			API:                  cfg.API,
 			BaseURL:              cfg.BaseURL,

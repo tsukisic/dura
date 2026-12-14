@@ -113,7 +113,7 @@ func resolveSetting(flagVal string, res *resources.Resources, key string) string
 	return stringSetting(res, key)
 }
 
-func newSubagentTreeManagerForPolicy(prov agent.Provider, model, workDir string, eff policy.EffectivePolicy, rec *trace.Recorder) *orchestrate.TreeManager {
+func newSubagentTreeManagerForPolicy(prov agent.Provider, model, workDir, duraHome string, eff policy.EffectivePolicy, rec *trace.Recorder) *orchestrate.TreeManager {
 	pool := orchestrate.NewPool(orchestrate.PoolConfig{
 		MaxConcurrency: 4,
 		AllowedMode:    codingtools.ModeExecute,
@@ -121,19 +121,20 @@ func newSubagentTreeManagerForPolicy(prov agent.Provider, model, workDir string,
 	})
 	treePol := toolruntime.TreeRuntimePolicy(eff, nil)
 	return orchestrate.NewTreeManager(orchestrate.TreeConfig{
-		Pool:                pool,
-		Provider:            prov,
-		Model:               model,
-		WorkDir:             workDir,
-		ParentMode:          treePol.ParentMode,
-		ParentSandboxMode:   treePol.ParentSandboxMode,
-		ParentNetworkAccess: treePol.ParentNetworkAccess,
-		ParentReadableRoots: treePol.ParentReadableRoots,
-		ParentNoBuiltins:    treePol.ParentNoBuiltins,
-		MaxDepth:            1,
-		Trace:               rec,
-		EnableV3Roles:       treePol.EnableV3Roles,
-		SchemaVersion:       treePol.SchemaVersion,
+		Pool:                  pool,
+		Provider:              prov,
+		Model:                 model,
+		WorkDir:               workDir,
+		ExtraOptionalDenyRead: codingtools.DuraRuntimeDenyReadPaths(duraHome, ""),
+		ParentMode:            treePol.ParentMode,
+		ParentSandboxMode:     treePol.ParentSandboxMode,
+		ParentNetworkAccess:   treePol.ParentNetworkAccess,
+		ParentReadableRoots:   treePol.ParentReadableRoots,
+		ParentNoBuiltins:      treePol.ParentNoBuiltins,
+		MaxDepth:              1,
+		Trace:                 rec,
+		EnableV3Roles:         treePol.EnableV3Roles,
+		SchemaVersion:         treePol.SchemaVersion,
 	})
 }
 
@@ -228,7 +229,7 @@ func (h *toolHost) initRuntimeFromSettings(ctx context.Context, res *resources.R
 			if routes != nil {
 				prov = routes.execution()
 			}
-			h.runtime.treeMgr = newSubagentTreeManagerForPolicy(prov, model, res.CWD, *h.runtime.effPolicy, h.runtime.traceRec)
+			h.runtime.treeMgr = newSubagentTreeManagerForPolicy(prov, model, res.CWD, res.Home, *h.runtime.effPolicy, h.runtime.traceRec)
 			h.treeMgr = h.runtime.treeMgr
 			if h.target != nil {
 				if ds := h.target.DurableSession(); ds != nil {
@@ -463,6 +464,7 @@ func (h *toolHost) buildCandidatePolicyTools(ctx context.Context, res *resources
 		CWD:               res.CWD,
 		Policy:            eff,
 		ProtectedPaths:    protectedPaths,
+		OptionalDenyRead:  codingtools.DuraRuntimeDenyReadPaths(res.Home, ""),
 		ProtectJournalDir: true,
 		TreeManager:       treeMgr,
 		EnableSubagents:   enableSubagents,
