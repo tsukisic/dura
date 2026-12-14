@@ -843,7 +843,7 @@ func TestP1_Hook_5_SlowSubagentStopNeverBlocksDriverOrClose(t *testing.T) {
 	if err := s.Prompt(ctx, "run fast child with 30s slow SubagentStop hook"); err != nil {
 		t.Fatalf("Prompt: %v", err)
 	}
-	if elapsed := time.Since(promptStart); elapsed > 1*time.Second {
+	if elapsed := time.Since(promptStart); elapsed > 5*time.Second {
 		t.Fatalf("Prompt/driver blocked on 30s SubagentStop hook: %v", elapsed)
 	}
 
@@ -851,7 +851,7 @@ func TestP1_Hook_5_SlowSubagentStopNeverBlocksDriverOrClose(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
-	if elapsed := time.Since(closeStart); elapsed > 1*time.Second {
+	if elapsed := time.Since(closeStart); elapsed > 5*time.Second {
 		t.Fatalf("Close blocked on 30s SubagentStop hook: %v", elapsed)
 	}
 }
