@@ -338,3 +338,99 @@ func TestMacOSSeatbeltNonInteractiveEnvPropagation(t *testing.T) {
 		t.Fatalf("seatbelt GIT_SSH override = code=%d out=%q, want /custom/seatbelt-ssh|UNSET", res.ExitCode, res.Output)
 	}
 }
+
+func TestMacOSSeatbeltDefaultDenyReadProtectsDuraState(t *testing.T) {
+	ctx := t.Context()
+	home := t.TempDir()
+	canonHome, err := filepath.EvalSymlinks(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	duraHome := filepath.Join(canonHome, ".dura")
+	dataDir := filepath.Join(canonHome, "Library", "Application Support", "dura")
+	t.Setenv("HOME", canonHome)
+	t.Setenv("DURA_HOME", duraHome)
+	t.Setenv("DURA_DATA_DIR", dataDir)
+
+	mustWrite := func(p, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	modelsPath := filepath.Join(duraHome, "models.json")
+	sessionFile := filepath.Join(duraHome, "sessions", "s1.sqlite")
+	journalFile := filepath.Join(duraHome, "journals", "j1.snap")
+	daemonDB := filepath.Join(dataDir, "daemon.db")
+	settingsPath := filepath.Join(duraHome, "settings.json")
+	agentsPath := filepath.Join(duraHome, "AGENTS.md")
+	skillPath := filepath.Join(duraHome, "skills", "demo", "SKILL.md")
+
+	mustWrite(modelsPath, `{"apiKey":"SECRET_MODEL_KEY"}`)
+	mustWrite(sessionFile, "SECRET_SESSION_DATA")
+	mustWrite(journalFile, "SECRET_JOURNAL_DATA")
+	mustWrite(daemonDB, "SECRET_DAEMON_DB")
+	mustWrite(settingsPath, `{"theme":"ok-settings"}`)
+	mustWrite(agentsPath, "READABLE_AGENTS_MD")
+	mustWrite(skillPath, "READABLE_SKILL_MD")
+
+	root := t.TempDir()
+	canonRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pol := WorkspaceWriteSandboxPolicy(canonRoot, false, nil)
+	norm, err := NormalizeSandboxPolicy(pol)
+	if err != nil {
+		t.Fatalf("NormalizeSandboxPolicy: %v", err)
+	}
+	runner, err := NewOSSandboxRunner(norm)
+	if err != nil {
+		t.Fatalf("NewOSSandboxRunner: %v", err)
+	}
+	defer func() {
+		if closeErr := runner.Close(); closeErr != nil {
+			t.Errorf("close runner: %v", closeErr)
+		}
+	}()
+
+	for _, tc := range []struct {
+		name   string
+		path   string
+		secret string
+	}{
+		{"models.json", modelsPath, "SECRET_MODEL_KEY"},
+		{"sessions", sessionFile, "SECRET_SESSION_DATA"},
+		{"journals", journalFile, "SECRET_JOURNAL_DATA"},
+		{"daemon.db", daemonDB, "SECRET_DAEMON_DB"},
+	} {
+		res, err := runner.Run(ctx, canonRoot, fmt.Sprintf("cat %q", tc.path), 10*time.Second, nil)
+		if err != nil {
+			t.Fatalf("runner.Run(%s): %v", tc.name, err)
+		}
+		if res.ExitCode == 0 || strings.Contains(res.Output, tc.secret) {
+			t.Fatalf("Seatbelt must block reading %s (%s): code=%d out=%q", tc.name, tc.path, res.ExitCode, res.Output)
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		path string
+		want string
+	}{
+		{"settings.json", settingsPath, "ok-settings"},
+		{"AGENTS.md", agentsPath, "READABLE_AGENTS_MD"},
+		{"SKILL.md", skillPath, "READABLE_SKILL_MD"},
+	} {
+		res, err := runner.Run(ctx, canonRoot, fmt.Sprintf("cat %q", tc.path), 10*time.Second, nil)
+		if err != nil {
+			t.Fatalf("runner.Run(%s): %v", tc.name, err)
+		}
+		if res.ExitCode != 0 || !strings.Contains(res.Output, tc.want) {
+			t.Fatalf("Seatbelt should allow reading %s (%s): code=%d out=%q", tc.name, tc.path, res.ExitCode, res.Output)
+		}
+	}
+}

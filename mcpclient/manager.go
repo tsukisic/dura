@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/tsukisic/dura/agent"
 )
@@ -233,7 +234,15 @@ func (m *Manager) Tools() []agent.Tool {
 	return slices.Clone(m.tools)
 }
 
-// Instructions returns merged non-empty server instructions annotated with server labels.
+const (
+	maxServerInstructionsBytes = 4096
+	maxTotalInstructionsBytes  = 12288
+	instructionsTruncatedNote  = "\n...[truncated]"
+)
+
+// Instructions returns merged non-empty instructions from trusted servers only,
+// annotated with server labels and bounded per server (4096B) and in total
+// (12288B) on UTF-8 rune boundaries.
 func (m *Manager) Instructions() string {
 	if m == nil {
 		return ""
@@ -243,16 +252,49 @@ func (m *Manager) Instructions() string {
 	var sections []string
 	for _, label := range m.order {
 		c := m.clients[label]
-		if c == nil {
+		if c == nil || !c.Trusted() {
 			continue
 		}
 		instr := strings.TrimSpace(c.Instructions())
 		if instr == "" {
 			continue
 		}
-		sections = append(sections, fmt.Sprintf("## MCP server: %s\n%s", label, instr))
+		section := fmt.Sprintf("## MCP server: %s\n%s", label, instr)
+		section = truncateUTF8Bytes(section, maxServerInstructionsBytes, instructionsTruncatedNote)
+		sections = append(sections, section)
 	}
-	return strings.Join(sections, "\n\n")
+	joined := strings.Join(sections, "\n\n")
+	return truncateUTF8Bytes(joined, maxTotalInstructionsBytes, instructionsTruncatedNote)
+}
+
+func truncateUTF8Bytes(s string, maxBytes int, suffix string) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(suffix) >= maxBytes {
+		cut := 0
+		for cut < len(suffix) {
+			_, size := utf8.DecodeRuneInString(suffix[cut:])
+			if cut+size > maxBytes {
+				break
+			}
+			cut += size
+		}
+		return suffix[:cut]
+	}
+	budget := maxBytes - len(suffix)
+	cut := 0
+	for cut < len(s) {
+		_, size := utf8.DecodeRuneInString(s[cut:])
+		if cut+size > budget {
+			break
+		}
+		cut += size
+	}
+	return s[:cut] + suffix
 }
 
 // Diagnostics returns a copy of all diagnostics recorded during initialization or registration.

@@ -37,6 +37,7 @@ type BuildRequest struct {
 	CWD               string
 	Policy            policy.EffectivePolicy
 	ProtectedPaths    []string
+	OptionalDenyRead  []string
 	ProtectJournalDir bool
 
 	TreeManager        *orchestrate.TreeManager
@@ -216,11 +217,20 @@ func Build(ctx context.Context, req BuildRequest) (_ *Candidate, err error) {
 			return nil, err
 		}
 		cand.AllowedBuiltins = names
+		roPolicy := codingtools.ReadOnlySandboxPolicy(cwd, eff.ReadableRoots)
+		roPolicy.ProtectedPaths = append(roPolicy.ProtectedPaths, req.ProtectedPaths...)
+		roPolicy.OptionalDenyRead = append(roPolicy.OptionalDenyRead, req.OptionalDenyRead...)
+		rb, err := codingtools.NewRestrictedHostBackendWithSandbox(cwd, true, nil, roPolicy)
+		if err != nil {
+			return nil, err
+		}
+		cand.SandboxBackend = rb
+		rawPolicy, err := json.Marshal(rb.SandboxPolicy())
+		if err != nil {
+			return nil, err
+		}
+		cand.SandboxPolicyJSON = string(rawPolicy)
 		if len(names) > 0 {
-			rb, err := codingtools.NewRestrictedHostBackendWithReadableRoots(cwd, true, eff.ReadableRoots)
-			if err != nil {
-				return nil, err
-			}
 			base, err := codingtools.NewWithBackend(rb, names)
 			if err != nil {
 				return nil, err
@@ -268,7 +278,7 @@ func Build(ctx context.Context, req BuildRequest) (_ *Candidate, err error) {
 			}
 		}
 
-		sbPolicy := buildWorkspaceWriteSandboxPolicy(cwd, eff, req.ProtectedPaths, cand.Journal, req.ProtectJournalDir)
+		sbPolicy := buildWorkspaceWriteSandboxPolicy(cwd, eff, req.ProtectedPaths, req.OptionalDenyRead, cand.Journal, req.ProtectJournalDir)
 		norm, err := codingtools.NormalizeSandboxPolicy(sbPolicy)
 		if err != nil {
 			return nil, err
@@ -354,11 +364,13 @@ func buildWorkspaceWriteSandboxPolicy(
 	cwd string,
 	eff policy.EffectivePolicy,
 	protectedPaths []string,
+	optionalDenyRead []string,
 	journal *filejournal.Journal,
 	protectJournalDir bool,
 ) codingtools.SandboxPolicy {
 	sbPolicy := codingtools.WorkspaceWriteSandboxPolicy(cwd, eff.NetworkAccess, eff.ReadableRoots)
 	sbPolicy.ProtectedPaths = append(sbPolicy.ProtectedPaths, protectedPaths...)
+	sbPolicy.OptionalDenyRead = append(sbPolicy.OptionalDenyRead, optionalDenyRead...)
 	if protectJournalDir && journal != nil {
 		if jDir := strings.TrimSpace(journal.StateDir()); jDir != "" && !slices.Contains(sbPolicy.ProtectedPaths, jDir) {
 			sbPolicy.ProtectedPaths = append(sbPolicy.ProtectedPaths, jDir)

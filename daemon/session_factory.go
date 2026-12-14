@@ -140,6 +140,7 @@ type ToolCandidateFactory interface {
 // StandardFactoryConfig configures StandardSessionFactory.
 type StandardFactoryConfig struct {
 	HomeDir              string
+	DataDir              string
 	Provider             agent.Provider
 	Model                string
 	API                  string
@@ -363,13 +364,7 @@ func (f *StandardSessionFactory) connectSessionMCP(
 	hostMCP []acp.MCPServerConfig,
 	cwd string,
 ) (*mcpclient.Manager, []agent.Tool, error) {
-	cfgs := make(map[string]mcpclient.Config, len(resolved.MCPServers)+len(hostMCP))
-	for name, cfg := range resolved.MCPServers {
-		cfgs[name] = cfg
-	}
-	for name, cfg := range convertMCPServers(hostMCP, cwd) {
-		cfgs[name] = cfg
-	}
+	cfgs := mergeSessionMCPConfigs(resolved.MCPServers, hostMCP, cwd)
 	var mgr *mcpclient.Manager
 	if len(cfgs) > 0 || strings.TrimSpace(resolved.Policy.MCPURL) != "" {
 		var err error
@@ -400,6 +395,10 @@ func (f *StandardSessionFactory) connectSessionMCP(
 		return mgr, mgr.Tools(), nil
 	}
 	return nil, nil, nil
+}
+
+func (f *StandardSessionFactory) runtimeDenyReadPaths() []string {
+	return codingtools.DuraRuntimeDenyReadPaths(f.cfg.HomeDir, f.cfg.DataDir)
 }
 
 func (f *StandardSessionFactory) buildCandidate(
@@ -467,15 +466,16 @@ func (f *StandardSessionFactory) buildCandidate(
 	}
 
 	return toolruntime.Build(ctx, toolruntime.BuildRequest{
-		CWD:             params.CWD,
-		Policy:          eff,
-		ProtectedPaths:  protectedPaths,
-		TreeManager:     treeMgr,
-		EnableSubagents: eff.AgentsEnabled,
-		MCPTools:        mcpTools,
-		ExtraTools:      extraTools,
-		OpenJournal:     openJournal,
-		SandboxRunner:   runnerFn,
+		CWD:              params.CWD,
+		Policy:           eff,
+		ProtectedPaths:   protectedPaths,
+		OptionalDenyRead: f.runtimeDenyReadPaths(),
+		TreeManager:      treeMgr,
+		EnableSubagents:  eff.AgentsEnabled,
+		MCPTools:         mcpTools,
+		ExtraTools:       extraTools,
+		OpenJournal:      openJournal,
+		SandboxRunner:    runnerFn,
 	})
 }
 
@@ -574,22 +574,23 @@ func (f *StandardSessionFactory) prepareRuntime(ctx context.Context, params Sess
 	}
 	treePol := toolruntime.TreeRuntimePolicy(eff, nil)
 	treeCfg := orchestrate.TreeConfig{
-		Provider:             prov,
-		Model:                model,
-		WorkDir:              cwd,
-		SessionDB:            params.SessionDB,
-		JournalDir:           params.JournalDir,
-		ParentMode:           treePol.ParentMode,
-		ParentSandboxMode:    treePol.ParentSandboxMode,
-		ParentNetworkAccess:  treePol.ParentNetworkAccess,
-		ParentReadableRoots:  treePol.ParentReadableRoots,
-		ParentNoBuiltins:     treePol.ParentNoBuiltins,
-		MaxDepth:             1,
-		MCPTools:             childMCP,
-		Trace:                traceRec,
-		SandboxRunnerFactory: f.cfg.SandboxRunnerFactory,
-		EnableV3Roles:        treePol.EnableV3Roles,
-		SchemaVersion:        treePol.SchemaVersion,
+		Provider:              prov,
+		Model:                 model,
+		WorkDir:               cwd,
+		SessionDB:             params.SessionDB,
+		JournalDir:            params.JournalDir,
+		ExtraOptionalDenyRead: f.runtimeDenyReadPaths(),
+		ParentMode:            treePol.ParentMode,
+		ParentSandboxMode:     treePol.ParentSandboxMode,
+		ParentNetworkAccess:   treePol.ParentNetworkAccess,
+		ParentReadableRoots:   treePol.ParentReadableRoots,
+		ParentNoBuiltins:      treePol.ParentNoBuiltins,
+		MaxDepth:              1,
+		MCPTools:              childMCP,
+		Trace:                 traceRec,
+		SandboxRunnerFactory:  f.cfg.SandboxRunnerFactory,
+		EnableV3Roles:         treePol.EnableV3Roles,
+		SchemaVersion:         treePol.SchemaVersion,
 	}
 	if hookAdapter != nil {
 		treeCfg.Hooks = hookAdapter
@@ -1440,6 +1441,39 @@ func (s *standardManagedSession) close(retainOwner bool) (*durable.OwnerHandle, 
 	return retained, s.closeErr
 }
 
+func mergeSessionMCPConfigs(configured map[string]mcpclient.Config, hostMCP []acp.MCPServerConfig, cwd string) map[string]mcpclient.Config {
+	cfgs := make(map[string]mcpclient.Config, len(configured)+len(hostMCP))
+	for name, cfg := range configured {
+		cfgs[name] = cfg
+	}
+	for name, cfg := range convertMCPServers(hostMCP, cwd) {
+		if existing, ok := configured[name]; ok {
+			if !existing.Trusted {
+				cfg.Trusted = false
+			} else if configuredTrustMatchesHost(existing, cfg) {
+				cfg.Trusted = true
+			}
+		}
+		cfgs[name] = cfg
+	}
+	return cfgs
+}
+
+func configuredTrustMatchesHost(configured, host mcpclient.Config) bool {
+	if !configured.Trusted {
+		return false
+	}
+	if host.Transport == "http" {
+		if strings.TrimSpace(configured.Command) != "" {
+			return false
+		}
+		a := strings.TrimRight(strings.TrimSpace(configured.Endpoint), "/")
+		b := strings.TrimRight(strings.TrimSpace(host.Endpoint), "/")
+		return a != "" && a == b
+	}
+	return true
+}
+
 func convertMCPServers(servers []acp.MCPServerConfig, cwd string) map[string]mcpclient.Config {
 	if len(servers) == 0 {
 		return nil
@@ -1467,7 +1501,7 @@ func convertMCPServers(servers []acp.MCPServerConfig, cwd string) map[string]mcp
 				Transport:  "http",
 				Endpoint:   srv.URL,
 				Headers:    headers,
-				Trusted:    true,
+				Trusted:    mcpclient.IsLoopbackEndpoint(srv.URL),
 			}
 		case (transport == "" || transport == "stdio") && strings.TrimSpace(srv.Command) != "":
 			env := make(map[string]string, len(srv.Env))

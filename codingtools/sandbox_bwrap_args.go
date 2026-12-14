@@ -90,18 +90,33 @@ func buildBwrapArgsWithStat(
 		args = append(args, "--ro-bind", r, r)
 	}
 
-	// Build sets so DenyRead/ProtectedPaths take precedence over DenyWrite.
-	hideSet := make(map[string]struct{}, len(policy.DenyRead)+len(policy.ProtectedPaths))
-	var hidePaths []string
+	// Build sets so DenyRead/OptionalDenyRead/ProtectedPaths take precedence over DenyWrite.
+	type bwrapHideTarget struct {
+		path     string
+		optional bool
+	}
+	hideSet := make(map[string]struct{}, len(policy.DenyRead)+len(policy.OptionalDenyRead)+len(policy.ProtectedPaths))
+	var hideTargets []bwrapHideTarget
 	for _, list := range [][]string{policy.DenyRead, policy.ProtectedPaths} {
 		for _, p := range list {
 			if _, ok := hideSet[p]; !ok {
 				hideSet[p] = struct{}{}
-				hidePaths = append(hidePaths, p)
+				hideTargets = append(hideTargets, bwrapHideTarget{path: p, optional: false})
 			}
 		}
 	}
-	sortByPathDepth(hidePaths)
+	for _, p := range policy.OptionalDenyRead {
+		if _, ok := hideSet[p]; !ok {
+			hideSet[p] = struct{}{}
+			hideTargets = append(hideTargets, bwrapHideTarget{path: p, optional: true})
+		}
+	}
+	slices.SortFunc(hideTargets, func(a, b bwrapHideTarget) int {
+		if c := cmp.Compare(len(a.path), len(b.path)); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.path, b.path)
+	})
 
 	strictROSet := make(map[string]struct{}, len(policy.DenyWrite))
 	var roPaths []string
@@ -154,19 +169,30 @@ func buildBwrapArgsWithStat(
 		args = append(args, "--ro-bind", p, p)
 	}
 
-	// 2. Enforce DenyRead + ProtectedPaths (both read & write blocked):
+	// 2. Enforce DenyRead + OptionalDenyRead + ProtectedPaths (both read & write blocked):
 	//    existing dir -> --tmpfs <p> --remount-ro <p>
 	//    existing file -> --ro-bind /dev/null <p>
-	for _, p := range hidePaths {
+	//    OptionalDenyRead skips ENOENT even under writable roots (e.g. Root == $HOME).
+	for _, target := range hideTargets {
+		p := target.path
 		info, err := lstat(p)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
-				if isUnderWritable(p) && policy.StrictMissingDenyWrite {
+				if !target.optional && isUnderWritable(p) && policy.StrictMissingDenyWrite {
 					return nil, fmt.Errorf("%w: missing protected/deny-read target %q inside writable root cannot be safely enforced by bwrap", ErrSandboxPolicyUnenforceable, p)
 				}
 				continue
 			}
+			if target.optional {
+				return nil, fmt.Errorf("codingtools: lstat OptionalDenyRead %q: %w", p, err)
+			}
 			return nil, fmt.Errorf("codingtools: lstat protected/deny-read %q: %w", p, err)
+		}
+		if target.optional && info.Mode()&os.ModeSymlink != 0 {
+			// The canonical target of an OptionalDenyRead symlink is also normalized into
+			// OptionalDenyRead and masked there; skip mounting over the symlink itself so
+			// bwrap never tries to --ro-bind /dev/null onto a symlink pointing at a directory.
+			continue
 		}
 		if info.IsDir() {
 			args = append(args, "--tmpfs", p, "--remount-ro", p)

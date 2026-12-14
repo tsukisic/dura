@@ -47,6 +47,14 @@ func newSandboxedSubagentBackend(root string, runner codingtools.CommandRunner, 
 	return &confinedSubagentBackend{inner: inner, allowSandboxBash: true}, nil
 }
 
+func newReadOnlySandboxedSubagentBackend(root string, policy codingtools.SandboxPolicy) (*confinedSubagentBackend, error) {
+	inner, err := codingtools.NewRestrictedHostBackendWithSandbox(root, true, nil, policy)
+	if err != nil {
+		return nil, err
+	}
+	return &confinedSubagentBackend{inner: inner}, nil
+}
+
 func isForbiddenSubagentPath(rel string) bool {
 	cleaned := filepath.Clean(rel)
 	if cleaned == "." {
@@ -74,7 +82,7 @@ func isForbiddenSubagentPath(rel string) bool {
 }
 
 func (b *confinedSubagentBackend) resolveAuthorizedPath(rawPath string, write bool) (string, error) {
-	if b.inner.SandboxPolicy() != nil {
+	if pol := b.inner.SandboxPolicy(); pol != nil {
 		canonAbs, err := b.inner.ResolveAuthorizedTarget(rawPath, write)
 		if err != nil {
 			return "", err
@@ -99,6 +107,12 @@ func (b *confinedSubagentBackend) resolveAuthorizedPath(rawPath string, write bo
 						return canonAbs, nil
 					}
 				}
+			}
+			if pol.AllowExternalRead {
+				if isForbiddenSubagentPath(canonAbs) {
+					return "", fmt.Errorf("orchestrate: path %q targets a protected database or journal location", rawPath)
+				}
+				return canonAbs, nil
 			}
 		}
 		return "", fmt.Errorf("orchestrate: path %q escapes confined root", rawPath)

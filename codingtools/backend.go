@@ -278,8 +278,8 @@ func ConfineRelativePath(root, rawPath string) (string, error) {
 			rel2, relErr2 := filepath.Rel(resolvedRoot, cleanAbs)
 			if relErr2 != nil || rel2 == ".." || strings.HasPrefix(rel2, ".."+string(filepath.Separator)) {
 				// Handle macOS-style root symlink aliases (e.g. /var -> /private/var)
-				// by resolving the absolute path and verifying containment under resolvedRoot.
-				resolvedAbs, resErr := resolveConfinedPath(resolvedRoot, cleanAbs, 0)
+				// by canonicalizing the absolute path and verifying containment under resolvedRoot.
+				resolvedAbs, resErr := canonicalizeWithAncestor(cleanAbs, 0)
 				if resErr != nil {
 					return "", fmt.Errorf("path %q escapes workspace root: %w", rawPath, resErr)
 				}
@@ -403,7 +403,17 @@ func (b *RestrictedHostBackend) openConfinedAuth(ctx context.Context, relPath st
 			}
 		}
 		if !found {
-			return nil, "", "", fmt.Errorf("path %q escapes workspace root", relPath)
+			if !write && b.policy.AllowExternalRead {
+				if canonAbs == string(filepath.Separator) {
+					matchedRoot = string(filepath.Separator)
+					rel = "."
+				} else {
+					matchedRoot = filepath.Dir(canonAbs)
+					rel = filepath.Base(canonAbs)
+				}
+			} else {
+				return nil, "", "", fmt.Errorf("path %q escapes workspace root", relPath)
+			}
 		}
 	} else {
 		var err error
