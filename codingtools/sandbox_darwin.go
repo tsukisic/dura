@@ -68,18 +68,29 @@ func (r *SeatbeltRunner) Profile() string { return r.profile }
 func (r *SeatbeltRunner) Close() error { return nil }
 
 func (r *SeatbeltRunner) Run(ctx context.Context, cwd, command string, timeout time.Duration, update func(string)) (_ CommandResult, retErr error) {
+	cmd, cleanup, err := r.PrepareCommand(ctx, cwd, command)
+	if err != nil {
+		return CommandResult{}, err
+	}
+	if cleanup != nil {
+		defer func() { retErr = errors.Join(retErr, cleanup()) }()
+	}
+	return runExecCmd(ctx, cmd, timeout, update)
+}
+
+func (r *SeatbeltRunner) PrepareCommand(ctx context.Context, cwd, command string) (_ *exec.Cmd, _ func() error, retErr error) {
 	workDir := r.policy.Root
 	if strings.TrimSpace(cwd) != "" {
 		rel, err := ConfineRelativePath(r.policy.Root, cwd)
 		if err != nil {
-			return CommandResult{}, err
+			return nil, nil, err
 		}
 		if rel != "." {
 			workDir = filepath.Join(r.policy.Root, rel)
 		}
 	}
 	if info, err := os.Stat(workDir); err != nil || !info.IsDir() {
-		return CommandResult{}, fmt.Errorf("working directory does not exist: %s\ncannot execute bash commands", workDir)
+		return nil, nil, fmt.Errorf("working directory does not exist: %s\ncannot execute bash commands", workDir)
 	}
 
 	bashPath := r.bashPath
@@ -89,27 +100,31 @@ func (r *SeatbeltRunner) Run(ctx context.Context, cwd, command string, timeout t
 
 	var sandboxArgs []string
 	var privateTmp string
+	var cleanup func() error
 	if r.policy.ReadOnly {
-		var cleanup func() error
 		var err error
 		privateTmp, cleanup, err = seatbeltPrivateTemp(ctx)
 		if err != nil {
-			return CommandResult{}, err
+			return nil, nil, err
 		}
-		defer func() { retErr = errors.Join(retErr, cleanup()) }()
+		defer func() {
+			if retErr != nil {
+				retErr = errors.Join(retErr, cleanup())
+			}
+		}()
 		sandboxArgs = append(sandboxArgs, "-D", "DURA_PRIVATE_TMP="+privateTmp)
 	}
 
 	var cmd *exec.Cmd
 	if r.sandboxExecPath == "" {
 		if r.policy.ReadOnly || !r.policy.AllowFallback {
-			return CommandResult{}, ErrSandboxUnavailable
+			return nil, nil, ErrSandboxUnavailable
 		}
 		cmd = exec.Command(bashPath, "-c", command)
 	} else {
 		if _, err := os.Stat(r.sandboxExecPath); err != nil {
 			if r.policy.ReadOnly || !r.policy.AllowFallback {
-				return CommandResult{}, fmt.Errorf("%w: %s: %w", ErrSandboxUnavailable, r.sandboxExecPath, err)
+				return nil, nil, fmt.Errorf("%w: %s: %w", ErrSandboxUnavailable, r.sandboxExecPath, err)
 			}
 			cmd = exec.Command(bashPath, "-c", command)
 		} else {
@@ -121,7 +136,7 @@ func (r *SeatbeltRunner) Run(ctx context.Context, cwd, command string, timeout t
 	if privateTmp != "" {
 		cmd.Env = append(cmd.Env, "TMPDIR="+privateTmp)
 	}
-	return runExecCmd(ctx, cmd, timeout, update)
+	return cmd, cleanup, nil
 }
 
 func seatbeltPrivateTemp(ctx context.Context) (string, func() error, error) {

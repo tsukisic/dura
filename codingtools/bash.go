@@ -85,8 +85,9 @@ func hasConfiguredGitSSHCommand(ctx context.Context, cwd string, env []string) b
 }
 
 type bashArgs struct {
-	Command *string
-	Timeout *float64
+	Command    *string
+	Timeout    *float64
+	Background bool
 }
 
 func (args bashArgs) effectiveTimeout() time.Duration {
@@ -126,6 +127,9 @@ func bashTool(ctx context.Context, cwd string, raw json.RawMessage, update func(
 	args, err := decodeBashArgs(raw)
 	if err != nil {
 		return nil, err
+	}
+	if args.Background {
+		return nil, errors.New("background bash is unavailable in this session")
 	}
 	ctx, cancel := args.context(ctx)
 	defer cancel()
@@ -207,15 +211,23 @@ func runBash(ctx context.Context, cwd, command string, update func(string)) (bas
 }
 
 func runBashOutput(ctx context.Context, cwd, command string, output bashOutput) (bashOutput, processResult, error) {
+	cmd, err := prepareHostCommand(ctx, cwd, command)
+	if err != nil {
+		return bashOutput{}, processResult{}, err
+	}
+	return runExecOutput(ctx, cmd, output)
+}
+
+func prepareHostCommand(ctx context.Context, cwd, command string) (*exec.Cmd, error) {
 	if cwd != "" {
 		if info, err := os.Stat(cwd); err != nil || !info.IsDir() {
-			return bashOutput{}, processResult{}, fmt.Errorf("working directory does not exist: %s\ncannot execute bash commands", cwd)
+			return nil, fmt.Errorf("working directory does not exist: %s\ncannot execute bash commands", cwd)
 		}
 	}
 	cmd := exec.Command("bash", "-c", command)
 	cmd.Dir = cwd
 	cmd.Env = nonInteractiveCommandEnv(ctx, cwd, cmd.Env)
-	return runExecOutput(ctx, cmd, output)
+	return cmd, nil
 }
 
 func runExecOutput(ctx context.Context, cmd *exec.Cmd, output bashOutput) (bashOutput, processResult, error) {

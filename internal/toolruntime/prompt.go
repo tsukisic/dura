@@ -100,7 +100,9 @@ func appendToolRules(b *strings.Builder, tools []agent.Tool) {
 		case "edit":
 			usage = "Atomically change one file. Use content to create or overwrite, or edits with unique oldText matches."
 		case "bash":
-			usage = "Run shell commands. Default timeout is 120 seconds."
+			usage = "Run shell commands. Synchronous commands default to a 120-second timeout."
+		case "bash_io":
+			usage = "Start explicitly with bash background: true, then poll, kill, or list with bash_io."
 		case mcpclient.DeferredToolSearchName:
 			usage = "Find a deferred MCP tool and inspect its schema."
 		case mcpclient.DeferredToolCallName:

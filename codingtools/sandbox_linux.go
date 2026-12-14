@@ -53,11 +53,19 @@ func (r *BwrapRunner) Policy() NormalizedSandboxPolicy { return r.policy }
 func (r *BwrapRunner) Close() error { return nil }
 
 func (r *BwrapRunner) Run(ctx context.Context, cwd, command string, timeout time.Duration, update func(string)) (CommandResult, error) {
+	cmd, _, err := r.PrepareCommand(ctx, cwd, command)
+	if err != nil {
+		return CommandResult{}, err
+	}
+	return runExecCmd(ctx, cmd, timeout, update)
+}
+
+func (r *BwrapRunner) PrepareCommand(ctx context.Context, cwd, command string) (*exec.Cmd, func() error, error) {
 	workDir := r.policy.Root
 	if strings.TrimSpace(cwd) != "" {
 		rel, err := ConfineRelativePath(r.policy.Root, cwd)
 		if err != nil {
-			return CommandResult{}, err
+			return nil, nil, err
 		}
 		if rel != "." {
 			workDir = filepath.Join(r.policy.Root, rel)
@@ -65,24 +73,24 @@ func (r *BwrapRunner) Run(ctx context.Context, cwd, command string, timeout time
 	}
 	if r.bwrapPath == "" {
 		if r.policy.ReadOnly || !r.policy.AllowFallback {
-			return CommandResult{}, ErrSandboxUnavailable
+			return nil, nil, ErrSandboxUnavailable
 		}
 		cmd := exec.Command("/bin/bash", "-c", command)
 		cmd.Dir = workDir
 		cmd.Env = nonInteractiveCommandEnv(ctx, workDir, cmd.Env)
-		return runExecCmd(ctx, cmd, timeout, update)
+		return cmd, nil, nil
 	}
 	policy, err := maskRuntimeStorage(ctx, r.policy)
 	if err != nil {
-		return CommandResult{}, err
+		return nil, nil, err
 	}
 	args, err := BuildBwrapArgs(policy, cwd, command)
 	if err != nil {
-		return CommandResult{}, err
+		return nil, nil, err
 	}
 	cmd := exec.Command(r.bwrapPath, args...)
 	cmd.Env = nonInteractiveCommandEnv(ctx, workDir, cmd.Env)
-	return runExecCmd(ctx, cmd, timeout, update)
+	return cmd, nil, nil
 }
 
 // bwrap masks paths at mount time. Discover existing matching workspace

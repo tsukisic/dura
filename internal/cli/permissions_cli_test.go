@@ -62,7 +62,7 @@ func TestCLIStandardSandboxFlagsAndCrossModeToolFiltering(t *testing.T) {
 	for _, tl := range roTools {
 		roNames = append(roNames, tl.Spec().Name)
 	}
-	if !slices.Equal(roNames, []string{"read", "bash"}) {
+	if !slices.Equal(roNames, []string{"read", "bash", "bash_io"}) {
 		t.Fatalf("read-only with --tools read,edit,bash exposed %v", roNames)
 	}
 

@@ -235,7 +235,8 @@ func (s *Session) generate(ctx context.Context, task *durable.TaskContext) error
 		}
 		return s.scheduleModelRetry(ctx, task, request, errors.New("model request was interrupted before it settled"), "crash", time.Second)
 	}
-	provider := s.pinRecoveredTools(request).provider
+	pinned := s.pinRecoveredTools(request)
+	provider := pinned.provider
 	if !request.providerAvailable(provider) {
 		return s.failModelWith(ctx, task,
 			errors.New("the model request's provider configuration is unavailable"),
@@ -306,6 +307,11 @@ func (s *Session) generate(ctx context.Context, task *durable.TaskContext) error
 	}
 	emitted := false
 	modelCtx := s.observeStep(s.identityContext(ctx), task.Task().ID, trace.Event{StepID: request.ID, Attempt: request.Attempt + 1})
+	if tool := pinned.bindings["bash_io"].tool; tool != nil {
+		if source, ok := tool.(interface{ ModelContext(context.Context) string }); ok {
+			modelRequest.System += source.ModelContext(modelCtx)
+		}
+	}
 	started := time.Now()
 	reply, streamErr := provider.Stream(modelCtx, modelRequest, func(block agent.Block) error {
 		if err := ctx.Err(); err != nil {

@@ -473,6 +473,10 @@ type PromptResultV2 struct {
 // BackgroundItem names one piece of work still running behind an idle
 // foreground. Type is "subagent" for a spawned subagent session.
 type BackgroundItem struct {
+	ProcID     string `json:"procId,omitempty"`
+	Command    string `json:"command,omitempty"`
+	Status     string `json:"status,omitempty"`
+	ExitCode   *int   `json:"exitCode,omitempty"`
 	Type       string `json:"type"`
 	SessionID  string `json:"sessionId,omitempty"`
 	ToolCallID string `json:"toolCallId,omitempty"`

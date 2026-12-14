@@ -48,7 +48,7 @@ func ApprovalStrictnessRank(m ApprovalMode) int {
 // host-interactive tool that never requires approval.
 func IsReadOnlyBuiltinTool(name string) bool {
 	switch name {
-	case "read",
+	case "read", "bash_io",
 		"update_plan", "ask_user",
 		"mcp_tool_search",
 		"wait_subagents", "inspect_subagent":

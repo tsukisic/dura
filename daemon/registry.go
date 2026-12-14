@@ -873,6 +873,10 @@ func (r *SessionRegistry) OpenSession(ctx context.Context, connID string, req ac
 // (if connID is the current active driver) and tearing down ONLY connID's host
 // MCP resources. If other connections remain attached, the shared session stays open!
 func (r *SessionRegistry) Close(ctx context.Context, connID, sessionID string) error {
+	return r.detach(ctx, connID, sessionID, false)
+}
+
+func (r *SessionRegistry) detach(ctx context.Context, connID, sessionID string, disconnected bool) error {
 	id, err := validateSessionID(sessionID)
 	if err != nil {
 		return err
@@ -934,9 +938,18 @@ func (r *SessionRegistry) Close(ctx context.Context, connID, sessionID string) e
 		r.daemon.store.RecordEvent(ctx, "acp", "session_detached", id, "detached connection while peers remain", "", map[string]any{"connId": connID, "remaining": remaining})
 		return nil
 	}
+	if disconnected && r.daemon.processes != nil && r.daemon.processes.HasRunning(id) {
+		entry.mu.Unlock()
+		return nil
+	}
 	entry.closed = true
-	sessToClose := entry.session
 	entry.mu.Unlock()
+	return r.retire(entry)
+}
+
+// retire removes a closed entry under its per-session lock.
+func (r *SessionRegistry) retire(entry *sessionEntry) error {
+	id := entry.sessionID
 
 	r.mu.Lock()
 	if r.sessions[id] == entry {
@@ -944,10 +957,38 @@ func (r *SessionRegistry) Close(ctx context.Context, connID, sessionID string) e
 	}
 	r.mu.Unlock()
 
-	if sessToClose != nil {
-		return sessToClose.Close()
+	if entry.session != nil {
+		return entry.session.Close()
 	}
 	return nil
+}
+
+// reapDetachedProcesses releases the SQLite owner once a disconnected
+// session's final process has settled. Process output stays in the manager.
+func (r *SessionRegistry) reapDetachedProcesses(ctx context.Context) {
+	r.mu.Lock()
+	entries := make([]*sessionEntry, 0, len(r.sessions))
+	for _, entry := range r.sessions {
+		entries = append(entries, entry)
+	}
+	r.mu.Unlock()
+	for _, entry := range entries {
+		idMu := r.sessionLock(entry.sessionID)
+		idMu.Lock()
+		entry.mu.Lock()
+		retire := !entry.closed && !entry.deleting && len(entry.attachedConns) == 0 &&
+			!r.daemon.processes.HasRunning(entry.sessionID)
+		if retire {
+			entry.closed = true
+		}
+		entry.mu.Unlock()
+		if retire {
+			if err := r.retire(entry); err != nil {
+				r.daemon.recordPersistError(ctx, "acp", "close_detached_session", entry.sessionID, err, nil)
+			}
+		}
+		idMu.Unlock()
+	}
 }
 
 // Delete arbitrates session deletion under the per-session mutex:
@@ -1328,6 +1369,10 @@ func (b *connACPBackend) ListSessions(ctx context.Context, cwd string) ([]acp.Se
 
 func (b *connACPBackend) DeleteSession(ctx context.Context, sessionID string) error {
 	return b.registry.Delete(ctx, b.connID, sessionID)
+}
+
+func (b *connACPBackend) DetachSessionForConn(ctx context.Context, sessionID string) error {
+	return b.registry.detach(ctx, b.connID, sessionID, true)
 }
 
 func (b *connACPBackend) CloseSessionForConn(ctx context.Context, sessionID string) error {

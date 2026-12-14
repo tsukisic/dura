@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -176,6 +177,12 @@ type CommandRunner interface {
 	Kind() string
 	Run(ctx context.Context, cwd, command string, timeout time.Duration, update func(string)) (CommandResult, error)
 	Close() error
+}
+
+// BackgroundCommandRunner prepares the same sandbox command without tying its
+// lifetime to the tool call. The caller owns the returned cleanup.
+type BackgroundCommandRunner interface {
+	PrepareCommand(context.Context, string, string) (*exec.Cmd, func() error, error)
 }
 
 // NormalizeSandboxPolicy validates and canonicalizes a SandboxPolicy.

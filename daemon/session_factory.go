@@ -23,6 +23,7 @@ import (
 	"github.com/tsukisic/dura/filejournal"
 	"github.com/tsukisic/dura/hooks"
 	"github.com/tsukisic/dura/internal/policy"
+	"github.com/tsukisic/dura/internal/procmanager"
 	"github.com/tsukisic/dura/internal/sandboxfactory"
 	"github.com/tsukisic/dura/internal/toolruntime"
 	"github.com/tsukisic/dura/mcpclient"
@@ -141,6 +142,7 @@ type ToolCandidateFactory interface {
 
 // StandardFactoryConfig configures StandardSessionFactory.
 type StandardFactoryConfig struct {
+	processes            *procmanager.Manager
 	HomeDir              string
 	DataDir              string
 	Provider             agent.Provider
@@ -465,6 +467,8 @@ func (f *StandardSessionFactory) buildCandidate(
 		ProtectedPaths:   protectedPaths,
 		OptionalDenyRead: f.runtimeDenyReadPaths(),
 		TreeManager:      treeMgr,
+		Processes:        f.cfg.processes,
+		ProcessRootAlias: params.SessionID,
 		EnableSubagents:  eff.AgentsEnabled,
 		MCPTools:         mcpTools,
 		ExtraTools:       extraTools,
@@ -573,6 +577,8 @@ func (f *StandardSessionFactory) prepareRuntime(ctx context.Context, params Sess
 	}
 	treeCfg := orchestrate.TreeConfig{
 		Provider:              prov,
+		Processes:             f.cfg.processes,
+		ProcessRootAlias:      params.SessionID,
 		Model:                 model,
 		WorkDir:               cwd,
 		SessionDB:             params.SessionDB,
@@ -1190,7 +1196,7 @@ func (s *standardManagedSession) preparePolicyCandidate(ctx context.Context, nex
 }
 
 func (s *standardManagedSession) CommitModeSwitch(
-	_ context.Context,
+	ctx context.Context,
 	prep *PreparedModeSwitch,
 	beforeSetExec func() error,
 	afterSetExec func(error) error,
@@ -1211,11 +1217,19 @@ func (s *standardManagedSession) CommitModeSwitch(
 		}
 		s.mu.Lock()
 		curVer := s.policyVersion
+		prevPolicy := s.effPolicy
 		prevSystem := s.system
 		prevTools := slices.Clone(s.tools)
 		s.mu.Unlock()
 		if prep.hasBasePolicyVersion && prep.basePolicyVersion != curVer {
 			return errPolicyVersionConflict
+		}
+		if s.factory != nil {
+			release, err := toolruntime.BeginProcessPolicySwitch(ctx, s.factory.cfg.processes, s.id, prevPolicy, prep.cand)
+			if err != nil {
+				return err
+			}
+			defer release()
 		}
 		if beforeSetExec != nil {
 			if err := beforeSetExec(); err != nil {

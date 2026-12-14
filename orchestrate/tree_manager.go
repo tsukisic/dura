@@ -16,6 +16,7 @@ import (
 	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/durablesession"
 	"github.com/tsukisic/dura/filejournal"
+	"github.com/tsukisic/dura/internal/procmanager"
 	"github.com/tsukisic/dura/internal/sandboxfactory"
 	"github.com/tsukisic/dura/mcpclient"
 	"github.com/tsukisic/dura/sdk"
@@ -24,6 +25,8 @@ import (
 
 // TreeConfig configures a durable tree subagent manager attached to one root session.
 type TreeConfig struct {
+	Processes             *procmanager.Manager
+	ProcessRootAlias      string
 	Pool                  *Pool
 	Provider              agent.Provider
 	Model                 string
@@ -65,6 +68,7 @@ type TreeManager struct {
 	cfg              TreeConfig
 	rootSession      *durablesession.Session
 	sessionDetachers map[*durablesession.Session]func()
+	leaseDetachers   map[*durablesession.Session]func()
 	sharedJournal    *filejournal.Journal
 
 	notifiedMu    sync.Mutex
@@ -116,9 +120,38 @@ func NewTreeManager(cfg TreeConfig) *TreeManager {
 	return &TreeManager{
 		cfg:              cfg,
 		sessionDetachers: make(map[*durablesession.Session]func()),
+		leaseDetachers:   make(map[*durablesession.Session]func()),
 		notifiedStops:    make(map[string]bool),
 		settledMeta:      make(map[string]settledChildMeta),
 	}
+}
+
+func (m *TreeManager) SetProcessManager(processes *procmanager.Manager) {
+	m.mu.Lock()
+	m.cfg.Processes = processes
+	for root := range m.sessionDetachers {
+		m.watchWriteLeases(root)
+	}
+	m.mu.Unlock()
+}
+
+func (m *TreeManager) watchWriteLeases(root *durablesession.Session) {
+	if detach := m.leaseDetachers[root]; detach != nil {
+		detach()
+		delete(m.leaseDetachers, root)
+	}
+	if m.cfg.Processes != nil {
+		m.leaseDetachers[root] = m.cfg.Processes.WatchWriteLeases(root, probeSessionWriteLeases(root))
+	}
+}
+
+func (m *TreeManager) RootSessionID() string {
+	if m != nil {
+		if root := m.session(); root != nil {
+			return root.SessionID()
+		}
+	}
+	return ""
 }
 
 // SessionOptions returns durablesession.Options that wire child conversation
@@ -150,6 +183,10 @@ func (m *TreeManager) AttachSession(s *durablesession.Session) error {
 	detach := root.RegisterHooks(durablesession.SubagentHooks{
 		OnClose: func() {
 			m.mu.Lock()
+			if detach := m.leaseDetachers[root]; detach != nil {
+				detach()
+				delete(m.leaseDetachers, root)
+			}
 			if fn := m.sessionDetachers[root]; fn != nil {
 				delete(m.sessionDetachers, root)
 				defer fn()
@@ -162,6 +199,7 @@ func (m *TreeManager) AttachSession(s *durablesession.Session) error {
 		},
 	})
 	m.sessionDetachers[root] = detach
+	m.watchWriteLeases(root)
 	m.mu.Unlock()
 	return nil
 }
@@ -807,7 +845,18 @@ func (m *TreeManager) buildChildToolsWithCloser(ctx context.Context, root *durab
 	if err != nil {
 		return nil, nil, err
 	}
-	tools := append(built.Tools, mcpclient.ApplyDeferredProxy(cfg.MCPTools, readOnlyChild, mcpclient.DeferredOptions{})...)
+	tools := codingtools.WithBackground(built.Tools, built.Backend, codingtools.ProcessScope{
+		Manager: cfg.Processes, RootAlias: cfg.ProcessRootAlias, RootID: func() string {
+			if root != nil {
+				return root.SessionID()
+			}
+			return ""
+		}, Owner: rec.ID,
+		WorkDir: rec.WorkDir, Sandbox: rec.Sandbox, Network: rec.Network,
+		AcquireWrite: childBackgroundWriteGuard(readOnlyChild),
+		CheckStart:   m.checkChildProcessStart(root, rec.ID, cfg.ParentReadableRoots),
+	})
+	tools = append(tools, mcpclient.ApplyDeferredProxy(cfg.MCPTools, readOnlyChild, mcpclient.DeferredOptions{})...)
 	tools = append(tools, cfg.ExtraChildTools...)
 	if rec.Depth < cfg.MaxDepth {
 		tools = append(tools, m.toolsForCaller(callerScope{
@@ -815,6 +864,40 @@ func (m *TreeManager) buildChildToolsWithCloser(ctx context.Context, root *durab
 		})...)
 	}
 	return tools, built.Backend.Close, nil
+}
+
+func (m *TreeManager) checkChildProcessStart(root *durablesession.Session, id string, readableRoots []string) func(context.Context) error {
+	return func(ctx context.Context) error {
+		if root == nil {
+			return errors.New("orchestrate: no live root session")
+		}
+		cfg := m.config()
+		if !slices.Equal(readableRoots, cfg.ParentReadableRoots) || len(filterChildBuiltinNames([]string{"bash"}, cfg)) == 0 {
+			return errors.New("orchestrate: child bash scope changed during the turn")
+		}
+		return root.Transaction(ctx, func(tx *durable.Tx) error {
+			state, err := readTreeStateTx(tx)
+			if err != nil {
+				return err
+			}
+			rec, ok := state.Agents[id]
+			if !ok || rec.Cancelled {
+				return fmt.Errorf("orchestrate: subagent %q is canceled", id)
+			}
+			_, _, err = childCeiling(state, cfg, id)
+			return err
+		})
+	}
+}
+
+// Writable background processes are initially restricted to root sessions.
+func childBackgroundWriteGuard(readOnly bool) func(context.Context) (func() error, error) {
+	if readOnly {
+		return nil
+	}
+	return func(context.Context) (func() error, error) {
+		return nil, errors.New("writable background bash requires the root conversation")
+	}
 }
 
 // CancelSubtree durably cancels targetID and all of its descendants from the root scope.
@@ -914,12 +997,23 @@ func (m *TreeManager) cancelTree(ctx context.Context, root *durablesession.Sessi
 	}
 	root.EnsureBackgroundScheduler()
 	var ids []string
+	var cleanupErr error
+	cfg := m.config()
+	processRoot := cfg.ProcessRootAlias
+	if processRoot == "" {
+		processRoot = root.SessionID()
+	}
 	traceID := m.traceIDForSession(root, "")
 	for _, item := range canceled {
 		rec := item.rec
 		ids = append(ids, rec.ID)
 		if err := root.CloseChild(rec.ID); err != nil {
 			slog.Warn("orchestrate: close canceled child", "conversation_id", rec.ID, "error", err)
+		}
+		if cfg.Processes != nil && processRoot != "" {
+			cleanupErr = errors.Join(cleanupErr, cfg.Processes.Stop(context.WithoutCancel(ctx), processRoot, func(info procmanager.Info) bool {
+				return info.Owner == rec.ID
+			}))
 		}
 		parentLabel := parentLabelFor(rec.ParentID)
 		if !activeOnly {
@@ -932,7 +1026,7 @@ func (m *TreeManager) cancelTree(ctx context.Context, root *durablesession.Sessi
 			m.notifySubagentStopForSession(root, rec.ID, parentLabel, item.turn, "canceled", "", reason, rec.WorkDir, traceID)
 		}
 	}
-	return ids, nil
+	return ids, cleanupErr
 }
 
 func (m *TreeManager) traceIDForSession(root *durablesession.Session, explicit string) string {
@@ -1033,7 +1127,10 @@ func (m *TreeManager) childHooks(root *durablesession.Session, cfg TreeConfig, r
 			return err
 		}
 		switch name {
-		case "read", "edit", "bash":
+		case "read", "edit", "bash", "bash_io":
+			if name == "bash_io" {
+				name = "bash"
+			}
 			if len(filterChildBuiltinNames([]string{name}, current)) == 0 {
 				return fmt.Errorf("orchestrate: child tool %q exceeds current parent tool ceiling", name)
 			}

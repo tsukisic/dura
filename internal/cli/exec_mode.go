@@ -20,6 +20,7 @@ import (
 	"github.com/tsukisic/dura/filejournal"
 	"github.com/tsukisic/dura/hooks"
 	"github.com/tsukisic/dura/internal/policy"
+	"github.com/tsukisic/dura/internal/procmanager"
 	"github.com/tsukisic/dura/internal/sandboxfactory"
 	"github.com/tsukisic/dura/internal/toolruntime"
 	"github.com/tsukisic/dura/mcpclient"
@@ -44,6 +45,7 @@ func isRetiredLegacyModeArg(token string) bool {
 }
 
 type modeRuntime struct {
+	processes       *procmanager.Manager
 	systemPrompt    string
 	effPolicy       *policy.EffectivePolicy
 	approvalState   *toolruntime.ApprovalState
@@ -90,6 +92,9 @@ func (m *modeRuntime) closeWithDrain(drained <-chan struct{}) error {
 		}
 	}
 	var errs []error
+	if m.processes != nil {
+		errs = append(errs, m.processes.Stop(context.Background(), "", nil))
+	}
 	if m.sandboxBackend != nil {
 		errs = append(errs, m.sandboxBackend.Close())
 		m.sandboxBackend = nil
@@ -263,6 +268,10 @@ func (h *toolHost) initRuntimeFromSettings(ctx context.Context, res *resources.R
 				}
 			}
 		}
+	}
+	if h.runtime.processes == nil {
+		h.runtime.processes = procmanager.New(nil)
+		h.runtime.treeMgr.SetProcessManager(h.runtime.processes)
 	}
 	if h.runtime.pool == nil {
 		h.runtime.pool = h.runtime.treeMgr.Pool()
@@ -487,12 +496,14 @@ func (h *toolHost) buildCandidatePolicyTools(ctx context.Context, res *resources
 		eff.ToolFilter.NoTools = true
 	}
 	var (
-		mcpTools []agent.Tool
-		treeMgr  *orchestrate.TreeManager
+		mcpTools  []agent.Tool
+		treeMgr   *orchestrate.TreeManager
+		processes *procmanager.Manager
 	)
 	if h.runtime != nil {
 		mcpTools = h.runtime.mcpTools
 		treeMgr = h.runtime.treeMgr
+		processes = h.runtime.processes
 	}
 	protectedPaths, err := h.sessionProtectedPaths(ctx, res.CWD)
 	if err != nil {
@@ -505,6 +516,8 @@ func (h *toolHost) buildCandidatePolicyTools(ctx context.Context, res *resources
 		OptionalDenyRead:  codingtools.DuraRuntimeDenyReadPaths(res.Home, ""),
 		ProtectJournalDir: true,
 		TreeManager:       treeMgr,
+		Processes:         processes,
+		RootSessionID:     treeMgr.RootSessionID,
 		EnableSubagents:   enableSubagents,
 		MCPTools:          mcpTools,
 		OpenJournal:       h.openCandidateJournal,
@@ -753,6 +766,12 @@ func (h *toolHost) applyPolicyPatch(ctx context.Context, patch policy.PolicyPatc
 		if h.runtime == nil {
 			h.runtime = &modeRuntime{}
 		}
+		release, err := toolruntime.BeginProcessPolicySwitch(ctx, h.runtime.processes, h.runtime.treeMgr.RootSessionID(), basePol, cand)
+		if err != nil {
+			h.mu.Unlock()
+			return err
+		}
+		defer release()
 		var (
 			drained <-chan struct{}
 			setErr  error

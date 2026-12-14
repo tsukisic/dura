@@ -809,6 +809,9 @@ func backendBash(ctx context.Context, b Backend, raw json.RawMessage, update fun
 	if err != nil {
 		return nil, err
 	}
+	if args.Background {
+		return nil, errors.New("background bash is unavailable in this session")
+	}
 	timeout := args.effectiveTimeout()
 	res, err := b.RunCommand(ctx, *args.Command, timeout, update)
 	if err != nil {

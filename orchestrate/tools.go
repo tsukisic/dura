@@ -231,7 +231,7 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 		child    subagentPolicy
 		workDir  string
 	)
-	txErr := root.Transaction(ctx, func(tx *durable.Tx) error {
+	txErr := childWriteTransaction(ctx, root, cfg.Processes, func(tx *durable.Tx, check func(string, string) error) error {
 		state, err := readTreeStateTx(tx)
 		if err != nil {
 			return err
@@ -298,6 +298,9 @@ func (m *TreeManager) execSpawn(ctx context.Context, scope callerScope, inv dura
 		if child.sandbox != readOnly {
 			leasePath, err := writeLeasePathForSubagent(cfg, child.sandbox, workDir)
 			if err != nil {
+				return err
+			}
+			if err := check("", leasePath); err != nil {
 				return err
 			}
 			if err := acquireWriteLeaseTx(tx, durable.WriteLease{
@@ -444,7 +447,7 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 		childMode    string
 		childWorkDir string
 	)
-	txErr := root.Transaction(ctx, func(tx *durable.Tx) error {
+	txErr := childWriteTransaction(ctx, root, cfg.Processes, func(tx *durable.Tx, check func(string, string) error) error {
 		state, err := readTreeStateTx(tx)
 		if err != nil {
 			return err
@@ -507,6 +510,9 @@ func (m *TreeManager) execSend(ctx context.Context, scope callerScope, inv durab
 		if rec.Sandbox != readOnly {
 			leasePath, err := writeLeasePathForSubagent(cfg, rec.Sandbox, rec.WorkDir)
 			if err != nil {
+				return err
+			}
+			if err := check("", leasePath); err != nil {
 				return err
 			}
 			if err := acquireWriteLeaseTx(tx, durable.WriteLease{

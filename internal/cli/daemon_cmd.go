@@ -187,6 +187,14 @@ func daemonStatusCommand(ctx context.Context, args []string, out, stderr io.Writ
 	_, _ = fmt.Fprintf(out, "  runs:         total=%d counts=%v\n", len(status.SupervisedRuns), status.RunCounts)
 	_, _ = fmt.Fprintf(out, "  scheduler:    jobs=%d queue=%v\n", status.ScheduledJobs, status.QueueCounts)
 	_, _ = fmt.Fprintf(out, "  memory:       revisions=%d\n", status.MemoryActiveRevisions())
+	if _, err := fmt.Fprintf(out, "  background:   active=%d\n", status.ActiveProcesses); err != nil {
+		return err
+	}
+	for _, process := range status.BackgroundProcesses {
+		if _, err := fmt.Fprintf(out, "    %s %s %q\n", process.ID, process.Status, process.Command); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

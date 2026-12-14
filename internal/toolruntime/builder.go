@@ -17,8 +17,10 @@ import (
 
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/codingtools"
+	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/filejournal"
 	"github.com/tsukisic/dura/internal/policy"
+	"github.com/tsukisic/dura/internal/procmanager"
 	"github.com/tsukisic/dura/internal/sandboxfactory"
 	"github.com/tsukisic/dura/mcpclient"
 	"github.com/tsukisic/dura/orchestrate"
@@ -42,6 +44,9 @@ type BuildRequest struct {
 	ProtectJournalDir bool
 
 	TreeManager        *orchestrate.TreeManager
+	Processes          *procmanager.Manager
+	RootSessionID      func() string
+	ProcessRootAlias   string
 	EnableSubagents    bool
 	MCPTools           []agent.Tool
 	DeferredMCPOptions mcpclient.DeferredOptions
@@ -125,7 +130,7 @@ func ReservedBuiltinToolNames() []string {
 	names, _ := codingtools.ToolNames(codingtools.ModeExecute)
 	names = append(names, orchestrate.ReservedSubagentToolNames()...)
 	names = append(names, mcpclient.DeferredToolNames()...)
-	return append(names, AskUserToolName, UpdatePlanToolName)
+	return append(names, AskUserToolName, UpdatePlanToolName, "bash_io")
 }
 
 // TreeRuntimePolicy maps an EffectivePolicy and its computed allowed built-in
@@ -282,6 +287,19 @@ func Build(ctx context.Context, req BuildRequest) (_ *Candidate, err error) {
 
 	if req.TreeManager != nil && eff.SandboxMode != policy.SandboxReadOnly {
 		tools = orchestrate.WrapParentTools(tools, req.TreeManager, cwd)
+	}
+	if req.Processes != nil {
+		scope := codingtools.ProcessScope{
+			Manager: req.Processes, RootID: req.RootSessionID, RootAlias: req.ProcessRootAlias, Owner: durable.RootConversationID,
+			WorkDir: cwd, Sandbox: string(eff.SandboxMode),
+			Network: eff.SandboxMode == policy.SandboxDangerFullAccess || eff.NetworkAccess,
+		}
+		if eff.SandboxMode != policy.SandboxReadOnly {
+			scope.AcquireWrite = func(ctx context.Context) (func() error, error) {
+				return req.TreeManager.AcquireBackgroundWrite(ctx, cwd)
+			}
+		}
+		tools = codingtools.WithBackground(tools, cand.SandboxBackend, scope)
 	}
 	effectiveMCP := mcpclient.ApplyDeferredProxy(
 		req.MCPTools,

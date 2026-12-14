@@ -234,6 +234,7 @@ func (d *Daemon) runSupervisorLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-timer.C:
+			d.registry.reapDetachedProcesses(ctx)
 			d.ReconcileSupervisedRuns(ctx)
 		}
 	}

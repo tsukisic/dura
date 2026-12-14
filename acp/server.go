@@ -162,6 +162,7 @@ type managedSession struct {
 	requiresActionCount int
 	subagents           map[string]subagentBackground
 	subagentOff         func()
+	processOff          func()
 }
 
 // queuedPromptV2 is a prompt accepted while the turn slot was active outside a
@@ -253,7 +254,7 @@ func (s *Server) Serve(ctx context.Context) error {
 		// otherwise hold wg.Wait forever once the connection is gone.
 		s.serveDoneOnce.Do(func() { close(s.serveDone) })
 		cancelServe()
-		s.shutdownAll()
+		s.shutdownAll(context.WithoutCancel(ctx))
 		s.wg.Wait()
 	}()
 
@@ -297,7 +298,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	}
 }
 
-func (s *Server) shutdownAll() {
+func (s *Server) shutdownAll(ctx context.Context) {
 	s.mu.Lock()
 	list := make([]*managedSession, 0, len(s.sessions))
 	for id, ms := range s.sessions {
@@ -306,6 +307,9 @@ func (s *Server) shutdownAll() {
 	}
 	s.mu.Unlock()
 
+	detacher, canDetach := s.backend.(interface {
+		DetachSessionForConn(context.Context, string) error
+	})
 	ctrl, hasPreMutation := s.backend.(PreMutationSessionController)
 	for _, ms := range list {
 		if setter, ok := ms.handle.(ClientBridgeSetter); ok {
@@ -315,8 +319,14 @@ func (s *Server) shutdownAll() {
 		if done := ms.cancelActiveTurn(); done != nil {
 			<-done
 		}
+		if canDetach {
+			if err := detacher.DetachSessionForConn(ctx, ms.handle.ID()); err != nil {
+				_, _ = fmt.Fprintf(s.stderr, "acp detach session %s: %v\n", ms.handle.ID(), err)
+			}
+			continue
+		}
 		if hasPreMutation {
-			if err := ctrl.CloseSessionForConn(context.Background(), ms.handle.ID()); err != nil {
+			if err := ctrl.CloseSessionForConn(ctx, ms.handle.ID()); err != nil {
 				_, _ = fmt.Fprintf(s.stderr, "acp close session %s: %v\n", ms.handle.ID(), err)
 			}
 			continue
@@ -413,6 +423,9 @@ func (s *Server) maybeAdvertiseCommands(method string, params json.RawMessage, r
 	if s.protocolV2() {
 		// ACP v2 inlines availableCommands in the session result, so a pushed
 		// available_commands_update would advertise the same list twice.
+		if method == "session/load" || method == "session/resume" {
+			s.publishBackgroundSnapshot(params)
+		}
 		return
 	}
 	var sessionID string
@@ -452,6 +465,20 @@ func (s *Server) maybeAdvertiseCommands(method string, params json.RawMessage, r
 		SessionUpdate:     "available_commands_update",
 		AvailableCommands: cmds,
 	}, nil)
+}
+
+func (s *Server) publishBackgroundSnapshot(params json.RawMessage) {
+	var p SessionIDParams
+	if err := json.Unmarshal(params, &p); err != nil {
+		return
+	}
+	if ms := s.getSession(p.SessionID); ms != nil {
+		ms.stateMu.Lock()
+		defer ms.stateMu.Unlock()
+		if len(ms.backgroundLocked()) != 0 {
+			ms.sendStateUpdateLocked(s)
+		}
+	}
 }
 
 func (s *Server) handleNotification(method string, params json.RawMessage) {
@@ -1580,9 +1607,7 @@ func (ms *managedSession) sendStateUpdateLocked(s *Server) {
 // backgroundLocked projects the live subagent set into a deterministically
 // ordered background list. Callers must hold stateMu.
 func (ms *managedSession) backgroundLocked() []BackgroundItem {
-	if len(ms.subagents) == 0 {
-		return []BackgroundItem{}
-	}
+
 	ids := make([]string, 0, len(ms.subagents))
 	for id := range ms.subagents {
 		ids = append(ids, id)
@@ -1591,6 +1616,9 @@ func (ms *managedSession) backgroundLocked() []BackgroundItem {
 	items := make([]BackgroundItem, 0, len(ids))
 	for _, id := range ids {
 		items = append(items, BackgroundItem{Type: "subagent", SessionID: id})
+	}
+	if processes, ok := ms.handle.(interface{ BackgroundProcesses() []BackgroundItem }); ok {
+		items = append(items, processes.BackgroundProcesses()...)
 	}
 	return items
 }
@@ -1605,7 +1633,39 @@ func (ms *managedSession) watchSubagents(s *Server) {
 		}
 		ms.handleSubagentEvent(s, ev)
 	})
+	var processOff func()
+	if processes, ok := ms.handle.(interface{ WatchBackgroundProcesses(func()) func() }); ok {
+		change := make(chan struct{}, 1)
+		done := make(chan struct{})
+		stop := processes.WatchBackgroundProcesses(func() {
+			select {
+			case change <- struct{}{}:
+			default:
+			}
+		})
+		processOff = func() {
+			stop()
+			close(done)
+		}
+		go func() {
+			for {
+				select {
+				case <-done:
+					return
+				case <-change:
+					ms.stateMu.Lock()
+					select {
+					case <-done:
+					default:
+						ms.sendStateUpdateLocked(s)
+					}
+					ms.stateMu.Unlock()
+				}
+			}
+		}()
+	}
 	ms.stateMu.Lock()
+	ms.processOff = processOff
 	ms.subagentOff = unsubscribe
 	ms.stateMu.Unlock()
 }
@@ -1614,10 +1674,15 @@ func (ms *managedSession) watchSubagents(s *Server) {
 func (ms *managedSession) releaseSubagentWatch() {
 	ms.stateMu.Lock()
 	unsubscribe := ms.subagentOff
+	processOff := ms.processOff
 	ms.subagentOff = nil
+	ms.processOff = nil
 	ms.stateMu.Unlock()
 	if unsubscribe != nil {
 		unsubscribe()
+	}
+	if processOff != nil {
+		processOff()
 	}
 }
 
