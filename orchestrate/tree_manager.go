@@ -433,10 +433,7 @@ func (m *TreeManager) resolveChild(ctx context.Context, root *durablesession.Ses
 		return durablesession.ChildSpec{}, err
 	}
 
-	var policyHooks durablesession.HookMiddleware
-	if isWritableSubagentMode(rec.Mode) {
-		policyHooks = parentPolicyHooks(root, cfg)
-	}
+	policyHooks := parentPolicyHooks(root, cfg)
 
 	return durablesession.ChildSpec{
 		Config: sdk.Config{

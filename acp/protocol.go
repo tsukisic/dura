@@ -741,10 +741,12 @@ const (
 
 // PermissionRequest is what a session asks its client to approve.
 type PermissionRequest struct {
-	SessionID  string
-	ToolCallID string
-	ToolName   string
-	RawInput   json.RawMessage
+	SessionID        string
+	ToolCallID       string
+	ToolName         string
+	RawInput         json.RawMessage
+	DisallowRemember bool
+	RememberLabel    string
 }
 
 // ElicitationCreateParams is the payload for "elicitation/create" in form mode.
@@ -825,7 +827,7 @@ type ClientBridgeSetter interface {
 }
 
 // ApprovalModeSetter is optionally implemented by a SessionHandle that supports
-// the "approval" config option ("auto" or "ask").
+// the "approval" config option ("auto", "external", or "ask").
 type ApprovalModeSetter interface {
 	SetApprovalMode(ctx context.Context, mode string) (SessionSnapshot, error)
 }

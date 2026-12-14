@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -813,5 +814,118 @@ func assertEffectiveApprovalInput(t *testing.T, call map[string]any) {
 	location := locations[0].(map[string]any)
 	if location["path"] != "/tmp/a.txt" {
 		t.Fatalf("approval location = %v, want /tmp/a.txt", location)
+	}
+}
+
+func TestRequestPermissionDisallowRememberOptions(t *testing.T) {
+	cases := []struct {
+		name             string
+		protocol         int
+		disallowRemember bool
+		rememberLabel    string
+		wantIDs          []string
+		wantNames        []string
+	}{
+		{
+			name:             "v1_disallow_remember_2_buttons",
+			protocol:         1,
+			disallowRemember: true,
+			wantIDs:          []string{"allow_once", "reject_once"},
+			wantNames:        []string{"Allow once", "Reject once"},
+		},
+		{
+			name:             "v2_disallow_remember_2_buttons",
+			protocol:         2,
+			disallowRemember: true,
+			wantIDs:          []string{"allow_once", "reject_once"},
+			wantNames:        []string{"Allow once", "Reject once"},
+		},
+		{
+			name:             "v1_default_4_buttons_with_label",
+			protocol:         1,
+			disallowRemember: false,
+			rememberLabel:    "mcp:github__create_issue",
+			wantIDs:          []string{"allow_once", "allow_always", "reject_once", "reject_always"},
+			wantNames: []string{
+				"Allow once",
+				"Always allow (mcp:github__create_issue)",
+				"Reject once",
+				"Always reject (mcp:github__create_issue)",
+			},
+		},
+		{
+			name:             "v2_default_4_buttons_zero_value",
+			protocol:         2,
+			disallowRemember: false,
+			wantIDs:          []string{"allow_once", "allow_always", "reject_once", "reject_always"},
+			wantNames:        []string{"Allow once", "Always allow", "Reject once", "Always reject"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			done := make(chan struct{})
+			backend := newBridgeBackend()
+			backend.onPrompt = func(ctx context.Context, s *fakeSession, _ agent.Message) error {
+				defer close(done)
+				decision, err := backend.session().Bridge().RequestPermission(ctx, acp.PermissionRequest{
+					SessionID:        s.id,
+					ToolCallID:       "tc-opt",
+					ToolName:         "bash",
+					DisallowRemember: tc.disallowRemember,
+					RememberLabel:    tc.rememberLabel,
+				})
+				if err != nil {
+					t.Errorf("RequestPermission: %v", err)
+				}
+				if decision != acp.PermissionAllowOnce {
+					t.Errorf("decision = %q, want allow_once", decision)
+				}
+				return nil
+			}
+			h := startHarness(t, backend)
+			h.send(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": tc.protocol}})
+			h.readFrame()
+			h.send(map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": "/tmp", "mcpServers": []any{}}})
+			sessionID := h.readFrame()["result"].(map[string]any)["sessionId"].(string)
+			h.send(map[string]any{
+				"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+				"params": map[string]any{"sessionId": sessionID, "prompt": []any{map[string]any{"type": "text", "text": "go"}}},
+			})
+			request, _ := h.readUntilRequest("session/request_permission")
+			params := request["params"].(map[string]any)
+			rawOpts := params["options"].([]any)
+			var gotIDs, gotNames []string
+			for _, raw := range rawOpts {
+				m := raw.(map[string]any)
+				gotIDs = append(gotIDs, m["optionId"].(string))
+				gotNames = append(gotNames, m["name"].(string))
+			}
+			if !slices.Equal(gotIDs, tc.wantIDs) {
+				t.Fatalf("optionIds = %v, want %v", gotIDs, tc.wantIDs)
+			}
+			if !slices.Equal(gotNames, tc.wantNames) {
+				t.Fatalf("option names = %v, want %v", gotNames, tc.wantNames)
+			}
+			h.respond(request["id"], map[string]any{"outcome": map[string]any{"outcome": "selected", "optionId": "allow_once"}})
+			if tc.protocol < 2 {
+				if resp, _ := h.readUntilResponse(3); resp["error"] != nil {
+					t.Fatalf("prompt failed: %v", resp["error"])
+				}
+			} else {
+				for {
+					frame := h.readFrame()
+					kind, update := h.update(frame)
+					if kind == "state_update" && update["state"] == "idle" {
+						break
+					}
+				}
+			}
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timed out waiting for prompt handler completion")
+			}
+		})
 	}
 }
