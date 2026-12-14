@@ -463,12 +463,17 @@ func TestACPSlashCommandsLoopAndDaemonApprove(t *testing.T) {
 
 	// Default approve action = retry.
 	ap1Resp, ap1Text, _ := c.promptText(sessionID, "/daemon approve sess-needs-retry")
-	if ap1Resp["error"] != nil || !strings.Contains(ap1Text, "action=retry") {
+	if ap1Resp["error"] != nil || !strings.Contains(ap1Text, "action=retry") || !strings.Contains(ap1Text, "state=backoff") {
 		t.Fatalf("/daemon approve retry failed: resp=%v text=%q", ap1Resp, ap1Text)
 	}
 	updatedRetry, _, err := d.Store().GetSupervisedRun(context.Background(), "sess-needs-retry")
-	if err != nil || updatedRetry.State != daemon.RunStateBackoff {
-		t.Fatalf("after approve retry: state=%q err=%v", updatedRetry.State, err)
+	// Approve transitions the run to backoff with next_retry_at=now; the 50ms
+	// supervisor loop may already have claimed this synthetic run (which has no
+	// BaseTurnKey) and marked it failed with reason "missing_base_turn_key".
+	validPostApprove := updatedRetry.State == daemon.RunStateBackoff ||
+		(updatedRetry.State == daemon.RunStateFailed && updatedRetry.Reason == "missing_base_turn_key")
+	if err != nil || !validPostApprove {
+		t.Fatalf("after approve retry: state=%q reason=%q err=%v", updatedRetry.State, updatedRetry.Reason, err)
 	}
 
 	// Approve frozen run with resume -> unfreezes marker and transitions to active.

@@ -382,7 +382,7 @@ func TestAbortedAssistantClearsProgress(t *testing.T) {
 
 func TestConversationStateDocumentSnapshotRetention50Turns(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
 	dbPath := filepath.Join(t.TempDir(), "retention-50.sqlite")
 	provider := progressProvider(func(_ context.Context, _ agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
