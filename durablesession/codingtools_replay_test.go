@@ -22,7 +22,7 @@ func TestCodingToolReplayFingerprint(t *testing.T) {
 		{"ls", durable.ReplaySafe, "43e6a97b94291669bc3468ccd8012c7e8735c11bf9d07b1e95e65cac9e3bf9de"},
 		{"write", durable.ReplayUnsafe, "e63783324359feafeaad0cee9e3baeb9951db4d714b5577c492a7e1bb9ca212e"},
 		{"edit", durable.ReplayUnsafe, "d11e75cd411a970a62cbb01a6b7faf9720f3f2859a73385b89dbeafd462a50ac"},
-		{"bash", durable.ReplayUnsafe, "b6340878978aa35354b2f67baaaec01b91379129f7de6df69d8477a08b7b2c38"},
+		{"bash", durable.ReplayUnsafe, "4983faf86046d03474510ca6a9dc914f9b51f5bb7dc7a0a0861e37fe06a6f352"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

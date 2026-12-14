@@ -165,7 +165,7 @@ func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer,
 	}
 	var source sessionMatch
 	if selector != "" {
-		source, err = options.findSession(home, cwd, selector)
+		source, err = options.findSession(ctx, home, cwd, selector)
 		if err != nil {
 			return err
 		}
@@ -210,6 +210,7 @@ func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer,
 			return err
 		}
 	}
+	allowDeferredModel := mode == "tui" && len(options.args) == 0
 	if model == "" {
 		existing := source.path
 		if existing == "" {
@@ -217,7 +218,10 @@ func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer,
 		}
 		model, err = savedModelOrError(ctx, existing, !fork, options, registry)
 		if err != nil {
-			return err
+			if !allowDeferredModel || !errors.Is(err, errNoEndpointModel) {
+				return err
+			}
+			_, _ = fmt.Fprintf(stderr, "%v; select one with /model\n", err)
 		}
 	}
 	resolvedPol, err := resolvePolicyFromCLI(options, base, home, nil)
@@ -245,9 +249,12 @@ func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer,
 			runErr = errors.Join(runErr, host.close())
 		}
 	}()
-	if !s.HasPending() {
+	if !s.HasPending() && s.Model() != "" {
 		if _, err := registry.Resolve(s.Model()); err != nil {
-			return fmt.Errorf("saved session model: %w", err)
+			if !allowDeferredModel {
+				return fmt.Errorf("saved session model: %w", err)
+			}
+			_, _ = fmt.Fprintf(stderr, "saved session model: %v; select one with /model\n", err)
 		}
 	}
 	var dialogUI *tui.UI

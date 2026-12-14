@@ -297,6 +297,34 @@ func TestSetToolsDrainsPinnedRequest(t *testing.T) {
 	}
 }
 
+func TestOpenMemoryAllowsEmptyModel(t *testing.T) {
+	ctx := t.Context()
+	if _, err := durablesession.OpenMemory(ctx, sdk.Config{}); err == nil {
+		t.Fatal("OpenMemory without provider should fail")
+	}
+	provider := &scriptedProvider{handler: func(agent.Request) (agent.Reply, []agent.Block) {
+		return textReply("ok")
+	}}
+	s, err := durablesession.OpenMemory(ctx, sdk.Config{Provider: provider})
+	if err != nil {
+		t.Fatalf("OpenMemory with empty model: %v", err)
+	}
+	defer func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("close session: %v", err)
+		}
+	}()
+	if got := s.Model(); got != "" {
+		t.Fatalf("initial Model() = %q, want empty", got)
+	}
+	if err := s.SetModel("alive/demo"); err != nil {
+		t.Fatalf("SetModel: %v", err)
+	}
+	if got := s.Model(); got != "alive/demo" {
+		t.Fatalf("Model() after SetModel = %q, want alive/demo", got)
+	}
+}
+
 func countToolResults(messages []agent.Message) int {
 	count := 0
 	for _, message := range messages {

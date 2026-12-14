@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -328,12 +329,66 @@ func TestCrossProjectSwitchRequiresSavedModelWhenGatewayHasNoDefault(t *testing.
 		previousPath := frontend.commands.session.Path()
 		entry := savedModelTestEntry()
 		writeSavedModelTestTranscript(t, missingPath, b, []transcript.Entry{entry})
+
+		// Non-interactive mode must fail fast without switching away from project A.
+		frontend.commands.interactive = false
 		if err := frontend.commands.OpenSession(ctx, missingPath); err == nil ||
 			!strings.Contains(err.Error(), `no discovered or configured models for endpoint "destination"; specify --model`) {
-			t.Fatalf("missing model: %v", err)
+			t.Fatalf("non-interactive missing model: %v", err)
 		}
 		if selected := frontend.commands.session.Path(); selected != previousPath || len(requests) != 0 {
-			t.Fatalf("failed switch selected %q and sent %d requests", selected, len(requests))
+			t.Fatalf("failed non-interactive switch selected %q and sent %d requests", selected, len(requests))
+		}
+
+		// Interactive TUI mode allows switching into project B with deferred model selection
+		// and clears project A's model rather than retaining "source/launch".
+		frontend.commands.interactive = true
+		var stderr bytes.Buffer
+		frontend.commands.host.stderr = &stderr
+		if err := frontend.commands.OpenSession(ctx, missingPath); err != nil {
+			t.Fatalf("interactive switch to missing-model project: %v", err)
+		}
+		if got := frontend.commands.session.Model(); got != "" {
+			t.Fatalf("switched model = %q, want empty (must not retain project A model)", got)
+		}
+		if !strings.Contains(stderr.String(), "select one with /model") {
+			t.Fatalf("stderr = %q, want /model hint", stderr.String())
+		}
+		if err := frontend.prompt(ctx, "hello"); err == nil || !strings.Contains(err.Error(), "no model selected; use /model to select one") {
+			t.Fatalf("prompt with cleared model err = %v, want no model selected", err)
+		}
+		if len(requests) != 0 {
+			t.Fatalf("unexpected requests sent with empty model: %d", len(requests))
+		}
+
+		// Interactive TUI mode also tolerates a saved session in project B whose model
+		// cannot be resolved in project B's registry, emitting a warning to stderr.
+		ghostPath := filepath.Join(b, "ghost"+ext)
+		ghostEntry := savedModelTestEntry()
+		ghostEntry.Model = "ghost/unreachable"
+		writeSavedModelTestTranscript(t, ghostPath, b, []transcript.Entry{ghostEntry})
+		// Switch back to a project A session first so the switch to B runs cross-project setup.
+		sourcePath := filepath.Join(a, "source"+ext)
+		sourceEntry := savedModelTestEntry()
+		sourceEntry.Model = "source/launch"
+		writeSavedModelTestTranscript(t, sourcePath, a, []transcript.Entry{sourceEntry})
+		if err := frontend.commands.OpenSession(ctx, sourcePath); err != nil {
+			t.Fatalf("switch back to project A: %v", err)
+		}
+		stderr.Reset()
+		if err := frontend.commands.OpenSession(ctx, ghostPath); err != nil {
+			t.Fatalf("interactive switch to unreachable saved model: %v", err)
+		}
+		if got := frontend.commands.session.Model(); got != "ghost/unreachable" {
+			t.Fatalf("ghost saved model = %q, want ghost/unreachable", got)
+		}
+		if !strings.Contains(stderr.String(), "saved session model:") || !strings.Contains(stderr.String(), "select one with /model") {
+			t.Fatalf("stderr = %q, want saved session model warning", stderr.String())
+		}
+
+		// Switch back to A then to recordedPath in B.
+		if err := frontend.commands.OpenSession(ctx, sourcePath); err != nil {
+			t.Fatalf("switch back to project A: %v", err)
 		}
 		recordedPath := filepath.Join(b, "recorded"+ext)
 		entry.Model = "destination/saved"

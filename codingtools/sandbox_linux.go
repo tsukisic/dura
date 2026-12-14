@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -50,16 +51,23 @@ func (r *BwrapRunner) Policy() NormalizedSandboxPolicy { return r.policy }
 func (r *BwrapRunner) Close() error { return nil }
 
 func (r *BwrapRunner) Run(ctx context.Context, cwd, command string, timeout time.Duration, update func(string)) (CommandResult, error) {
+	workDir := r.policy.Root
+	if strings.TrimSpace(cwd) != "" {
+		rel, err := ConfineRelativePath(r.policy.Root, cwd)
+		if err != nil {
+			return CommandResult{}, err
+		}
+		if rel != "." {
+			workDir = filepath.Join(r.policy.Root, rel)
+		}
+	}
 	if r.bwrapPath == "" {
 		if !r.policy.AllowFallback {
 			return CommandResult{}, ErrSandboxUnavailable
 		}
 		cmd := exec.Command("/bin/bash", "-c", command)
-		if strings.TrimSpace(cwd) != "" {
-			cmd.Dir = cwd
-		} else {
-			cmd.Dir = r.policy.Root
-		}
+		cmd.Dir = workDir
+		cmd.Env = nonInteractiveCommandEnv(ctx, workDir, cmd.Env)
 		return runExecCmd(ctx, cmd, timeout, update)
 	}
 	args, err := BuildBwrapArgs(r.policy, cwd, command)
@@ -67,5 +75,6 @@ func (r *BwrapRunner) Run(ctx context.Context, cwd, command string, timeout time
 		return CommandResult{}, err
 	}
 	cmd := exec.Command(r.bwrapPath, args...)
+	cmd.Env = nonInteractiveCommandEnv(ctx, workDir, cmd.Env)
 	return runExecCmd(ctx, cmd, timeout, update)
 }

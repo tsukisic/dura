@@ -114,7 +114,7 @@ func rejectJSONLSessionInput(selector string) error {
 	return nil
 }
 
-func (o options) findSession(home, cwd, selector string) (sessionMatch, error) {
+func (o options) findSession(ctx context.Context, home, cwd, selector string) (sessionMatch, error) {
 	if err := rejectJSONLSessionInput(selector); err != nil {
 		return sessionMatch{}, err
 	}
@@ -144,7 +144,7 @@ func (o options) findSession(home, cwd, selector string) (sessionMatch, error) {
 	if err != nil {
 		return sessionMatch{}, err
 	}
-	local, remote, err := o.sessionMatches(dir, cwd, selector, false)
+	local, remote, err := o.sessionMatches(ctx, dir, cwd, selector, false)
 	if err != nil {
 		return sessionMatch{}, err
 	}
@@ -161,7 +161,7 @@ func (o options) findSession(home, cwd, selector string) (sessionMatch, error) {
 		if !project.IsDir() || projectDir == dir {
 			continue
 		}
-		localMatches, matches, err := o.sessionMatches(projectDir, cwd, selector, true)
+		localMatches, matches, err := o.sessionMatches(ctx, projectDir, cwd, selector, true)
 		if err != nil {
 			return sessionMatch{}, err
 		}
@@ -183,16 +183,19 @@ type indexedSession struct {
 	id string
 }
 
-func (o options) sessionMatches(dir, cwd, selector string, crossProject bool) (local, remote []indexedSession, err error) {
+func (o options) sessionMatches(ctx context.Context, dir, cwd, selector string, crossProject bool) (local, remote []indexedSession, err error) {
 	files, err := listSessions(dir)
 	if err != nil {
 		return nil, nil, err
 	}
 	for _, file := range files {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 		suffix := filepath.Ext(file.path)
 		id := strings.TrimSuffix(filepath.Base(file.path), suffix)
 		match := sessionMatch{path: file.path, crossProject: crossProject}
-		if metadata, _, err := workspace.ReadTranscriptMetadata(context.Background(), file.path); err == nil {
+		if metadata, _, err := workspace.ReadTranscriptMetadata(ctx, file.path); err == nil {
 			id = metadata.ID
 			if metadata.CWD != "" {
 				match.cwd = metadata.CWD

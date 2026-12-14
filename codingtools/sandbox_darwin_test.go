@@ -277,3 +277,64 @@ except OSError as e:
 		t.Fatalf("expected AF_UNIX connect inside writable workspace to fail with EPERM (exit 42), got code=%d out=%q", res.ExitCode, res.Output)
 	}
 }
+
+func TestMacOSSeatbeltNonInteractiveEnvPropagation(t *testing.T) {
+	ctx := t.Context()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	root := t.TempDir()
+	canonRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unsetEnvForTest(t, "GIT_TERMINAL_PROMPT")
+	unsetEnvForTest(t, "GIT_SSH_COMMAND")
+	unsetEnvForTest(t, "GIT_SSH")
+	unsetEnvForTest(t, "GCM_INTERACTIVE")
+	t.Setenv("DURA_SEATBELT_KEEP", "seatbelt-preserved")
+
+	norm, err := NormalizeSandboxPolicy(SandboxPolicy{
+		Root:          canonRoot,
+		WritableRoots: []string{canonRoot},
+		AllowFallback: false,
+	})
+	if err != nil {
+		t.Fatalf("NormalizeSandboxPolicy: %v", err)
+	}
+	runner, err := NewOSSandboxRunner(norm)
+	if err != nil {
+		t.Fatalf("NewOSSandboxRunner: %v", err)
+	}
+	defer func() {
+		if closeErr := runner.Close(); closeErr != nil {
+			t.Errorf("close runner: %v", closeErr)
+		}
+	}()
+
+	res, err := runner.Run(ctx, canonRoot, `printf '%s|%s|%s|%s|%s\n' "$DURA_SEATBELT_KEEP" "$GIT_TERMINAL_PROMPT" "$GCM_INTERACTIVE" "$GIT_SSH_COMMAND" "${PATH:+has_path}"`, 10*time.Second, nil)
+	if err != nil {
+		t.Fatalf("runner.Run: %v", err)
+	}
+	want := "seatbelt-preserved|0|never|" + defaultGitSSHCommand + "|has_path"
+	if res.ExitCode != 0 || strings.TrimSpace(res.Output) != want {
+		t.Fatalf("seatbelt env = code=%d out=%q, want %q", res.ExitCode, res.Output, want)
+	}
+
+	t.Setenv("GIT_TERMINAL_PROMPT", "1")
+	res, err = runner.Run(ctx, canonRoot, `printf '%s\n' "$GIT_TERMINAL_PROMPT"`, 10*time.Second, nil)
+	if err != nil {
+		t.Fatalf("runner.Run with override: %v", err)
+	}
+	if res.ExitCode != 0 || strings.TrimSpace(res.Output) != "1" {
+		t.Fatalf("seatbelt env override = code=%d out=%q, want 1", res.ExitCode, res.Output)
+	}
+
+	t.Setenv("GIT_SSH", "/custom/seatbelt-ssh")
+	res, err = runner.Run(ctx, canonRoot, `printf '%s|%s\n' "$GIT_SSH" "${GIT_SSH_COMMAND-UNSET}"`, 10*time.Second, nil)
+	if err != nil {
+		t.Fatalf("runner.Run with GIT_SSH: %v", err)
+	}
+	if res.ExitCode != 0 || strings.TrimSpace(res.Output) != "/custom/seatbelt-ssh|UNSET" {
+		t.Fatalf("seatbelt GIT_SSH override = code=%d out=%q, want /custom/seatbelt-ssh|UNSET", res.ExitCode, res.Output)
+	}
+}

@@ -1200,18 +1200,15 @@ func backendBash(ctx context.Context, b Backend, raw json.RawMessage, update fun
 	if err != nil {
 		return nil, err
 	}
-	var timeout time.Duration
-	if args.Timeout != nil {
-		timeout = time.Duration(*args.Timeout * float64(time.Second))
-	}
+	timeout := args.effectiveTimeout()
 	res, err := b.RunCommand(ctx, *args.Command, timeout, update)
 	if err != nil {
 		return nil, err
 	}
 	if res.Interrupted != nil {
 		status := "Command aborted"
-		if res.TimedOut && args.Timeout != nil {
-			status = fmt.Sprintf("Command timed out after %g seconds", *args.Timeout)
+		if res.TimedOut {
+			status = fmt.Sprintf("Command timed out after %g seconds", timeout.Seconds())
 		}
 		return nil, fmt.Errorf("%s: %w", withStatus(res.Output, status), res.Interrupted)
 	}

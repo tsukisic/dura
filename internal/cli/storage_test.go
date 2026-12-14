@@ -66,7 +66,7 @@ func TestSessionSelectorLookup(t *testing.T) {
 		{"foreign", foreign, true},
 		{filepath.Join(cwd, "new.sqlite"), filepath.Join(cwd, "new.sqlite"), false},
 	} {
-		match, err := (options{}).findSession(home, cwd, tc.selector)
+		match, err := (options{}).findSession(t.Context(), home, cwd, tc.selector)
 		if err != nil || match.path != tc.path || match.crossProject != tc.crossProject {
 			t.Errorf("%s: got %+v, %v", tc.selector, match, err)
 		}
@@ -75,7 +75,7 @@ func TestSessionSelectorLookup(t *testing.T) {
 		{"aud", "ambiguous"},
 		{"absent", "no session found"},
 	} {
-		if _, err := (options{}).findSession(home, cwd, tc.selector); err == nil || !strings.Contains(err.Error(), tc.message) {
+		if _, err := (options{}).findSession(t.Context(), home, cwd, tc.selector); err == nil || !strings.Contains(err.Error(), tc.message) {
 			t.Errorf("%s: got %v, want %q", tc.selector, err, tc.message)
 		}
 	}
@@ -90,7 +90,7 @@ func TestSessionRejectsJSONLPaths(t *testing.T) {
 	missing := filepath.Join(cwd, "a.jsonl")
 
 	for _, candidate := range []string{existing, missing} {
-		if _, err := (options{}).findSession(home, cwd, candidate); err == nil || !strings.Contains(err.Error(), "JSONL") {
+		if _, err := (options{}).findSession(t.Context(), home, cwd, candidate); err == nil || !strings.Contains(err.Error(), "JSONL") {
 			t.Fatalf("findSession(%q): err=%v, want JSONL rejection", candidate, err)
 		}
 	}

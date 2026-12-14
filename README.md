@@ -1,19 +1,19 @@
 # Dura
 
-Dura 是一个用 Go 编写的可恢复 Agent 运行时与本机常驻守护进程，以单一可执行文件提供终端交互（`dura`）、常驻单写者守护进程（`durad`）和标准 ACP v1 服务端（`dura-acp`）三种入口。
+Dura 是一个用 Go 编写的可恢复 Agent 运行时与本机常驻守护进程，以单一可执行文件提供终端交互（`dura`）、常驻单写者守护进程（`durad`）和标准 ACP v1/v2 服务端（`dura-acp`）三种入口。
 
 核心能力覆盖五层：
 1. **Durable 会话与崩溃恢复**：统一使用 SQLite WAL 持久化任务树、工具意图与回执；受控文件写入/编辑前保存原内容，崩溃后先做 SHA-256 校验再还原重放，异常时冻结日志保留现场。
-2. **树形子代理编排**：主库记录任务树、子代理独立保存会话并按稳定轮次键去重，支持 `explorer`（只读）与 `worker`（继承执行策略与写租约）角色，经三交接窗口 `SIGKILL` 强杀验证复用、续跑与单次写回。
-3. **常驻守护与多端 ACP**：`durad` 统一持有会话与记忆单写者锁（`durad.lock` / `memory-writer.lock`），通过 `OwnerHandle` 单消费接管、崩溃监督器、确定性幂等 Event Queue / Timer，以及 `acp.sock` 为 T3 Code、CLI 等多客户端并发提供标准 ACP v1 会话、模型与模式切换。
-4. **分层沙箱与统一权限治理**：跨 CLI / `dura-acp` / `durad` 共用 `internal/policy`，将 `sandboxMode`（`workspace-write` / `read-only` / `danger-full-access`）与 `networkAccess` 正交拆分，支持 macOS Seatbelt、Linux `bwrap` 隔离（Seatbelt 联网模式仅放行 IP 流量并阻断本机 Unix Socket 提权），内置高危 Bash 拦截、多 MCP 客户端与顺序执行 Hook。
-5. **跨会话长期记忆**：内建 SQLite FTS5 + 修订链解析引擎与轻量分类器（Jev）筛选，经 `dura mcp`（4 工具）和 `dura hook` 向 Codex、Antigravity、T3 Code 与 Dura 自身提供按需注入与历史追踪。
+2. **树形子代理编排**：在单一 SQLite WAL 库中以多 Conversation 共享事务结算并按稳定轮次键去重，支持 `explorer`（只读）与 `worker`（继承执行策略与写租约）角色，经三交接窗口 `SIGKILL` 强杀验证复用、续跑与单次写回。
+3. **常驻守护与多端 ACP**：`durad` 统一持有会话与记忆单写者锁（`durad.lock` / `memory-writer.lock`），通过 `OwnerHandle` 单消费接管、崩溃监督器、确定性幂等 Event Queue / Timer，以及 `acp.sock` 为 T3 Code、CLI 等多客户端并发提供标准 ACP v1/v2 会话、模型、审批与模式切换。
+4. **分层沙箱与统一权限治理**：跨 CLI / `dura-acp` / `durad` 共用 `internal/policy`，将 `sandboxMode`（`workspace-write` / `read-only` / `danger-full-access`）、`networkAccess` 与子代理权限三维正交拆分，支持 macOS Seatbelt、Linux `bwrap` 隔离（Seatbelt 联网模式仅放行 IP 流量并阻断本机 Unix Socket 提权），内置高危 Bash 拦截、Deferred MCP Proxy 与顺序执行 Hook。
+5. **跨会话长期记忆**：基于两阶段 Markdown 整理（单会话归档 → 薄核总览与主题卡分节画板原子演进）与轻量分类器（Jev）增量主题卡路由，经 `dura mcp`（3 工具：`memory_add` / `memory_context` / `memory_recall`）和 `dura hook` 向 Codex、Antigravity、Pi 与 Dura 自身提供按需注入与 Markdown 召回。
 
 ---
 
 ## 安装与多入口软链
 
-在 macOS / Linux 上使用 Go 1.27.4 或更新版本构建。启用 `grep` / `find` 工具时需 `PATH` 中有 `rg` 与 `fd`（或 `fdfind`）。
+在 macOS / Linux 上使用 Go 1.27.5 或更新版本构建。启用 `grep` / `find` 工具时需 `PATH` 中有 `rg` 与 `fd`（或 `fdfind`）。
 
 ```sh
 bin="$HOME/.local/bin"
@@ -27,7 +27,7 @@ mkdir -p "$bin" &&
 | --- | --- | --- |
 | `dura` | 默认入口 | 终端 TUI（Bubble Tea）、无头文本/JSON 模式、子代理/记忆/Hook/MCP 子命令 |
 | `durad` | `dura daemon` / `dura durad` | 本机常驻守护进程（`run` / `status` / `logs` / `approve`） |
-| `dura-acp` | `dura acp` | 标准 ACP v1（NDJSON-RPC 2.0 over stdio），统一代理至运行中的 `durad` `acp.sock`（未启动 `durad` 时显式报错） |
+| `dura-acp` | `dura acp` | 标准 ACP v1/v2（NDJSON-RPC 2.0 over stdio），统一代理至运行中的 `durad` `acp.sock`（未启动 `durad` 时显式报错） |
 
 ---
 
@@ -94,7 +94,7 @@ durad approve <session.db> --action ack-interrupted|unfreeze|retry
 - `/loop <@every <dur>|@daily [HH:MM]> <prompt>` | `/loop list` | `/loop delete <id>`：增删查 `durad` 周期调度任务（自动继承当前会话 `cwd`、模式与模型）。
 - `/daemon [status|jobs|approve <session_id> [retry|resume]]`：查看守护进程运行态与待审批任务，或直接解冻/重试 `needs_attention` 会话。
 - `/btw <question>`：基于近期对话只读快照发起单轮无工具旁路问答，不落盘、不修改会话历史。
-- `/context`：零模型调用输出会话元数据、四维策略、投影树条目、工具目录（内建 / Eager MCP / Deferred MCP）与上下文估算。
+- `/context`：零模型调用输出会话元数据、三维策略、投影树条目、工具目录（内建 / Eager MCP / Deferred MCP）与上下文估算。
 - `/recall <query>`：以最小只读权限（仅 `memory_recall` / `memory_context`，最多 5 步、45s 超时、4,000 字节 UTF-8 上限）召回长期记忆并以 `<dura-memory>` 注入当前上下文。
 - `/rewind [n|list|<entry_id>]`：纯 SQLite 投影树非破坏性分支回退/跳转，保留历史分支且不回滚工作区文件。
 - `/compact [instructions]`：以前后台统一压缩流水线把较早历史折叠为摘要并保留最近 4 条消息；执行期间以 `compaction_update` 推送 `in_progress` → `completed`（含 `summary`）/ `failed` / `cancelled`。
@@ -185,11 +185,12 @@ go test -race -count=1 ./...
 | `codingtools` | 内建编码工具、macOS Seatbelt / Linux `bwrap` 沙箱与高危 Bash 拦截（`bash_guard.go`） |
 | `orchestrate` | 树形子代理编排、`explorer` / `worker` 角色定义、写租约与多窗口 `SIGKILL` 恢复 |
 | `daemon` | `durad` 单写者守护进程、多连接 ACP 会话注册表、崩溃监督器、幂等 Event Queue / Scheduler 与安全检查 |
-| `acp` | 标准 ACP v1（NDJSON-RPC 2.0）服务端、流式事件映射与会话生命周期管理 |
-| `memory` | 跨会话长期记忆引擎（SQLite FTS5、修订链、Jev 路由、按需注入、4 工具 MCP 服务、Hook 适配器与 Control DB 迁移） |
-| `mcpclient` | 多源外部 MCP 客户端管理（Streamable HTTP / stdio）与工具路由 |
+| `acp` | 标准 ACP v1/v2（NDJSON-RPC 2.0）协议协商服务端、双向交互审批、流式事件映射与会话生命周期管理 |
+| `memory` | 跨会话长期记忆引擎（两阶段 Markdown 整理、薄核与主题卡分节画板、Jev 全量打分增量路由、Markdown 检索重排、3 工具 MCP 服务与 Hook 适配器） |
+| `mcpclient` | 多源外部 MCP 客户端管理（Streamable HTTP / stdio）、Deferred MCP Proxy 与工具路由 |
 | `hooks` | 工具调用前后生命周期 Hook、策略阻断与乱序完成后的有序回调 |
 | `provider` | OpenAI Responses / Chat Completions 协议适配与 `models.json` 目录发现 |
+| `internal/inspect` | 只读 SQLite WAL 会话快照导出（HTML/JSON）与 CapGate `X-Request-Id` 调用链关联 |
 | `resources` / `workspace` / `tui` / `trace` / `transcript` | 项目指令与技能发现、会话工作区封装、Bubble Tea 前端、调用追踪与导出 |
 
 交互与会话行为早期参考 [Pi 源码](https://github.com/earendil-works/pi/tree/d4d188646c6bbd5d103238cbd05f1e5c01feb9e4)。

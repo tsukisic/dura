@@ -58,13 +58,29 @@ func (h *toolHost) openProjectSession(ctx context.Context, path, cwd string) err
 		if err != nil {
 			return err
 		}
+		registry := routes.registry.Load()
 		if model == "" {
-			model, err = savedModelOrError(ctx, path, true, options, routes.registry.Load())
+			model, err = savedModelOrError(ctx, path, true, options, registry)
 			if err != nil {
-				return err
+				if !h.commands.interactive || !errors.Is(err, errNoEndpointModel) {
+					return err
+				}
+				if h.stderr != nil {
+					_, _ = fmt.Fprintf(h.stderr, "%v; select one with /model\n", err)
+				}
 			}
 		}
-		return h.installExecution(ctx, base, routes, trust, model, apply)
+		if err := h.installExecution(ctx, base, routes, trust, model, apply); err != nil {
+			return err
+		}
+		if h.commands.interactive && !h.commands.session.HasPending() && h.commands.session.Model() != "" {
+			if _, err := registry.Resolve(h.commands.session.Model()); err != nil {
+				if h.stderr != nil {
+					_, _ = fmt.Fprintf(h.stderr, "saved session model: %v; select one with /model\n", err)
+				}
+			}
+		}
+		return nil
 	})
 }
 

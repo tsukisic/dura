@@ -131,7 +131,7 @@ func TestGoldenToolFingerprintsRunAndExec(t *testing.T) {
 	}
 	assertGoldenTools(t, "run_default_4", defaultTools, "", []goldenToolRecord{
 		{Name: "read", Type: "codingtools.tool", Version: "1//golden-cwd", Replay: durable.ReplaySafe, Fingerprint: "a6bdd87fb5213e4004a2d4b6f7b794be2d37acf1aed424c33b893e55393db25d"},
-		{Name: "bash", Type: "codingtools.tool", Version: "1//golden-cwd", Replay: durable.ReplayUnsafe, Fingerprint: "1ce97bc61bfb56c16cd17ae96606d76d999b469190f363b0d543ac4095c94700"},
+		{Name: "bash", Type: "codingtools.tool", Version: "1//golden-cwd", Replay: durable.ReplayUnsafe, Fingerprint: "3f01fd7efbf14a3bfb5a29901b9718279494b447db943a6e99eac08582f301b4"},
 		{Name: "edit", Type: "codingtools.tool", Version: "1//golden-cwd", Replay: durable.ReplayUnsafe, Fingerprint: "69b41dfd52ec6a8fb696bc6f8a0d5033689d35846ce9a3dc74c6696a1ae23774"},
 		{Name: "write", Type: "codingtools.tool", Version: "1//golden-cwd", Replay: durable.ReplayUnsafe, Fingerprint: "26b9dc0df1798cf727f10dbec4ee904e9360a258324b6ecc0cde132e16a173ac"},
 	})
@@ -200,7 +200,7 @@ func TestGoldenToolFingerprintsRunAndExec(t *testing.T) {
 	}
 	assertGoldenTools(t, "exec_host", hostTools, canonCWD, []goldenToolRecord{
 		{Name: "read", Type: "codingtools.tool", Version: "1//golden-cwd", Replay: durable.ReplaySafe, Fingerprint: "a6bdd87fb5213e4004a2d4b6f7b794be2d37acf1aed424c33b893e55393db25d"},
-		{Name: "bash", Type: "*orchestrate.leasedParentTool", Version: "1//golden-cwd/writelease", Replay: durable.ReplayUnsafe, Fingerprint: "ce1eb9573934d2958e3929697ccb0a4ff207305eeb16811d5ccd7281d02d77fd"},
+		{Name: "bash", Type: "*orchestrate.leasedParentTool", Version: "1//golden-cwd/writelease", Replay: durable.ReplayUnsafe, Fingerprint: "a9b531b206712d0f54616d6240e253036126423872ccf1ff836766b783e66e48"},
 		{Name: "edit", Type: "*orchestrate.leasedParentTool", Version: "1//golden-cwd/filejournal/writelease", Replay: durable.ReplayContained, Fingerprint: "5eb8d0b16c0b572f254138ba902c768c0920e057ab897d26e30413c5fd0dda4d"},
 		{Name: "write", Type: "*orchestrate.leasedParentTool", Version: "1//golden-cwd/filejournal/writelease", Replay: durable.ReplayContained, Fingerprint: "a481cd4ceb118c879a078a26e216d07c9037ff0832bf2ade44bf2e153b442ac6"},
 		{Name: "grep", Type: "codingtools.tool", Version: "1//golden-cwd", Replay: durable.ReplaySafe, Fingerprint: "020d4cdbf618c3f41dc06ab95dffa5365a9b71621bcac64647e5bf740583932b"},

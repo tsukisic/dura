@@ -85,11 +85,11 @@ func (w *Workspace) replaceSession(ctx context.Context, path string, change sess
 			return nil, errors.New("session transition already applied")
 		}
 		cfg := w.cfg
-		if model != "" {
-			cfg.Model = model
-		}
 		if provider != nil {
+			cfg.Model = model
 			cfg.CWD, cfg.Provider, cfg.System, cfg.Tools = change.cwd, provider, system, slices.Clone(tools)
+		} else if model != "" {
+			cfg.Model = model
 		}
 		var rollback func() error
 		var err error

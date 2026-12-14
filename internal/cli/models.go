@@ -106,6 +106,8 @@ func modelSetup(ctx context.Context, o options, cwd, home string, stderr io.Writ
 	return routes, selector, err
 }
 
+var errNoEndpointModel = errors.New("no discovered or configured models")
+
 func savedModelOrError(ctx context.Context, path string, recoverPending bool, o options, registry *provider.Registry) (string, error) {
 	model, err := workspace.ReadSavedModel(ctx, path, recoverPending)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -118,7 +120,7 @@ func savedModelOrError(ctx context.Context, path string, recoverPending bool, o 
 	if endpointName == "" {
 		endpointName = registry.DefaultEndpoint()
 	}
-	return "", fmt.Errorf("no discovered or configured models for endpoint %q; specify --model", endpointName)
+	return "", fmt.Errorf("%w for endpoint %q; specify --model", errNoEndpointModel, endpointName)
 }
 
 func (o options) initialModel(reg *provider.Registry, keyOverride bool) string {
@@ -236,6 +238,9 @@ func (r modelRoute) account(reply agent.Reply) agent.Reply {
 }
 
 func (e modelExecution) route(selector string) (modelRoute, error) {
+	if strings.TrimSpace(selector) == "" {
+		return modelRoute{}, errors.New("no model selected; use /model to select one")
+	}
 	model, err := e.registry.Resolve(selector)
 	if err != nil {
 		return modelRoute{}, err
