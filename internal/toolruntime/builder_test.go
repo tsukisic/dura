@@ -523,3 +523,114 @@ func TestBuildDeferredMCPProxyAcrossModeSwitches(t *testing.T) {
 		t.Fatalf("read-only with 0 RO deferred tools must omit both meta-tools: %v", roNoneNames)
 	}
 }
+
+func TestReadOnlyBuildEnforcesWideReadAndDenyBlacklist(t *testing.T) {
+	ctx := t.Context()
+	home := t.TempDir()
+	canonHome, err := filepath.EvalSymlinks(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	duraHome := filepath.Join(canonHome, ".dura")
+	dataDir := filepath.Join(canonHome, "dura-data")
+	t.Setenv("HOME", canonHome)
+	t.Setenv("DURA_HOME", duraHome)
+	t.Setenv("DURA_DATA_DIR", dataDir)
+	// Empty PATH proves read-only grep/find dispatch to pure-Go sandbox search (never host rg/fd).
+	t.Setenv("PATH", "")
+
+	cwd := t.TempDir()
+	outside := t.TempDir()
+	canonOutside, err := filepath.EvalSymlinks(outside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extFile := filepath.Join(canonOutside, "ref.txt")
+	homeFile := filepath.Join(canonHome, "note.txt")
+	modelsFile := filepath.Join(duraHome, "models.json")
+	protectedDir := filepath.Join(canonOutside, "protected")
+	protectedFile := filepath.Join(protectedDir, "state.sqlite")
+	for p, content := range map[string]string{
+		extFile:       "EXT_READABLE_TOKEN\n",
+		homeFile:      "HOME_READABLE_TOKEN\n",
+		modelsFile:    "MODELS_SECRET_TOKEN\n",
+		protectedFile: "PROTECTED_SECRET_TOKEN\n",
+	} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	symToModels := filepath.Join(cwd, "sym_models.json")
+	if err := os.Symlink(modelsFile, symToModels); err != nil {
+		t.Fatal(err)
+	}
+
+	cand, err := Build(ctx, BuildRequest{
+		CWD: cwd,
+		Policy: policy.EffectivePolicy{
+			Version:     policy.PolicySnapshotVersion,
+			SandboxMode: policy.SandboxReadOnly,
+		},
+		ProtectedPaths: []string{protectedDir},
+	})
+	if err != nil {
+		t.Fatalf("Build read-only: %v", err)
+	}
+	defer cand.Cleanup()
+
+	if cand.SandboxBackend == nil || cand.SandboxBackend.SandboxPolicy() == nil {
+		t.Fatal("read-only candidate must attach a ReadOnlySandboxPolicy backend")
+	}
+	if !cand.SandboxBackend.SandboxPolicy().AllowExternalRead {
+		t.Fatal("read-only candidate policy must enable AllowExternalRead")
+	}
+
+	var probed []string
+	cand.SandboxBackend.SetOpenProbe(func(p string) {
+		probed = append(probed, filepath.Clean(p))
+	})
+
+	byName := make(map[string]agent.Tool, len(cand.Tools))
+	for _, tl := range cand.Tools {
+		byName[tl.Spec().Name] = tl
+	}
+
+	// Wide read works for absolute path and ~/ across read/ls/find/grep.
+	for _, tc := range []struct {
+		path string
+		want string
+	}{
+		{extFile, "EXT_READABLE_TOKEN"},
+		{"~/note.txt", "HOME_READABLE_TOKEN"},
+	} {
+		raw, _ := json.Marshal(map[string]string{"path": tc.path})
+		out, err := byName["read"].Execute(ctx, raw, nil)
+		if err != nil || len(out) == 0 || !strings.Contains(out[0].Text, tc.want) {
+			t.Fatalf("read-only read(%q) = (%+v, %v), want %q", tc.path, out, err, tc.want)
+		}
+	}
+	grepArgs, _ := json.Marshal(map[string]string{"pattern": "TOKEN", "path": canonOutside})
+	grepOut, err := byName["grep"].Execute(ctx, grepArgs, nil)
+	if err != nil || len(grepOut) == 0 || !strings.Contains(grepOut[0].Text, "EXT_READABLE_TOKEN") {
+		t.Fatalf("read-only grep outside: out=%+v err=%v", grepOut, err)
+	}
+	if strings.Contains(grepOut[0].Text, "PROTECTED_SECRET_TOKEN") {
+		t.Fatalf("read-only grep leaked protected file:\n%s", grepOut[0].Text)
+	}
+
+	// Blacklisted and symlink-to-blacklisted targets are rejected with ErrSandboxPolicyDenied.
+	for _, denied := range []string{modelsFile, "~/.dura/models.json", protectedFile, symToModels} {
+		raw, _ := json.Marshal(map[string]string{"path": denied})
+		if _, err := byName["read"].Execute(ctx, raw, nil); !errors.Is(err, codingtools.ErrSandboxPolicyDenied) {
+			t.Errorf("read-only read(%q) = %v, want ErrSandboxPolicyDenied", denied, err)
+		}
+	}
+	for _, p := range probed {
+		if strings.HasPrefix(p, protectedDir) || p == modelsFile {
+			t.Fatalf("openProbe observed forbidden path %q", p)
+		}
+	}
+}

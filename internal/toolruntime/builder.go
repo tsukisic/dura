@@ -216,11 +216,19 @@ func Build(ctx context.Context, req BuildRequest) (_ *Candidate, err error) {
 			return nil, err
 		}
 		cand.AllowedBuiltins = names
+		roPolicy := codingtools.ReadOnlySandboxPolicy(cwd, eff.ReadableRoots)
+		roPolicy.ProtectedPaths = append(roPolicy.ProtectedPaths, req.ProtectedPaths...)
+		rb, err := codingtools.NewRestrictedHostBackendWithSandbox(cwd, true, nil, roPolicy)
+		if err != nil {
+			return nil, err
+		}
+		cand.SandboxBackend = rb
+		rawPolicy, err := json.Marshal(rb.SandboxPolicy())
+		if err != nil {
+			return nil, err
+		}
+		cand.SandboxPolicyJSON = string(rawPolicy)
 		if len(names) > 0 {
-			rb, err := codingtools.NewRestrictedHostBackendWithReadableRoots(cwd, true, eff.ReadableRoots)
-			if err != nil {
-				return nil, err
-			}
 			base, err := codingtools.NewWithBackend(rb, names)
 			if err != nil {
 				return nil, err

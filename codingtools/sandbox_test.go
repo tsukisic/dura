@@ -685,3 +685,317 @@ func TestDefaultDenyReadPathsAndOptionalDenyReadBwrap(t *testing.T) {
 		t.Fatalf("missing explicit DenyRead must still fail closed with ErrSandboxPolicyUnenforceable, got %v", err)
 	}
 }
+
+func TestWideReadBoundariesOpenConfinedAuthAndErrorMessages(t *testing.T) {
+	ctx := t.Context()
+	home := t.TempDir()
+	canonHome, err := filepath.EvalSymlinks(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	duraHome := filepath.Join(canonHome, ".dura")
+	dataDir := filepath.Join(canonHome, "dura-data")
+	t.Setenv("HOME", canonHome)
+	t.Setenv("DURA_HOME", duraHome)
+	t.Setenv("DURA_DATA_DIR", dataDir)
+
+	work := t.TempDir()
+	canonWork, err := filepath.EvalSymlinks(work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	canonOutside, err := filepath.EvalSymlinks(outside)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mustWrite := func(p, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Non-sensitive external files (absolute and ~/).
+	homeNote := filepath.Join(canonHome, "notes", "readme.txt")
+	outsideDoc := filepath.Join(canonOutside, "docs", "guide.txt")
+	settingsFile := filepath.Join(duraHome, "settings.json")
+	mustWrite(homeNote, "HOME_NOTE_NEEDLE\n")
+	mustWrite(outsideDoc, "OUTSIDE_GUIDE_NEEDLE\n")
+	mustWrite(settingsFile, `{"readable":"SETTINGS_NEEDLE"}`)
+
+	// Sensitive blacklisted files + protected file.
+	sshKey := filepath.Join(canonHome, ".ssh", "id_rsa")
+	modelsFile := filepath.Join(duraHome, "models.json")
+	daemonDB := filepath.Join(dataDir, "daemon.db")
+	protectedFile := filepath.Join(canonOutside, "protected", "secret.sqlite")
+	mustWrite(sshKey, "SSH_SECRET_NEEDLE\n")
+	mustWrite(modelsFile, "MODELS_SECRET_NEEDLE\n")
+	mustWrite(daemonDB, "DAEMON_SECRET_NEEDLE\n")
+	mustWrite(protectedFile, "PROTECTED_SECRET_NEEDLE\n")
+
+	// Symlinks pointing to blacklisted targets (both inside workspace and outside).
+	linkToModels := filepath.Join(canonWork, "link_models.json")
+	if err := os.Symlink(modelsFile, linkToModels); err != nil {
+		t.Fatal(err)
+	}
+	linkToSSH := filepath.Join(canonOutside, "docs", "link_ssh")
+	if err := os.Symlink(sshKey, linkToSSH); err != nil {
+		t.Fatal(err)
+	}
+	linkToProtected := filepath.Join(canonWork, "link_protected")
+	if err := os.Symlink(protectedFile, linkToProtected); err != nil {
+		t.Fatal(err)
+	}
+	// Symlink pointing to non-sensitive outside file (for testing write symlink escape message).
+	linkToOutside := filepath.Join(canonWork, "link_outside.txt")
+	if err := os.Symlink(outsideDoc, linkToOutside); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify AllowExternalRead participates in PolicyHash and DefaultSandboxPolicy stays false.
+	def := DefaultSandboxPolicy(canonWork)
+	if def.AllowExternalRead {
+		t.Fatal("DefaultSandboxPolicy must keep AllowExternalRead=false")
+	}
+	defNorm, err := NormalizeSandboxPolicy(def)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defWide := def
+	defWide.AllowExternalRead = true
+	defWideNorm, err := NormalizeSandboxPolicy(defWide)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if defNorm.PolicyHash() == defWideNorm.PolicyHash() {
+		t.Fatal("PolicyHash must change when AllowExternalRead toggles")
+	}
+	if _, err := defNorm.ResolveAuthorizedTarget(outsideDoc, false); err == nil {
+		t.Fatal("DefaultSandboxPolicy (AllowExternalRead=false) must reject external read")
+	}
+
+	cases := []struct {
+		name     string
+		readOnly bool
+		policy   SandboxPolicy
+	}{
+		{
+			name:     "workspace-write",
+			readOnly: false,
+			policy: func() SandboxPolicy {
+				p := WorkspaceWriteSandboxPolicy(canonWork, false, nil)
+				p.ProtectedPaths = append(p.ProtectedPaths, filepath.Dir(protectedFile))
+				return p
+			}(),
+		},
+		{
+			name:     "read-only",
+			readOnly: true,
+			policy: func() SandboxPolicy {
+				p := ReadOnlySandboxPolicy(canonWork, nil)
+				p.ProtectedPaths = append(p.ProtectedPaths, filepath.Dir(protectedFile))
+				return p
+			}(),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var runner CommandRunner
+			if !tc.readOnly {
+				runner = noopSandboxRunner{kind: "test"}
+			}
+			sb, err := NewRestrictedHostBackendWithSandbox(canonWork, tc.readOnly, runner, tc.policy)
+			if err != nil {
+				t.Fatalf("NewRestrictedHostBackendWithSandbox: %v", err)
+			}
+			defer func() {
+				if closeErr := sb.Close(); closeErr != nil {
+					t.Errorf("close backend: %v", closeErr)
+				}
+			}()
+
+			var (
+				probeMu sync.Mutex
+				probed  []string
+			)
+			sb.SetOpenProbe(func(p string) {
+				probeMu.Lock()
+				probed = append(probed, filepath.Clean(p))
+				probeMu.Unlock()
+			})
+
+			mode := ModeExecute
+			if tc.readOnly {
+				mode = ModeReadOnly
+			}
+			names, err := ToolNames(mode)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tools, err := NewWithBackend(sb, names)
+			if err != nil {
+				t.Fatal(err)
+			}
+			byName := make(map[string]agent.Tool, len(tools))
+			for _, tl := range tools {
+				byName[tl.Spec().Name] = tl
+			}
+
+			// 1. Read non-sensitive external files via absolute path and ~/.
+			for _, check := range []struct {
+				path string
+				want string
+			}{
+				{outsideDoc, "OUTSIDE_GUIDE_NEEDLE"},
+				{"~/notes/readme.txt", "HOME_NOTE_NEEDLE"},
+				{"~/.dura/settings.json", "SETTINGS_NEEDLE"},
+			} {
+				raw, _ := json.Marshal(map[string]string{"path": check.path})
+				out, err := byName["read"].Execute(ctx, raw, nil)
+				if err != nil || len(out) == 0 || !strings.Contains(out[0].Text, check.want) {
+					t.Fatalf("read(%q) = (%+v, %v), want %q", check.path, out, err, check.want)
+				}
+			}
+
+			// 2. ls / find / grep on external directories (absolute and ~/) succeed and filter blacklisted entries.
+			for _, check := range []struct {
+				path string
+				want string
+			}{
+				{filepath.Join(canonOutside, "docs"), "guide.txt"},
+				{"~/notes", "readme.txt"},
+				{"~/.dura", "settings.json"},
+			} {
+				lsArgs, _ := json.Marshal(map[string]string{"path": check.path})
+				lsOut, err := byName["ls"].Execute(ctx, lsArgs, nil)
+				if err != nil || len(lsOut) == 0 || !strings.Contains(lsOut[0].Text, check.want) {
+					t.Fatalf("ls(%q) = (%+v, %v), want %q", check.path, lsOut, err, check.want)
+				}
+				if strings.Contains(lsOut[0].Text, "models.json") || strings.Contains(lsOut[0].Text, "link_ssh") {
+					t.Fatalf("ls(%q) leaked blacklisted entry:\n%s", check.path, lsOut[0].Text)
+				}
+			}
+
+			grepHomeArgs, _ := json.Marshal(map[string]string{"pattern": "NEEDLE", "path": "~"})
+			grepHomeOut, err := byName["grep"].Execute(ctx, grepHomeArgs, nil)
+			if err != nil || len(grepHomeOut) == 0 {
+				t.Fatalf("grep(~): out=%+v err=%v", grepHomeOut, err)
+			}
+			if !strings.Contains(grepHomeOut[0].Text, "HOME_NOTE_NEEDLE") || !strings.Contains(grepHomeOut[0].Text, "SETTINGS_NEEDLE") {
+				t.Fatalf("grep(~) missing readable matches:\n%s", grepHomeOut[0].Text)
+			}
+			for _, leaked := range []string{"SSH_SECRET_NEEDLE", "MODELS_SECRET_NEEDLE", "DAEMON_SECRET_NEEDLE"} {
+				if strings.Contains(grepHomeOut[0].Text, leaked) {
+					t.Fatalf("grep(~) leaked blacklisted secret %q:\n%s", leaked, grepHomeOut[0].Text)
+				}
+			}
+
+			findOutsideArgs, _ := json.Marshal(map[string]string{"pattern": "*", "path": canonOutside})
+			findOutsideOut, err := byName["find"].Execute(ctx, findOutsideArgs, nil)
+			if err != nil || len(findOutsideOut) == 0 {
+				t.Fatalf("find(%q): out=%+v err=%v", canonOutside, findOutsideOut, err)
+			}
+			if !strings.Contains(findOutsideOut[0].Text, "docs/guide.txt") {
+				t.Fatalf("find(%q) missing guide.txt:\n%s", canonOutside, findOutsideOut[0].Text)
+			}
+			if strings.Contains(findOutsideOut[0].Text, "protected") || strings.Contains(findOutsideOut[0].Text, "link_ssh") {
+				t.Fatalf("find(%q) leaked protected/blacklisted path:\n%s", canonOutside, findOutsideOut[0].Text)
+			}
+
+			// 3. Direct read / grep / find / ls on blacklisted paths and symlinks to blacklisted paths are all denied.
+			deniedTargets := []string{
+				sshKey,
+				"~/.ssh/id_rsa",
+				modelsFile,
+				"~/.dura/models.json",
+				daemonDB,
+				protectedFile,
+				linkToModels,
+				"link_models.json",
+				linkToSSH,
+				linkToProtected,
+				"link_protected",
+			}
+			for _, target := range deniedTargets {
+				rArgs, _ := json.Marshal(map[string]string{"path": target})
+				if _, err := byName["read"].Execute(ctx, rArgs, nil); !errors.Is(err, ErrSandboxPolicyDenied) {
+					t.Errorf("read(%q) = %v, want ErrSandboxPolicyDenied", target, err)
+				}
+				gArgs, _ := json.Marshal(map[string]string{"pattern": "NEEDLE", "path": target})
+				if _, err := byName["grep"].Execute(ctx, gArgs, nil); !errors.Is(err, ErrSandboxPolicyDenied) {
+					t.Errorf("grep(%q) = %v, want ErrSandboxPolicyDenied", target, err)
+				}
+				fArgs, _ := json.Marshal(map[string]string{"pattern": "*", "path": target})
+				if _, err := byName["find"].Execute(ctx, fArgs, nil); !errors.Is(err, ErrSandboxPolicyDenied) {
+					t.Errorf("find(%q) = %v, want ErrSandboxPolicyDenied", target, err)
+				}
+				if _, err := byName["ls"].Execute(ctx, rArgs, nil); !errors.Is(err, ErrSandboxPolicyDenied) {
+					t.Errorf("ls(%q) = %v, want ErrSandboxPolicyDenied", target, err)
+				}
+			}
+
+			// 4. Verify openProbe == 0 for ALL blacklisted / protected paths and descendants.
+			forbiddenRoots := []string{
+				filepath.Join(canonHome, ".ssh"),
+				modelsFile,
+				dataDir,
+				filepath.Dir(protectedFile),
+			}
+			probeMu.Lock()
+			snapshot := slices.Clone(probed)
+			probeMu.Unlock()
+			if len(snapshot) == 0 {
+				t.Fatal("expected openProbe to record normal directory/file opens")
+			}
+			for _, p := range snapshot {
+				for _, fRoot := range forbiddenRoots {
+					if pathMatchesOrWithin(fRoot, p) {
+						t.Fatalf("openProbe observed forbidden open on %q (matches %q)", p, fRoot)
+					}
+				}
+			}
+
+			// 5. Write/edit confinement & accurate error messages (workspace-write only; read-only blocks all writes).
+			if !tc.readOnly {
+				plainOutside := filepath.Join(canonOutside, "plain-new.txt")
+				for _, op := range []struct {
+					tool string
+					args map[string]any
+				}{
+					{"write", map[string]any{"path": outsideDoc, "content": "nope"}},
+					{"write", map[string]any{"path": plainOutside, "content": "nope"}},
+					{"edit", map[string]any{"path": outsideDoc, "oldText": "OUTSIDE", "newText": "HACK"}},
+				} {
+					raw, _ := json.Marshal(op.args)
+					_, err := byName[op.tool].Execute(ctx, raw, nil)
+					if err == nil {
+						t.Fatalf("%s(%v) must reject out-of-workspace path", op.tool, op.args["path"])
+					}
+					if !strings.Contains(err.Error(), "escapes workspace root") {
+						t.Errorf("%s(%v) err = %q, want 'escapes workspace root'", op.tool, op.args["path"], err)
+					}
+					if strings.Contains(err.Error(), "symlink target outside workspace root") {
+						t.Errorf("%s(%v) must NOT falsely report symlink escape for plain path: %q", op.tool, op.args["path"], err)
+					}
+				}
+
+				// Real symlink escape MUST still mention symlink target outside workspace root.
+				symArgs, _ := json.Marshal(map[string]any{"path": "link_outside.txt", "content": "nope"})
+				_, symErr := byName["write"].Execute(ctx, symArgs, nil)
+				if symErr == nil || !strings.Contains(symErr.Error(), "symlink target outside workspace root") {
+					t.Fatalf("write via real escaping symlink = %v, want symlink target outside workspace root", symErr)
+				}
+			} else {
+				if err := sb.SandboxPolicy().CheckWrite(filepath.Join(canonWork, "x.txt")); !errors.Is(err, ErrSandboxPolicyDenied) {
+					t.Fatalf("ReadOnlySandboxPolicy CheckWrite(workspace) = %v, want ErrSandboxPolicyDenied", err)
+				}
+			}
+		})
+	}
+}

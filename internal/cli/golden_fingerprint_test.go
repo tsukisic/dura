@@ -64,6 +64,7 @@ func computeGoldenToolRecord(t *testing.T, tool agent.Tool, realRoot string) gol
 	if realRoot != "" {
 		normVersion = strings.ReplaceAll(normVersion, realRoot, "/golden-cwd")
 	}
+	normVersion = normalizeGoldenPolicyHash(normVersion)
 	typeName := fmt.Sprintf("%T", tool)
 
 	var fp [sha256.Size]byte
@@ -102,6 +103,26 @@ func computeGoldenToolRecord(t *testing.T, tool agent.Tool, realRoot string) gol
 	}
 }
 
+func normalizeGoldenPolicyHash(version string) string {
+	const marker = "2/sandbox-ro/"
+	idx := strings.Index(version, marker)
+	if idx < 0 {
+		return version
+	}
+	rest := version[idx+len(marker):]
+	slash := strings.IndexByte(rest, '/')
+	if slash != 16 {
+		return version
+	}
+	for i := range slash {
+		c := rest[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return version
+		}
+	}
+	return version[:idx+len(marker)] + "<policy-hash>" + rest[slash:]
+}
+
 func assertGoldenTools(t *testing.T, label string, tools []agent.Tool, realRoot string, want []goldenToolRecord) {
 	t.Helper()
 	if len(tools) != len(want) {
@@ -123,6 +144,9 @@ func TestGoldenToolFingerprintsRunAndExec(t *testing.T) {
 		t.Fatal(err)
 	}
 	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("DURA_HOME", filepath.Join(homeDir, ".dura"))
+	t.Setenv("DURA_DATA_DIR", filepath.Join(homeDir, "data"))
 
 	// 1. Run default codingtools.New(cwd, nil) — 4 default tools
 	defaultTools, err := codingtools.New("/golden-cwd", nil)
@@ -220,10 +244,10 @@ func TestGoldenToolFingerprintsRunAndExec(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertGoldenTools(t, "exec_readonly", roTools, canonCWD, []goldenToolRecord{
-		{Name: "read", Type: "codingtools.backendTool", Version: "2/restricted-ro//golden-cwd", Replay: durable.ReplaySafe, Fingerprint: "6da45e1c74f32389ae09a4b03c41fa3d6adffa456cc5a39085d4d47f926a18f3"},
-		{Name: "grep", Type: "codingtools.backendTool", Version: "2/restricted-ro//golden-cwd", Replay: durable.ReplaySafe, Fingerprint: "d7d86d74b65fbba3642732be1bcfffd48ddb4a6be77f3b7ea4bb2760decdfe24"},
-		{Name: "find", Type: "codingtools.backendTool", Version: "2/restricted-ro//golden-cwd", Replay: durable.ReplaySafe, Fingerprint: "a97187ff7b15b223ec5689a38aa53dc486ba3a1c1266ecfc66b64d6444265246"},
-		{Name: "ls", Type: "codingtools.backendTool", Version: "2/restricted-ro//golden-cwd", Replay: durable.ReplaySafe, Fingerprint: "d829cb4cbb99ced8f855bc83d20ddf452f0ed0ee8d5aa227965a37e19ef18ab4"},
+		{Name: "read", Type: "codingtools.backendTool", Version: "2/sandbox-ro/<policy-hash>//golden-cwd", Replay: durable.ReplaySafe, Fingerprint: "c8c0412d2bbd7d25f379a70b2e1afea7ae898193b42b26befc0c0b19bdb587c0"},
+		{Name: "grep", Type: "codingtools.backendTool", Version: "2/sandbox-ro/<policy-hash>//golden-cwd", Replay: durable.ReplaySafe, Fingerprint: "71fed71586ba01ccd61c6f8d2c4299ed78a6a9b4ebeda839cc5fa99e9f862ddf"},
+		{Name: "find", Type: "codingtools.backendTool", Version: "2/sandbox-ro/<policy-hash>//golden-cwd", Replay: durable.ReplaySafe, Fingerprint: "fade5b5c9cd651401ae37adbe71861320d2c7708f9bd84f310ec925c17d7a917"},
+		{Name: "ls", Type: "codingtools.backendTool", Version: "2/sandbox-ro/<policy-hash>//golden-cwd", Replay: durable.ReplaySafe, Fingerprint: "de3b2fecc79293bb16112604c944f3c789a5bc1f6f30c18b938342eae5fc405b"},
 		{Name: "spawn_subagent", Type: "durabletool.ToolRegistration", Version: "1/tree/spawn_subagent", Replay: durable.ReplaySafe, Resumable: true, Fingerprint: "81ef29bf6ae26ae1dd47220ba1266edbec14906b66da3c58b9870c9df4cb2e00"},
 		{Name: "send_subagent", Type: "durabletool.ToolRegistration", Version: "1/tree/send_subagent", Replay: durable.ReplaySafe, Resumable: true, Fingerprint: "8d3428ef43dfad7b0b044b44e755db17055bd020ed543e4fae2848f1a3a6d6d1"},
 		{Name: "wait_subagents", Type: "durabletool.ToolRegistration", Version: "1/tree/wait_subagents", Replay: durable.ReplaySafe, Resumable: true, Fingerprint: "8dc71295759fe6bf5882f7c9446b267cb3f43f0ffa558e3512e66ab32eb30135"},

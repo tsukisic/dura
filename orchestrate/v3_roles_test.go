@@ -545,3 +545,102 @@ func TestChildSubagentsApplyDeferredMCPProxy(t *testing.T) {
 		}
 	}
 }
+
+func TestExplorerUsesReadOnlySandboxPolicyWideReadAndDenyBlacklist(t *testing.T) {
+	ctx := t.Context()
+	home := t.TempDir()
+	canonHome, err := filepath.EvalSymlinks(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	duraHome := filepath.Join(canonHome, ".dura")
+	dataDir := filepath.Join(canonHome, "dura-data")
+	t.Setenv("HOME", canonHome)
+	t.Setenv("DURA_HOME", duraHome)
+	t.Setenv("DURA_DATA_DIR", dataDir)
+
+	workDir := t.TempDir()
+	canonWork, err := filepath.EvalSymlinks(workDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	canonOutside, err := filepath.EvalSymlinks(outside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessionDB := filepath.Join(canonOutside, "root-session.sqlite")
+	extFile := filepath.Join(canonOutside, "public.txt")
+	homeFile := filepath.Join(canonHome, "notes.txt")
+	modelsFile := filepath.Join(duraHome, "models.json")
+	for p, content := range map[string]string{
+		sessionDB:  "SESSION_DB_SECRET\n",
+		extFile:    "EXPLORER_OUTSIDE_OK\n",
+		homeFile:   "EXPLORER_HOME_OK\n",
+		modelsFile: "EXPLORER_MODELS_SECRET\n",
+	} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	linkToModels := filepath.Join(canonWork, "link_models")
+	if err := os.Symlink(modelsFile, linkToModels); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := NewTreeManager(TreeConfig{
+		WorkDir:           canonWork,
+		StateDir:          t.TempDir(),
+		SessionDB:         sessionDB,
+		ParentMode:        "workspace-write",
+		ParentSandboxMode: "workspace-write",
+		EnableV3Roles:     true,
+	})
+	expTools, err := buildTestChildTools(t, mgr, ctx, nil, SubagentRecord{
+		ID:      "exp-wide",
+		Depth:   1,
+		Mode:    "explorer",
+		WorkDir: canonWork,
+	}, mgr.config())
+	if err != nil {
+		t.Fatalf("buildTestChildTools explorer: %v", err)
+	}
+	byName := make(map[string]agent.Tool, len(expTools))
+	for _, tl := range expTools {
+		byName[tl.Spec().Name] = tl
+	}
+
+	// Explorer can read/grep/find/ls non-sensitive external files (absolute and ~/).
+	for _, tc := range []struct {
+		path string
+		want string
+	}{
+		{extFile, "EXPLORER_OUTSIDE_OK"},
+		{"~/notes.txt", "EXPLORER_HOME_OK"},
+	} {
+		raw, _ := json.Marshal(map[string]string{"path": tc.path})
+		out, err := byName["read"].Execute(ctx, raw, nil)
+		if err != nil || len(out) == 0 || !strings.Contains(out[0].Text, tc.want) {
+			t.Fatalf("explorer read(%q) = (%+v, %v), want %q", tc.path, out, err, tc.want)
+		}
+	}
+	grepArgs, _ := json.Marshal(map[string]string{"pattern": "EXPLORER_", "path": canonOutside})
+	grepOut, err := byName["grep"].Execute(ctx, grepArgs, nil)
+	if err != nil || len(grepOut) == 0 || !strings.Contains(grepOut[0].Text, "EXPLORER_OUTSIDE_OK") {
+		t.Fatalf("explorer grep outside = (%+v, %v)", grepOut, err)
+	}
+	if strings.Contains(grepOut[0].Text, "SESSION_DB_SECRET") {
+		t.Fatalf("explorer grep leaked parent session DB:\n%s", grepOut[0].Text)
+	}
+
+	// Explorer rejects blacklisted paths, parent session DB, and symlinks to blacklisted files.
+	for _, denied := range []string{modelsFile, "~/.dura/models.json", sessionDB, linkToModels} {
+		raw, _ := json.Marshal(map[string]string{"path": denied})
+		if _, err := byName["read"].Execute(ctx, raw, nil); err == nil {
+			t.Errorf("explorer read(%q) unexpectedly succeeded", denied)
+		}
+	}
+}

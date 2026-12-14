@@ -56,6 +56,7 @@ func computeGoldenSubagentToolRecord(t *testing.T, tool agent.Tool, realRoot str
 		version = versioned.DurableToolVersion()
 	}
 	normVersion := strings.ReplaceAll(version, realRoot, "/golden-cwd")
+	normVersion = normalizeGoldenPolicyHash(normVersion)
 	typeName := fmt.Sprintf("%T", tool)
 
 	var fp [sha256.Size]byte
@@ -94,6 +95,26 @@ func computeGoldenSubagentToolRecord(t *testing.T, tool agent.Tool, realRoot str
 	}
 }
 
+func normalizeGoldenPolicyHash(version string) string {
+	const marker = "/2/sandbox-ro/"
+	idx := strings.Index(version, marker)
+	if idx < 0 {
+		return version
+	}
+	rest := version[idx+len(marker):]
+	slash := strings.IndexByte(rest, '/')
+	if slash != 16 {
+		return version
+	}
+	for i := range slash {
+		c := rest[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return version
+		}
+	}
+	return version[:idx+len(marker)] + "<policy-hash>" + rest[slash:]
+}
+
 func assertGoldenSubagentTools(t *testing.T, label string, tools []agent.Tool, realRoot string, want []goldenSubagentToolRecord) {
 	t.Helper()
 	if len(tools) != len(want) {
@@ -108,6 +129,10 @@ func assertGoldenSubagentTools(t *testing.T, label string, tools []agent.Tool, r
 }
 
 func TestGoldenSubagentToolFingerprints(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("DURA_HOME", filepath.Join(homeDir, ".dura"))
+	t.Setenv("DURA_DATA_DIR", filepath.Join(homeDir, "data"))
 	cwdDir := t.TempDir()
 	canonCWD, err := filepath.EvalSymlinks(cwdDir)
 	if err != nil {
@@ -139,10 +164,10 @@ func TestGoldenSubagentToolFingerprints(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertGoldenSubagentTools(t, "subagent_readonly", roTools, canonCWD, []goldenSubagentToolRecord{
-		{Name: "read", Type: "codingtools.backendTool", Version: "subagent/2/restricted-ro//golden-cwd", Replay: durable.ReplaySafe, Fingerprint: "78689f145ff44ac3457594ea686a2f4c7571eb679a2c560269842cda54dc956d"},
-		{Name: "grep", Type: "codingtools.backendTool", Version: "subagent/2/restricted-ro//golden-cwd", Replay: durable.ReplaySafe, Fingerprint: "da70d21eb78d2da9bd4b6369384e2ad8b14982d2d0d8349a2e42bb89053d476e"},
-		{Name: "find", Type: "codingtools.backendTool", Version: "subagent/2/restricted-ro//golden-cwd", Replay: durable.ReplaySafe, Fingerprint: "e7b56621f156a52ee1f33fe90b85283dc10edd99ac9231a68937c237936510b6"},
-		{Name: "ls", Type: "codingtools.backendTool", Version: "subagent/2/restricted-ro//golden-cwd", Replay: durable.ReplaySafe, Fingerprint: "6efbaa0278f4c029a3886f10a8a6d74abf91dd6e9a8129dd0cdd53d56ad2fe6b"},
+		{Name: "read", Type: "codingtools.backendTool", Version: "subagent/2/sandbox-ro/<policy-hash>//golden-cwd", Replay: durable.ReplaySafe, Fingerprint: "4434ef65a7871070c3763dcbdf36accbd4719dbdcdeef23da07b756ef6670e7f"},
+		{Name: "grep", Type: "codingtools.backendTool", Version: "subagent/2/sandbox-ro/<policy-hash>//golden-cwd", Replay: durable.ReplaySafe, Fingerprint: "2ddba7146c6e68f89165f9e17b82b609613839685fcf0e104adf49551bf94738"},
+		{Name: "find", Type: "codingtools.backendTool", Version: "subagent/2/sandbox-ro/<policy-hash>//golden-cwd", Replay: durable.ReplaySafe, Fingerprint: "2aa6294c8c5ed51a03040ea3027c0341e7a3b965df8c23db239d2443d4b27e72"},
+		{Name: "ls", Type: "codingtools.backendTool", Version: "subagent/2/sandbox-ro/<policy-hash>//golden-cwd", Replay: durable.ReplaySafe, Fingerprint: "81274cbdd30dbd7b8915c2f412a357f34571fcd3c5f16f9f0150ce32f8d9eb3e"},
 		{Name: "spawn_subagent", Type: "durabletool.ToolRegistration", Version: "1/tree/spawn_subagent", Replay: durable.ReplaySafe, Resumable: true, Fingerprint: "81ef29bf6ae26ae1dd47220ba1266edbec14906b66da3c58b9870c9df4cb2e00"},
 		{Name: "send_subagent", Type: "durabletool.ToolRegistration", Version: "1/tree/send_subagent", Replay: durable.ReplaySafe, Resumable: true, Fingerprint: "8d3428ef43dfad7b0b044b44e755db17055bd020ed543e4fae2848f1a3a6d6d1"},
 		{Name: "wait_subagents", Type: "durabletool.ToolRegistration", Version: "1/tree/wait_subagents", Replay: durable.ReplaySafe, Resumable: true, Fingerprint: "8dc71295759fe6bf5882f7c9446b267cb3f43f0ffa558e3512e66ab32eb30135"},

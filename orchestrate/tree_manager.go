@@ -798,6 +798,28 @@ func protectChildSandbox(ctx context.Context, policy *codingtools.SandboxPolicy,
 	return appendSubagentProtectedPaths(ctx, policy, db, journalDir)
 }
 
+func protectReadOnlyChildSandbox(ctx context.Context, policy *codingtools.SandboxPolicy, root *durablesession.Session, cfg TreeConfig) error {
+	db, journalDir := strings.TrimSpace(cfg.SessionDB), strings.TrimSpace(cfg.JournalDir)
+	if root != nil {
+		if p := strings.TrimSpace(root.Path()); p != "" {
+			db = p
+		}
+	}
+	if db != "" {
+		return appendSubagentProtectedPaths(ctx, policy, db, journalDir)
+	}
+	if journalDir != "" {
+		resolved, err := ResolveProtectedJournalPath(ctx, "", journalDir)
+		if err != nil {
+			return err
+		}
+		if resolved != "" {
+			policy.ProtectedPaths = append(policy.ProtectedPaths, resolved)
+		}
+	}
+	return nil
+}
+
 func filterChildBuiltinNames(desired []string, cfg TreeConfig) []string {
 	if cfg.ParentNoBuiltins {
 		return nil
@@ -834,7 +856,11 @@ func (m *TreeManager) buildChildToolsWithCloser(ctx context.Context, root *durab
 	}
 	switch rec.Mode {
 	case "readonly", "explorer":
-		backend, err := newConfinedSubagentBackendWithReadableRoots(rec.WorkDir, true, cfg.ParentReadableRoots)
+		roPolicy := codingtools.ReadOnlySandboxPolicy(rec.WorkDir, cfg.ParentReadableRoots)
+		if err := protectReadOnlyChildSandbox(ctx, &roPolicy, root, cfg); err != nil {
+			return nil, nil, err
+		}
+		backend, err := newReadOnlySandboxedSubagentBackend(rec.WorkDir, roPolicy)
 		if err != nil {
 			return nil, nil, err
 		}

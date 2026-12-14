@@ -39,6 +39,7 @@ type SandboxPolicy struct {
 	DenyWrite              []string `json:"deny_write,omitempty"`
 	OptionalDenyWrite      []string `json:"optional_deny_write,omitempty"`
 	ProtectedPaths         []string `json:"protected_paths,omitempty"`
+	AllowExternalRead      bool     `json:"allow_external_read,omitempty"`
 	AllowNetwork           bool     `json:"allow_network"`
 	AllowFallback          bool     `json:"allow_fallback"`
 	StrictMissingDenyWrite bool     `json:"strict_missing_deny_write"`
@@ -103,6 +104,8 @@ func DefaultSandboxPolicy(root string) SandboxPolicy {
 // where the 3 default workspace metadata paths (.git/hooks, .dura, .env) and
 // default credential/Dura read-deny paths are enforced when present (and always
 // blocked in file tools/Seatbelt) while skipping only ENOENT mounts on bwrap.
+// External reads outside the workspace are allowed subject to the read-deny
+// blacklist; writes stay confined to WritableRoots.
 // Explicit DenyWrite, DenyRead, and ProtectedPaths still fail closed.
 func WorkspaceWriteSandboxPolicy(root string, allowNetwork bool, readableRoots []string) SandboxPolicy {
 	return SandboxPolicy{
@@ -111,7 +114,24 @@ func WorkspaceWriteSandboxPolicy(root string, allowNetwork bool, readableRoots [
 		ReadableRoots:          slices.Clone(readableRoots),
 		OptionalDenyRead:       defaultDenyReadPaths(),
 		OptionalDenyWrite:      []string{filepath.Join(root, ".git", "hooks"), filepath.Join(root, ".dura"), filepath.Join(root, ".env")},
+		AllowExternalRead:      true,
 		AllowNetwork:           allowNetwork,
+		AllowFallback:          false,
+		StrictMissingDenyWrite: true,
+	}
+}
+
+// ReadOnlySandboxPolicy builds the read-only SandboxPolicy matching the unified
+// wide-read boundary (AllowExternalRead: true) while blocking default credential
+// and Dura state paths and rejecting all writes.
+func ReadOnlySandboxPolicy(root string, readableRoots []string) SandboxPolicy {
+	return SandboxPolicy{
+		Root:                   root,
+		ReadableRoots:          slices.Clone(readableRoots),
+		OptionalDenyRead:       defaultDenyReadPaths(),
+		DenyWrite:              []string{root, os.TempDir()},
+		AllowExternalRead:      true,
+		AllowNetwork:           false,
 		AllowFallback:          false,
 		StrictMissingDenyWrite: true,
 	}
@@ -128,6 +148,7 @@ type NormalizedSandboxPolicy struct {
 	DenyWrite              []string `json:"deny_write"`
 	OptionalDenyWrite      []string `json:"optional_deny_write,omitempty"`
 	ProtectedPaths         []string `json:"protected_paths"`
+	AllowExternalRead      bool     `json:"allow_external_read,omitempty"`
 	AllowNetwork           bool     `json:"allow_network"`
 	AllowFallback          bool     `json:"allow_fallback"`
 	StrictMissingDenyWrite bool     `json:"strict_missing_deny_write"`
@@ -211,6 +232,7 @@ func NormalizeSandboxPolicy(p SandboxPolicy) (NormalizedSandboxPolicy, error) {
 		DenyWrite:              denyWrite,
 		OptionalDenyWrite:      optionalDenyWrite,
 		ProtectedPaths:         protectedPaths,
+		AllowExternalRead:      p.AllowExternalRead,
 		AllowNetwork:           p.AllowNetwork,
 		AllowFallback:          p.AllowFallback,
 		StrictMissingDenyWrite: p.StrictMissingDenyWrite,
@@ -374,8 +396,8 @@ func normalizeExternalPathList(absRoot, canonRoot string, raw []string) ([]strin
 
 // PolicyHash computes a deterministic 16-hex SHA-256 digest covering all
 // effective fields of NormalizedSandboxPolicy. When ReadableRoots,
-// OptionalDenyRead, and OptionalDenyWrite are empty, the JSON payload is
-// identical to the legacy 9-field hash.
+// OptionalDenyRead, OptionalDenyWrite, and AllowExternalRead are zero/empty,
+// the JSON payload is identical to the legacy 9-field hash.
 func (p NormalizedSandboxPolicy) PolicyHash() string {
 	payload, _ := json.Marshal(struct {
 		Root                   string   `json:"root"`
@@ -386,6 +408,7 @@ func (p NormalizedSandboxPolicy) PolicyHash() string {
 		DenyWrite              []string `json:"deny_write"`
 		OptionalDenyWrite      []string `json:"optional_deny_write,omitempty"`
 		ProtectedPaths         []string `json:"protected_paths"`
+		AllowExternalRead      bool     `json:"allow_external_read,omitempty"`
 		AllowNetwork           bool     `json:"allow_network"`
 		AllowFallback          bool     `json:"allow_fallback"`
 		StrictMissingDenyWrite bool     `json:"strict_missing_deny_write"`
@@ -398,6 +421,7 @@ func (p NormalizedSandboxPolicy) PolicyHash() string {
 		DenyWrite:              nonNilSlice(p.DenyWrite),
 		OptionalDenyWrite:      p.OptionalDenyWrite,
 		ProtectedPaths:         nonNilSlice(p.ProtectedPaths),
+		AllowExternalRead:      p.AllowExternalRead,
 		AllowNetwork:           p.AllowNetwork,
 		AllowFallback:          p.AllowFallback,
 		StrictMissingDenyWrite: p.StrictMissingDenyWrite,
@@ -501,11 +525,18 @@ func (p NormalizedSandboxPolicy) CheckWrite(absPath string) error {
 	return nil
 }
 
-// ResolveAuthorizedTarget validates that rawPath stays confined inside p.Root
-// (or p.ReadableRoots when write is false), rejecting ~, .., out-of-root paths,
-// and out-of-root/loop symlinks, then enforces CheckWrite or CheckRead.
+// ResolveAuthorizedTarget validates rawPath against confinement and policy
+// rules, then enforces CheckWrite or CheckRead. When write is false and
+// AllowExternalRead is true, paths outside p.Root (including ~ expansion and
+// external symlinks) are resolved via canonicalizeWithAncestor and checked
+// against ProtectedPaths, DenyRead, and OptionalDenyRead on both lexical and
+// canonical paths. Write paths always remain strictly confined to p.Root.
 // It returns the canonical absolute target path on success.
 func (p NormalizedSandboxPolicy) ResolveAuthorizedTarget(rawPath string, write bool) (string, error) {
+	var (
+		canonAbs   string
+		lexicalAbs string
+	)
 	matchedRoot := p.Root
 	rel, err := ConfineRelativePath(p.Root, rawPath)
 	if err != nil && !write && len(p.ReadableRoots) > 0 {
@@ -518,16 +549,23 @@ func (p NormalizedSandboxPolicy) ResolveAuthorizedTarget(rawPath string, write b
 			}
 		}
 	}
-	if err != nil {
+	if err == nil {
+		canonAbs = matchedRoot
+		if rel != "." {
+			canonAbs = filepath.Join(matchedRoot, rel)
+		}
+		lexicalAbs = lexicalInRootPath(matchedRoot, rawPath)
+	} else if !write && p.AllowExternalRead {
+		var extErr error
+		lexicalAbs, canonAbs, extErr = resolveExternalReadPath(p.Root, rawPath)
+		if extErr != nil {
+			return "", extErr
+		}
+	} else {
 		return "", err
 	}
-	canonAbs := matchedRoot
-	if rel != "." {
-		canonAbs = filepath.Join(matchedRoot, rel)
-	}
-	// Check both the canonical target and any lexical in-root path (before symlink deref)
+	// Check both the canonical target and any lexical path (before symlink deref)
 	// so neither `safe_link -> .env` nor `.env -> safe.txt` can bypass policy.
-	lexicalAbs := lexicalInRootPath(matchedRoot, rawPath)
 	if write {
 		if err := p.CheckWrite(canonAbs); err != nil {
 			return "", err
@@ -560,6 +598,28 @@ func (p NormalizedSandboxPolicy) ResolveAuthorizedTarget(rawPath string, write b
 		}
 	}
 	return canonAbs, nil
+}
+
+func resolveExternalReadPath(root, rawPath string) (lexicalAbs, canonAbs string, err error) {
+	trimmed := strings.TrimSpace(strings.TrimPrefix(rawPath, "@"))
+	if trimmed == "" || trimmed == "." {
+		lexicalAbs = filepath.Clean(root)
+	} else if trimmed == "~" || strings.HasPrefix(trimmed, "~/") || strings.HasPrefix(trimmed, "~\\") {
+		home, homeErr := os.UserHomeDir()
+		if homeErr != nil || strings.TrimSpace(home) == "" {
+			return "", "", fmt.Errorf("codingtools: expand home for %q: %w", rawPath, homeErr)
+		}
+		lexicalAbs = filepath.Clean(filepath.Join(home, trimmed[1:]))
+	} else if filepath.IsAbs(trimmed) {
+		lexicalAbs = filepath.Clean(trimmed)
+	} else {
+		lexicalAbs = filepath.Clean(filepath.Join(root, trimmed))
+	}
+	canonAbs, err = canonicalizeWithAncestor(lexicalAbs, 0)
+	if err != nil {
+		return "", "", fmt.Errorf("%w: %w", ErrSandboxPolicyDenied, err)
+	}
+	return lexicalAbs, canonAbs, nil
 }
 
 func lexicalInRootPath(canonRoot, rawPath string) string {
