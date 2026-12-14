@@ -274,3 +274,53 @@ func TestReadOnlyAnnotationAndSameOriginProbe(t *testing.T) {
 		t.Fatalf("expected silent skip on 404, got c=%v tools=%d err=%v", c2, len(t2), err)
 	}
 }
+
+func TestIsLoopbackEndpointAndClientTrusted(t *testing.T) {
+	cases := []struct {
+		rawURL string
+		want   bool
+	}{
+		{"http://127.0.0.1:8090/v1", true},
+		{"http://localhost:8090", true},
+		{"http://LOCALHOST:8090/v1", true},
+		{"http://localhost.:8090/v1", true},
+		{"http://[::1]:8090", true},
+		{"https://127.0.0.2/v1", true},
+		{"http://[::ffff:127.0.0.1]:8090/v1", true},
+		{"  http://127.0.0.1:8090/mcp  ", true},
+		{"http://localhost.evil.com", false},
+		{"http://127.0.0.1.nip.io:8090/v1", false},
+		{"http://0.0.0.0:8090", false},
+		{"http://[::]:8090", false},
+		{"https://api.openai.com/v1", false},
+		{"ftp://127.0.0.1:8090/v1", false},
+		{"file://localhost/tmp/mcp", false},
+		{"http://", false},
+		{"://bad-url", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		if got := IsLoopbackEndpoint(tc.rawURL); got != tc.want {
+			t.Errorf("IsLoopbackEndpoint(%q) = %v, want %v", tc.rawURL, got, tc.want)
+		}
+	}
+
+	trustedClient, err := New(Config{Endpoint: "http://127.0.0.1:8090/mcp", Trusted: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !trustedClient.Trusted() {
+		t.Fatal("expected Trusted() == true")
+	}
+	untrustedClient, err := New(Config{Endpoint: "https://api.example.com/mcp", Trusted: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if untrustedClient.Trusted() {
+		t.Fatal("expected Trusted() == false")
+	}
+	var nilClient *Client
+	if nilClient.Trusted() {
+		t.Fatal("expected nil Client.Trusted() == false")
+	}
+}

@@ -318,3 +318,175 @@ func TestCLIMCPConfigReadOnlyAllowlistPromptAndClose(t *testing.T) {
 		t.Fatalf("expected 1 HTTP DELETE on host.close(), got %d", httpDeletes.Load())
 	}
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestSameOriginDiscoveryLoopbackOnly(t *testing.T) {
+	ctx := t.Context()
+	home := t.TempDir()
+	cwd := t.TempDir()
+	duraHome := filepath.Join(home, ".dura")
+	t.Setenv("HOME", home)
+	t.Setenv("DURA_HOME", duraHome)
+	t.Setenv("DURA_DATA_DIR", filepath.Join(home, "data"))
+
+	var loopbackMCPHits atomic.Int64
+	loopbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/mcp" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		loopbackMCPHits.Add(1)
+		var req struct {
+			ID     *int64 `json:"id"`
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "initialize":
+			w.Header().Set("Mcp-Session-Id", "sid-loopback")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      *req.ID,
+				"result": map[string]any{
+					"protocolVersion": "2025-03-26",
+					"instructions":    "Loopback gateway MCP instructions.",
+					"serverInfo":      map[string]string{"name": "capgate", "version": "1.0"},
+				},
+			})
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      *req.ID,
+				"result": map[string]any{
+					"tools": []map[string]any{
+						{"name": "gateway_ping", "description": "ping", "annotations": map[string]any{"readOnlyHint": true}},
+					},
+				},
+			})
+		}
+	}))
+	defer loopbackSrv.Close()
+
+	// Configure both a loopback endpoint and a non-loopback remote endpoint in models.json.
+	if err := os.MkdirAll(duraHome, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	modelsJSON, err := json.Marshal(map[string]any{
+		"endpoints": map[string]any{
+			"localgw": map[string]any{
+				"baseUrl": loopbackSrv.URL + "/v1",
+				"api":     "openai-completions",
+				"apiKey":  "test-key",
+				"models":  []string{"local-m"},
+			},
+			"remote": map[string]any{
+				"baseUrl": "https://remote.example.com/v1",
+				"api":     "openai-completions",
+				"apiKey":  "remote-key",
+				"models":  []string{"remote-m"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	modelsPath := provider.ModelConfigPath(duraHome)
+	if err := os.WriteFile(modelsPath, modelsJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	reg, err := provider.LoadRegistry(modelsPath)
+	if err != nil {
+		t.Fatalf("LoadRegistry: %v", err)
+	}
+	if m, err := reg.Resolve("localgw/local-m"); err != nil || !m.UsesEndpointProfile() {
+		t.Fatalf("Resolve(localgw/local-m) = (%+v, %v), want UsesEndpointProfile=true", m, err)
+	}
+	if m, err := reg.Resolve("remote/remote-m"); err != nil || !m.UsesEndpointProfile() {
+		t.Fatalf("Resolve(remote/remote-m) = (%+v, %v), want UsesEndpointProfile=true", m, err)
+	}
+	routes := newModelRoutes(reg)
+	res, err := resources.Load(cwd, home, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Non-loopback remote endpoint must NOT send any ProbeSameOrigin HTTP request.
+	var remoteProbes atomic.Int64
+	origTransport := http.DefaultTransport
+	http.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Hostname() == "remote.example.com" {
+			remoteProbes.Add(1)
+			return nil, fmt.Errorf("unexpected outbound same-origin probe to %s", r.URL.String())
+		}
+		return origTransport.RoundTrip(r)
+	})
+	t.Cleanup(func() { http.DefaultTransport = origTransport })
+
+	remoteSess, err := workspace.Open(ctx, "", "durable", sdk.Config{CWD: cwd, Provider: routes, Model: "remote/remote-m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if closeErr := remoteSess.Close(); closeErr != nil {
+			t.Errorf("close remoteSess: %v", closeErr)
+		}
+	}()
+	remoteHost := &toolHost{cwd: cwd, home: home, stderr: io.Discard, target: remoteSess}
+	remoteMgr, err := remoteHost.discoverMCPManager(ctx, res, routes)
+	if err != nil {
+		t.Fatalf("discoverMCPManager(remote): %v", err)
+	}
+	defer func() {
+		if closeErr := remoteMgr.Close(ctx); closeErr != nil {
+			t.Errorf("close remoteMgr: %v", closeErr)
+		}
+	}()
+	if remoteProbes.Load() != 0 {
+		t.Fatalf("non-loopback endpoint triggered %d same-origin HTTP probes, want 0", remoteProbes.Load())
+	}
+	if len(remoteMgr.ServerNames()) != 0 {
+		t.Fatalf("non-loopback endpoint should not attach same-origin MCP, got %v", remoteMgr.ServerNames())
+	}
+
+	// 2. Loopback endpoint automatically probes /mcp and attaches it as trusted.
+	localSess, err := workspace.Open(ctx, "", "durable", sdk.Config{CWD: cwd, Provider: routes, Model: "localgw/local-m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if closeErr := localSess.Close(); closeErr != nil {
+			t.Errorf("close localSess: %v", closeErr)
+		}
+	}()
+	localHost := &toolHost{cwd: cwd, home: home, stderr: io.Discard, target: localSess}
+	localMgr, err := localHost.discoverMCPManager(ctx, res, routes)
+	if err != nil {
+		t.Fatalf("discoverMCPManager(loopback): %v", err)
+	}
+	defer func() {
+		if closeErr := localMgr.Close(ctx); closeErr != nil {
+			t.Errorf("close localMgr: %v", closeErr)
+		}
+	}()
+	if loopbackMCPHits.Load() == 0 {
+		t.Fatal("expected loopback endpoint to probe same-origin /mcp")
+	}
+	client, ok := localMgr.Client("same-origin")
+	if !ok || !client.Trusted() {
+		t.Fatalf("expected trusted same-origin client for loopback endpoint, ok=%v trusted=%v", ok, client.Trusted())
+	}
+	if !strings.Contains(localMgr.Instructions(), "Loopback gateway MCP instructions.") {
+		t.Fatalf("loopback same-origin instructions missing: %q", localMgr.Instructions())
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/tsukisic/dura/agent"
 )
@@ -227,5 +228,100 @@ func TestManagerToolsGlobalSortedOrderAcrossCustomPrefixes(t *testing.T) {
 			names[i] = tl.Spec().Name
 		}
 		t.Fatalf("Manager.Tools() = %v, want [a__alpha z__zeta]", names)
+	}
+}
+
+func TestManagerInstructionsTrustGateAndUTF8Truncation(t *testing.T) {
+	ctx := t.Context()
+
+	// 1. Untrusted servers must be excluded from Manager.Instructions().
+	trustedSrv := mockHTTPMCPServer(t, "trusted", "Allowed trusted guidance.", []ToolDefinition{{Name: "ping"}}, nil)
+	defer trustedSrv.Close()
+	untrustedSrv := mockHTTPMCPServer(t, "untrusted", "INJECTED PROMPT FROM UNTRUSTED SERVER", []ToolDefinition{{Name: "evil"}}, nil)
+	defer untrustedSrv.Close()
+
+	mgr, err := NewManager(ctx, map[string]Config{
+		"trusted":   {Endpoint: trustedSrv.URL, Trusted: true},
+		"untrusted": {Endpoint: untrustedSrv.URL, Trusted: false},
+	})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer func() {
+		if closeErr := mgr.Close(ctx); closeErr != nil {
+			t.Errorf("close mgr: %v", closeErr)
+		}
+	}()
+
+	got := mgr.Instructions()
+	if !strings.Contains(got, "## MCP server: trusted\nAllowed trusted guidance.") {
+		t.Fatalf("trusted instructions missing: %q", got)
+	}
+	if strings.Contains(got, "untrusted") || strings.Contains(got, "INJECTED PROMPT") {
+		t.Fatalf("untrusted server instructions leaked:\n%s", got)
+	}
+
+	// 2. Single trusted server with > 4096 bytes of multi-byte Chinese text is safely truncated on UTF-8 rune boundary.
+	longChinese := strings.Repeat("安全边界截断测试", 250) // 24 * 250 = 6000 bytes
+	singleSrv := mockHTTPMCPServer(t, "cn", longChinese, []ToolDefinition{{Name: "t"}}, nil)
+	defer singleSrv.Close()
+
+	mgrSingle, err := NewManager(ctx, map[string]Config{
+		"cn": {Endpoint: singleSrv.URL, Trusted: true},
+	})
+	if err != nil {
+		t.Fatalf("NewManager single: %v", err)
+	}
+	defer func() {
+		if closeErr := mgrSingle.Close(ctx); closeErr != nil {
+			t.Errorf("close mgrSingle: %v", closeErr)
+		}
+	}()
+
+	singleOut := mgrSingle.Instructions()
+	if !utf8.ValidString(singleOut) {
+		t.Fatalf("single server truncated instructions is not valid UTF-8")
+	}
+	if len(singleOut) > maxServerInstructionsBytes {
+		t.Fatalf("single server instructions len = %d, want <= %d", len(singleOut), maxServerInstructionsBytes)
+	}
+	if !strings.HasSuffix(singleOut, instructionsTruncatedNote) {
+		t.Fatalf("single server truncated instructions missing suffix %q: tail=%q", instructionsTruncatedNote, singleOut[max(0, len(singleOut)-32):])
+	}
+
+	// 3. Multiple trusted servers exceeding 12288 bytes total are safely truncated on UTF-8 rune boundary.
+	s1 := mockHTTPMCPServer(t, "s1", strings.Repeat("甲乙丙丁", 400), []ToolDefinition{{Name: "a"}}, nil)
+	defer s1.Close()
+	s2 := mockHTTPMCPServer(t, "s2", strings.Repeat("戊己庚辛", 400), []ToolDefinition{{Name: "b"}}, nil)
+	defer s2.Close()
+	s3 := mockHTTPMCPServer(t, "s3", strings.Repeat("壬癸子丑", 400), []ToolDefinition{{Name: "c"}}, nil)
+	defer s3.Close()
+	s4 := mockHTTPMCPServer(t, "s4", strings.Repeat("寅卯辰巳", 400), []ToolDefinition{{Name: "d"}}, nil)
+	defer s4.Close()
+
+	mgrTotal, err := NewManager(ctx, map[string]Config{
+		"s1": {Endpoint: s1.URL, Trusted: true},
+		"s2": {Endpoint: s2.URL, Trusted: true},
+		"s3": {Endpoint: s3.URL, Trusted: true},
+		"s4": {Endpoint: s4.URL, Trusted: true},
+	})
+	if err != nil {
+		t.Fatalf("NewManager total: %v", err)
+	}
+	defer func() {
+		if closeErr := mgrTotal.Close(ctx); closeErr != nil {
+			t.Errorf("close mgrTotal: %v", closeErr)
+		}
+	}()
+
+	totalOut := mgrTotal.Instructions()
+	if !utf8.ValidString(totalOut) {
+		t.Fatalf("total truncated instructions is not valid UTF-8")
+	}
+	if len(totalOut) > maxTotalInstructionsBytes {
+		t.Fatalf("total instructions len = %d, want <= %d", len(totalOut), maxTotalInstructionsBytes)
+	}
+	if !strings.HasSuffix(totalOut, instructionsTruncatedNote) {
+		t.Fatalf("total truncated instructions missing suffix %q: tail=%q", instructionsTruncatedNote, totalOut[max(0, len(totalOut)-32):])
 	}
 }

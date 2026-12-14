@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
@@ -240,6 +241,14 @@ func (c *Client) setResponseMode(mode string) {
 	c.mu.Lock()
 	c.responseMode = mode
 	c.mu.Unlock()
+}
+
+// Trusted reports whether this client is configured as a trusted MCP server.
+func (c *Client) Trusted() bool {
+	if c == nil {
+		return false
+	}
+	return c.cfg.Trusted
 }
 
 // Instructions returns the server-supplied instructions captured during Initialize.
@@ -702,6 +711,32 @@ func (c *Client) Tools(ctx context.Context) ([]agent.Tool, error) {
 		return strings.Compare(a.Spec().Name, b.Spec().Name)
 	})
 	return tools, nil
+}
+
+// IsLoopbackEndpoint reports whether rawURL is an HTTP(S) URL targeting a
+// loopback host ("localhost" or a loopback IP literal such as 127.0.0.1,
+// 127.x.x.x, ::1, or IPv4-mapped loopback).
+func IsLoopbackEndpoint(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	host := u.Hostname()
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") || strings.EqualFold(host, "localhost.") {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	return addr.Unmap().IsLoopback()
 }
 
 // SameOriginEndpoint derives the standard /mcp endpoint from a model API base URL (e.g. .../v1 -> .../mcp).

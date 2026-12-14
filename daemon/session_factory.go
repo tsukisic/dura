@@ -363,13 +363,7 @@ func (f *StandardSessionFactory) connectSessionMCP(
 	hostMCP []acp.MCPServerConfig,
 	cwd string,
 ) (*mcpclient.Manager, []agent.Tool, error) {
-	cfgs := make(map[string]mcpclient.Config, len(resolved.MCPServers)+len(hostMCP))
-	for name, cfg := range resolved.MCPServers {
-		cfgs[name] = cfg
-	}
-	for name, cfg := range convertMCPServers(hostMCP, cwd) {
-		cfgs[name] = cfg
-	}
+	cfgs := mergeSessionMCPConfigs(resolved.MCPServers, hostMCP, cwd)
 	var mgr *mcpclient.Manager
 	if len(cfgs) > 0 || strings.TrimSpace(resolved.Policy.MCPURL) != "" {
 		var err error
@@ -1440,6 +1434,30 @@ func (s *standardManagedSession) close(retainOwner bool) (*durable.OwnerHandle, 
 	return retained, s.closeErr
 }
 
+func mergeSessionMCPConfigs(configured map[string]mcpclient.Config, hostMCP []acp.MCPServerConfig, cwd string) map[string]mcpclient.Config {
+	cfgs := make(map[string]mcpclient.Config, len(configured)+len(hostMCP))
+	for name, cfg := range configured {
+		cfgs[name] = cfg
+	}
+	for name, cfg := range convertMCPServers(hostMCP, cwd) {
+		if existing, ok := configured[name]; ok {
+			if !existing.Trusted {
+				cfg.Trusted = false
+			} else if sameOrUnspecifiedEndpoint(existing.Endpoint, cfg.Endpoint) {
+				cfg.Trusted = true
+			}
+		}
+		cfgs[name] = cfg
+	}
+	return cfgs
+}
+
+func sameOrUnspecifiedEndpoint(configuredEndpoint, hostEndpoint string) bool {
+	a := strings.TrimRight(strings.TrimSpace(configuredEndpoint), "/")
+	b := strings.TrimRight(strings.TrimSpace(hostEndpoint), "/")
+	return a == "" || b == "" || a == b
+}
+
 func convertMCPServers(servers []acp.MCPServerConfig, cwd string) map[string]mcpclient.Config {
 	if len(servers) == 0 {
 		return nil
@@ -1467,7 +1485,7 @@ func convertMCPServers(servers []acp.MCPServerConfig, cwd string) map[string]mcp
 				Transport:  "http",
 				Endpoint:   srv.URL,
 				Headers:    headers,
-				Trusted:    true,
+				Trusted:    mcpclient.IsLoopbackEndpoint(srv.URL),
 			}
 		case (transport == "" || transport == "stdio") && strings.TrimSpace(srv.Command) != "":
 			env := make(map[string]string, len(srv.Env))

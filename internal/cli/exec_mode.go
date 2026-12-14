@@ -338,9 +338,11 @@ func (h *toolHost) discoverMCPManager(ctx context.Context, res *resources.Resour
 			_ = c.Close(context.Background())
 		}
 	} else if routes != nil && h.target != nil {
-		// Automatic same-origin /mcp discovery on user-connected endpoints (404 silently skipped).
+		// Automatic same-origin /mcp discovery is limited to local loopback endpoints
+		// (404 silently skipped); non-loopback third-party endpoints are never probed
+		// or implicitly trusted.
 		if reg := routes.registry.Load(); reg != nil {
-			if model, err := reg.Resolve(h.target.Model()); err == nil && model.UsesEndpointProfile() && model.BaseURL != "" {
+			if model, err := reg.Resolve(h.target.Model()); err == nil && model.UsesEndpointProfile() && model.BaseURL != "" && mcpclient.IsLoopbackEndpoint(model.BaseURL) {
 				sameOriginEP, epErr := mcpclient.SameOriginEndpoint(model.BaseURL)
 				if epErr == nil && !hasConfiguredEndpoint(serverConfigs, sameOriginEP) {
 					c, tools, probeErr := mcpclient.ProbeSameOrigin(ctx, model.BaseURL, mcpclient.Config{
