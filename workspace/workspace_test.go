@@ -238,3 +238,64 @@ func TestDurableMemoryWorkspaceTransitions(t *testing.T) {
 		t.Fatalf("prompt after close = %v", err)
 	}
 }
+
+func TestSwitchConfiguredClearsModelWhenProviderReplaced(t *testing.T) {
+	ctx := t.Context()
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	pathA := filepath.Join(dirA, "a.sqlite")
+	pathA2 := filepath.Join(dirA, "a2.sqlite")
+	pathB := filepath.Join(dirB, "b.sqlite")
+
+	provA := providerFunc(reply)
+	provB := providerFunc(reply)
+
+	// Prepare empty target sessions in A and B so DetectEngine succeeds.
+	for _, item := range []struct {
+		path string
+		cwd  string
+	}{
+		{pathA2, dirA},
+		{pathB, dirB},
+	} {
+		s, err := workspace.Open(ctx, item.path, "durable", sdk.Config{CWD: item.cwd, Provider: provB})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	w, err := workspace.Open(ctx, pathA, "durable", sdk.Config{CWD: dirA, Model: "projectA/model", Provider: provA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := w.Close(); err != nil {
+			t.Errorf("close workspace: %v", err)
+		}
+	}()
+
+	// Same-project switch (provider == nil, model == "") must preserve current model.
+	if err := w.SwitchConfigured(ctx, pathA2, dirA, func(_ context.Context, apply workspace.SwitchExecution) error {
+		_, err := apply("", nil, "", nil)
+		return err
+	}); err != nil {
+		t.Fatalf("same-project switch: %v", err)
+	}
+	if got := w.Model(); got != "projectA/model" {
+		t.Fatalf("same-project switch model = %q, want projectA/model", got)
+	}
+
+	// Cross-project switch (provider != nil, model == "") must clear the previous project's model.
+	if err := w.SwitchConfigured(ctx, pathB, dirB, func(_ context.Context, apply workspace.SwitchExecution) error {
+		_, err := apply("", provB, "project B system", nil)
+		return err
+	}); err != nil {
+		t.Fatalf("cross-project switch with empty model: %v", err)
+	}
+	if got := w.Model(); got != "" {
+		t.Fatalf("cross-project switch model = %q, want empty", got)
+	}
+}

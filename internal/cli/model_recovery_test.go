@@ -463,3 +463,84 @@ func writeSavedModelTestTranscript(t *testing.T, path, cwd string, entries []tra
 		t.Fatal(err)
 	}
 }
+
+func TestTUIStartsWithoutReachableDefaultModel(t *testing.T) {
+	home := connectTestHome(t)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/down/models":
+			http.Error(w, "down", http.StatusBadGateway)
+		case "/alive/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"demo"}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	writeResourceJSON(t, provider.ModelConfigPath(home), map[string]any{
+		"defaultEndpoint": "down",
+		"endpoints": map[string]provider.EndpointProfile{
+			"down":  {BaseURL: server.URL + "/down"},
+			"alive": {BaseURL: server.URL + "/alive"},
+		},
+	})
+
+	t.Run("new session enters TUI and defers model selection", func(t *testing.T) {
+		frontend, _ := startTestFrontend(t, t.Context(), "--no-tools", "--no-session")
+		if got := frontend.commands.session.Model(); got != "" {
+			t.Fatalf("initial model = %q, want empty", got)
+		}
+		_, err := frontend.commands.routes.Stream(t.Context(), agent.Request{Model: ""}, nil)
+		if err == nil || !strings.Contains(err.Error(), "no model selected; use /model to select one") {
+			t.Fatalf("Stream with empty model err = %v, want no model selected", err)
+		}
+		if _, err := frontend.commands.SetRPCModel("alive", "demo"); err != nil {
+			t.Fatalf("switch to reachable endpoint model: %v", err)
+		}
+		if got := frontend.commands.session.Model(); got != "alive/demo" {
+			t.Fatalf("switched model = %q, want alive/demo", got)
+		}
+	})
+
+	t.Run("saved session with unreachable model enters TUI", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "saved.sqlite")
+		entry := savedModelTestEntry()
+		entry.Model = "ghost/old"
+		writeSavedModelTestTranscript(t, path, "", []transcript.Entry{entry})
+
+		frontend, _ := startTestFrontend(t, t.Context(), "--no-tools", "--session", path)
+		if got := frontend.commands.session.Model(); got != "ghost/old" {
+			t.Fatalf("saved model = %q, want ghost/old", got)
+		}
+	})
+
+	t.Run("non-interactive and initial-prompt modes remain fail-fast", func(t *testing.T) {
+		_, _, err := runConnectTestCLI(t, t.Context(), "--no-tools", "--no-session", "-p", "hello")
+		if err == nil || !strings.Contains(err.Error(), `no discovered or configured models for endpoint "down"; specify --model`) {
+			t.Fatalf("non-interactive -p err = %v, want no discovered or configured models", err)
+		}
+
+		in, err := os.Open(os.DevNull)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = in.Close() }()
+		var stderr bytes.Buffer
+		err = run(t.Context(), []string{"--mode", "tui", "--no-tools", "--no-session", "initial prompt"}, in, in, &stderr, nil)
+		if err == nil || !strings.Contains(err.Error(), `no discovered or configured models for endpoint "down"; specify --model`) {
+			t.Fatalf("tui with initial prompt err = %v, want no discovered or configured models", err)
+		}
+
+		path := filepath.Join(t.TempDir(), "saved-failfast.sqlite")
+		entry := savedModelTestEntry()
+		entry.Model = "ghost/old"
+		writeSavedModelTestTranscript(t, path, "", []transcript.Entry{entry})
+		_, _, err = runConnectTestCLI(t, t.Context(), "--no-tools", "--session", path, "-p", "continue")
+		if err == nil || !strings.Contains(err.Error(), "saved session model:") {
+			t.Fatalf("non-interactive saved unreachable model err = %v, want saved session model error", err)
+		}
+	})
+}

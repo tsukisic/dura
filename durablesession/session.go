@@ -114,8 +114,8 @@ func OpenMemory(ctx context.Context, config sdk.Config) (*Session, error) {
 }
 
 func executionControls(config sdk.Config) (*sdk.Controls, error) {
-	if config.Provider == nil || strings.TrimSpace(config.Model) == "" {
-		return nil, errors.New("durable session requires a provider and model")
+	if config.Provider == nil {
+		return nil, errors.New("durable session requires a provider")
 	}
 	if err := config.AutoCompaction.Validate(); err != nil {
 		return nil, err
