@@ -471,9 +471,15 @@ func Resolve(in ResolveInput) (ResolvedConfig, error) {
 	// 4b. Resolve approvalMode (queue & non-interactive default to auto unless
 	// explicitly flagged; interactive CLI TUI and ACP CreateSession pass
 	// DefaultApprovalMode=external, overridable by user settings.json).
-	approvalMode := in.DefaultApprovalMode
-	if approvalMode == "" || isQueue || in.NonInteractive {
-		approvalMode = ApprovalAuto
+	approvalMode := ApprovalAuto
+	if strings.TrimSpace(string(in.DefaultApprovalMode)) != "" {
+		parsed, err := ParseApprovalMode(string(in.DefaultApprovalMode))
+		if err != nil {
+			return ResolvedConfig{}, fmt.Errorf("default approvalMode: %w", err)
+		}
+		if !isQueue && !in.NonInteractive {
+			approvalMode = parsed
+		}
 	}
 	if raw := rawStringSetting(userSettings, "approvalMode"); raw != "" {
 		mode, err := ParseApprovalMode(raw)

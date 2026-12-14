@@ -310,3 +310,99 @@ func TestCLISlashModeApprovalAndTUIDialogAndNonInteractiveFailClosed(t *testing.
 		t.Fatalf("expected fail-closed denial mentioning %q in tool messages: %+v", toolruntime.ErrApprovalPrompterUnavailable.Error(), niWS.Messages())
 	}
 }
+
+type stubDirectMCPTool struct {
+	name string
+}
+
+func (s stubDirectMCPTool) Spec() agent.ToolSpec { return agent.ToolSpec{Name: s.name} }
+func (s stubDirectMCPTool) Execute(context.Context, json.RawMessage, func(string)) ([]agent.Block, error) {
+	return nil, nil
+}
+
+func TestCLIProjectSwitchApprovalNarrowingAndMCPFallbackLookup(t *testing.T) {
+	ctx := t.Context()
+	home := t.TempDir()
+	projA := t.TempDir()
+	projB := t.TempDir()
+	projC := t.TempDir()
+	projD := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("DURA_HOME", home)
+
+	if err := os.WriteFile(filepath.Join(home, "settings.json"), []byte(`{"approvalMode":"auto"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for dir, cfg := range map[string]string{
+		projC: `{"approvalMode":"ask"}`,
+		projD: `{"approvalMode":"auto"}`,
+	} {
+		duraDir := filepath.Join(dir, ".dura")
+		if err := os.MkdirAll(duraDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(duraDir, "settings.json"), []byte(cfg), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	host := &toolHost{
+		cwd:      projA,
+		home:     home,
+		options:  options{offline: true},
+		stderr:   io.Discard,
+		commands: &commandSet{interactive: true},
+	}
+
+	loadRes := func(dir string) *resources.Resources {
+		res, err := resources.Load(dir, home, true)
+		if err != nil {
+			t.Fatalf("resources.Load(%s): %v", dir, err)
+		}
+		return res
+	}
+
+	// Start in projA -> approval=auto from user settings.json.
+	if err := host.initRuntimeFromSettings(ctx, loadRes(projA), nil); err != nil {
+		t.Fatalf("init projA: %v", err)
+	}
+	if host.currentApprovalMode() != policy.ApprovalAuto {
+		t.Fatalf("projA approval = %q, want auto", host.currentApprovalMode())
+	}
+	host.runtime.approvalState.Remember("mcp:srv__op", true)
+
+	// Switch to projB (no project approvalMode) -> clears memory, preserves active mode.
+	if err := host.initRuntimeFromSettings(ctx, loadRes(projB), nil); err != nil {
+		t.Fatalf("switch projB: %v", err)
+	}
+	if host.currentApprovalMode() != policy.ApprovalAuto {
+		t.Fatalf("projB approval = %q, want auto", host.currentApprovalMode())
+	}
+	if a, r := host.runtime.approvalState.Lookup("mcp:srv__op"); a || r {
+		t.Fatal("project switch must clear remembered approval memory")
+	}
+
+	// Switch to projC (project approvalMode=ask) -> narrows auto -> ask.
+	if err := host.initRuntimeFromSettings(ctx, loadRes(projC), nil); err != nil {
+		t.Fatalf("switch projC: %v", err)
+	}
+	if host.currentApprovalMode() != policy.ApprovalAsk {
+		t.Fatalf("projC approval = %q, want ask (project narrow-only)", host.currentApprovalMode())
+	}
+
+	// Switch to projD (project approvalMode=auto) -> must NOT relax ask -> auto.
+	if err := host.initRuntimeFromSettings(ctx, loadRes(projD), nil); err != nil {
+		t.Fatalf("switch projD: %v", err)
+	}
+	if host.currentApprovalMode() != policy.ApprovalAsk {
+		t.Fatalf("projD approval = %q, want ask (must not relax)", host.currentApprovalMode())
+	}
+
+	// lookupTool falls back to raw mcpTools when active tools only expose deferred mcp_tool_call.
+	rawMCP := stubDirectMCPTool{name: "srv__read_status"}
+	host.runtime.tools = nil
+	host.runtime.mcpTools = []agent.Tool{rawMCP}
+	if got := host.lookupTool("srv__read_status"); got == nil || got.Spec().Name != "srv__read_status" {
+		t.Fatalf("lookupTool fallback to mcpTools failed: got %v", got)
+	}
+}

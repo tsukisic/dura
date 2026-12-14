@@ -343,7 +343,7 @@ func (m *ApprovalMiddleware) PreToolUse(ctx context.Context, ev durablesession.P
 		ToolName:         targetToolName,
 		OriginalToolName: ev.ToolName,
 		RawInput:         effectiveArgs,
-		Summary:          buildApprovalSummary(targetToolName, effectiveArgs),
+		Summary:          buildApprovalSummary(targetToolName, ev.ToolName, effectiveArgs),
 		DisallowRemember: !rememberable,
 		RememberLabel:    rememberLabel,
 	})
@@ -437,7 +437,7 @@ func resolveTargetParentDir(args json.RawMessage, cwd string) (string, bool) {
 	return parent, true
 }
 
-func buildApprovalSummary(toolName string, args json.RawMessage) string {
+func buildApprovalSummary(toolName, originalToolName string, args json.RawMessage) string {
 	var fields map[string]any
 	if err := json.Unmarshal(args, &fields); err != nil || len(fields) == 0 {
 		return ""
@@ -459,11 +459,14 @@ func buildApprovalSummary(toolName string, args json.RawMessage) string {
 			raw = role
 		}
 	default:
-		if inner, ok := fields["arguments"]; ok && inner != nil {
-			if encoded, err := json.Marshal(inner); err == nil {
-				raw = string(encoded)
+		if originalToolName == mcpclient.DeferredToolCallName {
+			if inner, ok := fields["arguments"]; ok && inner != nil {
+				if encoded, err := json.Marshal(inner); err == nil {
+					raw = string(encoded)
+				}
 			}
-		} else {
+		}
+		if raw == "" {
 			raw = string(bytes.TrimSpace(args))
 		}
 	}

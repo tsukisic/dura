@@ -424,3 +424,58 @@ func TestTUIApprovalPrompterOptionsAndCancel(t *testing.T) {
 		t.Fatalf("canceled ctx: dec=%q err=%v, want cancelled/err", dec, err)
 	}
 }
+
+type fakeDirectMCPTool struct {
+	name     string
+	server   string
+	remote   string
+	readOnly bool
+}
+
+func (f fakeDirectMCPTool) Spec() agent.ToolSpec {
+	return agent.ToolSpec{Name: f.name}
+}
+
+func (f fakeDirectMCPTool) Execute(context.Context, json.RawMessage, func(string)) ([]agent.Block, error) {
+	return nil, nil
+}
+
+func (f fakeDirectMCPTool) RemoteName() string { return f.remote }
+func (f fakeDirectMCPTool) ServerName() string { return f.server }
+func (f fakeDirectMCPTool) IsReadOnly() bool   { return f.readOnly }
+
+func TestApprovalSummaryOnlyUnwrapsDeferredArguments(t *testing.T) {
+	ctx := t.Context()
+	state, err := NewApprovalState(policy.ApprovalExternal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompter := &stubApprovalPrompter{
+		handler: func(_ context.Context, _ ApprovalRequest) (ApprovalDecision, error) {
+			return ApprovalAllowOnce, nil
+		},
+	}
+	directTool := fakeDirectMCPTool{name: "srv__run_job", server: "srv", remote: "run_job", readOnly: false}
+	mw := NewApprovalMiddleware(ApprovalMiddlewareConfig{
+		State:       state,
+		Prompter:    prompter,
+		SandboxMode: func() policy.SandboxMode { return policy.SandboxWorkspaceWrite },
+		LookupTool: func(name string) agent.Tool {
+			if name == directTool.name {
+				return directTool
+			}
+			return nil
+		},
+	})
+	rawArgs := json.RawMessage(`{"target":"prod","arguments":["--force"]}`)
+	res, err := mw.PreToolUse(ctx, durablesession.PreToolUseEvent{
+		ToolName:  directTool.name,
+		Arguments: rawArgs,
+	})
+	if err != nil || res.Decision != durablesession.PreToolAllow || prompter.count() != 1 {
+		t.Fatalf("direct MCP call: res=%+v err=%v prompts=%d", res, err, prompter.count())
+	}
+	if !strings.Contains(prompter.last().Summary, `"target":"prod"`) {
+		t.Fatalf("direct MCP summary dropped sibling fields: %q", prompter.last().Summary)
+	}
+}

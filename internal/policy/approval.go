@@ -107,7 +107,7 @@ func RequiresApproval(approvalMode ApprovalMode, sandboxMode SandboxMode, toolNa
 		return false
 	}
 	if IsSubagentControlTool(toolName) {
-		return approvalMode == ApprovalAsk
+		return approvalMode != ApprovalExternal
 	}
 	if IsWorkspaceWriteTool(toolName) || IsShellTool(toolName) {
 		if approvalMode == ApprovalAsk {

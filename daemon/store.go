@@ -390,6 +390,18 @@ func ensureSupervisedRunsApprovalCheck(ctx context.Context, db *sql.DB) error {
 		return cause
 	}
 
+	// Re-check schema under the write lock in case a concurrent process
+	// completed the migration before this connection acquired BEGIN IMMEDIATE.
+	if err := conn.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'supervised_runs'`).Scan(&tableSQL); err != nil {
+		return rollback(fmt.Errorf("re-read supervised_runs schema: %w", err))
+	}
+	if strings.Contains(tableSQL, "'external'") {
+		if _, err := conn.ExecContext(ctx, `ROLLBACK`); err != nil {
+			return fmt.Errorf("release no-op supervised_runs migration lock: %w", err)
+		}
+		return nil
+	}
+
 	if _, err := conn.ExecContext(ctx, `DROP TABLE IF EXISTS supervised_runs_v2`); err != nil {
 		return rollback(fmt.Errorf("drop stale supervised_runs_v2: %w", err))
 	}

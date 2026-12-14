@@ -97,6 +97,10 @@ func TestRequiresApprovalTruthTable(t *testing.T) {
 			if got := RequiresApproval(ApprovalExternal, SandboxDangerFullAccess, tc.toolName, tc.isMCP, tc.isReadOnlyMC); got != tc.wantExtDFA {
 				t.Errorf("external/danger-full-access: got %v, want %v", got, tc.wantExtDFA)
 			}
+			// Unknown/malformed approval modes must fail closed on every non-read-only tool.
+			if got := RequiresApproval(ApprovalMode("bogus"), SandboxWorkspaceWrite, tc.toolName, tc.isMCP, tc.isReadOnlyMC); got != tc.wantAsk {
+				t.Errorf("unknown-mode/workspace-write: got %v, want %v", got, tc.wantAsk)
+			}
 		})
 	}
 }
@@ -204,7 +208,15 @@ func TestResolveApprovalModePrecedenceAndNarrowing(t *testing.T) {
 		t.Fatalf("explicit flag in non-interactive: got (%q, %v)", resFlag.ApprovalMode, err)
 	}
 
-	// 6. Invalid approvalMode in user settings returns an error.
+	// 6. Invalid approvalMode in user settings or DefaultApprovalMode returns an error.
+	if _, err := Resolve(ResolveInput{
+		HomeDir:             home,
+		CWD:                 cwd,
+		Source:              "cli",
+		DefaultApprovalMode: ApprovalMode("bogus"),
+	}); err == nil {
+		t.Fatal("expected error for invalid DefaultApprovalMode")
+	}
 	if err := os.WriteFile(filepath.Join(home, "settings.json"), []byte(`{"approvalMode":"bogus"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}

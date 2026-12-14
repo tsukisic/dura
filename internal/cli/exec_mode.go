@@ -225,8 +225,22 @@ func (h *toolHost) initRuntimeFromSettings(ctx context.Context, res *resources.R
 		}
 		h.runtime.approvalState = approvalState
 	} else {
-		// Switching projects clears remembered approvals so prior directory/MCP approvals do not leak.
+		// Switching projects clears remembered approvals so prior directory/MCP approvals do not leak,
+		// and honors any stricter project-level approvalMode (narrow-only unless --approval was explicit).
 		h.runtime.approvalState.ClearMemory()
+		if interactive && strings.TrimSpace(h.options.approvalMode) == "" {
+			if rawProj, ok := resolved.ProjectSettings["approvalMode"]; ok {
+				var projStr string
+				if err := json.Unmarshal(rawProj, &projStr); err == nil && strings.TrimSpace(projStr) != "" {
+					if projMode, err := policy.ParseApprovalMode(projStr); err == nil &&
+						policy.ApprovalStrictnessRank(projMode) > policy.ApprovalStrictnessRank(h.runtime.approvalState.Mode()) {
+						if err := h.runtime.approvalState.SetMode(projMode); err != nil {
+							return err
+						}
+					}
+				}
+			}
+		}
 	}
 	if h.runtime.tracePath == "" {
 		h.runtime.tracePath = eff.TraceFile
@@ -629,12 +643,18 @@ func (h *toolHost) setApprovalMode(mode policy.ApprovalMode) error {
 
 func (h *toolHost) lookupTool(name string) agent.Tool {
 	h.mu.Lock()
-	var tools []agent.Tool
+	var tools, mcpTools []agent.Tool
 	if h.runtime != nil {
 		tools = slices.Clone(h.runtime.tools)
+		mcpTools = slices.Clone(h.runtime.mcpTools)
 	}
 	h.mu.Unlock()
 	for _, tl := range tools {
+		if tl != nil && tl.Spec().Name == name {
+			return tl
+		}
+	}
+	for _, tl := range mcpTools {
 		if tl != nil && tl.Spec().Name == name {
 			return tl
 		}

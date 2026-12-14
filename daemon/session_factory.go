@@ -991,12 +991,21 @@ func (s *standardManagedSession) currentSandboxMode() policy.SandboxMode {
 	return policy.SandboxWorkspaceWrite
 }
 
-// lookupTool returns the live tool instance by name from the active catalog.
+// lookupTool returns the live tool instance by name from the active catalog,
+// falling back to the raw discovered MCP tool list so subagents that expose
+// direct MCP tools while the parent uses deferred mcp_tool_call still resolve
+// their RemoteToolInfo and trusted ReadOnlyTool metadata accurately.
 func (s *standardManagedSession) lookupTool(name string) agent.Tool {
 	s.mu.Lock()
 	tools := slices.Clone(s.tools)
+	mcpTools := slices.Clone(s.mcpTools)
 	s.mu.Unlock()
 	for _, tool := range tools {
+		if tool != nil && tool.Spec().Name == name {
+			return tool
+		}
+	}
+	for _, tool := range mcpTools {
 		if tool != nil && tool.Spec().Name == name {
 			return tool
 		}
