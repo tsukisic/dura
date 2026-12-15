@@ -109,8 +109,8 @@ func TestACPToolApprovalAskMode(t *testing.T) {
 			}
 			id := fmt.Sprintf("tc_%d", toolSeq.Add(1))
 			switch strings.TrimSpace(lastPromptText(req)) {
-			case "write", "write again":
-				return toolCallReply(id, "write", map[string]any{"path": "note.txt", "content": "hello from approval test"}), nil
+			case "edit", "write again":
+				return toolCallReply(id, "edit", map[string]any{"path": "note.txt", "content": "hello from approval test"}), nil
 			case "read":
 				return toolCallReply(id, "read", map[string]any{"path": "note.txt"}), nil
 			}
@@ -168,7 +168,7 @@ func TestACPToolApprovalAskMode(t *testing.T) {
 
 	// 1. reject_once blocks the write.
 	nextOutcome = "reject_once"
-	resp, _, notifs := c.promptText(sessionID, "write")
+	resp, _, notifs := c.promptText(sessionID, "edit")
 	if resp["error"] != nil {
 		t.Fatalf("prompt failed: %v", resp["error"])
 	}
@@ -199,7 +199,7 @@ func TestACPToolApprovalAskMode(t *testing.T) {
 
 	// 2. allow_once lets the same write through.
 	nextOutcome = "allow_once"
-	if resp, _, _ := c.promptText(sessionID, "write"); resp["error"] != nil {
+	if resp, _, _ := c.promptText(sessionID, "edit"); resp["error"] != nil {
 		t.Fatalf("prompt failed: %v", resp["error"])
 	}
 	if _, err := os.Stat(notePath); err != nil {
@@ -208,7 +208,7 @@ func TestACPToolApprovalAskMode(t *testing.T) {
 
 	// 3. allow_always is remembered per tool, so the next write asks nobody.
 	nextOutcome = "allow_always"
-	if resp, _, _ := c.promptText(sessionID, "write"); resp["error"] != nil {
+	if resp, _, _ := c.promptText(sessionID, "edit"); resp["error"] != nil {
 		t.Fatalf("prompt failed: %v", resp["error"])
 	}
 	if permits.Load() != 3 {
@@ -463,7 +463,7 @@ func TestACPApprovalAskGatesWritableSubagentWithShellHooks(t *testing.T) {
 						Content: []agent.Block{{
 							Type:      "tool_call",
 							ID:        "child-write-1",
-							Name:      "write",
+							Name:      "edit",
 							Arguments: json.RawMessage(`{"path":"child-blocked.txt","content":"must-not-write"}`),
 						}},
 					}, nil
@@ -481,7 +481,7 @@ func TestACPApprovalAskGatesWritableSubagentWithShellHooks(t *testing.T) {
 						Type:      "tool_call",
 						ID:        "root-spawn-1",
 						Name:      "spawn_subagent",
-						Arguments: json.RawMessage(`{"id":"worker-1","role":"worker","prompt":"write child-blocked.txt","wait":true}`),
+						Arguments: json.RawMessage(`{"id":"worker-1","sandbox":"workspace-write","prompt":"write child-blocked.txt","wait":true}`),
 					}},
 				}, nil
 			}

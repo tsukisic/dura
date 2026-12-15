@@ -14,6 +14,8 @@ import (
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/codingtools"
 	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/durablesession"
+	"github.com/tsukisic/dura/internal/procmanager"
 )
 
 // ErrWriteLeaseConflict is returned when a parent or subagent attempts to write to
@@ -96,6 +98,23 @@ func (m *TreeManager) AcquireWriteLease(ctx context.Context, ownerID, path strin
 	if err != nil {
 		return "", err
 	}
+	var key string
+	err = m.config().Processes.AdmitWrite(func(check func(string, string) error) error {
+		scope := root.SessionID()
+		if normalizeLeaseOwner(ownerID) != durable.RootConversationID {
+			scope = ""
+		}
+		if err := check(scope, canon); err != nil {
+			return err
+		}
+		var err error
+		key, err = acquireSessionWriteLease(ctx, root, ownerID, canon)
+		return err
+	})
+	return key, err
+}
+
+func acquireSessionWriteLease(ctx context.Context, root *durablesession.Session, ownerID, canon string) (string, error) {
 	ownerConvID := normalizeLeaseOwner(ownerID)
 	leaseKey, scope := ownerConvID, "subagent"
 	if ownerConvID == durable.RootConversationID {
@@ -127,6 +146,53 @@ func (m *TreeManager) ReleaseWriteLease(ctx context.Context, leaseKey string) er
 	return m.session().Transaction(ctx, func(tx *durable.Tx) error { return tx.DeleteWriteLease(leaseKey) })
 }
 
+// AcquireBackgroundWrite holds the root's existing write lease until the
+// process group settles. Root edit shares that owner, child turns do not.
+func (m *TreeManager) AcquireBackgroundWrite(ctx context.Context, target string) (func() error, error) {
+	if m == nil || m.session() == nil {
+		return nil, errors.New("orchestrate: background write requires an attached session")
+	}
+	root := m.session()
+	if id := procmanager.RootIDFromContext(ctx); id != "" && root.SessionID() != id {
+		return nil, errors.New("orchestrate: background write belongs to a retired session")
+	}
+	canon, err := CanonicalLeasePath(target)
+	if err != nil {
+		return nil, err
+	}
+	return m.config().Processes.ReserveWrite(ctx, root.SessionID(), root, canon, func() (func() error, error) {
+		key, err := acquireSessionWriteLease(ctx, root, durable.RootConversationID, canon)
+		if err != nil {
+			return nil, err
+		}
+		return func() error {
+			return root.Transaction(context.WithoutCancel(ctx), func(tx *durable.Tx) error {
+				return tx.DeleteWriteLease(key)
+			})
+		}, nil
+	})
+}
+
+func probeSessionWriteLeases(root *durablesession.Session) procmanager.LeaseProbe {
+	return func(ctx context.Context, path string) error {
+		err := root.Transaction(ctx, func(tx *durable.Tx) error {
+			// An empty owner would be normalized to root. Use a reserved
+			// sentinel so all leases in this other session are checked.
+			return checkWriteLeaseConflictTx(tx, ":", path)
+		})
+		if errors.Is(err, durable.ErrClosed) {
+			return nil
+		}
+		return err
+	}
+}
+
+func childWriteTransaction(ctx context.Context, root *durablesession.Session, processes *procmanager.Manager, fn func(*durable.Tx, func(string, string) error) error) error {
+	return processes.AdmitWrite(func(check func(string, string) error) error {
+		return root.Transaction(ctx, func(tx *durable.Tx) error { return fn(tx, check) })
+	})
+}
+
 func (m *TreeManager) withRootLease(ctx context.Context, toolName, workDir string, raw json.RawMessage, fn func() error) error {
 	target, err := resolveToolLeaseTarget(toolName, workDir, raw)
 	if err != nil {
@@ -144,7 +210,7 @@ func (m *TreeManager) withRootLease(ctx context.Context, toolName, workDir strin
 	return fn()
 }
 
-// WrapParentTools wraps parent mutating tools ("write", "edit", "bash") and any
+// WrapParentTools wraps parent mutating tools ("edit", "bash") and any
 // FileJournal ReplayContained recovery hooks against the unified write_leases table.
 func WrapParentTools(tools []agent.Tool, mgr *TreeManager, workDir string) []agent.Tool {
 	if mgr == nil || len(tools) == 0 {
@@ -152,7 +218,7 @@ func WrapParentTools(tools []agent.Tool, mgr *TreeManager, workDir string) []age
 	}
 	wrapped := make([]agent.Tool, len(tools))
 	for i, t := range tools {
-		if t != nil && (t.Spec().Name == "write" || t.Spec().Name == "edit" || t.Spec().Name == "bash") {
+		if t != nil && (t.Spec().Name == "edit" || t.Spec().Name == "bash") {
 			wrapped[i] = newLeasedParentTool(t, mgr, workDir)
 		} else {
 			wrapped[i] = t
@@ -239,4 +305,61 @@ func resolveToolLeaseTarget(toolName, workDir string, raw json.RawMessage) (stri
 		return "", fmt.Errorf("orchestrate: %s requires path argument", toolName)
 	}
 	return codingtools.ResolvePath(workDir, rawPath), nil
+}
+
+func validateChildWorkDir(ctx context.Context, parentWorkDir, requested string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	parentCanon, err := CanonicalLeasePath(parentWorkDir)
+	if err != nil {
+		return "", fmt.Errorf("orchestrate: invalid parent workDir: %w", err)
+	}
+	var target string
+	if strings.TrimSpace(requested) == "" {
+		target = parentCanon
+	} else {
+		rel, err := codingtools.ConfineRelativePath(parentCanon, requested)
+		if err != nil {
+			return "", fmt.Errorf("orchestrate: work_dir %q escapes parent workDir: %w", requested, err)
+		}
+		if rel == "." {
+			target = parentCanon
+		} else {
+			target = filepath.Join(parentCanon, rel)
+		}
+	}
+	targetCanon, err := CanonicalLeasePath(target)
+	if err != nil {
+		return "", err
+	}
+	if targetCanon != parentCanon && !isPathAncestor(parentCanon, targetCanon) {
+		return "", fmt.Errorf("orchestrate: work_dir %q escapes parent workDir %q", requested, parentCanon)
+	}
+	relToParent, err := filepath.Rel(parentCanon, targetCanon)
+	if err == nil && codingtools.IsRuntimeStoragePath(relToParent) {
+		return "", fmt.Errorf("orchestrate: work_dir %q targets protected database or journal directory", requested)
+	}
+	info, err := os.Stat(targetCanon)
+	if err != nil {
+		return "", fmt.Errorf("orchestrate: work_dir %q: %w", requested, err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("orchestrate: work_dir %q is not a directory", requested)
+	}
+	return targetCanon, nil
+}
+func appendToolVersion(inner agent.Tool, suffix string) string {
+	if v, ok := inner.(interface{ DurableToolVersion() string }); ok {
+		return v.DurableToolVersion() + suffix
+	}
+	return "1" + suffix
+}
+
+func decodeToolPathArg(raw json.RawMessage) (string, error) {
+	var args struct {
+		Path string `json:"path"`
+	}
+	err := json.Unmarshal(raw, &args)
+	return args.Path, err
 }

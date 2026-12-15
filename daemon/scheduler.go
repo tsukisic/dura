@@ -143,7 +143,7 @@ func (d *Daemon) TickScheduler(ctx context.Context) {
 }
 
 func (d *Daemon) launchQueueEventWorker(ctx context.Context, ev QueueEvent) {
-	if !d.claimQueueEventWorker(ev.ID) {
+	if !d.claimQueueEventWorker(ev.ID, ev.SessionID) {
 		return
 	}
 	d.wg.Add(1)

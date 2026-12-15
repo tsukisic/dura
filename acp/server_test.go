@@ -1114,7 +1114,7 @@ func TestACPToolCallLocationsAndDiff(t *testing.T) {
 			Message: &agent.Message{Role: "assistant", Content: []agent.Block{
 				{Type: "tool_call", ID: "tc-read", Name: "read", Arguments: json.RawMessage(`{"path":"README.md","offset":3}`)},
 				{Type: "tool_call", ID: "tc-edit", Name: "edit", Arguments: json.RawMessage(`{"path":"src/main.go"}`)},
-				{Type: "tool_call", ID: "tc-write", Name: "write", Arguments: json.RawMessage(`{"file_path":"notes.txt"}`)},
+				{Type: "tool_call", ID: "tc-write", Name: "edit", Arguments: json.RawMessage(`{"file_path":"notes.txt"}`)},
 			}},
 		})
 		s.emit(agent.Event{Type: agent.EventToolExecutionStart, ToolCallID: "tc-read", ToolName: "read"})
@@ -1138,14 +1138,14 @@ func TestACPToolCallLocationsAndDiff(t *testing.T) {
 		s.emit(end)
 
 		writePreview, err := json.Marshal(codingtools.ToolPreview{
-			Name: "write", Path: "notes.txt", StartLine: 1, NewText: &emptyText,
+			Name: "edit", Path: "notes.txt", StartLine: 1, NewText: &emptyText,
 		})
 		if err != nil {
 			t.Errorf("marshal write preview: %v", err)
 			return nil
 		}
-		s.emit(agent.Event{Type: agent.EventToolExecutionStart, ToolCallID: "tc-write", ToolName: "write"})
-		writeEnd := agent.ToolEndEvent("e-write", "write", agent.Message{
+		s.emit(agent.Event{Type: agent.EventToolExecutionStart, ToolCallID: "tc-write", ToolName: "edit"})
+		writeEnd := agent.ToolEndEvent("e-write", "edit", agent.Message{
 			Role: "tool", ToolCallID: "tc-write", Content: []agent.Block{{Type: "text", Text: "Successfully wrote to notes.txt"}},
 		})
 		writeEnd.ToolPreview = writePreview

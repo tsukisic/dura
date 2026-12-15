@@ -53,7 +53,8 @@ type SubagentRecord struct {
 	ID        string    `json:"id"`
 	ParentID  string    `json:"parentId,omitempty"`
 	Depth     int       `json:"depth"`
-	Mode      string    `json:"mode"` // "readonly" | "host" | "sandbox" | "explorer" | "worker"
+	Sandbox   string    `json:"sandbox"`
+	Network   bool      `json:"network,omitempty"`
 	WorkDir   string    `json:"workDir"`
 	Cancelled bool      `json:"cancelled"`
 	CreatedAt time.Time `json:"createdAt"`

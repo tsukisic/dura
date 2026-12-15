@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/tsukisic/dura/agent"
 )
 
 func TestEditPreviewUsesActualFileLines(t *testing.T) {
@@ -138,7 +140,7 @@ func TestEditPreviewOmitsOversizedPrePostImages(t *testing.T) {
 	}
 }
 
-func TestWritePreviewCarriesPrePostImages(t *testing.T) {
+func TestEditContentPreviewCarriesPrePostImages(t *testing.T) {
 	tests := []struct {
 		name       string
 		existing   *string
@@ -173,11 +175,11 @@ func TestWritePreviewCarriesPrePostImages(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			blocks, err := writeTool(t.Context(), dir, raw, nil)
+			blocks, err := editTool(t.Context(), dir, raw, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			preview, ok := DecodeToolPreview(blocks[0].ToolPreview, "write")
+			preview, ok := DecodeToolPreview(blocks[0].ToolPreview, "edit")
 			if !ok {
 				t.Fatalf("write result carries no preview: %q", blocks[0].Text)
 			}
@@ -211,3 +213,67 @@ func TestWritePreviewCarriesPrePostImages(t *testing.T) {
 }
 
 func ptr(value string) *string { return &value }
+
+func TestEditXORAndAtomicReplacement(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	for _, confined := range []bool{false, true} {
+		dir := t.TempDir()
+		tools, err := New(dir, []string{"edit"})
+		if confined {
+			b, backendErr := NewRestrictedHostBackend(dir, false)
+			if backendErr != nil {
+				t.Fatal(backendErr)
+			}
+			tools, err = NewWithBackend(b, []string{"edit"})
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		run := func(raw string) ([]agent.Block, error) {
+			return tools[0].Execute(t.Context(), json.RawMessage(raw), nil)
+		}
+		target := filepath.Join(dir, "sub", "file.txt")
+		if _, err := run(`{"path":"sub/file.txt","content":"line1\nline2\n"}`); err != nil {
+			t.Fatal(err)
+		}
+		for _, input := range []string{
+			`{"path":"sub/file.txt"}`,
+			`{"path":"sub/file.txt","edits":[]}`,
+			`{"path":"sub/file.txt","content":null}`,
+			`{"path":"sub/file.txt","content":"","edits":null}`,
+			`{"path":"sub/file.txt","content":"bad","edits":[{"oldText":"line1","newText":"bad"}]}`,
+			`{"path":"sub/file.txt","edits":[{"oldText":"line1","newText":"bad"},{"oldText":"missing","newText":"bad"}]}`,
+		} {
+			if _, err := run(input); err == nil {
+				t.Errorf("accepted invalid edit: %s", input)
+			}
+		}
+		original, err := os.Stat(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(target)
+		if err != nil || string(data) != "line1\nline2\n" {
+			t.Fatalf("invalid edits mutated file: %q, err = %v", data, err)
+		}
+		if _, err := run(`{"path":"sub/file.txt","edits":[{"oldText":"line1","newText":"new1"},{"oldText":"line2","newText":"new2"}]}`); err != nil {
+			t.Fatal(err)
+		}
+		edited, err := os.Stat(target)
+		if err != nil || os.SameFile(original, edited) {
+			t.Fatalf("targeted edit did not atomically replace the inode: %v", err)
+		}
+		blocks, err := run(`{"path":"sub/file.txt","content":"last\n"}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		preview, ok := DecodeToolPreview(blocks[0].ToolPreview, "edit")
+		if !ok || !strings.Contains(preview.Diff, "- 1 new1") || !strings.Contains(preview.Diff, "+ 1 last") {
+			t.Fatalf("overwrite diff = %+v", preview)
+		}
+		overwritten, err := os.Stat(target)
+		if err != nil || os.SameFile(edited, overwritten) {
+			t.Fatalf("content edit did not atomically replace the inode: %v", err)
+		}
+	}
+}

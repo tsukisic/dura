@@ -310,8 +310,8 @@ func TestACPExternalModeTightensOnDangerFullAccessAndBashHasTwoButtons(t *testin
 			}
 			id := fmt.Sprintf("tc_%d", seq.Add(1))
 			switch strings.TrimSpace(lastPromptText(req)) {
-			case "write":
-				return toolCallReply(id, "write", map[string]any{"path": "out.txt", "content": "ok"}), nil
+			case "edit":
+				return toolCallReply(id, "edit", map[string]any{"path": "out.txt", "content": "ok"}), nil
 			case "bash":
 				return toolCallReply(id, "bash", map[string]any{"command": "echo hi"}), nil
 			default:
@@ -350,7 +350,7 @@ func TestACPExternalModeTightensOnDangerFullAccessAndBashHasTwoButtons(t *testin
 	}
 
 	// 1. In default external + workspace-write, write executes without prompting!
-	if resp, _, _ := c.promptText(sessionID, "write"); resp["error"] != nil {
+	if resp, _, _ := c.promptText(sessionID, "edit"); resp["error"] != nil {
 		t.Fatalf("write in external/workspace-write failed: %v", resp["error"])
 	}
 	if _, err := os.Stat(filepath.Join(workDir, "out.txt")); err != nil {
@@ -367,11 +367,11 @@ func TestACPExternalModeTightensOnDangerFullAccessAndBashHasTwoButtons(t *testin
 	//    write now prompts with 4 options, and bash prompts with ONLY 2 options (and is never remembered).
 	mustCall(t, c, "session/set_mode", map[string]any{"sessionId": sessionID, "modeId": "danger-full-access"})
 
-	if resp, _, _ := c.promptText(sessionID, "write"); resp["error"] != nil {
+	if resp, _, _ := c.promptText(sessionID, "edit"); resp["error"] != nil {
 		t.Fatalf("write in external/danger-full-access: %v", resp["error"])
 	}
 	// Second write in same dir hits remembered allow_always (no prompt).
-	if resp, _, _ := c.promptText(sessionID, "write"); resp["error"] != nil {
+	if resp, _, _ := c.promptText(sessionID, "edit"); resp["error"] != nil {
 		t.Fatalf("second write: %v", resp["error"])
 	}
 	// First & second bash BOTH prompt with ONLY 2 options (even though handler returned allow_always!).
@@ -401,7 +401,7 @@ func TestACPExternalModeTightensOnDangerFullAccessAndBashHasTwoButtons(t *testin
 	//    MUST clear approval memory so write prompts again!
 	mustCall(t, c, "session/set_mode", map[string]any{"sessionId": sessionID, "modeId": "workspace-write"})
 	mustCall(t, c, "session/set_mode", map[string]any{"sessionId": sessionID, "modeId": "danger-full-access"})
-	if resp, _, _ := c.promptText(sessionID, "write"); resp["error"] != nil {
+	if resp, _, _ := c.promptText(sessionID, "edit"); resp["error"] != nil {
 		t.Fatalf("write after sandbox roundtrip: %v", resp["error"])
 	}
 	mu.Lock()

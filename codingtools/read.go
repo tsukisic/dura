@@ -19,31 +19,49 @@ import (
 var screenshotTime = regexp.MustCompile(`(?i) (AM|PM)\.`)
 
 func readTool(ctx context.Context, cwd string, raw json.RawMessage, _ func(string)) ([]agent.Block, error) {
+	return readFrom(ctx, raw, func(ctx context.Context, path string) (*os.File, string, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
+		target := resolveHostPath(cwd, strings.TrimPrefix(path, "@"))
+		file, err := os.Open(target)
+		return file, target, err
+	})
+}
+
+func readFrom(ctx context.Context, raw json.RawMessage, open func(context.Context, string) (*os.File, string, error)) (_ []agent.Block, retErr error) {
 	path, offset, limit, err := decodeReadArgs(raw)
 	if err != nil {
 		return nil, err
 	}
-	target := resolvePath(cwd, path)
-	file, err := os.Open(target)
-	if errors.Is(err, os.ErrNotExist) {
-		nfd := norm.NFD.String(target)
-		variants := []string{
-			screenshotTime.ReplaceAllString(target, "\u202f${1}."), nfd,
-			strings.ReplaceAll(target, "'", "’"), strings.ReplaceAll(nfd, "'", "’"),
-		}
-		for _, candidate := range variants {
-			if candidate != target {
-				if alternative, openErr := os.Open(candidate); openErr == nil {
-					file, err = alternative, nil
+	file, target, err := open(ctx, path)
+	if errors.Is(err, os.ErrNotExist) && !errors.Is(err, ErrSandboxPolicyDenied) {
+		// Try common macOS screenshot spellings, including combined variants.
+		// Each candidate goes through the same authorization and open boundary.
+		nfd := norm.NFD.String(path)
+		for _, spelling := range []string{path, nfd, strings.ReplaceAll(path, "'", "’"), strings.ReplaceAll(nfd, "'", "’")} {
+			for _, candidate := range []string{spelling, screenshotTime.ReplaceAllString(spelling, "\u202f${1}.")} {
+				if candidate == path {
+					continue
+				}
+				alt, resolved, openErr := open(ctx, candidate)
+				if openErr == nil {
+					file, target, err = alt, resolved, nil
 					break
 				}
+				if !errors.Is(openErr, os.ErrNotExist) || errors.Is(openErr, ErrSandboxPolicyDenied) {
+					return nil, openErr
+				}
+			}
+			if err == nil {
+				break
 			}
 		}
 	}
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = file.Close() }()
+	defer func() { retErr = errors.Join(retErr, file.Close()) }()
 
 	info, err := file.Stat()
 	if err != nil {
@@ -52,11 +70,11 @@ func readTool(ctx context.Context, cwd string, raw json.RawMessage, _ func(strin
 	if info.IsDir() {
 		return nil, fmt.Errorf("cannot read directory: %s", path)
 	}
-	var source io.Reader = file
-	if info.Mode().IsRegular() && info.Size() > 0 {
-		// Keep a regular-file read bounded to the size at open time.
-		source = io.NewSectionReader(file, 0, info.Size())
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("cannot read %s: expected a regular file", path)
 	}
+	// Keep the read bounded to the file size at open time.
+	source := io.NewSectionReader(file, 0, info.Size())
 	reader := bufio.NewReaderSize(source, 32*1024)
 	header, err := reader.Peek(4100)
 	if err != nil && !errors.Is(err, io.EOF) {
@@ -73,7 +91,7 @@ func readTool(ctx context.Context, cwd string, raw json.RawMessage, _ func(strin
 	end := int(^uint(0) >> 1)
 	if limit != nil {
 		end = max(start, start+boundedCount(*limit))
-		if *limit < 0 && info.Mode().IsRegular() && info.Size() > 0 {
+		if *limit < 0 {
 			// Pi's negative slice endpoint is relative to EOF.
 			total, _, _, countErr := readText(ctx, reader, 0, 0)
 			if countErr != nil {

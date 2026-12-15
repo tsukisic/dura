@@ -177,7 +177,11 @@ func TestE2E1SubprocessHelper(t *testing.T) {
 	if mode == "" {
 		return // no-op when running normal `go test`
 	}
-	t.Setenv("HOME", t.TempDir())
+	home := os.Getenv("DURA_E2E1_HOME")
+	if home == "" {
+		home = t.TempDir()
+	}
+	t.Setenv("HOME", home)
 	ctx := context.Background()
 	workDir := os.Getenv("DURA_E2E1_WORKDIR")
 	dbPath := os.Getenv("DURA_E2E1_DB")
@@ -231,17 +235,18 @@ func TestE2E1SubprocessHelper(t *testing.T) {
 					Type:      "tool_call",
 					ID:        "spawn-1",
 					Name:      "spawn_subagent",
-					Arguments: json.RawMessage(`{"id":"worker-1","mode":"host","prompt":"say hello","wait":true}`),
+					Arguments: json.RawMessage(`{"id":"worker-1","sandbox":"workspace-write","prompt":"say hello","wait":true}`),
 				}},
 				StopReason: "tool_use",
 			}, nil
 		}}
 		treeMgr := orchestrate.NewTreeManager(orchestrate.TreeConfig{
-			Provider:   prov,
-			Model:      "test-model",
-			WorkDir:    workDir,
-			ParentMode: "host",
-			MaxDepth:   1,
+			Provider:          prov,
+			Model:             "test-model",
+			WorkDir:           workDir,
+			SessionDB:         dbPath,
+			ParentSandboxMode: "danger-full-access",
+			MaxDepth:          1,
 		})
 		s, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
 			CWD:      workDir,
@@ -397,7 +402,8 @@ func TestE2E1_SIGKILLReplayContainedAutoResume(t *testing.T) {
 // (ActiveTurn=1, LastTurn=0, child DB not yet created) -> NOT misclassified as corrupted,
 // recovers cleanly to completion.
 func TestE2E1_SIGKILLWindow1FirstSubagentDispatch(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	home := t.TempDir()
+	t.Setenv("HOME", home)
 	ctx := context.Background()
 	root := shortTempDir(t)
 	dataDir := filepath.Join(root, "data")
@@ -411,6 +417,7 @@ func TestE2E1_SIGKILLWindow1FirstSubagentDispatch(t *testing.T) {
 	cmd := exec.Command(os.Args[0], "-test.run=^TestE2E1SubprocessHelper$")
 	cmd.Env = append(os.Environ(),
 		"DURA_E2E1_MODE=window1_subagent",
+		"DURA_E2E1_HOME="+home,
 		"DURA_E2E1_WORKDIR="+workDir,
 		"DURA_E2E1_DB="+dbPath,
 	)
@@ -480,7 +487,14 @@ func TestE2E1_SIGKILLWindow1FirstSubagentDispatch(t *testing.T) {
 	defer d.Close()
 
 	waitForCondition(t, 8*time.Second, "s-window1 completed", func() bool {
-		r, ok, _ := d.Store().GetSupervisedRun(ctx, "s-window1")
+		r, ok, err := d.Store().GetSupervisedRun(ctx, "s-window1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok && (r.State == daemon.RunStateNeedsAttention || r.State == daemon.RunStateFailed) {
+			events, err := d.Store().ListDaemonEvents(ctx, 10, "supervisor")
+			t.Fatalf("recovery stalled: run=%+v events=%+v err=%v", r, events, err)
+		}
 		return ok && r.State == daemon.RunStateCompleted
 	})
 
@@ -538,11 +552,11 @@ type subagentOnlySessionFactory struct {
 
 func (f *subagentOnlySessionFactory) BuildToolCatalog(_ context.Context, params daemon.SessionOpenParams) ([]agent.Tool, func() error, error) {
 	tm := orchestrate.NewTreeManager(orchestrate.TreeConfig{
-		Provider:   f.prov,
-		Model:      params.Model,
-		WorkDir:    params.CWD,
-		ParentMode: "host",
-		MaxDepth:   1,
+		Provider:          f.prov,
+		Model:             params.Model,
+		WorkDir:           params.CWD,
+		ParentSandboxMode: "danger-full-access",
+		MaxDepth:          1,
 	})
 	return tm.Tools(), nil, nil
 }
@@ -557,19 +571,15 @@ func (f *subagentOnlySessionFactory) BuildToolCandidate(ctx context.Context, nam
 		return errors.Join(errs...)
 	}
 	cfg := orchestrate.TreeConfig{
-		Provider:   f.prov,
-		Model:      params.Model,
-		WorkDir:    params.CWD,
-		ParentMode: "host",
-		MaxDepth:   1,
+		Provider: f.prov, Model: params.Model, WorkDir: params.CWD, SessionDB: params.SessionDB, JournalDir: orchestrate.DefaultJournalDir(params.SessionDB),
+		ParentSandboxMode: "danger-full-access", MaxDepth: 1,
 	}
 	if len(childConvIDs) > 0 {
-		tmpDir, err := os.MkdirTemp("", "e2e-fp-journal-*")
+		journal, err := filejournal.Open(params.CWD, orchestrate.DefaultJournalDir(params.SessionDB))
 		if err != nil {
 			return daemon.ToolCandidate{}, nil, err
 		}
-		closers = append(closers, func() error { return os.RemoveAll(tmpDir) })
-		cfg.StateDir = tmpDir
+		cfg.Journal = journal
 	}
 	tm := orchestrate.NewTreeManager(cfg)
 	cand := daemon.ToolCandidate{Name: name, Tools: tm.Tools()}
@@ -583,11 +593,11 @@ func (f *subagentOnlySessionFactory) BuildToolCandidate(ctx context.Context, nam
 	}
 	cand.ChildTools = make(map[string][]agent.Tool, len(childConvIDs))
 	for _, cid := range childConvIDs {
-		rec, ok := records[cid]
+		_, ok := records[cid]
 		if !ok {
 			continue
 		}
-		ct, closer, err := tm.BuildChildToolCatalog(ctx, rec)
+		ct, closer, err := tm.BuildChildToolCatalog(ctx, records, cid)
 		if err != nil {
 			_ = closeAll()
 			return daemon.ToolCandidate{}, nil, err
@@ -602,11 +612,11 @@ func (f *subagentOnlySessionFactory) BuildToolCandidate(ctx context.Context, nam
 
 func (f *subagentOnlySessionFactory) OpenSession(ctx context.Context, params daemon.SessionOpenParams) (daemon.ManagedSession, error) {
 	tm := orchestrate.NewTreeManager(orchestrate.TreeConfig{
-		Provider:   f.prov,
-		Model:      params.Model,
-		WorkDir:    params.CWD,
-		ParentMode: "host",
-		MaxDepth:   1,
+		Provider:          f.prov,
+		Model:             params.Model,
+		WorkDir:           params.CWD,
+		ParentSandboxMode: "danger-full-access",
+		MaxDepth:          1,
 	})
 	cfg := sdk.Config{
 		CWD:      params.CWD,

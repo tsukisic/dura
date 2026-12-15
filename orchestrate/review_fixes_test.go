@@ -42,7 +42,8 @@ func (p rfMockProvider) Stream(ctx context.Context, req agent.Request, emit func
 // Symlinks inside a subagent workDir pointing to external/protected .sqlite/.db/journal files
 // are rejected for read, write, edit, and journal Prepare/Recover without truncating originals.
 func TestP0_1_SubagentSymlinkProtectedFilesAndJournalRecoveryBlocked(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
+	t.Setenv("HOME", t.TempDir())
 	outerDir := t.TempDir()
 	workDir := filepath.Join(outerDir, "work")
 	if err := os.MkdirAll(filepath.Join(workDir, "s.subagents"), 0o755); err != nil {
@@ -88,20 +89,16 @@ func TestP0_1_SubagentSymlinkProtectedFilesAndJournalRecoveryBlocked(t *testing.
 		t.Fatal(err)
 	}
 
-	backend, err := newConfinedSubagentBackend(workDir, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rawTools, err := codingtools.NewWithBackend(backend, []string{"read", "write", "edit"})
-	if err != nil {
-		t.Fatal(err)
-	}
 	journalDir := filepath.Join(outerDir, "child.journal")
 	j, err := filejournal.Open(workDir, journalDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tools := wrapSubagentJournalTools(rawTools, backend, j)
+	mgr := NewTreeManager(TreeConfig{WorkDir: workDir, ParentSandboxMode: workspaceWrite, Journal: j, ParentAllowedTools: []string{"read", "edit"}})
+	tools, err := buildTestChildTools(t, mgr, ctx, nil, SubagentRecord{Sandbox: workspaceWrite, WorkDir: workDir, Depth: 1}, mgr.config())
+	if err != nil {
+		t.Fatal(err)
+	}
 	byName := make(map[string]agent.Tool, len(tools))
 	for _, tl := range tools {
 		byName[tl.Spec().Name] = tl
@@ -111,13 +108,13 @@ func TestP0_1_SubagentSymlinkProtectedFilesAndJournalRecoveryBlocked(t *testing.
 		if _, err := byName["read"].Execute(ctx, json.RawMessage(`{"path":"`+alias+`"}`), nil); err == nil {
 			t.Fatalf("read via symlink %q must be rejected", alias)
 		}
-		if _, err := byName["write"].Execute(ctx, json.RawMessage(`{"path":"`+alias+`","content":"PWNED"}`), nil); err == nil {
+		if _, err := byName["edit"].Execute(ctx, json.RawMessage(`{"path":"`+alias+`","content":"PWNED"}`), nil); err == nil {
 			t.Fatalf("write via symlink %q must be rejected", alias)
 		}
-		if _, err := byName["edit"].Execute(ctx, json.RawMessage(`{"path":"`+alias+`","oldText":"INTACT","newText":"PWNED"}`), nil); err == nil {
+		if _, err := byName["edit"].Execute(ctx, json.RawMessage(`{"path":"`+alias+`","edits":[{"oldText":"INTACT","newText":"PWNED"}]}`), nil); err == nil {
 			t.Fatalf("edit via symlink %q must be rejected", alias)
 		}
-		rec := byName["write"].(containedTool).ToolRecovery()
+		rec := byName["edit"].(containedTool).ToolRecovery()
 		if _, err := rec.Prepare(ctx, "k", json.RawMessage(`{"path":"`+alias+`","content":"PWNED"}`)); err == nil {
 			t.Fatalf("journal Prepare via symlink %q must be rejected", alias)
 		}
@@ -139,7 +136,7 @@ func TestP0_1_SubagentSymlinkProtectedFilesAndJournalRecoveryBlocked(t *testing.
 
 	// Test journal Recover tamper defense: prepare on safe.txt, then tamper meta.json
 	// to point to sub.sqlite and ../root.sqlite -> Recover MUST reject and leave files untouched.
-	writeRec := byName["write"].(containedTool).ToolRecovery()
+	writeRec := byName["edit"].(containedTool).ToolRecovery()
 	snapRef, err := writeRec.Prepare(ctx, "k-safe", json.RawMessage(`{"path":"safe.txt","content":"updated"}`))
 	if err != nil {
 		t.Fatalf("Prepare safe.txt: %v", err)
@@ -162,7 +159,7 @@ func TestP0_1_SubagentSymlinkProtectedFilesAndJournalRecoveryBlocked(t *testing.
 		}
 		err := writeRec.Recover(ctx, durable.ToolIntent{
 			ID:          "i1",
-			Name:        "write",
+			Name:        "edit",
 			Arguments:   json.RawMessage(`{"path":"safe.txt","content":"updated"}`),
 			SnapshotRef: snapRef,
 		})
@@ -178,10 +175,10 @@ func TestP0_1_SubagentSymlinkProtectedFilesAndJournalRecoveryBlocked(t *testing.
 	}
 }
 
-// TestP0_2_DowngradeToReadOnlyBlocksSendSubagentToHostChild verifies P0-2:
-// Spawning a host subagent in host mode works; after downgrading to readonly mode,
-// send_subagent targeting that host subagent is deterministically rejected.
-func TestP0_2_DowngradeToReadOnlyBlocksSendSubagentToHostChild(t *testing.T) {
+// TestP0_2_DowngradeToReadOnlyBlocksSendSubagentToWritableChild verifies P0-2:
+// A writable child can start under a writable parent. After the parent becomes read-only,
+// send_subagent targeting that writable subagent is deterministically rejected.
+func TestP0_2_DowngradeToReadOnlyBlocksSendSubagentToWritableChild(t *testing.T) {
 	ctx := context.Background()
 	workDir := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "root.sqlite")
@@ -206,7 +203,7 @@ func TestP0_2_DowngradeToReadOnlyBlocksSendSubagentToHostChild(t *testing.T) {
 					Type:      "tool_call",
 					ID:        "call-spawn",
 					Name:      "spawn_subagent",
-					Arguments: json.RawMessage(`{"id":"worker-w","mode":"host","prompt":"turn1","wait":true}`),
+					Arguments: json.RawMessage(`{"id":"worker-w","sandbox":"workspace-write","prompt":"turn1","wait":true}`),
 				}},
 			}, nil
 		case 2:
@@ -227,11 +224,11 @@ func TestP0_2_DowngradeToReadOnlyBlocksSendSubagentToHostChild(t *testing.T) {
 	}}
 
 	mgr := NewTreeManager(TreeConfig{
-		Provider:   prov,
-		Model:      "m",
-		WorkDir:    workDir,
-		ParentMode: "host",
-		MaxDepth:   1,
+		Provider:          prov,
+		Model:             "m",
+		WorkDir:           workDir,
+		ParentSandboxMode: "danger-full-access",
+		MaxDepth:          1,
 	})
 	s, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
 		Provider: prov, Model: "m", CWD: workDir, Tools: mgr.Tools(),
@@ -241,27 +238,27 @@ func TestP0_2_DowngradeToReadOnlyBlocksSendSubagentToHostChild(t *testing.T) {
 	}
 	defer s.Close()
 
-	// Turn 1 in host mode succeeds.
-	if err := s.Prompt(ctx, "spawn host worker"); err != nil {
+	// The first turn under the writable parent succeeds.
+	if err := s.Prompt(ctx, "spawn writable child"); err != nil {
 		t.Fatalf("Prompt 1: %v", err)
 	}
 
 	// Downgrade parent mode to readonly!
-	mgr.UpdateConfig(nil, "", "readonly", "", nil)
+	mgr.UpdateRuntimePolicy(TreeRuntimePolicy{ParentSandboxMode: readOnly})
 
-	// Turn 2 attempts send_subagent to existing host worker -> MUST be deterministically rejected!
+	// Turn 2 attempts send_subagent to existing writable child -> MUST be deterministically rejected!
 	if err := s.Prompt(ctx, "send follow-up after downgrade"); err != nil {
 		t.Fatalf("Prompt 2: %v", err)
 	}
-	if !strings.Contains(sendErrText, "readonly") {
+	if !strings.Contains(sendErrText, "read-only") {
 		t.Fatalf("expected readonly rejection on send_subagent, got %q", sendErrText)
 	}
 
 	// Also verify buildChildTools refuses host tools when downgraded to readonly.
 	if _, err := buildTestChildTools(t, mgr, t.Context(), s, SubagentRecord{
-		ID: "worker-w", Mode: "host", WorkDir: workDir,
+		ID: "worker-w", Sandbox: "workspace-write", WorkDir: workDir,
 	}, mgr.config()); err == nil {
-		t.Fatal("buildChildTools must refuse host tools when parent is downgraded to readonly")
+		t.Fatal("buildChildTools must refuse writable child tools when parent is downgraded to readonly")
 	}
 }
 
@@ -372,11 +369,11 @@ func TestP0_3_NestedCancelEnforcesStrictDescendantNoDeadlock(t *testing.T) {
 	}}
 
 	mgr := NewTreeManager(TreeConfig{
-		Provider:   prov,
-		Model:      "m",
-		WorkDir:    workDir,
-		ParentMode: "readonly",
-		MaxDepth:   2,
+		Provider:          prov,
+		Model:             "m",
+		WorkDir:           workDir,
+		ParentSandboxMode: "read-only",
+		MaxDepth:          2,
 	})
 	s, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
 		Provider: prov, Model: "m", CWD: workDir, Tools: mgr.Tools(),
@@ -468,11 +465,11 @@ func TestP1_Tree_2_SessionSwitchIsolatesHostBindings(t *testing.T) {
 	}}
 
 	mgr := NewTreeManager(TreeConfig{
-		Provider:   prov,
-		Model:      "m",
-		WorkDir:    workDir,
-		ParentMode: "readonly",
-		MaxDepth:   1,
+		Provider:          prov,
+		Model:             "m",
+		WorkDir:           workDir,
+		ParentSandboxMode: "read-only",
+		MaxDepth:          1,
 	})
 
 	sA, err := durablesession.OpenWithOptions(ctx, dbA, sdk.Config{
@@ -521,7 +518,7 @@ func TestP1_Tree_2_SessionSwitchIsolatesHostBindings(t *testing.T) {
 
 // TestP1_Tree_3_ParentJournalPrepareHoldsLeaseUntilCleanup verifies P1-Tree-3:
 // While a parent ReplayContained tool holds an unsettled intent in tools(status='intent', canonical_path),
-// a host subagent trying to acquire an overlapping directory write lease is rejected until it settles.
+// a writable subagent trying to acquire an overlapping directory write lease is rejected until it settles.
 func TestP1_Tree_3_ParentJournalPrepareHoldsLeaseUntilCleanup(t *testing.T) {
 	ctx := context.Background()
 	workDir := t.TempDir()
@@ -542,7 +539,7 @@ func TestP1_Tree_3_ParentJournalPrepareHoldsLeaseUntilCleanup(t *testing.T) {
 				Content: []agent.Block{{
 					Type:      "tool_call",
 					ID:        "tc-p1-tree-3",
-					Name:      "write",
+					Name:      "edit",
 					Arguments: json.RawMessage(`{"path":"target.txt","content":"v2"}`),
 				}},
 			}, nil
@@ -554,9 +551,9 @@ func TestP1_Tree_3_ParentJournalPrepareHoldsLeaseUntilCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	mgr := NewTreeManager(TreeConfig{
-		Provider: prov, Model: "m", WorkDir: workDir, ParentMode: "host", MaxDepth: 1, Journal: j,
+		Provider: prov, Model: "m", WorkDir: workDir, ParentSandboxMode: "danger-full-access", MaxDepth: 1, Journal: j,
 	})
-	rawWrite, err := codingtools.New(workDir, []string{"write"})
+	rawWrite, err := codingtools.New(workDir, []string{"edit"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -581,10 +578,10 @@ func TestP1_Tree_3_ParentJournalPrepareHoldsLeaseUntilCleanup(t *testing.T) {
 	}
 
 	// Step 2: While parent intent is unsettled, child host spawn on workDir MUST fail!
-	spawnTool := mgr.spawnTool(callerScope{}, mgr.config().effectiveSchemaVersion())
+	spawnTool := mgr.spawnTool(callerScope{})
 	_, spawnErr := spawnTool.ExecuteDurable(ctx, durabletool.ToolInvocation{
 		TaskID:    100,
-		Arguments: json.RawMessage(`{"id":"child-conflict","mode":"host","prompt":"write"}`),
+		Arguments: json.RawMessage(`{"id":"child-conflict","sandbox":"workspace-write","prompt":"edit"}`),
 	})
 	if !errors.Is(spawnErr, ErrWriteLeaseConflict) {
 		close(release)
@@ -636,7 +633,7 @@ func TestP1_Tree_5_DriverUnrecoverableFailureCleansRunningAndLease(t *testing.T)
 					Type:      "tool_call",
 					ID:        "sp-bad",
 					Name:      "spawn_subagent",
-					Arguments: json.RawMessage(`{"id":"bad-park","mode":"host","prompt":"fail","wait":true}`),
+					Arguments: json.RawMessage(`{"id":"bad-park","sandbox":"workspace-write","prompt":"fail","wait":true}`),
 				}},
 			}, nil
 		}
@@ -644,11 +641,11 @@ func TestP1_Tree_5_DriverUnrecoverableFailureCleansRunningAndLease(t *testing.T)
 	}}
 
 	mgr := NewTreeManager(TreeConfig{
-		Provider:   prov,
-		Model:      "m",
-		WorkDir:    workDir,
-		ParentMode: "host",
-		MaxDepth:   1,
+		Provider:          prov,
+		Model:             "m",
+		WorkDir:           workDir,
+		ParentSandboxMode: "danger-full-access",
+		MaxDepth:          1,
 	})
 	s, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
 		Provider: prov, Model: "m", CWD: workDir, Tools: mgr.Tools(),
@@ -677,10 +674,10 @@ func TestP1_Tree_5_DriverUnrecoverableFailureCleansRunningAndLease(t *testing.T)
 	_ = mgr.ReleaseWriteLease(ctx, lk)
 }
 
-// TestP1_Hook_3_HostSubagentInheritsParentPreToolUsePolicy verifies P1-Hook-3:
-// A host subagent inherits the parent's PreToolUse policy hook while keeping its own SessionID,
-// so delegating to a host subagent cannot bypass parent PreToolUse deny rules.
-func TestP1_Hook_3_HostSubagentInheritsParentPreToolUsePolicy(t *testing.T) {
+// TestP1_Hook_3_WritableSubagentInheritsParentPreToolUsePolicy verifies P1-Hook-3:
+// A writable subagent inherits the parent's PreToolUse policy hook while keeping its own SessionID,
+// so delegating to a writable subagent cannot bypass parent PreToolUse deny rules.
+func TestP1_Hook_3_WritableSubagentInheritsParentPreToolUsePolicy(t *testing.T) {
 	ctx := context.Background()
 	workDir := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "inherit-hook.sqlite")
@@ -695,7 +692,7 @@ func TestP1_Hook_3_HostSubagentInheritsParentPreToolUsePolicy(t *testing.T) {
 			mu.Lock()
 			hookEvents = append(hookEvents, ev)
 			mu.Unlock()
-			if ev.ToolName == "write" && strings.Contains(string(ev.Arguments), "forbidden.txt") {
+			if ev.ToolName == "edit" && strings.Contains(string(ev.Arguments), "forbidden.txt") {
 				return durablesession.PreToolUseResult{
 					Decision: durablesession.PreToolDeny,
 					Reason:   "parent policy forbids writing forbidden.txt",
@@ -722,7 +719,7 @@ func TestP1_Hook_3_HostSubagentInheritsParentPreToolUsePolicy(t *testing.T) {
 					Content: []agent.Block{{
 						Type:      "tool_call",
 						ID:        "c-w",
-						Name:      "write",
+						Name:      "edit",
 						Arguments: json.RawMessage(`{"path":"forbidden.txt","content":"bypass"}`),
 					}},
 				}, nil
@@ -736,7 +733,7 @@ func TestP1_Hook_3_HostSubagentInheritsParentPreToolUsePolicy(t *testing.T) {
 					Type:      "tool_call",
 					ID:        "sp-h",
 					Name:      "spawn_subagent",
-					Arguments: json.RawMessage(`{"id":"host-child","mode":"host","prompt":"try write","wait":true}`),
+					Arguments: json.RawMessage(`{"id":"host-child","sandbox":"workspace-write","prompt":"try write","wait":true}`),
 				}},
 			}, nil
 		}
@@ -744,11 +741,11 @@ func TestP1_Hook_3_HostSubagentInheritsParentPreToolUsePolicy(t *testing.T) {
 	}}
 
 	mgr := NewTreeManager(TreeConfig{
-		Provider:   prov,
-		Model:      "m",
-		WorkDir:    workDir,
-		ParentMode: "host",
-		MaxDepth:   1,
+		Provider:          prov,
+		Model:             "m",
+		WorkDir:           workDir,
+		ParentSandboxMode: "danger-full-access",
+		MaxDepth:          1,
 	})
 	sessOpts := mgr.SessionOptions()
 	sessOpts.Hooks = policyHooks // Installed on root session; host child must inherit it!
@@ -775,7 +772,7 @@ func TestP1_Hook_3_HostSubagentInheritsParentPreToolUsePolicy(t *testing.T) {
 	rootSID := s.SessionID()
 	sawChildWrite := false
 	for _, ev := range hookEvents {
-		if ev.ToolName == "write" {
+		if ev.ToolName == "edit" {
 			sawChildWrite = true
 			if ev.SessionID == "" || ev.SessionID == rootSID {
 				t.Fatalf("expected child PreToolUseEvent to carry child's own SessionID distinct from root %q, got %q", rootSID, ev.SessionID)
@@ -825,12 +822,12 @@ func TestP1_Hook_5_SlowSubagentStopNeverBlocksDriverOrClose(t *testing.T) {
 	}}
 
 	mgr := NewTreeManager(TreeConfig{
-		Provider:   prov,
-		Model:      "m",
-		WorkDir:    workDir,
-		ParentMode: "readonly",
-		MaxDepth:   1,
-		Hooks:      slowHooks,
+		Provider:          prov,
+		Model:             "m",
+		WorkDir:           workDir,
+		ParentSandboxMode: "read-only",
+		MaxDepth:          1,
+		Hooks:             slowHooks,
 	})
 	s, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
 		Provider: prov, Model: "m", CWD: workDir, Tools: mgr.Tools(),

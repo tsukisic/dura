@@ -18,7 +18,7 @@ type AgentInspection struct {
 	ID          string   `json:"id"`
 	ParentID    string   `json:"parent_id,omitempty"`
 	Depth       int      `json:"depth"`
-	Mode        string   `json:"mode"`
+	Sandbox     string   `json:"sandbox"`
 	WorkDir     string   `json:"work_dir"`
 	Running     bool     `json:"running"`
 	Cancelled   bool     `json:"cancelled"`
@@ -180,7 +180,7 @@ func inspectState(state SubagentTreeState, filterID string, project func(Subagen
 	out := make([]AgentInspection, 0, len(records))
 	for _, rec := range records {
 		item := AgentInspection{ID: rec.ID, ParentID: rec.ParentID, Depth: rec.Depth,
-			Mode: rec.Mode, WorkDir: rec.WorkDir, Cancelled: rec.Cancelled}
+			Sandbox: rec.Sandbox, WorkDir: rec.WorkDir, Cancelled: rec.Cancelled}
 		if err := project(rec, &item); err != nil {
 			return nil, fmt.Errorf("inspect subagent %q: %w", rec.ID, err)
 		}
@@ -213,7 +213,7 @@ func FormatTree(w io.Writer, agents []AgentInspection) error {
 			fmt.Sprintf("%s%s", indent, a.ID),
 			fmt.Sprintf("parent=%s", parent),
 			fmt.Sprintf("depth=%d", a.Depth),
-			fmt.Sprintf("mode=%s", a.Mode),
+			fmt.Sprintf("sandbox=%s", a.Sandbox),
 			fmt.Sprintf("state=%s", state),
 			fmt.Sprintf("turn=%d/%d", a.LastTurn, max(a.ActiveTurn, a.LastTurn)),
 		}

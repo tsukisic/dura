@@ -59,7 +59,16 @@ func (s *Server) recordClientHandshake(p InitializeParams) {
 		proto = ProtocolVersionV2
 	}
 	s.capsMu.Lock()
-	s.clientCaps = ClientCapabilities{ElicitationForm: declaresElicitationForm(raw)}
+	caps := ClientCapabilities{ElicitationForm: declaresElicitationForm(raw)}
+	if proto == ProtocolVersionV2 {
+		var requested ClientCapabilities
+		if json.Unmarshal(raw, &requested) == nil {
+			_, supported := s.backend.(detachingBackend)
+			caps.DuraLocal = supported && requested.DuraLocal
+			caps.DetachOnDisconnect = supported && requested.DetachOnDisconnect
+		}
+	}
+	s.clientCaps = caps
 	s.clientProto = proto
 	s.capsMu.Unlock()
 }

@@ -6,8 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -29,52 +29,100 @@ type replacement struct {
 	text       string
 }
 
+type editArgs struct {
+	path    string
+	edits   []editInput
+	content *string
+}
+
+func decodeEditArgs(raw json.RawMessage) (editArgs, error) {
+	var args struct {
+		Path    *string
+		Edits   json.RawMessage
+		Content json.RawMessage
+	}
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return editArgs{}, err
+	}
+	path, err := requireString(args.Path, "path")
+	if err != nil {
+		return editArgs{}, err
+	}
+	if strings.TrimSpace(path) == "" {
+		return editArgs{}, errors.New("edit path must not be empty")
+	}
+	if (args.Edits == nil) == (args.Content == nil) {
+		return editArgs{}, errors.New("edit requires exactly one of edits or content")
+	}
+	if args.Content != nil {
+		var content *string
+		if err := json.Unmarshal(args.Content, &content); err != nil {
+			return editArgs{}, err
+		}
+		if content == nil {
+			return editArgs{}, errors.New("content must be a string")
+		}
+		return editArgs{path: path, content: content}, nil
+	}
+	edits, err := parseEdits(args.Edits)
+	return editArgs{path: path, edits: edits}, err
+}
+
 func editTool(ctx context.Context, cwd string, raw json.RawMessage, _ func(string)) ([]agent.Block, error) {
-	path, edits, err := decodeEditArgs(raw)
+	args, err := decodeEditArgs(raw)
 	if err != nil {
 		return nil, err
 	}
-	target := resolvePath(cwd, path)
-	var outcome editOutcome
-	err = mutateFile(ctx, target, func() error {
-		file, err := os.OpenFile(target, os.O_RDWR, 0)
-		if err != nil {
-			return fmt.Errorf("could not edit file: %s: %w", path, err)
-		}
-		defer func() { _ = file.Close() }()
-		info, err := file.Stat()
-		if err != nil {
-			return err
-		}
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("could not edit file: %s is not a regular file", path)
-		}
-		rawContent, err := io.ReadAll(file)
-		if err != nil {
-			return fmt.Errorf("could not edit file: %s: %w", path, err)
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		outcome, err = applyFileEdits(rawContent, path, edits)
+	target, err := CanonicalMutationKey(resolvePath(cwd, args.path))
+	if err != nil {
+		return nil, err
+	}
+	var blocks []agent.Block
+	err = mutateFileWithKey(ctx, target, func() (retErr error) {
+		volume := filepath.VolumeName(target) + string(filepath.Separator)
+		rel, err := filepath.Rel(volume, target)
 		if err != nil {
 			return err
 		}
-		if err := ctx.Err(); err != nil {
+		root, err := os.OpenRoot(volume)
+		if err != nil {
 			return err
 		}
-		// Use the same descriptor for matching and writing so an outside
-		// symlink change cannot redirect the write to a different file.
-		if _, err := file.WriteAt([]byte(outcome.Final), 0); err != nil {
+		parent, base, err := openParentRootNoFollow(ctx, root, rel, args.content != nil)
+		if err != nil {
 			return err
 		}
-		err = file.Truncate(int64(len(outcome.Final)))
-		return errors.Join(err, ctx.Err())
+		defer func() { retErr = errors.Join(retErr, parent.Close()) }()
+
+		if args.content != nil {
+			blocks, err = overwriteInParent(ctx, parent, base, args.path, *args.content)
+			return err
+		}
+		apply, result := editTransform(args.path, args.edits)
+		if err := editFileInParentRoot(ctx, parent, base, args.path, apply); err != nil {
+			return fmt.Errorf("could not edit file: %s: %w", args.path, err)
+		}
+		blocks = result()
+		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	return editSuccessResult(path, len(edits), outcome), nil
+	return blocks, nil
+}
+
+func editTransform(path string, edits []editInput) (func([]byte) ([]byte, error), func() []agent.Block) {
+	var outcome editOutcome
+	return func(rawContent []byte) ([]byte, error) {
+			var err error
+			outcome, err = applyFileEdits(rawContent, path, edits)
+			if err != nil {
+				return nil, err
+			}
+			return []byte(outcome.Final), nil
+		}, func() []agent.Block {
+			return editSuccessResult(path, len(edits), outcome)
+		}
 }
 
 // editOutcome is the result of applying text replacements to one file.
@@ -132,31 +180,19 @@ func editSuccessResult(path string, count int, outcome editOutcome) []agent.Bloc
 	return previewResult(fmt.Sprintf("Successfully replaced %d block(s) in %s.", count, path), preview)
 }
 
-func parseEdits(raw json.RawMessage, legacy editInput) ([]editInput, error) {
+func parseEdits(raw json.RawMessage) ([]editInput, error) {
+	// Some model adapters encode the array as a JSON string.
 	raw = bytes.TrimSpace(raw)
-	if len(raw) != 0 && raw[0] == '"' {
+	if len(raw) > 0 && raw[0] == '"' {
 		var encoded string
 		if err := json.Unmarshal(raw, &encoded); err != nil {
 			return nil, err
 		}
-		raw = bytes.TrimSpace([]byte(encoded))
+		raw = []byte(encoded)
 	}
 	var edits []editInput
-	switch {
-	case len(raw) == 0 || bytes.Equal(raw, []byte("null")):
-	case raw[0] == '{':
-		var edit editInput
-		if err := json.Unmarshal(raw, &edit); err != nil {
-			return nil, err
-		}
-		edits = append(edits, edit)
-	default:
-		if err := json.Unmarshal(raw, &edits); err != nil {
-			return nil, err
-		}
-	}
-	if legacy.OldText != nil || legacy.NewText != nil {
-		edits = append(edits, legacy)
+	if err := json.Unmarshal(raw, &edits); err != nil {
+		return nil, err
 	}
 	if len(edits) == 0 {
 		return nil, errors.New("edit tool input is invalid: edits must contain at least one replacement")

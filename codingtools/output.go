@@ -63,13 +63,6 @@ func (o *headOutput) trailingNewline() {
 	}
 }
 
-func (o *headOutput) withNotices(notices ...string) string {
-	if o.limitedBy == byteLimit {
-		notices = append(notices, formatSize(maxBytes)+" limit reached")
-	}
-	return appendNotices(o.text.String(), notices)
-}
-
 func appendNotices(text string, notices []string) string {
 	if len(notices) == 0 {
 		return text

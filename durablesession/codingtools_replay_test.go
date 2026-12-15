@@ -17,11 +17,7 @@ func TestCodingToolReplayFingerprint(t *testing.T) {
 		fingerprint string
 	}{
 		{"read", durable.ReplaySafe, "665728c36d0b05d657303b682581721b2de48050405d3f389fb9b2a26cf3fb37"},
-		{"grep", durable.ReplaySafe, "3d55f98759565a6d40a14ba71fcb57f15544e44c4be9ae4783121e08744c3a5a"},
-		{"find", durable.ReplaySafe, "fb909f562fc6bfaf9c3d09a7e5a90a7eb24c9b50b5d485834bc6d30d087466c0"},
-		{"ls", durable.ReplaySafe, "43e6a97b94291669bc3468ccd8012c7e8735c11bf9d07b1e95e65cac9e3bf9de"},
-		{"write", durable.ReplayUnsafe, "e63783324359feafeaad0cee9e3baeb9951db4d714b5577c492a7e1bb9ca212e"},
-		{"edit", durable.ReplayUnsafe, "d11e75cd411a970a62cbb01a6b7faf9720f3f2859a73385b89dbeafd462a50ac"},
+		{"edit", durable.ReplayUnsafe, "d6d690cbd5fd73eee9d51341e9046603e985dd5dc7ec6629c2f744af976a959a"},
 		{"bash", durable.ReplayUnsafe, "4983faf86046d03474510ca6a9dc914f9b51f5bb7dc7a0a0861e37fe06a6f352"},
 	}
 	for _, test := range tests {

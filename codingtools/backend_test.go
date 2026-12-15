@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -62,24 +63,21 @@ func TestRestrictedBackendBlocksPathAndSymlinkEscapes(t *testing.T) {
 			t.Errorf("read should reject escape path %q", p)
 		}
 		wraw, _ := json.Marshal(map[string]string{"path": p, "content": "pwn"})
-		if _, err := byName["write"].Execute(context.Background(), wraw, nil); err == nil {
+		if _, err := byName["edit"].Execute(context.Background(), wraw, nil); err == nil {
 			t.Errorf("write should reject escape path %q", p)
 		}
-		lsraw, _ := json.Marshal(map[string]string{"path": p})
-		if _, err := byName["ls"].Execute(context.Background(), lsraw, nil); err == nil {
-			t.Errorf("ls should reject escape path %q", p)
-		}
+
 	}
 
-	// Legitimate relative read/write/edit succeed inside work.
+	// Legitimate relative read/edit succeed inside work.
 	blocks, err := byName["read"].Execute(context.Background(), json.RawMessage(`{"path":"hello.txt"}`), nil)
 	if err != nil || len(blocks) == 0 || !strings.Contains(blocks[0].Text, "hello world") {
 		t.Fatalf("legitimate read failed: %+v err=%v", blocks, err)
 	}
-	if _, err := byName["write"].Execute(context.Background(), json.RawMessage(`{"path":"sub/new.txt","content":"abc\n"}`), nil); err != nil {
+	if _, err := byName["edit"].Execute(context.Background(), json.RawMessage(`{"path":"sub/new.txt","content":"abc\n"}`), nil); err != nil {
 		t.Fatalf("legitimate write failed: %v", err)
 	}
-	if _, err := byName["edit"].Execute(context.Background(), json.RawMessage(`{"path":"sub/new.txt","oldText":"abc","newText":"xyz"}`), nil); err != nil {
+	if _, err := byName["edit"].Execute(context.Background(), json.RawMessage(`{"path":"sub/new.txt","edits":[{"oldText":"abc","newText":"xyz"}]}`), nil); err != nil {
 		t.Fatalf("legitimate edit failed: %v", err)
 	}
 	got, err := os.ReadFile(filepath.Join(work, "sub/new.txt"))
@@ -89,87 +87,34 @@ func TestRestrictedBackendBlocksPathAndSymlinkEscapes(t *testing.T) {
 }
 
 func TestTwoStageCapabilityConvergence(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	dir := t.TempDir()
 	roNames, err := ToolNames(ModeReadOnly)
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || !slices.Equal(roNames, []string{"read", "bash"}) {
+		t.Fatalf("read-only tool names = %v, err = %v", roNames, err)
 	}
-	for _, n := range roNames {
-		if n == "write" || n == "edit" || n == "bash" {
-			t.Fatalf("ModeReadOnly must not include %q", n)
-		}
-	}
-
 	roBackend, err := NewRestrictedHostBackend(dir, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := NewWithBackend(roBackend, []string{"read", "bash"}); err == nil {
-		t.Fatal("read-only backend must reject bash tool")
+	if _, err := NewWithBackend(roBackend, roNames); err == nil {
+		t.Fatal("read-only backend without a runner must reject explicit bash")
 	}
-	roTools, err := NewWithBackend(roBackend, roNames)
-	if err != nil || len(roTools) != 4 {
-		t.Fatalf("expected 4 read-only tools, got %d err=%v", len(roTools), err)
+	if _, err := roBackend.RunCommand(t.Context(), "true", 0, nil); !errors.Is(err, ErrSandboxUnavailable) {
+		t.Fatalf("read-only RunCommand without sandbox = %v", err)
 	}
-}
-
-func TestFindFallbackWhenFDMissingOrBrokenShim(t *testing.T) {
-	root := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(root, "sub/deep"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(root, ".git"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	_ = os.WriteFile(filepath.Join(root, ".git/config"), []byte("ignored"), 0o644)
-	_ = os.WriteFile(filepath.Join(root, "sub/deep/notes.md"), []byte("ok"), 0o644)
-	_ = os.WriteFile(filepath.Join(root, "README.md"), []byte("ok"), 0o644)
-
-	// 1. Broken fd shim on PATH (simulating unset mise fd shim).
-	fakeBin := t.TempDir()
-	brokenFD := filepath.Join(fakeBin, "fd")
-	if err := os.WriteFile(brokenFD, []byte("#!/bin/sh\necho 'mise ERROR No version is set for shim: fd' >&2\nexit 1\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", fakeBin)
-
-	roBackend, err := NewRestrictedHostBackend(root, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tools, err := NewWithBackend(roBackend, []string{"find"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	blocks, err := tools[0].Execute(context.Background(), json.RawMessage(`{"pattern":"*.md"}`), nil)
-	if err != nil {
-		t.Fatalf("find with broken fd shim failed: %v", err)
-	}
-	out := blocks[0].Text
-	if !strings.Contains(out, "README.md") || !strings.Contains(out, "sub/deep/notes.md") {
-		t.Fatalf("fallback find missed expected files: %q", out)
-	}
-	if strings.Contains(out, ".git") {
-		t.Fatalf("fallback find should skip .git: %q", out)
-	}
-
-	// 2. Empty PATH (no fd at all) + nested ** glob.
-	t.Setenv("PATH", t.TempDir())
-	blocks, err = tools[0].Execute(context.Background(), json.RawMessage(`{"pattern":"sub/**/*.md"}`), nil)
-	if err != nil {
-		t.Fatalf("find with empty PATH failed: %v", err)
-	}
-	if strings.TrimSpace(blocks[0].Text) != "sub/deep/notes.md" {
-		t.Fatalf("unexpected ** glob output: %q", blocks[0].Text)
+	tools, err := NewWithBackend(roBackend, nil)
+	if err != nil || len(tools) != 1 || tools[0].Spec().Name != "read" {
+		t.Fatalf("expected read-only fallback, got %v, err = %v", tools, err)
 	}
 }
 
 func TestLocalAndBackendDifferentialSemantics(t *testing.T) {
 	dir := t.TempDir()
-	// nil vs empty slice defaults: New(nil) -> 4, NewWithBackend(rw, nil) -> 7, empty non-nil -> 0
+	// nil selects defaults, empty non-nil selects no tools
 	localNil, err := New(dir, nil)
-	if err != nil || len(localNil) != 4 {
-		t.Fatalf("New(nil) = %d, err=%v; want 4", len(localNil), err)
+	if err != nil || len(localNil) != 3 {
+		t.Fatalf("New(nil) = %d, err=%v; want 3", len(localNil), err)
 	}
 	localEmpty, err := New(dir, []string{})
 	if err != nil || len(localEmpty) != 0 {
@@ -180,8 +125,8 @@ func TestLocalAndBackendDifferentialSemantics(t *testing.T) {
 		t.Fatal(err)
 	}
 	backendNil, err := NewWithBackend(rwBackend, nil)
-	if err != nil || len(backendNil) != 7 {
-		t.Fatalf("NewWithBackend(rw, nil) = %d, err=%v; want 7", len(backendNil), err)
+	if err != nil || len(backendNil) != 3 {
+		t.Fatalf("NewWithBackend(rw, nil) = %d, err=%v; want 3", len(backendNil), err)
 	}
 	backendEmpty, err := NewWithBackend(rwBackend, []string{})
 	if err != nil || len(backendEmpty) != 0 {
@@ -231,10 +176,10 @@ func TestLocalAndBackendDifferentialSemantics(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "backend.txt"), []byte(bomText), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := localNil[2].Execute(context.Background(), json.RawMessage(`{"path":"local.txt","edits":[{"oldText":"beta","newText":"BETA"}]}`), nil); err != nil {
+	if _, err := localNil[1].Execute(context.Background(), json.RawMessage(`{"path":"local.txt","edits":[{"oldText":"beta","newText":"BETA"}]}`), nil); err != nil {
 		t.Fatalf("local edit failed: %v", err)
 	}
-	if _, err := backendNil[2].Execute(context.Background(), json.RawMessage(`{"path":"backend.txt","edits":[{"oldText":"beta","newText":"BETA"}]}`), nil); err != nil {
+	if _, err := backendNil[1].Execute(context.Background(), json.RawMessage(`{"path":"backend.txt","edits":[{"oldText":"beta","newText":"BETA"}]}`), nil); err != nil {
 		t.Fatalf("backend edit failed: %v", err)
 	}
 	gotLocal, _ := os.ReadFile(filepath.Join(dir, "local.txt"))
@@ -312,17 +257,21 @@ func TestRestrictedHostBackendAtomicWriteAndPreview(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	tools, err := NewWithBackend(b, []string{"edit"})
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	// Preserve existing permissions on atomic overwrite and create nested parent dirs.
-	if err := b.WriteFile(context.Background(), "nested/sub/script.sh", []byte("#!/bin/sh\necho v1\n")); err != nil {
-		t.Fatalf("initial WriteFile: %v", err)
+	if _, err := executeTool(t, tools[0], map[string]string{"path": "nested/sub/script.sh", "content": "#!/bin/sh\necho v1\n"}); err != nil {
+		t.Fatalf("initial content edit: %v", err)
 	}
 	scriptPath := filepath.Join(dir, "nested", "sub", "script.sh")
 	if err := os.Chmod(scriptPath, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.WriteFile(context.Background(), "nested/sub/script.sh", []byte("#!/bin/sh\necho v2\n")); err != nil {
-		t.Fatalf("overwrite WriteFile: %v", err)
+	if _, err := executeTool(t, tools[0], map[string]string{"path": "nested/sub/script.sh", "content": "#!/bin/sh\necho v2\n"}); err != nil {
+		t.Fatalf("overwrite content edit: %v", err)
 	}
 	info, err := os.Stat(scriptPath)
 	if err != nil {
@@ -345,11 +294,7 @@ func TestRestrictedHostBackendAtomicWriteAndPreview(t *testing.T) {
 		}
 	}
 
-	// Verify backendWrite emits the same ToolPreview (Content/Notice) as local writeTool.
-	tools, err := NewWithBackend(b, []string{"write"})
-	if err != nil {
-		t.Fatal(err)
-	}
+	// Large content edits still expose a bounded diff.
 	var longContent strings.Builder
 	for i := range maxLines + 20 {
 		fmt.Fprintf(&longContent, "row-%d\n", i)
@@ -357,14 +302,14 @@ func TestRestrictedHostBackendAtomicWriteAndPreview(t *testing.T) {
 	args, _ := json.Marshal(map[string]string{"path": "preview.txt", "content": longContent.String()})
 	blocks, err := tools[0].Execute(context.Background(), args, nil)
 	if err != nil {
-		t.Fatalf("backendWrite: %v", err)
+		t.Fatalf("content edit: %v", err)
 	}
-	preview, ok := DecodeToolPreview(blocks[0].ToolPreview, "write")
+	preview, ok := DecodeToolPreview(blocks[0].ToolPreview, "edit")
 	if !ok {
-		t.Fatalf("backendWrite missing ToolPreview in blocks: %+v", blocks)
+		t.Fatalf("content edit missing ToolPreview in blocks: %+v", blocks)
 	}
-	if preview.Name != "write" || preview.Path != "preview.txt" || preview.Content == "" || !strings.Contains(preview.Notice, "Showing first") {
-		t.Fatalf("unexpected backendWrite preview: %+v", preview)
+	if preview.Name != "edit" || preview.Path != "preview.txt" || !strings.Contains(preview.Diff, "Diff truncated") {
+		t.Fatalf("unexpected content edit preview: %+v", preview)
 	}
 }
 
@@ -372,6 +317,10 @@ func TestRestrictedHostBackendPreservesExactPermsAndSymlinkBinding(t *testing.T)
 	t.Setenv("HOME", t.TempDir())
 	dir := t.TempDir()
 	b, err := NewRestrictedHostBackend(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tools, err := NewWithBackend(b, []string{"edit"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -384,17 +333,15 @@ func TestRestrictedHostBackendPreservesExactPermsAndSymlinkBinding(t *testing.T)
 	if err := os.Chmod(widePath, 0o666); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.WriteFile(context.Background(), "wide.txt", []byte("v2\n")); err != nil {
-		t.Fatalf("WriteFile 0666: %v", err)
+	if _, err := executeTool(t, tools[0], map[string]string{"path": "wide.txt", "content": "v2\n"}); err != nil {
+		t.Fatalf("content edit 0666: %v", err)
 	}
 	if info, err := os.Stat(widePath); err != nil || info.Mode().Perm() != 0o666 {
 		t.Fatalf("overwritten mode = %o, want 0666 (err=%v)", info.Mode().Perm(), err)
 	}
 
-	if err := b.EditFile(context.Background(), "wide.txt", func(in []byte) ([]byte, error) {
-		return []byte(strings.ReplaceAll(string(in), "v2", "v3")), nil
-	}); err != nil {
-		t.Fatalf("EditFile 0666: %v", err)
+	if _, err := tools[0].Execute(t.Context(), json.RawMessage(`{"path":"wide.txt","edits":[{"oldText":"v2","newText":"v3"}]}`), nil); err != nil {
+		t.Fatalf("targeted edit 0666: %v", err)
 	}
 	if info, err := os.Stat(widePath); err != nil || info.Mode().Perm() != 0o666 {
 		t.Fatalf("edited mode = %o, want 0666 (err=%v)", info.Mode().Perm(), err)
@@ -409,8 +356,8 @@ func TestRestrictedHostBackendPreservesExactPermsAndSymlinkBinding(t *testing.T)
 		t.Fatal(err)
 	}
 	defer func() { _ = os.Chmod(zeroPath, 0o600) }()
-	if err := b.WriteFile(context.Background(), "zero.txt", []byte("z2")); err != nil {
-		t.Fatalf("WriteFile 0000: %v", err)
+	if _, err := executeTool(t, tools[0], map[string]string{"path": "zero.txt", "content": "z2"}); err != nil {
+		t.Fatalf("content edit 0000: %v", err)
 	}
 	if info, err := os.Stat(zeroPath); err != nil || info.Mode().Perm() != 0o000 {
 		t.Fatalf("overwritten 0000 mode = %o, want 0000 (err=%v)", info.Mode().Perm(), err)
@@ -431,10 +378,6 @@ func TestRestrictedHostBackendPreservesExactPermsAndSymlinkBinding(t *testing.T)
 		t.Fatal(err)
 	}
 
-	tools, err := NewWithBackend(b, []string{"edit"})
-	if err != nil {
-		t.Fatal(err)
-	}
 	editTool := tools[0]
 
 	lockHeld := make(chan struct{})
@@ -455,7 +398,7 @@ func TestRestrictedHostBackendPreservesExactPermsAndSymlinkBinding(t *testing.T)
 
 	editDone := make(chan error, 1)
 	go func() {
-		_, err := editTool.Execute(context.Background(), json.RawMessage(`{"path":"link.txt","oldText":"world","newText":"A"}`), nil)
+		_, err := editTool.Execute(context.Background(), json.RawMessage(`{"path":"link.txt","edits":[{"oldText":"world","newText":"A"}]}`), nil)
 		editDone <- err
 	}()
 
@@ -510,14 +453,14 @@ func waitMutationQueueLen(t *testing.T, key string, want int, earlyDone <-chan e
 
 func TestBackendWriteAndEditRejectInPlaceSymlinkSwapAfterLock(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	for _, op := range []string{"write", "edit"} {
+	for _, op := range []string{"content", "edits"} {
 		t.Run(op, func(t *testing.T) {
 			dir := t.TempDir()
 			b, err := NewRestrictedHostBackend(dir, false)
 			if err != nil {
 				t.Fatal(err)
 			}
-			tools, err := NewWithBackend(b, []string{op})
+			tools, err := NewWithBackend(b, []string{"edit"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -551,10 +494,10 @@ func TestBackendWriteAndEditRejectInPlaceSymlinkSwapAfterLock(t *testing.T) {
 			opDone := make(chan error, 1)
 			go func() {
 				var raw json.RawMessage
-				if op == "write" {
+				if op == "content" {
 					raw = json.RawMessage(`{"path":"a.txt","content":"overwritten\n"}`)
 				} else {
-					raw = json.RawMessage(`{"path":"a.txt","oldText":"world","newText":"B"}`)
+					raw = json.RawMessage(`{"path":"a.txt","edits":[{"oldText":"world","newText":"B"}]}`)
 				}
 				_, err := tl.Execute(context.Background(), raw, nil)
 				opDone <- err
@@ -612,8 +555,8 @@ func TestRestrictedHostBackendRejectsReplacedWorkspaceRootIdentity(t *testing.T)
 	if err := os.Symlink(other, work); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.WriteLockedRel(context.Background(), "pwn.txt", []byte("nope")); err == nil || !strings.Contains(err.Error(), "identity changed") {
-		t.Fatalf("WriteLockedRel after root replacement = %v, want identity changed error", err)
+	if _, err := b.OverwriteLockedRel(t.Context(), "pwn.txt", "pwn.txt", "nope"); err == nil || !strings.Contains(err.Error(), "identity changed") {
+		t.Fatalf("OverwriteLockedRel after root replacement = %v, want identity changed error", err)
 	}
 	if _, err := os.Stat(filepath.Join(other, "pwn.txt")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("replaced root was unexpectedly written: stat err = %v", err)

@@ -48,7 +48,7 @@ func ApprovalStrictnessRank(m ApprovalMode) int {
 // host-interactive tool that never requires approval.
 func IsReadOnlyBuiltinTool(name string) bool {
 	switch name {
-	case "read", "grep", "find", "ls",
+	case "read", "bash_io",
 		"update_plan", "ask_user",
 		"mcp_tool_search",
 		"wait_subagents", "inspect_subagent":
@@ -73,7 +73,7 @@ func IsSubagentControlTool(name string) bool {
 // IsWorkspaceWriteTool reports whether name is a built-in workspace file
 // mutation tool.
 func IsWorkspaceWriteTool(name string) bool {
-	return name == "write" || name == "edit"
+	return name == "edit"
 }
 
 // IsShellTool reports whether name is the built-in shell execution tool.
@@ -91,9 +91,10 @@ func IsShellTool(name string) bool {
 //   - Built-in read-only tools: always allow.
 //   - Subagent write/control tools (spawn_subagent, send_subagent, cancel_subagent):
 //     allow in external (any sandbox), require approval in ask.
-//   - Workspace write tools (write, edit) and shell (bash):
+//   - Workspace write (edit) and shell (bash):
 //     allow in external + (read-only | workspace-write); require approval in
-//     external + danger-full-access (or unknown sandbox) and in ask.
+//     external + danger-full-access (or unknown sandbox) and in ask, except
+//     that read-only bash always runs in an OS sandbox and is exempt.
 //   - Any other non-read-only/unknown tool: fail-closed (require approval in
 //     external and ask).
 func RequiresApproval(approvalMode ApprovalMode, sandboxMode SandboxMode, toolName string, isMCP, isReadOnlyMCP bool) bool {
@@ -111,7 +112,7 @@ func RequiresApproval(approvalMode ApprovalMode, sandboxMode SandboxMode, toolNa
 	}
 	if IsWorkspaceWriteTool(toolName) || IsShellTool(toolName) {
 		if approvalMode == ApprovalAsk {
-			return true
+			return toolName != "bash" || sandboxMode != SandboxReadOnly
 		}
 		if approvalMode == ApprovalExternal {
 			return sandboxMode != SandboxReadOnly && sandboxMode != SandboxWorkspaceWrite

@@ -355,7 +355,7 @@ func TestACPDaemonV2SubagentLifecycleAndBackground(t *testing.T) {
 						Type:      "tool_call",
 						ID:        "call-spawn",
 						Name:      "spawn_subagent",
-						Arguments: json.RawMessage(`{"id":"sub-e2e","prompt":"do the thing","role":"explorer","wait":false}`),
+						Arguments: json.RawMessage(`{"id":"sub-e2e","prompt":"do the thing","wait":false}`),
 					}},
 				}, nil
 			}
@@ -450,7 +450,7 @@ func TestACPDaemonV2SubagentLifecycleAndBackground(t *testing.T) {
 			if state["state"] != "idle" || state["stopReason"] != "end_turn" {
 				t.Fatalf("settled subagent_update = %v", update)
 			}
-			if title, _ := update["title"].(string); !strings.Contains(title, "explorer sub-e2e: do the thing") {
+			if title, _ := update["title"].(string); !strings.Contains(title, "read-only sub-e2e: do the thing") {
 				t.Fatalf("settled subagent_update title = %q, want full subagent title", title)
 			}
 			sawEnd = true

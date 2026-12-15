@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -178,7 +177,7 @@ func TestSandboxPolicyNormalizeHashAndEscape(t *testing.T) {
 	}
 }
 
-func TestSandboxToolsThreeTierPolicyAndOpenProbeZero(t *testing.T) {
+func TestSandboxToolsThreeTierPolicy(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
 	canonRoot, err := filepath.EvalSymlinks(root)
@@ -219,16 +218,6 @@ func TestSandboxToolsThreeTierPolicyAndOpenProbeZero(t *testing.T) {
 		t.Fatalf("unexpected backend Version: %q", backend.Version())
 	}
 
-	var (
-		probeMu     sync.Mutex
-		probedPaths []string
-	)
-	backend.SetOpenProbe(func(p string) {
-		probeMu.Lock()
-		probedPaths = append(probedPaths, filepath.Clean(p))
-		probeMu.Unlock()
-	})
-
 	names, err := ToolNames(ModeExecute)
 	if err != nil {
 		t.Fatal(err)
@@ -242,8 +231,8 @@ func TestSandboxToolsThreeTierPolicyAndOpenProbeZero(t *testing.T) {
 		byName[tl.Spec().Name] = tl
 	}
 
-	// 1. Normal file write/edit/read succeeds.
-	if _, err := byName["write"].Execute(ctx, json.RawMessage(`{"path":"src/new.txt","content":"hello world\n"}`), nil); err != nil {
+	// 1. Normal file edit and read succeeds.
+	if _, err := byName["edit"].Execute(ctx, json.RawMessage(`{"path":"src/new.txt","content":"hello world\n"}`), nil); err != nil {
 		t.Fatalf("write normal file: %v", err)
 	}
 	if _, err := byName["edit"].Execute(ctx, json.RawMessage(`{"path":"src/new.txt","edits":[{"oldText":"world","newText":"sandbox"}]}`), nil); err != nil {
@@ -254,11 +243,11 @@ func TestSandboxToolsThreeTierPolicyAndOpenProbeZero(t *testing.T) {
 		t.Fatalf("read normal file: out=%+v err=%v", readOut, err)
 	}
 
-	// 2. DenyWrite: write/edit rejected for both existing (.env, .git/hooks/pre-commit) and missing (.dura/cfg.json),
+	// 2. DenyWrite: both edit modes are rejected for both existing (.env, .git/hooks/pre-commit) and missing (.dura/cfg.json),
 	//    while existing .env & .git/hooks/pre-commit remain readable!
 	for _, target := range []string{".env", ".git/hooks/pre-commit", ".dura/cfg.json"} {
 		args, _ := json.Marshal(map[string]string{"path": target, "content": "pwned"})
-		if _, err := byName["write"].Execute(ctx, args, nil); !errors.Is(err, ErrSandboxPolicyDenied) {
+		if _, err := byName["edit"].Execute(ctx, args, nil); !errors.Is(err, ErrSandboxPolicyDenied) {
 			t.Fatalf("write %q should fail with ErrSandboxPolicyDenied, got %v", target, err)
 		}
 	}
@@ -274,65 +263,18 @@ func TestSandboxToolsThreeTierPolicyAndOpenProbeZero(t *testing.T) {
 	if _, err := byName["read"].Execute(ctx, json.RawMessage(`{"path":"secrets/cred.txt"}`), nil); !errors.Is(err, ErrSandboxPolicyDenied) {
 		t.Fatalf("read DenyRead file should fail with ErrSandboxPolicyDenied, got %v", err)
 	}
+	if _, err := byName["edit"].Execute(ctx, json.RawMessage(`{"path":"secrets/cred.txt","content":"replace"}`), nil); !errors.Is(err, ErrSandboxPolicyDenied) {
+		t.Fatalf("edit must not read a denied preimage: %v", err)
+	}
 
 	// 4. ProtectedPaths: BOTH read and write denied.
 	if _, err := byName["read"].Execute(ctx, json.RawMessage(`{"path":"session_store/session.sqlite"}`), nil); !errors.Is(err, ErrSandboxPolicyDenied) {
 		t.Fatalf("read ProtectedPaths file should fail with ErrSandboxPolicyDenied, got %v", err)
 	}
-	if _, err := byName["write"].Execute(ctx, json.RawMessage(`{"path":"session_store/new.db","content":"x"}`), nil); !errors.Is(err, ErrSandboxPolicyDenied) {
+	if _, err := byName["edit"].Execute(ctx, json.RawMessage(`{"path":"session_store/new.db","content":"x"}`), nil); !errors.Is(err, ErrSandboxPolicyDenied) {
 		t.Fatalf("write ProtectedPaths file should fail with ErrSandboxPolicyDenied, got %v", err)
 	}
 
-	// 5. ls filters DenyRead and ProtectedPaths entries, keeps normal + readable DenyWrite entries.
-	lsOut, err := byName["ls"].Execute(ctx, json.RawMessage(`{"path":"."}`), nil)
-	if err != nil {
-		t.Fatalf("ls root: %v", err)
-	}
-	lsText := lsOut[0].Text
-	if strings.Contains(lsText, "secrets") || strings.Contains(lsText, "session_store") {
-		t.Fatalf("ls leaked denied/protected entries:\n%s", lsText)
-	}
-	if !strings.Contains(lsText, "src/") || !strings.Contains(lsText, ".env") {
-		t.Fatalf("ls missing expected readable entries:\n%s", lsText)
-	}
-
-	// 6. Pure-Go grep & find from ".": must find public + readable DenyWrite, NEVER leak DenyRead/ProtectedPaths,
-	//    and openProbe count on ALL DenyRead/ProtectedPaths paths & descendants must be STRICTLY 0!
-	grepOut, err := byName["grep"].Execute(ctx, json.RawMessage(`{"pattern":"NEEDLE_","path":"."}`), nil)
-	if err != nil {
-		t.Fatalf("grep root: %v", err)
-	}
-	grepText := grepOut[0].Text
-	if !strings.Contains(grepText, "NEEDLE_PUBLIC") || !strings.Contains(grepText, "NEEDLE_DENYWRITE_READABLE") {
-		t.Fatalf("grep missing expected readable matches:\n%s", grepText)
-	}
-	if strings.Contains(grepText, "NEEDLE_DENYREAD") || strings.Contains(grepText, "NEEDLE_PROTECTED") {
-		t.Fatalf("grep leaked denied/protected content:\n%s", grepText)
-	}
-
-	findOut, err := byName["find"].Execute(ctx, json.RawMessage(`{"pattern":"*","path":"."}`), nil)
-	if err != nil {
-		t.Fatalf("find root: %v", err)
-	}
-	findText := findOut[0].Text
-	if strings.Contains(findText, "secrets") || strings.Contains(findText, "session_store") {
-		t.Fatalf("find leaked denied/protected paths:\n%s", findText)
-	}
-
-	// Assert openProbe count on DenyRead & ProtectedPaths is strictly 0.
-	secretsDir := filepath.Join(canonRoot, "secrets")
-	sessionDir := filepath.Join(canonRoot, "session_store")
-	probeMu.Lock()
-	snapshot := slices.Clone(probedPaths)
-	probeMu.Unlock()
-	if len(snapshot) == 0 {
-		t.Fatal("expected openProbe to observe normal directory/file opens")
-	}
-	for _, p := range snapshot {
-		if pathMatchesOrWithin(secretsDir, p) || pathMatchesOrWithin(sessionDir, p) {
-			t.Fatalf("openProbe observed forbidden open attempt on %q (must be strictly 0!)", p)
-		}
-	}
 }
 
 func TestBwrapArgsScenarioAAndB(t *testing.T) {
@@ -419,7 +361,7 @@ func TestBwrapArgsScenarioAAndB(t *testing.T) {
 }
 
 func TestBwrapWorkspaceWriteEmptyRepoAndReadableRoots(t *testing.T) {
-	ctx := context.Background()
+	t.Setenv("HOME", t.TempDir())
 	emptyRepo := t.TempDir()
 	canonRepo, err := filepath.EvalSymlinks(emptyRepo)
 	if err != nil {
@@ -499,40 +441,31 @@ func TestBwrapWorkspaceWriteEmptyRepoAndReadableRoots(t *testing.T) {
 		t.Fatalf("missing ProtectedPaths must fail closed with ErrSandboxPolicyUnenforceable, got %v", err)
 	}
 
-	// 4. RestrictedHostBackend with ReadableRoots allows read/grep/find in extra dir,
+	// 4. RestrictedHostBackend with ReadableRoots allows read in extra dir,
 	//    blocks write to extra dir, blocks OptionalDenyWrite in repo, and blocks DenyRead inside extra dir.
 	sb, err := NewRestrictedHostBackendWithSandbox(canonRepo, false, noopSandboxRunner{kind: "fake"}, policy)
 	if err != nil {
 		t.Fatalf("NewRestrictedHostBackendWithSandbox: %v", err)
 	}
-	data, err := sb.ReadFile(ctx, extraFile)
-	if err != nil || !strings.Contains(string(data), "EXTRA_READ_CONTENT") {
-		t.Fatalf("ReadFile on ReadableRoot failed: data=%q err=%v", data, err)
-	}
-	if _, err := sb.ReadFile(ctx, extraSecret); !errors.Is(err, ErrSandboxPolicyDenied) {
-		t.Fatalf("ReadFile on DenyRead inside ReadableRoot must fail with ErrSandboxPolicyDenied, got %v", err)
-	}
-	if err := sb.WriteFile(ctx, extraFile, []byte("mutated")); err == nil {
-		t.Fatalf("WriteFile to ReadableRoot must fail")
-	}
-	if err := sb.WriteFile(ctx, filepath.Join(".git", "hooks", "pre-commit"), []byte("evil")); !errors.Is(err, ErrSandboxPolicyDenied) {
-		t.Fatalf("WriteFile to missing OptionalDenyWrite .git/hooks must still be denied by file tools, got %v", err)
-	}
-
-	tools, err := NewWithBackend(sb, []string{"read", "grep", "find"})
+	tools, err := NewWithBackend(sb, []string{"read", "edit"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	rawGrep, _ := json.Marshal(map[string]any{"pattern": "EXTRA_READ_CONTENT", "path": canonExtra})
-	grepOut, err := tools[1].Execute(ctx, rawGrep, nil)
-	if err != nil || len(grepOut) == 0 || !strings.Contains(grepOut[0].Text, "EXTRA_READ_CONTENT") {
-		t.Fatalf("sandbox grep on ReadableRoot failed: out=%+v err=%v", grepOut, err)
+	read, edit := tools[0], tools[1]
+	out, err := executeTool(t, read, map[string]string{"path": extraFile})
+	if err != nil || !strings.Contains(out, "EXTRA_READ_CONTENT") {
+		t.Fatalf("read on ReadableRoot failed: out=%+v err=%v", out, err)
 	}
-	rawGrepDenied, _ := json.Marshal(map[string]any{"pattern": "DENIED_IN_EXTRA", "path": canonExtra})
-	grepDeniedOut, err := tools[1].Execute(ctx, rawGrepDenied, nil)
-	if err != nil || (len(grepDeniedOut) > 0 && strings.Contains(grepDeniedOut[0].Text, "DENIED_IN_EXTRA")) {
-		t.Fatalf("sandbox grep leaked DenyRead inside ReadableRoot: out=%+v err=%v", grepDeniedOut, err)
+	if _, err := executeTool(t, read, map[string]string{"path": extraSecret}); !errors.Is(err, ErrSandboxPolicyDenied) {
+		t.Fatalf("read on DenyRead inside ReadableRoot = %v", err)
 	}
+	if _, err := executeTool(t, edit, map[string]string{"path": extraFile, "content": "mutated"}); err == nil {
+		t.Fatalf("WriteFile to ReadableRoot must fail")
+	}
+	if _, err := executeTool(t, edit, map[string]string{"path": ".git/hooks/pre-commit", "content": "evil"}); !errors.Is(err, ErrSandboxPolicyDenied) {
+		t.Fatalf("WriteFile to missing OptionalDenyWrite .git/hooks must still be denied by file tools, got %v", err)
+	}
+
 }
 
 func TestDefaultDenyReadPathsAndOptionalDenyReadBwrap(t *testing.T) {
@@ -820,25 +753,7 @@ func TestWideReadBoundariesOpenConfinedAuthAndErrorMessages(t *testing.T) {
 				}
 			}()
 
-			var (
-				probeMu sync.Mutex
-				probed  []string
-			)
-			sb.SetOpenProbe(func(p string) {
-				probeMu.Lock()
-				probed = append(probed, filepath.Clean(p))
-				probeMu.Unlock()
-			})
-
-			mode := ModeExecute
-			if tc.readOnly {
-				mode = ModeReadOnly
-			}
-			names, err := ToolNames(mode)
-			if err != nil {
-				t.Fatal(err)
-			}
-			tools, err := NewWithBackend(sb, names)
+			tools, err := NewWithBackend(sb, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -863,52 +778,7 @@ func TestWideReadBoundariesOpenConfinedAuthAndErrorMessages(t *testing.T) {
 				}
 			}
 
-			// 2. ls / find / grep on external directories (absolute and ~/) succeed and filter blacklisted entries.
-			for _, check := range []struct {
-				path string
-				want string
-			}{
-				{filepath.Join(canonOutside, "docs"), "guide.txt"},
-				{"~/notes", "readme.txt"},
-				{"~/.dura", "settings.json"},
-			} {
-				lsArgs, _ := json.Marshal(map[string]string{"path": check.path})
-				lsOut, err := byName["ls"].Execute(ctx, lsArgs, nil)
-				if err != nil || len(lsOut) == 0 || !strings.Contains(lsOut[0].Text, check.want) {
-					t.Fatalf("ls(%q) = (%+v, %v), want %q", check.path, lsOut, err, check.want)
-				}
-				if strings.Contains(lsOut[0].Text, "models.json") || strings.Contains(lsOut[0].Text, "link_ssh") {
-					t.Fatalf("ls(%q) leaked blacklisted entry:\n%s", check.path, lsOut[0].Text)
-				}
-			}
-
-			grepHomeArgs, _ := json.Marshal(map[string]string{"pattern": "NEEDLE", "path": "~"})
-			grepHomeOut, err := byName["grep"].Execute(ctx, grepHomeArgs, nil)
-			if err != nil || len(grepHomeOut) == 0 {
-				t.Fatalf("grep(~): out=%+v err=%v", grepHomeOut, err)
-			}
-			if !strings.Contains(grepHomeOut[0].Text, "HOME_NOTE_NEEDLE") || !strings.Contains(grepHomeOut[0].Text, "SETTINGS_NEEDLE") {
-				t.Fatalf("grep(~) missing readable matches:\n%s", grepHomeOut[0].Text)
-			}
-			for _, leaked := range []string{"SSH_SECRET_NEEDLE", "MODELS_SECRET_NEEDLE", "DAEMON_SECRET_NEEDLE"} {
-				if strings.Contains(grepHomeOut[0].Text, leaked) {
-					t.Fatalf("grep(~) leaked blacklisted secret %q:\n%s", leaked, grepHomeOut[0].Text)
-				}
-			}
-
-			findOutsideArgs, _ := json.Marshal(map[string]string{"pattern": "*", "path": canonOutside})
-			findOutsideOut, err := byName["find"].Execute(ctx, findOutsideArgs, nil)
-			if err != nil || len(findOutsideOut) == 0 {
-				t.Fatalf("find(%q): out=%+v err=%v", canonOutside, findOutsideOut, err)
-			}
-			if !strings.Contains(findOutsideOut[0].Text, "docs/guide.txt") {
-				t.Fatalf("find(%q) missing guide.txt:\n%s", canonOutside, findOutsideOut[0].Text)
-			}
-			if strings.Contains(findOutsideOut[0].Text, "protected") || strings.Contains(findOutsideOut[0].Text, "link_ssh") {
-				t.Fatalf("find(%q) leaked protected/blacklisted path:\n%s", canonOutside, findOutsideOut[0].Text)
-			}
-
-			// 3. Direct read / grep / find / ls on blacklisted paths and symlinks to blacklisted paths are all denied.
+			// Deny direct access to blacklisted paths and aliases.
 			deniedTargets := []string{
 				sshKey,
 				"~/.ssh/id_rsa",
@@ -927,38 +797,6 @@ func TestWideReadBoundariesOpenConfinedAuthAndErrorMessages(t *testing.T) {
 				if _, err := byName["read"].Execute(ctx, rArgs, nil); !errors.Is(err, ErrSandboxPolicyDenied) {
 					t.Errorf("read(%q) = %v, want ErrSandboxPolicyDenied", target, err)
 				}
-				gArgs, _ := json.Marshal(map[string]string{"pattern": "NEEDLE", "path": target})
-				if _, err := byName["grep"].Execute(ctx, gArgs, nil); !errors.Is(err, ErrSandboxPolicyDenied) {
-					t.Errorf("grep(%q) = %v, want ErrSandboxPolicyDenied", target, err)
-				}
-				fArgs, _ := json.Marshal(map[string]string{"pattern": "*", "path": target})
-				if _, err := byName["find"].Execute(ctx, fArgs, nil); !errors.Is(err, ErrSandboxPolicyDenied) {
-					t.Errorf("find(%q) = %v, want ErrSandboxPolicyDenied", target, err)
-				}
-				if _, err := byName["ls"].Execute(ctx, rArgs, nil); !errors.Is(err, ErrSandboxPolicyDenied) {
-					t.Errorf("ls(%q) = %v, want ErrSandboxPolicyDenied", target, err)
-				}
-			}
-
-			// 4. Verify openProbe == 0 for ALL blacklisted / protected paths and descendants.
-			forbiddenRoots := []string{
-				filepath.Join(canonHome, ".ssh"),
-				modelsFile,
-				dataDir,
-				filepath.Dir(protectedFile),
-			}
-			probeMu.Lock()
-			snapshot := slices.Clone(probed)
-			probeMu.Unlock()
-			if len(snapshot) == 0 {
-				t.Fatal("expected openProbe to record normal directory/file opens")
-			}
-			for _, p := range snapshot {
-				for _, fRoot := range forbiddenRoots {
-					if pathMatchesOrWithin(fRoot, p) {
-						t.Fatalf("openProbe observed forbidden open on %q (matches %q)", p, fRoot)
-					}
-				}
 			}
 
 			// 5. Write/edit confinement & accurate error messages (workspace-write only; read-only blocks all writes).
@@ -968,9 +806,9 @@ func TestWideReadBoundariesOpenConfinedAuthAndErrorMessages(t *testing.T) {
 					tool string
 					args map[string]any
 				}{
-					{"write", map[string]any{"path": outsideDoc, "content": "nope"}},
-					{"write", map[string]any{"path": plainOutside, "content": "nope"}},
-					{"edit", map[string]any{"path": outsideDoc, "oldText": "OUTSIDE", "newText": "HACK"}},
+					{"edit", map[string]any{"path": outsideDoc, "content": "nope"}},
+					{"edit", map[string]any{"path": plainOutside, "content": "nope"}},
+					{"edit", map[string]any{"path": outsideDoc, "edits": []map[string]string{{"oldText": "OUTSIDE", "newText": "HACK"}}}},
 				} {
 					raw, _ := json.Marshal(op.args)
 					_, err := byName[op.tool].Execute(ctx, raw, nil)
@@ -987,7 +825,7 @@ func TestWideReadBoundariesOpenConfinedAuthAndErrorMessages(t *testing.T) {
 
 				// Real symlink escape MUST still mention symlink target outside workspace root.
 				symArgs, _ := json.Marshal(map[string]any{"path": "link_outside.txt", "content": "nope"})
-				_, symErr := byName["write"].Execute(ctx, symArgs, nil)
+				_, symErr := byName["edit"].Execute(ctx, symArgs, nil)
 				if symErr == nil || !strings.Contains(symErr.Error(), "symlink target outside workspace root") {
 					t.Fatalf("write via real escaping symlink = %v, want symlink target outside workspace root", symErr)
 				}
@@ -1060,104 +898,58 @@ func TestOptionalDenyReadAllowsExternalSymlinkUnderHomeRoot(t *testing.T) {
 	}
 }
 
-func TestSandboxGrepStreamingBinaryProbeAndLineBounds(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("DURA_HOME", filepath.Join(home, ".dura"))
-	t.Setenv("DURA_DATA_DIR", filepath.Join(home, "data"))
-
-	work := t.TempDir()
-	canonWork, err := filepath.EvalSymlinks(work)
+func TestBwrapReadOnlyToolMounts(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	root := t.TempDir()
+	pol := ReadOnlySandboxPolicy(root, nil)
+	norm, err := NormalizeSandboxPolicy(pol)
+	if err != nil || !norm.ReadOnly || len(norm.WritableRoots) != 0 || len(norm.DenyWrite) != 0 || norm.AllowNetwork {
+		t.Fatalf("normalized read-only policy = %+v, err = %v", norm, err)
+	}
+	args, err := BuildBwrapArgs(norm, root, "sort fixture.txt")
 	if err != nil {
 		t.Fatal(err)
 	}
+	joined := strings.Join(args, " ")
+	if slices.Contains(args, "--bind") || !strings.Contains(joined, "--ro-bind / /") ||
+		!strings.Contains(joined, "--tmpfs /tmp") || !strings.Contains(joined, "--setenv TMPDIR /tmp") ||
+		!slices.Contains(args, "--unshare-net") {
+		t.Fatalf("read-only bwrap args: %v", args)
+	}
+	pol.WritableRoots = []string{root}
+	if _, err := NormalizeSandboxPolicy(pol); err == nil {
+		t.Fatal("read-only policy accepted a writable root")
+	}
+}
 
-	// 1. Multi-megabyte binary file with a NUL byte in the header and a matching needle later.
-	binBuf := make([]byte, 2*1024*1024)
-	binBuf[16] = 0
-	copy(binBuf[1024*1024:], []byte("NEEDLE_IN_BINARY"))
-	if err := os.WriteFile(filepath.Join(canonWork, "artifact.bin"), binBuf, 0o644); err != nil {
+func TestBwrapStorageFilesCoveredByDirectoryMask(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	root := t.TempDir()
+	storage := filepath.Join(root, "sessions")
+	if err := os.Mkdir(storage, 0o700); err != nil {
 		t.Fatal(err)
 	}
-
-	// 2. Overlong single line (> sandboxGrepMaxLineBytes) followed by a normal matching line.
-	var longBuilder strings.Builder
-	longBuilder.Grow(sandboxGrepMaxLineBytes + 64*1024)
-	longBuilder.WriteString("prefix ")
-	longBuilder.WriteString(strings.Repeat("x", sandboxGrepMaxLineBytes+32*1024))
-	longBuilder.WriteString(" TAIL_PAST_CAP\nsecond line NEEDLE_AFTER_LONG\n")
-	if err := os.WriteFile(filepath.Join(canonWork, "long.txt"), []byte(longBuilder.String()), 0o644); err != nil {
+	db := filepath.Join(storage, "session.db")
+	if err := os.WriteFile(db, []byte("protected"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-
-	// 3. Multi-match text file testing overlapping context lines and limit enforcement.
-	notesContent := strings.Join([]string{
-		"line1",
-		"line2",
-		"line3 HIT_ONE",
-		"line4",
-		"line5 HIT_TWO",
-		"line6",
-		"line7",
-		"line8 HIT_THREE",
-		"line9",
-	}, "\n") + "\n"
-	if err := os.WriteFile(filepath.Join(canonWork, "notes.txt"), []byte(notesContent), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	norm, err := NormalizeSandboxPolicy(ReadOnlySandboxPolicy(canonWork, nil))
+	p := WorkspaceWriteSandboxPolicy(root, false, nil)
+	p.WritableRoots = []string{"/"}
+	p.OptionalDenyRead = append(p.OptionalDenyRead, storage)
+	p.ProtectedPaths = []string{db, db + "-wal"}
+	norm, err := NormalizeSandboxPolicy(p)
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	// Binary file must be skipped on its 8KB header probe.
-	blocks, err := sandboxGrep(t.Context(), norm, nil, canonWork, "NEEDLE_IN_BINARY", "", false, true, 0, 50)
+	args, err := BuildBwrapArgs(norm, root, "true")
 	if err != nil {
-		t.Fatalf("sandboxGrep binary: %v", err)
+		t.Fatal(err)
 	}
-	if len(blocks) == 0 || !strings.Contains(blocks[0].Text, "No matches found") {
-		t.Fatalf("binary file needle should not match, got: %+v", blocks)
+	canonicalStorage := filepath.Join(norm.Root, "sessions")
+	if !slices.Contains(args, canonicalStorage) || slices.Contains(args, filepath.Join(canonicalStorage, "session.db")) {
+		t.Fatalf("expected only the covering directory mask for storage: %v", args)
 	}
-
-	// Overlong line is bounded without shifting subsequent line numbers.
-	blocks, err = sandboxGrep(t.Context(), norm, nil, filepath.Join(canonWork, "long.txt"), "NEEDLE_AFTER_LONG", "", false, true, 0, 50)
-	if err != nil {
-		t.Fatalf("sandboxGrep long.txt: %v", err)
-	}
-	if len(blocks) == 0 || !strings.Contains(blocks[0].Text, ":2: second line NEEDLE_AFTER_LONG") {
-		t.Fatalf("expected accurate line 2 match after overlong line, got: %+v", blocks)
-	}
-	blocks, err = sandboxGrep(t.Context(), norm, nil, filepath.Join(canonWork, "long.txt"), "TAIL_PAST_CAP", "", false, true, 0, 50)
-	if err != nil {
-		t.Fatalf("sandboxGrep tail past cap: %v", err)
-	}
-	if len(blocks) == 0 || !strings.Contains(blocks[0].Text, "No matches found") {
-		t.Fatalf("content past line cap should not match, got: %+v", blocks)
-	}
-
-	// Overlapping context lines + limit=2 stops cleanly with limit notice and no duplicate lines.
-	blocks, err = sandboxGrep(t.Context(), norm, nil, filepath.Join(canonWork, "notes.txt"), "HIT_", "", false, true, 1, 2)
-	if err != nil {
-		t.Fatalf("sandboxGrep notes.txt: %v", err)
-	}
-	out := blocks[0].Text
-	for _, want := range []string{
-		"-2- line2",
-		":3: line3 HIT_ONE",
-		"-4- line4",
-		":5: line5 HIT_TWO",
-		"-6- line6",
-		"2 matches limit reached",
-	} {
-		if !strings.Contains(out, want) {
-			t.Errorf("notes.txt grep output missing %q\noutput:\n%s", want, out)
-		}
-	}
-	if strings.Count(out, "-4- line4") != 1 {
-		t.Errorf("overlapping context line 4 duplicated:\n%s", out)
-	}
-	if strings.Contains(out, "HIT_THREE") {
-		t.Errorf("match beyond limit should not appear:\n%s", out)
+	if !strings.Contains(strings.Join(args, " "), "--bind / / --dev") {
+		t.Fatalf("expected inherited writable host root before the private mounts: %v", args)
 	}
 }

@@ -276,7 +276,7 @@ func TestDaemonACPAdditionalDirectoriesAndPeerCompatibility(t *testing.T) {
 			args2, _ := json.Marshal(map[string]any{"path": extraFile, "content": "hack"})
 			return agent.Reply{
 				Content: []agent.Block{
-					{Type: "tool_call", ID: "c2", Name: "write", Arguments: args2},
+					{Type: "tool_call", ID: "c2", Name: "edit", Arguments: args2},
 				},
 				StopReason: "tool_use",
 			}, nil
@@ -512,7 +512,7 @@ func TestDaemonUnifiedUserSettingsAndQueueIsolation(t *testing.T) {
 	if !acpPol.AllowNetwork {
 		t.Fatal("expected ACP session to inherit networkAccess=true from ~/.dura/settings.json")
 	}
-	if !strings.Contains(sysPrompt, "running inside Dura") || !strings.Contains(sysPrompt, "Prefer dedicated read-only tools") {
+	if !strings.Contains(sysPrompt, "running inside Dura") || !strings.Contains(sysPrompt, "Batch code searches") {
 		t.Fatalf("expected durad ACP session to include Dura harness prompt, got system=%q", sysPrompt)
 	}
 	if !strings.Contains(sysPrompt, "USER_GLOBAL_AGENTS_MARKER") {
@@ -888,7 +888,7 @@ func (noopSandboxRunner) Run(_ context.Context, _, _ string, _ time.Duration, _ 
 }
 func (noopSandboxRunner) Close() error { return nil }
 
-func TestLegacyDaemonDBRowsDecodeToOrthogonalPolicyWithV3Roles(t *testing.T) {
+func TestLegacyDaemonDBRowsDecodeToOrthogonalPolicyWithSubagentTools(t *testing.T) {
 	ctx := context.Background()
 	t.Setenv("HOME", t.TempDir())
 	root := shortTempDir(t)
@@ -1019,19 +1019,19 @@ func TestLegacyDaemonDBRowsDecodeToOrthogonalPolicyWithV3Roles(t *testing.T) {
 		if err != nil {
 			t.Fatalf("BuildToolCatalog(%s): %v", tc.legacyMode, err)
 		}
-		foundV3 := false
+		foundSpawn := false
 		for _, tl := range tools {
 			if tl.Spec().Name == "spawn_subagent" {
-				if v, ok := tl.(durablesession.ToolVersion); ok && v.DurableToolVersion() == "3/tree/spawn_subagent" {
-					foundV3 = true
+				if v, ok := tl.(durablesession.ToolVersion); ok && v.DurableToolVersion() == "4/tree/spawn_subagent" {
+					foundSpawn = true
 				}
 			}
 		}
 		if closer != nil {
 			_ = closer()
 		}
-		if !foundV3 {
-			t.Fatalf("legacy %q: expected v3 spawn_subagent (3/tree/spawn_subagent) to stay enabled", tc.legacyMode)
+		if !foundSpawn {
+			t.Fatalf("legacy %q: expected scoped spawn_subagent (4/tree/spawn_subagent) to stay enabled", tc.legacyMode)
 		}
 	}
 }

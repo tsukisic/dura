@@ -506,7 +506,7 @@ func runMemoryHookScenarios(t *testing.T, binPath string) {
 						Type:      "tool_call",
 						ID:        "c-spawn",
 						Name:      "spawn_subagent",
-						Arguments: json.RawMessage(`{"prompt":"CHILD_TASK_PROMPT","mode":"readonly","wait":true}`),
+						Arguments: json.RawMessage(`{"prompt":"CHILD_TASK_PROMPT","wait":true}`),
 					}},
 				}
 			}
@@ -517,12 +517,12 @@ func runMemoryHookScenarios(t *testing.T, binPath string) {
 		}}
 
 		treeMgr := orchestrate.NewTreeManager(orchestrate.TreeConfig{
-			Provider:   prov,
-			Model:      "mock-llm",
-			WorkDir:    env.workDir,
-			ParentMode: "readonly",
-			MaxDepth:   1,
-			StateDir:   t.TempDir(),
+			Provider:          prov,
+			Model:             "mock-llm",
+			WorkDir:           env.workDir,
+			ParentSandboxMode: "read-only",
+			MaxDepth:          1,
+			StateDir:          t.TempDir(),
 		})
 		sessOpts := treeMgr.SessionOptions()
 		sessOpts.Hooks = adapter

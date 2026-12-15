@@ -16,14 +16,16 @@ import (
 
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/codingtools"
-	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/durablesession"
 	"github.com/tsukisic/dura/filejournal"
 	"github.com/tsukisic/dura/hooks"
 	"github.com/tsukisic/dura/internal/policy"
+	"github.com/tsukisic/dura/internal/procmanager"
+	"github.com/tsukisic/dura/internal/sandboxfactory"
 	"github.com/tsukisic/dura/internal/toolruntime"
 	"github.com/tsukisic/dura/mcpclient"
 	"github.com/tsukisic/dura/orchestrate"
+	"github.com/tsukisic/dura/provider"
 	"github.com/tsukisic/dura/resources"
 	"github.com/tsukisic/dura/sdk"
 	"github.com/tsukisic/dura/trace"
@@ -44,6 +46,8 @@ func isRetiredLegacyModeArg(token string) bool {
 }
 
 type modeRuntime struct {
+	processes       *procmanager.Manager
+	systemPrompt    string
 	effPolicy       *policy.EffectivePolicy
 	approvalState   *toolruntime.ApprovalState
 	tools           []agent.Tool
@@ -89,6 +93,9 @@ func (m *modeRuntime) closeWithDrain(drained <-chan struct{}) error {
 		}
 	}
 	var errs []error
+	if m.processes != nil {
+		errs = append(errs, m.processes.Stop(context.Background(), "", nil))
+	}
 	if m.sandboxBackend != nil {
 		errs = append(errs, m.sandboxBackend.Close())
 		m.sandboxBackend = nil
@@ -109,13 +116,6 @@ func (m *modeRuntime) closeWithDrain(drained <-chan struct{}) error {
 	return errors.Join(errs...)
 }
 
-func resolveSetting(flagVal string, res *resources.Resources, key string) string {
-	if flagVal != "" {
-		return flagVal
-	}
-	return stringSetting(res, key)
-}
-
 func newSubagentTreeManagerForPolicy(prov agent.Provider, model, workDir, duraHome string, eff policy.EffectivePolicy, rec *trace.Recorder) *orchestrate.TreeManager {
 	pool := orchestrate.NewPool(orchestrate.PoolConfig{
 		MaxConcurrency: 4,
@@ -129,15 +129,12 @@ func newSubagentTreeManagerForPolicy(prov agent.Provider, model, workDir, duraHo
 		Model:                 model,
 		WorkDir:               workDir,
 		ExtraOptionalDenyRead: codingtools.DuraRuntimeDenyReadPaths(duraHome, ""),
-		ParentMode:            treePol.ParentMode,
 		ParentSandboxMode:     treePol.ParentSandboxMode,
 		ParentNetworkAccess:   treePol.ParentNetworkAccess,
 		ParentReadableRoots:   treePol.ParentReadableRoots,
 		ParentNoBuiltins:      treePol.ParentNoBuiltins,
 		MaxDepth:              1,
 		Trace:                 rec,
-		EnableV3Roles:         treePol.EnableV3Roles,
-		SchemaVersion:         treePol.SchemaVersion,
 	})
 }
 
@@ -200,14 +197,14 @@ func resolvePolicyFromCLI(o options, res *resources.Resources, home string, addi
 	return policy.Resolve(in)
 }
 
-func (h *toolHost) initRuntimeFromSettings(ctx context.Context, res *resources.Resources, routes *modelRoutes) error {
+func (h *toolHost) initRuntimeFromSettings(ctx context.Context, res *resources.Resources, routes *modelRoutes) (policy.ResolvedConfig, error) {
 	if h.runtime == nil {
 		h.runtime = &modeRuntime{}
 	}
 	interactive := h.commands != nil && h.commands.interactive
 	resolved, err := resolvePolicyFromCLI(h.options, res, h.home, nil, interactive)
 	if err != nil {
-		return err
+		return policy.ResolvedConfig{}, err
 	}
 	eff := resolved.Policy
 	if !h.runtimeInitialized || h.runtime.effPolicy == nil {
@@ -221,7 +218,7 @@ func (h *toolHost) initRuntimeFromSettings(ctx context.Context, res *resources.R
 	if !h.runtimeInitialized || h.runtime.approvalState == nil {
 		approvalState, err := toolruntime.NewApprovalState(resolved.ApprovalMode)
 		if err != nil {
-			return err
+			return policy.ResolvedConfig{}, err
 		}
 		h.runtime.approvalState = approvalState
 	} else {
@@ -235,7 +232,7 @@ func (h *toolHost) initRuntimeFromSettings(ctx context.Context, res *resources.R
 					if projMode, err := policy.ParseApprovalMode(projStr); err == nil &&
 						policy.ApprovalStrictnessRank(projMode) > policy.ApprovalStrictnessRank(h.runtime.approvalState.Mode()) {
 						if err := h.runtime.approvalState.SetMode(projMode); err != nil {
-							return err
+							return policy.ResolvedConfig{}, err
 						}
 					}
 				}
@@ -247,7 +244,7 @@ func (h *toolHost) initRuntimeFromSettings(ctx context.Context, res *resources.R
 		if h.runtime.tracePath != "" && h.runtime.traceRec == nil {
 			rec, err := trace.OpenRecorder(h.runtime.tracePath)
 			if err != nil {
-				return fmt.Errorf("open trace file: %w", err)
+				return policy.ResolvedConfig{}, fmt.Errorf("open trace file: %w", err)
 			}
 			h.runtime.traceRec = rec
 		}
@@ -273,6 +270,10 @@ func (h *toolHost) initRuntimeFromSettings(ctx context.Context, res *resources.R
 			}
 		}
 	}
+	if h.runtime.processes == nil {
+		h.runtime.processes = procmanager.New(nil)
+		h.runtime.treeMgr.SetProcessManager(h.runtime.processes)
+	}
 	if h.runtime.pool == nil {
 		h.runtime.pool = h.runtime.treeMgr.Pool()
 	} else if h.runtime.treeMgr.Pool() != h.runtime.pool {
@@ -283,35 +284,27 @@ func (h *toolHost) initRuntimeFromSettings(ctx context.Context, res *resources.R
 		h.target.SetTrace(h.runtime.traceRec)
 	}
 	if !h.runtime.mcpDiscovered && !h.options.offline && !h.options.noTools {
-		mgr, err := h.discoverMCPManager(ctx, res, routes)
+		mgr, err := h.discoverMCPManager(ctx, resolved, routes)
 		if err != nil {
-			return err
+			return policy.ResolvedConfig{}, err
 		}
 		h.runtime.mcpDiscovered = true
 		h.runtime.mcpManager = mgr
 		h.runtime.mcpTools = mgr.Tools()
 	}
 	h.runtimeInitialized = true
-	return nil
+	return resolved, nil
 }
 
-func (h *toolHost) buildCandidateHookAdapter(res *resources.Resources) (*hooks.CommandAdapter, []hooks.Diagnostic, error) {
-	hookCfg, hookDiags, err := loadHooksConfig(res, h.options)
-	if err != nil {
-		return nil, nil, err
+func (h *toolHost) buildCandidateHookAdapter(resolved policy.ResolvedConfig, cwd string) (*hooks.CommandAdapter, error) {
+	if resolved.HooksConfig.IsEmpty() {
+		return nil, nil
 	}
-	var adapter *hooks.CommandAdapter
-	if !hookCfg.IsEmpty() {
-		var traceRec *trace.Recorder
-		if h.runtime != nil {
-			traceRec = h.runtime.traceRec
-		}
-		adapter, err = hooks.NewCommandAdapter(hookCfg, hooks.WithCWD(res.CWD), hooks.WithTrace(traceRec))
-		if err != nil {
-			return nil, nil, err
-		}
+	var traceRec *trace.Recorder
+	if h.runtime != nil {
+		traceRec = h.runtime.traceRec
 	}
-	return adapter, hookDiags, nil
+	return hooks.NewCommandAdapter(resolved.HooksConfig, hooks.WithCWD(cwd), hooks.WithTrace(traceRec))
 }
 
 func (h *toolHost) publishHooks(adapter *hooks.CommandAdapter, diags []hooks.Diagnostic) {
@@ -354,114 +347,57 @@ func (h *toolHost) publishHooks(adapter *hooks.CommandAdapter, diags []hooks.Dia
 	}
 }
 
-func reservedBuiltinToolNames() []string {
-	return toolruntime.ReservedBuiltinToolNames()
-}
-
-func (h *toolHost) discoverMCPManager(ctx context.Context, res *resources.Resources, routes *modelRoutes) (*mcpclient.Manager, error) {
-	serverConfigs, trustDiags, err := loadMCPServerConfigs(res, h.options)
-	if err != nil {
-		return nil, err
-	}
-
-	mgr, err := mcpclient.NewManager(ctx, serverConfigs, mcpclient.WithReservedToolNames(reservedBuiltinToolNames()...))
-	if err != nil {
-		return nil, err
-	}
-	for _, d := range trustDiags {
-		mgr.AddDiagnostic(d)
-	}
-
-	mcpURL := resolveSetting(h.options.mcpURL, res, "mcpUrl")
-	tokenEnv := resolveSetting(h.options.mcpTokenEnv, res, "mcpTokenEnv")
-	if mcpURL != "" {
-		c, err := mcpclient.New(mcpclient.Config{
-			Endpoint:    mcpURL,
-			Trusted:     true,
-			BearerToken: os.Getenv(tokenEnv),
-		})
-		if err != nil {
-			mgr.AddDiagnostic(mcpclient.Diagnostic{Server: mcpURL, Stage: "config", Err: err})
-		} else if err := c.Initialize(ctx); err != nil {
-			_ = c.Close(context.Background())
-			mgr.AddDiagnostic(mcpclient.Diagnostic{Server: mcpURL, Stage: "initialize", Err: err})
-		} else if tools, err := c.Tools(ctx); err != nil {
-			_ = c.Close(context.Background())
-			mgr.AddDiagnostic(mcpclient.Diagnostic{Server: mcpURL, Stage: "list_tools", Err: err})
-		} else if err := mgr.AttachClient("mcp-url", c, tools); err != nil {
-			_ = c.Close(context.Background())
-		}
-	} else if routes != nil && h.target != nil {
-		// Automatic same-origin /mcp discovery is limited to local loopback endpoints
-		// (404 silently skipped); non-loopback third-party endpoints are never probed
-		// or implicitly trusted.
+func (h *toolHost) discoverMCPManager(ctx context.Context, resolved policy.ResolvedConfig, routes *modelRoutes) (*mcpclient.Manager, error) {
+	var model provider.Model
+	if routes != nil && h.target != nil {
 		if reg := routes.registry.Load(); reg != nil {
-			if model, err := reg.Resolve(h.target.Model()); err == nil && model.UsesEndpointProfile() && model.BaseURL != "" && mcpclient.IsLoopbackEndpoint(model.BaseURL) {
-				sameOriginEP, epErr := mcpclient.SameOriginEndpoint(model.BaseURL)
-				if epErr == nil && !hasConfiguredEndpoint(serverConfigs, sameOriginEP) {
-					c, tools, probeErr := mcpclient.ProbeSameOrigin(ctx, model.BaseURL, mcpclient.Config{
-						Trusted:     true,
-						BearerToken: model.Config().APIKey,
-					})
-					if probeErr != nil {
-						if h.options.verbose {
-							_, _ = fmt.Fprintf(h.stderr, "mcp probe (%s): %v\n", model.BaseURL, probeErr)
-						}
-					} else if c != nil {
-						if err := mgr.AttachClient("same-origin", c, tools); err != nil {
-							_ = c.Close(context.Background())
-						}
-					}
-				}
-			}
+			model, _ = reg.Resolve(h.target.Model())
 		}
 	}
-
+	mgr, err := toolruntime.ConnectMCP(ctx, resolved, resolved.MCPServers, model)
+	if err != nil {
+		return nil, err
+	}
 	if h.stderr != nil {
 		for _, d := range mgr.Diagnostics() {
-			_, _ = fmt.Fprintln(h.stderr, d.Error())
+			if d.Server != "same-origin" || h.options.verbose {
+				_, _ = fmt.Fprintln(h.stderr, d.Error())
+			}
 		}
 	}
 	return mgr, nil
 }
 
-func hasConfiguredEndpoint(configs map[string]mcpclient.Config, endpoint string) bool {
-	target := strings.TrimRight(strings.TrimSpace(endpoint), "/")
-	if target == "" {
-		return false
-	}
-	for _, cfg := range configs {
-		if strings.TrimRight(strings.TrimSpace(cfg.Endpoint), "/") == target {
-			return true
-		}
-	}
-	return false
-}
-
-func (h *toolHost) modeSystemPrompt(res *resources.Resources, tools []agent.Tool) string {
+// modeSystemPrompt is called while holding the runtime lock or during project setup.
+func (h *toolHost) modeSystemPrompt(res *resources.Resources, cand *toolruntime.Candidate) string {
 	var mcpMgr *mcpclient.Manager
+	approval := policy.ApprovalAuto
 	if h.runtime != nil {
 		mcpMgr = h.runtime.mcpManager
+		if h.runtime.approvalState != nil {
+			approval = h.runtime.approvalState.Mode()
+		}
 	}
-	return toolruntime.AssembleSystemPrompt(res, tools, mcpMgr)
+	return toolruntime.AssembleSystemPrompt(res, cand, approval, mcpMgr)
 }
 
-func (h *toolHost) sessionProtectedPaths(ctx context.Context) ([]string, error) {
-	if h.target == nil || h.target.Path() == "" {
-		return nil, nil
+func (h *toolHost) sessionProtectedPaths(ctx context.Context, cwd string) ([]string, error) {
+	var db, journalDir string
+	if h.target != nil {
+		db = h.target.Path()
 	}
-	return durable.DatabaseProtectedPaths(ctx, h.target.Path())
+	switch {
+	case h.runtime != nil && h.runtime.journal != nil:
+		journalDir = h.runtime.journal.StateDir()
+	case db != "":
+		journalDir, _ = h.journalStateDir(cwd)
+	}
+	return sandboxfactory.ProtectedPaths(ctx, db, journalDir)
 }
 
 func (h *toolHost) openCandidateJournal(cwd string) (*filejournal.Journal, string, bool, error) {
 	if h.runtime != nil && h.runtime.journal != nil && h.runtime.journal.CWD() == cwd {
-		// Open a fresh handle over the same stateDir so installing a candidate
-		// target validator never mutates the live journal before commit.
-		j, err := filejournal.Open(cwd, h.runtime.journal.StateDir())
-		if err != nil {
-			return nil, "", false, err
-		}
-		return j, "", false, nil
+		return h.runtime.journal, "", false, nil
 	}
 	stateDir, ephemeral := h.journalStateDir(cwd)
 	j, err := filejournal.Open(cwd, stateDir)
@@ -502,14 +438,16 @@ func (h *toolHost) buildCandidatePolicyTools(ctx context.Context, res *resources
 		eff.ToolFilter.NoTools = true
 	}
 	var (
-		mcpTools []agent.Tool
-		treeMgr  *orchestrate.TreeManager
+		mcpTools  []agent.Tool
+		treeMgr   *orchestrate.TreeManager
+		processes *procmanager.Manager
 	)
 	if h.runtime != nil {
 		mcpTools = h.runtime.mcpTools
 		treeMgr = h.runtime.treeMgr
+		processes = h.runtime.processes
 	}
-	protectedPaths, err := h.sessionProtectedPaths(ctx)
+	protectedPaths, err := h.sessionProtectedPaths(ctx, res.CWD)
 	if err != nil {
 		return nil, err
 	}
@@ -520,6 +458,8 @@ func (h *toolHost) buildCandidatePolicyTools(ctx context.Context, res *resources
 		OptionalDenyRead:  codingtools.DuraRuntimeDenyReadPaths(res.Home, ""),
 		ProtectJournalDir: true,
 		TreeManager:       treeMgr,
+		Processes:         processes,
+		RootSessionID:     treeMgr.RootSessionID,
 		EnableSubagents:   enableSubagents,
 		MCPTools:          mcpTools,
 		OpenJournal:       h.openCandidateJournal,
@@ -636,9 +576,15 @@ func (h *toolHost) setApprovalMode(mode policy.ApprovalMode) error {
 		h.publishHooks(adapter, nil)
 		return nil
 	}
-	st := h.runtime.approvalState
-	h.mu.Unlock()
-	return st.SetMode(mode)
+	defer h.mu.Unlock()
+	if err := h.runtime.approvalState.SetMode(mode); err != nil {
+		return err
+	}
+	h.runtime.systemPrompt = toolruntime.UpdatePromptApproval(h.runtime.systemPrompt, mode)
+	if h.target != nil && h.runtime.systemPrompt != "" {
+		h.target.SetSystemPrompt(h.runtime.systemPrompt)
+	}
+	return nil
 }
 
 func (h *toolHost) lookupTool(name string) agent.Tool {
@@ -762,6 +708,12 @@ func (h *toolHost) applyPolicyPatch(ctx context.Context, patch policy.PolicyPatc
 		if h.runtime == nil {
 			h.runtime = &modeRuntime{}
 		}
+		release, err := toolruntime.BeginProcessPolicySwitch(ctx, h.runtime.processes, h.runtime.treeMgr.RootSessionID(), basePol, cand)
+		if err != nil {
+			h.mu.Unlock()
+			return err
+		}
+		defer release()
 		var (
 			drained <-chan struct{}
 			setErr  error
@@ -769,9 +721,12 @@ func (h *toolHost) applyPolicyPatch(ctx context.Context, patch policy.PolicyPatc
 		if c != nil {
 			c.modelControlMu.Lock()
 			execution := c.routes.execution()
-			system := h.modeSystemPrompt(res, cand.Tools)
+			system := h.modeSystemPrompt(res, cand)
 			if h.target != nil {
 				drained, setErr = h.target.SetExecution(execution, system, cand.Tools)
+			}
+			if setErr == nil {
+				h.runtime.systemPrompt = system
 			}
 			c.modelControlMu.Unlock()
 		}
@@ -851,19 +806,4 @@ func (h *toolHost) traceCommand(args string) (string, error) {
 		return "", err
 	}
 	return strings.TrimRight(out.String(), "\n"), nil
-}
-
-func stringSetting(res *resources.Resources, key string) string {
-	if res == nil || res.Settings == nil {
-		return ""
-	}
-	raw, ok := res.Settings[key]
-	if !ok {
-		return ""
-	}
-	var s string
-	if json.Unmarshal(raw, &s) == nil {
-		return strings.TrimSpace(s)
-	}
-	return ""
 }

@@ -30,7 +30,7 @@ func startApprovalRecoveryDaemon(t *testing.T, dataDir, workDir string, toolCall
 			toolCalls.Add(1)
 			return textReply("done"), nil
 		}
-		return toolCallReply("approval-recovery", "write", map[string]any{"path": "proposed.txt", "content": "draft"}), nil
+		return toolCallReply("approval-recovery", "edit", map[string]any{"path": "proposed.txt", "content": "draft"}), nil
 	}}
 	factory := daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{
 		HomeDir: home, Provider: prov, Model: "test-model", DefaultSandboxMode: "workspace-write",
@@ -192,7 +192,7 @@ func assertRecoveryApprovalMetadata(t *testing.T, call map[string]any, workDir s
 	t.Helper()
 	input, _ := call["rawInput"].(map[string]any)
 	locations, _ := call["locations"].([]any)
-	if input["path"] != "approved.txt" || input["content"] != "approved" || call["title"] != "write: approved.txt" || len(locations) != 1 {
+	if input["path"] != "approved.txt" || input["content"] != "approved" || call["title"] != "edit: approved.txt" || len(locations) != 1 {
 		t.Fatalf("approval does not match effective arguments: %v", call)
 	}
 	if loc := locations[0].(map[string]any); loc["path"] != filepath.Join(workDir, "approved.txt") {

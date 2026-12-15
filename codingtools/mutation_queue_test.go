@@ -21,7 +21,7 @@ func TestWriteAndEditSharePathQueue(t *testing.T) {
 	other := filepath.Join(dir, "other")
 	writeFixture(t, same, "original")
 	writeFixture(t, other, "independent")
-	tools, err := New(dir, []string{"write", "edit"})
+	tools, err := New(dir, []string{"edit"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,7 +47,7 @@ func TestWriteAndEditSharePathQueue(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("could not hold the path queue")
 	}
-	run := func(tool agent.Tool, args map[string]string) <-chan error {
+	run := func(tool agent.Tool, args map[string]any) <-chan error {
 		t.Helper()
 		raw, err := json.Marshal(args)
 		if err != nil {
@@ -99,11 +99,11 @@ func TestWriteAndEditSharePathQueue(t *testing.T) {
 	}
 
 	longText := strings.Repeat("long text\n", 1024)
-	writeDone := run(tools[0], map[string]string{"path": "same", "content": fmt.Sprintf("start\n%s", longText)})
+	writeDone := run(tools[0], map[string]any{"path": "same", "content": fmt.Sprintf("start\n%s", longText)})
 	waitQueued(2)
-	editDone := run(tools[1], map[string]string{"path": "./same", "oldText": longText, "newText": "end\n"})
+	editDone := run(tools[0], map[string]any{"path": "./same", "edits": []map[string]string{{"oldText": longText, "newText": "end\n"}}})
 	waitQueued(3)
-	requireDone(run(tools[1], map[string]string{"path": "other", "oldText": "independent", "newText": "done"}))
+	requireDone(run(tools[0], map[string]any{"path": "other", "edits": []map[string]string{{"oldText": "independent", "newText": "done"}}}))
 	requireContent(other, "done")
 	requireContent(same, "original")
 
@@ -112,4 +112,12 @@ func TestWriteAndEditSharePathQueue(t *testing.T) {
 	requireDone(writeDone)
 	requireDone(editDone)
 	requireContent(same, "start\nend\n")
+}
+
+func mutateFile(ctx context.Context, path string, run func() error) error {
+	key, err := CanonicalMutationKey(path)
+	if err != nil {
+		return err
+	}
+	return mutateFileWithKey(ctx, key, run)
 }

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/tsukisic/dura/acp"
+	"github.com/tsukisic/dura/internal/procmanager"
 )
 
 const (
@@ -55,6 +56,7 @@ type TestHooks struct {
 	AfterQueueClaimBeforeDBCreate      func(ev QueueEvent) error
 	AfterPromptSubmitBeforeQueueUpdate func(ev QueueEvent) error
 	HTTPShutdownTimeout                time.Duration
+	Build                              *BuildIdentity
 }
 
 // Config configures a durad Daemon instance.
@@ -80,20 +82,24 @@ type Config struct {
 
 // StatusResponse is the JSON payload returned by GET /daemon/status.
 type StatusResponse struct {
-	PID             int             `json:"pid"`
-	StartedAt       string          `json:"startedAt"`
-	DataDir         string          `json:"dataDir"`
-	DaemonSocket    string          `json:"daemonSocket"`
-	ACPSocket       string          `json:"acpSocket"`
-	DaemonDB        string          `json:"daemonDb"`
-	WriterLockHeld  bool            `json:"writerLockHeld"`
-	OpenACPSessions int             `json:"openAcpSessions"`
-	ActiveACPConns  int             `json:"activeAcpConns"`
-	SupervisedRuns  []SupervisedRun `json:"supervisedRuns"`
-	RunCounts       map[string]int  `json:"runCounts"`
-	ScheduledJobs   int             `json:"scheduledJobs"`
-	QueueCounts     map[string]int  `json:"queueCounts"`
-	Memory          json.RawMessage `json:"memory,omitempty"`
+	BuildIdentity
+	ActiveCount         int                `json:"activeCount"`
+	PID                 int                `json:"pid"`
+	StartedAt           string             `json:"startedAt"`
+	DataDir             string             `json:"dataDir"`
+	DaemonSocket        string             `json:"daemonSocket"`
+	ACPSocket           string             `json:"acpSocket"`
+	DaemonDB            string             `json:"daemonDb"`
+	WriterLockHeld      bool               `json:"writerLockHeld"`
+	OpenACPSessions     int                `json:"openAcpSessions"`
+	ActiveACPConns      int                `json:"activeAcpConns"`
+	SupervisedRuns      []SupervisedRun    `json:"supervisedRuns"`
+	RunCounts           map[string]int     `json:"runCounts"`
+	ScheduledJobs       int                `json:"scheduledJobs"`
+	QueueCounts         map[string]int     `json:"queueCounts"`
+	ActiveProcesses     int                `json:"activeProcesses"`
+	BackgroundProcesses []procmanager.Info `json:"backgroundProcesses"`
+	Memory              json.RawMessage    `json:"memory,omitempty"`
 }
 
 // MemoryActiveRevisions is the revision count reported by the optional host.
@@ -110,12 +116,17 @@ func (s StatusResponse) MemoryActiveRevisions() int {
 // Daemon is the durad background supervisor, scheduler, memory host,
 // and multiplexed ACP v1 daemon.
 type Daemon struct {
-	cfg       Config
-	startedAt time.Time
+	cfg         Config
+	startedAt   time.Time
+	build       BuildIdentity
+	workMu      sync.Mutex
+	stopping    bool
+	activeTurns int
 
 	daemonLock *os.File
 	memoryHost MemoryHost
 	store      *Store
+	processes  *procmanager.Manager
 	factory    SessionFactory
 	registry   *SessionRegistry
 
@@ -130,7 +141,7 @@ type Daemon struct {
 	stderrMu       sync.Mutex
 	workerMu       sync.Mutex
 	activeWorkers  map[string]bool
-	activeQueueEvs map[string]bool
+	activeQueueEvs map[string]string
 
 	acpConnMu sync.Mutex
 	acpConns  map[net.Conn]struct{}
@@ -162,6 +173,15 @@ func Start(ctx context.Context, cfg Config) (_ *Daemon, err error) {
 			return nil, err
 		}
 		cfg.DataDir = dir
+	}
+	var build BuildIdentity
+	if cfg.TestHooks.Build != nil {
+		build = *cfg.TestHooks.Build
+	} else {
+		build, err = CurrentBuild(ctx)
+		if err != nil {
+			return nil, err
+		}
 	}
 	absData, err := filepath.Abs(cfg.DataDir)
 	if err != nil {
@@ -225,6 +245,10 @@ func Start(ctx context.Context, cfg Config) (_ *Daemon, err error) {
 		}
 	}()
 
+	if err = store.recoverProcesses(ctx); err != nil {
+		return nil, fmt.Errorf("daemon: recover background process records: %w", err)
+	}
+	processes := procmanager.New(store)
 	factory := cfg.SessionFactory
 	if factory == nil {
 		fCfg := StandardFactoryConfig{
@@ -237,11 +261,16 @@ func Start(ctx context.Context, cfg Config) (_ *Daemon, err error) {
 			DefaultSandboxMode:   cfg.DefaultSandboxMode,
 			DefaultNetworkAccess: cfg.DefaultNetworkAccess,
 			AutoRetry:            true,
+			processes:            processes,
 		}
 		if cfg.DefaultSubagents != nil {
 			fCfg.EnableSubagents = *cfg.DefaultSubagents
 			fCfg.EnableSubagentsSet = true
 		}
+		factory = NewStandardSessionFactory(fCfg)
+	} else if standard, ok := factory.(*StandardSessionFactory); ok {
+		fCfg := standard.cfg
+		fCfg.processes = processes
 		factory = NewStandardSessionFactory(fCfg)
 	}
 
@@ -260,16 +289,18 @@ func Start(ctx context.Context, cfg Config) (_ *Daemon, err error) {
 	loopCtx, loopCancel := context.WithCancel(context.WithoutCancel(ctx))
 	d := &Daemon{
 		cfg:            cfg,
+		build:          build,
 		startedAt:      time.Now().UTC(),
 		daemonLock:     daemonLock,
 		memoryHost:     memoryHost,
 		store:          store,
+		processes:      processes,
 		factory:        factory,
 		acpListener:    acpLis,
 		loopCtx:        loopCtx,
 		loopCancel:     loopCancel,
 		activeWorkers:  make(map[string]bool),
-		activeQueueEvs: make(map[string]bool),
+		activeQueueEvs: make(map[string]string),
 		acpConns:       make(map[net.Conn]struct{}),
 	}
 	d.registry = newSessionRegistry(d, factory)
@@ -337,7 +368,10 @@ func Start(ctx context.Context, cfg Config) (_ *Daemon, err error) {
 
 // Run blocks until ctx is canceled, then cleanly shuts down the daemon.
 func (d *Daemon) Run(ctx context.Context) error {
-	<-ctx.Done()
+	select {
+	case <-ctx.Done():
+	case <-d.loopCtx.Done():
+	}
 	return d.Close()
 }
 
@@ -391,21 +425,37 @@ func (d *Daemon) Status(ctx context.Context) (StatusResponse, error) {
 		}
 		writerLockHeld = d.memoryHost.WriterLockHeld()
 	}
+	lost, err := d.processes.Lost(ctx, "")
+	if err != nil {
+		return StatusResponse{}, err
+	}
+	background := d.processes.Snapshot("", false)
+	active := 0
+	for _, info := range background {
+		if info.Status == procmanager.Running {
+			background[active] = info
+			active++
+		}
+	}
 	return StatusResponse{
-		PID:             os.Getpid(),
-		StartedAt:       formatTS(d.startedAt),
-		DataDir:         d.cfg.DataDir,
-		DaemonSocket:    d.DaemonSocketPath(),
-		ACPSocket:       d.ACPSocketPath(),
-		DaemonDB:        d.store.Path(),
-		WriterLockHeld:  writerLockHeld,
-		OpenACPSessions: openSess,
-		ActiveACPConns:  activeConns,
-		SupervisedRuns:  runs,
-		RunCounts:       runCounts,
-		ScheduledJobs:   len(jobs),
-		QueueCounts:     queueCounts,
-		Memory:          memoryStatus,
+		BuildIdentity:       d.build,
+		ActiveCount:         d.activeCount(),
+		ActiveProcesses:     active,
+		BackgroundProcesses: append(background[:active], lost...),
+		PID:                 os.Getpid(),
+		StartedAt:           formatTS(d.startedAt),
+		DataDir:             d.cfg.DataDir,
+		DaemonSocket:        d.DaemonSocketPath(),
+		ACPSocket:           d.ACPSocketPath(),
+		DaemonDB:            d.store.Path(),
+		WriterLockHeld:      writerLockHeld,
+		OpenACPSessions:     openSess,
+		ActiveACPConns:      activeConns,
+		SupervisedRuns:      runs,
+		RunCounts:           runCounts,
+		ScheduledJobs:       len(jobs),
+		QueueCounts:         queueCounts,
+		Memory:              memoryStatus,
 	}, nil
 }
 
@@ -436,7 +486,7 @@ func (d *Daemon) Close() error {
 		d.wg.Wait()
 		registryCloseErr := d.registry.CloseAll()
 
-		errs := []error{acpCloseErr, connCloseErr, httpCloseErr, registryCloseErr,
+		errs := []error{acpCloseErr, connCloseErr, httpCloseErr, registryCloseErr, d.processes.Stop(cleanupCtx, "", nil),
 			removeSocket(d.DaemonSocketPath()), removeSocket(d.ACPSocketPath())}
 		if d.memoryHost != nil {
 			errs = append(errs, d.memoryHost.Close())
@@ -535,6 +585,12 @@ func (d *Daemon) recordPersistError(ctx context.Context, component, op, sessionI
 }
 
 func (d *Daemon) claimBackgroundWorker(sessionID string) bool {
+	d.workMu.Lock()
+	defer d.workMu.Unlock()
+	if d.stopping {
+		return false
+	}
+
 	d.workerMu.Lock()
 	defer d.workerMu.Unlock()
 	if d.activeWorkers[sessionID] {
@@ -556,13 +612,19 @@ func (d *Daemon) isOwnedByBackgroundWorker(sessionID string) bool {
 	return d.activeWorkers[sessionID]
 }
 
-func (d *Daemon) claimQueueEventWorker(eventID string) bool {
-	d.workerMu.Lock()
-	defer d.workerMu.Unlock()
-	if d.activeQueueEvs[eventID] {
+func (d *Daemon) claimQueueEventWorker(eventID, sessionID string) bool {
+	d.workMu.Lock()
+	defer d.workMu.Unlock()
+	if d.stopping {
 		return false
 	}
-	d.activeQueueEvs[eventID] = true
+
+	d.workerMu.Lock()
+	defer d.workerMu.Unlock()
+	if _, active := d.activeQueueEvs[eventID]; active {
+		return false
+	}
+	d.activeQueueEvs[eventID] = sessionID
 	return true
 }
 
@@ -575,7 +637,8 @@ func (d *Daemon) releaseQueueEventWorker(eventID string) {
 func (d *Daemon) isQueueEventWorkerActive(eventID string) bool {
 	d.workerMu.Lock()
 	defer d.workerMu.Unlock()
-	return d.activeQueueEvs[eventID]
+	_, active := d.activeQueueEvs[eventID]
+	return active
 }
 
 func acquireDaemonLock(path string) (*os.File, error) {

@@ -145,19 +145,19 @@ func TestResolveDefaultsAndQueueIsolation(t *testing.T) {
 }
 
 func TestFilterBuiltinToolNamesAcrossAllModes(t *testing.T) {
-	allExec := []string{"read", "bash", "edit", "write", "grep", "find", "ls"}
-	allRO := []string{"read", "grep", "find", "ls"}
+	allExec := []string{"read", "bash", "edit"}
+	allRO := []string{"read", "bash"}
 
-	// --tools read,write,bash intersected with read-only NEVER escalates to write/bash.
+	// The read-only tool filter retains bash and excludes edit.
 	got, err := FilterBuiltinToolNames(allRO, allRO, ToolFilter{
 		ToolsExplicit: true,
-		Tools:         []string{"read", "write", "bash"},
+		Tools:         []string{"read", "edit", "bash"},
 	})
 	if err != nil {
 		t.Fatalf("FilterBuiltinToolNames ro: %v", err)
 	}
-	if !slices.Equal(got, []string{"read"}) {
-		t.Fatalf("ro intersection = %v, want [read]", got)
+	if !slices.Equal(got, allRO) {
+		t.Fatalf("ro intersection = %v, want [read bash]", got)
 	}
 
 	// --exclude-tools bash works in workspace-write.
@@ -167,8 +167,8 @@ func TestFilterBuiltinToolNamesAcrossAllModes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FilterBuiltinToolNames exclude bash: %v", err)
 	}
-	if slices.Contains(got, "bash") || len(got) != 6 {
-		t.Fatalf("exclude bash = %v, want 6 tools without bash", got)
+	if slices.Contains(got, "bash") || len(got) != 2 {
+		t.Fatalf("exclude bash = %v, want 2 tools without bash", got)
 	}
 
 	// --no-builtin-tools removes all builtins.

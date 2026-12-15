@@ -23,6 +23,7 @@ func TestCLIStandardSandboxFlagsAndCrossModeToolFiltering(t *testing.T) {
 	ctx := context.Background()
 	cwd := t.TempDir()
 	home := t.TempDir()
+	t.Setenv("HOME", home)
 
 	// 1. Parse --sandbox and --network-access and reject retired --exec-mode.
 	opts, err := parseOptions([]string{"--sandbox", "workspace-write", "--network-access"}, io.Discard)
@@ -39,14 +40,18 @@ func TestCLIStandardSandboxFlagsAndCrossModeToolFiltering(t *testing.T) {
 	// 2. --tools / --exclude-tools / --no-builtin-tools apply consistently across read-only and workspace-write.
 	res := &resources.Resources{CWD: cwd, Home: home, Settings: map[string]json.RawMessage{}}
 
-	// read-only with --tools read,write,bash -> strictly intersected to [read] (never escalates!).
-	roOpts, err := parseOptions([]string{"--sandbox", "read-only", "--tools", "read,write,bash", "--offline"}, io.Discard)
+	// The read-only allowlist retains sandboxed bash and excludes edit.
+	roOpts, err := parseOptions([]string{"--sandbox", "read-only", "--tools", "read,edit,bash", "--subagents=false", "--offline"}, io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
-	roHost := &toolHost{cwd: cwd, home: home, options: roOpts, stderr: io.Discard}
+	roHost := &toolHost{cwd: cwd, home: home, options: roOpts, stderr: io.Discard,
+		sandboxRunnerFactory: func(policy.EffectivePolicy, codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
+			return &cliTestRunner{kind: "ro"}, nil
+		},
+	}
 	defer roHost.close()
-	if err := roHost.initRuntimeFromSettings(ctx, res, nil); err != nil {
+	if _, err := roHost.initRuntimeFromSettings(ctx, res, nil); err != nil {
 		t.Fatalf("initRuntimeFromSettings ro: %v", err)
 	}
 	roTools, err := roHost.buildModeTools(ctx, res, nil)
@@ -57,17 +62,11 @@ func TestCLIStandardSandboxFlagsAndCrossModeToolFiltering(t *testing.T) {
 	for _, tl := range roTools {
 		roNames = append(roNames, tl.Spec().Name)
 	}
-	if !slices.Contains(roNames, "read") {
-		t.Fatalf("read-only missing read: %v", roNames)
-	}
-	for _, forbid := range []string{"write", "bash", "grep", "find", "ls"} {
-		if slices.Contains(roNames, forbid) {
-			t.Fatalf("read-only with --tools read,write,bash must not expose %q: %v", forbid, roNames)
-		}
+	if !slices.Equal(roNames, []string{"read", "bash", "bash_io"}) {
+		t.Fatalf("read-only with --tools read,edit,bash exposed %v", roNames)
 	}
 
 	// workspace-write with --exclude-tools bash -> excludes bash and propagates networkAccess=true.
-	var capturedNet bool
 	wwOpts, err := parseOptions([]string{"--sandbox", "workspace-write", "--network-access", "--exclude-tools", "bash", "--offline"}, io.Discard)
 	if err != nil {
 		t.Fatal(err)
@@ -77,20 +76,19 @@ func TestCLIStandardSandboxFlagsAndCrossModeToolFiltering(t *testing.T) {
 		home:    home,
 		options: wwOpts,
 		stderr:  io.Discard,
-		sandboxRunnerFactory: func(_ policy.EffectivePolicy, p codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
-			capturedNet = p.AllowNetwork
+		sandboxRunnerFactory: func(policy.EffectivePolicy, codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
 			return &cliTestRunner{kind: "fake-os"}, nil
 		},
 	}
 	defer wwHost.close()
-	if err := wwHost.initRuntimeFromSettings(ctx, res, nil); err != nil {
+	if _, err := wwHost.initRuntimeFromSettings(ctx, res, nil); err != nil {
 		t.Fatalf("initRuntimeFromSettings ww: %v", err)
 	}
 	wwTools, err := wwHost.buildModeTools(ctx, res, nil)
 	if err != nil {
 		t.Fatalf("buildModeTools ww: %v", err)
 	}
-	if !capturedNet {
+	if !wwHost.runtime.sandboxBackend.SandboxPolicy().AllowNetwork {
 		t.Fatal("expected --network-access to propagate AllowNetwork=true to workspace-write policy")
 	}
 	for _, tl := range wwTools {
@@ -114,7 +112,7 @@ func TestCLIStandardSandboxFlagsAndCrossModeToolFiltering(t *testing.T) {
 		},
 	}
 	defer nbHost.close()
-	if err := nbHost.initRuntimeFromSettings(ctx, res, nil); err != nil {
+	if _, err := nbHost.initRuntimeFromSettings(ctx, res, nil); err != nil {
 		t.Fatalf("initRuntimeFromSettings nb: %v", err)
 	}
 	nbTools, err := nbHost.buildModeTools(ctx, res, nil)
@@ -123,7 +121,7 @@ func TestCLIStandardSandboxFlagsAndCrossModeToolFiltering(t *testing.T) {
 	}
 	for _, tl := range nbTools {
 		switch tl.Spec().Name {
-		case "read", "write", "edit", "bash", "grep", "find", "ls":
+		case "read", "edit", "bash":
 			t.Fatalf("--no-builtin-tools leaked builtin %q", tl.Spec().Name)
 		}
 	}
@@ -195,7 +193,7 @@ func TestCLIACPAdditionalDirectoriesAndModeAliases(t *testing.T) {
 				t.Fatalf("expected additionalDirectory read to succeed: text=%q err=%v", text.String(), err)
 			}
 			readCalled = true
-		case "write":
+		case "edit":
 			args, _ := json.Marshal(map[string]any{"path": extraFile, "content": "nope"})
 			_, err := tl.Execute(ctx, args, nil)
 			if err == nil {

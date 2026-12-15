@@ -52,6 +52,18 @@ const supervisedRunsTableColumnsDDL = `
 const daemonSchema = `
 CREATE TABLE IF NOT EXISTS supervised_runs (` + supervisedRunsTableColumnsDDL + `);
 
+CREATE TABLE IF NOT EXISTS background_processes (
+	id TEXT PRIMARY KEY,
+	root_id TEXT NOT NULL,
+	owner_id TEXT NOT NULL,
+	work_dir TEXT NOT NULL,
+	sandbox TEXT NOT NULL,
+	network INTEGER NOT NULL,
+	command TEXT NOT NULL,
+	status TEXT NOT NULL CHECK (status IN ('running', 'lost_on_daemon_restart')),
+	updated_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS scheduled_jobs (
 	id TEXT PRIMARY KEY,
 	name TEXT NOT NULL DEFAULT '',

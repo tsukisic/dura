@@ -27,6 +27,7 @@ var ErrSessionNotFound = errors.New("acp: session not found")
 
 // CreateSessionRequest carries inputs from ACP session/new.
 type CreateSessionRequest struct {
+	Local                 *LocalSessionOptions
 	CWD                   string
 	AdditionalDirectories []string
 	MCPServers            []MCPServerConfig
@@ -47,6 +48,8 @@ type OpenSessionRequest struct {
 // ForkSessionRequest carries inputs from ACP session/fork: the source session
 // to branch from plus the host configuration of the new session.
 type ForkSessionRequest struct {
+	EntryID               string
+	BeforeEntry           bool
 	SessionID             string
 	CWD                   string
 	AdditionalDirectories []string
@@ -144,6 +147,7 @@ type managedSession struct {
 	turnActive       bool
 	turnCancel       context.CancelFunc
 	turnDone         chan struct{}
+	admitted         <-chan struct{}
 	turnFinishLocked func()
 	deferredPrompts  []queuedPromptV2
 	// streamer is the turn currently streaming updates for this session; it is
@@ -162,6 +166,8 @@ type managedSession struct {
 	requiresActionCount int
 	subagents           map[string]subagentBackground
 	subagentOff         func()
+	processOff          func()
+	localOff            func()
 }
 
 // queuedPromptV2 is a prompt accepted while the turn slot was active outside a
@@ -223,6 +229,7 @@ type Server struct {
 	// response that can never arrive.
 	serveDone     chan struct{}
 	serveDoneOnce sync.Once
+	lifetime      context.Context
 
 	// capsMu guards the capabilities and protocol version declared by initialize.
 	capsMu      sync.Mutex
@@ -247,13 +254,14 @@ func NewServer(backend Backend, in io.Reader, out io.Writer, stderr io.Writer) *
 
 // Serve processes incoming JSON-RPC frames until EOF or ctx cancellation.
 func (s *Server) Serve(ctx context.Context) error {
+	s.lifetime = ctx
 	serveCtx, cancelServe := context.WithCancel(ctx)
 	defer func() {
 		// Wake every outbound call first: a prompt blocked on the client would
 		// otherwise hold wg.Wait forever once the connection is gone.
 		s.serveDoneOnce.Do(func() { close(s.serveDone) })
 		cancelServe()
-		s.shutdownAll()
+		s.shutdownAll(context.WithoutCancel(ctx))
 		s.wg.Wait()
 	}()
 
@@ -297,7 +305,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	}
 }
 
-func (s *Server) shutdownAll() {
+func (s *Server) shutdownAll(ctx context.Context) {
 	s.mu.Lock()
 	list := make([]*managedSession, 0, len(s.sessions))
 	for id, ms := range s.sessions {
@@ -306,17 +314,36 @@ func (s *Server) shutdownAll() {
 	}
 	s.mu.Unlock()
 
+	detacher, canDetach := s.backend.(interface {
+		DetachSessionForConn(context.Context, string) error
+	})
 	ctrl, hasPreMutation := s.backend.(PreMutationSessionController)
+	runDetacher, hasRunDetacher := s.backend.(detachingBackend)
 	for _, ms := range list {
+		if hasRunDetacher && s.ClientCapabilities().DetachOnDisconnect {
+			ms.waitForAdmission()
+		}
 		if setter, ok := ms.handle.(ClientBridgeSetter); ok {
 			setter.BindClientBridge(nil)
 		}
 		ms.releaseSubagentWatch()
+		if hasRunDetacher && s.ClientCapabilities().DetachOnDisconnect {
+			if err := runDetacher.DetachRunningSession(ctx, ms.handle.ID(), ms.runningDone()); err != nil {
+				_, _ = fmt.Fprintf(s.stderr, "acp detach running session %s: %v\n", ms.handle.ID(), err)
+			}
+			continue
+		}
 		if done := ms.cancelActiveTurn(); done != nil {
 			<-done
 		}
+		if canDetach {
+			if err := detacher.DetachSessionForConn(ctx, ms.handle.ID()); err != nil {
+				_, _ = fmt.Fprintf(s.stderr, "acp detach session %s: %v\n", ms.handle.ID(), err)
+			}
+			continue
+		}
 		if hasPreMutation {
-			if err := ctrl.CloseSessionForConn(context.Background(), ms.handle.ID()); err != nil {
+			if err := ctrl.CloseSessionForConn(ctx, ms.handle.ID()); err != nil {
 				_, _ = fmt.Fprintf(s.stderr, "acp close session %s: %v\n", ms.handle.ID(), err)
 			}
 			continue
@@ -374,7 +401,7 @@ func (s *Server) handleFrame(ctx context.Context, line []byte) {
 	}
 
 	// Run session/prompt asynchronously so session/cancel and other RPCs stay responsive.
-	if req.Method == "session/prompt" || req.Method == "session/resume_turn" {
+	if req.Method == "session/prompt" || req.Method == "session/resume_turn" || (s.ClientCapabilities().DuraLocal && (req.Method == "dura/compact" || req.Method == "dura/command")) {
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
@@ -382,14 +409,17 @@ func (s *Server) handleFrame(ctx context.Context, line []byte) {
 				result any
 				rpcErr *RPCError
 			)
-			if req.Method == "session/prompt" {
+			switch req.Method {
+			case "session/prompt":
 				result, rpcErr = s.handlePrompt(ctx, req.Params)
-			} else {
+			case "session/resume_turn":
 				var finish func()
-				result, rpcErr, finish = s.handleResumeTurn(ctx, req.Params)
+				result, rpcErr, finish = s.handleResumeTurn(s.turnContext(ctx), req.Params)
 				if finish != nil {
 					defer finish()
 				}
+			default:
+				result, rpcErr = s.handleLocal(s.turnContext(ctx), req.Method, req.Params)
 			}
 			if rpcErr != nil {
 				_ = s.transport.SendError(req.ID, rpcErr.Code, rpcErr.Message, rpcErr.Data)
@@ -413,6 +443,9 @@ func (s *Server) maybeAdvertiseCommands(method string, params json.RawMessage, r
 	if s.protocolV2() {
 		// ACP v2 inlines availableCommands in the session result, so a pushed
 		// available_commands_update would advertise the same list twice.
+		if method == "session/load" || method == "session/resume" {
+			s.publishBackgroundSnapshot(params)
+		}
 		return
 	}
 	var sessionID string
@@ -454,6 +487,20 @@ func (s *Server) maybeAdvertiseCommands(method string, params json.RawMessage, r
 	}, nil)
 }
 
+func (s *Server) publishBackgroundSnapshot(params json.RawMessage) {
+	var p SessionIDParams
+	if err := json.Unmarshal(params, &p); err != nil {
+		return
+	}
+	if ms := s.getSession(p.SessionID); ms != nil {
+		ms.stateMu.Lock()
+		defer ms.stateMu.Unlock()
+		if len(ms.backgroundLocked()) != 0 {
+			ms.sendStateUpdateLocked(s)
+		}
+	}
+}
+
 func (s *Server) handleNotification(method string, params json.RawMessage) {
 	switch method {
 	case "session/cancel":
@@ -476,6 +523,8 @@ func (s *Server) handleNotification(method string, params json.RawMessage) {
 
 func (s *Server) dispatchRequest(ctx context.Context, method string, params json.RawMessage) (any, *RPCError) {
 	switch method {
+	case "dura/snapshot", "dura/detach":
+		return s.handleLocal(ctx, method, params)
 	case "initialize":
 		return s.handleInitialize(params)
 	case "authenticate":
@@ -541,8 +590,10 @@ func (s *Server) handleInitialize(params json.RawMessage) (any, *RPCError) {
 	if _, ok := s.backend.(ForkSessionController); ok {
 		forkCapability = &struct{}{}
 	}
+	_, hasDetacher := s.backend.(detachingBackend)
 	if s.protocolV2() {
 		return InitializeResultV2{
+			DuraLocal:       s.ClientCapabilities().DuraLocal && hasDetacher,
 			ProtocolVersion: ProtocolVersionV2,
 			Info:            &info,
 			Capabilities: CapabilitiesV2{Session: SessionCapabilitiesV2{
@@ -596,7 +647,11 @@ func (s *Server) handleNewSession(ctx context.Context, params json.RawMessage) (
 	if strings.TrimSpace(p.CWD) == "" {
 		return nil, &RPCError{Code: ErrCodeInvalidParams, Message: "cwd is required"}
 	}
+	if p.Local != nil && !s.ClientCapabilities().DuraLocal {
+		return nil, &RPCError{Code: ErrCodeInvalidParams, Message: "local terminal capability required"}
+	}
 	handle, err := s.backend.CreateSession(ctx, CreateSessionRequest{
+		Local:                 p.Local,
 		CWD:                   p.CWD,
 		AdditionalDirectories: p.AdditionalDirectories,
 		MCPServers:            p.MCPServers,
@@ -635,7 +690,7 @@ func (s *Server) handleForkSession(ctx context.Context, params json.RawMessage) 
 		return nil, &RPCError{Code: ErrCodeMethodNotFound, Message: "session/fork is not supported by this agent"}
 	}
 	handle, err := controller.ForkSession(ctx, ForkSessionRequest{
-		SessionID:             p.SessionID,
+		SessionID: p.SessionID, EntryID: p.EntryID, BeforeEntry: p.BeforeEntry,
 		CWD:                   p.CWD,
 		AdditionalDirectories: p.AdditionalDirectories,
 		MCPServers:            p.MCPServers,
@@ -1236,7 +1291,22 @@ func (s *Server) acceptPromptV2(ctx context.Context, req inboundFrame) {
 		_ = s.transport.SendError(req.ID, ErrCodeInvalidParams, err.Error(), nil)
 		return
 	}
+	if p.Delivery != "" && p.Delivery != "follow_up" && p.Delivery != "steer" {
+		if err := s.transport.SendError(req.ID, ErrCodeInvalidParams, "invalid prompt delivery", nil); err != nil {
+			_, _ = fmt.Fprintln(s.stderr, err)
+		}
+		return
+	}
+	ctx = s.turnContext(ctx)
 	messageID := newShortID()
+	if p.Delivery == "steer" {
+		s.steerV2(ctx, req, ms, p, msg, messageID)
+		return
+	}
+	if active, ok := ms.handle.(interface{ Running() bool }); ok && active.Running() {
+		s.queueFollowUpV2(ctx, req, ms, p, msg, messageID)
+		return
+	}
 
 	turnCtx, finishTurn, rpcErr := ms.beginTurn(ctx)
 	if rpcErr != nil {
@@ -1245,10 +1315,16 @@ func (s *Server) acceptPromptV2(ctx context.Context, req inboundFrame) {
 		s.queueFollowUpV2(ctx, req, ms, p, msg, messageID)
 		return
 	}
-	_ = s.transport.SendResponse(req.ID, PromptResultV2{MessageID: messageID})
+	if s.ClientCapabilities().DetachOnDisconnect {
+		turnCtx = ms.trackPromptAdmission(turnCtx)
+	}
+	if err := s.transport.SendResponse(req.ID, PromptResultV2{MessageID: messageID}); err != nil {
+		_, _ = fmt.Fprintf(s.stderr, "acp prompt acknowledgement: %v\n", err)
+	}
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
+		defer MarkPromptAdmitted(turnCtx)
 		s.runPromptV2(turnCtx, ms, queuedPromptV2{params: p, msg: msg, messageID: messageID}, true, finishTurn)
 	}()
 }
@@ -1293,6 +1369,7 @@ func (s *Server) queueFollowUpV2(ctx context.Context, req inboundFrame, ms *mana
 // runPromptV2 executes one accepted ACP v2 turn and closes its foreground state.
 func (s *Server) runPromptV2(turnCtx context.Context, ms *managedSession, current queuedPromptV2, echoCurrent bool, finishTurn func()) {
 	defer finishTurn()
+	local := s.ClientCapabilities().DuraLocal
 
 	for turnCtx.Err() == nil {
 		p := current.params
@@ -1320,8 +1397,13 @@ func (s *Server) runPromptV2(turnCtx context.Context, ms *managedSession, curren
 		unsubscribe()
 		ms.setStreamer(nil)
 		ms.setForeground(s, "idle", outcome.stopReason, outcome.usage, outcome.err)
-
 		next, ok := ms.popDeferredOrFinish(turnCtx)
+		if local {
+			update := LocalTurnFinished{SessionUpdate: "dura_turn_finished", MessageID: current.messageID, StopReason: outcome.stopReason, Error: outcome.err}
+			if err := s.sendUpdate(p.SessionID, update, nil); err != nil && !errors.Is(err, io.ErrClosedPipe) {
+				_, _ = fmt.Fprintf(s.stderr, "acp terminal event: %v\n", err)
+			}
+		}
 		if !ok {
 			return
 		}
@@ -1580,9 +1662,7 @@ func (ms *managedSession) sendStateUpdateLocked(s *Server) {
 // backgroundLocked projects the live subagent set into a deterministically
 // ordered background list. Callers must hold stateMu.
 func (ms *managedSession) backgroundLocked() []BackgroundItem {
-	if len(ms.subagents) == 0 {
-		return []BackgroundItem{}
-	}
+
 	ids := make([]string, 0, len(ms.subagents))
 	for id := range ms.subagents {
 		ids = append(ids, id)
@@ -1591,6 +1671,9 @@ func (ms *managedSession) backgroundLocked() []BackgroundItem {
 	items := make([]BackgroundItem, 0, len(ids))
 	for _, id := range ids {
 		items = append(items, BackgroundItem{Type: "subagent", SessionID: id})
+	}
+	if processes, ok := ms.handle.(interface{ BackgroundProcesses() []BackgroundItem }); ok {
+		items = append(items, processes.BackgroundProcesses()...)
 	}
 	return items
 }
@@ -1605,7 +1688,39 @@ func (ms *managedSession) watchSubagents(s *Server) {
 		}
 		ms.handleSubagentEvent(s, ev)
 	})
+	var processOff func()
+	if processes, ok := ms.handle.(interface{ WatchBackgroundProcesses(func()) func() }); ok {
+		change := make(chan struct{}, 1)
+		done := make(chan struct{})
+		stop := processes.WatchBackgroundProcesses(func() {
+			select {
+			case change <- struct{}{}:
+			default:
+			}
+		})
+		processOff = func() {
+			stop()
+			close(done)
+		}
+		go func() {
+			for {
+				select {
+				case <-done:
+					return
+				case <-change:
+					ms.stateMu.Lock()
+					select {
+					case <-done:
+					default:
+						ms.sendStateUpdateLocked(s)
+					}
+					ms.stateMu.Unlock()
+				}
+			}
+		}()
+	}
 	ms.stateMu.Lock()
+	ms.processOff = processOff
 	ms.subagentOff = unsubscribe
 	ms.stateMu.Unlock()
 }
@@ -1614,10 +1729,20 @@ func (ms *managedSession) watchSubagents(s *Server) {
 func (ms *managedSession) releaseSubagentWatch() {
 	ms.stateMu.Lock()
 	unsubscribe := ms.subagentOff
+	processOff := ms.processOff
+	localOff := ms.localOff
+	ms.localOff = nil
 	ms.subagentOff = nil
+	ms.processOff = nil
 	ms.stateMu.Unlock()
 	if unsubscribe != nil {
 		unsubscribe()
+	}
+	if processOff != nil {
+		processOff()
+	}
+	if localOff != nil {
+		localOff()
 	}
 }
 
@@ -1698,6 +1823,11 @@ func subagentStopReason(ev agent.Event) string {
 }
 
 func (s *Server) sendUpdate(sessionID string, update any, meta map[string]any) error {
+	select {
+	case <-s.serveDone:
+		return io.ErrClosedPipe
+	default:
+	}
 	return s.transport.SendNotification("session/update", SessionNotification{
 		SessionID: sessionID,
 		Update:    update,
@@ -1720,6 +1850,19 @@ func (s *Server) putSession(handle SessionHandle) {
 	if s.protocolV2() {
 		// ACP v2 reports subagent lifecycles for the session's whole lifetime.
 		ms.watchSubagents(s)
+	}
+	if s.ClientCapabilities().DuraLocal {
+		ms.localOff = handle.Subscribe(func(ev agent.Event) {
+			if err := s.sendUpdate(handle.ID(), LocalEvent{SessionUpdate: "dura_event", Event: ev, ToolPreview: ev.ToolPreview}, nil); err != nil && !errors.Is(err, io.ErrClosedPipe) {
+				_, _ = fmt.Fprintf(s.stderr, "acp event stream: %v\n", err)
+			}
+		})
+		if turn, ok := handle.(interface{ TurnDone() <-chan struct{} }); ok {
+			if done := turn.TurnDone(); done != nil {
+				go s.watchAttachedTurn(handle.ID(), done)
+			}
+		}
+
 	}
 }
 
@@ -2006,7 +2149,7 @@ func (ts *turnStreamer) onEvent(ev agent.Event) {
 				// Keep the diff anchored even when the preview has no line number.
 				previewPath = absPath
 			}
-			mutating := preview.Name == "edit" || preview.Name == "write"
+			mutating := preview.Name == "edit"
 			if status == "completed" && mutating && previewPath != "" && preview.NewText != nil {
 				content = append(content, ToolCallContent{
 					Type:    "diff",
@@ -2308,11 +2451,11 @@ func classifyToolKind(name string) string {
 	switch lower {
 	case "read", "read_file":
 		return "read"
-	case "write", "edit", "write_file", "edit_file":
+	case "edit", "write_file", "edit_file":
 		return "edit"
 	case "bash", "shell", "exec", "run_command":
 		return "execute"
-	case "grep", "glob", "find", "ls", "search":
+	case "glob", "search":
 		return "search"
 	default:
 		if strings.Contains(lower, "read") {

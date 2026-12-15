@@ -42,6 +42,7 @@ func envMap(env []string) map[string]string {
 func TestBashToolAndBackendDefaultTimeout(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_SSH_COMMAND", "ssh")
 	prev := defaultBashTimeout
 	defaultBashTimeout = 200 * time.Millisecond
 	t.Cleanup(func() { defaultBashTimeout = prev })

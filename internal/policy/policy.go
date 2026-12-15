@@ -711,7 +711,7 @@ func FilterBuiltinToolNames(allowedNames, defaultNames []string, filter ToolFilt
 
 	// Build full universe of known built-in names so unknown tool names still error
 	// cleanly while valid write tools requested in read-only mode are safely intersected out.
-	allKnown := []string{"read", "bash", "edit", "write", "grep", "find", "ls"}
+	allKnown := []string{"read", "edit", "bash"}
 	selection := filter.Tools
 	if selection == nil && !filter.ToolsExplicit {
 		if len(defaultNames) > 0 {

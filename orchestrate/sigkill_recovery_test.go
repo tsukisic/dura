@@ -349,7 +349,7 @@ func TestSubagentSIGKILLHelper(t *testing.T) {
 				}
 			}
 			if !hasToolResult {
-				return toolCallReply(makeToolBlock("spawn-lw1", "spawn_subagent", `{"id":"lw1","mode":"host","prompt":"write while leased","wait":true}`)), nil
+				return toolCallReply(makeToolBlock("spawn-lw1", "spawn_subagent", `{"id":"lw1","sandbox":"workspace-write","prompt":"write while leased","wait":true}`)), nil
 			}
 			return stopTextReply("root-lw1-done"), nil
 
@@ -380,18 +380,18 @@ func TestSubagentSIGKILLHelper(t *testing.T) {
 	})
 
 	allowedMode := codingtools.ModeReadOnly
-	parentMode := "readonly"
+	parentMode := "read-only"
 	if scenario == "lease_held" {
 		allowedMode = codingtools.ModeExecute
-		parentMode = "host"
+		parentMode = "danger-full-access"
 	}
 	mgr = NewTreeManager(TreeConfig{
-		Pool:       NewPool(PoolConfig{MaxConcurrency: 4, AllowedMode: allowedMode}),
-		Provider:   prov,
-		Model:      "m",
-		WorkDir:    workDir,
-		ParentMode: parentMode,
-		MaxDepth:   1,
+		Pool:              NewPool(PoolConfig{MaxConcurrency: 4, AllowedMode: allowedMode}),
+		Provider:          prov,
+		Model:             "m",
+		WorkDir:           workDir,
+		ParentSandboxMode: parentMode,
+		MaxDepth:          1,
 	})
 
 	// AutoCompaction explicitly disabled (zero value), no TUI, single Prompt / Resume.

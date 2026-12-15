@@ -1,4 +1,4 @@
-package cli
+package policy
 
 import (
 	"os"
@@ -48,7 +48,8 @@ func TestLoadHooksConfigProjectTrustGate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfgUntrusted, diags, err := loadHooksConfig(untrustedRes, options{})
+	untrusted, err := Resolve(ResolveInput{Resources: untrustedRes, CWD: projectDir, HomeDir: home})
+	cfgUntrusted, diags := untrusted.HooksConfig, untrusted.HookDiagnostics
 	if err != nil {
 		t.Fatalf("loadHooksConfig untrusted: %v", err)
 	}
@@ -76,7 +77,8 @@ func TestLoadHooksConfigProjectTrustGate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfgTrusted, diagsTrusted, err := loadHooksConfig(trustedRes, options{})
+	trusted, err := Resolve(ResolveInput{Resources: trustedRes, CWD: projectDir, HomeDir: home})
+	cfgTrusted, diagsTrusted := trusted.HooksConfig, trusted.HookDiagnostics
 	if err != nil {
 		t.Fatalf("loadHooksConfig trusted: %v", err)
 	}
@@ -92,7 +94,8 @@ func TestLoadHooksConfigProjectTrustGate(t *testing.T) {
 	if err := os.WriteFile(cliCfgPath, []byte(`{"preToolUse":[{"name":"cli-policy","command":"echo","args":["{}"],"failPolicy":"closed"}]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cfgCLI, _, err := loadHooksConfig(untrustedRes, options{hooksConfig: cliCfgPath})
+	cli, err := Resolve(ResolveInput{Resources: untrustedRes, CWD: projectDir, HomeDir: home, FlagHooksConfig: cliCfgPath})
+	cfgCLI := cli.HooksConfig
 	if err != nil {
 		t.Fatalf("loadHooksConfig --hooks-config: %v", err)
 	}

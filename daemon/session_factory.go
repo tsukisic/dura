@@ -23,6 +23,8 @@ import (
 	"github.com/tsukisic/dura/filejournal"
 	"github.com/tsukisic/dura/hooks"
 	"github.com/tsukisic/dura/internal/policy"
+	"github.com/tsukisic/dura/internal/procmanager"
+	"github.com/tsukisic/dura/internal/sandboxfactory"
 	"github.com/tsukisic/dura/internal/toolruntime"
 	"github.com/tsukisic/dura/mcpclient"
 	"github.com/tsukisic/dura/orchestrate"
@@ -35,16 +37,17 @@ import (
 
 // SessionOpenParams configures opening or creating a managed durable session.
 type SessionOpenParams struct {
-	SessionID             string
-	SessionDB             string
-	JournalDir            string
-	CWD                   string
-	Source                string // "acp" | "queue" | ""
-	ExecMode              string
-	Model                 string
-	System                string
-	MCPServers            []acp.MCPServerConfig
-	AdditionalDirectories []string
+	projectTrusted, networkAccess, subagents *bool
+	SessionID                                string
+	SessionDB                                string
+	JournalDir                               string
+	CWD                                      string
+	Source                                   string // "acp" | "queue" | ""
+	ExecMode                                 string
+	Model                                    string
+	System                                   string
+	MCPServers                               []acp.MCPServerConfig
+	AdditionalDirectories                    []string
 	// ClientCapabilities is what the ACP connection declared during initialize;
 	// it decides which interactive tools the session exposes to the model.
 	ClientCapabilities  acp.ClientCapabilities
@@ -140,6 +143,7 @@ type ToolCandidateFactory interface {
 
 // StandardFactoryConfig configures StandardSessionFactory.
 type StandardFactoryConfig struct {
+	processes            *procmanager.Manager
 	HomeDir              string
 	DataDir              string
 	Provider             agent.Provider
@@ -205,7 +209,7 @@ func (p registryProvider) ModelRouteVersion(selector string) string {
 	return p.reg.ModelRouteVersion(selector)
 }
 
-func (f *StandardSessionFactory) loadModelRegistry(ctx context.Context) (*provider.Registry, error) {
+func (f *StandardSessionFactory) loadModelRegistry(ctx context.Context, cwd string, trusted, local bool) (*provider.Registry, error) {
 	homeDir := strings.TrimSpace(f.cfg.HomeDir)
 	if homeDir == "" {
 		if env := strings.TrimSpace(os.Getenv("DURA_HOME")); env != "" {
@@ -217,24 +221,24 @@ func (f *StandardSessionFactory) loadModelRegistry(ctx context.Context) (*provid
 	if homeDir == "" {
 		return nil, errors.New("daemon: model and provider/base-url are required")
 	}
-	modelPath := provider.ModelConfigPath(homeDir)
-	if _, err := os.Stat(modelPath); err != nil {
-		return nil, errors.New("daemon: model and provider/base-url are required")
+	paths := toolruntime.ModelConfigPaths(cwd, homeDir, trusted)
+	if !local && len(paths) == 1 {
+		if _, err := os.Stat(paths[0]); err != nil {
+			return nil, errors.New("daemon: model and provider/base-url are required")
+		}
 	}
 	discCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	reg, _, err := provider.LoadDiscoveredRegistry(discCtx, modelPath)
-	if err != nil || reg == nil {
-		reg, err = provider.LoadRegistry(modelPath)
-		if err != nil || reg == nil {
-			return nil, fmt.Errorf("daemon: load models.json: %w", err)
-		}
+	reg, _, err := provider.LoadDiscoveredRegistry(discCtx, paths...)
+	if err != nil {
+		return nil, fmt.Errorf("daemon: load models.json: %w", err)
 	}
+
 	return reg, nil
 }
 
-func (f *StandardSessionFactory) resolveProviderAndModel(ctx context.Context, requestedModel string) (agent.Provider, string, *provider.Registry, error) {
-	model := strings.TrimSpace(requestedModel)
+func (f *StandardSessionFactory) resolveProviderAndModel(ctx context.Context, params SessionOpenParams, trusted bool) (agent.Provider, string, *provider.Registry, error) {
+	model := strings.TrimSpace(params.Model)
 	if model == "" {
 		model = strings.TrimSpace(f.cfg.Model)
 	}
@@ -260,9 +264,9 @@ func (f *StandardSessionFactory) resolveProviderAndModel(ctx context.Context, re
 		model = strings.TrimSpace(os.Getenv("DURA_MODEL"))
 	}
 	if baseURL == "" {
-		reg, regErr := f.loadModelRegistry(ctx)
+		reg, regErr := f.loadModelRegistry(ctx, params.CWD, trusted, params.ClientCapabilities.DuraLocal)
 		if regErr != nil {
-			return nil, "", nil, errors.New("daemon: model and provider/base-url are required")
+			return nil, "", nil, regErr
 		}
 		if model == "" {
 			if ep := reg.DefaultEndpoint(); ep != "" {
@@ -273,12 +277,24 @@ func (f *StandardSessionFactory) resolveProviderAndModel(ctx context.Context, re
 					model = listed[0].Selector()
 				}
 			}
+		} else if reg.HasProvider(model) {
+			model = strings.TrimSpace(reg.PreferredEndpointModel(model))
 		}
 		if model == "" {
+			if params.ClientCapabilities.DuraLocal {
+				return registryProvider{reg: reg}, "", reg, nil
+			}
 			return nil, "", nil, errors.New("daemon: model and provider/base-url are required")
 		}
-		if _, err := reg.Resolve(model); err != nil {
+		if params.ClientCapabilities.DuraLocal {
+			model = reg.DefaultSelector(model)
+		}
+		route, err := reg.Resolve(model)
+		if err != nil {
 			return nil, "", nil, err
+		}
+		if params.ClientCapabilities.DuraLocal {
+			model = route.Selector()
 		}
 		return registryProvider{reg: reg}, model, reg, nil
 	}
@@ -316,7 +332,13 @@ func (f *StandardSessionFactory) resolveSessionPolicy(params SessionOpenParams, 
 		DefaultApprovalMode:   params.defaultApprovalMode,
 		AdditionalDirectories: params.AdditionalDirectories,
 	}
-	if params.EnableSubagents {
+	resolveIn.ProjectTrusted = params.projectTrusted
+	if params.networkAccess != nil {
+		resolveIn.FlagNetworkAccess = params.networkAccess
+	}
+	if params.subagents != nil {
+		resolveIn.FlagSubagents = params.subagents
+	} else if params.EnableSubagents {
 		v := true
 		resolveIn.FlagSubagents = &v
 	} else if f.cfg.EnableSubagentsSet {
@@ -359,45 +381,6 @@ func (f *StandardSessionFactory) resolveSessionPolicy(params SessionOpenParams, 
 	}
 
 	return policy.Resolve(resolveIn)
-}
-
-func (f *StandardSessionFactory) connectSessionMCP(
-	ctx context.Context,
-	resolved policy.ResolvedConfig,
-	hostMCP []acp.MCPServerConfig,
-	cwd string,
-) (*mcpclient.Manager, []agent.Tool, error) {
-	cfgs := mergeSessionMCPConfigs(resolved.MCPServers, hostMCP, cwd)
-	var mgr *mcpclient.Manager
-	if len(cfgs) > 0 || strings.TrimSpace(resolved.Policy.MCPURL) != "" {
-		var err error
-		mgr, err = mcpclient.NewManager(ctx, cfgs, mcpclient.WithReservedToolNames(toolruntime.ReservedBuiltinToolNames()...))
-		if err != nil {
-			return nil, nil, fmt.Errorf("daemon: discover MCP servers: %w", err)
-		}
-		if mcpURL := strings.TrimSpace(resolved.Policy.MCPURL); mcpURL != "" {
-			c, err := mcpclient.New(mcpclient.Config{
-				Endpoint:    mcpURL,
-				Trusted:     true,
-				BearerToken: os.Getenv(strings.TrimSpace(resolved.Policy.MCPTokenEnv)),
-			})
-			if err == nil {
-				if err := c.Initialize(ctx); err == nil {
-					if tools, err := c.Tools(ctx); err == nil {
-						if err := mgr.AttachClient("mcp-url", c, tools); err != nil {
-							_ = c.Close(context.Background())
-						}
-					} else {
-						_ = c.Close(context.Background())
-					}
-				} else {
-					_ = c.Close(context.Background())
-				}
-			}
-		}
-		return mgr, mgr.Tools(), nil
-	}
-	return nil, nil, nil
 }
 
 func (f *StandardSessionFactory) runtimeDenyReadPaths() []string {
@@ -449,23 +432,13 @@ func (f *StandardSessionFactory) buildCandidate(
 		}
 	}
 
-	var protectedPaths []string
-	if strings.TrimSpace(params.SessionDB) != "" {
-		var err error
-		protectedPaths, err = durable.DatabaseProtectedPaths(ctx, params.SessionDB)
-		if err != nil {
-			return nil, err
-		}
+	journalDir := params.JournalDir
+	if journalDir == "" && eff.AgentsEnabled && params.SessionDB != "" {
+		journalDir = orchestrate.DefaultJournalDir(params.SessionDB)
 	}
-	if strings.TrimSpace(params.JournalDir) != "" ||
-		(eff.AgentsEnabled && eff.SandboxMode != policy.SandboxReadOnly && strings.TrimSpace(params.SessionDB) != "") {
-		journal, err := orchestrate.ResolveProtectedJournalPath(ctx, params.SessionDB, params.JournalDir)
-		if err != nil {
-			return nil, err
-		}
-		if journal != "" {
-			protectedPaths = append(protectedPaths, journal)
-		}
+	protectedPaths, err := sandboxfactory.ProtectedPaths(ctx, params.SessionDB, journalDir)
+	if err != nil {
+		return nil, err
 	}
 
 	return toolruntime.Build(ctx, toolruntime.BuildRequest{
@@ -474,6 +447,8 @@ func (f *StandardSessionFactory) buildCandidate(
 		ProtectedPaths:   protectedPaths,
 		OptionalDenyRead: f.runtimeDenyReadPaths(),
 		TreeManager:      treeMgr,
+		Processes:        f.cfg.processes,
+		ProcessRootAlias: params.SessionID,
 		EnableSubagents:  eff.AgentsEnabled,
 		MCPTools:         mcpTools,
 		ExtraTools:       extraTools,
@@ -531,10 +506,6 @@ func (r *preparedRuntime) closeResources(ctx context.Context) error {
 }
 
 func (f *StandardSessionFactory) prepareRuntime(ctx context.Context, params SessionOpenParams, createJournal bool) (*preparedRuntime, error) {
-	prov, model, reg, err := f.resolveProviderAndModel(ctx, params.Model)
-	if err != nil {
-		return nil, err
-	}
 	cwd, err := toolruntime.ResolveCWD(params.CWD)
 	if err != nil {
 		return nil, err
@@ -545,16 +516,25 @@ func (f *StandardSessionFactory) prepareRuntime(ctx context.Context, params Sess
 	if err != nil {
 		return nil, err
 	}
+	prov, model, reg, err := f.resolveProviderAndModel(ctx, params, resolved.ProjectTrusted)
+	if err != nil {
+		return nil, err
+	}
 	eff := resolved.Policy
 	policySnapshotJSON, err := eff.MarshalSnapshot()
 	if err != nil {
 		return nil, err
 	}
 
-	mcpMgr, mcpTools, err := f.connectSessionMCP(ctx, resolved, params.MCPServers, cwd)
+	var route provider.Model
+	if reg != nil {
+		route, _ = reg.Resolve(model)
+	}
+	mcpMgr, err := toolruntime.ConnectMCP(ctx, resolved, mergeSessionMCPConfigs(resolved.MCPServers, params.MCPServers, cwd), route)
 	if err != nil {
 		return nil, err
 	}
+	mcpTools := mcpMgr.Tools()
 
 	var traceRec *trace.Recorder
 	if createJournal && strings.TrimSpace(eff.TraceFile) != "" {
@@ -576,14 +556,19 @@ func (f *StandardSessionFactory) prepareRuntime(ctx context.Context, params Sess
 		childMCP = mcpclient.FilterReadOnlyTools(mcpTools)
 	}
 	treePol := toolruntime.TreeRuntimePolicy(eff, nil)
+	journalDir := params.JournalDir
+	if journalDir == "" && params.SessionDB != "" {
+		journalDir = orchestrate.DefaultJournalDir(params.SessionDB)
+	}
 	treeCfg := orchestrate.TreeConfig{
 		Provider:              prov,
+		Processes:             f.cfg.processes,
+		ProcessRootAlias:      params.SessionID,
 		Model:                 model,
 		WorkDir:               cwd,
 		SessionDB:             params.SessionDB,
-		JournalDir:            params.JournalDir,
+		JournalDir:            journalDir,
 		ExtraOptionalDenyRead: f.runtimeDenyReadPaths(),
-		ParentMode:            treePol.ParentMode,
 		ParentSandboxMode:     treePol.ParentSandboxMode,
 		ParentNetworkAccess:   treePol.ParentNetworkAccess,
 		ParentReadableRoots:   treePol.ParentReadableRoots,
@@ -592,8 +577,6 @@ func (f *StandardSessionFactory) prepareRuntime(ctx context.Context, params Sess
 		MCPTools:              childMCP,
 		Trace:                 traceRec,
 		SandboxRunnerFactory:  f.cfg.SandboxRunnerFactory,
-		EnableV3Roles:         treePol.EnableV3Roles,
-		SchemaVersion:         treePol.SchemaVersion,
 	}
 	if hookAdapter != nil {
 		treeCfg.Hooks = hookAdapter
@@ -611,7 +594,7 @@ func (f *StandardSessionFactory) prepareRuntime(ctx context.Context, params Sess
 
 	var system string
 	if createJournal {
-		system = f.renderSystemPrompt(params, resolved.ProjectTrusted, cand.Tools, mcpMgr)
+		system = f.renderSystemPrompt(params, resolved.ProjectTrusted, cand, resolved.ApprovalMode, mcpMgr)
 	}
 
 	return &preparedRuntime{
@@ -632,13 +615,13 @@ func (f *StandardSessionFactory) prepareRuntime(ctx context.Context, params Sess
 	}, nil
 }
 
-func (f *StandardSessionFactory) renderSystemPrompt(params SessionOpenParams, projectTrusted bool, tools []agent.Tool, mcpMgr *mcpclient.Manager) string {
+func (f *StandardSessionFactory) renderSystemPrompt(params SessionOpenParams, projectTrusted bool, cand *toolruntime.Candidate, approval policy.ApprovalMode, mcpMgr *mcpclient.Manager) string {
 	system := params.System
 	if system == "" {
 		system = f.cfg.System
 	}
 	if system != "" {
-		return mcpclient.WithDeferredCatalog(system, tools)
+		return mcpclient.WithDeferredCatalog(system, cand.Tools)
 	}
 	var res *resources.Resources
 	if strings.TrimSpace(f.cfg.HomeDir) != "" {
@@ -646,7 +629,7 @@ func (f *StandardSessionFactory) renderSystemPrompt(params SessionOpenParams, pr
 			res = loaded
 		}
 	}
-	return toolruntime.AssembleSystemPrompt(res, tools, mcpMgr)
+	return toolruntime.AssembleSystemPrompt(res, cand, approval, mcpMgr)
 }
 
 // BuildToolCatalog constructs a candidate live tool catalog for fingerprint
@@ -696,7 +679,7 @@ func (f *StandardSessionFactory) BuildToolCandidate(
 		if !ok {
 			continue
 		}
-		if journal == nil && rec.Mode != "readonly" && rec.Mode != "explorer" {
+		if journal == nil && rec.Sandbox != string(policy.SandboxReadOnly) {
 			j, tempDir, err := openFingerprintJournal(ctx, rt.cwd)
 			if err != nil {
 				return ToolCandidate{}, nil, errors.Join(err, closeAll())
@@ -705,7 +688,7 @@ func (f *StandardSessionFactory) BuildToolCandidate(
 			rt.treeMgr.SetJournal(j)
 			closers = append(closers, func() error { return os.RemoveAll(tempDir) })
 		}
-		childTools, closer, err := rt.treeMgr.BuildChildToolCatalog(ctx, rec)
+		childTools, closer, err := rt.treeMgr.BuildChildToolCatalog(ctx, records, cid)
 		if err != nil {
 			return ToolCandidate{}, nil, errors.Join(fmt.Errorf("subagent %q tool catalog: %w", cid, err), closeAll())
 		}
@@ -1035,6 +1018,17 @@ func (s *standardManagedSession) PromptMessageWithKey(ctx context.Context, turnK
 
 // FollowUpMessage queues user input that a running turn answers in its own
 // generation, so a mid-run ACP prompt never has to abort or restart the turn.
+func (s *standardManagedSession) SteerMessage(msg agent.Message) error {
+	if err := s.checkTainted(); err != nil {
+		return err
+	}
+	return s.ds.SteerMessage(msg)
+}
+
+func (s *standardManagedSession) SessionStatus(ctx context.Context) (sdk.SessionStatus, error) {
+	return s.ds.SessionStatus(ctx)
+}
+
 func (s *standardManagedSession) FollowUpMessage(msg agent.Message) error {
 	if err := s.checkTainted(); err != nil {
 		return err
@@ -1083,12 +1077,19 @@ func (s *standardManagedSession) syncTreeConfigLocked() {
 		}
 		childMCP = filtered
 	}
-	s.treeMgr.UpdateConfig(s.provider, s.ds.Model(), s.effPolicy.StoredModeString(), s.cwd, childMCP)
+	s.treeMgr.UpdateConfig(s.provider, s.ds.Model(), s.cwd, childMCP)
 }
 
 func (s *standardManagedSession) SetModel(_ context.Context, modelID string) (acp.SessionSnapshot, error) {
 	if err := s.checkTainted(); err != nil {
 		return acp.SessionSnapshot{}, err
+	}
+	if s.registry != nil {
+		model, err := s.registry.Resolve(s.registry.DefaultSelector(modelID))
+		if err != nil {
+			return acp.SessionSnapshot{}, err
+		}
+		modelID = model.Selector()
 	}
 	if err := s.ds.SetModel(modelID); err != nil {
 		return acp.SessionSnapshot{}, err
@@ -1107,7 +1108,16 @@ func (s *standardManagedSession) SetApprovalMode(ctx context.Context, mode strin
 	if s.interaction == nil {
 		return acp.SessionSnapshot{}, errors.New("daemon: session has no interactive approval state")
 	}
-	if err := s.interaction.setApprovalMode(ctx, mode); err != nil {
+	if err := s.ds.WithTurnAdmissionLock(func(_ bool) error {
+		if err := s.interaction.setApprovalMode(ctx, mode); err != nil {
+			return err
+		}
+		s.mu.Lock()
+		s.system = toolruntime.UpdatePromptApproval(s.system, policy.ApprovalMode(s.interaction.mode()))
+		s.ds.SetSystemPrompt(s.system)
+		s.mu.Unlock()
+		return nil
+	}); err != nil {
 		return acp.SessionSnapshot{}, err
 	}
 	return s.Snapshot(), nil
@@ -1125,6 +1135,13 @@ func (s *standardManagedSession) SetThinking(_ context.Context, level string) (a
 	next := base
 	if trimmed != "" && trimmed != "default" {
 		next = base + ":" + trimmed
+	}
+	if s.registry != nil {
+		model, err := s.registry.Resolve(next)
+		if err != nil {
+			return acp.SessionSnapshot{}, err
+		}
+		next = model.Selector()
 	}
 	if err := s.ds.SetModel(next); err != nil {
 		return acp.SessionSnapshot{}, err
@@ -1174,7 +1191,7 @@ func (s *standardManagedSession) preparePolicyCandidate(ctx context.Context, nex
 	if err != nil {
 		return nil, err
 	}
-	nextSystem := s.factory.renderSystemPrompt(s.params, s.projectTrusted, cand.Tools, s.mcpMgr)
+	nextSystem := s.factory.renderSystemPrompt(s.params, s.projectTrusted, cand, policy.ApprovalMode(s.ApprovalMode()), s.mcpMgr)
 	return &PreparedModeSwitch{
 		Mode:                 nextPol.StoredModeString(),
 		SandboxPolicyJSON:    cand.SandboxPolicyJSON,
@@ -1189,7 +1206,7 @@ func (s *standardManagedSession) preparePolicyCandidate(ctx context.Context, nex
 }
 
 func (s *standardManagedSession) CommitModeSwitch(
-	_ context.Context,
+	ctx context.Context,
 	prep *PreparedModeSwitch,
 	beforeSetExec func() error,
 	afterSetExec func(error) error,
@@ -1210,11 +1227,19 @@ func (s *standardManagedSession) CommitModeSwitch(
 		}
 		s.mu.Lock()
 		curVer := s.policyVersion
+		prevPolicy := s.effPolicy
 		prevSystem := s.system
 		prevTools := slices.Clone(s.tools)
 		s.mu.Unlock()
 		if prep.hasBasePolicyVersion && prep.basePolicyVersion != curVer {
 			return errPolicyVersionConflict
+		}
+		if s.factory != nil {
+			release, err := toolruntime.BeginProcessPolicySwitch(ctx, s.factory.cfg.processes, s.id, prevPolicy, prep.cand)
+			if err != nil {
+				return err
+			}
+			defer release()
 		}
 		if beforeSetExec != nil {
 			if err := beforeSetExec(); err != nil {
@@ -1222,7 +1247,8 @@ func (s *standardManagedSession) CommitModeSwitch(
 			}
 		}
 		var setErr error
-		drained, setErr = s.setExecution(s.provider, prep.System, prep.Tools)
+		nextSystem := toolruntime.UpdatePromptApproval(prep.System, policy.ApprovalMode(s.interaction.mode()))
+		drained, setErr = s.setExecution(s.provider, nextSystem, prep.Tools)
 		var postErr error
 		if afterSetExec != nil {
 			postErr = afterSetExec(setErr)
@@ -1261,7 +1287,7 @@ func (s *standardManagedSession) CommitModeSwitch(
 		if s.treeMgr != nil {
 			s.treeMgr.SetJournal(s.journal)
 		}
-		s.system = prep.System
+		s.system = nextSystem
 		s.mode = prep.Mode
 		s.effPolicy = prep.effPolicy
 		s.policySnapshotJSON = prep.PolicyJSON

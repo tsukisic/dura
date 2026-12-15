@@ -162,12 +162,13 @@ type ApprovalMiddlewareConfig struct {
 // ApprovalMiddleware composes shell hooks (highest priority) with unified
 // human-in-the-loop tool approval for both ACP and TUI sessions.
 type ApprovalMiddleware struct {
-	base        durablesession.HookMiddleware
-	state       *ApprovalState
-	prompter    ApprovalPrompter
-	sandboxMode func() policy.SandboxMode
-	lookupTool  func(name string) agent.Tool
-	sessionID   string
+	base              durablesession.HookMiddleware
+	state             *ApprovalState
+	prompter          ApprovalPrompter
+	sandboxMode       func() policy.SandboxMode
+	lookupTool        func(name string) agent.Tool
+	sessionID         string
+	invalidChildScope bool
 }
 
 var (
@@ -192,15 +193,18 @@ func (m *ApprovalMiddleware) PreToolFailPolicy() durablesession.FailPolicy {
 	return durablesession.FailClosed
 }
 
-// WithToolLookup returns a shallow copy of the middleware sharing the same
-// ApprovalState, Prompter, SandboxMode, SessionID, and Base hooks while
-// resolving tools against lookup (e.g. a subagent's own filtered catalog).
-func (m *ApprovalMiddleware) WithToolLookup(lookup func(string) agent.Tool) durablesession.HookMiddleware {
+// WithChildScope shares the approval state and prompter, but binds policy
+// evaluation and tool resolution to the child conversation.
+func (m *ApprovalMiddleware) WithChildScope(childConversationID, childSandbox string, lookup func(string) agent.Tool) durablesession.HookMiddleware {
 	if m == nil {
 		return nil
 	}
+	mode, err := policy.ParseSandboxMode(childSandbox)
 	cp := *m
+	cp.sessionID = childConversationID
 	cp.lookupTool = lookup
+	cp.invalidChildScope = err != nil || childConversationID == ""
+	cp.sandboxMode = func() policy.SandboxMode { return mode }
 	return &cp
 }
 
@@ -243,6 +247,9 @@ func (m *ApprovalMiddleware) SubagentStop(ctx context.Context, ev durablesession
 // deferred MCP targets, evaluates the 3-tier approval truth table, checks
 // session memory, and prompts the user when required.
 func (m *ApprovalMiddleware) PreToolUse(ctx context.Context, ev durablesession.PreToolUseEvent) (durablesession.PreToolUseResult, error) {
+	if m.invalidChildScope {
+		return durablesession.PreToolUseResult{Decision: durablesession.PreToolDeny, Reason: "invalid child approval scope"}, nil
+	}
 	allow := durablesession.PreToolUseResult{Decision: durablesession.PreToolAllow}
 	effectiveArgs := ev.Arguments
 	if m.base != nil {
@@ -330,6 +337,9 @@ func (m *ApprovalMiddleware) PreToolUse(ctx context.Context, ev durablesession.P
 	}
 
 	memoryKey, rememberLabel, rememberable := deriveApprovalMemoryKey(targetToolName, isMCPTool, effectiveArgs, ev.CWD)
+	if memoryKey != "" {
+		memoryKey = string(sandboxMode) + ":" + memoryKey
+	}
 	if rememberable && memoryKey != "" && m.state != nil {
 		approved, rejected := m.state.Lookup(memoryKey)
 		if approved {
@@ -393,7 +403,7 @@ func (m *ApprovalMiddleware) PreToolUse(ctx context.Context, ev durablesession.P
 // gated tool call.
 //   - bash: never rememberable (single-use only).
 //   - MCP tools (including resolved mcp_tool_call): "mcp:<fullName>".
-//   - write/edit: "file:<toolName>:<cleanParentDir>" when path resolves cleanly.
+//   - edit: "file:<toolName>:<cleanParentDir>" when path resolves cleanly.
 //   - subagent control tools: "subagent:<toolName>".
 //   - unknown tools / unresolvable paths: not rememberable.
 func deriveApprovalMemoryKey(targetToolName string, isMCP bool, args json.RawMessage, cwd string) (key, label string, rememberable bool) {

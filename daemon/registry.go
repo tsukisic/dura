@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -42,6 +43,7 @@ type connAttachment struct {
 	mcpServers []acp.MCPServerConfig
 	onCleanup  func()
 	sideCancel context.CancelFunc
+	bridge     acp.ClientBridge
 }
 
 type sessionEntry struct {
@@ -58,9 +60,14 @@ type sessionEntry struct {
 	activeDriverConnID string
 	turnCancel         context.CancelFunc
 	turnDone           chan struct{}
+	sideTurns          int
+	interactionConnID  string
 
-	deleting bool
-	closed   bool
+	deleting           bool
+	closed             bool
+	retainDetachedWork bool
+	detachedDriver     string
+	detachedTurnDone   <-chan struct{}
 }
 
 // SessionRegistry coordinates multi-connection ACP sessions inside durad with
@@ -326,20 +333,35 @@ func (r *SessionRegistry) CreateSession(ctx context.Context, connID string, req 
 		return nil, fmt.Errorf("daemon: invalid additionalDirectories: %w", err)
 	}
 
+	opts := acp.LocalSessionOptions{}
+	if req.Local != nil {
+		opts = *req.Local
+	}
+	if opts.Sandbox != "" {
+		if _, err := policy.ParseSandboxMode(opts.Sandbox); err != nil {
+			return nil, err
+		}
+	}
+	if opts.Approval != "" {
+		if _, err := policy.ParseApprovalMode(opts.Approval); err != nil {
+			return nil, err
+		}
+	}
 	owner, err := r.acquireSessionOwnership(dir, sessionDB)
 	if err != nil {
 		return nil, err
 	}
 
-	execMode := r.daemon.cfg.DefaultSandboxMode
+	execMode := firstNonEmpty(opts.Sandbox, r.daemon.cfg.DefaultSandboxMode)
 	sess, err := r.factory.OpenSession(ctx, SessionOpenParams{
-		SessionID:             sessionID,
-		SessionDB:             sessionDB,
-		JournalDir:            journalDir,
-		CWD:                   cwd,
-		Source:                "acp",
-		ExecMode:              execMode,
-		Model:                 r.daemon.cfg.Model,
+		SessionID:    sessionID,
+		SessionDB:    sessionDB,
+		JournalDir:   journalDir,
+		CWD:          cwd,
+		Source:       "acp",
+		ExecMode:     execMode,
+		Model:        firstNonEmpty(opts.Model, r.daemon.cfg.Model),
+		approvalMode: opts.Approval, projectTrusted: opts.ProjectTrusted, networkAccess: opts.Network, subagents: opts.Subagents,
 		MCPServers:            req.MCPServers,
 		AdditionalDirectories: additionalDirs,
 		ClientCapabilities:    req.ClientCapabilities,
@@ -423,7 +445,20 @@ func (r *SessionRegistry) ForkSession(ctx context.Context, connID string, req ac
 	if err != nil {
 		return nil, err
 	}
-	branch, err := transcript.Branch(src.entries, src.head)
+	head := src.head
+	if req.EntryID != "" {
+		head = req.EntryID
+		if req.BeforeEntry {
+			index := slices.IndexFunc(src.entries, func(entry transcript.Entry) bool { return entry.ID == req.EntryID })
+			if index < 0 {
+				return nil, fmt.Errorf("unknown session entry %q", req.EntryID)
+			}
+			head = src.entries[index].ParentID
+		}
+	} else if req.BeforeEntry {
+		return nil, errors.New("entryId is required with beforeEntry")
+	}
+	branch, err := transcript.Branch(src.entries, head)
 	if err != nil {
 		return nil, fmt.Errorf("daemon: fork source %s: %w", srcID, err)
 	}
@@ -455,6 +490,9 @@ func (r *SessionRegistry) ForkSession(ctx context.Context, connID string, req ac
 	}
 
 	model := src.model
+	if req.EntryID != "" {
+		model = firstNonEmpty(transcript.BranchModel(src.entries, req.EntryID), model)
+	}
 	if strings.TrimSpace(model) == "" {
 		model = r.daemon.cfg.Model
 	}
@@ -873,6 +911,10 @@ func (r *SessionRegistry) OpenSession(ctx context.Context, connID string, req ac
 // (if connID is the current active driver) and tearing down ONLY connID's host
 // MCP resources. If other connections remain attached, the shared session stays open!
 func (r *SessionRegistry) Close(ctx context.Context, connID, sessionID string) error {
+	return r.detach(ctx, connID, sessionID, false, false, nil)
+}
+
+func (r *SessionRegistry) detach(ctx context.Context, connID, sessionID string, disconnected, keepRunning bool, turnDone <-chan struct{}) error {
 	id, err := validateSessionID(sessionID)
 	if err != nil {
 		return err
@@ -895,15 +937,21 @@ func (r *SessionRegistry) Close(ctx context.Context, connID, sessionID string) e
 		return nil
 	}
 	delete(entry.attachedConns, connID)
+	if keepRunning {
+		entry.retainDetachedWork = true
+		if turnDone != nil && (entry.activeDriverConnID == "" || entry.activeDriverConnID == connID) {
+			entry.detachedDriver, entry.detachedTurnDone = connID, turnDone
+		}
+	}
 	var cancel context.CancelFunc
 	var sideCancel context.CancelFunc
 	var done chan struct{}
 	var sess ManagedSession
-	if att.sideCancel != nil {
+	if att.sideCancel != nil && !keepRunning {
 		sideCancel = att.sideCancel
 		att.sideCancel = nil
 	}
-	if entry.activeDriverConnID == connID {
+	if entry.activeDriverConnID == connID && !keepRunning {
 		cancel = entry.turnCancel
 		done = entry.turnDone
 		sess = entry.session
@@ -934,9 +982,33 @@ func (r *SessionRegistry) Close(ctx context.Context, connID, sessionID string) e
 		r.daemon.store.RecordEvent(ctx, "acp", "session_detached", id, "detached connection while peers remain", "", map[string]any{"connId": connID, "remaining": remaining})
 		return nil
 	}
+	if keepRunning || (disconnected && r.daemon.processes != nil && r.daemon.processes.HasRunning(id)) {
+		entry.mu.Unlock()
+		return nil
+	}
 	entry.closed = true
-	sessToClose := entry.session
 	entry.mu.Unlock()
+	return r.retire(entry)
+}
+
+// The ACP connection has already accepted these prompts. Keep its driver
+// authorization until its foreground queue drains, without retaining a viewer.
+func (e *sessionEntry) detachedTurnPendingLocked() bool {
+	if e.detachedTurnDone == nil {
+		return false
+	}
+	select {
+	case <-e.detachedTurnDone:
+		e.detachedDriver, e.detachedTurnDone = "", nil
+		return false
+	default:
+		return true
+	}
+}
+
+// retire removes a closed entry under its per-session lock.
+func (r *SessionRegistry) retire(entry *sessionEntry) error {
+	id := entry.sessionID
 
 	r.mu.Lock()
 	if r.sessions[id] == entry {
@@ -944,10 +1016,45 @@ func (r *SessionRegistry) Close(ctx context.Context, connID, sessionID string) e
 	}
 	r.mu.Unlock()
 
-	if sessToClose != nil {
-		return sessToClose.Close()
+	if entry.session != nil {
+		return entry.session.Close()
 	}
 	return nil
+}
+
+// reapDetachedProcesses releases the SQLite owner once a disconnected
+// session's final process has settled. Process output stays in the manager.
+func (r *SessionRegistry) reapDetachedProcesses(ctx context.Context) {
+	r.mu.Lock()
+	entries := make([]*sessionEntry, 0, len(r.sessions))
+	for _, entry := range r.sessions {
+		entries = append(entries, entry)
+	}
+	r.mu.Unlock()
+	for _, entry := range entries {
+		idMu := r.sessionLock(entry.sessionID)
+		idMu.Lock()
+		entry.mu.Lock()
+		retire := !entry.closed && !entry.deleting && len(entry.attachedConns) == 0 &&
+			entry.activeDriverConnID == "" && !entry.detachedTurnPendingLocked() && entry.sideTurns == 0 && !r.daemon.processes.HasRunning(entry.sessionID)
+		if retire && entry.retainDetachedWork {
+			hasWork, err := entry.session.HasBackgroundWork(ctx)
+			if err != nil {
+				r.daemon.recordPersistError(ctx, "acp", "inspect_detached_background", entry.sessionID, err, nil)
+			}
+			retire = !hasWork && err == nil
+		}
+		if retire {
+			entry.closed = true
+		}
+		entry.mu.Unlock()
+		if retire {
+			if err := r.retire(entry); err != nil {
+				r.daemon.recordPersistError(ctx, "acp", "close_detached_session", entry.sessionID, err, nil)
+			}
+		}
+		idMu.Unlock()
+	}
 }
 
 // Delete arbitrates session deletion under the per-session mutex:
@@ -1179,7 +1286,7 @@ func (r *SessionRegistry) Cancel(_ context.Context, connID, sessionID string) er
 		entry.mu.Unlock()
 		return nil
 	}
-	if entry.activeDriverConnID != connID {
+	if _, ownAttached := entry.attachedConns[entry.activeDriverConnID]; entry.activeDriverConnID != connID && (ownAttached || entry.attachedConns[connID] == nil || !entry.retainDetachedWork) {
 		entry.mu.Unlock()
 		return fmt.Errorf("%w: cancel rejected for %s (active driver is %s)", ErrNotActiveDriver, connID, entry.activeDriverConnID)
 	}
@@ -1248,9 +1355,16 @@ func (r *SessionRegistry) ListSessions(ctx context.Context, cwd string) ([]acp.S
 				continue
 			}
 			id := strings.TrimSuffix(e.Name(), ".sqlite")
+			var title string
+			if rawName, nameErr := os.ReadFile(full + ".name"); nameErr == nil {
+				title = strings.TrimSpace(string(rawName))
+			} else if !errors.Is(nameErr, os.ErrNotExist) {
+				slog.Warn("daemon: read session name", "session_id", id, "error", nameErr)
+			}
 			items = append(items, scored{
 				info: acp.SessionInfo{
 					SessionID: id,
+					Title:     title,
 					CWD:       itemCWD,
 					UpdatedAt: info.ModTime().UTC().Format(time.RFC3339),
 				},
@@ -1330,6 +1444,14 @@ func (b *connACPBackend) DeleteSession(ctx context.Context, sessionID string) er
 	return b.registry.Delete(ctx, b.connID, sessionID)
 }
 
+func (b *connACPBackend) DetachSessionForConn(ctx context.Context, sessionID string) error {
+	return b.registry.detach(ctx, b.connID, sessionID, true, false, nil)
+}
+
+func (b *connACPBackend) DetachRunningSession(ctx context.Context, sessionID string, turnDone <-chan struct{}) error {
+	return b.registry.detach(ctx, b.connID, sessionID, true, true, turnDone)
+}
+
 func (b *connACPBackend) CloseSessionForConn(ctx context.Context, sessionID string) error {
 	return b.registry.Close(ctx, b.connID, sessionID)
 }
@@ -1367,6 +1489,22 @@ func (h *connSessionHandle) BindClientBridge(bridge acp.ClientBridge) {
 	h.bridgeMu.Lock()
 	h.bridge = bridge
 	h.bridgeMu.Unlock()
+
+	h.entry.mu.Lock()
+	defer h.entry.mu.Unlock()
+	if att := h.entry.attachedConns[h.connID]; att != nil {
+		att.bridge = bridge
+	}
+	if bridge == nil {
+		if h.entry.interactionConnID == h.connID {
+			h.bindInteractionBridgeLocked("", nil)
+		}
+		return
+	}
+	driver := h.entry.activeDriverConnID
+	if driver != "" && h.entry.retainDetachedWork && h.entry.attachedConns[driver] == nil && h.entry.interactionConnID == "" {
+		h.bindInteractionBridgeLocked(h.connID, bridge)
+	}
 }
 
 func (h *connSessionHandle) currentBridge() acp.ClientBridge {
@@ -1375,14 +1513,41 @@ func (h *connSessionHandle) currentBridge() acp.ClientBridge {
 	return h.bridge
 }
 
-// bindInteractionBridge publishes (or clears) this connection's bridge on the
-// shared session so tool approvals reach the driving client only.
-func (h *connSessionHandle) bindInteractionBridge(bridge acp.ClientBridge) {
+// bindDriverInteractionBridgeLocked publishes the driving client's bridge, or
+// hands off to a reattached client when a detached driver drains queued prompts.
+func (h *connSessionHandle) bindDriverInteractionBridgeLocked() {
+	if bridge := h.currentBridge(); bridge != nil {
+		h.bindInteractionBridgeLocked(h.connID, bridge)
+		return
+	}
+	if h.entry.retainDetachedWork && h.entry.attachedConns[h.connID] == nil {
+		var bestID string
+		var bestBridge acp.ClientBridge
+		for id, att := range h.entry.attachedConns {
+			if att != nil && att.bridge != nil && (bestID == "" || id < bestID) {
+				bestID, bestBridge = id, att.bridge
+			}
+		}
+		if bestBridge != nil {
+			h.bindInteractionBridgeLocked(bestID, bestBridge)
+			return
+		}
+	}
+	h.bindInteractionBridgeLocked("", nil)
+}
+
+// bindInteractionBridgeLocked publishes (or clears) the active interaction bridge
+// on the shared session so tool approvals reach the driving client only.
+func (h *connSessionHandle) bindInteractionBridgeLocked(connID string, bridge acp.ClientBridge) {
 	setter, ok := h.entry.session.(acp.ClientBridgeSetter)
 	if !ok {
 		return
 	}
 	setter.BindClientBridge(bridge)
+	h.entry.interactionConnID = ""
+	if bridge != nil {
+		h.entry.interactionConnID = connID
+	}
 }
 
 // SetApprovalMode switches the session's approval policy for this connection.
@@ -1427,7 +1592,7 @@ func (h *connSessionHandle) FollowUp(ctx context.Context, msg agent.Message) err
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := h.requireDriverForControl(); err != nil {
+	if err := h.requireDriverForQueue(); err != nil {
 		return err
 	}
 	queuer, ok := h.entry.session.(followUpSession)
@@ -1512,13 +1677,36 @@ func (h *connSessionHandle) requireDriverForControl() error {
 	return nil
 }
 
+func (h *connSessionHandle) requireDriverForQueue() error {
+	h.entry.mu.Lock()
+	defer h.entry.mu.Unlock()
+	if h.entry.closed || h.entry.deleting {
+		return durable.ErrClosed
+	}
+	if h.entry.attachedConns[h.connID] == nil {
+		return errors.New("daemon: connection is not attached to session")
+	}
+	driver := h.entry.activeDriverConnID
+	if driver != "" && driver != h.connID && (!h.entry.retainDetachedWork || h.entry.attachedConns[driver] != nil) {
+		return fmt.Errorf("%w: session %s is driven by %s", ErrNotActiveDriver, h.ID(), driver)
+	}
+	return nil
+}
+
 func (h *connSessionHandle) withDriverTurn(ctx context.Context, fn func(context.Context) error) error {
+	end, err := h.registry.daemon.admitTurn()
+	if err != nil {
+		return err
+	}
+	defer end()
+
 	h.entry.mu.Lock()
 	if h.entry.closed || h.entry.deleting {
 		h.entry.mu.Unlock()
 		return durable.ErrClosed
 	}
-	if _, ok := h.entry.attachedConns[h.connID]; !ok {
+	detachedTurn := h.entry.detachedTurnPendingLocked()
+	if h.entry.attachedConns[h.connID] == nil && (!detachedTurn || h.entry.detachedDriver != h.connID) {
 		h.entry.mu.Unlock()
 		return errors.New("daemon: connection is not attached to session")
 	}
@@ -1527,18 +1715,23 @@ func (h *connSessionHandle) withDriverTurn(ctx context.Context, fn func(context.
 		h.entry.mu.Unlock()
 		return fmt.Errorf("%w: session %s is currently driven by %s", ErrNotActiveDriver, h.entry.sessionID, driver)
 	}
+	if detachedTurn && h.entry.detachedDriver != h.connID {
+		h.entry.mu.Unlock()
+		return fmt.Errorf("%w: session %s has pending prompts from a detached connection", ErrNotActiveDriver, h.ID())
+	}
+
 	turnCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	h.entry.activeDriverConnID = h.connID
 	h.entry.turnCancel = cancel
 	h.entry.turnDone = done
+	h.bindDriverInteractionBridgeLocked()
 	h.entry.mu.Unlock()
-
-	h.bindInteractionBridge(h.currentBridge())
+	acp.MarkPromptAdmitted(turnCtx)
 	defer func() {
-		h.bindInteractionBridge(nil)
 		cancel()
 		h.entry.mu.Lock()
+		h.bindInteractionBridgeLocked("", nil)
 		if h.entry.activeDriverConnID == h.connID {
 			h.entry.activeDriverConnID = ""
 			h.entry.turnCancel = nil
@@ -1552,6 +1745,12 @@ func (h *connSessionHandle) withDriverTurn(ctx context.Context, fn func(context.
 }
 
 func (h *connSessionHandle) withSideTurn(ctx context.Context, fn func(context.Context) error) error {
+	end, err := h.registry.daemon.admitTurn()
+	if err != nil {
+		return err
+	}
+	defer end()
+
 	h.entry.mu.Lock()
 	if h.entry.closed || h.entry.deleting {
 		h.entry.mu.Unlock()
@@ -1564,11 +1763,13 @@ func (h *connSessionHandle) withSideTurn(ctx context.Context, fn func(context.Co
 	}
 	sideCtx, cancel := context.WithCancel(ctx)
 	att.sideCancel = cancel
+	h.entry.sideTurns++
 	h.entry.mu.Unlock()
 
 	defer func() {
 		cancel()
 		h.entry.mu.Lock()
+		h.entry.sideTurns--
 		if cur, exists := h.entry.attachedConns[h.connID]; exists && cur == att {
 			cur.sideCancel = nil
 		}
@@ -1685,12 +1886,19 @@ func (h *connSessionHandle) commitPreparedPolicySwitch(ctx context.Context, prep
 }
 
 func (h *connSessionHandle) Prompt(ctx context.Context, msg agent.Message) error {
+	end, err := h.registry.daemon.admitTurn()
+	if err != nil {
+		return err
+	}
+	defer end()
+
 	h.entry.mu.Lock()
 	if h.entry.closed || h.entry.deleting {
 		h.entry.mu.Unlock()
 		return durable.ErrClosed
 	}
-	if _, ok := h.entry.attachedConns[h.connID]; !ok {
+	detachedTurn := h.entry.detachedTurnPendingLocked()
+	if h.entry.attachedConns[h.connID] == nil && (!detachedTurn || h.entry.detachedDriver != h.connID) {
 		h.entry.mu.Unlock()
 		return errors.New("daemon: connection is not attached to session")
 	}
@@ -1699,6 +1907,11 @@ func (h *connSessionHandle) Prompt(ctx context.Context, msg agent.Message) error
 		h.entry.mu.Unlock()
 		return fmt.Errorf("%w: session %s is currently driven by %s", ErrNotActiveDriver, h.entry.sessionID, driver)
 	}
+	if detachedTurn && h.entry.detachedDriver != h.connID {
+		h.entry.mu.Unlock()
+		return fmt.Errorf("%w: session %s has pending prompts from a detached connection", ErrNotActiveDriver, h.ID())
+	}
+
 	turnCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	h.entry.activeDriverConnID = h.connID
@@ -1706,13 +1919,13 @@ func (h *connSessionHandle) Prompt(ctx context.Context, msg agent.Message) error
 	h.entry.turnDone = done
 	sess := h.entry.session
 	ephMCP := h.entry.ephemeralMCP
+	h.bindDriverInteractionBridgeLocked()
 	h.entry.mu.Unlock()
-
-	h.bindInteractionBridge(h.currentBridge())
+	acp.MarkPromptAdmitted(turnCtx)
 	defer func() {
-		h.bindInteractionBridge(nil)
 		cancel()
 		h.entry.mu.Lock()
+		h.bindInteractionBridgeLocked("", nil)
 		if h.entry.activeDriverConnID == h.connID {
 			h.entry.activeDriverConnID = ""
 			h.entry.turnCancel = nil

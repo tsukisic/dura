@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"path/filepath"
 	"sync"
 	"time"
@@ -151,7 +152,7 @@ func (h *toolHost) close() error {
 	return rt.closeWithDrain(drained)
 }
 
-func (h *toolHost) installExecution(ctx context.Context, res *resources.Resources, routes *modelRoutes, trust projectTrust, model string, switchSession workspace.SwitchExecution) error {
+func (h *toolHost) installExecution(ctx context.Context, res *resources.Resources, routes *modelRoutes, trust projectTrust, model string, switchSession workspace.SwitchExecution) (retErr error) {
 	if h.options.verbose {
 		_, _ = fmt.Fprintf(h.stderr, "%d context files, %d skills\n", len(res.Context), len(res.Skills))
 	}
@@ -172,27 +173,28 @@ func (h *toolHost) installExecution(ctx context.Context, res *resources.Resource
 	}
 	var prevMCP *mcpclient.Manager
 	if switchSession != nil && h.runtime != nil {
-		// Switching project directory invalidates any previous project's file journal handle
-		// and re-evaluates MCP servers under the target project's trust boundary.
-		// Hooks are built as a candidate and ONLY published after the switch commits.
 		h.runtime.resetJournal()
 		prevMCP = h.runtime.mcpManager
-		h.runtime.mcpManager = nil
-		h.runtime.mcpTools = nil
-		h.runtime.mcpDiscovered = false
-	}
-	restorePrevMCP := func() {
-		if prevMCP != nil {
-			if h.runtime.mcpManager != nil {
-				_ = h.runtime.mcpManager.Close(context.Background())
+		prevDiscovered := h.runtime.mcpDiscovered
+		h.runtime.mcpManager, h.runtime.mcpTools, h.runtime.mcpDiscovered = nil, nil, false
+		defer func() {
+			if retErr == nil {
+				return
 			}
-			h.runtime.mcpManager = prevMCP
-			h.runtime.mcpTools = prevMCP.Tools()
-			h.runtime.mcpDiscovered = true
-		}
+			if h.runtime.mcpManager != nil {
+				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				retErr = errors.Join(retErr, h.runtime.mcpManager.Close(cleanup))
+				cancel()
+			}
+			h.runtime.mcpManager, h.runtime.mcpDiscovered = prevMCP, prevDiscovered
+			h.runtime.mcpTools = nil
+			if prevMCP != nil {
+				h.runtime.mcpTools = prevMCP.Tools()
+			}
+		}()
 	}
-	if err := h.initRuntimeFromSettings(ctx, res, routes); err != nil {
-		restorePrevMCP()
+	resolved, err := h.initRuntimeFromSettings(ctx, res, routes)
+	if err != nil {
 		return err
 	}
 	needHooks := switchSession != nil || !h.runtime.hooksConfigured
@@ -201,25 +203,22 @@ func (h *toolHost) installExecution(ctx context.Context, res *resources.Resource
 		hookDiags      []hooks.Diagnostic
 	)
 	if needHooks {
-		candidateHooks, hookDiags, err = h.buildCandidateHookAdapter(res)
+		candidateHooks, err = h.buildCandidateHookAdapter(resolved, res.CWD)
+		hookDiags = resolved.HookDiagnostics
 		if err != nil {
-			restorePrevMCP()
 			return err
 		}
 	}
 	cand, err := h.buildCandidatePolicyTools(ctx, res, *h.runtime.effPolicy, h.runtime.effPolicy.AgentsEnabled || h.runtime.subagents)
 	if err != nil {
-		restorePrevMCP()
 		return err
 	}
 	defer cand.Cleanup()
 	settings, err := h.options.configuredPreferences(res)
 	if err != nil {
-		restorePrevMCP()
 		return err
 	}
 	if err := ctx.Err(); err != nil {
-		restorePrevMCP()
 		return err
 	}
 	c := h.commands
@@ -229,7 +228,7 @@ func (h *toolHost) installExecution(ctx context.Context, res *resources.Resource
 	defer c.mu.Unlock()
 	registry := routes.registry.Load()
 	execution := routes.execution()
-	system := h.modeSystemPrompt(res, cand.Tools)
+	system := h.modeSystemPrompt(res, cand)
 	var drained <-chan struct{}
 	if switchSession != nil {
 		drained, err = switchSession(model, execution, system, cand.Tools)
@@ -237,9 +236,9 @@ func (h *toolHost) installExecution(ctx context.Context, res *resources.Resource
 		drained, err = h.target.SetExecution(execution, system, cand.Tools)
 	}
 	if err != nil {
-		restorePrevMCP()
 		return err
 	}
+	h.runtime.systemPrompt = system
 	oldSandboxBackend := h.commitCandidateLocked(cand, res, routes)
 	if needHooks {
 		h.publishHooks(candidateHooks, hookDiags)
@@ -255,11 +254,15 @@ func (h *toolHost) installExecution(ctx context.Context, res *resources.Resource
 				}
 			}
 			if sb != nil {
-				_ = sb.Close()
+				if err := sb.Close(); err != nil {
+					slog.Warn("close previous sandbox backend", "error", err)
+				}
 			}
 			if m != nil {
-				closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				_ = m.Close(closeCtx)
+				closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				if err := m.Close(closeCtx); err != nil {
+					slog.Warn("close previous MCP clients", "error", err)
+				}
 				cancel()
 			}
 		}(prevMCP, oldSandboxBackend, drained)

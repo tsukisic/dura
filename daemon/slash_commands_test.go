@@ -361,13 +361,13 @@ func TestACPSlashCommandsAdvertiseAndModePolicyHotSwitch(t *testing.T) {
 	if resp, _, _ := c.promptText(sessionID, "/mode agents=on"); resp["error"] != nil {
 		t.Fatalf("enable agents: %v", resp)
 	}
-	if resp, _, _ := c.promptText(sessionID, "check agent roles"); resp["error"] != nil {
+	if resp, _, _ := c.promptText(sessionID, "check agent sandbox"); resp["error"] != nil {
 		t.Fatalf("prompt with agents enabled: %v", resp)
 	}
 	mu.Lock()
 	defer mu.Unlock()
 	for _, spec := range seenTools {
-		if spec.Name == "spawn_subagent" && bytes.Contains(spec.Parameters, []byte(`"role"`)) {
+		if spec.Name == "spawn_subagent" && bytes.Contains(spec.Parameters, []byte(`"sandbox"`)) {
 			return
 		}
 	}
@@ -1023,7 +1023,7 @@ func TestACPSlashCommandsLoopPolicyInheritanceOnExecution(t *testing.T) {
 	if slices.Contains(gotTools, "spawn_agent") {
 		t.Fatalf("scheduled job re-enabled agents=on despite session agents=off: tools=%v", gotTools)
 	}
-	if slices.Contains(gotTools, "write") || slices.Contains(gotTools, "edit") {
+	if slices.Contains(gotTools, "edit") {
 		t.Fatalf("scheduled job lost read-only mode: tools=%v", gotTools)
 	}
 

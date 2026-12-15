@@ -75,16 +75,16 @@ func TestSubagentsDocumentHistorySnapshotAndNoWriteWithoutSubagents(t *testing.T
 		t.Fatal(err)
 	}
 	mgr := NewTreeManager(TreeConfig{
-		Pool:       NewPool(PoolConfig{MaxConcurrency: 2, AllowedMode: codingtools.ModeExecute}),
-		Provider:   prov,
-		Model:      "mock",
-		WorkDir:    canonWork,
-		ParentMode: "host",
-		MaxDepth:   1,
-		Journal:    parentJournal,
+		Pool:              NewPool(PoolConfig{MaxConcurrency: 2, AllowedMode: codingtools.ModeExecute}),
+		Provider:          prov,
+		Model:             "mock",
+		WorkDir:           canonWork,
+		ParentSandboxMode: "danger-full-access",
+		MaxDepth:          1,
+		Journal:           parentJournal,
 	})
 
-	rawTools, err := codingtools.New(canonWork, []string{"read", "write", "edit", "bash"})
+	rawTools, err := codingtools.New(canonWork, []string{"read", "edit", "bash"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +105,7 @@ func TestSubagentsDocumentHistorySnapshotAndNoWriteWithoutSubagents(t *testing.T
 	}
 	defer s.Close()
 
-	writeTool := byName["write"]
+	writeTool := byName["edit"]
 	editTool := byName["edit"]
 	bashTool := byName["bash"]
 	writeRec := writeTool.(containedTool).ToolRecovery()
@@ -144,13 +144,13 @@ func TestSubagentsDocumentHistorySnapshotAndNoWriteWithoutSubagents(t *testing.T
 		t.Fatalf("expected 0 write_leases after idle root ops, got %d", n)
 	}
 
-	spawnTool := mgr.spawnTool(callerScope{}, mgr.config().effectiveSchemaVersion())
+	spawnTool := mgr.spawnTool(callerScope{})
 	for i, id := range []string{"ro-1", "ro-2"} {
 		args, _ := json.Marshal(map[string]any{
-			"id":     id,
-			"prompt": "quick check",
-			"mode":   "readonly",
-			"wait":   false,
+			"id":      id,
+			"prompt":  "quick check",
+			"sandbox": "read-only",
+			"wait":    false,
 		})
 		if _, err := spawnTool.ExecuteDurable(ctx, durabletool.ToolInvocation{
 			TaskID:    durable.TaskID(10 + i),
@@ -232,13 +232,13 @@ func TestW3B3b_WriteLeaseConflictAndParentIntentBlocksSubagent(t *testing.T) {
 		return stopTextReply("done"), nil
 	})
 	mgr := NewTreeManager(TreeConfig{
-		Pool:       NewPool(PoolConfig{MaxConcurrency: 2, AllowedMode: codingtools.ModeExecute}),
-		Provider:   prov,
-		Model:      "mock",
-		WorkDir:    canonWork,
-		ParentMode: "host",
-		MaxDepth:   1,
-		Journal:    rootJournal,
+		Pool:              NewPool(PoolConfig{MaxConcurrency: 2, AllowedMode: codingtools.ModeExecute}),
+		Provider:          prov,
+		Model:             "mock",
+		WorkDir:           canonWork,
+		ParentSandboxMode: "danger-full-access",
+		MaxDepth:          1,
+		Journal:           rootJournal,
 	})
 	s, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
 		Provider: prov,
@@ -252,9 +252,9 @@ func TestW3B3b_WriteLeaseConflictAndParentIntentBlocksSubagent(t *testing.T) {
 	defer s.Close()
 
 	// Part A: Two writable subagents targeting the same directory dirA.
-	spawnTool := mgr.spawnTool(callerScope{}, mgr.config().effectiveSchemaVersion())
+	spawnTool := mgr.spawnTool(callerScope{})
 	args1, _ := json.Marshal(map[string]any{
-		"id": "writer-1", "mode": "host", "work_dir": "dirA", "prompt": "edit dirA", "wait": false,
+		"id": "writer-1", "sandbox": "workspace-write", "work_dir": "dirA", "prompt": "edit dirA", "wait": false,
 	})
 	if _, err := spawnTool.ExecuteDurable(ctx, durabletool.ToolInvocation{
 		TaskID: 101, Arguments: args1,
@@ -268,7 +268,7 @@ func TestW3B3b_WriteLeaseConflictAndParentIntentBlocksSubagent(t *testing.T) {
 	}
 
 	args2, _ := json.Marshal(map[string]any{
-		"id": "writer-2", "mode": "host", "work_dir": "dirA", "prompt": "edit dirA too", "wait": false,
+		"id": "writer-2", "sandbox": "workspace-write", "work_dir": "dirA", "prompt": "edit dirA too", "wait": false,
 	})
 	_, conflictErr := spawnTool.ExecuteDurable(ctx, durabletool.ToolInvocation{
 		TaskID: 102, Arguments: args2,
@@ -294,7 +294,7 @@ func TestW3B3b_WriteLeaseConflictAndParentIntentBlocksSubagent(t *testing.T) {
 	// records tools(status='intent', canonical_path) in SQLite.
 	intentEntered := make(chan struct{}, 1)
 	releaseIntent := make(chan struct{})
-	rawWrite, err := codingtools.New(canonWork, []string{"write"})
+	rawWrite, err := codingtools.New(canonWork, []string{"edit"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -312,7 +312,7 @@ func TestW3B3b_WriteLeaseConflictAndParentIntentBlocksSubagent(t *testing.T) {
 				Content: []agent.Block{{
 					Type:      "tool_call",
 					ID:        "tc-root-write",
-					Name:      "write",
+					Name:      "edit",
 					Arguments: json.RawMessage(`{"path":"dirA/file.txt","content":"from-root"}`),
 				}},
 			}, nil
@@ -344,7 +344,7 @@ func TestW3B3b_WriteLeaseConflictAndParentIntentBlocksSubagent(t *testing.T) {
 	}
 
 	args3, _ := json.Marshal(map[string]any{
-		"id": "writer-3", "mode": "host", "work_dir": "dirA", "prompt": "overlap parent intent", "wait": false,
+		"id": "writer-3", "sandbox": "workspace-write", "work_dir": "dirA", "prompt": "overlap parent intent", "wait": false,
 	})
 	_, intentConflictErr := spawnTool.ExecuteDurable(ctx, durabletool.ToolInvocation{
 		TaskID: 103, Arguments: args3,
@@ -422,15 +422,15 @@ func TestW3B3b_SharedRootJournalFreezeBlocksParentAndSubagent(t *testing.T) {
 		return stopTextReply("ok"), nil
 	})
 	mgr := NewTreeManager(TreeConfig{
-		Pool:       NewPool(PoolConfig{MaxConcurrency: 2, AllowedMode: codingtools.ModeExecute}),
-		Provider:   prov,
-		Model:      "mock",
-		WorkDir:    canonWork,
-		ParentMode: "host",
-		MaxDepth:   1,
-		Journal:    rootJournal,
+		Pool:              NewPool(PoolConfig{MaxConcurrency: 2, AllowedMode: codingtools.ModeExecute}),
+		Provider:          prov,
+		Model:             "mock",
+		WorkDir:           canonWork,
+		ParentSandboxMode: "danger-full-access",
+		MaxDepth:          1,
+		Journal:           rootJournal,
 	})
-	rawParent, err := codingtools.New(canonWork, []string{"read", "write", "edit"})
+	rawParent, err := codingtools.New(canonWork, []string{"read", "edit"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -447,10 +447,10 @@ func TestW3B3b_SharedRootJournalFreezeBlocksParentAndSubagent(t *testing.T) {
 	}
 	defer s.Close()
 
-	// Build child tools for a writable host subagent and verify no per-subagent journal dir is created.
+	// Build child tools for a writable subagent and verify no per-subagent journal dir is created.
 	childTools, err := buildTestChildTools(t, mgr, ctx, s, SubagentRecord{
 		ID:      "child-w",
-		Mode:    "host",
+		Sandbox: "workspace-write",
 		WorkDir: canonWork,
 		Depth:   1,
 	}, mgr.config())
@@ -464,12 +464,12 @@ func TestW3B3b_SharedRootJournalFreezeBlocksParentAndSubagent(t *testing.T) {
 
 	var parentWrite, childWrite agent.Tool
 	for _, tl := range parentTools {
-		if tl.Spec().Name == "write" {
+		if tl.Spec().Name == "edit" {
 			parentWrite = tl
 		}
 	}
 	for _, tl := range childTools {
-		if tl.Spec().Name == "write" {
+		if tl.Spec().Name == "edit" {
 			childWrite = tl
 		}
 	}
@@ -519,12 +519,12 @@ func TestReattachSessionPreservesActiveEphemeralWriteLease(t *testing.T) {
 		return stopTextReply("ok"), nil
 	})
 	mgr := NewTreeManager(TreeConfig{
-		Pool:       NewPool(PoolConfig{MaxConcurrency: 2, AllowedMode: codingtools.ModeExecute}),
-		Provider:   prov,
-		Model:      "mock",
-		WorkDir:    workDir,
-		ParentMode: "host",
-		MaxDepth:   1,
+		Pool:              NewPool(PoolConfig{MaxConcurrency: 2, AllowedMode: codingtools.ModeExecute}),
+		Provider:          prov,
+		Model:             "mock",
+		WorkDir:           workDir,
+		ParentSandboxMode: "danger-full-access",
+		MaxDepth:          1,
 	})
 	s, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
 		Provider: prov,
@@ -574,7 +574,7 @@ type prepareWindowRaceTool struct {
 }
 
 func (t *prepareWindowRaceTool) Spec() agent.ToolSpec {
-	return agent.ToolSpec{Name: "write", Description: "race test write"}
+	return agent.ToolSpec{Name: "edit", Description: "race test write"}
 }
 
 func (t *prepareWindowRaceTool) ReplayPolicy() durable.ReplayPolicy {
@@ -632,17 +632,17 @@ func TestParentToolIntentCommitRechecksWriteLeaseOverlap(t *testing.T) {
 	prov := providerFunc(func(_ context.Context, req agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
 		calls++
 		if calls == 1 {
-			return toolCallReply(makeToolBlock("w1", "write", `{"path":"target.txt","content":"hello"}`)), nil
+			return toolCallReply(makeToolBlock("w1", "edit", `{"path":"target.txt","content":"hello"}`)), nil
 		}
 		return stopTextReply("done"), nil
 	})
 	mgr = NewTreeManager(TreeConfig{
-		Pool:       NewPool(PoolConfig{MaxConcurrency: 2, AllowedMode: codingtools.ModeExecute}),
-		Provider:   prov,
-		Model:      "mock",
-		WorkDir:    workDir,
-		ParentMode: "host",
-		MaxDepth:   1,
+		Pool:              NewPool(PoolConfig{MaxConcurrency: 2, AllowedMode: codingtools.ModeExecute}),
+		Provider:          prov,
+		Model:             "mock",
+		WorkDir:           workDir,
+		ParentSandboxMode: "danger-full-access",
+		MaxDepth:          1,
 	})
 	s, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
 		Provider: prov,

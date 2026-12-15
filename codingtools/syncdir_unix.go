@@ -51,6 +51,6 @@ func openChildRootNoFollow(parent *os.Root, seg string) (*os.Root, error) {
 	return child, nil
 }
 
-func openFileNoFollow(parent *os.Root, name string) (*os.File, error) {
-	return parent.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+func openFileNoFollow(parent *os.Root, name string, flags int) (*os.File, error) {
+	return parent.OpenFile(name, flags|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 }

@@ -12,6 +12,7 @@ import (
 
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/internal/procmanager"
 	"github.com/tsukisic/dura/sdk"
 	"github.com/tsukisic/dura/sdk/durabletool"
 	"github.com/tsukisic/dura/trace"
@@ -250,6 +251,7 @@ func (s *Session) closeSession(retainOwner bool) (*durable.OwnerHandle, error) {
 		active := s.active
 		bg := s.bg
 		closeHooks := s.snapshotSubagentCloseHooksLocked()
+		processTool := s.catalog["bash_io"].tool
 		if active != nil {
 			active.cancelLife()
 		}
@@ -260,13 +262,21 @@ func (s *Session) closeSession(retainOwner bool) (*durable.OwnerHandle, error) {
 		<-inputDone
 		s.cancelLife()
 		s.releasePin()
+		if closer, ok := processTool.(interface {
+			CloseSessionProcesses(context.Context, string) error
+		}); ok {
+			if bg != nil {
+				<-bg.done
+			}
+			s.closeErr = closer.CloseSessionProcesses(context.WithoutCancel(s.lifeCtx), s.SessionID())
+		}
 		var rtCloseErr error
 		if retainOwner {
 			retained, rtCloseErr = s.rt.CloseRetainingOwnership()
 		} else {
 			rtCloseErr = s.rt.Close()
 		}
-		s.closeErr = rtCloseErr
+		s.closeErr = errors.Join(s.closeErr, rtCloseErr)
 		if bg != nil {
 			<-bg.done
 			if bg.err != nil && !errors.Is(bg.err, context.Canceled) && !errors.Is(bg.err, durable.ErrClosed) {
@@ -699,7 +709,7 @@ func (s *Session) identityContext(ctx context.Context) context.Context {
 	}
 	id.ToolCallID = ""
 	id.IntentID = ""
-	return agent.WithIdentity(ctx, id)
+	return agent.WithIdentity(procmanager.WithRootID(ctx, s.Root().SessionID()), id)
 }
 
 func (s *Session) hasQueuedInput(ctx context.Context) (bool, error) {

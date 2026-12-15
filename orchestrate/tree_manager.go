@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -17,6 +16,8 @@ import (
 	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/durablesession"
 	"github.com/tsukisic/dura/filejournal"
+	"github.com/tsukisic/dura/internal/procmanager"
+	"github.com/tsukisic/dura/internal/sandboxfactory"
 	"github.com/tsukisic/dura/mcpclient"
 	"github.com/tsukisic/dura/sdk"
 	"github.com/tsukisic/dura/trace"
@@ -24,58 +25,40 @@ import (
 
 // TreeConfig configures a durable tree subagent manager attached to one root session.
 type TreeConfig struct {
-	Pool                     *Pool
-	Provider                 agent.Provider
-	Model                    string
-	System                   string
-	WorkDir                  string
-	ParentMode               string // "readonly" | "sandbox" | "host" (default "host")
-	ParentSandboxMode        string // "" (legacy) | "read-only" | "workspace-write" | "danger-full-access"
-	ParentNetworkAccess      bool
-	ParentReadableRoots      []string
-	ParentAllowedTools       []string // nil = unrestricted; non-nil = exact built-in tool ceiling inherited from parent
-	ParentNoBuiltins         bool
-	MaxDepth                 int // default 1
-	MaxTurns                 int // default 16 per subagent turn
-	MaxOutputBytes           int // default 16 KiB
-	MCPTools                 []agent.Tool
-	ExtraChildTools          []agent.Tool
-	Trace                    *trace.Recorder
-	Hooks                    durablesession.HookMiddleware
-	SessionDB, JournalDir    string               // persisted paths used for child sandbox policy identity
-	ExtraOptionalDenyRead    []string             // explicit runtime HomeDir/DataDir deny-read paths inherited by child sandboxes
-	Journal                  *filejournal.Journal // shared root journal for writable subagents
-	StateDir                 string               // fallback root journal dir when Journal is nil and session is in-memory
-	SandboxRunnerFactory     func(policy codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error)
-	EnableSandboxedSubagents bool
-	EnableV3Roles            bool // enables SchemaVersion 3 ("explorer" / "worker")
-	SchemaVersion            int  // 0/1 preserves v1 golden schema; 2 exposes "sandbox"; 3 exposes "explorer"/"worker"
+	Processes             *procmanager.Manager
+	ProcessRootAlias      string
+	Pool                  *Pool
+	Provider              agent.Provider
+	Model                 string
+	System                string
+	WorkDir               string
+	ParentSandboxMode     string // Defaults to read-only.
+	ParentNetworkAccess   bool
+	ParentReadableRoots   []string
+	ParentAllowedTools    []string // nil = unrestricted; non-nil = exact built-in tool ceiling inherited from parent
+	ParentNoBuiltins      bool
+	MaxDepth              int // default 1
+	MaxTurns              int // default 16 per subagent turn
+	MaxOutputBytes        int // default 16 KiB
+	MCPTools              []agent.Tool
+	ExtraChildTools       []agent.Tool
+	Trace                 *trace.Recorder
+	Hooks                 durablesession.HookMiddleware
+	SessionDB, JournalDir string               // persisted paths used for child sandbox policy identity
+	ExtraOptionalDenyRead []string             // explicit runtime HomeDir/DataDir deny-read paths inherited by child sandboxes
+	Journal               *filejournal.Journal // shared root journal for writable subagents
+	StateDir              string               // fallback root journal dir when Journal is nil and session is in-memory
+	SandboxRunnerFactory  func(policy codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error)
 }
 
 // TreeRuntimePolicy updates the parent runtime's monotonic security ceiling
-// inherited by explorer/worker subagents (used on startup and mode switches).
+// inherited by subagents (used on startup and mode switches).
 type TreeRuntimePolicy struct {
-	ParentMode          string
 	ParentSandboxMode   string
 	ParentNetworkAccess bool
 	ParentReadableRoots []string
 	ParentAllowedTools  []string
 	ParentNoBuiltins    bool
-	EnableV3Roles       bool
-	SchemaVersion       int
-}
-
-func (cfg TreeConfig) effectiveSchemaVersion() int {
-	if cfg.SchemaVersion == 1 {
-		return 1
-	}
-	if cfg.SchemaVersion >= 3 || cfg.EnableV3Roles {
-		return 3
-	}
-	if cfg.SchemaVersion >= 2 || cfg.EnableSandboxedSubagents {
-		return 2
-	}
-	return 1
 }
 
 // TreeManager coordinates a persistent tree of durable subagent conversations
@@ -85,6 +68,7 @@ type TreeManager struct {
 	cfg              TreeConfig
 	rootSession      *durablesession.Session
 	sessionDetachers map[*durablesession.Session]func()
+	leaseDetachers   map[*durablesession.Session]func()
 	sharedJournal    *filejournal.Journal
 
 	notifiedMu    sync.Mutex
@@ -122,18 +106,13 @@ func NewTreeManager(cfg TreeConfig) *TreeManager {
 	if cfg.MaxOutputBytes <= 0 {
 		cfg.MaxOutputBytes = defaultMaxSummarySize
 	}
-	if cfg.ParentMode == "" {
-		cfg.ParentMode = "host"
+	if cfg.ParentSandboxMode == "" {
+		cfg.ParentSandboxMode = readOnly
 	}
 	if cfg.Pool == nil {
-		allowed := codingtools.ModeReadOnly
-		switch effectiveParentSandboxMode(cfg) {
-		case "workspace-write", "danger-full-access":
-			allowed = codingtools.ModeExecute
-		}
 		cfg.Pool = NewPool(PoolConfig{
 			MaxConcurrency: 4,
-			AllowedMode:    allowed,
+			AllowedMode:    codingtools.ModeExecute,
 			MaxOutputBytes: cfg.MaxOutputBytes,
 			Trace:          cfg.Trace,
 		})
@@ -141,9 +120,38 @@ func NewTreeManager(cfg TreeConfig) *TreeManager {
 	return &TreeManager{
 		cfg:              cfg,
 		sessionDetachers: make(map[*durablesession.Session]func()),
+		leaseDetachers:   make(map[*durablesession.Session]func()),
 		notifiedStops:    make(map[string]bool),
 		settledMeta:      make(map[string]settledChildMeta),
 	}
+}
+
+func (m *TreeManager) SetProcessManager(processes *procmanager.Manager) {
+	m.mu.Lock()
+	m.cfg.Processes = processes
+	for root := range m.sessionDetachers {
+		m.watchWriteLeases(root)
+	}
+	m.mu.Unlock()
+}
+
+func (m *TreeManager) watchWriteLeases(root *durablesession.Session) {
+	if detach := m.leaseDetachers[root]; detach != nil {
+		detach()
+		delete(m.leaseDetachers, root)
+	}
+	if m.cfg.Processes != nil {
+		m.leaseDetachers[root] = m.cfg.Processes.WatchWriteLeases(root, probeSessionWriteLeases(root))
+	}
+}
+
+func (m *TreeManager) RootSessionID() string {
+	if m != nil {
+		if root := m.session(); root != nil {
+			return root.SessionID()
+		}
+	}
+	return ""
 }
 
 // SessionOptions returns durablesession.Options that wire child conversation
@@ -175,6 +183,10 @@ func (m *TreeManager) AttachSession(s *durablesession.Session) error {
 	detach := root.RegisterHooks(durablesession.SubagentHooks{
 		OnClose: func() {
 			m.mu.Lock()
+			if detach := m.leaseDetachers[root]; detach != nil {
+				detach()
+				delete(m.leaseDetachers, root)
+			}
 			if fn := m.sessionDetachers[root]; fn != nil {
 				delete(m.sessionDetachers, root)
 				defer fn()
@@ -187,12 +199,13 @@ func (m *TreeManager) AttachSession(s *durablesession.Session) error {
 		},
 	})
 	m.sessionDetachers[root] = detach
+	m.watchWriteLeases(root)
 	m.mu.Unlock()
 	return nil
 }
 
-// UpdateConfig dynamically updates provider, model, parent mode, workDir, and MCP tools.
-func (m *TreeManager) UpdateConfig(provider agent.Provider, model, parentMode, workDir string, mcpTools []agent.Tool) {
+// UpdateConfig dynamically updates provider, model, workDir, and MCP tools.
+func (m *TreeManager) UpdateConfig(provider agent.Provider, model, workDir string, mcpTools []agent.Tool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if provider != nil {
@@ -200,9 +213,6 @@ func (m *TreeManager) UpdateConfig(provider agent.Provider, model, parentMode, w
 	}
 	if strings.TrimSpace(model) != "" {
 		m.cfg.Model = model
-	}
-	if parentMode != "" {
-		m.cfg.ParentMode = parentMode
 	}
 	if strings.TrimSpace(workDir) != "" {
 		m.cfg.WorkDir = workDir
@@ -217,9 +227,6 @@ func (m *TreeManager) UpdateConfig(provider agent.Provider, model, parentMode, w
 func (m *TreeManager) UpdateRuntimePolicy(p TreeRuntimePolicy) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if p.ParentMode != "" {
-		m.cfg.ParentMode = p.ParentMode
-	}
 	m.cfg.ParentSandboxMode = p.ParentSandboxMode
 	m.cfg.ParentNetworkAccess = p.ParentNetworkAccess
 	m.cfg.ParentReadableRoots = slices.Clone(p.ParentReadableRoots)
@@ -229,8 +236,6 @@ func (m *TreeManager) UpdateRuntimePolicy(p TreeRuntimePolicy) {
 		m.cfg.ParentAllowedTools = nil
 	}
 	m.cfg.ParentNoBuiltins = p.ParentNoBuiltins
-	m.cfg.EnableV3Roles = p.EnableV3Roles
-	m.cfg.SchemaVersion = p.SchemaVersion
 }
 
 // SetTrace updates the execution trace recorder used for subagent lifecycle events.
@@ -305,7 +310,10 @@ func (m *TreeManager) sessionForScope(scope callerScope) *durablesession.Session
 	return m.session()
 }
 
-func (m *TreeManager) rootJournal(root *durablesession.Session, cfg TreeConfig) (*filejournal.Journal, error) {
+func (m *TreeManager) rootJournal(ctx context.Context, root *durablesession.Session, cfg TreeConfig) (*filejournal.Journal, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if cfg.Journal != nil {
 		return cfg.Journal, nil
 	}
@@ -318,7 +326,9 @@ func (m *TreeManager) rootJournal(root *durablesession.Session, cfg TreeConfig) 
 		return m.sharedJournal, nil
 	}
 	var journalDir string
-	if root != nil && strings.TrimSpace(root.Path()) != "" {
+	if cfg.JournalDir != "" {
+		journalDir = cfg.JournalDir
+	} else if root != nil && strings.TrimSpace(root.Path()) != "" {
 		abs, err := filepath.Abs(root.Path())
 		if err != nil {
 			return nil, err
@@ -347,33 +357,37 @@ func (m *TreeManager) rootJournal(root *durablesession.Session, cfg TreeConfig) 
 
 // Tools returns the 5 durable tree subagent tools bound to the root session (depth 0).
 func (m *TreeManager) Tools() []agent.Tool {
-	return m.ToolsForSchema(m.config().effectiveSchemaVersion())
-}
-
-// ToolsForSchema renders a root catalog for a prepared policy without changing
-// the policy used at execution time.
-func (m *TreeManager) ToolsForSchema(schemaVersion int) []agent.Tool {
-	return m.toolsForCaller(callerScope{}, schemaVersion)
+	return m.toolsForCaller(callerScope{})
 }
 
 type callerScope struct {
 	agentID     string // "" for root
 	depth       int
-	mode        string // empty means inherit the current root mode
-	workDir     string // empty means read from current TreeConfig.WorkDir
 	rootSession *durablesession.Session
 }
 
-func (scope callerScope) policyContext(cfg TreeConfig) (mode, workDir string) {
-	mode = scope.mode
-	if mode == "" {
-		mode = cfg.ParentMode
+// childCeiling checks the persisted effective scope against the entire current
+// ancestry. Persisted inheritance never implicitly increases access.
+func childCeiling(state SubagentTreeState, cfg TreeConfig, id string) (subagentPolicy, string, error) {
+	if id == "" {
+		return rootChildCeiling(cfg), cfg.WorkDir, nil
 	}
-	workDir = scope.workDir
-	if workDir == "" {
-		workDir = cfg.WorkDir
+	rec, ok := state.Agents[id]
+	if !ok || rec.Cancelled || rec.Depth < 1 || rec.Depth > cfg.MaxDepth {
+		return subagentPolicy{}, "", fmt.Errorf("orchestrate: subagent %q has no active policy scope", id)
 	}
-	return mode, workDir
+	if rec.ParentID != "" {
+		parent, ok := state.Agents[rec.ParentID]
+		if !ok || parent.Depth != rec.Depth-1 {
+			return subagentPolicy{}, "", fmt.Errorf("orchestrate: invalid parent scope for %q", id)
+		}
+	}
+	parent, _, err := childCeiling(state, cfg, rec.ParentID)
+	if err != nil {
+		return subagentPolicy{}, "", err
+	}
+	child := subagentPolicy{sandbox: rec.Sandbox, network: rec.Network}
+	return child, rec.WorkDir, checkChildPolicy(parent, child)
 }
 
 func (m *TreeManager) acquirePoolSlot(ctx context.Context) (func(), error) {
@@ -405,25 +419,33 @@ func isTerminalOutcomeStatus(status string) bool {
 // resolveChild constructs a durablesession.ChildSpec for a child conversation ID
 // when the shared durable.Runtime executes a phase for that conversation.
 func (m *TreeManager) resolveChild(ctx context.Context, root *durablesession.Session, convID string) (durablesession.ChildSpec, error) {
-	var (
-		rec   SubagentRecord
-		found bool
-	)
+	cfg := m.config()
+	var rec SubagentRecord
 	if err := root.Transaction(ctx, func(tx *durable.Tx) error {
 		state, err := readTreeStateTx(tx)
 		if err != nil {
 			return err
 		}
-		rec, found = state.Agents[convID]
+		if _, _, err := childCeiling(state, cfg, convID); err != nil {
+			return err
+		}
+		rec = state.Agents[convID]
+		_, parentDir, err := childCeiling(state, cfg, rec.ParentID)
+		if err != nil {
+			return err
+		}
+		dir, err := validateChildWorkDir(ctx, parentDir, rec.WorkDir)
+		if err != nil {
+			return err
+		}
+		if dir != rec.WorkDir {
+			return fmt.Errorf("orchestrate: subagent working directory changed from %q to %q", rec.WorkDir, dir)
+		}
 		return nil
 	}); err != nil {
 		return durablesession.ChildSpec{}, err
 	}
-	if !found {
-		return durablesession.ChildSpec{}, fmt.Errorf("orchestrate: subagent %q not found", convID)
-	}
 
-	cfg := m.config()
 	if cfg.Provider == nil || strings.TrimSpace(cfg.Model) == "" {
 		return durablesession.ChildSpec{}, fmt.Errorf("orchestrate: subagent %q requires provider and model", convID)
 	}
@@ -433,7 +455,7 @@ func (m *TreeManager) resolveChild(ctx context.Context, root *durablesession.Ses
 		return durablesession.ChildSpec{}, err
 	}
 
-	policyHooks := parentPolicyHooks(root, cfg, childTools)
+	policyHooks := m.childHooks(root, cfg, rec, childTools)
 
 	return durablesession.ChildSpec{
 		Config: sdk.Config{
@@ -737,87 +759,6 @@ func DefaultJournalDir(dbPath string) string {
 	return strings.TrimSuffix(dbPath, filepath.Ext(dbPath)) + ".journal"
 }
 
-// ResolveProtectedJournalPath resolves the canonical filesystem path for the
-// session file journal (explicit journalDir, or DefaultJournalDir(absDB) when
-// journalDir is empty and dbPath is non-empty) for sandbox ProtectedPaths.
-func ResolveProtectedJournalPath(ctx context.Context, dbPath, journalDir string) (string, error) {
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	journalDir = strings.TrimSpace(journalDir)
-	if journalDir == "" {
-		if strings.TrimSpace(dbPath) == "" {
-			return "", nil
-		}
-		absDB, err := filepath.Abs(dbPath)
-		if err != nil {
-			return "", err
-		}
-		journalDir = DefaultJournalDir(absDB)
-	}
-	journal, err := filepath.Abs(journalDir)
-	if err != nil {
-		return "", err
-	}
-	// Match filejournal.Open for existing journals, including workspace links.
-	if resolved, err := filepath.EvalSymlinks(journal); err == nil {
-		return resolved, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", err
-	}
-	return journal, nil
-}
-
-func appendSubagentProtectedPaths(ctx context.Context, policy *codingtools.SandboxPolicy, dbPath, journalDir string) error {
-	if strings.TrimSpace(dbPath) == "" {
-		return errors.New("orchestrate: child sandbox requires the session database path")
-	}
-	paths, err := durable.DatabaseProtectedPaths(ctx, dbPath)
-	if err != nil {
-		return err
-	}
-	journal, err := ResolveProtectedJournalPath(ctx, paths[0], journalDir)
-	if err != nil {
-		return err
-	}
-	policy.ProtectedPaths = append(append(policy.ProtectedPaths, paths...), journal)
-	return nil
-}
-
-func protectChildSandbox(ctx context.Context, policy *codingtools.SandboxPolicy, root *durablesession.Session, cfg TreeConfig, j *filejournal.Journal) error {
-	db, journalDir := cfg.SessionDB, cfg.JournalDir
-	if root != nil {
-		db, journalDir = root.Path(), j.StateDir()
-		if db == "" { // An in-memory session has only the journal to protect.
-			policy.ProtectedPaths = append(policy.ProtectedPaths, journalDir)
-			return nil
-		}
-	}
-	return appendSubagentProtectedPaths(ctx, policy, db, journalDir)
-}
-
-func protectReadOnlyChildSandbox(ctx context.Context, policy *codingtools.SandboxPolicy, root *durablesession.Session, cfg TreeConfig) error {
-	db, journalDir := strings.TrimSpace(cfg.SessionDB), strings.TrimSpace(cfg.JournalDir)
-	if root != nil {
-		if p := strings.TrimSpace(root.Path()); p != "" {
-			db = p
-		}
-	}
-	if db != "" {
-		return appendSubagentProtectedPaths(ctx, policy, db, journalDir)
-	}
-	if journalDir != "" {
-		resolved, err := ResolveProtectedJournalPath(ctx, "", journalDir)
-		if err != nil {
-			return err
-		}
-		if resolved != "" {
-			policy.ProtectedPaths = append(policy.ProtectedPaths, resolved)
-		}
-	}
-	return nil
-}
-
 func filterChildBuiltinNames(desired []string, cfg TreeConfig) []string {
 	if cfg.ParentNoBuiltins {
 		return nil
@@ -838,167 +779,125 @@ func filterChildBuiltinNames(desired []string, cfg TreeConfig) []string {
 	return out
 }
 
-// BuildChildToolCatalog constructs the live tool catalog for rec using the same
-// builder as resolveChild, without requiring an attached live session.
-func (m *TreeManager) BuildChildToolCatalog(ctx context.Context, rec SubagentRecord) ([]agent.Tool, func() error, error) {
-	return m.buildChildToolsWithCloser(ctx, nil, rec, m.config())
+// BuildChildToolCatalog checks recovery candidates against the same persisted
+// ancestry and current root ceiling as the live child resolver.
+func (m *TreeManager) BuildChildToolCatalog(ctx context.Context, records map[string]SubagentRecord, id string) ([]agent.Tool, func() error, error) {
+	cfg := m.config()
+	if _, _, err := childCeiling(SubagentTreeState{Agents: records}, cfg, id); err != nil {
+		return nil, nil, err
+	}
+	return m.buildChildToolsWithCloser(ctx, nil, records[id], cfg)
 }
 
 func (m *TreeManager) buildChildToolsWithCloser(ctx context.Context, root *durablesession.Session, rec SubagentRecord, cfg TreeConfig) ([]agent.Tool, func() error, error) {
-	var (
-		tools  []agent.Tool
-		closer func() error
-	)
-	if err := checkSubagentModeAllowedWithConfig(cfg.ParentMode, cfg, rec.Mode, true, true); err != nil {
+	if err := checkChildPolicy(rootChildCeiling(cfg), subagentPolicy{sandbox: rec.Sandbox, network: rec.Network}); err != nil {
 		return nil, nil, err
 	}
-	switch rec.Mode {
-	case "readonly", "explorer":
-		roPolicy := codingtools.ReadOnlySandboxPolicy(rec.WorkDir, cfg.ParentReadableRoots)
-		roPolicy.OptionalDenyRead = append(roPolicy.OptionalDenyRead, cfg.ExtraOptionalDenyRead...)
-		if err := protectReadOnlyChildSandbox(ctx, &roPolicy, root, cfg); err != nil {
-			return nil, nil, err
-		}
-		backend, err := newReadOnlySandboxedSubagentBackend(rec.WorkDir, roPolicy)
-		if err != nil {
-			return nil, nil, err
-		}
-		names, err := codingtools.ToolNames(codingtools.ModeReadOnly)
-		if err != nil {
-			return nil, nil, err
-		}
-		names = filterChildBuiltinNames(names, cfg)
-		if len(names) > 0 {
-			built, err := codingtools.NewWithBackend(backend, names)
-			if err != nil {
-				return nil, nil, err
-			}
-			tools = append(tools, built...)
-		}
-		tools = append(tools, mcpclient.ApplyDeferredProxy(cfg.MCPTools, true, mcpclient.DeferredOptions{})...)
-	case "host":
-		backend, err := newConfinedSubagentBackendWithReadableRoots(rec.WorkDir, false, cfg.ParentReadableRoots)
-		if err != nil {
-			return nil, nil, err
-		}
-		names := filterChildBuiltinNames([]string{"read", "write", "edit"}, cfg)
-		if len(names) > 0 {
-			built, err := codingtools.NewWithBackend(backend, names)
-			if err != nil {
-				return nil, nil, err
-			}
-			j, err := m.rootJournal(root, cfg)
-			if err != nil {
-				return nil, nil, err
-			}
-			tools = append(tools, wrapSubagentJournalTools(built, backend, j)...)
-		}
-	case "sandbox", "worker":
-		j, err := m.rootJournal(root, cfg)
-		if err != nil {
-			return nil, nil, err
-		}
-		allExecNames, err := codingtools.ToolNames(codingtools.ModeExecute)
-		if err != nil {
-			return nil, nil, err
-		}
-		names := filterChildBuiltinNames(allExecNames, cfg)
-		if rec.Mode == "worker" && effectiveParentSandboxMode(cfg) == "danger-full-access" {
-			tools, err = buildHostWorkerTools(rec, cfg, j, names)
-		} else {
-			tools, closer, err = buildSandboxedChildTools(ctx, root, rec, cfg, j, names)
-		}
-		if err != nil {
-			return nil, nil, err
-		}
-		if rec.Mode == "worker" {
-			tools = append(tools, mcpclient.ApplyDeferredProxy(cfg.MCPTools, false, mcpclient.DeferredOptions{})...)
-		}
-	default:
-		return nil, nil, fmt.Errorf("orchestrate: unsupported subagent mode %q", rec.Mode)
+	readOnlyChild := rec.Sandbox == readOnly
+	mode := codingtools.ModeExecute
+	sandbox := codingtools.WorkspaceWriteSandboxPolicy(rec.WorkDir, rec.Network, cfg.ParentReadableRoots)
+	switch rec.Sandbox {
+	case readOnly:
+		mode = codingtools.ModeReadOnly
+		sandbox = codingtools.ReadOnlySandboxPolicy(rec.WorkDir, cfg.ParentReadableRoots)
+	case dangerFullAccess:
+		// Inherit host write access for bash while retaining kernel enforcement
+		// of session storage protections and the requested network boundary.
+		sandbox.WritableRoots = []string{string(filepath.Separator)}
 	}
-
+	names, err := codingtools.ToolNames(mode)
+	if err != nil {
+		return nil, nil, err
+	}
+	names = filterChildBuiltinNames(names, cfg)
+	var journal *filejournal.Journal
+	if slices.Contains(names, "edit") {
+		journal, err = m.rootJournal(ctx, root, cfg)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	db, journalDir := cfg.SessionDB, cfg.JournalDir
+	if db == "" && root != nil {
+		db = root.Path()
+	}
+	if journalDir == "" {
+		switch {
+		case journal != nil:
+			journalDir = journal.StateDir()
+		case cfg.Journal != nil:
+			journalDir = cfg.Journal.StateDir()
+		case db != "":
+			journalDir = DefaultJournalDir(db)
+		default:
+			journalDir = cfg.StateDir
+		}
+	}
+	sandbox.ProtectedPaths, err = sandboxfactory.ProtectedPaths(ctx, db, journalDir)
+	if err != nil {
+		return nil, nil, err
+	}
+	sandbox.ProtectRuntimeFiles = true
+	sandbox.OptionalDenyRead = append(sandbox.OptionalDenyRead, cfg.ExtraOptionalDenyRead...)
+	built, err := sandboxfactory.Build(ctx, sandboxfactory.Config{
+		Policy: sandbox, Names: names, Journal: journal, Runner: cfg.SandboxRunnerFactory,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	tools := codingtools.WithBackground(built.Tools, built.Backend, codingtools.ProcessScope{
+		Manager: cfg.Processes, RootAlias: cfg.ProcessRootAlias, RootID: func() string {
+			if root != nil {
+				return root.SessionID()
+			}
+			return ""
+		}, Owner: rec.ID,
+		WorkDir: rec.WorkDir, Sandbox: rec.Sandbox, Network: rec.Network,
+		AcquireWrite: childBackgroundWriteGuard(readOnlyChild),
+		CheckStart:   m.checkChildProcessStart(root, rec.ID, cfg.ParentReadableRoots),
+	})
+	tools = append(tools, mcpclient.ApplyDeferredProxy(cfg.MCPTools, readOnlyChild, mcpclient.DeferredOptions{})...)
 	tools = append(tools, cfg.ExtraChildTools...)
-
 	if rec.Depth < cfg.MaxDepth {
 		tools = append(tools, m.toolsForCaller(callerScope{
-			agentID:     rec.ID,
-			depth:       rec.Depth,
-			mode:        rec.Mode,
-			workDir:     rec.WorkDir,
-			rootSession: root,
-		}, cfg.effectiveSchemaVersion())...)
+			agentID: rec.ID, depth: rec.Depth, rootSession: root,
+		})...)
 	}
-	return tools, closer, nil
+	return tools, built.Backend.Close, nil
 }
 
-func buildSandboxedChildTools(ctx context.Context, root *durablesession.Session, rec SubagentRecord, cfg TreeConfig, j *filejournal.Journal, names []string) ([]agent.Tool, func() error, error) {
-	var sandbox codingtools.SandboxPolicy
-	if rec.Mode == "sandbox" {
-		sandbox = codingtools.DefaultSandboxPolicy(rec.WorkDir)
-		sandbox.AllowNetwork = cfg.ParentNetworkAccess
-		sandbox.ReadableRoots = slices.Clone(cfg.ParentReadableRoots)
-	} else {
-		sandbox = codingtools.WorkspaceWriteSandboxPolicy(rec.WorkDir, cfg.ParentNetworkAccess, cfg.ParentReadableRoots)
-	}
-	sandbox.OptionalDenyRead = append(sandbox.OptionalDenyRead, cfg.ExtraOptionalDenyRead...)
-	if err := protectChildSandbox(ctx, &sandbox, root, cfg, j); err != nil {
-		return nil, nil, err
-	}
-	norm, err := codingtools.NormalizeSandboxPolicy(sandbox)
-	if err != nil {
-		return nil, nil, err
-	}
-	runnerFactory := cfg.SandboxRunnerFactory
-	if runnerFactory == nil {
-		runnerFactory = codingtools.NewOSSandboxRunner
-	}
-	runner, err := runnerFactory(norm)
-	if err != nil {
-		if runner != nil {
-			err = errors.Join(err, runner.Close())
+func (m *TreeManager) checkChildProcessStart(root *durablesession.Session, id string, readableRoots []string) func(context.Context) error {
+	return func(ctx context.Context) error {
+		if root == nil {
+			return errors.New("orchestrate: no live root session")
 		}
-		return nil, nil, err
-	}
-	backend, err := newSandboxedSubagentBackend(rec.WorkDir, runner, sandbox)
-	if err != nil {
-		if runner != nil {
-			err = errors.Join(err, runner.Close())
+		cfg := m.config()
+		if !slices.Equal(readableRoots, cfg.ParentReadableRoots) || len(filterChildBuiltinNames([]string{"bash"}, cfg)) == 0 {
+			return errors.New("orchestrate: child bash scope changed during the turn")
 		}
-		return nil, nil, err
+		return root.Transaction(ctx, func(tx *durable.Tx) error {
+			state, err := readTreeStateTx(tx)
+			if err != nil {
+				return err
+			}
+			rec, ok := state.Agents[id]
+			if !ok || rec.Cancelled {
+				return fmt.Errorf("orchestrate: subagent %q is canceled", id)
+			}
+			_, _, err = childCeiling(state, cfg, id)
+			return err
+		})
 	}
-	if len(names) == 0 {
-		return nil, backend.Close, nil
-	}
-	tools, err := codingtools.NewWithBackend(backend, names)
-	if err != nil {
-		return nil, nil, errors.Join(err, backend.Close())
-	}
-	return wrapSubagentJournalTools(tools, backend, j), backend.Close, nil
 }
 
-func buildHostWorkerTools(rec SubagentRecord, cfg TreeConfig, j *filejournal.Journal, names []string) ([]agent.Tool, error) {
-	backend, err := newConfinedSubagentBackendWithReadableRoots(rec.WorkDir, false, cfg.ParentReadableRoots)
-	if err != nil {
-		return nil, err
+// Writable background processes are initially restricted to root sessions.
+func childBackgroundWriteGuard(readOnly bool) func(context.Context) (func() error, error) {
+	if readOnly {
+		return nil
 	}
-	files := slices.DeleteFunc(names, func(name string) bool { return name == "bash" })
-	var tools []agent.Tool
-	if len(files) > 0 {
-		built, err := codingtools.NewWithBackend(backend, files)
-		if err != nil {
-			return nil, err
-		}
-		tools = wrapSubagentJournalTools(built, backend, j)
+	return func(context.Context) (func() error, error) {
+		return nil, errors.New("writable background bash requires the root conversation")
 	}
-	if subagentHasUnsandboxedBash(cfg, rec.Mode) {
-		bash, err := codingtools.New(rec.WorkDir, []string{"bash"})
-		if err != nil {
-			return nil, err
-		}
-		tools = append(tools, bash...)
-	}
-	return tools, nil
 }
 
 // CancelSubtree durably cancels targetID and all of its descendants from the root scope.
@@ -1098,12 +997,23 @@ func (m *TreeManager) cancelTree(ctx context.Context, root *durablesession.Sessi
 	}
 	root.EnsureBackgroundScheduler()
 	var ids []string
+	var cleanupErr error
+	cfg := m.config()
+	processRoot := cfg.ProcessRootAlias
+	if processRoot == "" {
+		processRoot = root.SessionID()
+	}
 	traceID := m.traceIDForSession(root, "")
 	for _, item := range canceled {
 		rec := item.rec
 		ids = append(ids, rec.ID)
 		if err := root.CloseChild(rec.ID); err != nil {
 			slog.Warn("orchestrate: close canceled child", "conversation_id", rec.ID, "error", err)
+		}
+		if cfg.Processes != nil && processRoot != "" {
+			cleanupErr = errors.Join(cleanupErr, cfg.Processes.Stop(context.WithoutCancel(ctx), processRoot, func(info procmanager.Info) bool {
+				return info.Owner == rec.ID
+			}))
 		}
 		parentLabel := parentLabelFor(rec.ParentID)
 		if !activeOnly {
@@ -1116,7 +1026,7 @@ func (m *TreeManager) cancelTree(ctx context.Context, root *durablesession.Sessi
 			m.notifySubagentStopForSession(root, rec.ID, parentLabel, item.turn, "canceled", "", reason, rec.WorkDir, traceID)
 		}
 	}
-	return ids, nil
+	return ids, cleanupErr
 }
 
 func (m *TreeManager) traceIDForSession(root *durablesession.Session, explicit string) string {
@@ -1147,13 +1057,11 @@ func (m *TreeManager) recordTrace(root *durablesession.Session, ev trace.Event) 
 
 type childPreToolPolicyHooks struct {
 	parent durablesession.HookMiddleware
+	check  func(string) error
 }
 
 func (w childPreToolPolicyHooks) PreToolFailPolicy() durablesession.FailPolicy {
-	if p, ok := w.parent.(durablesession.PreToolFailPolicyProvider); ok {
-		return p.PreToolFailPolicy()
-	}
-	return ""
+	return durablesession.FailClosed
 }
 
 func (w childPreToolPolicyHooks) SessionStart(context.Context, durablesession.SessionStartEvent) (durablesession.SessionStartResult, error) {
@@ -1165,7 +1073,20 @@ func (w childPreToolPolicyHooks) BeforePrompt(context.Context, durablesession.Be
 }
 
 func (w childPreToolPolicyHooks) PreToolUse(ctx context.Context, ev durablesession.PreToolUseEvent) (durablesession.PreToolUseResult, error) {
-	return w.parent.PreToolUse(ctx, ev)
+	if err := w.check(ev.ToolName); err != nil {
+		return durablesession.PreToolUseResult{}, err
+	}
+	if w.parent == nil {
+		return durablesession.PreToolUseResult{Decision: durablesession.PreToolAllow}, nil
+	}
+	result, err := w.parent.PreToolUse(ctx, ev)
+	if err == nil && (result.Decision == "" || result.Decision == durablesession.PreToolAllow) {
+		// A user approval or shell hook may have waited while policy changed.
+		if scopeErr := w.check(ev.ToolName); scopeErr != nil {
+			return durablesession.PreToolUseResult{}, scopeErr
+		}
+	}
+	return result, err
 }
 
 func (w childPreToolPolicyHooks) PostToolUse(context.Context, durablesession.PostToolUseEvent) (durablesession.PostToolUseResult, error) {
@@ -1180,21 +1101,18 @@ func (w childPreToolPolicyHooks) SubagentStop(context.Context, durablesession.Su
 	return nil
 }
 
-type toolLookupBindableHooks interface {
-	WithToolLookup(func(string) agent.Tool) durablesession.HookMiddleware
+type childScopeBindableHooks interface {
+	WithChildScope(string, string, func(string) agent.Tool) durablesession.HookMiddleware
 }
 
-func parentPolicyHooks(root *durablesession.Session, cfg TreeConfig, childTools []agent.Tool) durablesession.HookMiddleware {
+func (m *TreeManager) childHooks(root *durablesession.Session, cfg TreeConfig, rec SubagentRecord, childTools []agent.Tool) durablesession.HookMiddleware {
 	parent := cfg.Hooks
 	if parent == nil && root != nil {
 		parent = root.Hooks()
 	}
-	if parent == nil {
-		return nil
-	}
-	if bindable, ok := parent.(toolLookupBindableHooks); ok {
+	if bindable, ok := parent.(childScopeBindableHooks); ok {
 		tools := slices.Clone(childTools)
-		parent = bindable.WithToolLookup(func(name string) agent.Tool {
+		parent = bindable.WithChildScope(rec.ID, rec.Sandbox, func(name string) agent.Tool {
 			for _, tl := range tools {
 				if tl != nil && tl.Spec().Name == name {
 					return tl
@@ -1203,7 +1121,22 @@ func parentPolicyHooks(root *durablesession.Session, cfg TreeConfig, childTools 
 			return nil
 		})
 	}
-	return childPreToolPolicyHooks{parent: parent}
+	return childPreToolPolicyHooks{parent: parent, check: func(name string) error {
+		current := m.config()
+		if err := checkChildPolicy(rootChildCeiling(current), subagentPolicy{sandbox: rec.Sandbox, network: rec.Network}); err != nil {
+			return err
+		}
+		switch name {
+		case "read", "edit", "bash", "bash_io":
+			if name == "bash_io" {
+				name = "bash"
+			}
+			if len(filterChildBuiltinNames([]string{name}, current)) == 0 {
+				return fmt.Errorf("orchestrate: child tool %q exceeds current parent tool ceiling", name)
+			}
+		}
+		return nil
+	}}
 }
 
 func (m *TreeManager) notifySubagentStopForSession(root *durablesession.Session, subagentID, parentID string, turn int, status, summary, errMsg, workDir, traceID string) {

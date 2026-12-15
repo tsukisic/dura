@@ -16,7 +16,9 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/tsukisic/dura/acp"
 	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/daemon"
 	"github.com/tsukisic/dura/provider"
 	"github.com/tsukisic/dura/resources"
 	"github.com/tsukisic/dura/sdk"
@@ -135,7 +137,7 @@ func TestUntrustedProjectRejectsProjectStdioMCP(t *testing.T) {
 	host := &toolHost{cwd: cwd, home: home, stderr: &stderr, options: options{tools: "read"}}
 	defer host.close()
 
-	if err := host.initRuntimeFromSettings(ctx, resUntrusted, nil); err != nil {
+	if _, err := host.initRuntimeFromSettings(ctx, resUntrusted, nil); err != nil {
 		t.Fatalf("initRuntimeFromSettings untrusted: %v", err)
 	}
 	if len(host.runtime.mcpTools) != 0 {
@@ -155,7 +157,7 @@ func TestUntrustedProjectRejectsProjectStdioMCP(t *testing.T) {
 	}
 	hostTrusted := &toolHost{cwd: cwd, home: home, stderr: io.Discard, options: options{tools: "read"}}
 	defer hostTrusted.close()
-	if err := hostTrusted.initRuntimeFromSettings(ctx, resTrusted, nil); err != nil {
+	if _, err := hostTrusted.initRuntimeFromSettings(ctx, resTrusted, nil); err != nil {
 		t.Fatalf("initRuntimeFromSettings trusted: %v", err)
 	}
 	if len(hostTrusted.runtime.mcpTools) != 4 {
@@ -265,7 +267,7 @@ func TestCLIMCPConfigReadOnlyAllowlistPromptAndClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sysPrompt := host.modeSystemPrompt(res, hostTools)
+	sysPrompt := host.runtime.systemPrompt
 	if !strings.Contains(sysPrompt, "<mcp_instructions>") ||
 		!strings.Contains(sysPrompt, "Control memory instructions: recall before guessing.") ||
 		!strings.Contains(sysPrompt, "Web search instructions.") {
@@ -330,7 +332,10 @@ func TestSameOriginDiscoveryLoopbackOnly(t *testing.T) {
 	duraHome := filepath.Join(home, ".dura")
 	t.Setenv("HOME", home)
 	t.Setenv("DURA_HOME", duraHome)
-	t.Setenv("DURA_DATA_DIR", filepath.Join(home, "data"))
+	data := shortCLITempDir(t)
+	t.Setenv("DURA_DATA_DIR", data)
+	t.Setenv("DURA_MEMORY_DIR", t.TempDir())
+	t.Setenv("DURA_BASE_URL", "")
 
 	var loopbackMCPHits atomic.Int64
 	loopbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -375,7 +380,7 @@ func TestSameOriginDiscoveryLoopbackOnly(t *testing.T) {
 			})
 		}
 	}))
-	defer loopbackSrv.Close()
+	t.Cleanup(loopbackSrv.Close)
 
 	// Configure both a loopback endpoint and a non-loopback remote endpoint in models.json.
 	if err := os.MkdirAll(duraHome, 0o755); err != nil {
@@ -384,16 +389,21 @@ func TestSameOriginDiscoveryLoopbackOnly(t *testing.T) {
 	modelsJSON, err := json.Marshal(map[string]any{
 		"endpoints": map[string]any{
 			"localgw": map[string]any{
-				"baseUrl": loopbackSrv.URL + "/v1",
-				"api":     "openai-completions",
-				"apiKey":  "test-key",
-				"models":  []string{"local-m"},
+				"baseUrl":       loopbackSrv.URL + "/v1",
+				"sameOriginMCP": true,
+				"api":           "openai-completions",
+				"apiKey":        "test-key",
+				"models":        []string{"local-m"},
+			},
+			"unconfigured": map[string]any{
+				"baseUrl": loopbackSrv.URL + "/v1", "api": "openai-completions", "apiKey": "test-key", "models": []string{"local-m"},
 			},
 			"remote": map[string]any{
-				"baseUrl": "https://remote.example.com/v1",
-				"api":     "openai-completions",
-				"apiKey":  "remote-key",
-				"models":  []string{"remote-m"},
+				"baseUrl":       "https://remote.example.com/v1",
+				"sameOriginMCP": true,
+				"api":           "openai-completions",
+				"apiKey":        "remote-key",
+				"models":        []string{"remote-m"},
 			},
 		},
 	})
@@ -426,7 +436,9 @@ func TestSameOriginDiscoveryLoopbackOnly(t *testing.T) {
 	origTransport := http.DefaultTransport
 	http.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Hostname() == "remote.example.com" {
-			remoteProbes.Add(1)
+			if r.URL.Path == "/mcp" {
+				remoteProbes.Add(1)
+			}
 			return nil, fmt.Errorf("unexpected outbound same-origin probe to %s", r.URL.String())
 		}
 		return origTransport.RoundTrip(r)
@@ -443,7 +455,11 @@ func TestSameOriginDiscoveryLoopbackOnly(t *testing.T) {
 		}
 	}()
 	remoteHost := &toolHost{cwd: cwd, home: home, stderr: io.Discard, target: remoteSess}
-	remoteMgr, err := remoteHost.discoverMCPManager(ctx, res, routes)
+	resolved, err := resolvePolicyFromCLI(remoteHost.options, res, home, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteMgr, err := remoteHost.discoverMCPManager(ctx, resolved, routes)
 	if err != nil {
 		t.Fatalf("discoverMCPManager(remote): %v", err)
 	}
@@ -470,7 +486,7 @@ func TestSameOriginDiscoveryLoopbackOnly(t *testing.T) {
 		}
 	}()
 	localHost := &toolHost{cwd: cwd, home: home, stderr: io.Discard, target: localSess}
-	localMgr, err := localHost.discoverMCPManager(ctx, res, routes)
+	localMgr, err := localHost.discoverMCPManager(ctx, resolved, routes)
 	if err != nil {
 		t.Fatalf("discoverMCPManager(loopback): %v", err)
 	}
@@ -489,4 +505,57 @@ func TestSameOriginDiscoveryLoopbackOnly(t *testing.T) {
 	if !strings.Contains(localMgr.Instructions(), "Loopback gateway MCP instructions.") {
 		t.Fatalf("loopback same-origin instructions missing: %q", localMgr.Instructions())
 	}
+
+	disabledSession, err := workspace.Open(ctx, "", "durable", sdk.Config{CWD: cwd, Provider: routes, Model: "unconfigured/local-m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := disabledSession.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	disabledHost := &toolHost{cwd: cwd, home: home, stderr: io.Discard, target: disabledSession}
+	before := loopbackMCPHits.Load()
+	disabled, err := disabledHost.discoverMCPManager(ctx, resolved, routes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := disabled.Close(context.WithoutCancel(ctx)); err != nil {
+			t.Error(err)
+		}
+	})
+	if loopbackMCPHits.Load() != before || len(disabled.ServerNames()) != 0 {
+		t.Fatal("standalone probed a loopback endpoint without opt-in")
+	}
+
+	d, err := daemon.Start(ctx, daemon.Config{HomeDir: duraHome, DataDir: data, DefaultCWD: cwd,
+		DefaultSandboxMode: "danger-full-access", DisableMemoryLoops: true,
+		TestHooks: daemon.TestHooks{Build: &daemon.BuildIdentity{BuildHash: "test"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	c := dialTestConversation(t, ctx, d, cwd, nil)
+	for _, route := range []struct {
+		model string
+		probe bool
+	}{
+		{"unconfigured/local-m", false}, {"remote/remote-m", false}, {"localgw/local-m", true},
+	} {
+		before := loopbackMCPHits.Load()
+		if _, err := c.newSession(ctx, acp.NewSessionParams{CWD: cwd, Local: &acp.LocalSessionOptions{Model: route.model}}); err != nil {
+			t.Fatal(err)
+		}
+		if got := loopbackMCPHits.Load() > before; got != route.probe || remoteProbes.Load() != 0 {
+			t.Fatalf("daemon same-origin for %s: loopback probe=%v, remote=%d", route.model, got, remoteProbes.Load())
+		}
+	}
+
 }
