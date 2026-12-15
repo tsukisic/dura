@@ -146,6 +146,10 @@ type MemoryRecallInput struct {
 	Limit        int      `json:"limit,omitempty"`
 	UseJev       bool     `json:"useJev,omitempty"`
 	JevTimeoutMs int      `json:"jevTimeoutMs,omitempty"`
+	Layer        string   `json:"layer,omitempty"`
+	After        string   `json:"after,omitempty"`
+	Before       string   `json:"before,omitempty"`
+	Agent        string   `json:"agent,omitempty"`
 }
 
 type MemoryHit struct {
@@ -178,13 +182,19 @@ func (e *MemoryEngine) Recall(ctx context.Context, in MemoryRecallInput) (Memory
 		result.MemoryReadResult = read
 		return result, err
 	}
+	filter, err := parseRecallFilter(in)
+	if err != nil {
+		return result, err
+	}
 	scope, err := e.resolveMemoryScope(in.Cwd, in.Scope)
 	if err != nil {
 		return result, err
 	}
 	result.Scope = scope.Scope
-	terms := splitRecallTokens(strings.TrimSpace(query+" "+strings.Join(in.Files, " ")), `/\`, true, 8, 0)
-	if len(terms) == 0 {
+	rawTerms := splitRecallTokens(query, `/\#（）【】，。`, true, 8, 0)
+	queryTerms := slices.DeleteFunc(slices.Clone(rawTerms), isRecallStopWord)
+	fileTerms := splitRecallTokens(strings.Join(in.Files, " "), `/\`, true, 4, 0)
+	if len(queryTerms) == 0 {
 		return result, nil
 	}
 	limit := in.Limit
@@ -193,10 +203,21 @@ func (e *MemoryEngine) Recall(ctx context.Context, in MemoryRecallInput) (Memory
 	}
 	limit = min(limit, 20)
 
-	var hits []MemoryHit
-	add := func(key, title, body string, boost float64) {
-		if matched, score := scoreRecallText(title, body, terms); matched != 0 {
-			hits = append(hits, MemoryHit{ReadKey: key, Title: title, Content: truncateBytes(body, memoryExcerptBytes), Score: roundScore(score + boost)})
+	winTerms := slices.Concat(queryTerms, fileTerms)
+	var anchorHits, andHits, orHits []MemoryHit
+	add := func(layer, key, title, body, sid string, memIDs []string, boost float64) {
+		if aScore, m := matchRecallAnchor(layer, body, sid, memIDs, rawTerms, query); aScore > 0 {
+			anchorHits = append(anchorHits, MemoryHit{ReadKey: key, Title: title, Content: extractRecallWindow(body, slices.Concat(m, winTerms), memoryExcerptBytes), Score: roundScore(aScore + boost)})
+			return
+		}
+		if matched, score := scoreRecallText(title, body, queryTerms); matched > 0 {
+			_, fScore := scoreRecallText(title, body, fileTerms)
+			hit := MemoryHit{ReadKey: key, Title: title, Content: extractRecallWindow(body, winTerms, memoryExcerptBytes), Score: roundScore(score + boost + 0.25*fScore)}
+			if matched == len(queryTerms) {
+				andHits = append(andHits, hit)
+			} else if (len(queryTerms) <= 2 && score >= 0.35) || (len(queryTerms) >= 3 && matched >= (len(queryTerms)+1)/2) {
+				orHits = append(orHits, hit)
+			}
 		}
 	}
 	topics, err := e.ListTopicCards()
@@ -204,13 +225,19 @@ func (e *MemoryEngine) Recall(ctx context.Context, in MemoryRecallInput) (Memory
 		return result, err
 	}
 	for _, card := range topics {
+		if !filter.allow("topics", "", "", "", card.UpdatedAt) {
+			continue
+		}
 		boost := 0.15
 		if topicMatchesScope(card, scope.Scope, scope.Cwd) {
 			boost += 0.20
 		}
-		add(card.ReadKey, card.Title, card.Body, boost)
+		add("topics", card.ReadKey, card.Title, card.Body, "", nil, boost)
 	}
 	for _, dir := range []string{memorySummariesDir, memoryDailyDir} {
+		if filter.layer != "" && filter.layer != dir {
+			continue
+		}
 		entries, err := os.ReadDir(filepath.Join(e.root, dir))
 		if errors.Is(err, os.ErrNotExist) {
 			continue
@@ -233,18 +260,24 @@ func (e *MemoryEngine) Recall(ctx context.Context, in MemoryRecallInput) (Memory
 			if err != nil {
 				return result, err
 			}
-			title := firstLineOf(doc.Content)
-			content := doc.Content
+			title, content, fm := firstLineOf(doc.Content), doc.Content, map[string]string{}
 			if front, body, ok := splitFrontmatter(content); ok {
 				content = body
-				walkFrontmatterKV(front, func(k, value string) {
-					if k == "topic" && value != "" {
-						title = value
-					}
-				})
+				walkFrontmatterKV(front, func(k, value string) { fm[k] = value })
+				title = cmp.Or(fm["topic"], title)
 			}
-			add(key, title, strings.TrimSpace(content), 0)
+			if !filter.allow(dir, entry.Name(), content, strings.ToLower(fm["agent"]), fm["updated_at"]) {
+				continue
+			}
+			add(dir, key, title, strings.TrimSpace(content), fm["session_id"], splitList(strings.ToLower(fm["memory_ids"])), 0)
 		}
+	}
+	hits := anchorHits
+	if len(hits) == 0 {
+		hits = andHits
+	}
+	if len(hits) == 0 {
+		hits = orHits
 	}
 	slices.SortFunc(hits, func(a, b MemoryHit) int {
 		if score := cmp.Compare(b.Score, a.Score); score != 0 {
@@ -254,13 +287,13 @@ func (e *MemoryEngine) Recall(ctx context.Context, in MemoryRecallInput) (Memory
 	})
 	if in.UseJev && len(hits) > 0 {
 		hits = hits[:min(len(hits), limit*2)]
-		result.JevModel, result.JevDegraded = e.rerankRecall(ctx, in, hits)
+		result.JevModel, result.JevDegraded = e.rerankRecall(ctx, in, hits, winTerms)
 	}
 	result.Hits = hits[:min(len(hits), limit)]
 	return result, ctx.Err()
 }
 
-func (e *MemoryEngine) rerankRecall(ctx context.Context, in MemoryRecallInput, hits []MemoryHit) (string, string) {
+func (e *MemoryEngine) rerankRecall(ctx context.Context, in MemoryRecallInput, hits []MemoryHit, windowTerms []string) (string, string) {
 	ms := in.JevTimeoutMs
 	if ms <= 0 {
 		ms = memoryRecallDefaultJevMS
@@ -271,7 +304,7 @@ func (e *MemoryEngine) rerankRecall(ctx context.Context, in MemoryRecallInput, h
 	questions := make(map[string]JevQuestion, len(hits))
 	for i, hit := range hits {
 		key := fmt.Sprintf("hit_%d", i)
-		state[key] = hit.Title + "\n" + truncateBytes(hit.Content, 1000)
+		state[key] = hit.Title + "\n" + extractRecallWindow(hit.Content, windowTerms, 1000)
 		questions[key] = JevNoul("判断 " + key + " 是否实质回答 query。")
 	}
 	reply, err := e.jevClient().Decide(jevCtx, state, questions)
@@ -339,7 +372,7 @@ func matchRecallTerm(lowerText, term string) float64 {
 	if term == "" || lowerText == "" {
 		return 0
 	}
-	if strings.Contains(lowerText, term) {
+	if findRecallOffset(lowerText, term, false) >= 0 {
 		return 1.0
 	}
 	// Support compound Chinese phrases like "内存画板" matching "内存分节画板"
@@ -356,11 +389,13 @@ func matchRecallTerm(lowerText, term string) float64 {
 	}
 	var pairs []string
 	for i := 0; i+1 < len(runes); i += 2 {
-		pairs = append(pairs, string(runes[i:i+2]))
+		if p := string(runes[i : i+2]); !isRecallStopWord(p) {
+			pairs = append(pairs, p)
+		}
 	}
 	if len(runes)%2 == 1 {
 		tail := string(runes[len(runes)-2:])
-		if !slices.Contains(pairs, tail) {
+		if !isRecallStopWord(tail) && !slices.Contains(pairs, tail) {
 			pairs = append(pairs, tail)
 		}
 	}
@@ -376,7 +411,7 @@ func matchRecallTerm(lowerText, term string) float64 {
 	if hits == len(pairs) {
 		return 0.75
 	}
-	if hits >= 2 && float64(hits)/float64(len(pairs)) >= 0.5 {
+	if hits >= 2 && float64(hits)/float64(len(pairs)) >= 0.75 {
 		return 0.45
 	}
 	return 0
@@ -645,3 +680,130 @@ func (e *MemoryEngine) archivedTopicFallbackRel(rel string) (string, bool, error
 }
 
 const recallBaseDelims = "\"'`()[]{}<>,;=|&:"
+
+type recallFilter struct {
+	layer, agent  string
+	after, before time.Time
+}
+
+var recallStopList = strings.Fields("session_id session the and for are but not you all can was one our out has his how new now who did get use with this that from they will what when where which why about into your some them then than have been were would could should there their please help tell write make give good best hello is it in on at to of or as by be do my me we an if so no up 什么 怎么 怎样 如何 为什么 请问 帮我 一下 可以 能否 是否 有没有 这个 那个 一个 一些 关于 以及 因为 所以 但是 如果 就是 还是 或者 今天 明天 昨天 推荐 介绍 告诉 哪里 哪些 多少 我们 你们 他们")
+
+func isRecallStopWord(t string) bool { return slices.Contains(recallStopList, t) }
+
+func parseRecallTime(raw string, endOfDay bool) time.Time {
+	if d, err := time.Parse("2006-01-02", strings.TrimSpace(raw)); err == nil {
+		if endOfDay {
+			d = d.Add(24*time.Hour - time.Nanosecond)
+		}
+		return d
+	}
+	return parseSessionTime(raw)
+}
+
+func parseRecallFilter(in MemoryRecallInput) (recallFilter, error) {
+	layer, ok := map[string]string{"": "", "all": "", "topics": "topics", "topic": "topics", "summaries": memorySummariesDir, "summary": memorySummariesDir, "daily": memoryDailyDir}[strings.ToLower(strings.TrimSpace(in.Layer))]
+	if !ok {
+		return recallFilter{}, fmt.Errorf("未知的 layer %q（可选 topics、summaries、daily）", in.Layer)
+	}
+	f := recallFilter{layer: layer, agent: strings.ToLower(strings.TrimSpace(in.Agent)), after: parseRecallTime(in.After, false), before: parseRecallTime(in.Before, true)}
+	if (strings.TrimSpace(in.After) != "" && f.after.IsZero()) || (strings.TrimSpace(in.Before) != "" && f.before.IsZero()) {
+		return f, errors.New("无效的时间过滤（支持 YYYY-MM-DD 或 RFC3339）")
+	}
+	return f, nil
+}
+
+func (f recallFilter) allow(dir, name, body, docAgent, updatedAt string) bool {
+	if f.layer != "" && f.layer != dir {
+		return false
+	}
+	if !f.after.IsZero() || !f.before.IsZero() {
+		start, end := parseRecallTime(updatedAt, false), parseRecallTime(updatedAt, false)
+		if d := parseRecallTime(name[:min(len(name), 10)], false); !d.IsZero() && (dir == memoryDailyDir || start.IsZero()) {
+			start, end = d, d.Add(24*time.Hour-time.Nanosecond)
+		}
+		if start.IsZero() || (!f.after.IsZero() && end.Before(f.after)) || (!f.before.IsZero() && start.After(f.before)) {
+			return false
+		}
+	}
+	if f.agent == "" {
+		return true
+	}
+	if dir == memorySummariesDir {
+		if docAgent == "" && len(name) > 11 && name[10] == '-' {
+			docAgent, _, _ = strings.Cut(strings.ToLower(name[11:]), "-")
+		}
+		return docAgent == f.agent
+	}
+	return dir == memoryDailyDir && (strings.Contains(strings.ToLower(body), "- origin: "+f.agent+"\n") || strings.Contains(strings.ToLower(body), "- source: "+f.agent+"\n"))
+}
+
+func matchRecallAnchor(layer, body, sid string, memIDs, rawTerms []string, rawQuery string) (score float64, matched []string) {
+	rawLower, low := strings.ToLower(strings.TrimSpace(rawQuery)), strings.ToLower(body)
+	if sid = strings.ToLower(strings.TrimSpace(sid)); sid != "" && (rawLower == sid || slices.Contains(rawTerms, sid)) {
+		score, matched = 10.0, append(matched, sid)
+	}
+	for _, tok := range append(slices.Clone(rawTerms), rawLower) {
+		if tok == "" || strings.ContainsAny(tok, " \t\n") {
+			continue
+		}
+		if layer == memoryDailyDir && strings.Contains(low, "- session: "+tok+"\n") {
+			score, matched = max(score, 9.5), append(matched, tok)
+		} else if strings.HasPrefix(tok, "m_") && len(tok) >= 6 {
+			if layer == memoryDailyDir && (strings.Contains(low, "<!-- memory:"+tok+" -->") || strings.Contains(low, "- id: "+tok+"\n")) {
+				score, matched = max(score, 10.0), append(matched, tok)
+			} else if slices.Contains(memIDs, tok) || findRecallOffset(low, tok, true) >= 0 {
+				score, matched = max(score, 8.5), append(matched, tok)
+			}
+		}
+	}
+	return score, matched
+}
+
+func findRecallOffset(lower, term string, exact bool) int {
+	if !exact && (len(term) == 0 || len(term) > 3 || strings.IndexFunc(term, func(r rune) bool { return (r < 'a' || r > 'z') && (r < '0' || r > '9') }) >= 0) {
+		return strings.Index(lower, term)
+	}
+	isW := func(b byte) bool { return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || (exact && b == '_') }
+	for off, idx := 0, 0; off < len(lower); off += idx + 1 {
+		if idx = strings.Index(lower[off:], term); idx < 0 {
+			return -1
+		}
+		if pos, end := off+idx, off+idx+len(term); (pos == 0 || !isW(lower[pos-1])) && (end == len(lower) || !isW(lower[end])) {
+			return pos
+		}
+	}
+	return -1
+}
+
+func extractRecallWindow(body string, terms []string, limit int) string {
+	if limit <= 8 || len(body) <= limit {
+		return truncateBytes(body, limit)
+	}
+	low, pos := strings.ToLower(body), -1
+	for i := 0; i < len(terms) && pos < 0; i++ {
+		pos = findRecallOffset(low, terms[i], false)
+		for r, j := []rune(terms[i]), 0; pos < 0 && len(r) >= 4 && j+1 < len(r); j += 2 {
+			if p := string(r[j : j+2]); !isRecallStopWord(p) {
+				pos = strings.Index(low, p)
+			}
+		}
+	}
+	if pos < 0 || pos >= len(body) || pos < limit-200 {
+		return truncateBytes(body, limit)
+	}
+	start := max(0, min(pos-(limit-8)/3, len(body)-(limit-8)))
+	for start < pos && !utf8.RuneStart(body[start]) {
+		start++
+	}
+	if nl := strings.IndexByte(body[start:min(pos, start+120)], '\n'); start > 0 && nl >= 0 {
+		start += nl + 1
+	}
+	out := truncateBytes(body[start:], limit-8)
+	if start > 0 {
+		out = "…\n" + out
+	}
+	if len(body)-start > limit-8 {
+		out += "\n…"
+	}
+	return out
+}

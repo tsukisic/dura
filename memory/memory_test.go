@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -555,4 +556,57 @@ func TestMemoryAccessUsesTheRunningSocket(t *testing.T) {
 		t.Fatalf("offline fallback: %+v %v", offline, err)
 	}
 	offline.close()
+}
+
+func TestRecallV2AnchorsFiltersAndWindowing(t *testing.T) {
+	engine, _, memRoot := testEngine(t)
+	engine.now = func() time.Time { return mustTime(t, "2026-12-10T09:00:00Z") }
+	added, err := engine.AddMemory(t.Context(), MemoryAddInput{Text: "alpha_anchor 原始结论", Scope: "global", Origin: "codex", Session: "sess-daily-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rel, content := range map[string]string{
+		"core/topics/net.md":                "---\nslug: net\ntitle: \"网络\"\nupdated_at: \"2026-12-08T00:00:00Z\"\n---\n\n" + strings.Repeat("无关背景填充内容。\n", 260) + "尾部关键命中：tail_needle_kv 调优。\n",
+		"summaries/2026-12-05-codex-old.md": "---\nsession_id: sess-old-42\nagent: codex\ntopic: \"旧排障\"\nupdated_at: \"2026-12-05T10:00:00Z\"\nmemory_ids: " + added.ID + "\n---\n\n仅含 capgate 关键词。\n",
+		"summaries/2026-12-12-dura-new.md":  "---\nsession_id: sess-new-99\nagent: dura\ntopic: \"新排障\"\nupdated_at: \"2026-12-12T10:00:00Z\"\n---\n\n同时含 capgate 与 pgpool 调优。\n",
+	} {
+		p := filepath.Join(memRoot, rel)
+		_ = os.MkdirAll(filepath.Dir(p), 0o700)
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		in      MemoryRecallInput
+		wantN   int
+		wantTop string
+	}{
+		{MemoryRecallInput{Query: added.ID}, 2, added.Path},
+		{MemoryRecallInput{Query: "session_id:sess-old-42"}, 1, "summaries/2026-12-05-codex-old.md"},
+		{MemoryRecallInput{Query: "sess-daily-1"}, 1, added.Path},
+		{MemoryRecallInput{Query: "capgate", Layer: "summaries", After: "2026-12-10", Before: "2026-12-15", Agent: "dura"}, 1, "summaries/2026-12-12-dura-new.md"},
+		{MemoryRecallInput{Query: "capgate pgpool"}, 1, "summaries/2026-12-12-dura-new.md"},
+		{MemoryRecallInput{Query: "capgate missingtoken"}, 2, ""},
+		{MemoryRecallInput{Query: "今天天气怎么样"}, 0, ""},
+		{MemoryRecallInput{Query: "what is the capital of france"}, 0, ""},
+	} {
+		if res, err := engine.Recall(t.Context(), tc.in); err != nil || len(res.Hits) != tc.wantN || (tc.wantTop != "" && res.Hits[0].ReadKey != tc.wantTop) {
+			t.Fatalf("recall %+v => %+v err=%v", tc.in, res.Hits, err)
+		}
+	}
+	if _, err := engine.Recall(t.Context(), MemoryRecallInput{Query: "capgate", Layer: "bogus"}); err == nil {
+		t.Fatal("expected invalid layer error")
+	}
+	var jevHit string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ State map[string]string }
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		jevHit = req.State["hit_0"]
+		_, _ = w.Write([]byte(`{"model":"jev-test","answers":{"hit_0":{"type":"noul","noul":0.95}}}`))
+	}))
+	defer srv.Close()
+	engine.JevEndpoint = srv.URL
+	if res, err := engine.Recall(t.Context(), MemoryRecallInput{Query: "tail_needle_kv", UseJev: true}); err != nil || len(res.Hits) != 1 || !strings.Contains(res.Hits[0].Content, "tail_needle_kv") || !strings.Contains(jevHit, "tail_needle_kv") {
+		t.Fatalf("tail window/jev: %+v jev=%q err=%v", res, jevHit, err)
+	}
 }

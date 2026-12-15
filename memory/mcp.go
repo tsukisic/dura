@@ -64,7 +64,11 @@ func memoryTools() []mcpTool {
 		"files":{"type":"array","items":{"type":"string"},"description":"可选，当前涉及的文件路径"},
 		"scope":{"type":"string","description":"可选，显式 scope（用于加权优先）"},
 		"cwd":{"type":"string","description":"当前工作目录"},
-		"limit":{"type":"integer","description":"最多返回条数，默认 5"}
+		"limit":{"type":"integer","description":"最多返回条数，默认 5"},
+		"layer":{"type":"string","enum":["topics","summaries","daily"],"description":"可选，限定检索层：topics、summaries 或 daily"},
+		"after":{"type":"string","description":"可选，起始日期或时间（YYYY-MM-DD 或 RFC3339）"},
+		"before":{"type":"string","description":"可选，截止日期或时间（YYYY-MM-DD 或 RFC3339）"},
+		"agent":{"type":"string","description":"可选，按来源 agent/origin 过滤"}
 	},
 	"oneOf":[{"required":["query"]},{"required":["target"]}]
 }`)},

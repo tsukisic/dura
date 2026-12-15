@@ -128,6 +128,10 @@ func runMemoryCommand(ctx context.Context, args []string, stdout, stderr io.Writ
 			flags.IntVar(&in.Limit, "limit", memoryRecallDefaultLimit, "最多返回条数")
 			flags.BoolVar(&in.UseJev, "jev", false, "用 Jev 精判候选")
 			flags.IntVar(&in.JevTimeoutMs, "jev-timeout-ms", memoryRecallDefaultJevMS, "Jev 超时毫秒，超时自动降级")
+			flags.StringVar(&in.Layer, "layer", "", "限定检索层：topics、summaries 或 daily")
+			flags.StringVar(&in.After, "after", "", "起始日期或时间（YYYY-MM-DD 或 RFC3339）")
+			flags.StringVar(&in.Before, "before", "", "截止日期或时间（YYYY-MM-DD 或 RFC3339）")
+			flags.StringVar(&in.Agent, "agent", "", "按来源 agent/origin 过滤")
 			var files string
 			flags.StringVar(&files, "files", "", "相关文件，逗号分隔")
 			if err := parseFlags(flags, rest); err != nil {
