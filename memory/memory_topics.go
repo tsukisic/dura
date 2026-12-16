@@ -29,8 +29,8 @@ const (
 
 // MemoryTopicCard is one coarse-grained, cross-session domain/project card
 // stored under core/topics/<slug>.md. Unlike per-cwd project heads, topic cards
-// group knowledge by semantic thread (e.g. capgate, dura, job-dsa,
-// research-triaxis) and declare which scopes and sibling topics they pair with
+// group knowledge by semantic thread (e.g. capgate, dura, lab-sim,
+// infra-ops) and declare which scopes and sibling topics they pair with
 // so SessionStart only loads what is relevant to the current workspace.
 type MemoryTopicCard struct {
 	Slug           string   `json:"slug"`

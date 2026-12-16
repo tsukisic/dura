@@ -39,7 +39,7 @@ func newFakeSession(id, cwd string) *fakeSession {
 	return &fakeSession{
 		id:        id,
 		cwd:       cwd,
-		model:     "magpie/group/ds-flash",
+		model:     "gateway/chat-fast",
 		thinking:  "default",
 		mode:      "host",
 		subs:      make(map[int]func(agent.Event)),
@@ -79,16 +79,16 @@ func (s *fakeSession) Snapshot() acp.SessionSnapshot {
 		Models: &acp.SessionModelState{
 			CurrentModelID: s.model,
 			AvailableModels: []acp.ModelInfo{
-				{ModelID: "magpie/group/ds-flash", Name: "ds-flash"},
-				{ModelID: "magpie/codex/gpt-6.2-sol", Name: "gpt-6.2-sol"},
+				{ModelID: "gateway/chat-fast", Name: "chat-fast"},
+				{ModelID: "gateway/chat-pro", Name: "chat-pro"},
 			},
 		},
 		ConfigOptions: []acp.SessionConfigOption{
 			{
 				ID: "model", Name: "Model", Category: "model", Type: "select", CurrentValue: s.model,
 				Options: []acp.SessionConfigSelectOption{
-					{Value: "magpie/group/ds-flash", Name: "ds-flash"},
-					{Value: "magpie/codex/gpt-6.2-sol", Name: "gpt-6.2-sol"},
+					{Value: "gateway/chat-fast", Name: "chat-fast"},
+					{Value: "gateway/chat-pro", Name: "chat-pro"},
 				},
 			},
 			{

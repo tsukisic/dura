@@ -155,6 +155,11 @@ func (s *Server) CallClient(ctx context.Context, method string, params any) (jso
 		return resp.Result, nil
 	case <-ctx.Done():
 		dropWaiter()
+		select {
+		case <-s.serveDone:
+			return nil, io.EOF
+		default:
+		}
 		// Best effort: tell the client to stop working on the abandoned request.
 		_ = s.transport.SendNotification("$/cancel_request", map[string]any{"requestId": id})
 		return nil, ctx.Err()

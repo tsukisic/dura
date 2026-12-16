@@ -150,7 +150,7 @@ func TestEndpointCatalogFiltersNonChatModels(t *testing.T) {
 			{"id":"chat-responses","kind":"chat","native_endpoints":["/v1/responses"]},
 			{"id":"chat-completions","kind":"CHAT","native_endpoints":["/v1/chat/completions"]},
 			{"id":"legacy-openai"},
-			{"id":"magpie-group","reasoning_levels":["low","high"]},
+			{"id":"router-group","reasoning_levels":["low","high"]},
 			{"id":"text-embedding-3","kind":"embedding","native_endpoints":["/v1/embeddings"]},
 			{"id":"bge-rerank","kind":"rerank","native_endpoints":["/v1/rerank"]},
 			{"id":"image-gen","kind":"image"},
@@ -181,7 +181,7 @@ func TestEndpointCatalogFiltersNonChatModels(t *testing.T) {
 		"capgate/chat-completions",
 		"capgate/chat-responses",
 		"capgate/legacy-openai",
-		"capgate/magpie-group",
+		"capgate/router-group",
 	}
 	if got := modelSelectors(reg.Available()); !slices.Equal(got, want) {
 		t.Fatalf("Available() = %q, want %q", got, want)

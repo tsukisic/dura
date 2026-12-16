@@ -247,7 +247,7 @@ func TestACPBidirectionalRequestsInterleave(t *testing.T) {
 
 	// A client request sent while the agent request is still unanswered must be
 	// served on the same connection.
-	h.send(map[string]any{"jsonrpc": "2.0", "id": 3, "method": "session/set_model", "params": map[string]any{"sessionId": sessionID, "modelId": "magpie/codex/gpt-6.2-sol"}})
+	h.send(map[string]any{"jsonrpc": "2.0", "id": 3, "method": "session/set_model", "params": map[string]any{"sessionId": sessionID, "modelId": "gateway/chat-pro"}})
 	modelResp, _ := h.readUntilResponse(3)
 	if modelResp["error"] != nil {
 		t.Fatalf("interleaved set_model failed: %v", modelResp["error"])
