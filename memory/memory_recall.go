@@ -34,7 +34,7 @@ type MemoryContextResult struct {
 }
 
 // ContextInput configures facet A lookup. Hook SessionStart passes SessionID,
-// and DeferAmbiguousTopics so multi-topic directories (e.g. obsidian_lib)
+// and DeferAmbiguousTopics so multi-topic directories (e.g. a shared notes vault)
 // or global workspaces wait for first-turn Jev routing instead of dumping
 // unrelated cards at session start.
 type ContextInput struct {

@@ -22,9 +22,11 @@ concurrency:
 jobs:
   scope:
     name: scope
-    runs-on: [self-hosted, linux, x64, gcp]
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      run_check: ${{ steps.detect.outputs.run_check }}
+      run_vuln: ${{ steps.detect.outputs.run_vuln }}
       macos_seatbelt: ${{ steps.detect.outputs.macos_seatbelt }}
     steps:
       - uses: actions/checkout@v4
@@ -42,8 +44,12 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            echo "workflow_dispatch: macos_seatbelt=$FORCE_MACOS"
-            echo "macos_seatbelt=$FORCE_MACOS" >> "$GITHUB_OUTPUT"
+            echo "workflow_dispatch: run_check=true run_vuln=true macos_seatbelt=$FORCE_MACOS"
+            {
+              echo "run_check=true"
+              echo "run_vuln=true"
+              echo "macos_seatbelt=$FORCE_MACOS"
+            } >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -60,34 +66,76 @@ jobs:
           if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ] \
             || ! git rev-parse --verify "${BASE}^{commit}" >/dev/null 2>&1 \
             || ! git rev-parse --verify "${HEAD}^{commit}" >/dev/null 2>&1; then
-            echo "Base/head unavailable; conservatively enabling macos_seatbelt."
-            echo "macos_seatbelt=true" >> "$GITHUB_OUTPUT"
+            echo "Base/head unavailable; conservatively enabling all checks."
+            {
+              echo "run_check=true"
+              echo "run_vuln=true"
+              echo "macos_seatbelt=true"
+            } >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
           CHANGED_FILES=$(git diff --name-only "$RANGE")
           printf 'Changed files:\n%s\n' "$CHANGED_FILES"
-          if grep -qE '^(codingtools/|go\.mod$|go\.sum$|mise\.toml$)' <<<"$CHANGED_FILES"; then
-            echo "macos_seatbelt=true"
-            echo "macos_seatbelt=true" >> "$GITHUB_OUTPUT"
+
+          if [ "$EVENT_NAME" = "push" ]; then
+            RUN_CHECK=true
+            RUN_VULN=true
+          elif [ -z "$CHANGED_FILES" ]; then
+            RUN_CHECK=true
+            RUN_VULN=false
           else
-            echo "macos_seatbelt=false"
-            echo "macos_seatbelt=false" >> "$GITHUB_OUTPUT"
+            if grep -qvE '^(README\.md|LICENSE|docs/.*|.*\.md)$' <<<"$CHANGED_FILES"; then
+              RUN_CHECK=true
+            else
+              RUN_CHECK=false
+            fi
+            if grep -qE '^(go\.mod$|go\.sum$|mise\.toml$|\.github/workflows/)' <<<"$CHANGED_FILES"; then
+              RUN_VULN=true
+            else
+              RUN_VULN=false
+            fi
           fi
+
+          if grep -qE '^(codingtools/|go\.mod$|go\.sum$|mise\.toml$)' <<<"$CHANGED_FILES"; then
+            MACOS_SEATBELT=true
+          else
+            MACOS_SEATBELT=false
+          fi
+
+          echo "run_check=$RUN_CHECK run_vuln=$RUN_VULN macos_seatbelt=$MACOS_SEATBELT"
+          {
+            echo "run_check=$RUN_CHECK"
+            echo "run_vuln=$RUN_VULN"
+            echo "macos_seatbelt=$MACOS_SEATBELT"
+          } >> "$GITHUB_OUTPUT"
 
   check:
     name: check:full
     needs: scope
-    runs-on: [self-hosted, linux, x64, gcp]
+    if: needs.scope.outputs.run_check == 'true'
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
       GOFLAGS: -mod=readonly
     steps:
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@v2.4.0
+      - uses: actions/cache@v4
         with:
-          cache: false
-      - run: mise run check:full
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+            ~/.cache/golangci-lint
+          key: dura-go-${{ runner.os }}-${{ hashFiles('go.sum', '.golangci.yml') }}
+          restore-keys: |
+            dura-go-${{ runner.os }}-
+      - name: Run full checks (main push or dependency change)
+        if: needs.scope.outputs.run_vuln == 'true'
+        run: mise run check:full
+      - name: Run PR checks (skip redundant mod/vuln scan)
+        if: needs.scope.outputs.run_vuln != 'true'
+        run: mise run check:pr
 
   macos-seatbelt:
     name: macos-seatbelt

@@ -81,7 +81,7 @@ func TestSectionDocRoundTripAndFenceAwareness(t *testing.T) {
 		"",
 		"## User Profile",
 		"",
-		"- akane",
+		"- dev-user",
 		"",
 		"## User Preferences",
 		"",
@@ -390,7 +390,7 @@ func TestStage2SnapshotDetectsConcurrentSummaryAndNewTopicCard(t *testing.T) {
 		if err := os.MkdirAll(filepath.Dir(summaryPath), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		baseSummary := "# Memory Summary\n\n## User Profile\n- akane\n\n## User Preferences\n- ok\n\n## General Tips\n- ok\n\n## Topic Map\n- **gopi**（Dura）：现状 [topics/gopi.md]\n"
+		baseSummary := "# Memory Summary\n\n## User Profile\n- dev-user\n\n## User Preferences\n- ok\n\n## General Tips\n- ok\n\n## Topic Map\n- **gopi**（Dura）：现状 [topics/gopi.md]\n"
 		if err := os.WriteFile(summaryPath, []byte(baseSummary), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -459,7 +459,7 @@ func TestStage2UpdateSummaryFalseStillSyncsTopicMapAndClearsLastArchived(t *test
 	if err := os.MkdirAll(filepath.Dir(summaryPath), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	baseSummary := "# Memory Summary\n\n## User Profile\n- akane\n\n## User Preferences\n- 简洁\n\n## General Tips\n- 稳健\n\n## Topic Map\n- **only-card**（唯一旧卡）：停滞 [topics/only-card.md]\n"
+	baseSummary := "# Memory Summary\n\n## User Profile\n- dev-user\n\n## User Preferences\n- 简洁\n\n## General Tips\n- 稳健\n\n## Topic Map\n- **only-card**（唯一旧卡）：停滞 [topics/only-card.md]\n"
 	if err := os.WriteFile(summaryPath, []byte(baseSummary), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -515,7 +515,7 @@ func TestStage2ParallelCompileZeroPublishOnPartialFailure(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(summaryPath), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	baseSummary := "# Memory Summary\n\n## User Profile\n- akane\n\n## User Preferences\n- 简洁\n\n## General Tips\n- 稳健\n\n## Topic Map\n- **card-a**（A）：旧A [topics/card-a.md]\n- **card-b**（B）：旧B [topics/card-b.md]\n- **card-c**（C）：旧C [topics/card-c.md]\n"
+	baseSummary := "# Memory Summary\n\n## User Profile\n- dev-user\n\n## User Preferences\n- 简洁\n\n## General Tips\n- 稳健\n\n## Topic Map\n- **card-a**（A）：旧A [topics/card-a.md]\n- **card-b**（B）：旧B [topics/card-b.md]\n- **card-c**（C）：旧C [topics/card-c.md]\n"
 	if err := os.WriteFile(summaryPath, []byte(baseSummary), 0o600); err != nil {
 		t.Fatal(err)
 	}

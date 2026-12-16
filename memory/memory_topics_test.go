@@ -18,16 +18,16 @@ import (
 func TestStage2ThinCoreTopicCardsAndSelectiveWorkspaceLoading(t *testing.T) {
 	engine, store, memRoot := sessionEngine(t)
 
-	// Seed two Stage 1 summaries from distinct domains (gopi + triaxis).
+	// Seed two Stage 1 summaries from distinct domains (dura + lab-sim).
 	if err := os.MkdirAll(filepath.Join(memRoot, memorySummariesDir), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	sumGopi := "---\nsession_id: s-gopi\nagent: antigravity\ndomain: project\nscope: project:github.com/tsukisic/dura\ntopic: gopi 架构定位\nupdated_at: \"2026-11-28T10:00:00Z\"\n---\n\n# gopi 架构定位\n\ngopi 坚持单机瘦 Harness，文件写走 file-journal。\n"
-	sumSTL := "---\nsession_id: s-stl\nagent: antigravity\ndomain: project\nscope: project:dir:/home/yangxi/workspace_research/stl\ntopic: TriAxis SEVIR 消融\nupdated_at: \"2026-11-28T10:05:00Z\"\n---\n\n# TriAxis SEVIR 消融\n\n推进三条机制消融与 MeteoNet SE 泛化。\n"
+	sumGopi := "---\nsession_id: s-gopi\nagent: antigravity\ndomain: project\nscope: project:github.com/tsukisic/dura\ntopic: dura 架构定位\nupdated_at: \"2026-11-28T10:00:00Z\"\n---\n\n# dura 架构定位\n\ndura 坚持单机瘦 Runtime，文件写走 file-journal。\n"
+	sumSTL := "---\nsession_id: s-sim\nagent: antigravity\ndomain: project\nscope: project:dir:/workspace/lab-sim\ntopic: LabSim 网格消融\nupdated_at: \"2026-11-28T10:05:00Z\"\n---\n\n# LabSim 网格消融\n\n推进三条网格消融与跨域泛化基准。\n"
 	if err := os.WriteFile(filepath.Join(memRoot, memorySummariesDir, "2026-11-28-antigravity-sgopi-gopi.md"), []byte(sumGopi), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(memRoot, memorySummariesDir, "2026-11-28-antigravity-sstl-triaxis.md"), []byte(sumSTL), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(memRoot, memorySummariesDir, "2026-11-28-antigravity-ssim-labsim.md"), []byte(sumSTL), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -66,12 +66,12 @@ func TestStage2ThinCoreTopicCardsAndSelectiveWorkspaceLoading(t *testing.T) {
       "notes": "记录单机瘦 Harness 定位"
     },
     {
-      "slug": "research-triaxis",
-      "title": "TriAxis 气象外推科研",
-      "scopes": ["workspace_research/stl"],
+      "slug": "lab-sim",
+      "title": "LabSim 网格仿真实验",
+      "scopes": ["workspace/lab-sim"],
       "related": [],
-      "source_files": ["summaries/2026-11-28-antigravity-sstl-triaxis.md"],
-      "notes": "记录消融与 MeteoNet"
+      "source_files": ["summaries/2026-11-28-antigravity-ssim-labsim.md"],
+      "notes": "记录消融与跨域泛化"
     }
   ]
 }`
@@ -82,22 +82,22 @@ func TestStage2ThinCoreTopicCardsAndSelectiveWorkspaceLoading(t *testing.T) {
 		case strings.Contains(sys, "Stage 2B") && strings.Contains(user, "主题 slug：gopi"):
 			topicCalls.Add(1)
 			writeBoardToolCallsSSE(w,
-				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "定位", "body": "- 定位单机 durable agent harness，文件写走 file-journal 原子回滚。\n- 指针：summaries/2026-11-28-antigravity-sgopi-gopi.md"}},
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "定位", "body": "- 定位单机 durable agent runtime，文件写走 file-journal 原子回滚。\n- 指针：summaries/2026-11-28-antigravity-sgopi-gopi.md"}},
 				testToolCallSpec{Name: "finish"},
 			)
-		case strings.Contains(sys, "Stage 2B") && strings.Contains(user, "主题 slug：research-triaxis"):
+		case strings.Contains(sys, "Stage 2B") && strings.Contains(user, "主题 slug：lab-sim"):
 			topicCalls.Add(1)
 			writeBoardToolCallsSSE(w,
-				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "主线", "body": "- SEVIR 雷达外推三条机制消融 + MeteoNet SE 泛化。\n- 指针：summaries/2026-11-28-antigravity-sstl-triaxis.md"}},
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "主线", "body": "- GridBench 三条网格消融 + CrossGrid 泛化。\n- 指针：summaries/2026-11-28-antigravity-ssim-labsim.md"}},
 				testToolCallSpec{Name: "finish"},
 			)
 		case strings.Contains(sys, "Stage 2C"):
 			summaryCalls.Add(1)
 			writeBoardToolCallsSSE(w,
-				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Profile", "body": "- akane，28 届求职者。"}},
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Profile", "body": "- dev-user，系统与后端开发者。"}},
 				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Preferences", "body": "- 要求一手证据。"}},
 				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "General Tips", "body": "- 排查问题先看真实运行二进制。"}},
-				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "Topic Map", "body": "- **gateway**（Gateway AI 网关）：v1.3.0 冻结 [topics/gateway.md]\n- **gopi**（gopi 执行引擎）：单机瘦 Harness [topics/gopi.md]\n- **research-triaxis**（TriAxis 科研）：SEVIR 消融推进中 [topics/research-triaxis.md]"}},
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "Topic Map", "body": "- **gateway**（Gateway AI 网关）：v1.3.0 冻结 [topics/gateway.md]\n- **gopi**（dura 执行引擎）：单机瘦 Runtime [topics/gopi.md]\n- **lab-sim**（LabSim 仿真）：GridBench 消融推进中 [topics/lab-sim.md]"}},
 				testToolCallSpec{Name: "finish"},
 			)
 		default:
@@ -140,21 +140,21 @@ func TestStage2ThinCoreTopicCardsAndSelectiveWorkspaceLoading(t *testing.T) {
 	if !strings.Contains(gopiRendered, "file-journal") || !strings.Contains(gopiRendered, "首段输出前才换上游") {
 		t.Fatalf("gopi rendered missing primary/related topic:\n%s", gopiRendered)
 	}
-	if strings.Contains(gopiRendered, "SEVIR 雷达外推三条机制消融") {
-		t.Fatalf("gopi rendered leaked research-triaxis body:\n%s", gopiRendered)
+	if strings.Contains(gopiRendered, "GridBench 三条网格消融") {
+		t.Fatalf("gopi rendered leaked lab-sim body:\n%s", gopiRendered)
 	}
 
-	// 2. In STL workspace: should load ONLY research-triaxis, NEVER gateway/gopi!
-	stlCtx, err := engine.Context(t.TempDir(), "project:dir:/home/yangxi/workspace_research/stl")
+	// 2. In lab-sim workspace: should load ONLY lab-sim, NEVER gateway/gopi!
+	stlCtx, err := engine.Context(t.TempDir(), "project:dir:/workspace/lab-sim")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(stlCtx.Topics) != 1 || stlCtx.Topics[0].Slug != "research-triaxis" {
-		t.Fatalf("stl selective loading wrong: %+v", stlCtx.Topics)
+	if len(stlCtx.Topics) != 1 || stlCtx.Topics[0].Slug != "lab-sim" {
+		t.Fatalf("lab-sim selective loading wrong: %+v", stlCtx.Topics)
 	}
 	stlRendered := hookSessionContext(stlCtx)
-	if !strings.Contains(stlRendered, "SEVIR 雷达外推三条机制消融") || strings.Contains(stlRendered, "file-journal") {
-		t.Fatalf("stl rendered isolation failed:\n%s", stlRendered)
+	if !strings.Contains(stlRendered, "GridBench 三条网格消融") || strings.Contains(stlRendered, "file-journal") {
+		t.Fatalf("lab-sim rendered isolation failed:\n%s", stlRendered)
 	}
 
 	// 3. In global workspace: no arbitrary project card expanded, thin core Topic Map stays intact.
@@ -168,12 +168,12 @@ func TestStage2ThinCoreTopicCardsAndSelectiveWorkspaceLoading(t *testing.T) {
 
 	// 4. Whitelisted Read() opens both "topics" index and "topics/<slug>.md", and rejects traversal.
 	idxRead, err := engine.Read("topics")
-	if err != nil || !strings.Contains(idxRead.Content, "topics/research-triaxis.md") {
+	if err != nil || !strings.Contains(idxRead.Content, "topics/lab-sim.md") {
 		t.Fatalf("Read(topics) failed: %+v err=%v", idxRead, err)
 	}
-	cardRead, err := engine.Read("topics/research-triaxis.md")
-	if err != nil || !strings.Contains(cardRead.Content, "MeteoNet SE") {
-		t.Fatalf("Read(topics/research-triaxis.md) failed: %+v err=%v", cardRead, err)
+	cardRead, err := engine.Read("topics/lab-sim.md")
+	if err != nil || !strings.Contains(cardRead.Content, "CrossGrid") {
+		t.Fatalf("Read(topics/lab-sim.md) failed: %+v err=%v", cardRead, err)
 	}
 	if _, err := engine.Read("topics/../profile.md"); err == nil {
 		t.Fatal("expected traversal rejection for topics/../profile.md")
@@ -182,9 +182,9 @@ func TestStage2ThinCoreTopicCardsAndSelectiveWorkspaceLoading(t *testing.T) {
 	// 5. Cross-domain Recall finds topic cards from another workspace.
 	rec, err := engine.Recall(context.Background(), MemoryRecallInput{
 		Cwd:   t.TempDir(),
-		Query: "MeteoNet SE",
+		Query: "CrossGrid",
 	})
-	if err != nil || !slices.ContainsFunc(rec.Hits, func(hit MemoryHit) bool { return hit.ReadKey == "topics/research-triaxis.md" }) {
+	if err != nil || !slices.ContainsFunc(rec.Hits, func(hit MemoryHit) bool { return hit.ReadKey == "topics/lab-sim.md" }) {
 		t.Fatalf("cross-domain recall missed topic card: %+v err=%v", rec, err)
 	}
 
@@ -260,32 +260,32 @@ func TestStage2NeverSilentlyTruncatesOverHardBudget(t *testing.T) {
 func TestStage1MisplacedCwdRoutesLessonToTopicScopeNotWrongRepo(t *testing.T) {
 	engine, store, _ := sessionEngine(t)
 	if _, err := engine.writeTopicCard(MemoryTopicCard{
-		Slug:      "job-dsa",
-		Title:     "求职与刷题",
-		Scopes:    []string{"project:github.com/tsukisic/obsidian_lib"},
+		Slug:      "algo-notes",
+		Title:     "算法与笔记",
+		Scopes:    []string{"project:github.com/example/notes-vault"},
 		UpdatedAt: "2026-11-28T09:00:00Z",
-		Body:      "# 求职与刷题\n\n- Go 刷题归档在 obsidian_lib。",
+		Body:      "# 算法与笔记\n\n- Go 算法笔记归档在 notes-vault。",
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// User chatted about Go ACM bufio inside MediaCrawler directory.
+	// User chatted about Go bufio inside an unrelated repo directory.
 	if _, err := store.db.Exec(`INSERT INTO events (id, source, kind, scope, cwd, session_id, ts, body, created_at)
-		VALUES ('ev_wrong_cwd', 'session:antigravity', 'session_trace', 'project:github.com/NanmiCoder/MediaCrawler',
-		'/Users/akane/toolrepos/MediaCrawler', 'sess-dsa-wrong-cwd', '2026-11-28T11:00:00Z',
-		'在 MediaCrawler 目录下顺手问了 Go ACM 输入输出模板，决定用 bufio.NewReader + Fscan', '2026-11-28T11:00:00Z')`); err != nil {
+		VALUES ('ev_wrong_cwd', 'session:antigravity', 'session_trace', 'project:github.com/example/doc-indexer',
+		'/home/dev/tools/doc-indexer', 'sess-dsa-wrong-cwd', '2026-11-28T11:00:00Z',
+		'在 doc-indexer 目录下顺手问了 Go 竞赛输入输出模板，决定用 bufio.NewReader + Fscan', '2026-11-28T11:00:00Z')`); err != nil {
 		t.Fatal(err)
 	}
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		reply := `{
   "skip": false,
-  "topic": "Go ACM 输入输出模板",
-  "topic_slug": "job-dsa",
+  "topic": "Go 输入输出模板",
+  "topic_slug": "algo-notes",
   "belongs_to_cwd": false,
   "domain": "learning",
-  "summary": "Go ACM 刷题统一使用 bufio.NewReader + Fscan。",
-  "reusable_knowledge": ["Go ACM 避免裸用 fmt.Scan"],
-  "failures_and_lessons": [{"title": "Go 裸用 fmt.Scan 导致 TLE", "symptom": "fmt.Scan ACM 超时", "lesson": "使用 bufio.NewReader + Fscan"}],
+  "summary": "Go 批量读取统一使用 bufio.NewReader + Fscan。",
+  "reusable_knowledge": ["Go 批量输入避免裸用 fmt.Scan"],
+  "failures_and_lessons": [{"title": "Go 裸用 fmt.Scan 导致超时", "symptom": "fmt.Scan 批量读入超时", "lesson": "使用 bufio.NewReader + Fscan"}],
   "user_signals": []
 }`
 		w.Header().Set("Content-Type", "application/json")
@@ -301,7 +301,7 @@ func TestStage1MisplacedCwdRoutesLessonToTopicScopeNotWrongRepo(t *testing.T) {
 		t.Fatalf("stage1 run failed: files=%v err=%v", files, err)
 	}
 	doc, err := engine.Read(files[0])
-	if err != nil || !strings.Contains(doc.Content, "scope: project:github.com/tsukisic/obsidian_lib") {
+	if err != nil || !strings.Contains(doc.Content, "scope: project:github.com/example/notes-vault") {
 		t.Fatalf("misplaced-cwd lesson scope: %+v err=%v", doc, err)
 	}
 }
@@ -323,8 +323,8 @@ func TestHookSessionContextAdmitsWholeBlocksWithoutMidCardTruncation(t *testing.
 	}
 	res := MemoryContextResult{
 		Scope:         "project:github.com/tsukisic/dura",
-		Cwd:           "/Users/akane/project/gopi",
-		MemorySummary: "# Memory Summary\n\n## User Profile\n- akane\n\n## User Preferences\n- ok\n\n## General Tips\n- ok\n\n## Topic Map\n" + strings.Repeat("- 主题条目说明。\n", 260),
+		Cwd:           "/home/dev/project/dura",
+		MemorySummary: "# Memory Summary\n\n## User Profile\n- dev-user\n\n## User Preferences\n- ok\n\n## General Tips\n- ok\n\n## Topic Map\n" + strings.Repeat("- 主题条目说明。\n", 260),
 		Topics:        []MemoryTopicCard{bigCardA, bigCardB},
 	}
 	out := hookSessionContext(res)
@@ -471,18 +471,18 @@ func TestBrokenJSONIsRejectedInStage1AndStage2(t *testing.T) {
 func TestSelectContextTopicsRespectsDeclaredRelatedPriorityAndReadFragments(t *testing.T) {
 	engine, _, memRoot := sessionEngine(t)
 	cards := []MemoryTopicCard{
-		{Slug: "job-dsa", Title: "求职与刷题", Scopes: []string{"project:github.com/tsukisic/obsidian_lib"}, Related: []string{"gateway", "gopi", "control"}, UpdatedAt: "2026-11-28T10:00:00Z", Body: "# job-dsa"},
-		{Slug: "life-writing", Title: "诗歌", Scopes: []string{"project:github.com/tsukisic/obsidian_lib"}, Related: nil, UpdatedAt: "2026-11-28T10:00:00Z", Body: "# life"},
+		{Slug: "algo-notes", Title: "算法与笔记", Scopes: []string{"project:github.com/example/notes-vault"}, Related: []string{"gateway", "gopi", "control"}, UpdatedAt: "2026-11-28T10:00:00Z", Body: "# algo-notes"},
+		{Slug: "design-docs", Title: "设计文档", Scopes: []string{"project:github.com/example/notes-vault"}, Related: nil, UpdatedAt: "2026-11-28T10:00:00Z", Body: "# design-docs"},
 		{Slug: "control", Title: "Control", Scopes: []string{"project:github.com/tsukisic/control"}, UpdatedAt: "2026-11-28T10:00:00Z", Body: "# control"},
 		{Slug: "gateway", Title: "Gateway", Scopes: []string{"project:github.com/tsukisic/gateway"}, UpdatedAt: "2026-11-28T10:00:00Z", Body: "# gateway"},
-		{Slug: "gopi", Title: "GoPi", Scopes: []string{"project:github.com/tsukisic/dura"}, UpdatedAt: "2026-11-28T10:00:00Z", Body: "# gopi"},
+		{Slug: "gopi", Title: "Dura", Scopes: []string{"project:github.com/tsukisic/dura"}, UpdatedAt: "2026-11-28T10:00:00Z", Body: "# gopi"},
 	}
 	for _, c := range cards {
 		if _, err := engine.writeTopicCard(c); err != nil {
 			t.Fatal(err)
 		}
 	}
-	selected, err := engine.SelectContextTopics("project:github.com/tsukisic/obsidian_lib", "", 3)
+	selected, err := engine.SelectContextTopics("project:github.com/example/notes-vault", "", 3)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -512,8 +512,8 @@ func TestStage2ActivityDigestLightCouplingAndPagination(t *testing.T) {
 		// Interval summary must NOT be sent to Stage 2.
 		{Level: intervalLevel, From: base.Add(18 * time.Hour), To: base.Add(18*time.Hour + 30*time.Minute), Title: "30m 碎片", Text: "SHOULD_NOT_APPEAR_INTERVAL"},
 		// High-level period + day digests within 48h.
-		{Level: periodLevel, From: base.Add(18 * time.Hour), To: base.Add(24 * time.Hour), Title: "晚间算法与笔记", Text: "浏览器刷力扣第 98 题并手改 Obsidian 实习评估。"},
-		{Level: dayLevel, From: base, To: base.Add(24 * time.Hour), Title: "全天主线", Text: "白天复习快排与 LRU，晚间推进 Control 记忆层。"},
+		{Level: periodLevel, From: base.Add(18 * time.Hour), To: base.Add(24 * time.Hour), Title: "晚间算法与笔记", Text: "浏览器阅读图算法笔记并手改本地架构文档。"},
+		{Level: dayLevel, From: base, To: base.Add(24 * time.Hour), Title: "全天主线", Text: "白天复习快排与 LRU，晚间推进记忆层测试。"},
 	}
 
 	calls := 0
@@ -538,29 +538,29 @@ func TestStage2ActivityDigestLightCouplingAndPagination(t *testing.T) {
 		case strings.Contains(sysPrompt, "Stage 2B"):
 			stage2BPrompts = append(stage2BPrompts, userPrompt)
 			writeBoardToolCallsSSE(w,
-				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "刷题进展", "body": "- 浏览器复习力扣第 98 题 [activity]"}},
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "学习进展", "body": "- 浏览器阅读图算法笔记 [activity]"}},
 				testToolCallSpec{Name: "finish"},
 			)
 		case strings.Contains(sysPrompt, "Stage 2C"):
 			writeBoardToolCallsSSE(w,
-				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Profile", "body": "- akane"}},
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Profile", "body": "- dev-user"}},
 				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Preferences", "body": "- 简洁"}},
 				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "General Tips", "body": "- 通用原则"}},
-				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "Topic Map", "body": "- **job-dsa**（求职与刷题）：持续刷题 [topics/job-dsa.md]"}},
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "Topic Map", "body": "- **algo-notes**（算法与笔记）：持续更新 [topics/algo-notes.md]"}},
 				testToolCallSpec{Name: "finish"},
 			)
 		default:
 			stage2APrompts = append(stage2APrompts, userPrompt)
 			reply := `{
   "update_summary": true,
-  "summary_notes": "补充网页刷题主线",
+  "summary_notes": "补充网页调研主线",
   "topic_updates": [
     {
-      "slug": "job-dsa",
-      "title": "求职与刷题",
-      "scopes": ["project:github.com/tsukisic/obsidian_lib"],
+      "slug": "algo-notes",
+      "title": "算法与笔记",
+      "scopes": ["project:github.com/example/notes-vault"],
       "activity_refs": ["period:2026-11-28T18:00"],
-      "notes": "补充网页刷题进展"
+      "notes": "补充网页学习进展"
     }
   ]
 }`
@@ -581,7 +581,7 @@ func TestStage2ActivityDigestLightCouplingAndPagination(t *testing.T) {
 
 	// 2. Add one real explicit memory -> Stage 2 runs and piggybacks period/day digests.
 	if _, err := store.db.Exec(`INSERT INTO events (id, source, kind, scope, ts, body, created_at)
-		VALUES ('m_act_trigger', 'cli', 'decision', 'project:github.com/tsukisic/obsidian_lib', '2026-11-28T23:50:00Z', '刷题按验证式学习：先给候选思路再看最优解。', '2026-11-28T23:50:00Z')`); err != nil {
+		VALUES ('m_act_trigger', 'cli', 'decision', 'project:github.com/example/notes-vault', '2026-11-28T23:50:00Z', '算法练习按验证式学习：先给候选思路再看最优解。', '2026-11-28T23:50:00Z')`); err != nil {
 		t.Fatal(err)
 	}
 	updated, topics, _, err := engine.runStage2MemorySummaryPass(context.Background(), client, now, false, nil)
@@ -592,7 +592,7 @@ func TestStage2ActivityDigestLightCouplingAndPagination(t *testing.T) {
 		!strings.Contains(stage2APrompts[0], "period:2026-11-28T18:00") || !strings.Contains(stage2APrompts[0], "day:2026-11-28") {
 		t.Fatalf("Stage 2A prompt missing period/day or leaked interval:\n%s", strings.Join(stage2APrompts, "\n---\n"))
 	}
-	if len(stage2BPrompts) != 1 || !strings.Contains(stage2BPrompts[0], "浏览器刷力扣第 98 题") {
+	if len(stage2BPrompts) != 1 || !strings.Contains(stage2BPrompts[0], "浏览器阅读图算法笔记") {
 		t.Fatalf("Stage 2B prompt missing routed activity digest:\n%s", strings.Join(stage2BPrompts, "\n---\n"))
 	}
 	wm, ok, err := loadWatermark(t.Context(), store, stage2SummaryJob, stage2ActivityKey)

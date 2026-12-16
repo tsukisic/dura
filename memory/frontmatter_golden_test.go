@@ -55,7 +55,7 @@ func TestFrontmatterGoldenTopicCardRoundTrip(t *testing.T) {
 				"topic: legacy-topic\n" +
 				"title: 旧主题\n" +
 				"scopes:\n" +
-				"  - \"project:dir:/Users/akane/work\"\n" +
+				"  - \"project:dir:/workspace/demo\"\n" +
 				"related: []\n" +
 				"updated_at: \"2026-11-30T12:00:00Z\"\n" +
 				"archived_at: \"2026-12-02T08:30:00Z\"\n" +

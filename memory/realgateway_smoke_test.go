@@ -9,7 +9,7 @@ import (
 )
 
 // TestRealGatewaySmoke is skipped unless CONTROL_SMOKE=1: it talks to the
-// local Magpie gateway, so it is not part of the offline suite.
+// local OpenAI-compatible gateway, so it is not part of the offline suite.
 func TestRealGatewaySmoke(t *testing.T) {
 	if os.Getenv("CONTROL_SMOKE") != "1" {
 		t.Skip("set CONTROL_SMOKE=1 to talk to the local gateway")
