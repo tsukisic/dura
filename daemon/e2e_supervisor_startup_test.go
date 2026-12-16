@@ -430,10 +430,12 @@ func TestE2E4bProductionEditSubprocessHelper(t *testing.T) {
 		}
 	}()
 
-	_ = s.PromptMessageWithKey(ctx, turnKey, agent.Message{
+	if err := s.PromptMessageWithKey(ctx, turnKey, agent.Message{
 		Role:    "user",
 		Content: []agent.Block{{Type: "text", Text: "update version in target.txt"}},
-	})
+	}); err != nil {
+		t.Fatalf("PromptMessageWithKey: %v", err)
+	}
 }
 
 func lastToolResultText(msgs []agent.Message) (string, bool) {
@@ -506,9 +508,20 @@ func assertKilledBySIGKILL(t *testing.T, cmd *exec.Cmd) {
 	}
 }
 
+func killAndWaitIfRunning(cmd *exec.Cmd, stderr *bytes.Buffer, t *testing.T) {
+	if cmd == nil || cmd.Process == nil || cmd.ProcessState != nil {
+		return
+	}
+	_ = cmd.Process.Signal(syscall.SIGKILL)
+	_ = cmd.Wait()
+	if stderr != nil && stderr.Len() > 0 {
+		t.Logf("subprocess stderr on cleanup:\n%s", stderr.String())
+	}
+}
+
 func startDuradSubprocess(t *testing.T, env []string) (*exec.Cmd, *bufio.Reader, *bytes.Buffer) {
 	t.Helper()
-	cmd := exec.Command(os.Args[0], "-test.run=^TestE2E4aDuradSubprocessHelper$")
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestE2E4aDuradSubprocessHelper$")
 	cmd.Env = append(os.Environ(), env...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -519,6 +532,9 @@ func startDuradSubprocess(t *testing.T, env []string) (*exec.Cmd, *bufio.Reader,
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start durad subprocess: %v", err)
 	}
+	t.Cleanup(func() {
+		killAndWaitIfRunning(cmd, &stderr, t)
+	})
 	reader := bufio.NewReader(stdout)
 	waitForLine(t, reader, e2e4aDuradReadyLine, 10*time.Second)
 	return cmd, reader, &stderr
@@ -527,7 +543,7 @@ func startDuradSubprocess(t *testing.T, env []string) (*exec.Cmd, *bufio.Reader,
 func stopGracefullyOnCleanup(t *testing.T, cmd *exec.Cmd, stderr *bytes.Buffer) {
 	t.Helper()
 	t.Cleanup(func() {
-		if cmd.Process == nil {
+		if cmd == nil || cmd.Process == nil || cmd.ProcessState != nil {
 			return
 		}
 		_ = cmd.Process.Signal(syscall.SIGTERM)
@@ -932,7 +948,7 @@ func transcriptContainsText(snap durablesession.TranscriptSnapshot, want string)
 
 func runProductionEditSIGKILLSubproc(t *testing.T, homeDir, workDir, dbPath, journalDir, turnKey string) string {
 	t.Helper()
-	cmd := exec.Command(os.Args[0], "-test.run=^TestE2E4bProductionEditSubprocessHelper$")
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestE2E4bProductionEditSubprocessHelper$")
 	cmd.Env = append(os.Environ(),
 		"DURA_E2E4B_SUBPROC=1",
 		"DURA_E2E4B_HOME="+homeDir,
@@ -950,6 +966,9 @@ func runProductionEditSIGKILLSubproc(t *testing.T, homeDir, workDir, dbPath, jou
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start edit subprocess: %v", err)
 	}
+	t.Cleanup(func() {
+		killAndWaitIfRunning(cmd, &stderr, t)
+	})
 	waitForLine(t, bufio.NewReader(stdout), e2e4BarrierReadyLine, 10*time.Second)
 	assertKilledBySIGKILL(t, cmd)
 
@@ -1205,7 +1224,11 @@ func TestE2EProductionEditFileJournalSIGKILL(t *testing.T) {
 		if err != nil {
 			t.Fatalf("durablesession.Open: %v", err)
 		}
-		_ = sess.Resume(ctx)
+		// When pre-image rollback fails, the edit tool task faults with ErrJournalFrozen
+		// and reports the faulted tool outcome back to the generation, which settles cleanly.
+		if resumeErr := sess.Resume(ctx); resumeErr != nil {
+			t.Fatalf("expected sess.Resume to settle cleanly after faulting the edit tool task, got %v", resumeErr)
+		}
 		if closeErr := sess.Close(); closeErr != nil {
 			t.Fatalf("sess.Close: %v", closeErr)
 		}
