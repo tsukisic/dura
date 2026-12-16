@@ -23,11 +23,11 @@ func TestStage2ThinCoreTopicCardsAndSelectiveWorkspaceLoading(t *testing.T) {
 		t.Fatal(err)
 	}
 	sumGopi := "---\nsession_id: s-gopi\nagent: antigravity\ndomain: project\nscope: project:github.com/tsukisic/dura\ntopic: dura 架构定位\nupdated_at: \"2026-11-28T10:00:00Z\"\n---\n\n# dura 架构定位\n\ndura 坚持单机瘦 Runtime，文件写走 file-journal。\n"
-	sumSTL := "---\nsession_id: s-sim\nagent: antigravity\ndomain: project\nscope: project:dir:/workspace/lab-sim\ntopic: LabSim 网格消融\nupdated_at: \"2026-11-28T10:05:00Z\"\n---\n\n# LabSim 网格消融\n\n推进三条网格消融与跨域泛化基准。\n"
+	sumSim := "---\nsession_id: s-sim\nagent: antigravity\ndomain: project\nscope: project:dir:/workspace/lab-sim\ntopic: LabSim 网格消融\nupdated_at: \"2026-11-28T10:05:00Z\"\n---\n\n# LabSim 网格消融\n\n推进三条网格消融与跨域泛化基准。\n"
 	if err := os.WriteFile(filepath.Join(memRoot, memorySummariesDir, "2026-11-28-antigravity-sgopi-gopi.md"), []byte(sumGopi), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(memRoot, memorySummariesDir, "2026-11-28-antigravity-ssim-labsim.md"), []byte(sumSTL), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(memRoot, memorySummariesDir, "2026-11-28-antigravity-ssim-labsim.md"), []byte(sumSim), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -127,7 +127,7 @@ func TestStage2ThinCoreTopicCardsAndSelectiveWorkspaceLoading(t *testing.T) {
 		t.Fatalf("expected ghost related stripped, got %+v", bySlug["gopi"].Related)
 	}
 
-	// 1. In gopi workspace: should load gopi (primary) + gateway (related), NEVER research-triaxis!
+	// 1. In gopi workspace: should load gopi (primary) + gateway (related), NEVER lab-sim!
 	gopiCtx, err := engine.Context(t.TempDir(), "project:github.com/tsukisic/dura")
 	if err != nil {
 		t.Fatal(err)
@@ -145,16 +145,16 @@ func TestStage2ThinCoreTopicCardsAndSelectiveWorkspaceLoading(t *testing.T) {
 	}
 
 	// 2. In lab-sim workspace: should load ONLY lab-sim, NEVER gateway/gopi!
-	stlCtx, err := engine.Context(t.TempDir(), "project:dir:/workspace/lab-sim")
+	simCtx, err := engine.Context(t.TempDir(), "project:dir:/workspace/lab-sim")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(stlCtx.Topics) != 1 || stlCtx.Topics[0].Slug != "lab-sim" {
-		t.Fatalf("lab-sim selective loading wrong: %+v", stlCtx.Topics)
+	if len(simCtx.Topics) != 1 || simCtx.Topics[0].Slug != "lab-sim" {
+		t.Fatalf("lab-sim selective loading wrong: %+v", simCtx.Topics)
 	}
-	stlRendered := hookSessionContext(stlCtx)
-	if !strings.Contains(stlRendered, "GridBench 三条网格消融") || strings.Contains(stlRendered, "file-journal") {
-		t.Fatalf("lab-sim rendered isolation failed:\n%s", stlRendered)
+	simRendered := hookSessionContext(simCtx)
+	if !strings.Contains(simRendered, "GridBench 三条网格消融") || strings.Contains(simRendered, "file-journal") {
+		t.Fatalf("lab-sim rendered isolation failed:\n%s", simRendered)
 	}
 
 	// 3. In global workspace: no arbitrary project card expanded, thin core Topic Map stays intact.

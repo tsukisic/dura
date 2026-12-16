@@ -169,18 +169,18 @@ func TestSessionScanSkipsDelegatedSubagentSessions(t *testing.T) {
 func TestSessionStartTrimsPrimaryTopicAtByteBudget(t *testing.T) {
 	summary := "# Memory Summary\n\n## User Profile\n" + strings.Repeat("这是常驻全局记忆总览文本用于测试预算边界。", 220) + "\n"
 	var cardBody strings.Builder
-	cardBody.WriteString("# TriAxis 研究主线\n\n")
+	cardBody.WriteString("# LabSim 实验主线\n\n")
 	for i := 1; i <= 5; i++ {
 		fmt.Fprintf(&cardBody, "## 章节 %d\n", i)
 		cardBody.WriteString(strings.Repeat(fmt.Sprintf("- 第 %d 节核心实验结论与方法细节，完整记录用于长期复用与跨会话回溯。\n", i), 38))
 		cardBody.WriteString("\n")
 	}
 	result := MemoryContextResult{
-		Scope:         "project:dir:/Users/example/xyt",
-		Cwd:           "/Users/example/xyt",
+		Scope:         "project:dir:/Users/example/lab-sim",
+		Cwd:           "/Users/example/lab-sim",
 		MemorySummary: summary,
 		Topics: []MemoryTopicCard{
-			{Slug: "research-triaxis", Title: "TriAxis 研究主线", ReadKey: "topics/research-triaxis.md", Relation: "primary", Body: cardBody.String()},
+			{Slug: "lab-sim", Title: "LabSim 实验主线", ReadKey: "topics/lab-sim.md", Relation: "primary", Body: cardBody.String()},
 			{Slug: "toolchain-ops", Title: "工具链", ReadKey: "topics/toolchain-ops.md", Relation: "related", Body: "# 工具链\n" + strings.Repeat("补充说明。", 500)},
 		},
 	}
@@ -190,10 +190,10 @@ func TestSessionStartTrimsPrimaryTopicAtByteBudget(t *testing.T) {
 	if len(rendered) > budget {
 		t.Fatalf("rendered bytes %d exceeded budget %d", len(rendered), budget)
 	}
-	if len(injected) != 1 || injected[0] != "research-triaxis" {
-		t.Fatalf("expected primary topic research-triaxis to be injected (trimmed), got %v", injected)
+	if len(injected) != 1 || injected[0] != "lab-sim" {
+		t.Fatalf("expected primary topic lab-sim to be injected (trimmed), got %v", injected)
 	}
-	if !strings.Contains(rendered, "## 章节 1") || !strings.Contains(rendered, `memory_recall(target="topics/research-triaxis.md")`) {
+	if !strings.Contains(rendered, "## 章节 1") || !strings.Contains(rendered, `memory_recall(target="topics/lab-sim.md")`) {
 		t.Fatalf("expected trimmed primary topic with read key, got:\n%s", rendered)
 	}
 	if !strings.Contains(rendered, "topics/toolchain-ops.md") {
