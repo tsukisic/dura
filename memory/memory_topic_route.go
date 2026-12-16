@@ -16,7 +16,7 @@ import (
 const (
 	topicRouteDefaultThreshold = 0.45
 	topicRouteDefaultTimeoutMS = 2500
-	topicRouteMaxPayloadBytes  = 90000 // safely under Magpie's 96 KB guardrail
+	topicRouteMaxPayloadBytes  = 90000 // safely under the gateway 96 KB guardrail
 	topicRoutePromptBytes      = 2000
 	topicRouteInjectBytes      = 22000
 )

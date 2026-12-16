@@ -15,15 +15,15 @@ import (
 
 // This file is Dura's whole model client: an OpenAI-compatible chat client,
 // a controlled tool loop, and the System One (Jev) decision client. Dura
-// stays a single binary with no SDK; it talks to the local Magpie gateway by
+// stays a single binary with no SDK; it talks to the local gateway by
 // default and to any other OpenAI-compatible endpoint that Preferences names.
 
 const (
 	defaultAPIBaseURL = "http://127.0.0.1:3425/v1"
 	defaultAgentModel = "group/ds-flash"
 	defaultJevModel   = "~typesafe/jev-latest"
-	// jevPath hangs off the API base: Magpie serves it beside
-	// /v1/chat/completions, so a custom base moves both.
+	// jevPath hangs off the API base alongside /v1/chat/completions, so a
+	// custom base moves both.
 	jevPath = "/systemone"
 
 	chatBodyLimit = 64 << 20
@@ -92,7 +92,7 @@ func newChatClient(baseURL, apiKey, model string) *ChatClient {
 		APIKey:     strings.TrimSpace(apiKey),
 		Model:      model,
 		MaxTokens:  2048,
-		HTTPClient: magpieClient(),
+		HTTPClient: defaultMemoryHTTPClient(),
 	}
 }
 
@@ -100,7 +100,7 @@ func (c *ChatClient) client() *http.Client {
 	if c.HTTPClient != nil {
 		return c.HTTPClient
 	}
-	return magpieClient()
+	return defaultMemoryHTTPClient()
 }
 
 func (c *ChatClient) endpoint() string {
@@ -478,7 +478,7 @@ func newJevClient(endpoint, apiKey string) *JevClient {
 	if endpoint == "" {
 		endpoint = jevEndpointOf("")
 	}
-	return &JevClient{Endpoint: endpoint, Model: defaultJevModel, APIKey: strings.TrimSpace(apiKey), HTTPClient: magpieClient()}
+	return &JevClient{Endpoint: endpoint, Model: defaultJevModel, APIKey: strings.TrimSpace(apiKey), HTTPClient: defaultMemoryHTTPClient()}
 }
 
 // JevQuestion is one thing to decide. A choice question names its options in
@@ -550,7 +550,7 @@ func (j *JevClient) Decide(ctx context.Context, state map[string]string, questio
 	}
 	client := j.HTTPClient
 	if client == nil {
-		client = magpieClient()
+		client = defaultMemoryHTTPClient()
 	}
 	resp, err := client.Do(req)
 	if err != nil {

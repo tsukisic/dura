@@ -534,7 +534,7 @@ func limitRunes(s string, n int) string {
 
 func denyRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
-func magpieClient() *http.Client {
+func defaultMemoryHTTPClient() *http.Client {
 	return &http.Client{
 		Transport:     &http.Transport{DialContext: (&net.Dialer{Timeout: 3 * time.Second}).DialContext, DisableKeepAlives: true},
 		CheckRedirect: denyRedirect,

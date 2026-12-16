@@ -20,8 +20,6 @@ import (
 
 const (
 	defaultParallelMCPURL = "https://mcp.parallel.ai/mcp"
-	defaultControlBinPath = "/Users/boobyyang/project/control/control"
-	defaultControlSrcDir  = "/Users/boobyyang/project/control"
 )
 
 // TestLiveThreeWayMCP mounts three real/local MCP transports concurrently in one Dura
@@ -240,14 +238,15 @@ func resolveControlBinary(t *testing.T) string {
 	if custom := strings.TrimSpace(os.Getenv("CONTROL_MCP_BIN")); custom != "" {
 		return custom
 	}
-	if info, err := os.Stat(defaultControlBinPath); err == nil && !info.IsDir() {
-		return defaultControlBinPath
+	srcDir := strings.TrimSpace(os.Getenv("CONTROL_MCP_SRC_DIR"))
+	if srcDir == "" {
+		t.Skip("set CONTROL_MCP_BIN or CONTROL_MCP_SRC_DIR to run local stdio MCP server leg")
 	}
 	outBin := filepath.Join(t.TempDir(), "control")
 	cmd := exec.Command("go", "build", "-o", outBin, ".")
-	cmd.Dir = defaultControlSrcDir
+	cmd.Dir = srcDir
 	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("failed to build control binary from %s: %v\n%s", defaultControlSrcDir, err, string(out))
+		t.Fatalf("failed to build control binary from %s: %v\n%s", srcDir, err, string(out))
 	}
 	return outBin
 }

@@ -71,7 +71,7 @@ func piFixture(t *testing.T, root string) string {
 	t.Helper()
 	return writeSessionFile(t, root, "pi/--repo--/2026-11-27T08-00-00-000Z_01a2aaaa-bbbb-cccc-dddd-eeeeffff0000.jsonl",
 		`{"type":"session","version":3,"id":"01a2aaaa-bbbb-cccc-dddd-eeeeffff0000","timestamp":"2026-11-27T08:00:00Z","cwd":"`+root+`/repo"}`,
-		`{"type":"model_change","id":"m1","timestamp":"2026-11-27T08:00:01Z","provider":"magpie","modelId":"group/ds-flash"}`,
+		`{"type":"model_change","id":"m1","timestamp":"2026-11-27T08:00:01Z","provider":"local-gateway","modelId":"group/ds-flash"}`,
 		`{"type":"message","id":"u1","timestamp":"2026-11-27T08:00:02Z","message":{"role":"user","content":[{"type":"text","text":"跑一下测试"}]}}`,
 		`{"type":"message","id":"a1","timestamp":"2026-11-27T08:00:03Z","message":{"role":"assistant","content":[{"type":"text","text":"我先跑测试"},{"type":"toolCall","id":"c1","name":"bash","arguments":{"command":"go test ./... /x/store.go"}}]}}`,
 		`{"type":"message","id":"t1","timestamp":"2026-11-27T08:00:04Z","message":{"role":"toolResult","toolCallId":"c1","toolName":"bash","isError":true,"content":[{"type":"text","text":"exit status 1\n--- FAIL: TestCache"}]}}`,

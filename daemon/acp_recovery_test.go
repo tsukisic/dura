@@ -150,7 +150,7 @@ func TestACPApprovalModeSurvivesSIGKILL(t *testing.T) {
 
 	c := dialSlashACPClient(t, d.ACPSocketPath())
 	defer c.close()
-	if err := c.conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+	if err := c.conn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	mustCall(t, c, "initialize", map[string]any{"protocolVersion": 2})

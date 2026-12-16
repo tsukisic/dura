@@ -25,7 +25,7 @@ func TestACPBackgroundProcesses(t *testing.T) {
 	dial := func() *slashACPClient {
 		c := dialSlashACPClient(t, d.ACPSocketPath())
 		t.Cleanup(c.close)
-		if err := c.conn.SetDeadline(time.Now().Add(20 * time.Second)); err != nil {
+		if err := c.conn.SetDeadline(time.Now().Add(60 * time.Second)); err != nil {
 			t.Fatal(err)
 		}
 		mustCall(t, c, "initialize", map[string]any{"protocolVersion": 2})

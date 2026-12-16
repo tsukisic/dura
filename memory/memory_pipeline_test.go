@@ -17,17 +17,17 @@ import (
 func TestTwoStagePipelineEndToEndSummaryRecallAndSessionStart(t *testing.T) {
 	engine, store, memRoot := sessionEngine(t)
 
-	// Seed one non-code infra/life session in events (as ScanSessions would write).
+	// Seed one non-code infra session in events (as ScanSessions would write).
 	if _, err := store.db.Exec(`INSERT INTO events (id, source, kind, scope, cwd, session_id, ts, body, created_at)
-		VALUES ('ev_s1', 'session:antigravity', 'session_trace', 'global', '/Users/akane/OpenBot/Agents/agent-1', 'sess-vps-01',
+		VALUES ('ev_s1', 'session:antigravity', 'session_trace', 'global', '/home/dev/OpenBot/Agents/agent-1', 'sess-infra-01',
 		'2026-11-27T10:00:00Z',
-		'用户排查 VPS Sing-box 代理转发失败，发现防火墙 UFW 挡住了 8443 端口；同时提到正在准备 2026 年底找实习，希望拿 gateway 和 control-2 当简历项目。',
+		'用户排查测试机 Envoy TLS 网关连接超时，发现防火墙 nftables 挡住了 8443 端口；同时提到正在规划 Q4 发布，主推 gateway 和 runtime 两个模块。',
 		'2026-11-27T10:00:00Z')`); err != nil {
 		t.Fatal(err)
 	}
 	// Seed one trivial session that Stage 1 should skip.
 	if _, err := store.db.Exec(`INSERT INTO events (id, source, kind, scope, cwd, session_id, ts, body, created_at)
-		VALUES ('ev_s2', 'session:codex', 'session_trace', 'global', '/Users/akane', 'sess-chat-02',
+		VALUES ('ev_s2', 'session:codex', 'session_trace', 'global', '/home/dev', 'sess-chat-02',
 		'2026-11-27T10:05:00Z', '你好，帮我把这句话润色成 900 字。', '2026-11-27T10:05:00Z')`); err != nil {
 		t.Fatal(err)
 	}
@@ -51,21 +51,21 @@ func TestTwoStagePipelineEndToEndSummaryRecallAndSessionStart(t *testing.T) {
 		case strings.Contains(sys, "Stage 1"):
 			reply = `{
   "skip": false,
-  "topic": "VPS 代理转发与求职简历布局",
+  "topic": "测试机网关端口与发布规划",
   "domain": "infra",
-  "summary": "排查 VPS Sing-box 转发超时，确认是 UFW 拦住了 8443 端口；用户明确计划以 gateway 与 control-2 作为 2026 年底找实习的核心简历项目。",
-  "reusable_knowledge": ["VPS Sing-box 监听 8443 端口需放行 UFW", "2026 年底求职主力简历项目：gateway、control-2"],
-  "failures_and_lessons": [{"title":"UFW 拦截 8443","symptom":"sing-box 代理连接 timeout 8443","lesson":"检查并 ufw allow 8443/tcp","files":[]}],
-  "user_signals": ["正在准备 2026 年底找实习"]
+  "summary": "排查测试机 Envoy TLS 网关连接超时，确认是 nftables 防火墙拦住了 8443 端口；同时确定 Q4 发布以 gateway 与 runtime 为核心模块。",
+  "reusable_knowledge": ["测试机 Envoy 监听 8443 端口需放行 nftables", "Q4 核心发布模块：gateway、runtime"],
+  "failures_and_lessons": [{"title":"nftables 拦截 8443","symptom":"envoy ingress timeout 8443","lesson":"检查并放行 nftables tcp 8443","files":[]}],
+  "user_signals": ["正在推进 Q4 版本发布"]
 }`
 		case strings.Contains(sys, "Stage 2A"):
 			reply = `{"update_summary":true,"summary_notes":"建立初始总览","topic_updates":[]}`
 		case strings.Contains(sys, "Stage 2C"):
 			writeBoardToolCallsSSE(w,
-				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Profile", "body": "- 正在准备 2026 年底找实习，核心简历项目为 gateway 与 control-2。"}},
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Profile", "body": "- 正在推进 Q4 版本发布，核心模块为 gateway 与 runtime。"}},
 				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Preferences", "body": "- 追求简单优雅的工程实现。"}},
-				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "General Tips", "body": "- 排查代理连接超时先核对防火墙端口。"}},
-				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "What's in Memory", "body": "### VPS 与代理运维\n- Sing-box 8443 端口需放行 UFW（见 summaries/ 对应档案）。"}},
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "General Tips", "body": "- 排查网关连接超时先核对防火墙端口。"}},
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "What's in Memory", "body": "### 测试机网络运维\n- Envoy 8443 端口需放行 nftables（见 summaries/ 对应档案）。"}},
 				testToolCallSpec{Name: "finish"},
 			)
 			return
@@ -95,7 +95,7 @@ func TestTwoStagePipelineEndToEndSummaryRecallAndSessionStart(t *testing.T) {
 
 	// 1. Stage 1 summary file exists and is readable via whitelisted Read().
 	readSummary, err := engine.Read(report.SummaryFiles[0])
-	if err != nil || !strings.Contains(readSummary.Content, "UFW") {
+	if err != nil || !strings.Contains(readSummary.Content, "nftables") {
 		t.Fatalf("read Stage 1 summary failed: %+v err=%v", readSummary, err)
 	}
 	// 2. Stage 2 memory_summary.md exists and is injected in SessionStart from ANY directory!
@@ -104,23 +104,23 @@ func TestTwoStagePipelineEndToEndSummaryRecallAndSessionStart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(ctxRes.MemorySummary, "找实习") || !strings.Contains(ctxRes.MemorySummary, "UFW") {
+	if !strings.Contains(ctxRes.MemorySummary, "Q4 版本发布") || !strings.Contains(ctxRes.MemorySummary, "nftables") {
 		t.Fatalf("SessionStart Context missing memory_summary.md: %+v", ctxRes)
 	}
 	rendered := hookSessionContext(ctxRes)
-	if !strings.Contains(rendered, "User Profile") || !strings.Contains(rendered, "VPS 与代理运维") {
+	if !strings.Contains(rendered, "User Profile") || !strings.Contains(rendered, "测试机网络运维") {
 		t.Fatalf("hookSessionContext missing overview:\n%s", rendered)
 	}
 
 	// 3. Cross-directory recall finds the lesson in the original summary.
 	recallRes, err := engine.Recall(context.Background(), MemoryRecallInput{
 		Cwd:   otherRepo,
-		Query: "sing-box 8443",
+		Query: "envoy 8443",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(recallRes.Hits) == 0 || !strings.Contains(recallRes.Hits[0].Content, "ufw allow 8443") {
+	if len(recallRes.Hits) == 0 || !strings.Contains(recallRes.Hits[0].Content, "nftables tcp 8443") {
 		t.Fatalf("cross-domain recall missed lesson: %+v", recallRes)
 	}
 
@@ -545,8 +545,8 @@ func TestStage1SummaryFilesKeepSessionIdentity(t *testing.T) {
 func TestStage1FollowUpMergesInPlaceWithoutDuplicatingPitfalls(t *testing.T) {
 	engine, store, memRoot := sessionEngine(t)
 	if _, err := store.db.Exec(`INSERT INTO events (id, source, kind, scope, cwd, session_id, ts, body, created_at)
-		VALUES ('ev_m1', 'session:antigravity', 'session_trace', 'global', '/Users/akane/crawler', 'sess-merge-01',
-		'2026-11-27T08:00:00Z', 'turn 1 user: 升级 MediaCrawler 并确认走 API 客户端而非 DOM 抓取。', '2026-11-27T08:00:00Z')`); err != nil {
+		VALUES ('ev_m1', 'session:antigravity', 'session_trace', 'global', '/home/dev/doc-indexer', 'sess-merge-01',
+		'2026-11-27T08:00:00Z', 'turn 1 user: 升级 DocIndexer 并确认走 API 客户端而非 DOM 抓取。', '2026-11-27T08:00:00Z')`); err != nil {
 		t.Fatal(err)
 	}
 
@@ -568,42 +568,42 @@ func TestStage1FollowUpMergesInPlaceWithoutDuplicatingPitfalls(t *testing.T) {
 			if p == 1 {
 				reply = `{
   "skip": false,
-  "topic": "MediaCrawler 升级与抓取方向",
+  "topic": "DocIndexer 升级与采集方向",
   "domain": "project",
-  "summary": "升级 MediaCrawler 到上游版本，确认小红书抓取走 API 客户端而非 DOM。",
-  "reusable_knowledge": ["小红书抓取走 xhs/client.py API 客户端"],
+  "summary": "升级 DocIndexer 到上游版本，确认文档采集走 API 客户端而非 DOM。",
+  "reusable_knowledge": ["文档采集走 api/client.py 客户端"],
   "failures_and_lessons": [
     {"title":"pytest 旧 venv 路径","symptom":"搬家后 pytest shebang 失效","lesson":"仓库迁移后需重建 .venv","files":["pytest"]},
     {"title":"去重主键待定","symptom":"先用完整 URL 去重会重复","lesson":"暂用作者+标题尝试去重","files":["client.py"]}
   ],
-  "user_signals": ["准备求职整理面经"]
+  "user_signals": ["整理公开技术文档语料"]
 }`
 			} else {
-				if strings.Contains(user, "该会话已有前半段档案") && strings.Contains(user, "升级 MediaCrawler 到上游版本") {
+				if strings.Contains(user, "该会话已有前半段档案") && strings.Contains(user, "升级 DocIndexer 到上游版本") {
 					sawPriorInPrompt.Store(true)
 				}
 				reply = `{
   "skip": false,
-  "topic": "MediaCrawler 升级与小红书面经去重管线",
+  "topic": "DocIndexer 升级与文档去重管线",
   "domain": "project",
-  "summary": "在升级 MediaCrawler 并确认走 API 客户端后，进一步落地了基于 platform:item_id 去重与图片 sha256 OCR 缓存的语料管线。",
-  "reusable_knowledge": ["小红书抓取走 xhs/client.py API 客户端", "语料主键统一用 platform:item_id，图片按 sha256 缓存 OCR"],
+  "summary": "在升级 DocIndexer 并确认走 API 客户端后，进一步落地了基于 source:item_id 去重与图片 sha256 OCR 缓存的语料管线。",
+  "reusable_knowledge": ["文档采集走 api/client.py 客户端", "语料主键统一用 source:item_id，图片按 sha256 缓存 OCR"],
   "failures_and_lessons": [
     {"title":"pytest 旧 venv 路径","symptom":"搬家后 pytest shebang 失效","lesson":"仓库迁移后需重建 .venv","files":["pytest"]},
-    {"title":"去重主键改为 platform:item_id","symptom":"作者会改名且帖子可能无标题","lesson":"一律用 platform:item_id 作 canonical key","files":["registry.py"]},
-    {"title":"收藏数与可抓数不一致","symptom":"85 篇收藏仅 75 篇可访问","lesson":"统计口径以实际可访问数为准并记录不可访问状态","files":["registry.py"]}
+    {"title":"去重主键改为 source:item_id","symptom":"作者会改名且文档可能无标题","lesson":"一律用 source:item_id 作 canonical key","files":["registry.py"]},
+    {"title":"索引数与可访问数不一致","symptom":"85 篇条目仅 75 篇可访问","lesson":"统计口径以实际可访问数为准并记录不可访问状态","files":["registry.py"]}
   ],
-  "user_signals": ["准备求职，把小红书面经沉淀到 Obsidian"]
+  "user_signals": ["将技术文档归档到知识库"]
 }`
 			}
 		} else if strings.Contains(sys, "Stage 2A") {
-			reply = `{"update_summary":true,"summary_notes":"记录 MediaCrawler 进展","topic_updates":[]}`
+			reply = `{"update_summary":true,"summary_notes":"记录 DocIndexer 进展","topic_updates":[]}`
 		} else if strings.Contains(sys, "Stage 2C") {
 			writeBoardToolCallsSSE(w,
-				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Profile", "body": "- akane"}},
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Profile", "body": "- dev-user"}},
 				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Preferences", "body": "- 极简"}},
 				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "General Tips", "body": "- 核对主键"}},
-				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "What's in Memory", "body": "- MediaCrawler"}},
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "What's in Memory", "body": "- DocIndexer"}},
 				testToolCallSpec{Name: "finish"},
 			)
 			return
@@ -637,10 +637,10 @@ func TestStage1FollowUpMergesInPlaceWithoutDuplicatingPitfalls(t *testing.T) {
 	}
 
 	// Append follow-up turns for the SAME session, now with resolved project scope.
-	projectScope := "project:github.com/acme/MediaCrawler"
+	projectScope := "project:github.com/acme/doc-indexer"
 	if _, err := store.db.Exec(`INSERT INTO events (id, source, kind, scope, cwd, session_id, ts, body, created_at)
-		VALUES ('ev_m2', 'session:antigravity', 'session_trace', ?, '/Users/akane/crawler', 'sess-merge-01',
-		'2026-11-27T09:30:00Z', 'turn 10 user: 改用 platform:item_id 做主键并落地 OCR 缓存。', '2026-11-27T09:30:00Z')`, projectScope); err != nil {
+		VALUES ('ev_m2', 'session:antigravity', 'session_trace', ?, '/home/dev/doc-indexer', 'sess-merge-01',
+		'2026-11-27T09:30:00Z', 'turn 10 user: 改用 source:item_id 做主键并落地 OCR 缓存。', '2026-11-27T09:30:00Z')`, projectScope); err != nil {
 		t.Fatal(err)
 	}
 
@@ -676,7 +676,7 @@ func TestStage1FollowUpMergesInPlaceWithoutDuplicatingPitfalls(t *testing.T) {
 	if strings.Count(merged, "pytest 旧 venv 路径") != 1 || !strings.Contains(merged, "暂用作者+标题尝试去重") {
 		t.Fatalf("merged archive must retain previously recorded lessons without repeating identical entries:\n%s", merged)
 	}
-	if !strings.Contains(merged, "pytest 旧 venv 路径") || !strings.Contains(merged, "canonical key") || !strings.Contains(merged, "收藏数与可抓数不一致") {
+	if !strings.Contains(merged, "pytest 旧 venv 路径") || !strings.Contains(merged, "canonical key") || !strings.Contains(merged, "索引数与可访问数不一致") {
 		t.Fatalf("merged summary missing expected lesson bullets:\n%s", merged)
 	}
 

@@ -23,7 +23,7 @@ func TestTopicArchiveRestoreAndReadFallback(t *testing.T) {
 	now := mustTime(t, "2026-12-02T10:00:00Z")
 
 	// Append-only truth must stay untouched across topic lifecycle ops.
-	sumPath := filepath.Join(memRoot, memorySummariesDir, "2026-12-02-antigravity-s1-poem.md")
+	sumPath := filepath.Join(memRoot, memorySummariesDir, "2026-12-02-antigravity-s1-corpus.md")
 	if err := os.MkdirAll(filepath.Dir(sumPath), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -33,10 +33,10 @@ func TestTopicArchiveRestoreAndReadFallback(t *testing.T) {
 
 	if _, err := engine.writeTopicCard(MemoryTopicCard{
 		Slug:      "llmexp",
-		Title:     "写诗实验",
-		Scopes:    []string{"project:dir:/Users/akane/.t3/projects/llmexp"},
+		Title:     "语料评测实验",
+		Scopes:    []string{"project:dir:/workspace/projects/llmexp"},
 		UpdatedAt: "2026-12-01T10:00:00Z",
-		Body:      "# 写诗实验\n\n- 7810 条真人语料与双骨干分析。",
+		Body:      "# 语料评测实验\n\n- 7810 条基准语料与双骨干分析。",
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -55,11 +55,11 @@ func TestTopicArchiveRestoreAndReadFallback(t *testing.T) {
 		t.Fatal("expected always:true card to resist automatic archive")
 	}
 
-	archived, err := engine.ArchiveTopicCard("llmexp", "与 life-writing 重合", "life-writing", false, now)
+	archived, err := engine.ArchiveTopicCard("llmexp", "与 notes-writing 重合", "notes-writing", false, now)
 	if err != nil {
 		t.Fatalf("ArchiveTopicCard failed: %v", err)
 	}
-	if archived.ReadKey != "topics/archive/llmexp.md" || archived.MergedInto != "life-writing" {
+	if archived.ReadKey != "topics/archive/llmexp.md" || archived.MergedInto != "notes-writing" {
 		t.Fatalf("unexpected archived card metadata: %+v", archived)
 	}
 	active, err := engine.ListTopicCards()
@@ -71,11 +71,11 @@ func TestTopicArchiveRestoreAndReadFallback(t *testing.T) {
 	}
 	// Old pointer topics/llmexp.md transparently falls back to archive.
 	fb, err := engine.Read("topics/llmexp.md")
-	if err != nil || !strings.Contains(fb.Content, "7810 条真人语料") || !strings.Contains(fb.Path, "archive/llmexp.md") {
+	if err != nil || !strings.Contains(fb.Content, "7810 条基准语料") || !strings.Contains(fb.Path, "archive/llmexp.md") {
 		t.Fatalf("expected read fallback to archive, got res=%+v err=%v", fb, err)
 	}
 	direct, err := engine.Read("topics/archive/llmexp.md")
-	if err != nil || !strings.Contains(direct.Content, "merged_into: life-writing") {
+	if err != nil || !strings.Contains(direct.Content, "merged_into: notes-writing") {
 		t.Fatalf("direct archive read failed: res=%+v err=%v", direct, err)
 	}
 	if _, err := engine.Read("topics/archive/../profile.md"); err == nil {
@@ -118,17 +118,17 @@ func TestStage2LifecycleMergeAndRetireFreesSlotAtomically(t *testing.T) {
 	for _, card := range []MemoryTopicCard{
 		{
 			Slug:      "llmexp",
-			Title:     "写诗实验",
-			Scopes:    []string{"project:dir:/Users/akane/.t3/projects/llmexp"},
+			Title:     "语料评测实验",
+			Scopes:    []string{"project:dir:/workspace/projects/llmexp"},
 			UpdatedAt: "2026-12-01T09:00:00Z",
-			Body:      "# 写诗实验\n\n- 语料工程与作息相位审计。",
+			Body:      "# 语料评测实验\n\n- 语料工程与抽样基线审计。",
 		},
 		{
-			Slug:      "life-writing",
-			Title:     "诗歌与创作",
-			Scopes:    []string{"project:github.com/tsukisic/obsidian_lib"},
+			Slug:      "notes-writing",
+			Title:     "技术文档与写作",
+			Scopes:    []string{"project:github.com/example/notes-vault"},
 			UpdatedAt: "2026-12-01T09:30:00Z",
-			Body:      "# 诗歌与创作\n\n- 46 首诗歌审美与观影。",
+			Body:      "# 技术文档与写作\n\n- 技术专题笔记与风格指南。",
 		},
 	} {
 		if _, err := engine.writeTopicCard(card); err != nil {
@@ -140,7 +140,7 @@ func TestStage2LifecycleMergeAndRetireFreesSlotAtomically(t *testing.T) {
 	if err := os.MkdirAll(sumDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	sumBody := "---\nsession_id: s-merge\nagent: antigravity\ndomain: project\nscope: project:github.com/tsukisic/new-proj\ntopic: 新主线\nupdated_at: \"2026-12-02T10:00:00Z\"\n---\n\n# 新主线\n\n开启新项目并合并重合诗歌卡。\n"
+	sumBody := "---\nsession_id: s-merge\nagent: antigravity\ndomain: project\nscope: project:github.com/example/new-proj\ntopic: 新主线\nupdated_at: \"2026-12-02T10:00:00Z\"\n---\n\n# 新主线\n\n开启新项目并合并重合文档卡。\n"
 	if err := os.WriteFile(filepath.Join(sumDir, "2026-12-02-antigravity-smerge-new.md"), []byte(sumBody), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +151,7 @@ func TestStage2LifecycleMergeAndRetireFreesSlotAtomically(t *testing.T) {
 		if failCall.Add(1) == 1 {
 			plan := `{
   "update_summary": false,
-  "merge_topics": [{"from": "llmexp", "into": "life-writing", "reason": "语义重合"}],
+  "merge_topics": [{"from": "llmexp", "into": "notes-writing", "reason": "语义重合"}],
   "topic_updates": []
 }`
 			_ = json.NewEncoder(w).Encode(map[string]any{"choices": []map[string]any{{"message": map[string]string{"content": plan}}}})
@@ -173,7 +173,7 @@ func TestStage2LifecycleMergeAndRetireFreesSlotAtomically(t *testing.T) {
 		t.Fatalf("expected all %d active cards preserved on failure, got %d", memoryMaxTopics, len(activeAfterFail))
 	}
 
-	// Now run a succeeding pass that merges llmexp -> life-writing AND creates new-tenth in the freed slot.
+	// Now run a succeeding pass that merges llmexp -> notes-writing AND creates new-tenth in the freed slot.
 	var sawMergeSource atomic.Bool
 	okServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -186,16 +186,16 @@ func TestStage2LifecycleMergeAndRetireFreesSlotAtomically(t *testing.T) {
 			reply := `{
   "update_summary": true,
   "summary_notes": "更新合卡与新主线",
-  "merge_topics": [{"from": "llmexp", "into": "life-writing", "reason": "语义重合"}],
-  "topic_updates": [{"slug": "new-tenth", "title": "新项目主线", "scopes": ["project:github.com/tsukisic/new-proj"], "source_files": ["summaries/2026-12-02-antigravity-smerge-new.md"]}]
+  "merge_topics": [{"from": "llmexp", "into": "notes-writing", "reason": "语义重合"}],
+  "topic_updates": [{"slug": "new-tenth", "title": "新项目主线", "scopes": ["project:github.com/example/new-proj"], "source_files": ["summaries/2026-12-02-antigravity-smerge-new.md"]}]
 }`
 			_ = json.NewEncoder(w).Encode(map[string]any{"choices": []map[string]any{{"message": map[string]string{"content": reply}}}})
-		case strings.Contains(sys, "Stage 2B") && strings.Contains(user, "主题 slug：life-writing"):
-			if strings.Contains(user, "语料工程与作息相位审计") {
+		case strings.Contains(sys, "Stage 2B") && strings.Contains(user, "主题 slug：notes-writing"):
+			if strings.Contains(user, "语料工程与抽样基线审计") {
 				sawMergeSource.Store(true)
 			}
 			writeBoardToolCallsSSE(w,
-				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "合卡进展", "body": "- 46 首诗歌审美 + 7810 条语料相位审计（并入自 llmexp）。"}},
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "合卡进展", "body": "- 技术文档指南 + 7810 条语料基线审计（并入自 llmexp）。"}},
 				testToolCallSpec{Name: "finish"},
 			)
 		case strings.Contains(sys, "Stage 2B") && strings.Contains(user, "主题 slug：new-tenth"):
@@ -205,10 +205,10 @@ func TestStage2LifecycleMergeAndRetireFreesSlotAtomically(t *testing.T) {
 			)
 		case strings.Contains(sys, "Stage 2C"):
 			writeBoardToolCallsSSE(w,
-				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Profile", "body": "- akane"}},
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Profile", "body": "- dev-user"}},
 				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Preferences", "body": "- ok"}},
 				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "General Tips", "body": "- ok"}},
-				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "Topic Map", "body": "- **life-writing**：诗歌与写诗实验合卡 [topics/life-writing.md]\n- **new-tenth**：新项目主线 [topics/new-tenth.md]"}},
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "Topic Map", "body": "- **notes-writing**：文档与语料实验合卡 [topics/notes-writing.md]\n- **new-tenth**：新项目主线 [topics/new-tenth.md]"}},
 				testToolCallSpec{Name: "finish"},
 			)
 		default:
@@ -224,7 +224,7 @@ func TestStage2LifecycleMergeAndRetireFreesSlotAtomically(t *testing.T) {
 		t.Fatalf("Stage 2 merge+new pass failed: updated=%v err=%v", updated, err)
 	}
 	if !sawMergeSource.Load() {
-		t.Fatal("expected Stage 2B compileTopicCard for life-writing to receive llmexp body")
+		t.Fatal("expected Stage 2B compileTopicCard for notes-writing to receive llmexp body")
 	}
 	active, err := engine.ListTopicCards()
 	if err != nil {
@@ -240,11 +240,11 @@ func TestStage2LifecycleMergeAndRetireFreesSlotAtomically(t *testing.T) {
 	if _, hasNew := bySlug["new-tenth"]; !hasNew {
 		t.Fatal("expected new-tenth created in freed slot")
 	}
-	if lw := bySlug["life-writing"]; !strings.Contains(strings.Join(lw.Scopes, ","), "llmexp") {
-		t.Fatalf("expected life-writing to inherit llmexp scope, got %v", lw.Scopes)
+	if lw := bySlug["notes-writing"]; !strings.Contains(strings.Join(lw.Scopes, ","), "llmexp") {
+		t.Fatalf("expected notes-writing to inherit llmexp scope, got %v", lw.Scopes)
 	}
-	if slotA := bySlug["slot-a"]; len(slotA.Related) != 1 || slotA.Related[0] != "life-writing" {
-		t.Fatalf("expected slot-a related remapped from llmexp -> life-writing, got %v", slotA.Related)
+	if slotA := bySlug["slot-a"]; len(slotA.Related) != 1 || slotA.Related[0] != "notes-writing" {
+		t.Fatalf("expected slot-a related remapped from llmexp -> notes-writing, got %v", slotA.Related)
 	}
 }
 
@@ -253,18 +253,18 @@ func TestIncrementalTopicRoutingAndAmbiguousSessionDefer(t *testing.T) {
 
 	for _, card := range []MemoryTopicCard{
 		{
-			Slug:      "job-dsa",
-			Title:     "求职与刷题",
-			Scopes:    []string{"project:github.com/tsukisic/obsidian_lib"},
+			Slug:      "algo-notes",
+			Title:     "算法与笔记",
+			Scopes:    []string{"project:github.com/example/notes-vault"},
 			UpdatedAt: "2026-12-02T09:00:00Z",
-			Body:      "# 求职与刷题\n\n- 104 题题单与滑动窗口模板。",
+			Body:      "# 算法与笔记\n\n- 104 题题单与滑动窗口模板。",
 		},
 		{
-			Slug:      "life-writing",
-			Title:     "诗歌与形象",
-			Scopes:    []string{"project:github.com/tsukisic/obsidian_lib"},
+			Slug:      "media-pipeline",
+			Title:     "视觉与管线",
+			Scopes:    []string{"project:github.com/example/notes-vault"},
 			UpdatedAt: "2026-12-02T09:30:00Z",
-			Body:      "# 诗歌与形象\n\n- 46 首诗与 143 个视频多设备人脸镜像对齐基线。",
+			Body:      "# 视觉与管线\n\n- 143 组测试样本的多视角帧对齐基线。",
 		},
 		{
 			Slug:      "gateway",
@@ -278,7 +278,7 @@ func TestIncrementalTopicRoutingAndAmbiguousSessionDefer(t *testing.T) {
 			Title:     "工具链与运维",
 			Scopes:    []string{"global"},
 			UpdatedAt: "2026-12-02T10:00:00Z",
-			Body:      "# 工具链与运维\n\n- 代理出口 DNS 204 量化探针。",
+			Body:      "# 工具链与运维\n\n- 出口 DNS 204 量化探针。",
 		},
 	} {
 		if _, err := engine.writeTopicCard(card); err != nil {
@@ -298,7 +298,7 @@ func TestIncrementalTopicRoutingAndAmbiguousSessionDefer(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			t.Fatalf("decode jev request: %v", err)
 		}
-		if strings.Contains(req.State["topic_life-writing"], "143 个视频多设备人脸镜像对齐") {
+		if strings.Contains(req.State["topic_media-pipeline"], "143 组测试样本的多视角帧对齐") {
 			sawFullBody.Store(true)
 		}
 		answers := make(map[string]JevAnswer, len(req.Questions))
@@ -306,9 +306,9 @@ func TestIncrementalTopicRoutingAndAmbiguousSessionDefer(t *testing.T) {
 		for slug := range req.Questions {
 			score := 0.05
 			switch {
-			case slug == "life-writing" && strings.Contains(prompt, "人脸镜像"):
+			case slug == "media-pipeline" && strings.Contains(prompt, "帧对齐"):
 				score = 0.64
-			case slug == "toolchain-ops" && strings.Contains(prompt, "代理 DNS"):
+			case slug == "toolchain-ops" && strings.Contains(prompt, "出口 DNS"):
 				score = 0.81
 			}
 			answers[slug] = JevAnswer{Type: "noul", Noul: score}
@@ -318,31 +318,31 @@ func TestIncrementalTopicRoutingAndAmbiguousSessionDefer(t *testing.T) {
 	defer jevServer.Close()
 	engine.JevEndpoint = jevServer.URL
 
-	// 1. Ambiguous multi-topic workspace (obsidian_lib matches job-dsa + life-writing):
+	// 1. Ambiguous multi-topic workspace (notes-vault matches algo-notes + media-pipeline):
 	//    SessionStart defers cards so unrelated topics are not dumped upfront.
 	ctxRes, err := engine.ContextForSession(ContextInput{
-		Scope:                "project:github.com/tsukisic/obsidian_lib",
-		SessionID:            "sess-obsidian",
+		Scope:                "project:github.com/example/notes-vault",
+		SessionID:            "sess-vault",
 		DeferAmbiguousTopics: true,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !ctxRes.TopicsDeferred || ctxRes.PrimaryTopicCount != 2 || len(ctxRes.Topics) != 0 {
-		t.Fatalf("expected ambiguous obsidian_lib deferred at SessionStart, got deferred=%v primary=%d topics=%d",
+		t.Fatalf("expected ambiguous notes-vault deferred at SessionStart, got deferred=%v primary=%d topics=%d",
 			ctxRes.TopicsDeferred, ctxRes.PrimaryTopicCount, len(ctxRes.Topics))
 	}
 
-	// First prompt routes via Jev tier-C full card body and admits only life-writing.
+	// First prompt routes via Jev tier-C full card body and admits only media-pipeline.
 	route1, err := engine.RouteTopics(context.Background(), TopicRouteInput{
-		SessionID: "sess-obsidian",
-		Scope:     "project:github.com/tsukisic/obsidian_lib",
-		Prompt:    "帮我核对 143 个视频的人脸镜像对齐基线",
+		SessionID: "sess-vault",
+		Scope:     "project:github.com/example/notes-vault",
+		Prompt:    "帮我核对 143 组样本的多视角帧对齐基线",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !route1.JevUsed || !route1.ShouldInject || len(route1.Hits) != 1 || route1.Hits[0].Slug != "life-writing" {
+	if !route1.JevUsed || !route1.ShouldInject || len(route1.Hits) != 1 || route1.Hits[0].Slug != "media-pipeline" {
 		t.Fatalf("unexpected first-turn route result: %+v", route1)
 	}
 	if !sawFullBody.Load() {
@@ -351,9 +351,9 @@ func TestIncrementalTopicRoutingAndAmbiguousSessionDefer(t *testing.T) {
 
 	// A new prompt can add another card. The first card stays in the score batch.
 	route2, err := engine.RouteTopics(context.Background(), TopicRouteInput{
-		SessionID: "sess-obsidian",
-		Scope:     "project:github.com/tsukisic/obsidian_lib",
-		Prompt:    "再来聊聊代理 DNS 204 超时",
+		SessionID: "sess-vault",
+		Scope:     "project:github.com/example/notes-vault",
+		Prompt:    "再来聊聊出口 DNS 204 超时",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -363,7 +363,7 @@ func TestIncrementalTopicRoutingAndAmbiguousSessionDefer(t *testing.T) {
 	}
 
 	for _, prompt := range []string{"在吗", "继续", "好的", "可以", "继续,没看到回复"} {
-		route, err := engine.RouteTopics(t.Context(), TopicRouteInput{SessionID: "sess-obsidian", Scope: ctxRes.Scope, Prompt: prompt})
+		route, err := engine.RouteTopics(t.Context(), TopicRouteInput{SessionID: "sess-vault", Scope: ctxRes.Scope, Prompt: prompt})
 		if err != nil || route.ShouldInject || len(route.Scores) != 4 {
 			t.Fatalf("low-scoring prompt %q: %+v err=%v", prompt, route, err)
 		}
@@ -385,7 +385,7 @@ func TestIncrementalTopicRoutingAndAmbiguousSessionDefer(t *testing.T) {
 	gwRoute, err := engine.RouteTopics(context.Background(), TopicRouteInput{
 		SessionID: "sess-gateway",
 		Scope:     "project:github.com/tsukisic/gateway",
-		Prompt:    "网关请求走代理 DNS 超时怎么排查",
+		Prompt:    "网关请求出口 DNS 超时怎么排查",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -400,7 +400,7 @@ func TestIncrementalTopicRoutingAndAmbiguousSessionDefer(t *testing.T) {
 	// A degraded route reports the cause once, without adding static cards.
 	engine.JevEndpoint = "http://127.0.0.1:1"
 	_, err = engine.ContextForSession(ContextInput{
-		Scope:                "project:github.com/tsukisic/obsidian_lib",
+		Scope:                "project:github.com/example/notes-vault",
 		SessionID:            "sess-degraded",
 		DeferAmbiguousTopics: true,
 	})
@@ -409,7 +409,7 @@ func TestIncrementalTopicRoutingAndAmbiguousSessionDefer(t *testing.T) {
 	}
 	fbRoute, err := engine.RouteTopics(context.Background(), TopicRouteInput{
 		SessionID: "sess-degraded",
-		Scope:     "project:github.com/tsukisic/obsidian_lib",
+		Scope:     "project:github.com/example/notes-vault",
 		Prompt:    "帮我看看题单",
 		TimeoutMs: 200,
 	})
@@ -431,7 +431,7 @@ func TestIncrementalTopicRoutingAndAmbiguousSessionDefer(t *testing.T) {
 	var stderr bytes.Buffer
 	codexOut := hookDispatch(context.Background(), access,
 		hookRequest{host: hookHostCodex, event: hookUserPrompt},
-		hookPayload{SessionID: "sess-codex-hook", Cwd: "/tmp", Prompt: "代理 DNS 204 超时"},
+		hookPayload{SessionID: "sess-codex-hook", Cwd: "/tmp", Prompt: "出口 DNS 204 超时"},
 		&stderr,
 	)
 	spec, _ := codexOut["hookSpecificOutput"].(map[string]any)
@@ -441,7 +441,7 @@ func TestIncrementalTopicRoutingAndAmbiguousSessionDefer(t *testing.T) {
 
 	agyOut := hookDispatch(context.Background(), access,
 		hookRequest{host: hookHostAntigravity, event: hookPreInvocation},
-		hookPayload{ConversationID: "conv-agy-hook", WorkspacePaths: []string{"/tmp"}, LastUserInput: "人脸镜像对齐"},
+		hookPayload{ConversationID: "conv-agy-hook", WorkspacePaths: []string{"/tmp"}, LastUserInput: "多视角帧对齐"},
 		&stderr,
 	)
 	steps, _ := agyOut["injectSteps"].([]any)
@@ -453,15 +453,15 @@ func TestIncrementalTopicRoutingAndAmbiguousSessionDefer(t *testing.T) {
 		req     hookRequest
 		payload hookPayload
 	}{
-		{hookRequest{host: hookHostCodex, event: hookUserPrompt}, hookPayload{SessionID: "sess-codex-hook", Cwd: "/tmp", Prompt: "代理 DNS 204 超时"}},
-		{hookRequest{host: hookHostAntigravity, event: hookPreInvocation}, hookPayload{ConversationID: "conv-agy-hook", WorkspacePaths: []string{"/tmp"}, EventID: "different-step", LastUserInput: "人脸镜像对齐"}},
+		{hookRequest{host: hookHostCodex, event: hookUserPrompt}, hookPayload{SessionID: "sess-codex-hook", Cwd: "/tmp", Prompt: "出口 DNS 204 超时"}},
+		{hookRequest{host: hookHostAntigravity, event: hookPreInvocation}, hookPayload{ConversationID: "conv-agy-hook", WorkspacePaths: []string{"/tmp"}, EventID: "different-step", LastUserInput: "多视角帧对齐"}},
 	} {
 		if out := hookDispatch(t.Context(), access, sample.req, sample.payload, &stderr); out != nil || jevCalls.Load() != beforeReplay {
 			t.Fatalf("%s prompt replay: output=%v, calls=%d", sample.req.host, out, jevCalls.Load())
 		}
 	}
 	if out := hookDispatch(t.Context(), access, hookRequest{host: hookHostAntigravity, event: hookPreInvocation},
-		hookPayload{ConversationID: "conv-agy-hook", WorkspacePaths: []string{"/tmp"}, LastUserInput: "代理 DNS 204 超时"}, &stderr); out == nil {
+		hookPayload{ConversationID: "conv-agy-hook", WorkspacePaths: []string{"/tmp"}, LastUserInput: "出口 DNS 204 超时"}, &stderr); out == nil {
 		t.Fatalf("expected a card for the next Antigravity prompt: %v", out)
 	}
 
@@ -575,17 +575,17 @@ func TestStage2MergeCarriesNewEvidenceRejectsConflictingRetireAndSyncsTopicMap(t
 	for _, card := range []MemoryTopicCard{
 		{
 			Slug:      "llmexp",
-			Title:     "写诗实验",
-			Scopes:    []string{"project:dir:/Users/akane/.t3/projects/llmexp"},
+			Title:     "语料评测实验",
+			Scopes:    []string{"project:dir:/workspace/projects/llmexp"},
 			UpdatedAt: "2026-12-01T09:00:00Z",
-			Body:      "# 写诗实验\n\n- 旧语料结论。",
+			Body:      "# 语料评测实验\n\n- 旧语料结论。",
 		},
 		{
-			Slug:      "life-writing",
-			Title:     "诗歌与创作",
-			Scopes:    []string{"project:github.com/tsukisic/obsidian_lib"},
+			Slug:      "notes-writing",
+			Title:     "技术文档与写作",
+			Scopes:    []string{"project:github.com/example/notes-vault"},
 			UpdatedAt: "2026-12-01T09:30:00Z",
-			Body:      "# 诗歌与创作\n\n- 旧诗歌审美。",
+			Body:      "# 技术文档与写作\n\n- 旧文档风格规范。",
 		},
 		{
 			Slug:      "retire-me",
@@ -610,8 +610,8 @@ func TestStage2MergeCarriesNewEvidenceRejectsConflictingRetireAndSyncsTopicMap(t
 	if err := os.MkdirAll(sumDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	sumFile := "2026-12-02-antigravity-sev-poem.md"
-	sumBody := "---\nsession_id: sev\nagent: antigravity\ndomain: project\nscope: project:dir:/Users/akane/.t3/projects/llmexp\ntopic: 新写诗实验\ntopic_slug: llmexp\nupdated_at: \"2026-12-02T10:00:00Z\"\n---\n\n# 新写诗实验\n\nEVIDENCE_FROM_MERGED_SOURCE_CARD\n"
+	sumFile := "2026-12-02-antigravity-sev-corpus.md"
+	sumBody := "---\nsession_id: sev\nagent: antigravity\ndomain: project\nscope: project:dir:/workspace/projects/llmexp\ntopic: 新语料实验\ntopic_slug: llmexp\nupdated_at: \"2026-12-02T10:00:00Z\"\n---\n\n# 新语料实验\n\nEVIDENCE_FROM_MERGED_SOURCE_CARD\n"
 	if err := os.WriteFile(filepath.Join(sumDir, sumFile), []byte(sumBody), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -637,18 +637,18 @@ func TestStage2MergeCarriesNewEvidenceRejectsConflictingRetireAndSyncsTopicMap(t
 			reply := fmt.Sprintf(`{
   "update_summary": true,
   "summary_notes": "同步合并与目录",
-  "merge_topics": [{"from": "llmexp", "into": "life-writing", "reason": "合并写诗与创作"}],
+  "merge_topics": [{"from": "llmexp", "into": "notes-writing", "reason": "合并语料与文档"}],
   "retire_topics": [{"slug": "retire-me", "reason": "误判不活跃"}],
   "topic_updates": [
-    {"slug": "llmexp", "source_files": ["summaries/%s"], "notes": "本轮写诗新发现"},
+    {"slug": "llmexp", "source_files": ["summaries/%s"], "notes": "本轮语料新发现"},
     {"slug": "retire-me", "explicit_ids": [%q], "notes": "新决策"},
     {"slug": "sibling", "related": ["llmexp"], "notes": "同轮更新兄弟卡"}
   ]
 }`, sumFile, expRes.ID)
 			_ = json.NewEncoder(w).Encode(map[string]any{"choices": []map[string]any{{"message": map[string]string{"content": reply}}}})
-		case strings.Contains(sys, "Stage 2B") && strings.Contains(user, "主题 slug：life-writing"):
+		case strings.Contains(sys, "Stage 2B") && strings.Contains(user, "主题 slug：notes-writing"):
 			if strings.Contains(user, "EVIDENCE_FROM_MERGED_SOURCE_CARD") &&
-				strings.Contains(user, "本轮写诗新发现") {
+				strings.Contains(user, "本轮语料新发现") {
 				lifeSawMergedEvidence.Store(true)
 			}
 			writeBoardToolCallsSSE(w,
@@ -670,10 +670,10 @@ func TestStage2MergeCarriesNewEvidenceRejectsConflictingRetireAndSyncsTopicMap(t
 			)
 		case strings.Contains(sys, "Stage 2C"):
 			writeBoardToolCallsSSE(w,
-				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Profile", "body": "- akane"}},
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Profile", "body": "- dev-user"}},
 				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Preferences", "body": "- 简洁"}},
 				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "General Tips", "body": "- 稳健"}},
-				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "Topic Map", "body": fmt.Sprintf("- **life-writing**：%s [topics/life-writing.md]", strings.Repeat("超长路标描述", 40))}},
+				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "Topic Map", "body": fmt.Sprintf("- **notes-writing**：%s [topics/notes-writing.md]", strings.Repeat("超长路标描述", 40))}},
 				testToolCallSpec{Name: "finish"},
 			)
 		default:
@@ -689,7 +689,7 @@ func TestStage2MergeCarriesNewEvidenceRejectsConflictingRetireAndSyncsTopicMap(t
 		t.Fatalf("Stage 2 pass failed: updated=%v err=%v", updated, err)
 	}
 	if !lifeSawMergedEvidence.Load() {
-		t.Fatal("expected merge target life-writing to receive new evidence routed to merged source llmexp")
+		t.Fatal("expected merge target notes-writing to receive new evidence routed to merged source llmexp")
 	}
 	if !retireSawExplicit.Load() {
 		t.Fatal("expected conflicting retire-me to stay active and consume its new explicit evidence")
@@ -705,8 +705,8 @@ func TestStage2MergeCarriesNewEvidenceRejectsConflictingRetireAndSyncsTopicMap(t
 	if _, ok := bySlug["retire-me"]; !ok {
 		t.Fatal("expected retire-me NOT archived when new evidence existed in same pass")
 	}
-	if sib := bySlug["sibling"]; len(sib.Related) != 1 || sib.Related[0] != "life-writing" {
-		t.Fatalf("expected sibling updated in same pass to keep remapped related [life-writing], got %v", sib.Related)
+	if sib := bySlug["sibling"]; len(sib.Related) != 1 || sib.Related[0] != "notes-writing" {
+		t.Fatalf("expected sibling updated in same pass to keep remapped related [notes-writing], got %v", sib.Related)
 	}
 	summaryRaw, err := os.ReadFile(filepath.Join(memRoot, filepath.FromSlash(memorySummaryFile)))
 	if err != nil {
@@ -826,19 +826,19 @@ func TestSessionBudgetRecordsOnlyAdmittedCardsAndPreservesAlways(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Write a 9 KB summary so 3 large cards cannot all fit inside hookContextBytes (28 KB).
-	summary := "# Memory Summary\n\n## User Profile\n- akane\n\n## User Preferences\n- ok\n\n## General Tips\n- " + strings.Repeat("长基线规则", 580) + "\n\n## Topic Map\n- ok\n"
+	summary := "# Memory Summary\n\n## User Profile\n- dev-user\n\n## User Preferences\n- ok\n\n## General Tips\n- " + strings.Repeat("长基线规则", 580) + "\n\n## Topic Map\n- ok\n"
 	if err := os.WriteFile(filepath.Join(memRoot, filepath.FromSlash(memorySummaryFile)), []byte(summary), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	// 1. Ambiguous obsidian_lib with 3 matching primaries + 1 always:true card that ALSO matches obsidian_lib.
+	// 1. Ambiguous notes-vault with 3 matching primaries + 1 always:true card that ALSO matches notes-vault.
 	for _, card := range []MemoryTopicCard{
-		{Slug: "obs-1", Title: "Obs 1", Scopes: []string{"project:github.com/tsukisic/obsidian_lib", "obsidian_lib"}, UpdatedAt: "2026-12-02T10:00:00Z", Body: "# Obs 1\n\n- card1"},
-		{Slug: "obs-2", Title: "Obs 2", Scopes: []string{"project:github.com/tsukisic/obsidian_lib", "obsidian_lib"}, UpdatedAt: "2026-12-02T09:50:00Z", Body: "# Obs 2\n\n- card2"},
-		{Slug: "obs-3", Title: "Obs 3", Scopes: []string{"project:github.com/tsukisic/obsidian_lib", "obsidian_lib"}, UpdatedAt: "2026-12-02T09:40:00Z", Body: "# Obs 3\n\n- card3"},
-		{Slug: "pinned", Title: "常驻卡", Scopes: []string{"project:github.com/tsukisic/obsidian_lib", "obsidian_lib"}, Always: true, UpdatedAt: "2026-12-01T08:00:00Z", Body: "# 常驻卡\n\n- 永远注入"},
+		{Slug: "vault-1", Title: "Vault 1", Scopes: []string{"project:github.com/example/notes-vault", "notes-vault"}, UpdatedAt: "2026-12-02T10:00:00Z", Body: "# Vault 1\n\n- card1"},
+		{Slug: "vault-2", Title: "Vault 2", Scopes: []string{"project:github.com/example/notes-vault", "notes-vault"}, UpdatedAt: "2026-12-02T09:50:00Z", Body: "# Vault 2\n\n- card2"},
+		{Slug: "vault-3", Title: "Vault 3", Scopes: []string{"project:github.com/example/notes-vault", "notes-vault"}, UpdatedAt: "2026-12-02T09:40:00Z", Body: "# Vault 3\n\n- card3"},
+		{Slug: "pinned", Title: "常驻卡", Scopes: []string{"project:github.com/example/notes-vault", "notes-vault"}, Always: true, UpdatedAt: "2026-12-01T08:00:00Z", Body: "# 常驻卡\n\n- 永远注入"},
 		// Unambiguous repo with 1 primary (9 KB) + 2 related (9 KB each): 2nd related overflows 28 KB.
-		{Slug: "repo-main", Title: "主仓", Scopes: []string{"project:github.com/tsukisic/single"}, Related: []string{"rel-1", "rel-2"}, Body: "# 主仓\n\n" + strings.Repeat("主", 3000) + " TAIL_MAIN"},
+		{Slug: "repo-main", Title: "主仓", Scopes: []string{"project:github.com/example/single"}, Related: []string{"rel-1", "rel-2"}, Body: "# 主仓\n\n" + strings.Repeat("主", 3000) + " TAIL_MAIN"},
 		{Slug: "rel-1", Title: "关联1", Body: "# 关联1\n\n" + strings.Repeat("甲", 3000) + " TAIL_REL1"},
 		{Slug: "rel-2", Title: "关联2", Body: "# 关联2\n\n" + strings.Repeat("乙", 3000) + " TAIL_REL2"},
 	} {
@@ -849,7 +849,7 @@ func TestSessionBudgetRecordsOnlyAdmittedCardsAndPreservesAlways(t *testing.T) {
 
 	// P1-6: Ambiguous deferred session MUST still keep always:true even though it matched scope and 3 primaries existed.
 	obsCtx, err := engine.ContextForSession(ContextInput{
-		Scope:                "project:github.com/tsukisic/obsidian_lib",
+		Scope:                "project:github.com/example/notes-vault",
 		SessionID:            "sess-always",
 		DeferAmbiguousTopics: true,
 	})
@@ -862,7 +862,7 @@ func TestSessionBudgetRecordsOnlyAdmittedCardsAndPreservesAlways(t *testing.T) {
 
 	// P1-4: Only cards that actually fit in 28 KB budget get recorded in route_state.injected_json.
 	singleCtx, err := engine.ContextForSession(ContextInput{
-		Scope:                "project:github.com/tsukisic/single",
+		Scope:                "project:github.com/example/single",
 		SessionID:            "sess-budget",
 		DeferAmbiguousTopics: true,
 	})
@@ -902,7 +902,7 @@ func TestSessionBudgetRecordsOnlyAdmittedCardsAndPreservesAlways(t *testing.T) {
 	engine.JevEndpoint = jevServer.URL
 
 	if err := engine.withRouteState(t.Context(), "sess-full5", "global", func(state *routeState) bool {
-		state.injected = []string{"obs-1", "obs-2", "obs-3", "pinned", "rel-1"}
+		state.injected = []string{"vault-1", "vault-2", "vault-3", "pinned", "rel-1"}
 		return true
 	}); err != nil {
 		t.Fatal(err)
@@ -924,21 +924,21 @@ func TestSessionBudgetRecordsOnlyAdmittedCardsAndPreservesAlways(t *testing.T) {
 	var stderr bytes.Buffer
 	oldOut := hookDispatch(context.Background(), access,
 		hookRequest{host: hookHostCodex, event: hookSessionStart, routeTopics: false},
-		hookPayload{SessionID: "sess-legacy", Cwd: "/Users/akane/project/obsidian_lib"},
+		hookPayload{SessionID: "sess-legacy", Cwd: "/home/dev/project/notes-vault"},
 		&stderr,
 	)
 	oldSpec, _ := oldOut["hookSpecificOutput"].(map[string]any)
-	if oldSpec == nil || !strings.Contains(oldSpec["additionalContext"].(string), "Obs 1") {
+	if oldSpec == nil || !strings.Contains(oldSpec["additionalContext"].(string), "Vault 1") {
 		t.Fatalf("expected legacy session-start without --route-topics to keep static workspace cards, got %#v", oldOut)
 	}
 	newOut := hookDispatch(context.Background(), access,
 		hookRequest{host: hookHostCodex, event: hookSessionStart, routeTopics: true},
-		hookPayload{SessionID: "sess-modern", Cwd: "/Users/akane/project/obsidian_lib"},
+		hookPayload{SessionID: "sess-modern", Cwd: "/home/dev/project/notes-vault"},
 		&stderr,
 	)
 	newSpec, _ := newOut["hookSpecificOutput"].(map[string]any)
-	if newSpec == nil || strings.Contains(newSpec["additionalContext"].(string), "Obs 1") || !strings.Contains(newSpec["additionalContext"].(string), "常驻卡") {
-		t.Fatalf("expected --route-topics session-start to defer obs cards while keeping always:true, got %#v", newOut)
+	if newSpec == nil || strings.Contains(newSpec["additionalContext"].(string), "Vault 1") || !strings.Contains(newSpec["additionalContext"].(string), "常驻卡") {
+		t.Fatalf("expected --route-topics session-start to defer vault cards while keeping always:true, got %#v", newOut)
 	}
 }
 
@@ -953,7 +953,7 @@ func TestConcurrentRouteTopicsScoresOnceBatchesFullBodiesAndRejectsMalformedJev(
 		if _, err := engine.writeTopicCard(MemoryTopicCard{
 			Slug:   slug,
 			Title:  fmt.Sprintf("Card %02d", i),
-			Scopes: []string{"project:github.com/tsukisic/obsidian_lib"},
+			Scopes: []string{"project:github.com/example/notes-vault"},
 			Body:   body,
 		}); err != nil {
 			t.Fatal(err)
@@ -993,7 +993,7 @@ func TestConcurrentRouteTopicsScoresOnceBatchesFullBodiesAndRejectsMalformedJev(
 
 	res, err := engine.RouteTopics(context.Background(), TopicRouteInput{
 		SessionID: "sess-batch",
-		Scope:     "project:github.com/tsukisic/obsidian_lib",
+		Scope:     "project:github.com/example/notes-vault",
 		Prompt:    "find TAIL_MARKER_10",
 		TimeoutMs: 4000,
 	})
@@ -1080,13 +1080,13 @@ func TestConcurrentRouteTopicsScoresOnceBatchesFullBodiesAndRejectsMalformedJev(
 	defer badJev.Close()
 	engine2.JevEndpoint = badJev.URL
 	if _, err := engine2.writeTopicCard(MemoryTopicCard{
-		Slug: "card-01", Title: "Card 01", Scopes: []string{"project:github.com/tsukisic/obsidian_lib"}, Body: "# Card 01\n\n- body",
+		Slug: "card-01", Title: "Card 01", Scopes: []string{"project:github.com/example/notes-vault"}, Body: "# Card 01\n\n- body",
 	}); err != nil {
 		t.Fatal(err)
 	}
 	badRes, err := engine2.RouteTopics(context.Background(), TopicRouteInput{
 		SessionID: "sess-malformed-jev",
-		Scope:     "project:github.com/tsukisic/obsidian_lib",
+		Scope:     "project:github.com/example/notes-vault",
 		Prompt:    "check fallback",
 	})
 	if err != nil {

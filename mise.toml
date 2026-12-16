@@ -12,6 +12,15 @@ run = [
   "go test -short -race -shuffle=on -count=1 ./...",
 ]
 
+[tasks."check:pr"]
+description = "PR verification loop (format, vet, lint, full race tests; skips mod/vuln scan when deps unchanged)"
+run = [
+  "golangci-lint fmt --diff ./...",
+  "go vet ./...",
+  "golangci-lint run ./...",
+  "go test -race -shuffle=on -count=1 ./...",
+]
+
 [tasks."check:full"]
 description = "Full CI verification loop (format, vet, lint, full race tests, mod tidy/verify, govulncheck)"
 run = [

@@ -954,8 +954,8 @@ func (e *MemoryEngine) SelectContextTopics(scope, cwd string, limit int) ([]Memo
 
 // SelectContextTopicsWithMeta also returns primaryCount (the raw number of
 // active cards whose scopes matched (scope, cwd)) so SessionStart can tell an
-// unambiguous single-repo workspace apart from a multi-topic vault like
-// obsidian_lib or a generic global directory.
+// unambiguous single-repo workspace apart from a multi-topic vault
+// or a generic global directory.
 func (e *MemoryEngine) SelectContextTopicsWithMeta(scope, cwd string, limit int) ([]MemoryTopicCard, int, error) {
 	if limit <= 0 {
 		limit = memoryContextMaxTopics
