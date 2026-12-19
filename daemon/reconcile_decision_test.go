@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -68,9 +69,9 @@ func TestReconcilePendingPolicyOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	pending := &policy.EffectivePolicy{}
-	got, pol, ok := d.reconcilePendingModeSwitch(ctx, run, SafetyCheckResult{MatchedCandidate: "pending"}, nil, pending)
-	if !ok || pol != pending || !hasPendingPolicySwitch(run) {
-		t.Fatal("policy-only switch did not promote pending policy")
+	got, pol, err := d.reconcilePendingModeSwitch(ctx, "supervisor", run, SafetyCheckResult{MatchedCandidate: "pending"}, nil, pending)
+	if err != nil || pol != pending || !hasPendingPolicySwitch(run) {
+		t.Fatalf("policy-only switch did not promote pending policy: err=%v pol=%v", err, pol)
 	}
 	saved, found, err := d.store.GetSupervisedRun(ctx, run.SessionID)
 	if err != nil || !found {
@@ -80,5 +81,75 @@ func TestReconcilePendingPolicyOnly(t *testing.T) {
 		if r.ActiveExecMode != run.ActiveExecMode || r.ActiveSandboxPolicyJSON != run.ActiveSandboxPolicyJSON || r.ActivePolicyJSON != run.PendingPolicyJSON || r.PolicySnapshotVersion != policy.PolicySnapshotVersion || hasPendingPolicySwitch(r) || r.PendingSandboxPolicyJSON != "" {
 			t.Errorf("%s run: %+v", name, r)
 		}
+	}
+}
+
+func TestReconcilePendingModeSwitchRollbackAndErrors(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	d, _, run := newTurnReconcileFixture(t)
+	run.ActiveExecMode = "workspace-write"
+	run.ActiveSandboxPolicyJSON = `{"active":true}`
+	run.ActivePolicyJSON = `{"agentsEnabled":false}`
+	run.PendingExecMode = "danger-full-access"
+	run.PendingSandboxPolicyJSON = `{"pending":true}`
+	run.PendingPolicyJSON = `{"agentsEnabled":true}`
+	ctx := t.Context()
+	if err := d.store.UpsertSupervisedRun(ctx, run); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.store.BeginModeSwitchPendingWithPolicy(ctx, run.SessionID, run.PendingExecMode, run.PendingSandboxPolicyJSON, run.PendingPolicyJSON); err != nil {
+		t.Fatal(err)
+	}
+
+	activePol := &policy.EffectivePolicy{}
+	pendingPol := &policy.EffectivePolicy{}
+	got, pol, err := d.reconcilePendingModeSwitch(ctx, "acp", run, SafetyCheckResult{MatchedCandidate: "active"}, activePol, pendingPol)
+	if err != nil {
+		t.Fatalf("rollback returned error: %v", err)
+	}
+	if pol != activePol {
+		t.Fatalf("rollback replaced activePol: got=%p want=%p", pol, activePol)
+	}
+	saved, found, err := d.store.GetSupervisedRun(ctx, run.SessionID)
+	if err != nil || !found {
+		t.Fatalf("read run: found=%t err=%v", found, err)
+	}
+	for name, r := range map[string]SupervisedRun{"returned": got, "stored": saved} {
+		if r.ActiveExecMode != run.ActiveExecMode || r.ActiveSandboxPolicyJSON != run.ActiveSandboxPolicyJSON || r.ActivePolicyJSON != run.ActivePolicyJSON || hasPendingPolicySwitch(r) || r.PendingSandboxPolicyJSON != "" {
+			t.Errorf("%s run after rollback: %+v", name, r)
+		}
+	}
+
+	if _, err := d.store.db.ExecContext(ctx, `
+		CREATE TRIGGER fail_mode_switch BEFORE UPDATE ON supervised_runs
+		BEGIN
+			SELECT RAISE(ABORT, 'mode switch blocked');
+		END;
+	`); err != nil {
+		t.Fatal(err)
+	}
+	gotCommit, polCommit, commitErr := d.reconcilePendingModeSwitch(ctx, "acp", run, SafetyCheckResult{MatchedCandidate: "pending"}, activePol, pendingPol)
+	if commitErr == nil || !strings.Contains(commitErr.Error(), "reconcile pending policy switch") {
+		t.Fatalf("commit error = %v, want wrapped reconcile pending policy switch", commitErr)
+	}
+	if polCommit != activePol || gotCommit.PendingExecMode != run.PendingExecMode || gotCommit.ActiveExecMode != run.ActiveExecMode {
+		t.Fatalf("commit error mutated state: pol=%p run=%+v", polCommit, gotCommit)
+	}
+
+	gotRollback, polRollback, rollbackErr := d.reconcilePendingModeSwitch(ctx, "supervisor", run, SafetyCheckResult{MatchedCandidate: "active"}, activePol, pendingPol)
+	if rollbackErr == nil || !strings.Contains(rollbackErr.Error(), "rollback pending policy switch") {
+		t.Fatalf("rollback error = %v, want wrapped rollback pending policy switch", rollbackErr)
+	}
+	if polRollback != activePol || gotRollback.PendingExecMode != run.PendingExecMode || gotRollback.ActiveExecMode != run.ActiveExecMode {
+		t.Fatalf("rollback error mutated state: pol=%p run=%+v", polRollback, gotRollback)
+	}
+
+	acpEvents, err := d.store.ListDaemonEvents(ctx, 10, "acp")
+	if err != nil || len(acpEvents) == 0 || !strings.Contains(acpEvents[len(acpEvents)-1].Message, "CommitModeSwitchPending") {
+		t.Fatalf("acp persist error event missing: err=%v events=%+v", err, acpEvents)
+	}
+	supEvents, err := d.store.ListDaemonEvents(ctx, 10, "supervisor")
+	if err != nil || len(supEvents) == 0 || !strings.Contains(supEvents[len(supEvents)-1].Message, "RollbackModeSwitchPending") {
+		t.Fatalf("supervisor persist error event missing: err=%v events=%+v", err, supEvents)
 	}
 }
