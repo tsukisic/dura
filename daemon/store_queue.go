@@ -1,0 +1,395 @@
+package daemon
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/tsukisic/dura/internal/policy"
+)
+
+// AddScheduledJob creates or replaces a scheduled job.
+func (s *Store) AddScheduledJob(ctx context.Context, job ScheduledJob) (ScheduledJob, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now().UTC()
+	if job.ExecMode == "" {
+		job.ExecMode = string(policy.SandboxWorkspaceWrite)
+	}
+	if job.CreatedAt == "" {
+		job.CreatedAt = formatTS(now)
+	}
+	job.UpdatedAt = formatTS(now)
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO scheduled_jobs (
+			id, name, schedule, cwd, prompt, exec_mode, model, policy_json, enabled, next_run_at, last_run_at, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			name = excluded.name,
+			schedule = excluded.schedule,
+			cwd = excluded.cwd,
+			prompt = excluded.prompt,
+			exec_mode = excluded.exec_mode,
+			model = excluded.model,
+			policy_json = excluded.policy_json,
+			enabled = excluded.enabled,
+			next_run_at = excluded.next_run_at,
+			updated_at = excluded.updated_at`,
+		job.ID, job.Name, job.Schedule, job.CWD, job.Prompt, job.ExecMode,
+		job.Model, job.PolicyJSON, boolToInt(job.Enabled), job.NextRunAt, job.LastRunAt, job.CreatedAt, job.UpdatedAt,
+	)
+	return job, err
+}
+
+// ListScheduledJobs returns all configured scheduled jobs.
+func (s *Store) ListScheduledJobs(ctx context.Context) ([]ScheduledJob, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, name, schedule, cwd, prompt, exec_mode, model, policy_json, enabled, next_run_at, last_run_at, created_at, updated_at
+		FROM scheduled_jobs ORDER BY created_at ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []ScheduledJob
+	for rows.Next() {
+		var j ScheduledJob
+		var en int
+		if err := rows.Scan(&j.ID, &j.Name, &j.Schedule, &j.CWD, &j.Prompt, &j.ExecMode, &j.Model, &j.PolicyJSON, &en, &j.NextRunAt, &j.LastRunAt, &j.CreatedAt, &j.UpdatedAt); err != nil {
+			return nil, err
+		}
+		j.Enabled = en != 0
+		out = append(out, j)
+	}
+	return out, rows.Err()
+}
+
+// DeleteScheduledJob deletes a scheduled job by ID.
+func (s *Store) DeleteScheduledJob(ctx context.Context, id string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	res, err := s.db.ExecContext(ctx, `DELETE FROM scheduled_jobs WHERE id = ?`, id)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// AdvanceDueJobs atomically advances due scheduled_jobs.next_run_at and inserts
+// deterministic event_queue entries via INSERT OR IGNORE in a SINGLE transaction.
+func (s *Store) AdvanceDueJobs(ctx context.Context, now time.Time, computeNext func(schedule string, from time.Time) (time.Time, error)) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	nowStr := formatTS(now)
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, name, schedule, cwd, prompt, exec_mode, model, policy_json, next_run_at
+		FROM scheduled_jobs
+		WHERE enabled != 0 AND next_run_at <= ?
+		ORDER BY next_run_at ASC`, nowStr)
+	if err != nil {
+		return 0, err
+	}
+	type dueJob struct {
+		id, name, schedule, cwd, prompt, execMode, model, policyJSON, nextRunAt string
+	}
+	var due []dueJob
+	for rows.Next() {
+		var d dueJob
+		if err := rows.Scan(&d.id, &d.name, &d.schedule, &d.cwd, &d.prompt, &d.execMode, &d.model, &d.policyJSON, &d.nextRunAt); err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+		due = append(due, d)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return 0, err
+	}
+
+	inserted := 0
+	for _, j := range due {
+		execMode := strings.TrimSpace(j.execMode)
+		if execMode == "" {
+			execMode = string(policy.SandboxWorkspaceWrite)
+		}
+		eventID := fmt.Sprintf("job:%s:%s", j.id, j.nextRunAt)
+		res, err := tx.ExecContext(ctx, `
+			INSERT OR IGNORE INTO event_queue (
+				id, job_id, cwd, prompt, exec_mode, model, policy_json, status, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			eventID, j.id, j.cwd, j.prompt, execMode, j.model, j.policyJSON, QueueStatusQueued, nowStr, nowStr,
+		)
+		if err != nil {
+			return 0, err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			inserted++
+		}
+		nextAt, err := computeNext(j.schedule, now)
+		if err != nil {
+			return 0, fmt.Errorf("job %s invalid schedule %q: %w", j.id, j.schedule, err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE scheduled_jobs SET next_run_at = ?, last_run_at = ?, updated_at = ? WHERE id = ?`,
+			formatTS(nextAt), nowStr, nowStr, j.id,
+		); err != nil {
+			return 0, err
+		}
+	}
+	return inserted, tx.Commit()
+}
+
+// EnqueueEvent idempotently inserts one event into event_queue (default exec_mode = workspace-write).
+func (s *Store) EnqueueEvent(ctx context.Context, ev QueueEvent) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := formatTS(time.Now())
+	if strings.TrimSpace(ev.ExecMode) == "" {
+		ev.ExecMode = string(policy.SandboxWorkspaceWrite)
+	}
+	if ev.CreatedAt == "" {
+		ev.CreatedAt = now
+	}
+	ev.UpdatedAt = now
+	res, err := s.db.ExecContext(ctx, `
+		INSERT OR IGNORE INTO event_queue (
+			id, job_id, cwd, prompt, exec_mode, model, policy_json, status, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		ev.ID, ev.JobID, ev.CWD, ev.Prompt, ev.ExecMode, ev.Model, ev.PolicyJSON, QueueStatusQueued, ev.CreatedAt, ev.UpdatedAt,
+	)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+const queueEventCols = `
+	id, job_id, cwd, prompt, exec_mode, model, policy_json, status,
+	session_id, session_db, journal_dir, active_attempt_key, result_summary, error,
+	created_at, updated_at, settled_at`
+
+func scanQueueEvent(row interface{ Scan(...any) error }) (QueueEvent, error) {
+	var e QueueEvent
+	err := row.Scan(
+		&e.ID, &e.JobID, &e.CWD, &e.Prompt, &e.ExecMode, &e.Model, &e.PolicyJSON, &e.Status,
+		&e.SessionID, &e.SessionDB, &e.JournalDir, &e.ActiveAttemptKey, &e.ResultSummary, &e.Error,
+		&e.CreatedAt, &e.UpdatedAt, &e.SettledAt,
+	)
+	return e, err
+}
+
+// ClaimNextQueuedEvent atomically claims the oldest queued event whose cwd has
+// no other running event, writing deterministic session_id/session_db/journal_dir
+// and active_attempt_key=eventID in one transaction.
+func (s *Store) ClaimNextQueuedEvent(
+	ctx context.Context,
+	derivePaths func(eventID, cwd string) (sessionID, sessionDB, journalDir string),
+) (QueueEvent, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return QueueEvent{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	row := tx.QueryRowContext(ctx, `
+		SELECT `+queueEventCols+`
+		FROM event_queue q
+		WHERE q.status = ?
+		  AND NOT EXISTS (
+			SELECT 1 FROM event_queue r WHERE r.status = ? AND r.cwd = q.cwd
+		  )
+		  AND NOT EXISTS (
+			SELECT 1 FROM supervised_runs sr
+			WHERE sr.source = 'queue' AND sr.cwd = q.cwd AND sr.state IN (?, ?, ?)
+		  )
+		ORDER BY q.created_at ASC, q.id ASC
+		LIMIT 1`, QueueStatusQueued, QueueStatusRunning, RunStateActive, RunStateBackoff, RunStateParked)
+	ev, err := scanQueueEvent(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return QueueEvent{}, false, nil
+	}
+	if err != nil {
+		return QueueEvent{}, false, err
+	}
+	sessionID, sessionDB, journalDir := derivePaths(ev.ID, ev.CWD)
+	execMode := strings.TrimSpace(ev.ExecMode)
+	if execMode == "" {
+		execMode = string(policy.SandboxWorkspaceWrite)
+	}
+	now := formatTS(time.Now())
+	res, err := tx.ExecContext(ctx, `
+		UPDATE event_queue
+		SET status = ?, session_id = ?, session_db = ?, journal_dir = ?,
+		    active_attempt_key = ?, exec_mode = ?, updated_at = ?
+		WHERE id = ? AND status = ?`,
+		QueueStatusRunning, sessionID, sessionDB, journalDir, ev.ID, execMode, now, ev.ID, QueueStatusQueued,
+	)
+	if err != nil {
+		return QueueEvent{}, false, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return QueueEvent{}, false, nil
+	}
+	ev.Status = QueueStatusRunning
+	ev.SessionID = sessionID
+	ev.SessionDB = sessionDB
+	ev.JournalDir = journalDir
+	ev.ActiveAttemptKey = ev.ID
+	ev.ExecMode = execMode
+	ev.UpdatedAt = now
+	if err := tx.Commit(); err != nil {
+		return QueueEvent{}, false, err
+	}
+	return ev, true, nil
+}
+
+// GetQueueEvent fetches a single event by ID.
+func (s *Store) GetQueueEvent(ctx context.Context, id string) (QueueEvent, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ev, err := scanQueueEvent(s.db.QueryRowContext(ctx, `SELECT `+queueEventCols+` FROM event_queue WHERE id = ?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return QueueEvent{}, false, nil
+	}
+	if err != nil {
+		return QueueEvent{}, false, err
+	}
+	return ev, true, nil
+}
+
+// ListQueueEvents lists queue events optionally filtered by status.
+func (s *Store) ListQueueEvents(ctx context.Context, statuses ...string) ([]QueueEvent, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	query := `SELECT ` + queueEventCols + ` FROM event_queue`
+	var args []any
+	if len(statuses) > 0 {
+		placeholders := make([]string, len(statuses))
+		for i, st := range statuses {
+			placeholders[i] = "?"
+			args = append(args, st)
+		}
+		query += ` WHERE status IN (` + strings.Join(placeholders, ",") + `)`
+	}
+	query += ` ORDER BY created_at ASC, id ASC`
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []QueueEvent
+	for rows.Next() {
+		ev, err := scanQueueEvent(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, ev)
+	}
+	return out, rows.Err()
+}
+
+// SettleQueueEvent settles a running queue event at most once.
+func (s *Store) SettleQueueEvent(ctx context.Context, id, finalStatus, summary, errMsg string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := formatTS(time.Now())
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE event_queue
+		SET status = ?, result_summary = ?, error = ?, settled_at = ?, updated_at = ?
+		WHERE id = ? AND status = ?`,
+		finalStatus, summary, errMsg, now, now, id, QueueStatusRunning,
+	)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// RecordEvent appends a structured operational event into daemon_events.
+func (s *Store) RecordEvent(ctx context.Context, component, kind, sessionID, message, errMsg string, meta map[string]any) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	metaJSON := "{}"
+	if len(meta) > 0 {
+		if b, err := json.Marshal(meta); err == nil {
+			metaJSON = string(b)
+		}
+	}
+	if _, err := s.db.ExecContext(ctx, `
+		INSERT INTO daemon_events (at, component, kind, session_id, message, error, meta_json)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		formatTS(time.Now()), component, kind, sessionID, message, errMsg, metaJSON,
+	); err != nil {
+		slog.Warn("daemon: record event", "component", component, "kind", kind, "session_id", sessionID, "error", err)
+	}
+}
+
+// ListDaemonEvents returns the newest tail daemon_events (oldest-to-newest order).
+func (s *Store) ListDaemonEvents(ctx context.Context, tail int, component string) ([]DaemonEvent, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if tail <= 0 {
+		tail = 50
+	}
+	if tail > 1000 {
+		tail = 1000
+	}
+	component = strings.TrimSpace(component)
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if component != "" {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, at, component, kind, session_id, message, error, meta_json
+			FROM daemon_events WHERE component = ? ORDER BY id DESC LIMIT ?`, component, tail)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, at, component, kind, session_id, message, error, meta_json
+			FROM daemon_events ORDER BY id DESC LIMIT ?`, tail)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []DaemonEvent
+	for rows.Next() {
+		var ev DaemonEvent
+		if err := rows.Scan(&ev.ID, &ev.At, &ev.Component, &ev.Kind, &ev.SessionID, &ev.Message, &ev.Error, &ev.MetaJSON); err != nil {
+			return nil, err
+		}
+		out = append(out, ev)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	slices.Reverse(out)
+	return out, nil
+}
