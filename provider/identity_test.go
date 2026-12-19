@@ -93,7 +93,7 @@ func TestStreamDelegatedTokenFailureNeverFallsBackAndRedactsEcho(t *testing.T) {
 	}
 
 	// Echoed dynamic token in upstream error body must be redacted.
-	secretToken := "dyn-secret-xyz-987"
+	secretToken := "dyn-secret-xyz-987" //gitleaks:allow
 	echoCtx := agent.WithCredentialFunc(context.Background(), func(context.Context, agent.CredentialRequest) (string, error) {
 		return secretToken, nil
 	})
