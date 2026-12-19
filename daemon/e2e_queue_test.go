@@ -217,7 +217,7 @@ func TestE2E4_QueueCrashPointsAndNeedsAttentionRecovery(t *testing.T) {
 		if err != nil || !ok {
 			t.Fatalf("GetSupervisedRun: ok=%v err=%v", ok, err)
 		}
-		if run1.State != daemon.RunStateNeedsAttention || run1.Reason != "auth_or_config_error" || run1.IncidentSeq != 1 || run1.LastError == "" {
+		if run1.State != daemon.RunStateNeedsAttention || run1.Reason != "auth_or_config_error" || run1.IncidentSeq != 1 || run1.LastError == "" { //gitleaks:allow
 			t.Fatalf("unexpected needs_attention run: %+v", run1)
 		}
 
