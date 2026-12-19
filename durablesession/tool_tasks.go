@@ -291,14 +291,45 @@ func (s *Session) enterExecute(ctx context.Context, task *durable.TaskContext, p
 		defer release()
 		ctx = locked
 	}
-	if recovering {
+
+	intent, point, settled, err := s.prepareOrRecoverToolIntent(ctx, task, prep, intent, recovery)
+	if err != nil || settled {
+		return err
+	}
+	prep.point = point
+	block := input.Call.Block
+	s.emit(agent.Event{Type: agent.EventToolExecutionStart, ToolCallID: block.ID, ToolName: block.Name, Block: &block})
+	current, err := s.rt.GetTask(context.WithoutCancel(ctx), intent.TaskID)
+	if err != nil {
+		return err
+	}
+	if current.CancelRequested && !recovering && prep.snapshot.Phase == toolCallPhase {
+		err := s.finishEffect(ctx, task, prep, intent, durable.ToolSkipped, toolTaskResult{Skipped: true}, agent.SkippedToolCall)
+		if err == nil {
+			cleanupPreImage(context.WithoutCancel(ctx), recovery, intent.SnapshotRef)
+		}
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if tool, ok := prep.binding.tool.(durabletool.DurableTool); ok {
+		return s.runDurableTool(ctx, task, prep, intent, tool)
+	}
+	return s.executeAndSettleBoundTool(ctx, task, prep, intent, recovery)
+}
+
+// settled tells the caller to stop after finishEffect or failToolTask, even on a nil error.
+func (s *Session) prepareOrRecoverToolIntent(ctx context.Context, task *durable.TaskContext, prep preparedToolTask, intent durable.ToolIntent, recovery *durable.ToolRecovery) (durable.ToolIntent, toolCheckpoint, bool, error) {
+	input, point := prep.input, prep.point
+	if prep.snapshot.Phase == toolExecutePhase {
 		record, err := s.readToolRecord(ctx, intent.TaskID, intent.Key)
 		if err != nil {
-			return err
+			return intent, point, false, err
 		}
 		if record.Status != durable.ToolIntentStatus || record.Intent.ID != point.IntentID ||
 			record.Intent.CanonicalPath != intent.CanonicalPath || record.Intent.Replay != intent.Replay {
-			return errors.New("tool checkpoint and intent disagree")
+			return intent, point, false, errors.New("tool checkpoint and intent disagree")
 		}
 		intent = record.Intent
 		switch intent.Replay {
@@ -307,26 +338,26 @@ func (s *Session) enterExecute(ctx context.Context, task *durable.TaskContext, p
 			if point.Park != nil || point.Wake != nil {
 				reason = withCleanupError(reason, s.cancelToolInvocation(ctx, task, input, point, prep.binding))
 			}
-			return s.finishEffect(ctx, task, prep, intent, durable.ToolInterrupted, toolTaskResult{}, reason)
+			return intent, point, true, s.finishEffect(ctx, task, prep, intent, durable.ToolInterrupted, toolTaskResult{}, reason)
 		case durable.ReplayContained:
 			if err := recovery.Recover(ctx, intent); err != nil {
-				return fmt.Errorf("rollback pre-image: %w", err)
+				return intent, point, false, fmt.Errorf("rollback pre-image: %w", err)
 			}
 		}
 		if err := task.Commit(ctx, func(tx *durable.Tx) error {
 			s.startToolProgressTx(tx, intent.TaskID, input.RequestID, input.Index)
 			return nil
 		}); err != nil {
-			return err
+			return intent, point, false, err
 		}
 	} else {
 		if recovery != nil {
 			ref, err := recovery.Prepare(ctx, intent.Key, bytes.Clone(intent.Arguments))
 			if err != nil {
-				return s.failToolTask(ctx, task, input, fmt.Sprintf("prepare pre-image: %v", err))
+				return intent, point, true, s.failToolTask(ctx, task, input, fmt.Sprintf("prepare pre-image: %v", err))
 			}
 			if ref == "" {
-				return s.failToolTask(ctx, task, input, "prepare pre-image returned an empty reference")
+				return intent, point, true, s.failToolTask(ctx, task, input, "prepare pre-image returned an empty reference")
 			}
 			intent.SnapshotRef = ref
 		}
@@ -357,31 +388,16 @@ func (s *Session) enterExecute(ctx context.Context, task *durable.TaskContext, p
 		}); err != nil {
 			cleanupPreImage(context.WithoutCancel(ctx), recovery, intent.SnapshotRef)
 			if leaseConflict != nil {
-				return s.failToolTask(ctx, task, input, leaseConflict.Error())
+				return intent, point, true, s.failToolTask(ctx, task, input, leaseConflict.Error())
 			}
-			return err
+			return intent, point, false, err
 		}
 	}
-	prep.point = point
-	block := input.Call.Block
-	s.emit(agent.Event{Type: agent.EventToolExecutionStart, ToolCallID: block.ID, ToolName: block.Name, Block: &block})
-	current, err := s.rt.GetTask(context.WithoutCancel(ctx), intent.TaskID)
-	if err != nil {
-		return err
-	}
-	if current.CancelRequested && !recovering && prep.snapshot.Phase == toolCallPhase {
-		err := s.finishEffect(ctx, task, prep, intent, durable.ToolSkipped, toolTaskResult{Skipped: true}, agent.SkippedToolCall)
-		if err == nil {
-			cleanupPreImage(context.WithoutCancel(ctx), recovery, intent.SnapshotRef)
-		}
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if tool, ok := prep.binding.tool.(durabletool.DurableTool); ok {
-		return s.runDurableTool(ctx, task, prep, intent, tool)
-	}
+
+	return intent, point, false, nil
+}
+
+func (s *Session) executeAndSettleBoundTool(ctx context.Context, task *durable.TaskContext, prep preparedToolTask, intent durable.ToolIntent, recovery *durable.ToolRecovery) error {
 	message, execErr := s.executeBoundTool(ctx, prep, intent)
 	status := durable.ToolCompleted
 	reason := ""
@@ -397,7 +413,7 @@ func (s *Session) enterExecute(ctx context.Context, task *durable.TaskContext, p
 		}
 	}
 	receipt := toolTaskResult{Result: durabletool.ToolResult{Output: message.Content, IsError: message.IsError}}
-	err = s.finishEffect(ctx, task, prep, intent, status, receipt, reason)
+	err := s.finishEffect(ctx, task, prep, intent, status, receipt, reason)
 	switch {
 	case err == nil:
 		cleanupPreImage(context.WithoutCancel(ctx), recovery, intent.SnapshotRef)
@@ -409,7 +425,7 @@ func (s *Session) enterExecute(ctx context.Context, task *durable.TaskContext, p
 				return errors.Join(err, fmt.Errorf("rollback pre-image: %w", rbErr))
 			}
 		}
-		if rewindErr := s.rewindRolledBack(ctx, recovery, intent, input, point); rewindErr != nil {
+		if rewindErr := s.rewindRolledBack(ctx, recovery, intent, prep.input, prep.point); rewindErr != nil {
 			err = errors.Join(err, fmt.Errorf("rewind rolled-back intent: %w", rewindErr))
 		}
 	}

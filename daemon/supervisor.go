@@ -479,21 +479,7 @@ func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTermi
 	requireFPCheck := false
 	if (hasLiveTasks || hasPendingChildIntents || hasPendingMode) && !run.EphemeralMCPBound && raw.Exists && !raw.Uninitialized {
 		requireFPCheck = true
-		activeCand, activeCloser, err := d.buildToolCandidate(ctx, "active", SessionOpenParams{
-			SessionID:           run.SessionID,
-			SessionDB:           run.SessionDB,
-			JournalDir:          run.JournalDir,
-			CWD:                 run.CWD,
-			Source:              run.Source,
-			ExecMode:            run.ActiveExecMode,
-			Model:               run.Model,
-			Policy:              activePol,
-			AcknowledgedIntents: run.AcknowledgedIntentSet(),
-			// Only fall back to hasSubagentDocument(raw) for legacy runs that lack
-			// an explicit persisted EffectivePolicy snapshot; an explicit policy
-			// snapshot (including AgentsEnabled=false) is authoritative.
-			EnableSubagents: activePol == nil && hasSubagentDocument(raw),
-		}, raw)
+		activeCand, activeCloser, err := d.buildToolCandidate(ctx, "active", sessionOpenParamsForRun(run, raw, run.ActiveExecMode, activePol, nil), raw)
 		if err == nil {
 			candidates = append(candidates, activeCand)
 			if activeCloser != nil {
@@ -503,18 +489,7 @@ func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTermi
 			candidateBuildErrs = append(candidateBuildErrs, fmt.Errorf("active candidate: %w", err))
 		}
 		if hasPendingMode {
-			pendingCand, pendingCloser, err := d.buildToolCandidate(ctx, "pending", SessionOpenParams{
-				SessionID:           run.SessionID,
-				SessionDB:           run.SessionDB,
-				JournalDir:          run.JournalDir,
-				CWD:                 run.CWD,
-				Source:              run.Source,
-				ExecMode:            run.PendingExecMode,
-				Model:               run.Model,
-				Policy:              pendingPol,
-				AcknowledgedIntents: run.AcknowledgedIntentSet(),
-				EnableSubagents:     pendingPol == nil && hasSubagentDocument(raw),
-			}, raw)
+			pendingCand, pendingCloser, err := d.buildToolCandidate(ctx, "pending", sessionOpenParamsForRun(run, raw, run.PendingExecMode, pendingPol, nil), raw)
 			if err == nil {
 				candidates = append(candidates, pendingCand)
 				if pendingCloser != nil {
@@ -563,49 +538,18 @@ func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTermi
 
 	// Reconcile pending_* mode switch if present.
 	if hasPendingMode {
-		if verdict.MatchedCandidate == "pending" {
-			if cErr := d.store.CommitModeSwitchPending(ctx, run.SessionID); cErr != nil {
-				d.recordPersistError(ctx, "supervisor", "CommitModeSwitchPending", run.SessionID, cErr, map[string]any{"pendingMode": run.PendingExecMode})
-				return
-			}
-			if run.PendingExecMode != "" {
-				run.ActiveExecMode = run.PendingExecMode
-				run.ActiveSandboxPolicyJSON = run.PendingSandboxPolicyJSON
-			}
-			if run.PendingPolicyJSON != "" {
-				run.ActivePolicyJSON = run.PendingPolicyJSON
-				run.PolicySnapshotVersion = policy.PolicySnapshotVersion
-			}
-			activePol = pendingPol
-		} else {
-			if rErr := d.store.RollbackModeSwitchPending(ctx, run.SessionID); rErr != nil {
-				d.recordPersistError(ctx, "supervisor", "RollbackModeSwitchPending", run.SessionID, rErr, map[string]any{"pendingMode": run.PendingExecMode})
-				return
-			}
+		run, activePol, ok = d.reconcilePendingModeSwitch(ctx, run, verdict, activePol, pendingPol)
+		if !ok {
+			return
 		}
-		run.PendingExecMode = ""
-		run.PendingSandboxPolicyJSON = ""
-		run.PendingPolicyJSON = ""
 	}
-
-	// A crash after settling the original ACP receipt can leave an accepted
-	// follow-up in the inbox before its generation is admitted.
-	queuedACP := run.Source == "acp" && !terminalBgOnly && run.State != RunStateBackoff &&
-		rootActive == 0 && stateErr == nil && slices.ContainsFunc(raw.Submissions, func(sub durable.TurnSubmission) bool {
-		return sub.ConversationID == durable.RootConversationID && sub.Kind == durable.SubmissionKindInput && sub.Status == durable.SubmissionQueued
-	}) && slices.ContainsFunc(raw.Submissions, func(sub durable.TurnSubmission) bool {
-		return sub.IsPrimary && sub.ConversationID == durable.RootConversationID && sub.TurnKey == run.ActiveAttemptKey && sub.Status == durable.SubmissionCompleted
+	action := decideReconcileAction(reconcileDecisionInput{
+		run: run, now: now, terminalBgOnly: terminalBgOnly, hasLiveRoot: hasLiveRoot,
+		rootActive: rootActive, rootAborted: rootAborted, stateErr: stateErr,
+		hasLiveTasks: hasLiveTasks, submissions: raw.Submissions,
 	})
-
-	// An interrupted interactive turn (approval mode "external" or "ask") must
-	// be driven by an attached ACP client. Leave the kernel checkpoint available
-	// for explicit resume so unattended background replay never fails closed on
-	// missing approval bridge.
-	effectiveApproval := strings.ToLower(strings.TrimSpace(run.ApprovalMode))
-	if effectiveApproval == "" {
-		effectiveApproval = approvalModeAuto
-	}
-	if (hasLiveRoot || queuedACP) && isSupervisedRunLive(run.State) && effectiveApproval != approvalModeAuto && !rootAborted {
+	switch action {
+	case reconcileActionParkForACPClient:
 		const reason = "acp_client_required"
 		if run.State != RunStateParked || run.Reason != reason {
 			if err := d.store.TransitionParked(ctx, run.SessionID, reason, time.Time{}); err != nil {
@@ -613,77 +557,35 @@ func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTermi
 			}
 		}
 		return
-	}
 
-	// If this run is already terminal/idle, only take over detached background
-	// tasks (without mutating the settled root run or event_queue).
-	if !isSupervisedRunLive(run.State) {
-		if hasLiveTasks && !hasLiveRoot && stateErr == nil {
-			sess, openErr := d.factory.OpenSession(ctx, SessionOpenParams{
-				SessionID:           run.SessionID,
-				SessionDB:           run.SessionDB,
-				JournalDir:          run.JournalDir,
-				CWD:                 run.CWD,
-				Source:              run.Source,
-				approvalMode:        run.ApprovalMode,
-				ExecMode:            run.ActiveExecMode,
-				Model:               run.Model,
-				Policy:              activePol,
-				Owner:               owner,
-				AcknowledgedIntents: run.AcknowledgedIntentSet(),
-				EnableSubagents:     activePol == nil && hasSubagentDocument(raw),
-			})
-			if openErr != nil {
-				d.store.RecordEvent(ctx, "supervisor", "open_error", run.SessionID, "OpenSession for detached background recovery failed", openErr.Error(), nil)
-				return
-			}
-			owner = nil // consumed by sess
-			d.store.RecordEvent(ctx, "supervisor", "resume_background", run.SessionID, "resuming detached durable background tasks", "", map[string]any{"liveTasks": len(raw.LiveTasks)})
-			backgroundOwnsSession = true
-			d.handoffBackgroundSession(ctx, run.SessionID, checkedKey, sess)
+	case reconcileActionResumeDetachedBackground:
+		// If this run is already terminal/idle, only take over detached background
+		// tasks (without mutating the settled root run or event_queue).
+		sess, openErr := d.factory.OpenSession(ctx, sessionOpenParamsForRun(run, raw, run.ActiveExecMode, activePol, owner))
+		if openErr != nil {
+			d.store.RecordEvent(ctx, "supervisor", "open_error", run.SessionID, "OpenSession for detached background recovery failed", openErr.Error(), nil)
 			return
 		}
+		owner = nil // consumed by sess
+		d.store.RecordEvent(ctx, "supervisor", "resume_background", run.SessionID, "resuming detached durable background tasks", "", map[string]any{"liveTasks": len(raw.LiveTasks)})
+		backgroundOwnsSession = true
+		d.handoffBackgroundSession(ctx, run.SessionID, checkedKey, sess)
+		return
+
+	case reconcileActionNoop, reconcileActionWaitBackoff:
 		closeOwner()
 		return
-	}
-	if run.State == RunStateBackoff && run.NextRetryAt != "" {
-		if retryAt, parseErr := time.Parse(time.RFC3339Nano, run.NextRetryAt); parseErr == nil && now.Before(retryAt) {
-			closeOwner()
-			return
-		}
-	}
-
-	// Independent background work cannot supply the outcome of the root turn.
-	// A due retry still needs foreground admission when only background tasks live.
-	backgroundOnly := hasLiveTasks && !hasLiveRoot && !queuedACP && stateErr == nil
-	if backgroundOnly && run.Source == "queue" && run.State == RunStateActive &&
-		!slices.ContainsFunc(raw.Submissions, func(sub durable.TurnSubmission) bool {
-			return sub.IsPrimary && sub.ConversationID == durable.RootConversationID && sub.TurnKey == run.ActiveAttemptKey
-		}) {
+	case reconcileActionSkipUnadmittedQueueBackground:
 		return
-	}
-	if queuedACP || (hasLiveTasks && (!backgroundOnly || run.State != RunStateBackoff)) {
-		sess, openErr := d.factory.OpenSession(ctx, SessionOpenParams{
-			SessionID:           run.SessionID,
-			SessionDB:           run.SessionDB,
-			JournalDir:          run.JournalDir,
-			CWD:                 run.CWD,
-			Source:              run.Source,
-			approvalMode:        run.ApprovalMode,
-			ExecMode:            run.ActiveExecMode,
-			Model:               run.Model,
-			Policy:              activePol,
-			Owner:               owner,
-			AcknowledgedIntents: run.AcknowledgedIntentSet(),
-			EnableSubagents:     activePol == nil && hasSubagentDocument(raw),
-		})
+	case reconcileActionResumeLiveForeground, reconcileActionResumeLiveBackgroundOnly:
+		sess, openErr := d.factory.OpenSession(ctx, sessionOpenParamsForRun(run, raw, run.ActiveExecMode, activePol, owner))
 		if openErr != nil {
 			d.store.RecordEvent(ctx, "supervisor", "open_error", run.SessionID, "OpenSession for Resume failed", openErr.Error(), nil)
 			return
 		}
 		owner = nil // consumed by sess
 		d.store.RecordEvent(ctx, "supervisor", "resume_start", run.SessionID, "resuming live durable tasks", "", map[string]any{"liveTasks": len(raw.LiveTasks)})
-		if backgroundOnly {
+		if action == reconcileActionResumeLiveBackgroundOnly {
 			d.classifySettledRun(ctx, run, raw)
 			backgroundOwnsSession = true
 			d.handoffBackgroundSession(ctx, run.SessionID, "", sess)
@@ -704,10 +606,8 @@ func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTermi
 		}
 		d.finishRecoveredTurn(ctx, sess, run, key, resumeErr)
 		return
-	}
-
-	// Admit a due retry using the same OwnerHandle.
-	if run.State == RunStateBackoff {
+	case reconcileActionRetryBackoff:
+		// Admit a due retry using the same OwnerHandle.
 		if run.BaseTurnKey == "" {
 			if tErr := d.store.TransitionTerminal(ctx, run.SessionID, RunStateFailed, "missing_base_turn_key", "cannot retry backoff without base_turn_key"); tErr != nil {
 				d.recordPersistError(ctx, "supervisor", "TransitionTerminal", run.SessionID, tErr, map[string]any{"state": RunStateFailed, "reason": "missing_base_turn_key"})
@@ -718,20 +618,7 @@ func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTermi
 		if mErr := d.store.MarkTurnActive(ctx, run.SessionID, run.BaseTurnKey, nextAttemptKey, run.EphemeralMCPBound); mErr != nil {
 			d.recordPersistError(ctx, "supervisor", "MarkTurnActive", run.SessionID, mErr, map[string]any{"nextAttemptKey": nextAttemptKey})
 		}
-		sess, openErr := d.factory.OpenSession(ctx, SessionOpenParams{
-			SessionID:           run.SessionID,
-			SessionDB:           run.SessionDB,
-			JournalDir:          run.JournalDir,
-			CWD:                 run.CWD,
-			Source:              run.Source,
-			approvalMode:        run.ApprovalMode,
-			ExecMode:            run.ActiveExecMode,
-			Model:               run.Model,
-			Policy:              activePol,
-			Owner:               owner,
-			AcknowledgedIntents: run.AcknowledgedIntentSet(),
-			EnableSubagents:     activePol == nil && hasSubagentDocument(raw),
-		})
+		sess, openErr := d.factory.OpenSession(ctx, sessionOpenParamsForRun(run, raw, run.ActiveExecMode, activePol, owner))
 		if openErr != nil {
 			d.store.RecordEvent(ctx, "supervisor", "open_error", run.SessionID, "OpenSession for RetryFailedTurn failed", openErr.Error(), nil)
 			return
@@ -746,10 +633,143 @@ func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTermi
 		retryErr := sess.RetryFailedTurn(ctx, run.BaseTurnKey, nextAttemptKey)
 		d.finishRecoveredTurn(ctx, sess, run, nextAttemptKey, retryErr)
 		return
+	case reconcileActionClassifySettled:
+		// No live work remains. Reconcile the persisted turn receipt.
+		d.classifySettledRun(ctx, run, raw)
+	}
+}
+
+func sessionOpenParamsForRun(run SupervisedRun, raw durable.RawInspection, mode string, pol *policy.EffectivePolicy, owner *durable.OwnerHandle) SessionOpenParams {
+	params := SessionOpenParams{
+		SessionID:           run.SessionID,
+		SessionDB:           run.SessionDB,
+		JournalDir:          run.JournalDir,
+		CWD:                 run.CWD,
+		Source:              run.Source,
+		ExecMode:            mode,
+		Model:               run.Model,
+		Policy:              pol,
+		AcknowledgedIntents: run.AcknowledgedIntentSet(),
+		// Only fall back to hasSubagentDocument(raw) for legacy runs that lack
+		// an explicit persisted EffectivePolicy snapshot; an explicit policy
+		// snapshot (including AgentsEnabled=false) is authoritative.
+		EnableSubagents: pol == nil && hasSubagentDocument(raw),
+		Owner:           owner,
+	}
+	// Fingerprint candidates have neither ownership nor an approval bridge.
+	if owner != nil {
+		params.approvalMode = run.ApprovalMode
+	}
+	return params
+}
+
+func (d *Daemon) reconcilePendingModeSwitch(ctx context.Context, run SupervisedRun, verdict SafetyCheckResult, activePol, pendingPol *policy.EffectivePolicy) (SupervisedRun, *policy.EffectivePolicy, bool) {
+	if verdict.MatchedCandidate == "pending" {
+		if cErr := d.store.CommitModeSwitchPending(ctx, run.SessionID); cErr != nil {
+			d.recordPersistError(ctx, "supervisor", "CommitModeSwitchPending", run.SessionID, cErr, map[string]any{"pendingMode": run.PendingExecMode})
+			return run, activePol, false
+		}
+		if run.PendingExecMode != "" {
+			run.ActiveExecMode = run.PendingExecMode
+			run.ActiveSandboxPolicyJSON = run.PendingSandboxPolicyJSON
+		}
+		if run.PendingPolicyJSON != "" {
+			run.ActivePolicyJSON = run.PendingPolicyJSON
+			run.PolicySnapshotVersion = policy.PolicySnapshotVersion
+		}
+		activePol = pendingPol
+	} else {
+		if rErr := d.store.RollbackModeSwitchPending(ctx, run.SessionID); rErr != nil {
+			d.recordPersistError(ctx, "supervisor", "RollbackModeSwitchPending", run.SessionID, rErr, map[string]any{"pendingMode": run.PendingExecMode})
+			return run, activePol, false
+		}
+	}
+	run.PendingExecMode = ""
+	run.PendingSandboxPolicyJSON = ""
+	run.PendingPolicyJSON = ""
+
+	return run, activePol, true
+}
+
+type reconcileAction uint8
+
+const (
+	reconcileActionNoop reconcileAction = iota
+	reconcileActionParkForACPClient
+	reconcileActionResumeDetachedBackground
+	reconcileActionWaitBackoff
+	reconcileActionSkipUnadmittedQueueBackground
+	reconcileActionResumeLiveBackgroundOnly
+	reconcileActionResumeLiveForeground
+	reconcileActionRetryBackoff
+	reconcileActionClassifySettled
+)
+
+type reconcileDecisionInput struct {
+	run            SupervisedRun
+	now            time.Time
+	terminalBgOnly bool // Captured before resolving any pending policy switch.
+	hasLiveRoot    bool
+	hasLiveTasks   bool
+	rootActive     durable.TaskID
+	rootAborted    bool
+	stateErr       error
+	submissions    []durable.TurnSubmission
+}
+
+func decideReconcileAction(in reconcileDecisionInput) reconcileAction {
+	run := in.run
+	// A crash after settling the original ACP receipt can leave an accepted
+	// follow-up in the inbox before its generation is admitted.
+	queuedACP := run.Source == "acp" && !in.terminalBgOnly && run.State != RunStateBackoff &&
+		in.rootActive == 0 && in.stateErr == nil && slices.ContainsFunc(in.submissions, func(sub durable.TurnSubmission) bool {
+		return sub.ConversationID == durable.RootConversationID && sub.Kind == durable.SubmissionKindInput && sub.Status == durable.SubmissionQueued
+	}) && slices.ContainsFunc(in.submissions, func(sub durable.TurnSubmission) bool {
+		return sub.IsPrimary && sub.ConversationID == durable.RootConversationID && sub.TurnKey == run.ActiveAttemptKey && sub.Status == durable.SubmissionCompleted
+	})
+
+	// An interrupted interactive turn (approval mode "external" or "ask") must
+	// be driven by an attached ACP client. Leave the kernel checkpoint available
+	// for explicit resume so unattended background replay never fails closed on
+	// missing approval bridge.
+	effectiveApproval := strings.ToLower(strings.TrimSpace(run.ApprovalMode))
+	if effectiveApproval == "" {
+		effectiveApproval = approvalModeAuto
+	}
+	if (in.hasLiveRoot || queuedACP) && isSupervisedRunLive(run.State) && effectiveApproval != approvalModeAuto && !in.rootAborted {
+		return reconcileActionParkForACPClient
+	}
+	if !isSupervisedRunLive(run.State) {
+		if in.hasLiveTasks && !in.hasLiveRoot && in.stateErr == nil {
+			return reconcileActionResumeDetachedBackground
+		}
+		return reconcileActionNoop
+	}
+	if run.State == RunStateBackoff && run.NextRetryAt != "" {
+		if retryAt, parseErr := time.Parse(time.RFC3339Nano, run.NextRetryAt); parseErr == nil && in.now.Before(retryAt) {
+			return reconcileActionWaitBackoff
+		}
 	}
 
-	// No live work remains. Reconcile the persisted turn receipt.
-	d.classifySettledRun(ctx, run, raw)
+	// Independent background work cannot supply the outcome of the root turn.
+	// A due retry still needs foreground admission when only background tasks live.
+	backgroundOnly := in.hasLiveTasks && !in.hasLiveRoot && !queuedACP && in.stateErr == nil
+	if backgroundOnly && run.Source == "queue" && run.State == RunStateActive &&
+		!slices.ContainsFunc(in.submissions, func(sub durable.TurnSubmission) bool {
+			return sub.IsPrimary && sub.ConversationID == durable.RootConversationID && sub.TurnKey == run.ActiveAttemptKey
+		}) {
+		return reconcileActionSkipUnadmittedQueueBackground
+	}
+	if backgroundOnly && run.State != RunStateBackoff {
+		return reconcileActionResumeLiveBackgroundOnly
+	}
+	if queuedACP || (in.hasLiveTasks && !backgroundOnly) {
+		return reconcileActionResumeLiveForeground
+	}
+	if run.State == RunStateBackoff {
+		return reconcileActionRetryBackoff
+	}
+	return reconcileActionClassifySettled
 }
 
 func nextRetryAttemptKey(run SupervisedRun) string {
