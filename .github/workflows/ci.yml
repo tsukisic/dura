@@ -78,19 +78,12 @@ jobs:
           CHANGED_FILES=$(git diff --name-only "$RANGE")
           printf 'Changed files:\n%s\n' "$CHANGED_FILES"
 
-          if [ "$EVENT_NAME" = "push" ]; then
-            RUN_CHECK=true
-            RUN_VULN=true
-          elif [ -z "$CHANGED_FILES" ]; then
-            RUN_CHECK=true
+          if [ -n "$CHANGED_FILES" ] && ! grep -qvE '^(README\.md|LICENSE|docs/.*|.*\.md)$' <<<"$CHANGED_FILES"; then
+            RUN_CHECK=false
             RUN_VULN=false
           else
-            if grep -qvE '^(README\.md|LICENSE|docs/.*|.*\.md)$' <<<"$CHANGED_FILES"; then
-              RUN_CHECK=true
-            else
-              RUN_CHECK=false
-            fi
-            if grep -qE '^(go\.mod$|go\.sum$|mise\.toml$|\.github/workflows/)' <<<"$CHANGED_FILES"; then
+            RUN_CHECK=true
+            if [ "$EVENT_NAME" = "push" ] || grep -qE '^(go\.mod$|go\.sum$|mise\.toml$|\.github/workflows/|scripts/)' <<<"$CHANGED_FILES"; then
               RUN_VULN=true
             else
               RUN_VULN=false
@@ -151,3 +144,84 @@ jobs:
         with:
           install_args: go
       - run: go test -race -count=1 -v ./codingtools -run 'TestMacOSSeatbelt|TestBashGuard|TestCheckDestructiveBashCommand|TestDestructiveBashGuard'
+
+  secrets:
+    name: Gitleaks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/gitleaks-v8.30.0
+          key: gitleaks-linux-x64-v8.30.0
+      - name: Scan changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before || '' }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          GITLEAKS="$HOME/.cache/gitleaks-v8.30.0/gitleaks"
+          if [ ! -x "$GITLEAKS" ]; then
+            mkdir -p "$HOME/.cache/gitleaks-v8.30.0"
+            curl -fsSL https://github.com/gitleaks/gitleaks/releases/download/v8.30.0/gitleaks_8.30.0_linux_x64.tar.gz -o gitleaks.tar.gz
+            # SHA-256 from the v8.30.0 official release checksums file.
+            echo '79a3ab579b53f71efd634f3aaf7e04a0fa0cf206b7ed434638d1547a2470a66e  gitleaks.tar.gz' | sha256sum -c -
+            tar xzf gitleaks.tar.gz -C "$HOME/.cache/gitleaks-v8.30.0" gitleaks
+            rm -f gitleaks.tar.gz
+          fi
+          bash scripts/test-gitleaks.sh "$GITLEAKS"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] \
+            || [ -z "$BASE" ] \
+            || [ "$BASE" = "0000000000000000000000000000000000000000" ] \
+            || ! git rev-parse --verify "${BASE}^{commit}" >/dev/null 2>&1; then
+            "$GITLEAKS" git --redact --log-opts="-n 1 $HEAD" .
+          else
+            "$GITLEAKS" git --redact --log-opts="${BASE}..${HEAD}" .
+          fi
+
+  acceptance:
+    name: CI acceptance
+    if: always()
+    needs: [scope, check, macos-seatbelt, secrets]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify required job outcomes
+        env:
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          RUN_CHECK: ${{ needs.scope.outputs.run_check }}
+          CHECK_RESULT: ${{ needs.check.result }}
+          MACOS_SEATBELT: ${{ needs.scope.outputs.macos_seatbelt }}
+          MACOS_RESULT: ${{ needs.macos-seatbelt.result }}
+          SECRETS_RESULT: ${{ needs.secrets.result }}
+        run: |
+          set -euo pipefail
+          fail() {
+            echo "CI acceptance failed: $*" >&2
+            exit 1
+          }
+          [ "$SCOPE_RESULT" = "success" ] || fail "scope=$SCOPE_RESULT"
+          [ "$SECRETS_RESULT" = "success" ] || fail "secrets=$SECRETS_RESULT"
+
+          check_job() {
+            local name="$1" needed="$2" result="$3"
+            case "$needed" in
+              true)
+                [ "$result" = "success" ] || fail "$name required=true result=$result"
+                ;;
+              false)
+                [ "$result" = "success" ] || [ "$result" = "skipped" ] || fail "$name required=false result=$result"
+                ;;
+              *)
+                fail "$name invalid needed=$needed"
+                ;;
+            esac
+          }
+
+          check_job "check:full" "$RUN_CHECK" "$CHECK_RESULT"
+          check_job "macos-seatbelt" "$MACOS_SEATBELT" "$MACOS_RESULT"
+          echo "CI acceptance passed (check=$CHECK_RESULT macos=$MACOS_RESULT secrets=$SECRETS_RESULT)"
