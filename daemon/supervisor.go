@@ -538,8 +538,9 @@ func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTermi
 
 	// Reconcile pending_* mode switch if present.
 	if hasPendingMode {
-		run, activePol, ok = d.reconcilePendingModeSwitch(ctx, run, verdict, activePol, pendingPol)
-		if !ok {
+		var modeErr error
+		run, activePol, modeErr = d.reconcilePendingModeSwitch(ctx, "supervisor", run, verdict, activePol, pendingPol)
+		if modeErr != nil {
 			return
 		}
 	}
@@ -663,11 +664,11 @@ func sessionOpenParamsForRun(run SupervisedRun, raw durable.RawInspection, mode 
 	return params
 }
 
-func (d *Daemon) reconcilePendingModeSwitch(ctx context.Context, run SupervisedRun, verdict SafetyCheckResult, activePol, pendingPol *policy.EffectivePolicy) (SupervisedRun, *policy.EffectivePolicy, bool) {
+func (d *Daemon) reconcilePendingModeSwitch(ctx context.Context, source string, run SupervisedRun, verdict SafetyCheckResult, activePol, pendingPol *policy.EffectivePolicy) (SupervisedRun, *policy.EffectivePolicy, error) {
 	if verdict.MatchedCandidate == "pending" {
-		if cErr := d.store.CommitModeSwitchPending(ctx, run.SessionID); cErr != nil {
-			d.recordPersistError(ctx, "supervisor", "CommitModeSwitchPending", run.SessionID, cErr, map[string]any{"pendingMode": run.PendingExecMode})
-			return run, activePol, false
+		if err := d.store.CommitModeSwitchPending(ctx, run.SessionID); err != nil {
+			d.recordPersistError(ctx, source, "CommitModeSwitchPending", run.SessionID, err, map[string]any{"pendingMode": run.PendingExecMode})
+			return run, activePol, fmt.Errorf("reconcile pending policy switch: %w", err)
 		}
 		if run.PendingExecMode != "" {
 			run.ActiveExecMode = run.PendingExecMode
@@ -679,16 +680,16 @@ func (d *Daemon) reconcilePendingModeSwitch(ctx context.Context, run SupervisedR
 		}
 		activePol = pendingPol
 	} else {
-		if rErr := d.store.RollbackModeSwitchPending(ctx, run.SessionID); rErr != nil {
-			d.recordPersistError(ctx, "supervisor", "RollbackModeSwitchPending", run.SessionID, rErr, map[string]any{"pendingMode": run.PendingExecMode})
-			return run, activePol, false
+		if err := d.store.RollbackModeSwitchPending(ctx, run.SessionID); err != nil {
+			d.recordPersistError(ctx, source, "RollbackModeSwitchPending", run.SessionID, err, map[string]any{"pendingMode": run.PendingExecMode})
+			return run, activePol, fmt.Errorf("rollback pending policy switch: %w", err)
 		}
 	}
 	run.PendingExecMode = ""
 	run.PendingSandboxPolicyJSON = ""
 	run.PendingPolicyJSON = ""
 
-	return run, activePol, true
+	return run, activePol, nil
 }
 
 type reconcileAction uint8
@@ -1040,30 +1041,8 @@ func (d *Daemon) reconcilePendingPolicyForOpen(
 		return run, activePol, verdict, closeErr
 	}
 
-	if verdict.MatchedCandidate == "pending" {
-		if err := d.store.CommitModeSwitchPending(ctx, run.SessionID); err != nil {
-			d.recordPersistError(ctx, "acp", "CommitModeSwitchPending", run.SessionID, err, map[string]any{"pendingMode": run.PendingExecMode})
-			return run, activePol, verdict, fmt.Errorf("reconcile pending policy switch: %w", err)
-		}
-		if run.PendingExecMode != "" {
-			run.ActiveExecMode = run.PendingExecMode
-			run.ActiveSandboxPolicyJSON = run.PendingSandboxPolicyJSON
-		}
-		if run.PendingPolicyJSON != "" {
-			run.ActivePolicyJSON = run.PendingPolicyJSON
-			run.PolicySnapshotVersion = policy.PolicySnapshotVersion
-		}
-		activePol = pendingPol
-	} else {
-		if err := d.store.RollbackModeSwitchPending(ctx, run.SessionID); err != nil {
-			d.recordPersistError(ctx, "acp", "RollbackModeSwitchPending", run.SessionID, err, map[string]any{"pendingMode": run.PendingExecMode})
-			return run, activePol, verdict, fmt.Errorf("rollback pending policy switch: %w", err)
-		}
-	}
-	run.PendingExecMode = ""
-	run.PendingSandboxPolicyJSON = ""
-	run.PendingPolicyJSON = ""
-	return run, activePol, verdict, nil
+	run, activePol, err = d.reconcilePendingModeSwitch(ctx, "acp", run, verdict, activePol, pendingPol)
+	return run, activePol, verdict, err
 }
 
 // ApproveRequest carries parameters for `durad approve`.
