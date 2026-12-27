@@ -112,6 +112,9 @@ func (s *Store) UpsertSupervisedRun(ctx context.Context, r SupervisedRun) error 
 		boolToInt(r.EphemeralMCPBound), r.LastError, r.CreatedAt, r.UpdatedAt,
 		boolToInt(explicitApproval),
 	)
+	if err == nil {
+		s.markRunsMutatedLocked()
+	}
 	return err
 }
 
@@ -211,6 +214,9 @@ func (s *Store) DeleteSupervisedRun(ctx context.Context, sessionID string) error
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	_, err := s.db.ExecContext(ctx, `DELETE FROM supervised_runs WHERE session_id = ?`, sessionID)
+	if err == nil {
+		s.markRunsMutatedLocked()
+	}
 	return err
 }
 
@@ -225,6 +231,9 @@ func (s *Store) BeginModeSwitchPendingWithPolicy(ctx context.Context, sessionID,
 		WHERE session_id = ?`,
 		mode, sandboxPolicyJSON, pendingPolicyJSON, formatTS(time.Now()), sessionID,
 	)
+	if err == nil {
+		s.markRunsMutatedLocked()
+	}
 	return err
 }
 
@@ -245,6 +254,9 @@ func (s *Store) CommitModeSwitchPending(ctx context.Context, sessionID string) e
 		WHERE session_id = ?`,
 		policy.PolicySnapshotVersion, formatTS(time.Now()), sessionID,
 	)
+	if err == nil {
+		s.markRunsMutatedLocked()
+	}
 	return err
 }
 
@@ -258,6 +270,9 @@ func (s *Store) RollbackModeSwitchPending(ctx context.Context, sessionID string)
 		WHERE session_id = ?`,
 		formatTS(time.Now()), sessionID,
 	)
+	if err == nil {
+		s.markRunsMutatedLocked()
+	}
 	return err
 }
 
@@ -280,6 +295,7 @@ func (s *Store) SetApprovalMode(ctx context.Context, sessionID, mode string) err
 	if count == 0 {
 		return fmt.Errorf("daemon: no supervised run for approval mode update: %s", sessionID)
 	}
+	s.markRunsMutatedLocked()
 	return nil
 }
 
@@ -291,6 +307,9 @@ func (s *Store) UpdateModelMirror(ctx context.Context, sessionID, model, thinkin
 		UPDATE supervised_runs SET model = ?, thinking_level = ?, updated_at = ? WHERE session_id = ?`,
 		model, thinking, formatTS(time.Now()), sessionID,
 	)
+	if err == nil {
+		s.markRunsMutatedLocked()
+	}
 	return err
 }
 
@@ -308,6 +327,9 @@ func (s *Store) MarkTurnActive(ctx context.Context, sessionID, baseTurnKey, acti
 		WHERE session_id = ?`,
 		RunStateActive, baseTurnKey, activeAttemptKey, baseTurnKey, boolToInt(ephemeralMCP), formatTS(time.Now()), sessionID,
 	)
+	if err == nil {
+		s.markRunsMutatedLocked()
+	}
 	return err
 }
 
@@ -322,6 +344,9 @@ func (s *Store) TransitionParked(ctx context.Context, sessionID, reason string, 
 		WHERE session_id = ?`,
 		RunStateParked, reason, formatTS(nextWakeAt), formatTS(time.Now()), sessionID,
 	)
+	if err == nil {
+		s.markRunsMutatedLocked()
+	}
 	return err
 }
 
@@ -335,6 +360,9 @@ func (s *Store) TransitionTerminal(ctx context.Context, sessionID, state, reason
 		WHERE session_id = ?`,
 		state, reason, errMsg, formatTS(time.Now()), sessionID,
 	)
+	if err == nil {
+		s.markRunsMutatedLocked()
+	}
 	return err
 }
 
@@ -365,7 +393,11 @@ func (s *Store) TransitionNeedsAttention(
 		if _, err := tx.ExecContext(ctx, `UPDATE supervised_runs SET last_error = ?, updated_at = ? WHERE session_id = ?`, lastErr, now, sessionID); err != nil {
 			return 0, false, err
 		}
-		return incidentSeq, false, tx.Commit()
+		if err := tx.Commit(); err != nil {
+			return 0, false, err
+		}
+		s.markRunsMutatedLocked()
+		return incidentSeq, false, nil
 	}
 
 	nextSeq := incidentSeq + 1
@@ -380,6 +412,7 @@ func (s *Store) TransitionNeedsAttention(
 	if err := tx.Commit(); err != nil {
 		return 0, false, err
 	}
+	s.markRunsMutatedLocked()
 	return nextSeq, true, nil
 }
 
@@ -455,5 +488,6 @@ func (s *Store) ApproveRunForIncident(ctx context.Context, sessionID, action str
 	if err := tx.Commit(); err != nil {
 		return SupervisedRun{}, err
 	}
+	s.markRunsMutatedLocked()
 	return updated, nil
 }

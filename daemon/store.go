@@ -244,11 +244,73 @@ type DaemonEvent struct {
 	MetaJSON  string `json:"metaJson,omitempty"`
 }
 
+// dbTableVersion combines the in-process mutation sequence for a table with
+// SQLite's PRAGMA data_version (which bumps whenever any external connection
+// commits to daemon.db). Equal versions guarantee no row mutations occurred.
+type dbTableVersion struct {
+	localSeq    uint64
+	dataVersion int64
+}
+
 // Store owns the SQLite WAL daemon.db state for durad.
 type Store struct {
 	mu   sync.Mutex
 	path string
 	db   *sql.DB
+
+	// In-process table mutation counters (guarded by mu).
+	runsSeq  uint64
+	jobsSeq  uint64
+	queueSeq uint64
+
+	// Idle fast-path caches (guarded by mu), always validated against both
+	// local mutation sequences and SQLite PRAGMA data_version.
+	jobsNextValid   bool
+	jobsNextVer     dbTableVersion
+	jobsHasEnabled  bool
+	jobsEarliestTS  string
+	runningEmptyOK  bool
+	runningEmptyVer dbTableVersion
+	claimEmptyOK    bool
+	claimEmptyRuns  uint64
+	claimEmptyVer   dbTableVersion
+}
+
+func (s *Store) dataVersionLocked(ctx context.Context) (int64, error) {
+	var dv int64
+	if err := s.db.QueryRowContext(ctx, `PRAGMA data_version`).Scan(&dv); err != nil {
+		return 0, err
+	}
+	return dv, nil
+}
+
+// SupervisedRunsVersion returns the current (in-process + external) version
+// token for supervised_runs so idle supervisor sweeps avoid full-table scans
+// when no rows have changed.
+func (s *Store) SupervisedRunsVersion(ctx context.Context) (dbTableVersion, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	dv, err := s.dataVersionLocked(ctx)
+	if err != nil {
+		return dbTableVersion{}, err
+	}
+	return dbTableVersion{localSeq: s.runsSeq, dataVersion: dv}, nil
+}
+
+func (s *Store) markRunsMutatedLocked() {
+	s.runsSeq++
+	s.claimEmptyOK = false
+}
+
+func (s *Store) markJobsMutatedLocked() {
+	s.jobsSeq++
+	s.jobsNextValid = false
+}
+
+func (s *Store) markQueueMutatedLocked() {
+	s.queueSeq++
+	s.runningEmptyOK = false
+	s.claimEmptyOK = false
 }
 
 // OpenStore opens or creates <path> (daemon.db) with WAL mode and 0600 permissions.

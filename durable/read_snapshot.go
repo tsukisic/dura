@@ -148,8 +148,11 @@ func unsupportedSchema(version int) error {
 // Writes to other conversations never advance it.
 func conversationWatermarkSeq(ctx context.Context, tx *sql.Tx, conversationID string) (int64, error) {
 	var watermark int64
+	// entries is strictly append-only with monotonic AUTOINCREMENT seq and
+	// monotonic commit_seq, so the highest seq row carries the maximum commit_seq
+	// via a single O(log N) seek on entry_conversation_seq instead of scanning all entries.
 	err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM (
-		SELECT MAX(commit_seq) AS seq FROM entries WHERE conversation_id = ?
+		SELECT (SELECT commit_seq FROM entries WHERE conversation_id = ? ORDER BY seq DESC LIMIT 1) AS seq
 		UNION ALL
 		SELECT MAX(d.commit_seq) AS seq FROM documents d
 			JOIN document_records r ON r.id = d.document_id

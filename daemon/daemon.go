@@ -157,6 +157,13 @@ type Daemon struct {
 	// recovery of detached background tasks after daemon restarts.
 	terminalBgChecked sync.Map
 
+	// Version-gated idle fast-path for ReconcileSupervisedRuns.
+	reconcileCacheMu   sync.Mutex
+	reconcileIdleValid bool
+	reconcileIdleVer   dbTableVersion
+	terminalSweepValid bool
+	terminalSweepVer   dbTableVersion
+
 	closeOnce sync.Once
 	closeErr  error
 }

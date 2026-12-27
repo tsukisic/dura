@@ -253,6 +253,15 @@ func (d *Daemon) ReconcileSupervisedRuns(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
+	ver, verErr := d.store.SupervisedRunsVersion(ctx)
+	if verErr == nil {
+		d.reconcileCacheMu.Lock()
+		idleSkip := d.reconcileIdleValid && d.reconcileIdleVer == ver
+		d.reconcileCacheMu.Unlock()
+		if idleSkip {
+			return
+		}
+	}
 	runs, err := d.store.ListSupervisedRunsForReconcile(ctx)
 	if err != nil {
 		d.store.RecordEvent(ctx, "supervisor", "list_error", "", "failed to list supervised runs", err.Error(), nil)
@@ -266,42 +275,65 @@ func (d *Daemon) ReconcileSupervisedRuns(ctx context.Context) {
 		seen[run.SessionID] = true
 		d.reconcileRun(ctx, run, false)
 	}
-	allRuns, err := d.store.ListSupervisedRuns(ctx)
-	if err != nil {
-		d.store.RecordEvent(ctx, "supervisor", "list_error", "", "failed to list terminal runs for background recovery", err.Error(), nil)
-		return
+	skipTerminalSweep := false
+	if verErr == nil {
+		d.reconcileCacheMu.Lock()
+		skipTerminalSweep = d.terminalSweepValid && d.terminalSweepVer == ver
+		d.reconcileCacheMu.Unlock()
 	}
-	for _, run := range allRuns {
-		if ctx.Err() != nil {
+	allTerminalChecked := skipTerminalSweep
+	if !skipTerminalSweep {
+		allRuns, err := d.store.ListSupervisedRuns(ctx)
+		if err != nil {
+			d.store.RecordEvent(ctx, "supervisor", "list_error", "", "failed to list terminal runs for background recovery", err.Error(), nil)
 			return
 		}
-		if seen[run.SessionID] || isSupervisedRunLive(run.State) || hasPendingPolicySwitch(run) {
-			continue
-		}
-		checkedKey := terminalBgCheckKey(run)
-		if _, done := d.terminalBgChecked.Load(checkedKey); done {
-			continue
-		}
-		if strings.TrimSpace(run.SessionDB) == "" {
-			d.terminalBgChecked.Store(checkedKey, struct{}{})
-			continue
-		}
-		if _, statErr := os.Stat(run.SessionDB); errors.Is(statErr, os.ErrNotExist) {
-			d.terminalBgChecked.Store(checkedKey, struct{}{})
-			continue
-		}
-		hasLive, liveErr := durable.HasLiveTasks(ctx, run.SessionDB)
-		if liveErr != nil {
-			if errors.Is(liveErr, os.ErrNotExist) {
-				d.terminalBgChecked.Store(checkedKey, struct{}{})
+		allTerminalChecked = true
+		for _, run := range allRuns {
+			if ctx.Err() != nil {
+				return
 			}
-			continue
+			if seen[run.SessionID] || isSupervisedRunLive(run.State) || hasPendingPolicySwitch(run) {
+				continue
+			}
+			checkedKey := terminalBgCheckKey(run)
+			if _, done := d.terminalBgChecked.Load(checkedKey); done {
+				continue
+			}
+			if strings.TrimSpace(run.SessionDB) == "" {
+				d.terminalBgChecked.Store(checkedKey, struct{}{})
+				continue
+			}
+			if _, statErr := os.Stat(run.SessionDB); errors.Is(statErr, os.ErrNotExist) {
+				d.terminalBgChecked.Store(checkedKey, struct{}{})
+				continue
+			}
+			hasLive, liveErr := durable.HasLiveTasks(ctx, run.SessionDB)
+			if liveErr != nil {
+				if errors.Is(liveErr, os.ErrNotExist) {
+					d.terminalBgChecked.Store(checkedKey, struct{}{})
+					continue
+				}
+				allTerminalChecked = false
+				continue
+			}
+			if !hasLive {
+				d.terminalBgChecked.Store(checkedKey, struct{}{})
+				continue
+			}
+			allTerminalChecked = false
+			d.reconcileRun(ctx, run, true)
 		}
-		if !hasLive {
-			d.terminalBgChecked.Store(checkedKey, struct{}{})
-			continue
+	}
+	if verErr == nil && ctx.Err() == nil && allTerminalChecked {
+		if verAfter, afterErr := d.store.SupervisedRunsVersion(ctx); afterErr == nil && verAfter == ver {
+			d.reconcileCacheMu.Lock()
+			d.terminalSweepValid = true
+			d.terminalSweepVer = ver
+			d.reconcileIdleValid = len(runs) == 0
+			d.reconcileIdleVer = ver
+			d.reconcileCacheMu.Unlock()
 		}
-		d.reconcileRun(ctx, run, true)
 	}
 }
 
