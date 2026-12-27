@@ -45,10 +45,14 @@ func decodeDuraWatermark(raw string) (duraWatermarkState, bool) {
 }
 
 func duraSessionID(snap durablesession.TranscriptSnapshot, path string) string {
-	if id := strings.TrimSpace(snap.SessionID); id != "" {
+	return duraSessionIDFromFields(snap.SessionID, snap.Metadata.ID, path)
+}
+
+func duraSessionIDFromFields(sessionID, metaID, path string) string {
+	if id := strings.TrimSpace(sessionID); id != "" {
 		return id
 	}
-	if id := strings.TrimSpace(snap.Metadata.ID); id != "" {
+	if id := strings.TrimSpace(metaID); id != "" {
 		return id
 	}
 	return sessionIDForPath("dura", path)
@@ -108,12 +112,11 @@ func (s *sessionScanner) baselineDuraSession(ctx context.Context, source session
 // pruneDuraRouteEvents removes only hooks acknowledged by the durable checkpoint.
 // A transcript entry alone can already be visible before BeforePrompt commits.
 func (s *sessionScanner) pruneDuraRouteEvents(ctx context.Context, path, sessionID string) error {
-	db := s.engine.store.db
-	var pending bool
-	if err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM route_events WHERE session_id = ?)`,
-		sessionID).Scan(&pending); err != nil || !pending {
+	pending, err := s.hasPendingRouteEvents(ctx, sessionID)
+	if err != nil || !pending {
 		return err
 	}
+	db := s.engine.store.db
 	var routed []string
 	if err := durable.ReadConversationSnapshot(ctx, path, durable.RootConversationID, func(view durable.ConversationSnapshot) error {
 		for _, sub := range view.Submissions {
@@ -152,7 +155,7 @@ func (s *sessionScanner) scanDuraSession(ctx context.Context, source sessionSour
 	}
 
 	fallbackKey := "dura/" + item.SessionID
-	prev, prevFound, err := loadWatermark(ctx, s.engine.store, sessionScanJob, fallbackKey)
+	prev, prevFound, err := s.getWatermark(ctx, fallbackKey)
 	if err != nil {
 		return failItem(err, false)
 	}
@@ -161,6 +164,60 @@ func (s *sessionScanner) scanDuraSession(ctx context.Context, source sessionSour
 		item.Status = sessionStatusGaveUp
 		item.Error = prev.LastError
 		return item
+	}
+
+	meta, err := durablesession.ReadTranscriptMeta(ctx, source.Path)
+	if err != nil {
+		if errors.Is(err, durable.ErrUnsupportedSchema) {
+			item.Status = sessionStatusGaveUp
+			err = errors.Join(err, recordWatermarkFailure(ctx, s.engine.store, sessionScanJob,
+				fallbackKey, sessionStatusGaveUp, err, s.now))
+			item.Error = err.Error()
+			return item
+		}
+		return failItem(err, true)
+	}
+	if meta.Uninitialized {
+		// PRAGMA user_version == 0: brand-new empty DB before schema init.
+		// Skip cleanly without advancing watermark or recording an error.
+		item.Status = sessionStatusSame
+		return item
+	}
+
+	item.SessionID = duraSessionIDFromFields(meta.SessionID, meta.Metadata.ID, source.Path)
+	if err := s.pruneDuraRouteEvents(ctx, source.Path, item.SessionID); err != nil {
+		return failItem(fmt.Errorf("清理已确认的路由事件: %w", err), false)
+	}
+	key := "dura/" + item.SessionID
+	previous, found := prev, prevFound
+	if key != fallbackKey {
+		previous, found, err = s.getWatermark(ctx, key)
+		if err != nil {
+			return failItem(err, false)
+		}
+	}
+	if found && !s.force && (previous.Status == sessionStatusGaveUp || (previous.Status == sessionStatusRetry && previous.RetryCount >= sessionMaxRetry)) {
+		item.Status = sessionStatusGaveUp
+		item.Error = previous.LastError
+		return item
+	}
+
+	prevState, prevOK := decodeDuraWatermark(previous.PrefixFingerprint)
+	// Fast unchanged path: root conversation mutations (entries or documents)
+	// always advance WatermarkSeq, so matching (SchemaVersion, WatermarkSeq,
+	// HeadEntryID) guarantees identical ActiveBranchID without loading entries.
+	if found && prevOK && !s.force &&
+		prevState.SchemaVersion == meta.SchemaVersion &&
+		prevState.WatermarkSeq == meta.WatermarkSeq &&
+		prevState.LastEntryID == meta.HeadEntryID {
+		if previous.Status == sessionStatusDelegated {
+			item.Status = sessionStatusDelegated
+			return item
+		}
+		if previous.Status == sessionStatusOK {
+			item.Status = sessionStatusSame
+			return item
+		}
 	}
 
 	snap, err := durablesession.ReadTranscriptSnapshot(ctx, source.Path)
@@ -175,28 +232,10 @@ func (s *sessionScanner) scanDuraSession(ctx context.Context, source sessionSour
 		return failItem(err, true)
 	}
 	if snap.Uninitialized {
-		// PRAGMA user_version == 0: brand-new empty DB before schema init.
-		// Skip cleanly without advancing watermark or recording an error.
 		item.Status = sessionStatusSame
 		return item
 	}
 
-	item.SessionID = duraSessionID(snap, source.Path)
-	if err := s.pruneDuraRouteEvents(ctx, source.Path, item.SessionID); err != nil {
-		return failItem(fmt.Errorf("清理已确认的路由事件: %w", err), false)
-	}
-	key := "dura/" + item.SessionID
-	previous, found, err := loadWatermark(ctx, s.engine.store, sessionScanJob, key)
-	if err != nil {
-		return failItem(err, false)
-	}
-	if found && !s.force && (previous.Status == sessionStatusGaveUp || (previous.Status == sessionStatusRetry && previous.RetryCount >= sessionMaxRetry)) {
-		item.Status = sessionStatusGaveUp
-		item.Error = previous.LastError
-		return item
-	}
-
-	prevState, prevOK := decodeDuraWatermark(previous.PrefixFingerprint)
 	if found && previous.Status == sessionStatusDelegated && prevOK && !s.force {
 		if prevState.SchemaVersion == snap.SchemaVersion &&
 			prevState.WatermarkSeq == snap.WatermarkSeq &&
@@ -244,7 +283,7 @@ func (s *sessionScanner) scanDuraSession(ctx context.Context, source sessionSour
 		return failItem(err, true)
 	}
 
-	lastTurnAt := duraLastTurnTime(snap)
+	lastTurnAt := duraLastTurnTimeFromBranch(activeBranch)
 	if s.quiet > 0 && !lastTurnAt.IsZero() && s.now.Sub(lastTurnAt) < s.quiet {
 		item.Status = sessionStatusActive
 		return item
@@ -340,11 +379,15 @@ func isDelegatedDuraBranch(activeBranch []transcript.Entry) bool {
 }
 
 func duraLastTurnTime(snap durablesession.TranscriptSnapshot) time.Time {
-	var latest time.Time
 	branch, err := transcript.Branch(snap.Entries, snap.HeadEntryID)
 	if err != nil {
 		branch = snap.Entries
 	}
+	return duraLastTurnTimeFromBranch(branch)
+}
+
+func duraLastTurnTimeFromBranch(branch []transcript.Entry) time.Time {
+	var latest time.Time
 	for _, entry := range branch {
 		if entry.Time.After(latest) {
 			latest = entry.Time
@@ -514,19 +557,40 @@ func extractPathsFromAny(v any) []string {
 // writeDuraEvents inserts one deterministic event per entry keyed strictly by
 // (session_id, entry_id) via INSERT OR IGNORE, recording the active branch ID.
 func (s *sessionScanner) writeDuraEvents(ctx context.Context, sessionID, cwd, scope string, snap durablesession.TranscriptSnapshot, turns []duraTurn) (int, error) {
+	if len(turns) == 0 {
+		return 0, nil
+	}
 	repo := strings.TrimPrefix(scope, "project:")
 	repo = strings.TrimPrefix(repo, "dir:")
+	tx, err := s.engine.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+	stmt, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO events
+			(id, source, kind, scope, repo, cwd, branch, commit_sha, session_id, turn_seq, ts, payload_ref, body, created_at)
+		VALUES (?, 'session:dura', 'transcript', ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = stmt.Close() }()
+
 	written := 0
+	st := SessionTranscript{
+		Agent:     "dura",
+		SessionID: sessionID,
+		Cwd:       cwd,
+		Scope:     scope,
+		FileSize:  snap.WatermarkSeq,
+	}
 	for _, dt := range turns {
 		if err := ctx.Err(); err != nil {
-			return written, err
-		}
-		st := SessionTranscript{
-			Agent:     "dura",
-			SessionID: sessionID,
-			Cwd:       cwd,
-			Scope:     scope,
-			FileSize:  snap.WatermarkSeq,
+			return 0, err
 		}
 		body := renderSessionSnippet(st, []SessionTurn{dt.Turn})
 		if body == "" {
@@ -539,20 +603,22 @@ func (s *sessionScanner) writeDuraEvents(ctx context.Context, sessionID, cwd, sc
 		}
 		stamp := ts.UTC().Format(time.RFC3339)
 		payloadRef := fmt.Sprintf("session:dura/%s#%s", sessionID, dt.EntryID)
-		res, err := s.engine.store.db.ExecContext(ctx, `INSERT OR IGNORE INTO events
-				(id, source, kind, scope, repo, cwd, branch, commit_sha, session_id, turn_seq, ts, payload_ref, body, created_at)
-			VALUES (?, 'session:dura', 'transcript', ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?)`,
+		res, err := stmt.ExecContext(ctx,
 			id, scope, repo, cwd, snap.ActiveBranchID,
 			sessionID, dt.Turn.TurnSeq, stamp, payloadRef, body, stamp)
 		if err != nil {
-			return written, err
+			return 0, err
 		}
 		affected, err := res.RowsAffected()
 		if err != nil {
-			return written, err
+			return 0, err
 		}
 		written += int(affected)
 	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	committed = true
 	return written, nil
 }
 

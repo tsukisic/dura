@@ -186,9 +186,19 @@ func (e *MemoryEngine) Recall(ctx context.Context, in MemoryRecallInput) (Memory
 	if err != nil {
 		return result, err
 	}
-	scope, err := e.resolveMemoryScope(in.Cwd, in.Scope)
-	if err != nil {
-		return result, err
+	var scope MemoryScope
+	if explicit := strings.TrimSpace(in.Scope); explicit != "" {
+		dir, cErr := resolveCwd(in.Cwd)
+		if cErr != nil {
+			return result, cErr
+		}
+		scope = MemoryScope{Scope: explicit, Origin: "explicit", Cwd: dir}
+	} else {
+		var sErr error
+		scope, sErr = e.resolveMemoryScope(in.Cwd, "")
+		if sErr != nil {
+			return result, sErr
+		}
 	}
 	result.Scope = scope.Scope
 	rawTerms := splitRecallTokens(query, `/\#（）【】，。`, true, 8, 0)
@@ -204,89 +214,203 @@ func (e *MemoryEngine) Recall(ctx context.Context, in MemoryRecallInput) (Memory
 	limit = min(limit, 20)
 
 	winTerms := slices.Concat(queryTerms, fileTerms)
-	var anchorHits, andHits, orHits []MemoryHit
-	add := func(layer, key, title, body, sid string, memIDs []string, boost float64) {
-		if aScore, m := matchRecallAnchor(layer, body, sid, memIDs, rawTerms, query); aScore > 0 {
-			anchorHits = append(anchorHits, MemoryHit{ReadKey: key, Title: title, Content: extractRecallWindow(body, slices.Concat(m, winTerms), memoryExcerptBytes), Score: roundScore(aScore + boost)})
+	compiledQuery := compileRecallTerms(queryTerms)
+	compiledFiles := compileRecallTerms(fileTerms)
+	compiledAnchor := compileRecallAnchorQuery(rawTerms, query)
+	type recallCandidate struct {
+		hit       MemoryHit
+		body      string
+		lowerBody string
+		terms     []string
+	}
+	var anchorHits, andHits, orHits []recallCandidate
+	add := func(layer, key, title, body, lowerTitle, lowerBody, sid string, memIDs []string, bigrams *bigramBitset, boost float64) {
+		if aScore, m := matchRecallAnchorCompiled(layer, lowerBody, sid, memIDs, &compiledAnchor); aScore > 0 {
+			anchorHits = append(anchorHits, recallCandidate{
+				hit:       MemoryHit{ReadKey: key, Title: title, Score: roundScore(aScore + boost)},
+				body:      body,
+				lowerBody: lowerBody,
+				terms:     slices.Concat(m, winTerms),
+			})
 			return
 		}
-		if matched, score := scoreRecallText(title, body, queryTerms); matched > 0 {
-			_, fScore := scoreRecallText(title, body, fileTerms)
-			hit := MemoryHit{ReadKey: key, Title: title, Content: extractRecallWindow(body, winTerms, memoryExcerptBytes), Score: roundScore(score + boost + 0.25*fScore)}
-			if matched == len(queryTerms) {
-				andHits = append(andHits, hit)
-			} else if (len(queryTerms) <= 2 && score >= 0.35) || (len(queryTerms) >= 3 && matched >= (len(queryTerms)+1)/2) {
-				orHits = append(orHits, hit)
+		if matched, score := scoreRecallTextCompiled(lowerTitle, lowerBody, bigrams, compiledQuery); matched > 0 {
+			var fScore float64
+			if len(compiledFiles) > 0 {
+				_, fScore = scoreRecallTextCompiled(lowerTitle, lowerBody, bigrams, compiledFiles)
+			}
+			cand := recallCandidate{
+				hit:       MemoryHit{ReadKey: key, Title: title, Score: roundScore(score + boost + 0.25*fScore)},
+				body:      body,
+				lowerBody: lowerBody,
+				terms:     winTerms,
+			}
+			if matched == len(compiledQuery) {
+				andHits = append(andHits, cand)
+			} else if (len(compiledQuery) <= 2 && score >= 0.35) || (len(compiledQuery) >= 3 && matched >= (len(compiledQuery)+1)/2) {
+				orHits = append(orHits, cand)
 			}
 		}
 	}
-	topics, err := e.ListTopicCards()
-	if err != nil {
-		return result, err
-	}
-	for _, card := range topics {
-		if !filter.allow("topics", "", "", "", card.UpdatedAt) {
-			continue
+	if filter.layer == "" || filter.layer == "topics" {
+		topics, err := e.listCachedTopicCards()
+		if err != nil {
+			return result, err
 		}
-		boost := 0.15
-		if topicMatchesScope(card, scope.Scope, scope.Cwd) {
-			boost += 0.20
+		for _, rec := range topics {
+			card := rec.card
+			if !filter.allow("topics", "", "", "", card.UpdatedAt) {
+				continue
+			}
+			boost := 0.15
+			if topicMatchesScope(card, scope.Scope, scope.Cwd) {
+				boost += 0.20
+			}
+			add("topics", card.ReadKey, card.Title, card.Body, rec.lowerTitle, rec.lowerBody, "", nil, &rec.bigrams, boost)
 		}
-		add("topics", card.ReadKey, card.Title, card.Body, "", nil, boost)
 	}
 	for _, dir := range []string{memorySummariesDir, memoryDailyDir} {
 		if filter.layer != "" && filter.layer != dir {
 			continue
 		}
-		entries, err := os.ReadDir(filepath.Join(e.root, dir))
+		dirPath := filepath.Join(e.root, dir)
+		if e.files != nil {
+			resolvedDir, rErr := e.files.resolve(dirPath, false)
+			if rErr != nil {
+				return result, rErr
+			}
+			dirPath = resolvedDir
+		}
+		dirRoot, openRootErr := os.OpenRoot(dirPath)
+		if openRootErr != nil {
+			if errors.Is(openRootErr, os.ErrNotExist) {
+				continue
+			}
+			return result, openRootErr
+		}
+		entries, err := os.ReadDir(dirPath)
 		if errors.Is(err, os.ErrNotExist) {
+			_ = dirRoot.Close()
 			continue
 		}
 		if err != nil {
+			_ = dirRoot.Close()
 			return result, err
 		}
+		liveKeys := make(map[string]struct{}, len(entries))
+		completedDir := true
 		for _, entry := range entries {
 			if err := ctx.Err(); err != nil {
+				_ = dirRoot.Close()
 				return result, err
 			}
-			if !entry.Type().IsRegular() || !strings.HasSuffix(entry.Name(), ".md") {
+			name := entry.Name()
+			if !entry.Type().IsRegular() || !strings.HasSuffix(name, ".md") {
 				continue
 			}
-			key := dir + "/" + entry.Name()
-			if _, err := e.readRelPath(key); err != nil {
+			if !validRecallEntryName(dir, name) {
 				continue
 			}
-			doc, err := e.ReadWithContext(ctx, key)
-			if err != nil {
-				return result, err
-			}
-			title, content, fm := firstLineOf(doc.Content), doc.Content, map[string]string{}
-			if front, body, ok := splitFrontmatter(content); ok {
-				content = body
-				walkFrontmatterKV(front, func(k, value string) { fm[k] = value })
-				title = cmp.Or(fm["topic"], title)
-			}
-			if !filter.allow(dir, entry.Name(), content, strings.ToLower(fm["agent"]), fm["updated_at"]) {
+			key := dir + "/" + name
+			liveKeys[key] = struct{}{}
+			if dir == memoryDailyDir && !filter.allowDailyFilename(name) {
 				continue
 			}
-			add(dir, key, title, strings.TrimSpace(content), fm["session_id"], splitList(strings.ToLower(fm["memory_ids"])), 0)
+			info, infoErr := dirRoot.Lstat(name)
+			if infoErr != nil {
+				if errors.Is(infoErr, os.ErrNotExist) {
+					continue
+				}
+				_ = dirRoot.Close()
+				return result, infoErr
+			}
+			if !info.Mode().IsRegular() {
+				continue
+			}
+			stamp := stampFromFileInfo(info)
+			doc, ok := e.recallCache.getDoc(key, stamp)
+			if !ok {
+				raw, readErr := dirRoot.ReadFile(name)
+				if readErr != nil {
+					if errors.Is(readErr, os.ErrNotExist) {
+						continue
+					}
+					_ = dirRoot.Close()
+					return result, readErr
+				}
+				rawStr := string(raw)
+				title, content, fm := firstLineOf(rawStr), rawStr, map[string]string{}
+				if front, body, hasFront := splitFrontmatter(rawStr); hasFront {
+					content = body
+					walkFrontmatterKV(front, func(k, value string) { fm[k] = value })
+					title = cmp.Or(fm["topic"], title)
+				}
+				trimmedBody := strings.TrimSpace(content)
+				lowerTitle := strings.ToLower(title)
+				lowerBody := strings.ToLower(trimmedBody)
+				updStr := fm["updated_at"]
+				var updNano, fnameNano int64
+				if t := parseRecallTime(updStr, false); !t.IsZero() {
+					updNano = t.UnixNano()
+				}
+				if d := parseRecallTime(name[:min(len(name), 10)], false); !d.IsZero() {
+					fnameNano = d.UnixNano()
+				}
+				doc = &cachedRecallDoc{
+					stamp:         stamp,
+					dir:           dir,
+					name:          name,
+					key:           key,
+					title:         title,
+					body:          trimmedBody,
+					lowerTitle:    lowerTitle,
+					lowerBody:     lowerBody,
+					sessionID:     fm["session_id"],
+					agent:         strings.ToLower(fm["agent"]),
+					updatedAt:     updStr,
+					updatedAtTime: updNano,
+					filenameDate:  fnameNano,
+					memIDs:        splitList(strings.ToLower(fm["memory_ids"])),
+					approxSize:    int64(len(trimmedBody)*2 + len(title)*2 + 768),
+				}
+				doc.bigrams.addText(lowerTitle)
+				doc.bigrams.addText(lowerBody)
+				e.recallCache.putDoc(doc)
+			}
+			if !filter.allowCachedDoc(doc) {
+				continue
+			}
+			add(dir, key, doc.title, doc.body, doc.lowerTitle, doc.lowerBody, doc.sessionID, doc.memIDs, &doc.bigrams, 0)
+		}
+		_ = dirRoot.Close()
+		if completedDir {
+			e.recallCache.pruneDir(dir, liveKeys)
 		}
 	}
-	hits := anchorHits
-	if len(hits) == 0 {
-		hits = andHits
+	cands := anchorHits
+	if len(cands) == 0 {
+		cands = andHits
 	}
-	if len(hits) == 0 {
-		hits = orHits
+	if len(cands) == 0 {
+		cands = orHits
 	}
-	slices.SortFunc(hits, func(a, b MemoryHit) int {
-		if score := cmp.Compare(b.Score, a.Score); score != 0 {
+	slices.SortFunc(cands, func(a, b recallCandidate) int {
+		if score := cmp.Compare(b.hit.Score, a.hit.Score); score != 0 {
 			return score
 		}
-		return strings.Compare(b.ReadKey, a.ReadKey)
+		return strings.Compare(b.hit.ReadKey, a.hit.ReadKey)
 	})
+	maxKeep := limit
+	if in.UseJev {
+		maxKeep = limit * 2
+	}
+	cands = cands[:min(len(cands), maxKeep)]
+	hits := make([]MemoryHit, len(cands))
+	for i, c := range cands {
+		c.hit.Content = extractRecallWindowLower(c.body, c.lowerBody, c.terms, memoryExcerptBytes)
+		hits[i] = c.hit
+	}
 	if in.UseJev && len(hits) > 0 {
-		hits = hits[:min(len(hits), limit*2)]
 		result.JevModel, result.JevDegraded = e.rerankRecall(ctx, in, hits, winTerms)
 	}
 	result.Hits = hits[:min(len(hits), limit)]
@@ -326,23 +450,105 @@ func (e *MemoryEngine) rerankRecall(ctx context.Context, in MemoryRecallInput, h
 	return reply.Model, ""
 }
 
-func scoreRecallText(title, body string, terms []string) (int, float64) {
+type compiledRecallTerm struct {
+	term        string
+	weight      float64
+	shortASCII  bool
+	bigrams     []uint16
+	hanPairs    []string
+	hanPairBits []uint16
+}
+
+func compileRecallTerms(terms []string) []compiledRecallTerm {
+	if len(terms) == 0 {
+		return nil
+	}
+	out := make([]compiledRecallTerm, len(terms))
+	for i, term := range terms {
+		ct := compiledRecallTerm{
+			term:    term,
+			weight:  recallTermWeight(term),
+			bigrams: compileBigramIndices(term),
+		}
+		if len(term) > 0 && len(term) <= 3 {
+			allASCII := true
+			for j := 0; j < len(term); j++ {
+				b := term[j]
+				if (b < 'a' || b > 'z') && (b < '0' || b > '9') {
+					allASCII = false
+					break
+				}
+			}
+			ct.shortASCII = allASCII
+		}
+		runes := []rune(term)
+		if len(runes) >= 4 {
+			allHan := true
+			for _, r := range runes {
+				if !unicode.Is(unicode.Han, r) {
+					allHan = false
+					break
+				}
+			}
+			if allHan {
+				var pairs []string
+				var pairBits []uint16
+				for j := 0; j+1 < len(runes); j += 2 {
+					if p := string(runes[j : j+2]); !isRecallStopWord(p) {
+						pairs = append(pairs, p)
+						pairBits = append(pairBits, uint16(bigramHash(runes[j], runes[j+1])))
+					}
+				}
+				if len(runes)%2 == 1 {
+					tail := string(runes[len(runes)-2:])
+					if !isRecallStopWord(tail) && !slices.Contains(pairs, tail) {
+						pairs = append(pairs, tail)
+						pairBits = append(pairBits, uint16(bigramHash(runes[len(runes)-2], runes[len(runes)-1])))
+					}
+				}
+				if len(pairs) >= 2 {
+					ct.hanPairs = pairs
+					ct.hanPairBits = pairBits
+				}
+			}
+		}
+		out[i] = ct
+	}
+	return out
+}
+
+func scoreRecallTextCompiled(lowerTitle, lowerBody string, bigrams *bigramBitset, terms []compiledRecallTerm) (int, float64) {
 	if len(terms) == 0 {
 		return 0, 0
 	}
-	lowerTitle := strings.ToLower(title)
-	lowerBody := strings.ToLower(body)
 	matched := 0
 	weightedMatch := 0.0
 	totalWeight := 0.0
-	for _, term := range terms {
-		w := recallTermWeight(term)
-		totalWeight += w
-		tHit := matchRecallTerm(lowerTitle, term)
-		bHit := matchRecallTerm(lowerBody, term)
+	for i := range terms {
+		ct := &terms[i]
+		totalWeight += ct.weight
+		if bigrams != nil {
+			mayMatchFull := bigrams.hasAll(ct.bigrams)
+			if !mayMatchFull {
+				if len(ct.hanPairs) < 2 {
+					continue
+				}
+				possiblePairs := 0
+				for _, bit := range ct.hanPairBits {
+					if bigrams[bit>>6]&(uint64(1)<<(bit&63)) != 0 {
+						possiblePairs++
+					}
+				}
+				if possiblePairs < 2 || float64(possiblePairs)/float64(len(ct.hanPairs)) < 0.75 {
+					continue
+				}
+			}
+		}
+		tHit := matchCompiledRecallTerm(lowerTitle, ct)
+		bHit := matchCompiledRecallTerm(lowerBody, ct)
 		if tHit > 0 || bHit > 0 {
 			matched++
-			weightedMatch += w * (0.75*tHit + 0.55*bHit)
+			weightedMatch += ct.weight * (0.75*tHit + 0.55*bHit)
 		}
 	}
 	if matched == 0 || totalWeight <= 0 {
@@ -356,6 +562,35 @@ func scoreRecallText(title, body string, terms []string) (int, float64) {
 	return matched, coverage*1.6 + multiBonus
 }
 
+func matchCompiledRecallTerm(lowerText string, ct *compiledRecallTerm) float64 {
+	if ct.term == "" || lowerText == "" {
+		return 0
+	}
+	if !ct.shortASCII {
+		if strings.Contains(lowerText, ct.term) {
+			return 1.0
+		}
+	} else if findRecallOffset(lowerText, ct.term, false) >= 0 {
+		return 1.0
+	}
+	if len(ct.hanPairs) < 2 {
+		return 0
+	}
+	hits := 0
+	for _, pair := range ct.hanPairs {
+		if strings.Contains(lowerText, pair) {
+			hits++
+		}
+	}
+	if hits == len(ct.hanPairs) {
+		return 0.75
+	}
+	if hits >= 2 && float64(hits)/float64(len(ct.hanPairs)) >= 0.75 {
+		return 0.45
+	}
+	return 0
+}
+
 func recallTermWeight(term string) float64 {
 	n := utf8.RuneCountInString(term)
 	switch {
@@ -366,55 +601,6 @@ func recallTermWeight(term string) float64 {
 	default:
 		return 0.55
 	}
-}
-
-func matchRecallTerm(lowerText, term string) float64 {
-	if term == "" || lowerText == "" {
-		return 0
-	}
-	if findRecallOffset(lowerText, term, false) >= 0 {
-		return 1.0
-	}
-	// Support compound Chinese phrases like "内存画板" matching "内存分节画板"
-	// by checking non-overlapping / sliding 2-char Han pairs when the full
-	// phrase has at least 4 Han runes.
-	runes := []rune(term)
-	if len(runes) < 4 {
-		return 0
-	}
-	for _, r := range runes {
-		if !unicode.Is(unicode.Han, r) {
-			return 0
-		}
-	}
-	var pairs []string
-	for i := 0; i+1 < len(runes); i += 2 {
-		if p := string(runes[i : i+2]); !isRecallStopWord(p) {
-			pairs = append(pairs, p)
-		}
-	}
-	if len(runes)%2 == 1 {
-		tail := string(runes[len(runes)-2:])
-		if !isRecallStopWord(tail) && !slices.Contains(pairs, tail) {
-			pairs = append(pairs, tail)
-		}
-	}
-	if len(pairs) < 2 {
-		return 0
-	}
-	hits := 0
-	for _, pair := range pairs {
-		if strings.Contains(lowerText, pair) {
-			hits++
-		}
-	}
-	if hits == len(pairs) {
-		return 0.75
-	}
-	if hits >= 2 && float64(hits)/float64(len(pairs)) >= 0.75 {
-		return 0.45
-	}
-	return 0
 }
 
 func splitRecallTokens(raw, extraDelims string, lowercase bool, maxTokens, maxRunes int) []string {
@@ -448,10 +634,15 @@ func roundScore(score float64) float64 {
 }
 
 func firstLineOf(text string) string {
-	for _, line := range strings.Split(text, "\n") {
+	for len(text) > 0 {
+		line, rest, found := strings.Cut(text, "\n")
 		if line = strings.TrimSpace(strings.Trim(line, "#*> ")); line != "" {
 			return limitRunes(line, 120)
 		}
+		if !found {
+			break
+		}
+		text = rest
 	}
 	return ""
 }
@@ -688,16 +879,44 @@ type recallFilter struct {
 
 var recallStopList = strings.Fields("session_id session the and for are but not you all can was one our out has his how new now who did get use with this that from they will what when where which why about into your some them then than have been were would could should there their please help tell write make give good best hello is it in on at to of or as by be do my me we an if so no up 什么 怎么 怎样 如何 为什么 请问 帮我 一下 可以 能否 是否 有没有 这个 那个 一个 一些 关于 以及 因为 所以 但是 如果 就是 还是 或者 今天 明天 昨天 推荐 介绍 告诉 哪里 哪些 多少 我们 你们 他们")
 
-func isRecallStopWord(t string) bool { return slices.Contains(recallStopList, t) }
+var recallStopSet = func() map[string]struct{} {
+	m := make(map[string]struct{}, len(recallStopList))
+	for _, w := range recallStopList {
+		m[w] = struct{}{}
+	}
+	return m
+}()
+
+func isRecallStopWord(t string) bool {
+	_, ok := recallStopSet[t]
+	return ok
+}
+
+func validRecallEntryName(dir, name string) bool {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) || !strings.HasSuffix(name, ".md") {
+		return false
+	}
+	if dir == memoryDailyDir {
+		_, err := time.Parse("2006-01-02", strings.TrimSuffix(name, ".md"))
+		return err == nil
+	}
+	return dir == memorySummariesDir
+}
 
 func parseRecallTime(raw string, endOfDay bool) time.Time {
-	if d, err := time.Parse("2006-01-02", strings.TrimSpace(raw)); err == nil {
-		if endOfDay {
-			d = d.Add(24*time.Hour - time.Nanosecond)
-		}
-		return d
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return time.Time{}
 	}
-	return parseSessionTime(raw)
+	if len(trimmed) == 10 {
+		if d, err := time.Parse("2006-01-02", trimmed); err == nil {
+			if endOfDay {
+				d = d.Add(24*time.Hour - time.Nanosecond)
+			}
+			return d
+		}
+	}
+	return parseSessionTime(trimmed)
 }
 
 func parseRecallFilter(in MemoryRecallInput) (recallFilter, error) {
@@ -712,14 +931,60 @@ func parseRecallFilter(in MemoryRecallInput) (recallFilter, error) {
 	return f, nil
 }
 
+func (f recallFilter) allowDailyFilename(name string) bool {
+	if f.after.IsZero() && f.before.IsZero() {
+		return true
+	}
+	d := parseRecallTime(name[:min(len(name), 10)], false)
+	if d.IsZero() {
+		return false
+	}
+	end := d.Add(24*time.Hour - time.Nanosecond)
+	return (f.after.IsZero() || !end.Before(f.after)) && (f.before.IsZero() || !d.After(f.before))
+}
+
 func (f recallFilter) allow(dir, name, body, docAgent, updatedAt string) bool {
+	return f.allowLower(dir, name, strings.ToLower(body), docAgent, updatedAt)
+}
+
+func (f recallFilter) allowCachedDoc(doc *cachedRecallDoc) bool {
+	if f.layer != "" && f.layer != doc.dir {
+		return false
+	}
+	if !f.after.IsZero() || !f.before.IsZero() {
+		start, end := doc.updatedAtTime, doc.updatedAtTime
+		if doc.filenameDate != 0 && (doc.dir == memoryDailyDir || start == 0) {
+			start = doc.filenameDate
+			end = doc.filenameDate + int64(24*time.Hour-time.Nanosecond)
+		}
+		if start == 0 || (!f.after.IsZero() && end < f.after.UnixNano()) || (!f.before.IsZero() && start > f.before.UnixNano()) {
+			return false
+		}
+	}
+	if f.agent == "" {
+		return true
+	}
+	if doc.dir == memorySummariesDir {
+		docAgent := doc.agent
+		if docAgent == "" && len(doc.name) > 11 && doc.name[10] == '-' {
+			docAgent, _, _ = strings.Cut(strings.ToLower(doc.name[11:]), "-")
+		}
+		return docAgent == f.agent
+	}
+	return doc.dir == memoryDailyDir && (strings.Contains(doc.lowerBody, "- origin: "+f.agent+"\n") || strings.Contains(doc.lowerBody, "- source: "+f.agent+"\n"))
+}
+
+func (f recallFilter) allowLower(dir, name, lowerBody, docAgent, updatedAt string) bool {
 	if f.layer != "" && f.layer != dir {
 		return false
 	}
 	if !f.after.IsZero() || !f.before.IsZero() {
-		start, end := parseRecallTime(updatedAt, false), parseRecallTime(updatedAt, false)
-		if d := parseRecallTime(name[:min(len(name), 10)], false); !d.IsZero() && (dir == memoryDailyDir || start.IsZero()) {
-			start, end = d, d.Add(24*time.Hour-time.Nanosecond)
+		t := parseRecallTime(updatedAt, false)
+		start, end := t, t
+		if dir == memoryDailyDir || start.IsZero() {
+			if d := parseRecallTime(name[:min(len(name), 10)], false); !d.IsZero() {
+				start, end = d, d.Add(24*time.Hour-time.Nanosecond)
+			}
 		}
 		if start.IsZero() || (!f.after.IsZero() && end.Before(f.after)) || (!f.before.IsZero() && start.After(f.before)) {
 			return false
@@ -734,26 +999,62 @@ func (f recallFilter) allow(dir, name, body, docAgent, updatedAt string) bool {
 		}
 		return docAgent == f.agent
 	}
-	return dir == memoryDailyDir && (strings.Contains(strings.ToLower(body), "- origin: "+f.agent+"\n") || strings.Contains(strings.ToLower(body), "- source: "+f.agent+"\n"))
+	return dir == memoryDailyDir && (strings.Contains(lowerBody, "- origin: "+f.agent+"\n") || strings.Contains(lowerBody, "- source: "+f.agent+"\n"))
 }
 
-func matchRecallAnchor(layer, body, sid string, memIDs, rawTerms []string, rawQuery string) (score float64, matched []string) {
-	rawLower, low := strings.ToLower(strings.TrimSpace(rawQuery)), strings.ToLower(body)
-	if sid = strings.ToLower(strings.TrimSpace(sid)); sid != "" && (rawLower == sid || slices.Contains(rawTerms, sid)) {
-		score, matched = 10.0, append(matched, sid)
+type compiledAnchorQuery struct {
+	rawLower  string
+	rawTerms  []string
+	tokens    []string // non-empty, no whitespace tokens (rawTerms + rawLower)
+	memTokens []string // subset of tokens matching m_* len>=6
+}
+
+func compileRecallAnchorQuery(rawTerms []string, rawQuery string) compiledAnchorQuery {
+	rawLower := strings.ToLower(strings.TrimSpace(rawQuery))
+	q := compiledAnchorQuery{
+		rawLower: rawLower,
+		rawTerms: rawTerms,
 	}
-	for _, tok := range append(slices.Clone(rawTerms), rawLower) {
+	addTok := func(tok string) {
 		if tok == "" || strings.ContainsAny(tok, " \t\n") {
-			continue
+			return
 		}
-		if layer == memoryDailyDir && strings.Contains(low, "- session: "+tok+"\n") {
-			score, matched = max(score, 9.5), append(matched, tok)
-		} else if strings.HasPrefix(tok, "m_") && len(tok) >= 6 {
-			if layer == memoryDailyDir && (strings.Contains(low, "<!-- memory:"+tok+" -->") || strings.Contains(low, "- id: "+tok+"\n")) {
-				score, matched = max(score, 10.0), append(matched, tok)
-			} else if slices.Contains(memIDs, tok) || findRecallOffset(low, tok, true) >= 0 {
-				score, matched = max(score, 8.5), append(matched, tok)
+		q.tokens = append(q.tokens, tok)
+		if strings.HasPrefix(tok, "m_") && len(tok) >= 6 {
+			q.memTokens = append(q.memTokens, tok)
+		}
+	}
+	for _, tok := range rawTerms {
+		addTok(tok)
+	}
+	addTok(rawLower)
+	return q
+}
+
+func matchRecallAnchorCompiled(layer, low, sid string, memIDs []string, q *compiledAnchorQuery) (score float64, matched []string) {
+	if sid != "" {
+		sidLower := strings.ToLower(strings.TrimSpace(sid))
+		if sidLower != "" && (q.rawLower == sidLower || slices.Contains(q.rawTerms, sidLower)) {
+			score, matched = 10.0, append(matched, sidLower)
+		}
+	}
+	if layer == memoryDailyDir {
+		for _, tok := range q.tokens {
+			if strings.Contains(low, "- session: "+tok+"\n") {
+				score, matched = max(score, 9.5), append(matched, tok)
+			} else if strings.HasPrefix(tok, "m_") && len(tok) >= 6 {
+				if strings.Contains(low, "<!-- memory:"+tok+" -->") || strings.Contains(low, "- id: "+tok+"\n") {
+					score, matched = max(score, 10.0), append(matched, tok)
+				} else if slices.Contains(memIDs, tok) || findRecallOffset(low, tok, true) >= 0 {
+					score, matched = max(score, 8.5), append(matched, tok)
+				}
 			}
+		}
+		return score, matched
+	}
+	for _, tok := range q.memTokens {
+		if slices.Contains(memIDs, tok) || findRecallOffset(low, tok, true) >= 0 {
+			score, matched = max(score, 8.5), append(matched, tok)
 		}
 	}
 	return score, matched
@@ -779,7 +1080,14 @@ func extractRecallWindow(body string, terms []string, limit int) string {
 	if limit <= 8 || len(body) <= limit {
 		return truncateBytes(body, limit)
 	}
-	low, pos := strings.ToLower(body), -1
+	return extractRecallWindowLower(body, strings.ToLower(body), terms, limit)
+}
+
+func extractRecallWindowLower(body, low string, terms []string, limit int) string {
+	if limit <= 8 || len(body) <= limit {
+		return truncateBytes(body, limit)
+	}
+	pos := -1
 	for i := 0; i < len(terms) && pos < 0; i++ {
 		pos = findRecallOffset(low, terms[i], false)
 		for r, j := []rune(terms[i]), 0; pos < 0 && len(r) >= 4 && j+1 < len(r); j += 2 {
