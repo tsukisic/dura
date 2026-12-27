@@ -347,7 +347,7 @@ func (s *Server) queueFollowUpV2(ctx context.Context, req inboundFrame, ms *mana
 			// yet (pipelined prompts, slash command) or just exited it. Defer on
 			// the turn slot or take ownership of a fresh turn atomically.
 			next := queuedPromptV2{params: p, msg: msg, messageID: messageID}
-			queued, turnCtx, finishTurn := ms.deferOrBeginTurn(ctx, next, func(queued bool) {
+			queued, turnCtx, finishTurn := ms.deferOrBeginTurn(ctx, next, s.ClientCapabilities().DetachOnDisconnect, func(queued bool) {
 				_ = s.transport.SendResponse(req.ID, PromptResultV2{MessageID: messageID})
 				if queued {
 					s.echoUserPromptV2(p.SessionID, messageID, p.Prompt)
@@ -357,6 +357,7 @@ func (s *Server) queueFollowUpV2(ctx context.Context, req inboundFrame, ms *mana
 				s.wg.Add(1)
 				go func() {
 					defer s.wg.Done()
+					defer MarkPromptAdmitted(turnCtx)
 					s.runPromptV2(turnCtx, ms, next, true, finishTurn)
 				}()
 			}
@@ -551,7 +552,7 @@ func (ms *managedSession) clearTurnLocked(cancelTurn context.CancelFunc, turnDon
 	close(turnDone)
 }
 
-func (ms *managedSession) deferOrBeginTurn(ctx context.Context, next queuedPromptV2, acknowledge func(bool)) (queued bool, turnCtx context.Context, finish func()) {
+func (ms *managedSession) deferOrBeginTurn(ctx context.Context, next queuedPromptV2, detachOnDisconnect bool, acknowledge func(bool)) (queued bool, turnCtx context.Context, finish func()) {
 	ms.turnMu.Lock()
 	defer ms.turnMu.Unlock()
 	if ms.turnActive {
@@ -560,6 +561,12 @@ func (ms *managedSession) deferOrBeginTurn(ctx context.Context, next queuedPromp
 		return true, nil, nil
 	}
 	turnCtx, finish = ms.beginTurnLocked(ctx)
+	if detachOnDisconnect {
+		// Install the admission gate before the acknowledgement so an immediate
+		// client disconnect waits for this takeover turn instead of detaching
+		// before its prompt is admitted.
+		turnCtx = ms.trackPromptAdmissionLocked(turnCtx)
+	}
 	acknowledge(false)
 	return false, turnCtx, finish
 }

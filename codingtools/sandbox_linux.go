@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"strings"
 	"time"
 )
 
@@ -61,15 +60,9 @@ func (r *BwrapRunner) Run(ctx context.Context, cwd, command string, timeout time
 }
 
 func (r *BwrapRunner) PrepareCommand(ctx context.Context, cwd, command string) (*exec.Cmd, func() error, error) {
-	workDir := r.policy.Root
-	if strings.TrimSpace(cwd) != "" {
-		rel, err := ConfineRelativePath(r.policy.Root, cwd)
-		if err != nil {
-			return nil, nil, err
-		}
-		if rel != "." {
-			workDir = filepath.Join(r.policy.Root, rel)
-		}
+	workDir, err := resolveSandboxWorkDir(r.policy.Root, cwd)
+	if err != nil {
+		return nil, nil, err
 	}
 	if r.bwrapPath == "" {
 		if r.policy.ReadOnly || !r.policy.AllowFallback {

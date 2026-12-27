@@ -11,7 +11,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"modernc.org/sqlite"
@@ -304,11 +303,11 @@ func databasePath(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	info, err := os.Stat(resolved)
+	links, err := fileLinkCount(resolved)
 	if err != nil {
 		return "", err
 	}
-	if info.Sys().(*syscall.Stat_t).Nlink > 1 {
+	if links > 1 {
 		return "", fmt.Errorf("durable: SQLite WAL requires a single database path; %s has multiple hard links", path)
 	}
 	return resolved, nil
@@ -320,15 +319,7 @@ func releaseOwner(owner *os.File) error {
 	if owner == nil {
 		return nil
 	}
-	var removeErr error
-	opened, statErr := owner.Stat()
-	current, pathErr := os.Stat(owner.Name())
-	if statErr == nil && pathErr == nil && os.SameFile(opened, current) {
-		if err := os.Remove(owner.Name()); err != nil && !errors.Is(err, os.ErrNotExist) {
-			removeErr = err
-		}
-	}
-	return errors.Join(removeErr, owner.Close())
+	return releaseOwnerFile(owner)
 }
 
 // OpenMemory opens an independent SQLite database that lives until Close.

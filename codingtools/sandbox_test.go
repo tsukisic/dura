@@ -953,3 +953,60 @@ func TestBwrapStorageFilesCoveredByDirectoryMask(t *testing.T) {
 		t.Fatalf("expected inherited writable host root before the private mounts: %v", args)
 	}
 }
+
+func TestFallbackHostCommandConfinesWorkDirAndNonInteractiveEnv(t *testing.T) {
+	ctx := t.Context()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	unsetEnvForTest(t, "GIT_TERMINAL_PROMPT")
+	unsetEnvForTest(t, "GIT_SSH_COMMAND")
+	unsetEnvForTest(t, "GIT_SSH")
+	unsetEnvForTest(t, "GCM_INTERACTIVE")
+
+	root := t.TempDir()
+	canonRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subdir := filepath.Join(canonRoot, "sub")
+	if err := os.MkdirAll(subdir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	escapeLink := filepath.Join(canonRoot, "escape")
+	if err := os.Symlink(outside, escapeLink); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, cwd := range []string{outside, filepath.Join(canonRoot, "..", "escape"), "../escape", "~", "escape"} {
+		if _, err := prepareFallbackHostCommand(ctx, canonRoot, cwd, "true"); err == nil {
+			t.Fatalf("prepareFallbackHostCommand accepted escaped cwd %q", cwd)
+		}
+	}
+
+	cmd, err := prepareFallbackHostCommand(ctx, canonRoot, "sub", "true")
+	if err != nil {
+		t.Fatalf("prepareFallbackHostCommand inside root: %v", err)
+	}
+	if cmd.Dir != subdir {
+		t.Fatalf("cmd.Dir = %q, want %q", cmd.Dir, subdir)
+	}
+	env := envMap(cmd.Env)
+	for key, want := range map[string]string{
+		"GIT_TERMINAL_PROMPT": "0",
+		"GCM_INTERACTIVE":     "never",
+		"GIT_SSH_COMMAND":     defaultGitSSHCommand,
+	} {
+		if env[key] != want {
+			t.Fatalf("fallback env %s = %q, want %q", key, env[key], want)
+		}
+	}
+
+	rootCmd, err := prepareFallbackHostCommand(ctx, canonRoot, "  ", "true")
+	if err != nil {
+		t.Fatalf("prepareFallbackHostCommand default workdir: %v", err)
+	}
+	if rootCmd.Dir != canonRoot {
+		t.Fatalf("default cmd.Dir = %q, want %q", rootCmd.Dir, canonRoot)
+	}
+}

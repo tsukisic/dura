@@ -176,10 +176,17 @@ func MarkPromptAdmitted(ctx context.Context) {
 }
 
 func (ms *managedSession) trackPromptAdmission(ctx context.Context) context.Context {
-	ready := make(chan struct{})
 	ms.turnMu.Lock()
+	defer ms.turnMu.Unlock()
+	return ms.trackPromptAdmissionLocked(ctx)
+}
+
+// trackPromptAdmissionLocked installs the admission gate for the active turn.
+// Callers must hold ms.turnMu so the gate is in place before any client-visible
+// acknowledgement of the turn can be sent.
+func (ms *managedSession) trackPromptAdmissionLocked(ctx context.Context) context.Context {
+	ready := make(chan struct{})
 	ms.admitted = ready
-	ms.turnMu.Unlock()
 	return context.WithValue(ctx, promptAdmissionKey{}, sync.OnceFunc(func() { close(ready) }))
 }
 

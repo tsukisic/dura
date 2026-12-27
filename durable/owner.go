@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -131,14 +130,14 @@ func AcquireOwnership(path string) (*OwnerHandle, error) {
 			return nil, err
 		}
 		for {
-			err = syscall.Flock(int(owner.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+			err = lockOwnerFile(owner)
 			if err == nil {
 				break
 			}
-			if errors.Is(err, syscall.EINTR) {
+			if ownerLockInterrupted(err) {
 				continue
 			}
-			if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+			if ownerLockContended(err) {
 				return nil, errors.Join(fmt.Errorf("lock durable database %s: %w: %w", path, ErrOwnerLocked, err), owner.Close())
 			}
 			return nil, errors.Join(fmt.Errorf("lock durable database %s: %w", path, err), owner.Close())
