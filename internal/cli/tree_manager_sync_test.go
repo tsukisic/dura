@@ -1,0 +1,317 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/tsukisic/dura/provider"
+)
+
+type treeSyncMessage struct {
+	Role    string `json:"role"`
+	Content any    `json:"content"`
+}
+
+type treeSyncChildRequest struct {
+	Model  string
+	Effort string
+	Prompt string
+}
+
+func treeSyncDecodeChat(t *testing.T, w http.ResponseWriter, r *http.Request) (string, string, []treeSyncMessage) {
+	t.Helper()
+	var req struct {
+		Model           string            `json:"model"`
+		ReasoningEffort string            `json:"reasoning_effort"`
+		Messages        []treeSyncMessage `json:"messages"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		t.Errorf("decode chat request: %v", err)
+		w.WriteHeader(http.StatusBadRequest)
+		return "", "", nil
+	}
+	return req.Model, req.ReasoningEffort, req.Messages
+}
+
+func treeSyncLastUser(messages []treeSyncMessage) string {
+	for i := len(messages) - 1; i >= 0; i-- {
+		if messages[i].Role == "user" {
+			if text, ok := messages[i].Content.(string); ok {
+				return text
+			}
+			return fmt.Sprint(messages[i].Content)
+		}
+	}
+	return ""
+}
+
+func treeSyncLastRole(messages []treeSyncMessage) string {
+	if len(messages) == 0 {
+		return ""
+	}
+	return messages[len(messages)-1].Role
+}
+
+func treeSyncWriteText(w http.ResponseWriter, text string) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	_, _ = fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":%q},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n", text)
+}
+
+func treeSyncWriteToolCall(w http.ResponseWriter, id, name, arguments string) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	_, _ = fmt.Fprintf(w,
+		"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":%q,\"type\":\"function\",\"function\":{\"name\":%q,\"arguments\":%q}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"+
+			"data: [DONE]\n\n",
+		id, name, arguments)
+}
+
+func treeSyncWriteJSON(w http.ResponseWriter, body string) {
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = fmt.Fprint(w, body)
+}
+
+func TestStandaloneDeferredModelSyncsSubagentModel(t *testing.T) {
+	home := connectTestHome(t)
+	childModels := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/down/models":
+			http.Error(w, "down", http.StatusBadGateway)
+		case "/alive/models":
+			treeSyncWriteJSON(w, `{"data":[{"id":"demo"}]}`)
+		case "/alive/chat/completions":
+			model, _, messages := treeSyncDecodeChat(t, w, r)
+			if treeSyncLastRole(messages) == "tool" {
+				treeSyncWriteText(w, "root done")
+				return
+			}
+			if treeSyncLastUser(messages) == "child probe" {
+				childModels <- model
+				treeSyncWriteText(w, "child ok")
+				return
+			}
+			treeSyncWriteToolCall(w, "spawn-1", "spawn_subagent", `{"prompt":"child probe","wait":true}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	writeResourceJSON(t, provider.ModelConfigPath(home), map[string]any{
+		"defaultEndpoint": "down",
+		"endpoints": map[string]provider.EndpointProfile{
+			"down":  {BaseURL: server.URL + "/down", API: provider.OpenAIChatCompletions},
+			"alive": {BaseURL: server.URL + "/alive", API: provider.OpenAIChatCompletions},
+		},
+	})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	front, _ := startTestFrontend(t, ctx, "--subagents", "--sandbox", "danger-full-access", "--approval", "auto")
+	if got := front.commands.session.Model(); got != "" {
+		t.Fatalf("initial model = %q, want deferred empty model", got)
+	}
+	front.selectModel(t, "alive", "demo")
+	if err := front.prompt(ctx, "spawn child"); err != nil {
+		t.Fatalf("prompt after deferred model selection: %v", err)
+	}
+	select {
+	case got := <-childModels:
+		if got != "demo" {
+			t.Fatalf("child model = %q, want demo", got)
+		}
+	case <-ctx.Done():
+		t.Fatal("child subagent did not run after deferred model selection")
+	}
+}
+
+func TestStandaloneModelThinkingAndSessionSwitchSyncSubagentConfig(t *testing.T) {
+	home := connectTestHome(t)
+	childRequests := make(chan treeSyncChildRequest, 4)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		model, effort, messages := treeSyncDecodeChat(t, w, r)
+		if treeSyncLastRole(messages) == "tool" {
+			treeSyncWriteText(w, "root done")
+			return
+		}
+		prompt := treeSyncLastUser(messages)
+		if childPrompt, isChild := strings.CutPrefix(prompt, "child:"); isChild {
+			childRequests <- treeSyncChildRequest{Model: model, Effort: effort, Prompt: childPrompt}
+			treeSyncWriteText(w, "child ok")
+			return
+		}
+		args, err := json.Marshal(map[string]any{
+			"prompt": "child:" + prompt,
+			"wait":   true,
+		})
+		if err != nil {
+			t.Errorf("encode spawn args: %v", err)
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		treeSyncWriteToolCall(w, "spawn-"+prompt, "spawn_subagent", string(args))
+	}))
+	defer server.Close()
+	writeResourceJSON(t, provider.ModelConfigPath(home), map[string]any{
+		"providers": map[string]any{
+			"fixture": map[string]any{
+				"api":     provider.OpenAIChatCompletions,
+				"baseUrl": server.URL + "/v1",
+				"apiKey":  "test-key",
+				"models": []map[string]any{
+					{"id": "alpha", "reasoning": true},
+					{"id": "beta", "reasoning": true},
+					{"id": "gamma", "reasoning": true},
+				},
+			},
+		},
+	})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	front, _ := startTestFrontend(t, ctx, "--offline", "--subagents", "--sandbox", "danger-full-access",
+		"--approval", "auto", "--model", "fixture/alpha")
+	spawn := func(prompt, wantModel, wantEffort string) {
+		t.Helper()
+		if err := front.prompt(ctx, prompt); err != nil {
+			t.Fatalf("prompt %q: %v", prompt, err)
+		}
+		select {
+		case got := <-childRequests:
+			if got.Model != wantModel || got.Effort != wantEffort || got.Prompt != prompt {
+				t.Fatalf("child request = %+v, want model=%s effort=%q prompt=%q", got, wantModel, wantEffort, prompt)
+			}
+		case <-ctx.Done():
+			t.Fatalf("child subagent did not run for prompt %q", prompt)
+		}
+	}
+
+	front.selectModel(t, "fixture", "beta")
+	spawn("model-switch", "beta", "")
+	if err := front.commands.SetThinkingLevel("high"); err != nil {
+		t.Fatalf("SetThinkingLevel: %v", err)
+	}
+	spawn("thinking-switch", "beta", "high")
+
+	pathA := front.commands.session.Path()
+	if pathA == "" {
+		t.Fatal("expected a saved session path for same-directory switching")
+	}
+	pathB := filepath.Join(t.TempDir(), "second.sqlite")
+	front.command(t, "new", pathB)
+	front.selectModel(t, "fixture", "gamma")
+	if got := front.commands.session.Model(); got != "fixture/gamma" {
+		t.Fatalf("second session model = %q, want fixture/gamma", got)
+	}
+	if err := front.commands.OpenSession(ctx, pathA); err != nil {
+		t.Fatalf("switch back to first session: %v", err)
+	}
+	if got := front.commands.session.Model(); got != "fixture/beta:high" {
+		t.Fatalf("restored first session model = %q, want fixture/beta:high", got)
+	}
+	spawn("session-switch", "beta", "high")
+}
+
+func TestStandaloneModelControlConcurrentWithSessionSwitch(t *testing.T) {
+	home := connectTestHome(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		treeSyncDecodeChat(t, w, r)
+		treeSyncWriteText(w, "ok")
+	}))
+	defer server.Close()
+	writeResourceJSON(t, provider.ModelConfigPath(home), map[string]any{
+		"providers": map[string]any{
+			"fixture": map[string]any{
+				"api":     provider.OpenAIChatCompletions,
+				"baseUrl": server.URL + "/v1",
+				"apiKey":  "test-key",
+				"models": []map[string]any{
+					{"id": "alpha", "reasoning": true},
+					{"id": "beta", "reasoning": true},
+					{"id": "gamma", "reasoning": true},
+				},
+			},
+		},
+	})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	front, _ := startTestFrontend(t, ctx, "--offline", "--subagents", "--sandbox", "danger-full-access",
+		"--approval", "auto", "--model", "fixture/alpha")
+	pathA := front.commands.session.Path()
+	pathB := filepath.Join(t.TempDir(), "second.sqlite")
+	front.command(t, "new", pathB)
+	front.selectModel(t, "fixture", "gamma")
+	if err := front.commands.OpenSession(ctx, pathA); err != nil {
+		t.Fatalf("initial switch to session A: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 3)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			model := "alpha"
+			if i%2 == 1 {
+				model = "beta"
+			}
+			if _, err := front.commands.SetRPCModel("fixture", model); err != nil {
+				errs <- fmt.Errorf("SetRPCModel: %w", err)
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			if err := front.commands.SetThinkingLevel("high"); err != nil {
+				errs <- fmt.Errorf("SetThinkingLevel: %w", err)
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			path := pathA
+			if i%2 == 1 {
+				path = pathB
+			}
+			if err := front.commands.OpenSession(ctx, path); err != nil {
+				errs <- fmt.Errorf("OpenSession: %w", err)
+				return
+			}
+		}
+	}()
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("concurrent model controls and session switches deadlocked")
+	}
+	select {
+	case err := <-errs:
+		t.Fatal(err)
+	default:
+	}
+}

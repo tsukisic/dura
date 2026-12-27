@@ -27,8 +27,19 @@ func (h *toolHost) openProjectSession(ctx context.Context, path, cwd string) err
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		if cwd == h.cwd {
+			c := h.commands
+			if c != nil {
+				c.modelControlMu.Lock()
+				defer c.modelControlMu.Unlock()
+			}
 			_, err := apply("", nil, "", nil)
-			return err
+			if err != nil {
+				return err
+			}
+			if c != nil {
+				c.syncTreeModelLocked()
+			}
+			return nil
 		}
 		options := h.options
 		options.sessionTrust = trustUnresolved

@@ -471,6 +471,15 @@ func (f *StandardSessionFactory) OpenSession(ctx context.Context, params Session
 
 	backend, journal, _, _ := rt.cand.TakeResources()
 	session.ds = ds
+	// A restored session may carry a persisted model even when the open call
+	// supplied no model (for example DuraLocal sessions with deferred model
+	// selection). Seed the TreeManager from the restored selection before the
+	// session becomes visible to callers.
+	if restored := ds.Model(); restored != "" && restored != rt.model {
+		session.mu.Lock()
+		session.syncTreeConfigLocked()
+		session.mu.Unlock()
+	}
 	session.backend = backend
 	session.journal = journal
 	return session, nil
