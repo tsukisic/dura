@@ -77,7 +77,7 @@ func (d *Daemon) activeCount() int {
 func (d *Daemon) activeCountLocked() int {
 	d.workerMu.Lock()
 	workers := len(d.activeWorkers)
-	for _, sessionID := range d.activeQueueEvs {
+	for _, sessionID := range d.activeQueueSlots {
 		if !d.activeWorkers[sessionID] {
 			workers++
 		}

@@ -155,7 +155,11 @@ func (c *commandSet) Run(ctx context.Context, name, args string) (string, error)
 			}
 			return dst, nil
 		}
-		return dst, c.runSessionMutation(func() error { return c.session.ForkSession(ctx, dst, "", "at") })
+		if err := c.session.ForkSession(ctx, dst, "", "at"); err != nil {
+			return "", err
+		}
+		c.syncTreeModel()
+		return dst, nil
 	case "session":
 		return c.sessionInfo()
 	case "export":
@@ -235,9 +239,10 @@ func (c *commandSet) rewindCommand(ctx context.Context, args string) (string, er
 	if plan.ListOnly {
 		return transcript.FormatRewindList(plan.Turns, plan.PrevHead), nil
 	}
-	if err := c.runSessionMutation(func() error { return c.session.Fork(ctx, plan.TargetEntryID) }); err != nil {
+	if err := c.session.Fork(ctx, plan.TargetEntryID); err != nil {
 		return "", err
 	}
+	c.syncTreeModel()
 	return transcript.FormatRewindResult(plan, c.session.Head()), nil
 }
 
@@ -253,7 +258,11 @@ func (c *commandSet) ForkAt(ctx context.Context, id string) (string, error) {
 			return "", err
 		}
 		dst := filepath.Join(dir, time.Now().Format("20060102-150405")+"-"+rand.Text()+c.suffix())
-		return dst, c.runSessionMutation(func() error { return c.session.ForkSession(ctx, dst, entry.ID, "before") })
+		if err := c.session.ForkSession(ctx, dst, entry.ID, "before"); err != nil {
+			return "", err
+		}
+		c.syncTreeModel()
+		return dst, nil
 	}
 	return "", fmt.Errorf("unknown user message %q", id)
 }

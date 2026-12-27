@@ -138,8 +138,8 @@ func (e *MemoryEngine) listCachedTopicCards() ([]*cachedTopicCard, error) {
 					card:       card,
 					lowerTitle: strings.ToLower(card.Title),
 					lowerBody:  strings.ToLower(card.Body),
-					approxSize: int64(len(card.Body)*2 + len(card.Title)*2 + 768),
 				}
+				rec.approxSize = recallTopicApproxSize(rec)
 				rec.bigrams.addText(rec.lowerTitle)
 				rec.bigrams.addText(rec.lowerBody)
 				e.recallCache.putTopic(name, rec)

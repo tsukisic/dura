@@ -371,8 +371,8 @@ func (e *MemoryEngine) Recall(ctx context.Context, in MemoryRecallInput) (Memory
 					updatedAtTime: updNano,
 					filenameDate:  fnameNano,
 					memIDs:        splitList(strings.ToLower(fm["memory_ids"])),
-					approxSize:    int64(len(trimmedBody)*2 + len(title)*2 + 768),
 				}
+				doc.approxSize = recallDocApproxSize(doc)
 				doc.bigrams.addText(lowerTitle)
 				doc.bigrams.addText(lowerBody)
 				e.recallCache.putDoc(doc)

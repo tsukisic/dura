@@ -145,10 +145,10 @@ type Daemon struct {
 	loopCancel context.CancelFunc
 	wg         sync.WaitGroup
 
-	stderrMu       sync.Mutex
-	workerMu       sync.Mutex
-	activeWorkers  map[string]bool
-	activeQueueEvs map[string]string
+	stderrMu         sync.Mutex
+	workerMu         sync.Mutex
+	activeWorkers    map[string]bool
+	activeQueueSlots map[string]string
 
 	acpConnMu sync.Mutex
 	acpConns  map[net.Conn]struct{}
@@ -302,20 +302,20 @@ func Start(ctx context.Context, cfg Config) (_ *Daemon, err error) {
 	// Run owns the daemon lifetime after setup.
 	loopCtx, loopCancel := context.WithCancel(context.WithoutCancel(ctx))
 	d := &Daemon{
-		cfg:            cfg,
-		build:          build,
-		startedAt:      time.Now().UTC(),
-		daemonLock:     daemonLock,
-		memoryHost:     memoryHost,
-		store:          store,
-		processes:      processes,
-		factory:        factory,
-		acpListener:    acpLis,
-		loopCtx:        loopCtx,
-		loopCancel:     loopCancel,
-		activeWorkers:  make(map[string]bool),
-		activeQueueEvs: make(map[string]string),
-		acpConns:       make(map[net.Conn]struct{}),
+		cfg:              cfg,
+		build:            build,
+		startedAt:        time.Now().UTC(),
+		daemonLock:       daemonLock,
+		memoryHost:       memoryHost,
+		store:            store,
+		processes:        processes,
+		factory:          factory,
+		acpListener:      acpLis,
+		loopCtx:          loopCtx,
+		loopCancel:       loopCancel,
+		activeWorkers:    make(map[string]bool),
+		activeQueueSlots: make(map[string]string),
+		acpConns:         make(map[net.Conn]struct{}),
 	}
 	d.registry = newSessionRegistry(d, factory)
 
@@ -633,13 +633,17 @@ func (d *Daemon) maxConcurrentQueueWorkers() int {
 	return d.cfg.MaxConcurrentQueueWorkers
 }
 
-func (d *Daemon) queueWorkerSlotsExhausted() bool {
+func (d *Daemon) queueSlotsInUse() int {
 	d.workerMu.Lock()
 	defer d.workerMu.Unlock()
-	return len(d.activeQueueEvs) >= d.maxConcurrentQueueWorkers()
+	return len(d.activeQueueSlots)
 }
 
-func (d *Daemon) claimQueueEventWorker(eventID, sessionID string) bool {
+func (d *Daemon) queueWorkerSlotsExhausted() bool {
+	return d.queueSlotsInUse() >= d.maxConcurrentQueueWorkers()
+}
+
+func (d *Daemon) claimQueueSlot(slotKey, sessionID string) bool {
 	d.workMu.Lock()
 	defer d.workMu.Unlock()
 	if d.stopping {
@@ -648,26 +652,41 @@ func (d *Daemon) claimQueueEventWorker(eventID, sessionID string) bool {
 
 	d.workerMu.Lock()
 	defer d.workerMu.Unlock()
-	if _, active := d.activeQueueEvs[eventID]; active {
+	if d.activeQueueSlots == nil {
+		d.activeQueueSlots = make(map[string]string)
+	}
+	if _, active := d.activeQueueSlots[slotKey]; active {
 		return false
 	}
-	if len(d.activeQueueEvs) >= d.maxConcurrentQueueWorkers() {
+	if len(d.activeQueueSlots) >= d.maxConcurrentQueueWorkers() {
 		return false
 	}
-	d.activeQueueEvs[eventID] = sessionID
+	d.activeQueueSlots[slotKey] = sessionID
 	return true
 }
 
-func (d *Daemon) releaseQueueEventWorker(eventID string) {
+func (d *Daemon) releaseQueueSlot(slotKey string) {
 	d.workerMu.Lock()
-	delete(d.activeQueueEvs, eventID)
+	delete(d.activeQueueSlots, slotKey)
 	d.workerMu.Unlock()
+}
+
+func queueEventSlotKey(eventID string) string { return "event:" + eventID }
+
+func queueSessionSlotKey(sessionID string) string { return "session:" + sessionID }
+
+func (d *Daemon) claimQueueEventWorker(eventID, sessionID string) bool {
+	return d.claimQueueSlot(queueEventSlotKey(eventID), sessionID)
+}
+
+func (d *Daemon) releaseQueueEventWorker(eventID string) {
+	d.releaseQueueSlot(queueEventSlotKey(eventID))
 }
 
 func (d *Daemon) isQueueEventWorkerActive(eventID string) bool {
 	d.workerMu.Lock()
 	defer d.workerMu.Unlock()
-	_, active := d.activeQueueEvs[eventID]
+	_, active := d.activeQueueSlots[queueEventSlotKey(eventID)]
 	return active
 }
 

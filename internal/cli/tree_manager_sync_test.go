@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/tsukisic/dura/provider"
+	"github.com/tsukisic/dura/sdk"
 )
 
 type treeSyncMessage struct {
@@ -313,5 +315,152 @@ func TestStandaloneModelControlConcurrentWithSessionSwitch(t *testing.T) {
 	case err := <-errs:
 		t.Fatal(err)
 	default:
+	}
+}
+
+// TestModeAndRewindConcurrentNoDeadlockSyncsTreeModel reproduces the AB-BA lock
+// inversion between /mode (turnAdmissionMu -> host.mu -> modelControlMu) and
+// /rewind (host.mu -> modelControlMu -> Fork -> turnAdmissionMu). While rewind
+// waits on turnAdmissionMu it must not hold host.mu/modelControlMu, and after
+// both commands complete the TreeManager must reflect the final session model.
+func TestModeAndRewindConcurrentNoDeadlockSyncsTreeModel(t *testing.T) {
+	home := connectTestHome(t)
+	childRequests := make(chan treeSyncChildRequest, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		model, effort, messages := treeSyncDecodeChat(t, w, r)
+		if treeSyncLastRole(messages) == "tool" {
+			treeSyncWriteText(w, "root done")
+			return
+		}
+		prompt := treeSyncLastUser(messages)
+		if prompt == "child probe" {
+			childRequests <- treeSyncChildRequest{Model: model, Effort: effort, Prompt: prompt}
+			treeSyncWriteText(w, "child ok")
+			return
+		}
+		if prompt == "spawn child" {
+			treeSyncWriteToolCall(w, "spawn-1", "spawn_subagent", `{"prompt":"child probe","wait":true}`)
+			return
+		}
+		treeSyncWriteText(w, "ok")
+	}))
+	defer server.Close()
+	writeResourceJSON(t, provider.ModelConfigPath(home), map[string]any{
+		"providers": map[string]any{
+			"fixture": map[string]any{
+				"api":     provider.OpenAIChatCompletions,
+				"baseUrl": server.URL + "/v1",
+				"apiKey":  "test-key",
+				"models": []map[string]any{
+					{"id": "alpha", "reasoning": true},
+					{"id": "beta", "reasoning": true},
+					{"id": "gamma", "reasoning": true},
+				},
+			},
+		},
+	})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	front, _ := startTestFrontend(t, ctx, "--offline", "--subagents", "--sandbox", "danger-full-access",
+		"--approval", "auto", "--model", "fixture/alpha")
+	if err := front.prompt(ctx, "first"); err != nil {
+		t.Fatalf("prompt first: %v", err)
+	}
+	// Change the session model directly on the branch so TreeManager only
+	// catches up if the rewind path performs its post-success sync.
+	if err := front.commands.session.DurableSession().SetModel("fixture/gamma"); err != nil {
+		t.Fatalf("set session model: %v", err)
+	}
+	if err := front.prompt(ctx, "second"); err != nil {
+		t.Fatalf("prompt second: %v", err)
+	}
+
+	// Simulate /mode holding turnAdmissionMu while rewind enters Fork. In the
+	// old lock order rewind held host.mu while blocked on turnAdmissionMu.
+	admitted := make(chan struct{})
+	releaseAdmission := make(chan struct{})
+	holderDone := make(chan error, 1)
+	go func() {
+		holderDone <- front.commands.session.WithTurnAdmissionLock(func(bool) error {
+			close(admitted)
+			<-releaseAdmission
+			return nil
+		})
+	}()
+	<-admitted
+
+	rewindDone := make(chan error, 1)
+	go func() {
+		_, err := front.commands.Run(ctx, "rewind", "")
+		rewindDone <- err
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for !front.commands.session.Busy() {
+		if time.Now().After(deadline) {
+			t.Fatal("rewind did not enter Fork while turnAdmissionMu was held")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	hostLockDone := make(chan struct{})
+	go func() {
+		front.commands.host.mu.Lock()
+		close(hostLockDone)
+		front.commands.host.mu.Unlock()
+	}()
+	select {
+	case <-hostLockDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("rewind held host.mu while waiting for turnAdmissionMu")
+	}
+
+	modeDone := make(chan error, 1)
+	go func() {
+		_, err := front.commands.Run(ctx, "mode", "workspace-write")
+		modeDone <- err
+	}()
+	close(releaseAdmission)
+	if err := <-holderDone; err != nil {
+		t.Fatalf("release turnAdmissionMu: %v", err)
+	}
+	select {
+	case err := <-rewindDone:
+		if err != nil {
+			t.Fatalf("/rewind: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("/rewind deadlocked with concurrent /mode")
+	}
+	select {
+	case err := <-modeDone:
+		if err != nil && !errors.Is(err, sdk.ErrBusy) {
+			t.Fatalf("/mode: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("/mode deadlocked with concurrent /rewind")
+	}
+	// A still-busy /mode result is fine for the overlap, but locks must be free
+	// for a follow-up /mode call to succeed.
+	if _, err := front.commands.Run(ctx, "mode", "workspace-write"); err != nil {
+		t.Fatalf("/mode after rewind: %v", err)
+	}
+	if got := front.commands.session.Model(); got != "fixture/gamma" {
+		t.Fatalf("final session model = %q, want fixture/gamma", got)
+	}
+	if err := front.prompt(ctx, "spawn child"); err != nil {
+		t.Fatalf("spawn child prompt: %v", err)
+	}
+	select {
+	case got := <-childRequests:
+		if got.Model != "gamma" || got.Prompt != "child probe" {
+			t.Fatalf("child request = %+v, want gamma child probe", got)
+		}
+	case <-ctx.Done():
+		t.Fatal("child subagent did not run with synced TreeManager model")
 	}
 }

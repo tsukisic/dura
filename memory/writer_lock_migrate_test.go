@@ -173,7 +173,6 @@ func TestFileActivitySummaryReader(t *testing.T) {
 }
 
 func TestOfflineMemoryCloseLogsUnlockFailure(t *testing.T) {
-	t.Parallel()
 	lock, err := AcquireWriterLock(t.TempDir())
 	if err != nil {
 		t.Fatal(err)

@@ -368,14 +368,19 @@ func TestReadOnlyServesWhitelistedMemoryFiles(t *testing.T) {
 // The CLI must work with no menu bar app: the offline path opens the same
 // database itself, and closes it.
 func TestMemoryAccessFallsBackOfflineAndSharesState(t *testing.T) {
-	t.Parallel()
 	engine, _, memRoot := testEngine(t)
+	dataDir := filepath.Join(filepath.Dir(memRoot), "data")
+	t.Setenv("DURA_DATA_DIR", dataDir)
+	t.Setenv("DURA_MEMORY_DIR", memRoot)
+	if err := os.MkdirAll(dataDir, 0700); err != nil {
+		t.Fatal(err)
+	}
 	root, err := dataRoot()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(root, 0700); err != nil {
-		t.Fatal(err)
+	if root != dataDir {
+		t.Fatalf("dataRoot() = %q, want %q", root, dataDir)
 	}
 	if _, running := runningSocket(); running {
 		t.Fatal("a socket appeared in a temporary data directory")
@@ -399,7 +404,7 @@ func TestMemoryAccessFallsBackOfflineAndSharesState(t *testing.T) {
 		t.Fatalf("offline access: %+v", access)
 	}
 	var recalled MemoryRecallResult
-	if err := access.call(t.Context(), "/memory/recall", MemoryRecallInput{Target: seeded.Path}, &recalled); err != nil || recalled.Path != seeded.Path {
+	if err := access.call(t.Context(), "/memory/recall", MemoryRecallInput{Target: seeded.Path}, &recalled); err != nil || recalled.Path != seeded.Path || !strings.Contains(recalled.Content, "共享记忆条目") {
 		t.Fatalf("offline recall: %+v err=%v", recalled, err)
 	}
 	var added MemoryAddResult
@@ -412,6 +417,10 @@ func TestMemoryAccessFallsBackOfflineAndSharesState(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(memRoot, added.Path)); err != nil {
 		t.Fatalf("daily file: %v", err)
+	}
+	readBack, err := engine.Recall(t.Context(), MemoryRecallInput{Target: added.PayloadRef})
+	if err != nil || !strings.Contains(readBack.Content, added.ID) || !strings.Contains(readBack.Content, "离线也能记记忆") {
+		t.Fatalf("offline add not visible to original engine.Recall: %+v err=%v", readBack, err)
 	}
 }
 
@@ -433,8 +442,10 @@ func TestMemoryDispatchRejectsUnknownPathsAndBadJSON(t *testing.T) {
 // The CLI is what a harness actually runs, so the command layer is exercised
 // end to end, offline, and against a real daily file.
 func TestMemoryCLIAddContextRecallAndRead(t *testing.T) {
-	t.Parallel()
-	testEngine(t)
+	_, _, memRoot := testEngine(t)
+	dataDir := filepath.Join(filepath.Dir(memRoot), "data")
+	t.Setenv("DURA_DATA_DIR", dataDir)
+	t.Setenv("DURA_MEMORY_DIR", memRoot)
 	repo := writeGitRepo(t, filepath.Join(t.TempDir(), "repo"), "git@github.com:tsukisic/agents.git")
 	scope := "project:github.com/tsukisic/agents"
 	var stdout, stderr strings.Builder

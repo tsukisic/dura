@@ -580,3 +580,90 @@ func TestDuraSessionScanGivesUpImmediatelyOnUnsupportedSchema(t *testing.T) {
 		t.Fatalf("expected gave_up without incrementing retry_count, got %+v", wm2)
 	}
 }
+
+func TestDuraSessionReaderRecomputesPersistentSessionIDAfterSnapshot(t *testing.T) {
+	t.Parallel()
+	engine, store, _ := sessionEngine(t)
+	ctx := context.Background()
+	sessionsRoot := t.TempDir()
+	workDir := t.TempDir()
+	dbPath := filepath.Join(sessionsRoot, "between-reads.sqlite")
+	now := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+	entries := []transcript.Entry{
+		{ID: "u1", Type: transcript.EntryMessage, Time: now, Message: &agent.Message{
+			Role: "user", Content: []agent.Block{{Type: "text", Text: "BETWEEN_READS_SESSION"}},
+		}},
+		{ID: "a1", ParentID: "u1", Type: transcript.EntryMessage, Time: now.Add(time.Second), Message: &agent.Message{
+			Role: "assistant", Content: []agent.Block{{Type: "text", Text: "persistent id reply"}},
+		}},
+	}
+	if err := durablesession.SeedTranscript(ctx, dbPath, sdk.Config{
+		Provider: duraTestProvider{reply: func(agent.Request) agent.Reply { return agent.Reply{} }},
+		Model:    "mock-dura", CWD: workDir,
+	}, entries); err != nil {
+		t.Fatalf("SeedTranscript: %v", err)
+	}
+	fallbackID := sessionIDForPath("dura", dbPath)
+	const persistentID = "persistent-session-id"
+	var hookErr error
+	hookRan := false
+	afterMeta := func() {
+		if hookRan {
+			return
+		}
+		hookRan = true
+		session, err := durablesession.Open(ctx, dbPath, sdk.Config{
+			Provider: duraTestProvider{reply: func(agent.Request) agent.Reply {
+				return agent.Reply{StopReason: "stop", Content: []agent.Block{{Type: "text", Text: "ok"}}}
+			}},
+			Model: "mock-dura", CWD: workDir,
+		})
+		if err != nil {
+			hookErr = err
+			return
+		}
+		hookErr = session.SetTranscriptMetadata(ctx, transcript.TranscriptMetadata{ID: persistentID, CWD: workDir})
+		if closeErr := session.Close(); hookErr == nil {
+			hookErr = closeErr
+		}
+	}
+	roots := &SessionSourceRoots{Dura: []string{sessionsRoot}}
+	report, err := engine.ScanSessions(ctx, SessionScanOptions{
+		Roots: roots, QuietPeriod: 0, Now: now.Add(time.Hour), afterDuraMeta: afterMeta,
+	})
+	if err != nil {
+		t.Fatalf("first ScanSessions: %v", err)
+	}
+	if hookErr != nil || !hookRan {
+		t.Fatalf("hook ran=%v err=%v", hookRan, hookErr)
+	}
+	if report.Scanned != 1 || len(report.Sessions) != 1 || report.Sessions[0].SessionID != persistentID {
+		t.Fatalf("first scan = %+v, want session id %q", report, persistentID)
+	}
+	n, _, bodies := countDuraEvents(t, store, persistentID)
+	if n < 2 || !strings.Contains(strings.Join(bodies, "\n"), "BETWEEN_READS_SESSION") {
+		t.Fatalf("events under persistent id = %v", bodies)
+	}
+	if fallbackN, _, _ := countDuraEvents(t, store, fallbackID); fallbackN != 0 {
+		t.Fatalf("events mistakenly archived under fallback id %q: %d", fallbackID, fallbackN)
+	}
+	wm, found, err := loadWatermark(ctx, store, sessionScanJob, "dura/"+persistentID)
+	if err != nil || !found || wm.Status != sessionStatusOK {
+		t.Fatalf("persistent watermark = %+v found=%v err=%v", wm, found, err)
+	}
+	if _, found, err := loadWatermark(ctx, store, sessionScanJob, "dura/"+fallbackID); err != nil || found {
+		t.Fatalf("fallback watermark unexpectedly present: found=%v err=%v", found, err)
+	}
+	second, err := engine.ScanSessions(ctx, SessionScanOptions{
+		Roots: roots, QuietPeriod: 0, Now: now.Add(2 * time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("second ScanSessions: %v", err)
+	}
+	if second.SkippedUnchanged != 1 || second.Events != 0 || second.Scanned != 0 {
+		t.Fatalf("second scan duplicated events: %+v", second)
+	}
+	if n2, _, _ := countDuraEvents(t, store, persistentID); n2 != n {
+		t.Fatalf("event count changed across rescans: %d -> %d", n, n2)
+	}
+}

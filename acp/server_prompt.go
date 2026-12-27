@@ -50,6 +50,11 @@ type queuedPromptV2 struct {
 	params    PromptParams
 	msg       agent.Message
 	messageID string
+	// ackReady closes after the acknowledgement and echo for a deferred prompt
+	// are written. runPromptV2 waits on it before consuming the prompt so the
+	// wire ordering (ack before consumption) is preserved without holding turnMu
+	// across blocking transport writes.
+	ackReady chan struct{}
 }
 
 // subagentBackground is one subagent still running behind the foreground.
@@ -347,20 +352,21 @@ func (s *Server) queueFollowUpV2(ctx context.Context, req inboundFrame, ms *mana
 			// yet (pipelined prompts, slash command) or just exited it. Defer on
 			// the turn slot or take ownership of a fresh turn atomically.
 			next := queuedPromptV2{params: p, msg: msg, messageID: messageID}
-			queued, turnCtx, finishTurn := ms.deferOrBeginTurn(ctx, next, s.ClientCapabilities().DetachOnDisconnect, func(queued bool) {
-				_ = s.transport.SendResponse(req.ID, PromptResultV2{MessageID: messageID})
-				if queued {
-					s.echoUserPromptV2(p.SessionID, messageID, p.Prompt)
-				}
-			})
-			if !queued {
-				s.wg.Add(1)
-				go func() {
-					defer s.wg.Done()
-					defer MarkPromptAdmitted(turnCtx)
-					s.runPromptV2(turnCtx, ms, next, true, finishTurn)
-				}()
+			queued, turnCtx, finishTurn, ackReady := ms.deferOrBeginTurn(ctx, next, s.ClientCapabilities().DetachOnDisconnect)
+			if err := s.transport.SendResponse(req.ID, PromptResultV2{MessageID: messageID}); err != nil {
+				_, _ = fmt.Fprintf(s.stderr, "acp follow-up acknowledgement: %v\n", err)
 			}
+			if queued {
+				s.echoUserPromptV2(p.SessionID, messageID, p.Prompt)
+				close(ackReady)
+				return
+			}
+			s.wg.Add(1)
+			go func() {
+				defer s.wg.Done()
+				defer MarkPromptAdmitted(turnCtx)
+				s.runPromptV2(turnCtx, ms, next, true, finishTurn)
+			}()
 			return
 		}
 		_ = s.transport.SendError(req.ID, ErrCodeInternalError, err.Error(), nil)
@@ -376,6 +382,9 @@ func (s *Server) runPromptV2(turnCtx context.Context, ms *managedSession, curren
 	local := s.ClientCapabilities().DuraLocal
 
 	for turnCtx.Err() == nil {
+		if !waitPromptAckReady(turnCtx, current) {
+			return
+		}
 		p := current.params
 		if echoCurrent {
 			s.echoUserPromptV2(p.SessionID, current.messageID, p.Prompt)
@@ -391,6 +400,9 @@ func (s *Server) runPromptV2(turnCtx context.Context, ms *managedSession, curren
 		for outcome.err == nil && outcome.stopReason != "cancelled" && outcome.stopReason != "parked" && turnCtx.Err() == nil {
 			next, ok := ms.popDeferredPrompt()
 			if !ok {
+				break
+			}
+			if !waitPromptAckReady(turnCtx, next) {
 				break
 			}
 			outcome = s.drivePromptV2(turnCtx, ms, next.params, next.msg, streamer)
@@ -552,13 +564,14 @@ func (ms *managedSession) clearTurnLocked(cancelTurn context.CancelFunc, turnDon
 	close(turnDone)
 }
 
-func (ms *managedSession) deferOrBeginTurn(ctx context.Context, next queuedPromptV2, detachOnDisconnect bool, acknowledge func(bool)) (queued bool, turnCtx context.Context, finish func()) {
+func (ms *managedSession) deferOrBeginTurn(ctx context.Context, next queuedPromptV2, detachOnDisconnect bool) (queued bool, turnCtx context.Context, finish func(), ackReady chan struct{}) {
 	ms.turnMu.Lock()
-	defer ms.turnMu.Unlock()
 	if ms.turnActive {
+		ackReady = make(chan struct{})
+		next.ackReady = ackReady
 		ms.deferredPrompts = append(ms.deferredPrompts, next)
-		acknowledge(true)
-		return true, nil, nil
+		ms.turnMu.Unlock()
+		return true, nil, nil, ackReady
 	}
 	turnCtx, finish = ms.beginTurnLocked(ctx)
 	if detachOnDisconnect {
@@ -567,8 +580,22 @@ func (ms *managedSession) deferOrBeginTurn(ctx context.Context, next queuedPromp
 		// before its prompt is admitted.
 		turnCtx = ms.trackPromptAdmissionLocked(turnCtx)
 	}
-	acknowledge(false)
-	return false, turnCtx, finish
+	ms.turnMu.Unlock()
+	return false, turnCtx, finish, nil
+}
+
+// waitPromptAckReady blocks consumption of a deferred prompt until its
+// acknowledgement and echo have been written (or the turn is canceled).
+func waitPromptAckReady(turnCtx context.Context, prompt queuedPromptV2) bool {
+	if prompt.ackReady == nil {
+		return true
+	}
+	select {
+	case <-prompt.ackReady:
+		return true
+	case <-turnCtx.Done():
+		return false
+	}
 }
 
 func (ms *managedSession) popDeferredPrompt() (queuedPromptV2, bool) {

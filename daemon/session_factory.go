@@ -448,6 +448,19 @@ func (f *StandardSessionFactory) OpenSession(ctx context.Context, params Session
 		sOpts.Trace = rt.traceRec
 	}
 
+	prevOnOpen := sOpts.OnOpen
+	sOpts.OnOpen = func(ds *durablesession.Session) error {
+		// The background scheduler starts after OnOpen. Restore the persisted
+		// model into TreeManager before AttachSession/startup so recovered
+		// background subagents cannot resolve an empty child model and fault.
+		if restored := ds.Model(); restored != "" && restored != rt.model {
+			rt.treeMgr.UpdateConfig(rt.prov, restored, "", nil)
+		}
+		if prevOnOpen != nil {
+			return prevOnOpen(ds)
+		}
+		return nil
+	}
 	var ds *durablesession.Session
 	if params.Owner != nil {
 		ds, err = durablesession.OpenWithOwner(ctx, params.Owner, cfg, sOpts)

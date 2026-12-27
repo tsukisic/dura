@@ -8,12 +8,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/tsukisic/dura/acp"
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/codingtools"
+	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/durablesession"
 	"github.com/tsukisic/dura/internal/policy"
 	"github.com/tsukisic/dura/provider"
@@ -186,4 +188,139 @@ func TestOpenSessionRestoredModelSyncsTreeManager(t *testing.T) {
 		t.Fatalf("prompt restored session after thinking switch: %v", err)
 	}
 	expectChild("saved", "high", "child probe again")
+}
+
+// TestOpenSessionRestoresModelBeforeBackgroundSchedulerStartsWithLiveSubagent
+// verifies that a persisted live background subagent reopened with Model ""
+// sees the restored model at background-scheduler startup instead of resolving
+// an empty child model and faulting.
+func TestOpenSessionRestoresModelBeforeBackgroundSchedulerStartsWithLiveSubagent(t *testing.T) {
+	for _, key := range []string{"DURA_MODEL", "DURA_API", "DURA_BASE_URL", "DURA_API_KEY"} {
+		t.Setenv(key, "")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	home, work := t.TempDir(), t.TempDir()
+	firstChildStarted := make(chan struct{})
+	resumedChildModels := make(chan string, 1)
+	var childRequests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"data":[]}`)
+		case "/v1/chat/completions":
+			model, _, messages := daemonTreeSyncDecode(t, w, r)
+			role, text := daemonTreeSyncLast(messages)
+			if role == "user" && text == "child probe" {
+				if childRequests.Add(1) == 1 {
+					close(firstChildStarted)
+					<-r.Context().Done()
+					return
+				}
+				resumedChildModels <- model
+				daemonTreeSyncWriteText(w, "child ok")
+				return
+			}
+			switch {
+			case role == "tool":
+				daemonTreeSyncWriteText(w, "root done")
+			case role == "user" && text == "spawn bg child":
+				daemonTreeSyncWriteToolCall(w, "spawn-bg", "spawn_subagent", `{"id":"bg","prompt":"child probe","wait":false}`)
+			default:
+				t.Errorf("unexpected model request role=%q text=%q", role, text)
+				http.Error(w, "unexpected request", http.StatusBadRequest)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	modelsJSON := fmt.Sprintf(`{
+  "defaultEndpoint": "local",
+  "endpoints": {
+    "local": {
+      "api": "openai-completions",
+      "baseUrl": %q
+    }
+  }
+}`, server.URL+"/v1")
+	if err := os.WriteFile(provider.ModelConfigPath(home), []byte(modelsJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dbPath := filepath.Join(t.TempDir(), "restored-bg.sqlite")
+	entry := transcript.Entry{
+		ID: "history", Type: transcript.EntryMessage, Time: time.Now().UTC(), Model: "local/saved",
+		Message: &agent.Message{Role: "assistant", Content: []agent.Block{{Type: "text", Text: "earlier answer"}}},
+	}
+	if err := durablesession.SeedTranscript(ctx, dbPath, sdk.Config{Provider: stubProvider{}, Model: "local/saved"}, []transcript.Entry{entry}); err != nil {
+		t.Fatalf("seed restored session: %v", err)
+	}
+
+	factory := NewStandardSessionFactory(StandardFactoryConfig{
+		HomeDir:              home,
+		DataDir:              t.TempDir(),
+		DefaultSandboxMode:   "workspace-write",
+		EnableSubagents:      true,
+		EnableSubagentsSet:   true,
+		SandboxRunnerFactory: func(codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) { return noopRunner{}, nil },
+	})
+	eff := policy.EffectivePolicy{
+		Version:       policy.PolicySnapshotVersion,
+		SandboxMode:   policy.SandboxWorkspaceWrite,
+		AgentsEnabled: true,
+	}
+	params := SessionOpenParams{
+		SessionID:          "restored-bg",
+		SessionDB:          dbPath,
+		CWD:                work,
+		Source:             "acp",
+		ExecMode:           "workspace-write",
+		Model:              "",
+		Policy:             &eff,
+		approvalMode:       "auto",
+		ClientCapabilities: acp.ClientCapabilities{DuraLocal: true},
+	}
+	first, err := factory.OpenSession(ctx, params)
+	if err != nil {
+		t.Fatalf("first OpenSession: %v", err)
+	}
+	if err := first.PromptMessageWithKey(ctx, "spawn-bg", agent.Message{
+		Role: "user", Content: []agent.Block{{Type: "text", Text: "spawn bg child"}},
+	}); err != nil {
+		t.Fatalf("spawn background child: %v", err)
+	}
+	select {
+	case <-firstChildStarted:
+	case <-ctx.Done():
+		t.Fatal("background child never started in first session")
+	}
+	if err := first.Close(); err != nil {
+		t.Fatalf("close first session: %v", err)
+	}
+	hasLive, err := durable.HasLiveTasks(ctx, dbPath)
+	if err != nil || !hasLive {
+		t.Fatalf("expected persisted live background task, hasLive=%v err=%v", hasLive, err)
+	}
+
+	reopened, err := factory.OpenSession(ctx, params)
+	if err != nil {
+		t.Fatalf("reopened OpenSession: %v", err)
+	}
+	select {
+	case got := <-resumedChildModels:
+		if got != "saved" {
+			t.Fatalf("resumed child model = %q, want saved", got)
+		}
+	case <-ctx.Done():
+		t.Fatal("background scheduler did not resolve restored model for live subagent")
+	}
+	if err := reopened.WaitForBackgroundIdle(ctx); err != nil {
+		t.Fatalf("WaitForBackgroundIdle: %v", err)
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatalf("close reopened session: %v", err)
+	}
 }

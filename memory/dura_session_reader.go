@@ -183,6 +183,9 @@ func (s *sessionScanner) scanDuraSession(ctx context.Context, source sessionSour
 		item.Status = sessionStatusSame
 		return item
 	}
+	if s.afterDuraMeta != nil {
+		s.afterDuraMeta()
+	}
 
 	item.SessionID = duraSessionIDFromFields(meta.SessionID, meta.Metadata.ID, source.Path)
 	if err := s.pruneDuraRouteEvents(ctx, source.Path, item.SessionID); err != nil {
@@ -225,7 +228,7 @@ func (s *sessionScanner) scanDuraSession(ctx context.Context, source sessionSour
 		if errors.Is(err, durable.ErrUnsupportedSchema) {
 			item.Status = sessionStatusGaveUp
 			err = errors.Join(err, recordWatermarkFailure(ctx, s.engine.store, sessionScanJob,
-				fallbackKey, sessionStatusGaveUp, err, s.now))
+				key, sessionStatusGaveUp, err, s.now))
 			item.Error = err.Error()
 			return item
 		}
@@ -234,6 +237,29 @@ func (s *sessionScanner) scanDuraSession(ctx context.Context, source sessionSour
 	if snap.Uninitialized {
 		item.Status = sessionStatusSame
 		return item
+	}
+
+	// ReadTranscriptMeta and ReadTranscriptSnapshot are independent read
+	// transactions. If the durable runtime persisted its authoritative SessionID
+	// between the two reads, rebind every subsequent decision, event write, and
+	// watermark update to the snapshot ID so rescanning never duplicates events
+	// under the old path-derived fallback ID.
+	if snapSessionID := duraSessionIDFromFields(snap.SessionID, snap.Metadata.ID, source.Path); snapSessionID != item.SessionID {
+		item.SessionID = snapSessionID
+		if err := s.pruneDuraRouteEvents(ctx, source.Path, item.SessionID); err != nil {
+			return failItem(fmt.Errorf("清理已确认的路由事件: %w", err), false)
+		}
+		key = "dura/" + item.SessionID
+		previous, found, err = s.getWatermark(ctx, key)
+		if err != nil {
+			return failItem(err, false)
+		}
+		if found && !s.force && (previous.Status == sessionStatusGaveUp || (previous.Status == sessionStatusRetry && previous.RetryCount >= sessionMaxRetry)) {
+			item.Status = sessionStatusGaveUp
+			item.Error = previous.LastError
+			return item
+		}
+		prevState, prevOK = decodeDuraWatermark(previous.PrefixFingerprint)
 	}
 
 	if found && previous.Status == sessionStatusDelegated && prevOK && !s.force {

@@ -17,6 +17,16 @@ func (s sliceSummaryReader) ReadSummaries(context.Context) ([]Summary, error) {
 // TestMain isolates all memory package tests away from any real user data
 // directories (~/.agents/memory, ~/Library/Application Support/dura, Control).
 func TestMain(m *testing.M) {
+	if existing := os.Getenv("DURA_TEST_ISOLATED_HOME"); existing != "" {
+		if _, statErr := os.Stat(existing); statErr == nil {
+			_ = os.Setenv("HOME", filepath.Join(existing, "home"))
+			_ = os.Setenv("DURA_DATA_DIR", filepath.Join(existing, "data"))
+			_ = os.Setenv("DURA_MEMORY_DIR", filepath.Join(existing, "memory"))
+			_ = os.Setenv("CONTROL_DATA_DIR", filepath.Join(existing, "control-data"))
+			_ = os.Setenv("CONTROL_MEMORY_DIR", filepath.Join(existing, "control-memory"))
+			os.Exit(m.Run())
+		}
+	}
 	tmp, err := os.MkdirTemp("", "dura-memory-test-*")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "create temp root: %v\n", err)
@@ -28,6 +38,7 @@ func TestMain(m *testing.M) {
 	_ = os.MkdirAll(memDir, 0o700)
 	homeDir := filepath.Join(tmp, "home")
 	_ = os.MkdirAll(homeDir, 0o700)
+	_ = os.Setenv("DURA_TEST_ISOLATED_HOME", tmp)
 	_ = os.Setenv("HOME", homeDir)
 	_ = os.Setenv("DURA_DATA_DIR", dataDir)
 	_ = os.Setenv("DURA_MEMORY_DIR", memDir)

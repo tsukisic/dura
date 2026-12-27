@@ -455,6 +455,9 @@ func (s *Session) rewindRolledBack(ctx context.Context, recovery *durable.ToolRe
 
 func (s *Session) finishEffect(ctx context.Context, task *durable.TaskContext, prep preparedToolTask, intent durable.ToolIntent, status durable.ToolStatus, receipt toolTaskResult, reason string) error {
 	receipt.EffectiveArgs = intent.Arguments
+	if status == durable.ToolInterrupted {
+		receipt.Interrupted = true
+	}
 	if status != durable.ToolCompleted {
 		receipt.Result = durabletool.ToolResult{Output: toolError(prep.input.CallID, reason).Content, IsError: true}
 	}
@@ -736,7 +739,7 @@ func (s *Session) abortToolTask(ctx context.Context, task *durable.TaskContext) 
 		reason = withCleanupError(reason, cleanupErr)
 	}
 	result := durabletool.ToolResult{IsError: true, Output: toolError(block.ID, reason).Content}
-	receipt := toolTaskResult{Result: result, EffectiveArgs: point.EffectiveArguments}
+	receipt := toolTaskResult{Result: result, EffectiveArgs: point.EffectiveArguments, Interrupted: true}
 	err = task.Commit(ctx, func(tx *durable.Tx) error {
 		if hasRecord {
 			raw, err := json.Marshal(receipt)
@@ -813,6 +816,7 @@ type toolTaskResult struct {
 	EffectiveArgs json.RawMessage        `json:"effectiveArgs,omitempty"`
 	PreToolDenied bool                   `json:"preToolDenied,omitempty"`
 	Skipped       bool                   `json:"skipped,omitempty"`
+	Interrupted   bool                   `json:"interrupted,omitempty"`
 }
 
 func (s *Session) settleToolTaskMeta(ctx context.Context, task *durable.TaskContext, input toolTaskInput, result durabletool.ToolResult, status durable.TaskStatus, meta toolExecMeta) error {
@@ -821,6 +825,7 @@ func (s *Session) settleToolTaskMeta(ctx context.Context, task *durable.TaskCont
 		EffectiveArgs: meta.EffectiveArgs,
 		PreToolDenied: meta.PreToolDenied,
 		Skipped:       meta.Skipped,
+		Interrupted:   meta.Interrupted,
 	}
 	err := task.Commit(ctx, func(tx *durable.Tx) error {
 		s.clearToolProgress(tx, input.RequestID, input.Index)

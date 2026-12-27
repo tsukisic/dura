@@ -5,7 +5,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"syscall"
 )
 
 const (
@@ -59,9 +58,11 @@ func compileBigramIndices(s string) []uint16 {
 }
 
 type fileStamp struct {
-	size    int64
-	modNano int64
-	ino     uint64
+	size      int64
+	modNano   int64
+	ctimeNano int64
+	ino       uint64
+	hasCtime  bool
 }
 
 func stampFromFileInfo(info os.FileInfo) fileStamp {
@@ -69,9 +70,7 @@ func stampFromFileInfo(info os.FileInfo) fileStamp {
 		size:    info.Size(),
 		modNano: info.ModTime().UnixNano(),
 	}
-	if stat, ok := info.Sys().(*syscall.Stat_t); ok && stat != nil {
-		st.ino = stat.Ino
-	}
+	stampFileIdentity(info, &st)
 	return st
 }
 
@@ -104,11 +103,10 @@ type cachedTopicCard struct {
 }
 
 type recallIndexCache struct {
-	mu          sync.RWMutex
-	docs        map[string]*cachedRecallDoc
-	docsBytes   int64
-	topics      map[string]*cachedTopicCard
-	topicsBytes int64
+	mu         sync.RWMutex
+	docs       map[string]*cachedRecallDoc
+	topics     map[string]*cachedTopicCard
+	totalBytes int64
 }
 
 func newRecallIndexCache() *recallIndexCache {
@@ -138,23 +136,33 @@ func (c *recallIndexCache) putDoc(doc *cachedRecallDoc) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if prev, ok := c.docs[doc.key]; ok {
-		c.docsBytes -= prev.approxSize
+		c.totalBytes -= prev.approxSize
 		delete(c.docs, doc.key)
 	}
 	if doc.approxSize > recallCacheMaxBytes {
 		return
 	}
-	if c.docsBytes+doc.approxSize > recallCacheMaxBytes {
-		for k, v := range c.docs {
-			delete(c.docs, k)
-			c.docsBytes -= v.approxSize
-			if c.docsBytes+doc.approxSize <= recallCacheMaxBytes {
+	for c.totalBytes+doc.approxSize > recallCacheMaxBytes {
+		if len(c.topics) > 0 {
+			for k, v := range c.topics {
+				delete(c.topics, k)
+				c.totalBytes -= v.approxSize
 				break
 			}
+			continue
 		}
+		if len(c.docs) > 0 {
+			for k, v := range c.docs {
+				delete(c.docs, k)
+				c.totalBytes -= v.approxSize
+				break
+			}
+			continue
+		}
+		break
 	}
 	c.docs[doc.key] = doc
-	c.docsBytes += doc.approxSize
+	c.totalBytes += doc.approxSize
 }
 
 func (c *recallIndexCache) pruneDir(dir string, live map[string]struct{}) {
@@ -169,7 +177,7 @@ func (c *recallIndexCache) pruneDir(dir string, live map[string]struct{}) {
 			continue
 		}
 		if _, ok := live[k]; !ok {
-			c.docsBytes -= v.approxSize
+			c.totalBytes -= v.approxSize
 			delete(c.docs, k)
 		}
 	}
@@ -195,23 +203,33 @@ func (c *recallIndexCache) putTopic(name string, entry *cachedTopicCard) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if prev, ok := c.topics[name]; ok {
-		c.topicsBytes -= prev.approxSize
+		c.totalBytes -= prev.approxSize
 		delete(c.topics, name)
 	}
 	if entry.approxSize > recallCacheMaxBytes {
 		return
 	}
-	if c.topicsBytes+entry.approxSize > recallCacheMaxBytes {
-		for k, v := range c.topics {
-			delete(c.topics, k)
-			c.topicsBytes -= v.approxSize
-			if c.topicsBytes+entry.approxSize <= recallCacheMaxBytes {
+	for c.totalBytes+entry.approxSize > recallCacheMaxBytes {
+		if len(c.docs) > 0 {
+			for k, v := range c.docs {
+				delete(c.docs, k)
+				c.totalBytes -= v.approxSize
 				break
 			}
+			continue
 		}
+		if len(c.topics) > 0 {
+			for k, v := range c.topics {
+				delete(c.topics, k)
+				c.totalBytes -= v.approxSize
+				break
+			}
+			continue
+		}
+		break
 	}
 	c.topics[name] = entry
-	c.topicsBytes += entry.approxSize
+	c.totalBytes += entry.approxSize
 }
 
 func (c *recallIndexCache) pruneTopics(live map[string]struct{}) {
@@ -222,10 +240,47 @@ func (c *recallIndexCache) pruneTopics(live map[string]struct{}) {
 	defer c.mu.Unlock()
 	for k, v := range c.topics {
 		if _, ok := live[k]; !ok {
-			c.topicsBytes -= v.approxSize
+			c.totalBytes -= v.approxSize
 			delete(c.topics, k)
 		}
 	}
+}
+
+const recallCacheRecordOverhead = 256
+
+func recallDocApproxSize(doc *cachedRecallDoc) int64 {
+	if doc == nil {
+		return 0
+	}
+	size := int64(len(doc.dir) + len(doc.name) + len(doc.key) +
+		len(doc.title) + len(doc.lowerTitle) +
+		len(doc.body)*2 + len(doc.lowerBody)*2 +
+		len(doc.sessionID) + len(doc.agent) + len(doc.updatedAt) +
+		bigramBitsetWords*8 + recallCacheRecordOverhead)
+	for _, id := range doc.memIDs {
+		size += int64(len(id))
+	}
+	return size
+}
+
+func recallTopicApproxSize(entry *cachedTopicCard) int64 {
+	if entry == nil {
+		return 0
+	}
+	card := entry.card
+	size := int64(len(card.Slug) + len(card.Title) + len(entry.lowerTitle) +
+		len(card.Path) + len(card.ReadKey) +
+		len(card.UpdatedAt) + len(card.ArchivedAt) + len(card.ArchivedReason) +
+		len(card.MergedInto) + len(card.Preview) + len(card.Relation) +
+		len(card.Body)*2 + len(entry.lowerBody)*2 +
+		bigramBitsetWords*8 + recallCacheRecordOverhead)
+	for _, scope := range card.Scopes {
+		size += int64(len(scope))
+	}
+	for _, related := range card.Related {
+		size += int64(len(related))
+	}
+	return size
 }
 
 func cloneTopicCard(card MemoryTopicCard) MemoryTopicCard {

@@ -25,6 +25,13 @@ func (s *Store) AddScheduledJob(ctx context.Context, job ScheduledJob) (Schedule
 	if job.CreatedAt == "" {
 		job.CreatedAt = formatTS(now)
 	}
+	if strings.TrimSpace(job.NextRunAt) == "" {
+		nextAt, err := ParseSchedule(job.Schedule, now)
+		if err != nil {
+			return ScheduledJob{}, fmt.Errorf("scheduled job %s: %w", job.ID, err)
+		}
+		job.NextRunAt = formatTS(nextAt)
+	}
 	job.UpdatedAt = formatTS(now)
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO scheduled_jobs (
@@ -111,7 +118,7 @@ func (s *Store) AdvanceDueJobs(ctx context.Context, now time.Time, computeNext f
 		}
 		s.jobsNextValid = true
 		s.jobsNextVer = curVer
-		s.jobsHasEnabled = minNext.Valid && minNext.String != ""
+		s.jobsHasEnabled = minNext.Valid
 		s.jobsEarliestTS = minNext.String
 		if !s.jobsHasEnabled || nowStr < s.jobsEarliestTS {
 			return 0, nil

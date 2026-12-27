@@ -32,8 +32,10 @@ func canonicalToolArguments(raw json.RawMessage) string {
 }
 
 // toolRoundFailureSignature returns a deterministic signature for a round in
-// which every tool call settled with an error. It returns allFailed=false when
-// the round made no calls or at least one call succeeded.
+// which every tool call actually executed and settled with an error. It returns
+// allFailed=false when the round made no calls, any call succeeded, or any call
+// was denied, skipped, canceled, interrupted, or synthesized without a real
+// tool result.
 func toolRoundFailureSignature(tx *durable.Tx, turn turnState) (signature string, allFailed bool, err error) {
 	if len(turn.Calls) == 0 {
 		return "", false, nil
@@ -44,7 +46,8 @@ func toolRoundFailureSignature(tx *durable.Tx, turn turnState) (signature string
 		if err != nil {
 			return "", false, err
 		}
-		if receipt.Result == nil || !receipt.Result.IsError {
+		if receipt.Status == durable.Canceled || meta.PreToolDenied || meta.Skipped || meta.Interrupted ||
+			meta.SyntheticError || receipt.Result == nil || !receipt.Result.IsError {
 			return "", false, nil
 		}
 		args := meta.EffectiveArgs

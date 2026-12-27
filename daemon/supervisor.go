@@ -351,12 +351,15 @@ func (d *Daemon) backgroundCtx(fallback context.Context) context.Context {
 // handoffBackgroundSession transfers an already-claimed background worker and
 // open session handle to a tracked goroutine that drives detached background
 // tasks to completion and closes the session.
-func (d *Daemon) handoffBackgroundSession(ctx context.Context, sessionID, checkedKey string, sess ManagedSession) {
+func (d *Daemon) handoffBackgroundSession(ctx context.Context, sessionID, checkedKey string, sess ManagedSession, releaseQueueSlot func()) {
 	bgCtx := d.backgroundCtx(ctx)
 	d.wg.Add(1)
 	go func() {
 		defer d.wg.Done()
 		defer d.releaseBackgroundWorker(sessionID)
+		if releaseQueueSlot != nil {
+			defer releaseQueueSlot()
+		}
 		err := sess.WaitForBackgroundIdle(bgCtx)
 		if err != nil && bgCtx.Err() == nil {
 			d.recordPersistError(bgCtx, "supervisor", "WaitForBackgroundIdle", sessionID, err, nil)
@@ -393,6 +396,28 @@ func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTermi
 			d.releaseBackgroundWorker(run.SessionID)
 		}
 	}()
+	var releaseQueueSlot func()
+	defer func() {
+		if releaseQueueSlot != nil {
+			releaseQueueSlot()
+		}
+	}()
+	claimQueueSlot := func() bool {
+		if run.Source != "queue" || releaseQueueSlot != nil {
+			return true
+		}
+		key := queueSessionSlotKey(run.SessionID)
+		if !d.claimQueueSlot(key, run.SessionID) {
+			return false
+		}
+		releaseQueueSlot = func() { d.releaseQueueSlot(key) }
+		return true
+	}
+	handoffQueueSlot := func() func() {
+		release := releaseQueueSlot
+		releaseQueueSlot = nil
+		return release
+	}
 
 	// Re-read fresh row under worker claim.
 	fresh, ok, err := d.store.GetSupervisedRun(ctx, run.SessionID)
@@ -594,6 +619,9 @@ func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTermi
 	case reconcileActionResumeDetachedBackground:
 		// If this run is already terminal/idle, only take over detached background
 		// tasks (without mutating the settled root run or event_queue).
+		if !claimQueueSlot() {
+			return
+		}
 		sess, openErr := d.factory.OpenSession(ctx, sessionOpenParamsForRun(run, raw, run.ActiveExecMode, activePol, owner))
 		if openErr != nil {
 			d.store.RecordEvent(ctx, "supervisor", "open_error", run.SessionID, "OpenSession for detached background recovery failed", openErr.Error(), nil)
@@ -602,7 +630,7 @@ func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTermi
 		owner = nil // consumed by sess
 		d.store.RecordEvent(ctx, "supervisor", "resume_background", run.SessionID, "resuming detached durable background tasks", "", map[string]any{"liveTasks": len(raw.LiveTasks)})
 		backgroundOwnsSession = true
-		d.handoffBackgroundSession(ctx, run.SessionID, checkedKey, sess)
+		d.handoffBackgroundSession(ctx, run.SessionID, checkedKey, sess, handoffQueueSlot())
 		return
 
 	case reconcileActionNoop, reconcileActionWaitBackoff:
@@ -611,6 +639,9 @@ func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTermi
 	case reconcileActionSkipUnadmittedQueueBackground:
 		return
 	case reconcileActionResumeLiveForeground, reconcileActionResumeLiveBackgroundOnly:
+		if !claimQueueSlot() {
+			return
+		}
 		sess, openErr := d.factory.OpenSession(ctx, sessionOpenParamsForRun(run, raw, run.ActiveExecMode, activePol, owner))
 		if openErr != nil {
 			d.store.RecordEvent(ctx, "supervisor", "open_error", run.SessionID, "OpenSession for Resume failed", openErr.Error(), nil)
@@ -621,7 +652,7 @@ func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTermi
 		if action == reconcileActionResumeLiveBackgroundOnly {
 			d.classifySettledRun(ctx, run, raw)
 			backgroundOwnsSession = true
-			d.handoffBackgroundSession(ctx, run.SessionID, "", sess)
+			d.handoffBackgroundSession(ctx, run.SessionID, "", sess, handoffQueueSlot())
 			return
 		}
 		// The live session now owns the DB. ACP attach should not wait for
@@ -641,6 +672,9 @@ func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTermi
 		return
 	case reconcileActionRetryBackoff:
 		// Admit a due retry using the same OwnerHandle.
+		if !claimQueueSlot() {
+			return
+		}
 		if run.BaseTurnKey == "" {
 			if tErr := d.store.TransitionTerminal(ctx, run.SessionID, RunStateFailed, "missing_base_turn_key", "cannot retry backoff without base_turn_key"); tErr != nil {
 				d.recordPersistError(ctx, "supervisor", "TransitionTerminal", run.SessionID, tErr, map[string]any{"state": RunStateFailed, "reason": "missing_base_turn_key"})

@@ -534,13 +534,6 @@ func (s *Session) advance(ctx context.Context, task *durable.TaskContext) error 
 			return s.finishTask(tx, &state, context.Canceled.Error())
 		}
 		state.TurnCount++
-		if turn.Handoff != nil {
-			entry, err := s.appendHandoff(tx, &state, *turn.Handoff, s.rt.Now())
-			if err != nil {
-				return err
-			}
-			handoff = &entry
-		}
 		sig, allFailed, err := toolRoundFailureSignature(tx, turn)
 		if err != nil {
 			return err
@@ -569,6 +562,19 @@ func (s *Session) advance(ctx context.Context, task *durable.TaskContext) error 
 			}
 			return s.finishTask(tx, &state, failure.Message)
 		}
+		if turn.Handoff != nil {
+			entry, err := s.appendHandoff(tx, &state, *turn.Handoff, s.rt.Now())
+			if err != nil {
+				return err
+			}
+			handoff = &entry
+			h := entry
+			tx.AfterCommit(func() {
+				if target := s.loadedConversation(s.conversationID()); target != nil {
+					target.cacheHandoff(h)
+				}
+			})
+		}
 		res, err = placeInbox(ctx, tx, s.conversationID(), &state, inboxOptions{
 			Boundary:      boundaryTurnAdvance,
 			SteeringMode:  steering,
@@ -579,15 +585,12 @@ func (s *Session) advance(ctx context.Context, task *durable.TaskContext) error 
 		if err != nil {
 			return err
 		}
-		if handoff != nil || len(res.Placements) > 0 || len(res.Entries) > 0 {
-			h, placements, entries := handoff, res.Placements, res.Entries
+		if len(res.Placements) > 0 || len(res.Entries) > 0 {
+			placements, entries := res.Placements, res.Entries
 			tx.AfterCommit(func() {
 				target := s.loadedConversation(s.conversationID())
 				if target == nil {
 					return
-				}
-				if h != nil {
-					target.cacheHandoff(*h)
 				}
 				target.cacheCompactionPlacements(placements)
 				target.cacheCommittedMessages(entries, false)

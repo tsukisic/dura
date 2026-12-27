@@ -149,6 +149,7 @@ type SessionScanOptions struct {
 	BaselineOnFirstRun bool
 	FilterTransient    bool
 	Now                time.Time
+	afterDuraMeta      func()
 }
 
 // SessionScanItem is one file's outcome, so a caller can explain what happened
@@ -395,6 +396,7 @@ func (e *MemoryEngine) ScanSessions(ctx context.Context, opts SessionScanOptions
 		force:              opts.Force,
 		baselineOnFirstRun: opts.BaselineOnFirstRun,
 		filterTransient:    opts.FilterTransient,
+		afterDuraMeta:      opts.afterDuraMeta,
 	}
 	return scanner.scan(ctx)
 }
@@ -407,6 +409,7 @@ type sessionScanner struct {
 	force              bool
 	baselineOnFirstRun bool
 	filterTransient    bool
+	afterDuraMeta      func()
 	agMetaCache        map[string]map[string]string
 	scopeCache         map[string]string
 	watermarks         map[string]watermark

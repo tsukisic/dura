@@ -452,7 +452,7 @@ func (d *Daemon) executeQueueEvent(ctx context.Context, ev QueueEvent) {
 		if hasBg && sess != nil && d.claimBackgroundWorker(ev.SessionID) {
 			handed := sess
 			sess = nil
-			d.handoffBackgroundSession(ctx, ev.SessionID, terminalBgCheckKey(updatedRun), handed)
+			d.handoffBackgroundSession(ctx, ev.SessionID, terminalBgCheckKey(updatedRun), handed, nil)
 		}
 	}
 }

@@ -8,6 +8,12 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	if existing := os.Getenv("DURA_TEST_ISOLATED_HOME"); existing != "" {
+		if _, statErr := os.Stat(existing); statErr == nil {
+			_ = os.Setenv("HOME", filepath.Join(existing, "home"))
+			os.Exit(m.Run())
+		}
+	}
 	root, err := os.MkdirTemp("", "dura-durable-test-*")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "create temp root: %v\n", err)
@@ -21,6 +27,7 @@ func TestMain(m *testing.M) {
 			os.Exit(1)
 		}
 	}
+	_ = os.Setenv("DURA_TEST_ISOLATED_HOME", root)
 	_ = os.Setenv("HOME", home)
 	code := m.Run()
 	_ = os.RemoveAll(root)

@@ -56,14 +56,13 @@ func (c *commandSet) syncTreeModelLocked() {
 	mgr.UpdateConfig(c.routes.execution(), c.session.Model(), "", nil)
 }
 
-func (c *commandSet) runSessionMutation(fn func() error) error {
+// syncTreeModel syncs the active session's model into the subagent
+// TreeManager without holding host.mu/modelControlMu across any durable
+// session mutation.
+func (c *commandSet) syncTreeModel() {
 	unlock := c.lockModelControl()
 	defer unlock()
-	if err := fn(); err != nil {
-		return err
-	}
 	c.syncTreeModelLocked()
-	return nil
 }
 
 func (c *commandSet) SetRPCModel(providerID, modelID string) (provider.Model, error) {
@@ -196,15 +195,15 @@ func (c *commandSet) NewSession(ctx context.Context, parent string) (string, err
 
 func (c *commandSet) newSession(ctx context.Context, path, parent string) error {
 	unlock := c.lockModelControl()
-	defer unlock()
 	model, err := c.routes.registry.Load().Resolve(c.session.Model())
+	unlock()
 	if err != nil {
 		return err
 	}
 	if err := c.session.NewSessionWithModel(ctx, path, parent, model.Selector()); err != nil {
 		return err
 	}
-	c.syncTreeModelLocked()
+	c.syncTreeModel()
 	return nil
 }
 
