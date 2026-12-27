@@ -6,10 +6,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/tsukisic/dura/daemon"
+	"github.com/tsukisic/dura/internal/duraenv"
 	"github.com/tsukisic/dura/memory"
 )
 
@@ -93,5 +95,29 @@ func TestRunDaemonNoMemoryFlagDisablesMemorySocket(t *testing.T) {
 	}
 	if !bytes.Contains(stdout.Bytes(), []byte("memory disabled")) {
 		t.Fatalf("startup log did not report disabled memory: %q", stdout.String())
+	}
+}
+
+func TestRunVersionShortFlagAndRejectExtraPositionalArgs(t *testing.T) {
+	var out, stderr bytes.Buffer
+	if err := Run(t.Context(), []string{"-v"}, &out, &stderr); err != nil {
+		t.Fatalf("durad -v: %v", err)
+	}
+	if got, want := out.String(), "durad "+duraenv.BuildVersion()+"\n"; got != want {
+		t.Fatalf("durad -v output = %q, want %q", got, want)
+	}
+	for _, args := range [][]string{
+		{"--data-dir", "/tmp/x", "status"},
+		{"run", "extra"},
+	} {
+		out.Reset()
+		stderr.Reset()
+		err := Run(t.Context(), args, &out, &stderr)
+		if err == nil || !strings.Contains(err.Error(), "durad <subcommand> [flags]") {
+			t.Fatalf("durad %v error = %v, want usage error containing durad <subcommand> [flags]", args, err)
+		}
+		if out.Len() != 0 {
+			t.Fatalf("durad %v wrote stdout %q before rejecting extra arguments", args, out.String())
+		}
 	}
 }

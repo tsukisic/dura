@@ -246,6 +246,18 @@ func (c *commandSet) rewindCommand(ctx context.Context, args string) (string, er
 	return transcript.FormatRewindResult(plan, c.session.Head()), nil
 }
 
+// NavigateTree selects a transcript branch without holding the host/model-control
+// locks across the durable session mutation, then syncs the restored model into
+// the subagent TreeManager.
+func (c *commandSet) NavigateTree(ctx context.Context, id string, options transcript.TreeOptions) (string, error) {
+	draft, err := c.session.NavigateTree(ctx, id, options)
+	if err != nil {
+		return "", err
+	}
+	c.syncTreeModel()
+	return draft, nil
+}
+
 func (c *commandSet) ForkAt(ctx context.Context, id string) (string, error) {
 	c.mu.RLock()
 	dir := c.dir

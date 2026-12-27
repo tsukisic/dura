@@ -308,7 +308,11 @@ func (w *Workspace) Compact(ctx context.Context, keepLast int) error {
 
 func (w *Workspace) Fork(ctx context.Context, id string) error {
 	return w.perform(ctx, func(ctx context.Context, current *durablesession.Session) error {
-		return current.Fork(ctx, id)
+		if err := current.Fork(ctx, id); err != nil {
+			return err
+		}
+		w.syncHistoryModel(current)
+		return nil
 	})
 }
 

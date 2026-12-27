@@ -117,6 +117,42 @@ func assertNoForbidden(t *testing.T, pkgs map[string]packageInfo, target string,
 	}
 }
 
+// assertTestClosureNoForbidden checks the transitive test dependency graph
+// (`go list -test -deps`) so test-only imports cannot indirectly pull a
+// forbidden package into a guarded boundary.
+func assertTestClosureNoForbidden(t *testing.T, root, target, what string, forbidden func(string) string) {
+	t.Helper()
+	cmd := exec.CommandContext(t.Context(), "go", "list", "-test", "-json", "-deps", target)
+	cmd.Dir = root
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("go list -test -json -deps %s failed: %v\n%s", target, err, stderr.String())
+	}
+	dec := json.NewDecoder(&stdout)
+	for {
+		var info packageInfo
+		if err := dec.Decode(&info); err != nil {
+			if err == io.EOF {
+				break
+			}
+			t.Fatalf("decode go list -test JSON: %v", err)
+		}
+		if info.ImportPath == "" {
+			continue
+		}
+		if reason := forbidden(info.ImportPath); reason != "" {
+			t.Errorf("%s %s package %q is forbidden (%s)", target, what, info.ImportPath, reason)
+		}
+		for _, dep := range info.Deps {
+			if reason := forbidden(dep); reason != "" {
+				t.Errorf("%s %s transitive dependency %q from %q is forbidden (%s)", target, what, dep, info.ImportPath, reason)
+			}
+		}
+	}
+}
+
 func sqliteClosure(pkgs map[string]packageInfo) map[string]bool {
 	closure := make(map[string]bool)
 	p, ok := pkgs["modernc.org/sqlite"]
@@ -134,6 +170,7 @@ func TestArchitectureDependencyBoundaries(t *testing.T) {
 	root := repoRoot(t)
 	targets := []string{
 		"./agent", "./provider", "./durable", "./durablesession", "./filejournal", "./transcript", "./sdk",
+		"./sdk/durabletool",
 		"./daemon", "./acp", "./internal/toolruntime",
 		"./memory",
 		"./cmd/dura-acp", "./cmd/dura-mem", "./cmd/durad",
@@ -144,9 +181,15 @@ func TestArchitectureDependencyBoundaries(t *testing.T) {
 
 	t.Run("core", func(t *testing.T) {
 		coreForbidden := func(dep string) string {
-			return forbiddenDura(dep, "memory", "daemon", "acp", "tui", "codingtools", "internal/procmanager")
+			if reason := forbiddenDura(dep, "memory", "daemon", "acp", "tui", "codingtools", "internal/procmanager", "internal/tui", "internal/cli"); reason != "" {
+				return reason
+			}
+			if charmTUI(dep) {
+				return "TUI library"
+			}
+			return ""
 		}
-		for _, target := range []string{"./agent", "./provider", "./durable", "./durablesession", "./filejournal", "./transcript", "./sdk"} {
+		for _, target := range []string{"./agent", "./provider", "./durable", "./durablesession", "./filejournal", "./transcript", "./sdk", "./sdk/durabletool"} {
 			p := packageFor(t, pkgs, target)
 			assertNoForbidden(t, pkgs, target, p.Deps, "production", coreForbidden)
 		}
@@ -179,6 +222,7 @@ func TestArchitectureDependencyBoundaries(t *testing.T) {
 		assertNoForbidden(t, pkgs, "./acp", p.Deps, "production", codingtoolsForbidden)
 		assertNoForbidden(t, pkgs, "./acp", p.TestImports, "TestImports", codingtoolsForbidden)
 		assertNoForbidden(t, pkgs, "./acp", p.XTestImports, "XTestImports", codingtoolsForbidden)
+		assertTestClosureNoForbidden(t, root, "./acp", "test", codingtoolsForbidden)
 		if runtime.GOOS != "windows" {
 			assertNoForbidden(t, pkgs, "./acp", p.Deps, "production", func(dep string) string {
 				if isThirdParty(pkgs, dep) {
@@ -210,11 +254,19 @@ func TestArchitectureDependencyBoundaries(t *testing.T) {
 
 	t.Run("cmd_dura_acp", func(t *testing.T) {
 		p := packageFor(t, pkgs, "./cmd/dura-acp")
+		allowedModuleDeps := map[string]bool{
+			modulePath + "/cmd/dura-acp":      true,
+			modulePath + "/internal/acpproxy": true,
+			modulePath + "/internal/duraenv":  true,
+		}
 		assertNoForbidden(t, pkgs, "./cmd/dura-acp", p.Deps, "production", func(dep string) string {
 			if isThirdParty(pkgs, dep) {
 				return "non-stdlib/non-module third-party dependency"
 			}
-			return forbiddenDura(dep, "daemon", "acp", "memory", "tui", "internal/tui", "durablesession", "durable", "codingtools")
+			if isModulePkg(dep) && !allowedModuleDeps[dep] {
+				return "outside cmd/dura-acp whitelist (cmd/dura-acp, internal/acpproxy, internal/duraenv)"
+			}
+			return ""
 		})
 	})
 

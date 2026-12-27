@@ -15,6 +15,7 @@ import (
 
 	"github.com/tsukisic/dura/provider"
 	"github.com/tsukisic/dura/sdk"
+	"github.com/tsukisic/dura/transcript"
 )
 
 type treeSyncMessage struct {
@@ -462,5 +463,101 @@ func TestModeAndRewindConcurrentNoDeadlockSyncsTreeModel(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("child subagent did not run with synced TreeManager model")
+	}
+}
+
+func TestCommandSetNavigateTreeSyncsRestoredModel(t *testing.T) {
+	home := connectTestHome(t)
+	childRequests := make(chan treeSyncChildRequest, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		model, effort, messages := treeSyncDecodeChat(t, w, r)
+		if treeSyncLastRole(messages) == "tool" {
+			treeSyncWriteText(w, "root done")
+			return
+		}
+		prompt := treeSyncLastUser(messages)
+		if prompt == "child probe" {
+			childRequests <- treeSyncChildRequest{Model: model, Effort: effort, Prompt: prompt}
+			treeSyncWriteText(w, "child ok")
+			return
+		}
+		if prompt == "spawn child" {
+			treeSyncWriteToolCall(w, "spawn-1", "spawn_subagent", `{"prompt":"child probe","wait":true}`)
+			return
+		}
+		treeSyncWriteText(w, "ok")
+	}))
+	defer server.Close()
+	writeResourceJSON(t, provider.ModelConfigPath(home), map[string]any{
+		"providers": map[string]any{
+			"fixture": map[string]any{
+				"api":     provider.OpenAIChatCompletions,
+				"baseUrl": server.URL + "/v1",
+				"apiKey":  "test-key",
+				"models": []map[string]any{
+					{"id": "alpha", "reasoning": true},
+					{"id": "beta", "reasoning": true},
+					{"id": "gamma", "reasoning": true},
+				},
+			},
+		},
+	})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	front, _ := startTestFrontend(t, ctx, "--offline", "--subagents", "--sandbox", "danger-full-access",
+		"--approval", "auto", "--model", "fixture/alpha")
+	if err := front.prompt(ctx, "first"); err != nil {
+		t.Fatalf("prompt first: %v", err)
+	}
+	entries := front.commands.session.Entries()
+	var target string
+	for _, entry := range entries {
+		if entry.Message != nil && entry.Message.Role == "user" {
+			target = entry.ID
+			break
+		}
+	}
+	if target == "" {
+		t.Fatalf("no user entry in transcript: %+v", entries)
+	}
+	if _, err := front.commands.SetRPCModel("fixture", "beta"); err != nil {
+		t.Fatalf("SetRPCModel(beta): %v", err)
+	}
+	if got := front.commands.session.Model(); got != "fixture/beta" {
+		t.Fatalf("model before navigation = %q, want fixture/beta", got)
+	}
+	draft, err := front.commands.NavigateTree(ctx, target, transcript.TreeOptions{})
+	if err != nil {
+		t.Fatalf("commandSet.NavigateTree: %v", err)
+	}
+	if draft != "first" {
+		t.Fatalf("NavigateTree draft = %q, want first", draft)
+	}
+	if got := front.commands.session.Model(); got != "fixture/alpha" {
+		t.Fatalf("Workspace.Model() after navigation = %q, want fixture/alpha", got)
+	}
+	if err := front.prompt(ctx, "spawn child"); err != nil {
+		t.Fatalf("spawn child prompt: %v", err)
+	}
+	select {
+	case got := <-childRequests:
+		if got.Model != "alpha" || got.Prompt != "child probe" {
+			t.Fatalf("child request = %+v, want model alpha child probe", got)
+		}
+	case <-ctx.Done():
+		t.Fatal("child subagent did not run with restored TreeManager model")
+	}
+	// Opening a new empty session inherits w.cfg.Model; this confirms the
+	// workspace configuration stayed aligned with Workspace.Model().
+	if err := front.commands.session.NewSession(ctx, "", ""); err != nil {
+		t.Fatalf("NewSession after navigation: %v", err)
+	}
+	if got := front.commands.session.Model(); got != "fixture/alpha" {
+		t.Fatalf("new session inherited workspace cfg model = %q, want fixture/alpha", got)
 	}
 }

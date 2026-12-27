@@ -324,3 +324,135 @@ func TestOpenSessionRestoresModelBeforeBackgroundSchedulerStartsWithLiveSubagent
 		t.Fatalf("close reopened session: %v", err)
 	}
 }
+
+func TestForkAndForkFromRestoreModelSyncsTreeManager(t *testing.T) {
+	for _, mode := range []string{"fork", "fork-from"} {
+		t.Run(mode, func(t *testing.T) {
+			for _, key := range []string{"DURA_MODEL", "DURA_API", "DURA_BASE_URL", "DURA_API_KEY"} {
+				t.Setenv(key, "")
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			home, work := t.TempDir(), t.TempDir()
+			type childRequest struct {
+				Model  string
+				Prompt string
+			}
+			childRequests := make(chan childRequest, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/models":
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = fmt.Fprint(w, `{"data":[]}`)
+				case "/v1/chat/completions":
+					model, _, messages := daemonTreeSyncDecode(t, w, r)
+					role, text := daemonTreeSyncLast(messages)
+					switch {
+					case role == "tool":
+						daemonTreeSyncWriteText(w, "root done")
+					case text == "child probe":
+						childRequests <- childRequest{Model: model, Prompt: text}
+						daemonTreeSyncWriteText(w, "child ok")
+					case text == "spawn child":
+						daemonTreeSyncWriteToolCall(w, "spawn-1", "spawn_subagent", `{"id":"worker","prompt":"child probe","wait":true}`)
+					default:
+						daemonTreeSyncWriteText(w, "root ok")
+					}
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			modelsJSON := fmt.Sprintf(`{
+  "defaultEndpoint": "local",
+  "endpoints": {
+    "local": {
+      "api": "openai-completions",
+      "baseUrl": %q
+    }
+  }
+}`, server.URL+"/v1")
+			if err := os.WriteFile(provider.ModelConfigPath(home), []byte(modelsJSON), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			factory := NewStandardSessionFactory(StandardFactoryConfig{
+				HomeDir:              home,
+				DataDir:              t.TempDir(),
+				DefaultSandboxMode:   "workspace-write",
+				SandboxRunnerFactory: func(codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) { return noopRunner{}, nil },
+			})
+			eff := policy.EffectivePolicy{
+				Version:       policy.PolicySnapshotVersion,
+				SandboxMode:   policy.SandboxWorkspaceWrite,
+				AgentsEnabled: true,
+			}
+			session, err := factory.OpenSession(ctx, SessionOpenParams{
+				SessionID:          "fork-model-" + mode,
+				SessionDB:          filepath.Join(t.TempDir(), "fork-model.sqlite"),
+				CWD:                work,
+				Source:             "acp",
+				ExecMode:           "workspace-write",
+				Model:              "local/alpha",
+				Policy:             &eff,
+				approvalMode:       "auto",
+				ClientCapabilities: acp.ClientCapabilities{DuraLocal: true},
+			})
+			if err != nil {
+				t.Fatalf("OpenSession: %v", err)
+			}
+			t.Cleanup(func() {
+				if err := session.Close(); err != nil {
+					t.Errorf("close session: %v", err)
+				}
+			})
+			if err := session.PromptMessageWithKey(ctx, "turn-1", agent.Message{
+				Role: "user", Content: []agent.Block{{Type: "text", Text: "first"}},
+			}); err != nil {
+				t.Fatalf("prompt first: %v", err)
+			}
+			var target string
+			for _, entry := range session.Entries() {
+				if entry.Message != nil && entry.Message.Role == "user" {
+					target = entry.ID
+					break
+				}
+			}
+			if target == "" {
+				t.Fatalf("no user entry in transcript: %+v", session.Entries())
+			}
+			if _, err := session.SetModel(ctx, "local/beta"); err != nil {
+				t.Fatalf("SetModel(beta): %v", err)
+			}
+			if got := session.Model(); got != "local/beta" {
+				t.Fatalf("model before fork = %q, want local/beta", got)
+			}
+			managed := session.(*standardManagedSession)
+			switch mode {
+			case "fork":
+				if err := managed.Fork(ctx, target); err != nil {
+					t.Fatalf("Fork: %v", err)
+				}
+			case "fork-from":
+				if err := managed.ForkFrom(ctx, session.Head(), target); err != nil {
+					t.Fatalf("ForkFrom: %v", err)
+				}
+			}
+			if got := session.Model(); got != "local/alpha" {
+				t.Fatalf("restored session model = %q, want local/alpha", got)
+			}
+			if err := session.PromptMessageWithKey(ctx, "turn-2", agent.Message{
+				Role: "user", Content: []agent.Block{{Type: "text", Text: "spawn child"}},
+			}); err != nil {
+				t.Fatalf("prompt spawn child: %v", err)
+			}
+			select {
+			case got := <-childRequests:
+				if got.Model != "alpha" || got.Prompt != "child probe" {
+					t.Fatalf("child request = %+v, want model alpha prompt child probe", got)
+				}
+			case <-ctx.Done():
+				t.Fatal("child subagent did not run with restored TreeManager model")
+			}
+		})
+	}
+}

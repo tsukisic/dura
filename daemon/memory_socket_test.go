@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -35,6 +36,23 @@ func TestDaemonWithoutMemoryHostLeavesMemorySocketOffline(t *testing.T) {
 	t.Setenv("DURA_HOME", filepath.Join(root, "home"))
 	t.Setenv("DURA_DATA_DIR", dataDir)
 	t.Setenv("DURA_MEMORY_DIR", memDir)
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll(dataDir): %v", err)
+	}
+	memSock := daemon.DefaultMemorySocketPath(dataDir)
+	stale, err := net.Listen("unix", memSock)
+	if err != nil {
+		t.Fatalf("create stale memory.sock: %v", err)
+	}
+	if unix, ok := stale.(*net.UnixListener); ok {
+		unix.SetUnlinkOnClose(false)
+	}
+	if err := stale.Close(); err != nil {
+		t.Fatalf("close stale listener: %v", err)
+	}
+	if info, err := os.Lstat(memSock); err != nil || info.Mode()&os.ModeSocket == 0 {
+		t.Fatalf("expected stale socket before Start, info=%v err=%v", info, err)
+	}
 
 	d, err := daemon.Start(t.Context(), daemon.Config{
 		DataDir:            dataDir,
@@ -60,7 +78,6 @@ func TestDaemonWithoutMemoryHostLeavesMemorySocketOffline(t *testing.T) {
 	if d.MemorySocketPath() != "" {
 		t.Fatalf("MemorySocketPath() = %q, want empty", d.MemorySocketPath())
 	}
-	memSock := daemon.DefaultMemorySocketPath(dataDir)
 	if _, err := os.Stat(memSock); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("memory.sock should be absent without memory host, stat err=%v", err)
 	}
@@ -144,6 +161,12 @@ func TestDaemonWithMemoryHostServesDedicatedMemorySocket(t *testing.T) {
 	}
 	if status.MemorySocket != memSock || !status.WriterLockHeld {
 		t.Fatalf("unexpected status with memory host: %+v", status)
+	}
+	var memStatus struct {
+		SocketPath string `json:"socketPath"`
+	}
+	if err := json.Unmarshal(status.Memory, &memStatus); err != nil || memStatus.SocketPath != memSock {
+		t.Fatalf("memory status socketPath = %q (err=%v), want %q; raw=%s", memStatus.SocketPath, err, memSock, status.Memory)
 	}
 	if _, err := memory.AcquireWriterLock(dataDir); !errors.Is(err, memory.ErrWriterLocked) {
 		t.Fatalf("writer lock should be held by daemon, got %v", err)

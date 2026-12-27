@@ -256,6 +256,8 @@ func Start(ctx context.Context, cfg Config) (_ *Daemon, err error) {
 		if err != nil {
 			return nil, err
 		}
+	} else {
+		_ = removeSocket(DefaultMemorySocketPath(cfg.DataDir))
 	}
 
 	store, err := OpenStore(ctx, filepath.Join(cfg.DataDir, DaemonDBFilename))

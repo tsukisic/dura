@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/codingtools"
 	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/durablesession"
 	"github.com/tsukisic/dura/sdk"
@@ -250,5 +251,138 @@ func TestSupervisorQueueRecoverySharesGlobalConcurrencySlot(t *testing.T) {
 	}
 	if got := maxActive.Load(); got > 1 {
 		t.Fatalf("peak queue concurrency = %d, want <= 1", got)
+	}
+}
+
+func TestQueueEventHandsOffDetachedBackgroundSlot(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	root, err := os.MkdirTemp("/tmp", "dura-qbg-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	dataDir := filepath.Join(root, "data")
+	home := filepath.Join(root, "home")
+	workA := filepath.Join(root, "work-a")
+	workB := filepath.Join(root, "work-b")
+	for _, dir := range []string{dataDir, home, workA, workB} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	childEntered := make(chan struct{}, 1)
+	releaseChild := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseChild) }) }
+	defer release()
+	var childCanceled atomic.Bool
+	var bCalls atomic.Int32
+	provider := &recoveryPolicyProvider{fn: func(pctx context.Context, req agent.Request) (agent.Reply, error) {
+		if id := agent.IdentityFromContext(pctx).AgentID; id != "" && id != "root" {
+			select {
+			case childEntered <- struct{}{}:
+			default:
+			}
+			select {
+			case <-releaseChild:
+				return agent.Reply{Content: []agent.Block{{Type: "text", Text: "child ok"}}, StopReason: "stop"}, nil
+			case <-pctx.Done():
+				childCanceled.Store(true)
+				return agent.Reply{}, pctx.Err()
+			}
+		}
+		last := req.Messages[len(req.Messages)-1]
+		if last.Role == "tool" {
+			return agent.Reply{Content: []agent.Block{{Type: "text", Text: "A done"}}, StopReason: "stop"}, nil
+		}
+		prompt := queueLastPromptText(req)
+		if strings.Contains(prompt, "task B") {
+			bCalls.Add(1)
+			return agent.Reply{Content: []agent.Block{{Type: "text", Text: "B done"}}, StopReason: "stop"}, nil
+		}
+		return agent.Reply{
+			StopReason: "tool_use",
+			Content: []agent.Block{{
+				Type: "tool_call", ID: "spawn-bg", Name: "spawn_subagent",
+				Arguments: json.RawMessage(`{"id":"worker","prompt":"child probe","wait":false}`),
+			}},
+		}, nil
+	}}
+	factory := NewStandardSessionFactory(StandardFactoryConfig{
+		HomeDir: home, DataDir: dataDir,
+		Provider: provider, Model: "test-model",
+		DefaultSandboxMode: "danger-full-access",
+		EnableSubagents:    true, EnableSubagentsSet: true,
+		SandboxRunnerFactory: func(codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
+			return noopRunner{}, nil
+		},
+	})
+	d, err := Start(ctx, Config{
+		DataDir: dataDir, HomeDir: home, DefaultCWD: workA,
+		Model: "test-model", DefaultSandboxMode: "danger-full-access",
+		SessionFactory: factory, TickInterval: 20 * time.Millisecond,
+		DisableMemoryLoops: true, MaxConcurrentQueueWorkers: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		release()
+		if err := d.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if _, err := d.Store().EnqueueEvent(ctx, QueueEvent{
+		ID: "ev-A", CWD: workA, Prompt: "task A", ExecMode: "danger-full-access",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-childEntered:
+	case <-ctx.Done():
+		t.Fatal("background child for task A did not start")
+	}
+	waitQueueTest(t, 5*time.Second, "task A queue event settled while background child still runs", func() bool {
+		ev, ok, err := d.Store().GetQueueEvent(ctx, "ev-A")
+		return err == nil && ok && ev.Status == QueueStatusCompleted
+	})
+	time.Sleep(250 * time.Millisecond)
+	if childCanceled.Load() {
+		t.Fatal("executeQueueEvent closed task A session while its background child was running")
+	}
+	if got := d.queueSlotsInUse(); got != 1 {
+		t.Fatalf("queue slots in use while task A background work is live = %d, want 1", got)
+	}
+	if _, err := d.Store().EnqueueEvent(ctx, QueueEvent{
+		ID: "ev-B", CWD: workB, Prompt: "task B", ExecMode: "danger-full-access",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if got := bCalls.Load(); got != 0 {
+		t.Fatalf("task B started while task A background work still held the only queue slot")
+	}
+	if got := d.queueSlotsInUse(); got != 1 {
+		t.Fatalf("queue slots in use before task A background finishes = %d, want 1", got)
+	}
+	evB, ok, err := d.Store().GetQueueEvent(ctx, "ev-B")
+	if err != nil || !ok || evB.Status != QueueStatusQueued {
+		t.Fatalf("task B status while task A background is live = %+v ok=%v err=%v, want queued", evB, ok, err)
+	}
+	release()
+	waitQueueTest(t, 10*time.Second, "task B completes after task A background releases the queue slot", func() bool {
+		evB, ok, err := d.Store().GetQueueEvent(ctx, "ev-B")
+		if err != nil || !ok || evB.Status != QueueStatusCompleted {
+			return false
+		}
+		return true
+	})
+	if got := bCalls.Load(); got != 1 {
+		t.Fatalf("task B provider calls = %d, want 1", got)
+	}
+	if childCanceled.Load() {
+		t.Fatal("task A background child was canceled instead of completing after release")
 	}
 }

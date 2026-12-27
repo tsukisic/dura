@@ -127,8 +127,12 @@ func parseRunFlags(args []string, stderr io.Writer) (runOptions, error) {
 	fs.StringVar(&o.apiKey, "api-key", os.Getenv("DURA_API_KEY"), "provider API key")
 	fs.DurationVar(&o.tick, "tick", time.Second, "supervisor/scheduler tick interval")
 	fs.BoolVar(&o.version, "version", false, "print build version and exit")
+	fs.BoolVar(&o.version, "v", false, "print build version and exit")
 	if err := fs.Parse(args); err != nil {
 		return o, err
+	}
+	if fs.NArg() > 0 {
+		return o, fmt.Errorf("unexpected argument %q (usage: durad <subcommand> [flags])", fs.Arg(0))
 	}
 	fs.Visit(func(fl *flag.Flag) {
 		if fl.Name == "network-access" {

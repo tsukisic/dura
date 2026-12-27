@@ -93,7 +93,7 @@ func (s *sessionScanner) baselineDuraSession(ctx context.Context, source session
 		ActiveBranchID: snap.ActiveBranchID,
 	}
 	key := "dura/" + item.SessionID
-	if err := saveWatermark(ctx, s.engine.store, watermark{
+	if err := s.putWatermark(ctx, watermark{
 		JobID:             sessionScanJob,
 		Key:               key,
 		CursorOffset:      snap.WatermarkSeq,
@@ -279,7 +279,7 @@ func (s *sessionScanner) scanDuraSession(ctx context.Context, source sessionSour
 		if !lastTurnAt.IsZero() {
 			cursorTS = lastTurnAt.UTC().Format(time.RFC3339)
 		}
-		if err := saveWatermark(ctx, s.engine.store, watermark{
+		if err := s.putWatermark(ctx, watermark{
 			JobID:             sessionScanJob,
 			Key:               key,
 			CursorOffset:      snap.WatermarkSeq,
@@ -350,7 +350,7 @@ func (s *sessionScanner) scanDuraSession(ctx context.Context, source sessionSour
 
 	if isDelegatedSubagentMessage(snap.FirstUserText) {
 		nextWM.Status = sessionStatusDelegated
-		if err := saveWatermark(ctx, s.engine.store, nextWM); err != nil {
+		if err := s.putWatermark(ctx, nextWM); err != nil {
 			return failItem(err, false)
 		}
 		item.Status = sessionStatusDelegated
@@ -358,7 +358,7 @@ func (s *sessionScanner) scanDuraSession(ctx context.Context, source sessionSour
 	}
 
 	if s.filterTransient && isTransientSessionPath(cwd, scope) {
-		if err := saveWatermark(ctx, s.engine.store, nextWM); err != nil {
+		if err := s.putWatermark(ctx, nextWM); err != nil {
 			return failItem(err, false)
 		}
 		item.Status = sessionStatusTransient
@@ -379,7 +379,7 @@ func (s *sessionScanner) scanDuraSession(ctx context.Context, source sessionSour
 		}
 		item.Events = events
 	}
-	if err := saveWatermark(ctx, s.engine.store, nextWM); err != nil {
+	if err := s.putWatermark(ctx, nextWM); err != nil {
 		return failItem(err, false)
 	}
 	item.Status = sessionStatusScanned
