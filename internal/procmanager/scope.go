@@ -1,14 +1,15 @@
 package procmanager
 
-import "context"
+import (
+	"context"
 
-type rootIDKey struct{}
+	"github.com/tsukisic/dura/sdk"
+)
 
 func WithRootID(ctx context.Context, id string) context.Context {
-	return context.WithValue(ctx, rootIDKey{}, id)
+	return sdk.WithRootID(ctx, id)
 }
 
 func RootIDFromContext(ctx context.Context) string {
-	id, _ := ctx.Value(rootIDKey{}).(string)
-	return id
+	return sdk.RootIDFromContext(ctx)
 }

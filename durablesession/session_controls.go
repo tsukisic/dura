@@ -10,7 +10,6 @@ import (
 
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/durable"
-	"github.com/tsukisic/dura/internal/procmanager"
 	"github.com/tsukisic/dura/sdk"
 	"github.com/tsukisic/dura/trace"
 	"github.com/tsukisic/dura/transcript"
@@ -258,7 +257,7 @@ func (s *Session) identityContext(ctx context.Context) context.Context {
 	}
 	id.ToolCallID = ""
 	id.IntentID = ""
-	return agent.WithIdentity(procmanager.WithRootID(ctx, s.Root().SessionID()), id)
+	return agent.WithIdentity(sdk.WithRootID(ctx, s.Root().SessionID()), id)
 }
 
 func (s *Session) Steer(text string) error { return s.enqueue(text, true) }

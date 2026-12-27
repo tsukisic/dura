@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/sdk"
 )
 
 func executeTool(t *testing.T, tool agent.Tool, input any) (string, error) {
@@ -44,11 +45,11 @@ func TestEditsShareQueueAcrossSymlinkAndCatalogs(t *testing.T) {
 	if err := os.Symlink("real", link); err != nil {
 		t.Fatal(err)
 	}
-	key, err := mutationKey(real, 0)
+	key, err := sdk.CanonicalMutationKey(real)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if alias, err := mutationKey(link, 0); err != nil || alias != key {
+	if alias, err := sdk.CanonicalMutationKey(link); err != nil || alias != key {
 		t.Fatalf("dangling link key %q, target key %q, err %v", alias, key, err)
 	}
 	const count = 16

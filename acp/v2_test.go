@@ -12,7 +12,6 @@ import (
 
 	"github.com/tsukisic/dura/acp"
 	"github.com/tsukisic/dura/agent"
-	"github.com/tsukisic/dura/codingtools"
 	"github.com/tsukisic/dura/sdk"
 )
 
@@ -452,7 +451,7 @@ func TestACPV2SessionLifecycle(t *testing.T) {
 }
 
 func TestACPV2PromptStreamsStateToolCallsAndPlan(t *testing.T) {
-	preview := planToolPreview(t, codingtools.PlanPreview{Entries: []codingtools.PlanEntry{
+	preview := planToolPreview(t, sdk.PlanPreview{Entries: []sdk.PlanEntry{
 		{Content: "read the spec", Priority: "high", Status: "in_progress"},
 	}})
 	backend := newV2Backend(nil, func(_ context.Context, s *fakeSession, msg agent.Message) error {

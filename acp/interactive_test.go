@@ -13,7 +13,7 @@ import (
 
 	"github.com/tsukisic/dura/acp"
 	"github.com/tsukisic/dura/agent"
-	"github.com/tsukisic/dura/codingtools"
+	"github.com/tsukisic/dura/sdk"
 )
 
 // interactiveSession exposes the bridge the server binds to its connection.
@@ -687,9 +687,9 @@ func frameUpdate(frame map[string]any) (map[string]any, bool) {
 	return update, true
 }
 
-func planToolPreview(t *testing.T, preview codingtools.PlanPreview) json.RawMessage {
+func planToolPreview(t *testing.T, preview sdk.PlanPreview) json.RawMessage {
 	t.Helper()
-	blocks := codingtools.NewPlanToolResult("plan", preview)
+	blocks := sdk.NewPlanToolResult("plan", preview)
 	if len(blocks) == 0 || len(blocks[0].ToolPreview) == 0 {
 		t.Fatal("plan tool result carries no preview")
 	}
@@ -700,7 +700,7 @@ func TestACPUpdatePlanNotifications(t *testing.T) {
 	cases := []struct {
 		name      string
 		protocol  int
-		preview   codingtools.PlanPreview
+		preview   sdk.PlanPreview
 		wantKind  string
 		wantInUse string
 		wantEmpty bool
@@ -708,7 +708,7 @@ func TestACPUpdatePlanNotifications(t *testing.T) {
 		{
 			name:     "v1 entries",
 			protocol: 1,
-			preview: codingtools.PlanPreview{Entries: []codingtools.PlanEntry{
+			preview: sdk.PlanPreview{Entries: []sdk.PlanEntry{
 				{Content: "read the spec", Priority: "high", Status: "completed"},
 				{Content: "write the code", Priority: "medium", Status: "in_progress"},
 			}},
@@ -718,14 +718,14 @@ func TestACPUpdatePlanNotifications(t *testing.T) {
 		{
 			name:      "v1 clear sends empty array",
 			protocol:  1,
-			preview:   codingtools.PlanPreview{Clear: true},
+			preview:   sdk.PlanPreview{Clear: true},
 			wantKind:  "plan",
 			wantEmpty: true,
 		},
 		{
 			name:     "v2 client gets plan_update",
 			protocol: 2,
-			preview: codingtools.PlanPreview{Entries: []codingtools.PlanEntry{
+			preview: sdk.PlanPreview{Entries: []sdk.PlanEntry{
 				{Content: "ship it", Priority: "low", Status: "pending"},
 			}},
 			wantKind:  "plan_update",
@@ -734,7 +734,7 @@ func TestACPUpdatePlanNotifications(t *testing.T) {
 		{
 			name:     "v2 clear removes the plan",
 			protocol: 2,
-			preview:  codingtools.PlanPreview{Clear: true},
+			preview:  sdk.PlanPreview{Clear: true},
 			wantKind: "plan_removed",
 		},
 	}

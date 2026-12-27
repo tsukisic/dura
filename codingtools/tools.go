@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/sdk"
 )
 
 type tool struct {
@@ -131,14 +132,7 @@ func requireString(value *string, field string) (string, error) {
 // ResolvePath resolves path relative to cwd using Dura's standard host path rules
 // (stripping leading @, normalizing Unicode spaces, and expanding ~/ home paths).
 func ResolvePath(cwd, path string) string {
-	path = strings.TrimPrefix(path, "@")
-	path = strings.Map(func(r rune) rune {
-		if r == '\u00a0' || r >= '\u2000' && r <= '\u200a' || r == '\u202f' || r == '\u205f' || r == '\u3000' {
-			return ' '
-		}
-		return r
-	}, path)
-	return resolveHostPath(cwd, path)
+	return sdk.ResolvePath(cwd, path)
 }
 
 func resolveHostPath(cwd, path string) string {

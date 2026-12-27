@@ -13,8 +13,8 @@ import (
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/tsukisic/dura/agent"
-	"github.com/tsukisic/dura/codingtools"
 	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/sdk"
 	"github.com/tsukisic/dura/sdk/durabletool"
 	"github.com/tsukisic/dura/trace"
 	"github.com/tsukisic/dura/transcript"
@@ -279,12 +279,12 @@ func (s *Session) enterExecute(ctx context.Context, task *durable.TaskContext, p
 			if err != nil {
 				return s.failToolTask(ctx, task, input, err.Error())
 			}
-			intent.CanonicalPath, err = codingtools.CanonicalMutationKey(path)
+			intent.CanonicalPath, err = sdk.CanonicalMutationKey(path)
 			if err != nil {
 				return s.failToolTask(ctx, task, input, err.Error())
 			}
 		}
-		locked, release, err := codingtools.LockMutationPath(ctx, intent.CanonicalPath)
+		locked, release, err := sdk.LockMutationPath(ctx, intent.CanonicalPath)
 		if err != nil {
 			return err
 		}
@@ -721,7 +721,7 @@ func (s *Session) abortToolTask(ctx context.Context, task *durable.TaskContext) 
 	var recovery *durable.ToolRecovery
 	if hasRecord && record.Intent.Replay == durable.ReplayContained {
 		recovery = binding.tool.(containedTool).ToolRecovery()
-		locked, release, err := codingtools.LockMutationPath(ctx, record.Intent.CanonicalPath)
+		locked, release, err := sdk.LockMutationPath(ctx, record.Intent.CanonicalPath)
 		if err != nil {
 			return err
 		}
