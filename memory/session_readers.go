@@ -149,7 +149,6 @@ type SessionScanOptions struct {
 	BaselineOnFirstRun bool
 	FilterTransient    bool
 	Now                time.Time
-	afterDuraMeta      func()
 }
 
 // SessionScanItem is one file's outcome, so a caller can explain what happened
@@ -396,7 +395,6 @@ func (e *MemoryEngine) ScanSessions(ctx context.Context, opts SessionScanOptions
 		force:              opts.Force,
 		baselineOnFirstRun: opts.BaselineOnFirstRun,
 		filterTransient:    opts.FilterTransient,
-		afterDuraMeta:      opts.afterDuraMeta,
 	}
 	return scanner.scan(ctx)
 }
@@ -409,7 +407,7 @@ type sessionScanner struct {
 	force              bool
 	baselineOnFirstRun bool
 	filterTransient    bool
-	afterDuraMeta      func()
+	duraSource         DuraSessionSource
 	agMetaCache        map[string]map[string]string
 	scopeCache         map[string]string
 	watermarks         map[string]watermark
@@ -532,6 +530,11 @@ func (s *sessionScanner) scan(ctx context.Context) (SessionScanReport, error) {
 	if err != nil {
 		return report, err
 	}
+	if s.duraSessionSource() == nil {
+		sources = slices.DeleteFunc(sources, func(source sessionSource) bool {
+			return source.Agent == "dura"
+		})
+	}
 	if err := s.preloadScanState(ctx); err != nil {
 		return report, fmt.Errorf("预加载会话扫描状态: %w", err)
 	}
@@ -584,6 +587,9 @@ func (s *sessionScanner) establishBaseline(ctx context.Context, sources []sessio
 			return report, err
 		}
 		if source.Agent == "dura" {
+			if s.duraSessionSource() == nil {
+				continue
+			}
 			item, ok, err := s.baselineDuraSession(ctx, source, stamp)
 			if err != nil {
 				return report, err
@@ -691,6 +697,9 @@ func isTransientSessionPath(cwd, scope string) bool {
 // scanFile is the whole double-key protocol for one file.
 func (s *sessionScanner) scanFile(ctx context.Context, source sessionSource) SessionScanItem {
 	if source.Agent == "dura" {
+		if s.duraSessionSource() == nil {
+			return SessionScanItem{Agent: "dura", Path: source.Path, SessionID: sessionIDForPath("dura", source.Path)}
+		}
 		return s.scanDuraSession(ctx, source)
 	}
 	item := SessionScanItem{Agent: source.Agent, Path: source.Path, SessionID: sessionIDForPath(source.Agent, source.Path)}

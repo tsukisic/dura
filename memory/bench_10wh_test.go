@@ -10,10 +10,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/tsukisic/dura/agent"
-	"github.com/tsukisic/dura/durablesession"
-	"github.com/tsukisic/dura/sdk"
 )
 
 func buildLargeRecallCorpus(tb testing.TB, numTopics, numSummaries, numDaily int) (*MemoryEngine, string) {
@@ -160,62 +156,6 @@ func BenchmarkContextSessionStart(b *testing.B) {
 	}
 }
 
-func BenchmarkScanDuraSessionsUnchanged(b *testing.B) {
-	root := b.TempDir()
-	eng, err := Open(Config{DataDir: root, MemoryDir: filepath.Join(root, "memory")})
-	if err != nil {
-		b.Fatal(err)
-	}
-	b.Cleanup(func() { _ = eng.Close() })
-
-	sessRoot := filepath.Join(root, "dura-sessions")
-	workDir := filepath.Join(root, "work")
-	if err := os.MkdirAll(sessRoot, 0o700); err != nil {
-		b.Fatal(err)
-	}
-	if err := os.MkdirAll(workDir, 0o700); err != nil {
-		b.Fatal(err)
-	}
-	ctx := context.Background()
-	payload := strings.Repeat("这是一个包含工具调用与代码分析的真实会话回复内容，用来模拟中等长度的 Dura 历史会话。", 8)
-	for i := 0; i < 20; i++ {
-		dbPath := filepath.Join(sessRoot, fmt.Sprintf("sess-%03d.sqlite", i))
-		s, err := durablesession.Open(ctx, dbPath, sdk.Config{
-			Provider: duraTestProvider{reply: func(req agent.Request) agent.Reply {
-				return agent.Reply{Content: []agent.Block{{Type: "text", Text: payload}}}
-			}},
-			Model: "mock-dura",
-			CWD:   workDir,
-		})
-		if err != nil {
-			b.Fatal(err)
-		}
-		for t := 0; t < 20; t++ {
-			if _, err := s.PromptWithKey(ctx, fmt.Sprintf("turn-%d", t), fmt.Sprintf("请分析第 %d 轮的架构设计与性能瓶颈", t)); err != nil {
-				b.Fatal(err)
-			}
-		}
-		if err := s.Close(); err != nil {
-			b.Fatal(err)
-		}
-	}
-
-	roots := &SessionSourceRoots{Dura: []string{sessRoot}}
-	rep, err := eng.ScanSessions(ctx, SessionScanOptions{Roots: roots, QuietPeriod: 0})
-	if err != nil || rep.Scanned != 20 {
-		b.Fatalf("initial scan failed: rep=%+v err=%v", rep, err)
-	}
-
-	b.ResetTimer()
-	b.ReportAllocs()
-	for i := 0; i < b.N; i++ {
-		rep, err := eng.ScanSessions(ctx, SessionScanOptions{Roots: roots, QuietPeriod: 0})
-		if err != nil || rep.SkippedUnchanged != 20 {
-			b.Fatalf("unchanged scan failed: rep=%+v err=%v", rep, err)
-		}
-	}
-}
-
 func BenchmarkScanAntigravitySessionsNew(b *testing.B) {
 	root := b.TempDir()
 	brainRoot := filepath.Join(root, "ag", "brain")
@@ -285,10 +225,10 @@ func BenchmarkScanAntigravitySessionsNew(b *testing.B) {
 
 func BenchmarkWriteDuraEvents200Turns(b *testing.B) {
 	ctx := context.Background()
-	turns := make([]duraTurn, 200)
+	turns := make([]DuraTurn, 200)
 	now := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
 	for i := range turns {
-		turns[i] = duraTurn{
+		turns[i] = DuraTurn{
 			EntryID: fmt.Sprintf("entry-%04d", i),
 			Turn: SessionTurn{
 				TurnSeq: i + 1,
@@ -298,7 +238,7 @@ func BenchmarkWriteDuraEvents200Turns(b *testing.B) {
 			},
 		}
 	}
-	snap := durablesession.TranscriptSnapshot{WatermarkSeq: 1000, ActiveBranchID: "main"}
+	snap := DuraTranscriptSnapshot{WatermarkSeq: 1000, ActiveBranchID: "main"}
 	b.ResetTimer()
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
@@ -418,8 +358,8 @@ func Test10WH_RecallAndWriteEventsContextCancel(t *testing.T) {
 	}
 
 	sc := sessionScanner{engine: eng, now: time.Now()}
-	turns := []duraTurn{{EntryID: "e1", Turn: SessionTurn{TurnSeq: 1, Role: "user", Text: "hello"}}}
-	n, err := sc.writeDuraEvents(canceledCtx, "sess-cancel", "/tmp", "global", durablesession.TranscriptSnapshot{WatermarkSeq: 1}, turns)
+	turns := []DuraTurn{{EntryID: "e1", Turn: SessionTurn{TurnSeq: 1, Role: "user", Text: "hello"}}}
+	n, err := sc.writeDuraEvents(canceledCtx, "sess-cancel", "/tmp", "global", DuraTranscriptSnapshot{WatermarkSeq: 1}, turns)
 	if err == nil || n != 0 {
 		t.Fatalf("expected rollback and 0 written on canceled writeDuraEvents, got n=%d err=%v", n, err)
 	}

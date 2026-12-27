@@ -25,6 +25,7 @@ import (
 	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/durablesession"
 	"github.com/tsukisic/dura/hooks"
+	_ "github.com/tsukisic/dura/internal/memoryhost"
 	"github.com/tsukisic/dura/memory"
 	"github.com/tsukisic/dura/orchestrate"
 	"github.com/tsukisic/dura/sdk"
