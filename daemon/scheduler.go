@@ -117,8 +117,14 @@ func (d *Daemon) TickScheduler(ctx context.Context) {
 		d.reconcileRunningEvent(ctx, ev)
 	}
 
-	// Claim queued events (per-cwd serialized).
+	// Claim queued events (per-cwd serialized) while worker slots remain.
+	// Events left queued by the global cap stay pending for a later tick once
+	// a worker releases its slot; the claim fast-path cache is only trusted for
+	// the actual DB rows, never for capacity deferrals.
 	for ctx.Err() == nil {
+		if d.queueWorkerSlotsExhausted() {
+			break
+		}
 		ev, claimed, err := d.store.ClaimNextQueuedEvent(ctx, d.deriveQueuePaths)
 		if err != nil {
 			d.store.RecordEvent(ctx, "scheduler", "claim_error", "", "ClaimNextQueuedEvent failed", err.Error(), nil)

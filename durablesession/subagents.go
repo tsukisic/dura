@@ -29,11 +29,12 @@ type subagentHookEntry struct {
 // ChildSpec describes how to lazily materialize a child conversation's Session
 // view inside the root durable.Runtime.
 type ChildSpec struct {
-	Config   sdk.Config
-	Hooks    HookMiddleware
-	Trace    *trace.Recorder
-	MaxTurns int
-	Close    func() error
+	Config            sdk.Config
+	Hooks             HookMiddleware
+	Trace             *trace.Recorder
+	MaxTurns          int
+	DoomLoopThreshold int
+	Close             func() error
 }
 
 // ChildResolver resolves a child conversation ID into its runtime configuration
@@ -346,6 +347,10 @@ func (s *Session) resolveSession(ctx context.Context, convID string) (resolved *
 	if err != nil {
 		return nil, err
 	}
+	doomLoopThreshold := spec.DoomLoopThreshold
+	if doomLoopThreshold == 0 {
+		doomLoopThreshold = root.doomLoopThreshold
+	}
 	child := &Session{
 		rt:                    root.rt,
 		path:                  root.path,
@@ -353,6 +358,7 @@ func (s *Session) resolveSession(ctx context.Context, convID string) (resolved *
 		conversationExecution: conversationExecution{convID: convID, autoCompaction: childConfig.AutoCompaction, controls: controls},
 		root:                  root,
 		maxTurns:              spec.MaxTurns,
+		doomLoopThreshold:     doomLoopThreshold,
 		childCloser:           spec.Close,
 		slotAcquire:           root.slotAcquire,
 		hooks:                 spec.Hooks,

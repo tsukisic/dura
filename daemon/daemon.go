@@ -24,6 +24,10 @@ const (
 	DaemonSockFilename = "durad.sock"
 	ACPSockFilename    = "acp.sock"
 	DaemonDBFilename   = "daemon.db"
+
+	// DefaultMaxConcurrentQueueWorkers bounds concurrently active queue event
+	// workers unless Config.MaxConcurrentQueueWorkers overrides it.
+	DefaultMaxConcurrentQueueWorkers = 8
 )
 
 // ErrDaemonAlreadyRunning indicates another durad instance holds durad.lock.
@@ -76,8 +80,11 @@ type Config struct {
 	SessionFactory       SessionFactory
 	DisableMemoryLoops   bool
 	TickInterval         time.Duration
-	Stderr               io.Writer
-	TestHooks            TestHooks
+	// MaxConcurrentQueueWorkers limits active queue event workers. Values <= 0
+	// use DefaultMaxConcurrentQueueWorkers.
+	MaxConcurrentQueueWorkers int
+	Stderr                    io.Writer
+	TestHooks                 TestHooks
 }
 
 // StatusResponse is the JSON payload returned by GET /daemon/status.
@@ -619,6 +626,19 @@ func (d *Daemon) isOwnedByBackgroundWorker(sessionID string) bool {
 	return d.activeWorkers[sessionID]
 }
 
+func (d *Daemon) maxConcurrentQueueWorkers() int {
+	if d.cfg.MaxConcurrentQueueWorkers <= 0 {
+		return DefaultMaxConcurrentQueueWorkers
+	}
+	return d.cfg.MaxConcurrentQueueWorkers
+}
+
+func (d *Daemon) queueWorkerSlotsExhausted() bool {
+	d.workerMu.Lock()
+	defer d.workerMu.Unlock()
+	return len(d.activeQueueEvs) >= d.maxConcurrentQueueWorkers()
+}
+
 func (d *Daemon) claimQueueEventWorker(eventID, sessionID string) bool {
 	d.workMu.Lock()
 	defer d.workMu.Unlock()
@@ -629,6 +649,9 @@ func (d *Daemon) claimQueueEventWorker(eventID, sessionID string) bool {
 	d.workerMu.Lock()
 	defer d.workerMu.Unlock()
 	if _, active := d.activeQueueEvs[eventID]; active {
+		return false
+	}
+	if len(d.activeQueueEvs) >= d.maxConcurrentQueueWorkers() {
 		return false
 	}
 	d.activeQueueEvs[eventID] = sessionID

@@ -58,7 +58,17 @@ type persistedState struct {
 	LastToolTasks                []durable.TaskID `json:"lastToolTasks,omitempty"`
 	Aborted                      bool             `json:"aborted,omitempty"`
 	TurnCount                    int              `json:"turnCount,omitempty"`
+	LastFailedToolSig            string           `json:"lastFailedToolSig,omitempty"`
+	ConsecutiveToolFailures      int              `json:"consecutiveToolFailures,omitempty"`
 }
+
+const (
+	// DefaultRootMaxTurns bounds root task turns when no explicit limit is set.
+	DefaultRootMaxTurns = 100
+	// DefaultDoomLoopThreshold is the consecutive identical failed tool-round
+	// count that trips the runtime guard.
+	DefaultDoomLoopThreshold = 3
+)
 
 func (state persistedState) head() string {
 	return state.Head
@@ -68,6 +78,8 @@ func (state persistedState) idle() persistedState {
 	state.Active = 0
 	state.Aborted = false
 	state.TurnCount = 0
+	state.LastFailedToolSig = ""
+	state.ConsecutiveToolFailures = 0
 	state.ActivePromptContext, state.PromptContextEntryID = "", ""
 	return state
 }

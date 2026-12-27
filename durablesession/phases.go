@@ -541,6 +541,34 @@ func (s *Session) advance(ctx context.Context, task *durable.TaskContext) error 
 			}
 			handoff = &entry
 		}
+		sig, allFailed, err := toolRoundFailureSignature(tx, turn)
+		if err != nil {
+			return err
+		}
+		if allFailed {
+			if state.LastFailedToolSig == sig {
+				state.ConsecutiveToolFailures++
+			} else {
+				state.LastFailedToolSig = sig
+				state.ConsecutiveToolFailures = 1
+			}
+		} else {
+			state.LastFailedToolSig = ""
+			state.ConsecutiveToolFailures = 0
+		}
+		if s.doomLoopThreshold > 0 && allFailed && state.ConsecutiveToolFailures >= s.doomLoopThreshold {
+			failure := RunFailure{
+				Code:        "doom_loop",
+				Category:    "guard",
+				Recoverable: false,
+				Message: fmt.Sprintf("durablesession: doom loop detected after %d consecutive identical failed tool rounds (threshold %d)",
+					state.ConsecutiveToolFailures, s.doomLoopThreshold),
+			}
+			if err := setRunFailureTx(tx, s.conversationID(), failure); err != nil {
+				return err
+			}
+			return s.finishTask(tx, &state, failure.Message)
+		}
 		res, err = placeInbox(ctx, tx, s.conversationID(), &state, inboxOptions{
 			Boundary:      boundaryTurnAdvance,
 			SteeringMode:  steering,
@@ -569,6 +597,18 @@ func (s *Session) advance(ctx context.Context, task *durable.TaskContext) error 
 			return s.finishTask(tx, &state, "")
 		}
 		if res.MaxTurnsHit {
+			if !s.isChild() {
+				failure := RunFailure{
+					Code:        "max_turns_exceeded",
+					Category:    "guard",
+					Recoverable: false,
+					Message:     fmt.Sprintf("durablesession: root task exceeded maxTurns (%d)", s.maxTurns),
+				}
+				if err := setRunFailureTx(tx, s.conversationID(), failure); err != nil {
+					return err
+				}
+				return s.finishTask(tx, &state, failure.Message)
+			}
 			return s.finishTask(tx, &state, fmt.Sprintf("orchestrate: subagent %s exceeded maxTurns (%d)", s.conversationID(), s.maxTurns))
 		}
 		if len(res.Entries) == 0 {
