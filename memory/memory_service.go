@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -21,6 +22,14 @@ import (
 
 // memoryPathPrefixes are the surfaces the local service exposes.
 var memoryPathPrefixes = []string{"/memory/"}
+
+const memorySocketFilename = "memory.sock"
+
+// DefaultMemorySocketPath returns <dataDir>/memory.sock, the dedicated Unix
+// socket served by durad when the memory host is mounted.
+func DefaultMemorySocketPath(dataDir string) string {
+	return filepath.Join(dataDir, memorySocketFilename)
+}
 
 func dispatchJSON[In, Out any](body []byte, fn func(In) (Out, error)) (any, error) {
 	var in In
@@ -109,9 +118,9 @@ func registerMemoryHandlers(mux *http.ServeMux, engine *MemoryEngine) {
 }
 
 // memoryAccess is how the CLI, hook, and MCP server reach memory: through
-// durad's Unix socket when it is up, else through an exclusive-locked private
-// engine of their own, so offline `dura memory add` works safely with zero
-// concurrent direct-open against a live durad daemon.
+// durad's dedicated memory.sock when it is up, else through an exclusive-locked
+// private engine of their own, so offline `dura memory add` works safely with
+// zero concurrent direct-open against a live durad daemon.
 type memoryAccess struct {
 	engine *MemoryEngine
 	store  *Store
@@ -143,18 +152,18 @@ func openMemoryAccess() (*memoryAccess, error) {
 			return nil, err
 		}
 		// Another process (likely durad starting up or shutting down, or a
-		// peer offline CLI) holds memory-writer.lock. Re-probe durad.sock
+		// peer offline CLI) holds memory-writer.lock. Re-probe memory.sock
 		// before retrying; never concurrently direct-open memory.db.
 		if socket, ok := runningSocketIn(root); ok {
 			return &memoryAccess{socket: socket}, nil
 		}
 		if time.Now().After(deadline) {
 			return nil, fmt.Errorf("无法离线直开记忆库（durad 或另一进程正持有 %s 且 %s 不可达）：%w",
-				WriterLockPath(root), DefaultSocketPath(root), ErrWriterLocked)
+				WriterLockPath(root), DefaultMemorySocketPath(root), ErrWriterLocked)
 		}
 		time.Sleep(offlineLockRetryStep)
 	}
-	// Re-probe durad.sock while holding memory-writer.lock to close any race
+	// Re-probe memory.sock while holding memory-writer.lock to close any race
 	// window where durad became reachable before we obtained the lock.
 	if socket, ok := runningSocketIn(root); ok {
 		if err := lock.Release(); err != nil {
@@ -173,7 +182,7 @@ func openMemoryAccess() (*memoryAccess, error) {
 	cfg.DataDir = root
 	cfg.MemoryDir = memRoot
 	cfg.DBPath = storePath(root)
-	cfg.SocketPath = DefaultSocketPath(root)
+	cfg.SocketPath = DefaultMemorySocketPath(root)
 	if strings.TrimSpace(cfg.JevEndpoint) == "" {
 		if strings.TrimSpace(cfg.APIBaseURL) != "" {
 			cfg.JevEndpoint = jevEndpointOf(cfg.APIBaseURL)
@@ -207,7 +216,7 @@ func (m *memoryAccess) close() {
 	}
 }
 
-// runningSocket reports whether durad is serving the private socket.
+// runningSocket reports whether durad is serving the dedicated memory socket.
 func runningSocket() (string, bool) {
 	root, err := dataRoot()
 	if err != nil {
@@ -217,7 +226,7 @@ func runningSocket() (string, bool) {
 }
 
 func runningSocketIn(root string) (string, bool) {
-	path := DefaultSocketPath(root)
+	path := DefaultMemorySocketPath(root)
 	info, err := os.Lstat(path)
 	if err != nil || info.Mode()&os.ModeSocket == 0 {
 		return "", false

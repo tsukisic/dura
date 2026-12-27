@@ -23,6 +23,7 @@ const (
 	DaemonLockFilename = "durad.lock"
 	DaemonSockFilename = "durad.sock"
 	ACPSockFilename    = "acp.sock"
+	MemorySockFilename = "memory.sock"
 	DaemonDBFilename   = "daemon.db"
 
 	// DefaultMaxConcurrentQueueWorkers bounds concurrently active queue event
@@ -53,6 +54,11 @@ func DefaultDaemonSocketPath(dataDir string) string {
 // DefaultACPSocketPath returns <dataDir>/acp.sock.
 func DefaultACPSocketPath(dataDir string) string {
 	return filepath.Join(dataDir, ACPSockFilename)
+}
+
+// DefaultMemorySocketPath returns <dataDir>/memory.sock.
+func DefaultMemorySocketPath(dataDir string) string {
+	return filepath.Join(dataDir, MemorySockFilename)
 }
 
 // TestHooks provides deterministic fault-injection hooks for E2E crash tests.
@@ -96,6 +102,7 @@ type StatusResponse struct {
 	DataDir             string             `json:"dataDir"`
 	DaemonSocket        string             `json:"daemonSocket"`
 	ACPSocket           string             `json:"acpSocket"`
+	MemorySocket        string             `json:"memorySocket,omitempty"`
 	DaemonDB            string             `json:"daemonDb"`
 	WriterLockHeld      bool               `json:"writerLockHeld"`
 	OpenACPSessions     int                `json:"openAcpSessions"`
@@ -137,9 +144,11 @@ type Daemon struct {
 	factory    SessionFactory
 	registry   *SessionRegistry
 
-	httpServer  *http.Server
-	httpGate    httpShutdownGate
-	acpListener net.Listener
+	httpServer   *http.Server
+	httpGate     httpShutdownGate
+	memoryServer *http.Server
+	memoryGate   httpShutdownGate
+	acpListener  net.Listener
 
 	loopCtx    context.Context
 	loopCancel context.CancelFunc
@@ -298,6 +307,18 @@ func Start(ctx context.Context, cfg Config) (_ *Daemon, err error) {
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("daemon: listen %s: %w", acpSock, err), httpLis.Close(), removeSocket(duradSock))
 	}
+	var memLis *net.UnixListener
+	memSock := ""
+	if memoryHost != nil {
+		memSock = DefaultMemorySocketPath(cfg.DataDir)
+		memLis, err = listenUnix0600(ctx, memSock)
+		if err != nil {
+			return nil, errors.Join(
+				fmt.Errorf("daemon: listen %s: %w", memSock, err),
+				acpLis.Close(), httpLis.Close(), removeSocket(acpSock), removeSocket(duradSock),
+			)
+		}
+	}
 
 	// Run owns the daemon lifetime after setup.
 	loopCtx, loopCancel := context.WithCancel(context.WithoutCancel(ctx))
@@ -324,7 +345,17 @@ func Start(ctx context.Context, cfg Config) (_ *Daemon, err error) {
 		memoryHost.SetEventSink(func(rec MemoryEvent) {
 			d.store.RecordEvent(context.WithoutCancel(loopCtx), rec.Component, rec.Kind, "", rec.Message, rec.Err, nil)
 		})
+		// Keep /memory/* on durad.sock for compatibility with existing clients,
+		// and also serve the dedicated memory.sock used by memory CLI/hooks/MCP.
 		memoryHost.RegisterHTTPHandlers(mux)
+		memMux := http.NewServeMux()
+		memoryHost.RegisterHTTPHandlers(memMux)
+		d.memoryServer = &http.Server{
+			Handler:           d.memoryGate.wrap(memMux),
+			BaseContext:       func(net.Listener) context.Context { return loopCtx },
+			ReadHeaderTimeout: 5 * time.Second,
+			IdleTimeout:       120 * time.Second,
+		}
 	}
 	d.registerDaemonHTTPHandlers(mux)
 	d.httpServer = &http.Server{
@@ -335,10 +366,11 @@ func Start(ctx context.Context, cfg Config) (_ *Daemon, err error) {
 	}
 
 	d.store.RecordEvent(ctx, "daemon", "started", "", "durad started", "", map[string]any{
-		"pid":       os.Getpid(),
-		"dataDir":   cfg.DataDir,
-		"duradSock": duradSock,
-		"acpSock":   acpSock,
+		"pid":        os.Getpid(),
+		"dataDir":    cfg.DataDir,
+		"duradSock":  duradSock,
+		"acpSock":    acpSock,
+		"memorySock": memSock,
 	})
 
 	// Launch HTTP server on durad.sock.
@@ -349,6 +381,17 @@ func Start(ctx context.Context, cfg Config) (_ *Daemon, err error) {
 			d.store.RecordEvent(context.WithoutCancel(loopCtx), "http", "serve_error", "", "durad.sock server error", err.Error(), nil)
 		}
 	}()
+
+	if d.memoryServer != nil {
+		// Launch the dedicated memory HTTP server on memory.sock.
+		d.wg.Add(1)
+		go func() {
+			defer d.wg.Done()
+			if err := d.memoryServer.Serve(memLis); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+				d.store.RecordEvent(context.WithoutCancel(loopCtx), "http", "serve_error", "", "memory.sock server error", err.Error(), nil)
+			}
+		}()
+	}
 
 	// Launch multiplexed ACP v1 server on acp.sock.
 	d.wg.Add(1)
@@ -407,6 +450,15 @@ func (d *Daemon) DaemonSocketPath() string { return DefaultDaemonSocketPath(d.cf
 // ACPSocketPath returns <dataDir>/acp.sock.
 func (d *Daemon) ACPSocketPath() string { return DefaultACPSocketPath(d.cfg.DataDir) }
 
+// MemorySocketPath returns <dataDir>/memory.sock when a memory host is
+// mounted, or "" when the daemon runs with memory disabled.
+func (d *Daemon) MemorySocketPath() string {
+	if d.memoryHost == nil {
+		return ""
+	}
+	return DefaultMemorySocketPath(d.cfg.DataDir)
+}
+
 // Status builds a point-in-time operational snapshot of the daemon.
 func (d *Daemon) Status(ctx context.Context) (StatusResponse, error) {
 	runs, err := d.store.ListSupervisedRuns(ctx)
@@ -461,6 +513,7 @@ func (d *Daemon) Status(ctx context.Context) (StatusResponse, error) {
 		DataDir:             d.cfg.DataDir,
 		DaemonSocket:        d.DaemonSocketPath(),
 		ACPSocket:           d.ACPSocketPath(),
+		MemorySocket:        d.MemorySocketPath(),
 		DaemonDB:            d.store.Path(),
 		WriterLockHeld:      writerLockHeld,
 		OpenACPSessions:     openSess,
@@ -483,6 +536,7 @@ func (d *Daemon) Close() error {
 		d.store.RecordEvent(cleanupCtx, "daemon", "stopping", "", "durad shutting down", "", nil)
 
 		d.httpGate.closeGate()
+		d.memoryGate.closeGate()
 		d.loopCancel()
 		acpCloseErr := d.acpListener.Close()
 		connCloseErr := d.closeActiveACPConns()
@@ -490,18 +544,30 @@ func (d *Daemon) Close() error {
 		if shutTimeout <= 0 {
 			shutTimeout = 5 * time.Second
 		}
-		shutCtx, cancel := context.WithTimeout(cleanupCtx, shutTimeout)
-		httpCloseErr := d.httpServer.Shutdown(shutCtx)
-		cancel()
-		if httpCloseErr != nil {
-			httpCloseErr = errors.Join(httpCloseErr, d.httpServer.Close())
+		shutdownHTTP := func(server *http.Server) error {
+			if server == nil {
+				return nil
+			}
+			shutCtx, cancel := context.WithTimeout(cleanupCtx, shutTimeout)
+			err := server.Shutdown(shutCtx)
+			cancel()
+			if err != nil {
+				err = errors.Join(err, server.Close())
+			}
+			return err
 		}
+		httpCloseErr := shutdownHTTP(d.httpServer)
+		memoryCloseErr := shutdownHTTP(d.memoryServer)
 		d.httpGate.wait()
+		d.memoryGate.wait()
 		d.wg.Wait()
 		registryCloseErr := d.registry.CloseAll()
 
-		errs := []error{acpCloseErr, connCloseErr, httpCloseErr, registryCloseErr, d.processes.Stop(cleanupCtx, "", nil),
+		errs := []error{acpCloseErr, connCloseErr, httpCloseErr, memoryCloseErr, registryCloseErr, d.processes.Stop(cleanupCtx, "", nil),
 			removeSocket(d.DaemonSocketPath()), removeSocket(d.ACPSocketPath())}
+		if memSock := d.MemorySocketPath(); memSock != "" {
+			errs = append(errs, removeSocket(memSock))
+		}
 		if d.memoryHost != nil {
 			errs = append(errs, d.memoryHost.Close())
 		}

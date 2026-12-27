@@ -525,7 +525,7 @@ func TestMemoryAccessUsesTheRunningSocket(t *testing.T) {
 	if err := os.MkdirAll(root, 0700); err != nil {
 		t.Fatal(err)
 	}
-	socket := DefaultSocketPath(root)
+	socket := DefaultMemorySocketPath(root)
 	listener, err := net.Listen("unix", socket)
 	if err != nil {
 		t.Fatal(err)

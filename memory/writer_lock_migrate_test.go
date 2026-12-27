@@ -25,7 +25,7 @@ func TestWriterLockContentionPreventsOfflineSplitBrain(t *testing.T) {
 	t.Setenv(dataDirEnv, shortRoot)
 	t.Setenv(duraMemoryEnv, memRoot)
 
-	// 1. Live daemon acquires memory-writer.lock BEFORE opening engine (durad.sock not bound yet).
+	// 1. Live daemon acquires memory-writer.lock BEFORE opening engine (memory.sock not bound yet).
 	daemonLock, err := AcquireWriterLock(shortRoot)
 	if err != nil {
 		t.Fatalf("AcquireWriterLock: %v", err)
@@ -35,21 +35,21 @@ func TestWriterLockContentionPreventsOfflineSplitBrain(t *testing.T) {
 		t.Fatalf("expected ErrWriterLocked on concurrent lock attempt, got %v", err)
 	}
 
-	// 2. While daemonLock is held and durad.sock is unreachable, openMemoryAccess MUST NOT
+	// 2. While daemonLock is held and memory.sock is unreachable, openMemoryAccess MUST NOT
 	// concurrently direct-open memory.db — it must fail cleanly with ErrWriterLocked.
 	if _, err := openMemoryAccess(); !errors.Is(err, ErrWriterLocked) {
 		t.Fatalf("expected openMemoryAccess to refuse offline open while writer lock held, got %v", err)
 	}
 
-	// 3. When durad binds durad.sock while STILL holding memory-writer.lock,
-	// openMemoryAccess forwards over durad.sock cleanly!
+	// 3. When durad binds memory.sock while STILL holding memory-writer.lock,
+	// openMemoryAccess forwards over memory.sock cleanly!
 	eng, err := Open(Config{DataDir: shortRoot, MemoryDir: memRoot})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
 	t.Cleanup(func() { _ = eng.Close() })
 
-	sockPath := DefaultSocketPath(shortRoot)
+	sockPath := DefaultMemorySocketPath(shortRoot)
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
 		t.Fatalf("listen %s: %v", sockPath, err)
@@ -62,7 +62,7 @@ func TestWriterLockContentionPreventsOfflineSplitBrain(t *testing.T) {
 
 	access, err := openMemoryAccess()
 	if err != nil {
-		t.Fatalf("openMemoryAccess with live durad.sock: %v", err)
+		t.Fatalf("openMemoryAccess with live memory.sock: %v", err)
 	}
 	if access.socket != sockPath || access.engine != nil {
 		access.close()
