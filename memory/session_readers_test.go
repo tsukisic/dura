@@ -89,6 +89,7 @@ func fixtureRoots(root string) *SessionSourceRoots {
 }
 
 func TestSessionReadersParseJSONLClients(t *testing.T) {
+	t.Parallel()
 	engine, _, memRoot := sessionEngine(t)
 	root := t.TempDir()
 	codex := codexFixture(t, root)
@@ -233,6 +234,7 @@ func fileSizeOf(t *testing.T, path string) int64 {
 // TestSessionScanDoubleKeyWatermark covers the four decisions the watermark
 // makes: quiet skip, unchanged skip, rewrite re-read and failure retry.
 func TestSessionScanDoubleKeyWatermark(t *testing.T) {
+	t.Parallel()
 	engine, store, _ := sessionEngine(t)
 	root := t.TempDir()
 	path := codexFixture(t, root)
@@ -358,6 +360,7 @@ func TestSessionScanDoubleKeyWatermark(t *testing.T) {
 // a broken line is stored as retryable_error with an incremented counter, never
 // as ok, and the file is read again once it is whole.
 func TestSessionScanFailureIsRetryable(t *testing.T) {
+	t.Parallel()
 	engine, store, _ := sessionEngine(t)
 	root := t.TempDir()
 	path := filepath.Join(root, "pi", "broken.jsonl")
@@ -461,7 +464,7 @@ func TestSessionScanFailureIsRetryable(t *testing.T) {
 // TestSessionScanTornTailWaits keeps a half-written last line for the next
 // scan: reading it as corruption would make every live session a failure.
 func TestSessionScanReportsWatermarkFailuresWithoutReplacingCursor(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	engine, store, _ := sessionEngine(t)
 	ctx := t.Context()
 	root := t.TempDir()
@@ -515,6 +518,7 @@ func TestSessionScanReportsWatermarkFailuresWithoutReplacingCursor(t *testing.T)
 }
 
 func TestSessionScanTornTailWaits(t *testing.T) {
+	t.Parallel()
 	engine, store, _ := sessionEngine(t)
 	root := t.TempDir()
 	path := filepath.Join(root, "pi", "torn.jsonl")
@@ -584,6 +588,7 @@ func readFileString(t *testing.T, path string) string {
 // entry from one checkout share a scope: the补漏 only helps if it lands beside
 // what the harness wrote by hand.
 func TestSessionScopeMatchesExplicitMemory(t *testing.T) {
+	t.Parallel()
 	engine, _, _ := sessionEngine(t)
 	root := t.TempDir()
 	repo := filepath.Join(root, "repo")
@@ -607,6 +612,7 @@ func TestSessionScopeMatchesExplicitMemory(t *testing.T) {
 // TestConsolidateClientUsesPreferences keeps the consolidator on the same
 // endpoint the rest of the app uses, with the documented default model.
 func TestConsolidateClientUsesPreferences(t *testing.T) {
+	t.Parallel()
 	engine, _, _ := sessionEngine(t)
 	if client := engine.consolidateClient(); client.Model != defaultAgentModel ||
 		client.BaseURL != strings.TrimRight(defaultAPIBaseURL, "/") {
@@ -624,6 +630,7 @@ func TestConsolidateClientUsesPreferences(t *testing.T) {
 // TestSessionSourceRootsDefaults keeps the default layout pointed at the four
 // harnesses, derived from the home directory rather than hard-coded.
 func TestSessionSourceRootsDefaults(t *testing.T) {
+	t.Parallel()
 	home, err := os.UserHomeDir()
 	if err != nil {
 		t.Fatal(err)
@@ -651,6 +658,7 @@ func TestSessionSourceRootsDefaults(t *testing.T) {
 }
 
 func TestDuraSQLiteWalkerSkipsStemSubagentsDirectories(t *testing.T) {
+	t.Parallel()
 	root := t.TempDir()
 	mainSession := writeSessionFile(t, root, "proj-1234567890/main.sqlite", "")
 	writeSessionFile(t, root, "proj-1234567890/main.subagents/child-1.sqlite", "")
@@ -680,6 +688,7 @@ func containsPath(paths []string, want string) bool {
 // never repeats the working directory: the metadata cache beside the brain
 // directory is the only place their scope can come from.
 func TestAntigravityMetadataSuppliesScope(t *testing.T) {
+	t.Parallel()
 	engine, store, _ := sessionEngine(t)
 	root := t.TempDir()
 	repo := writeGitRepo(t, filepath.Join(t.TempDir(), "repo"), "git@github.com:owner/meta.git")

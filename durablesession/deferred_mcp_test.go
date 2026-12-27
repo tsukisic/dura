@@ -78,7 +78,7 @@ func startLargeDeferredMockMCPServer(t *testing.T, toolCount int, changeSchema *
 }
 
 func TestDeferredMCPProxyHookBoundaryAndFingerprints(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := t.Context()
 	var changeSchema atomic.Bool
 	srv := startLargeDeferredMockMCPServer(t, 10, &changeSchema)

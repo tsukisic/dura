@@ -12,7 +12,7 @@ import (
 )
 
 func TestNarrowChildPolicy(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	for _, tc := range []struct {
 		name                  string
 		parent, request, want subagentPolicy
@@ -78,7 +78,7 @@ func TestNarrowChildPolicy(t *testing.T) {
 }
 
 func TestChildToolCatalogRespectsParentCeiling(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	root := t.TempDir()
 	rec := SubagentRecord{ID: "child", Depth: 1, WorkDir: root, Sandbox: workspaceWrite}
 	mgr := NewTreeManager(TreeConfig{

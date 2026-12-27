@@ -17,6 +17,7 @@ import (
 )
 
 func TestRecoveryChildPolicyParity(t *testing.T) {
+	t.Parallel()
 	for _, journal := range []string{"configured", "default"} {
 		t.Run(journal, func(t *testing.T) { testRecoveryChildPolicyParity(t, journal == "configured") })
 	}
@@ -24,7 +25,6 @@ func TestRecoveryChildPolicyParity(t *testing.T) {
 
 func testRecoveryChildPolicyParity(t *testing.T, configuredJournal bool) {
 	t.Helper()
-	t.Setenv("HOME", t.TempDir())
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	dir, work := t.TempDir(), t.TempDir()

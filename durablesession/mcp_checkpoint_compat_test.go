@@ -43,7 +43,7 @@ func mockCompatMCPServer(t *testing.T, replyText string) *httptest.Server {
 }
 
 func TestMCPCheckpointRecoveryAndPreIntentRebind(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := context.Background()
 	srvOld := mockCompatMCPServer(t, "legacy-ok")
 	defer srvOld.Close()

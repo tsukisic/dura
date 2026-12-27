@@ -19,6 +19,7 @@ import (
 )
 
 func TestHTTPCustomHeadersRedactionAndCloseDelete(t *testing.T) {
+	t.Parallel()
 	var (
 		mu              sync.Mutex
 		seenCustomHdr   string
@@ -141,6 +142,7 @@ func TestHTTPCustomHeadersRedactionAndCloseDelete(t *testing.T) {
 }
 
 func TestHTTPProtocolVersionAllowlist(t *testing.T) {
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			ID     *int64 `json:"id"`
@@ -169,6 +171,7 @@ func TestHTTPProtocolVersionAllowlist(t *testing.T) {
 }
 
 func TestHTTPConcurrent404ReconnectCoalescingAndLate404(t *testing.T) {
+	t.Parallel()
 	var (
 		initCount   atomic.Int64
 		listCount   atomic.Int64
@@ -353,6 +356,7 @@ func TestHTTPConcurrent404ReconnectCoalescingAndLate404(t *testing.T) {
 }
 
 func TestHTTP404RetryBoundariesWriteUntrustedAndContractChange(t *testing.T) {
+	t.Parallel()
 	t.Run("non-idempotent write tool is never retried on 404", func(t *testing.T) {
 		var initCount, writeCalls atomic.Int64
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -502,7 +506,7 @@ func TestHTTP404RetryBoundariesWriteUntrustedAndContractChange(t *testing.T) {
 }
 
 func TestHTTPGatewayResponseRecordsRejectedToolRequest(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-Trace-Id") != "trace-1" || r.Header.Get("X-Tool-Call-Id") != "call-1" {
 			t.Error("missing outbound tool correlation")

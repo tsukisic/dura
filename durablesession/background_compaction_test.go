@@ -39,6 +39,7 @@ func receiveCompaction[T any](t *testing.T, ctx context.Context, ch <-chan T) T 
 }
 
 func TestBackgroundCompactionDoesNotBlockAndReopens(t *testing.T) {
+	t.Parallel()
 	for _, branch := range []string{"advance", "fork"} {
 		t.Run(branch, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -141,6 +142,7 @@ func TestBackgroundCompactionDoesNotBlockAndReopens(t *testing.T) {
 }
 
 func TestCompactionRetryDeadlineAndUsageSurviveReopen(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	path := filepath.Join(t.TempDir(), "session.sqlite")
@@ -221,6 +223,7 @@ func TestCompactionRetryDeadlineAndUsageSurviveReopen(t *testing.T) {
 }
 
 func TestQueuedBackgroundCompactionPlacesAtRecoveredBoundary(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	generationStarted := make(chan struct{}, 2)
@@ -322,6 +325,7 @@ func TestQueuedBackgroundCompactionPlacesAtRecoveredBoundary(t *testing.T) {
 }
 
 func TestCompactionRetryCanBeAbortedThroughControls(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
 	attempts := 0
@@ -356,7 +360,7 @@ func TestCompactionRetryCanBeAbortedThroughControls(t *testing.T) {
 }
 
 func TestBackgroundCompactionResultRecordsSubmissionID(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	completions := make(chan agent.Event, 4)

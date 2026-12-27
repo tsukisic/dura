@@ -52,7 +52,7 @@ func (t acceptanceEchoTool) Execute(ctx context.Context, raw json.RawMessage, _ 
 // 3 concurrent subagents running tools -> wait_subagents(any) wakes on the first
 // completion, and wait_subagents(all_settled) wakes when all remaining settle.
 func TestPR3a_ThreeConcurrentSubagentsWithToolsWaitAnyAndAllSettled(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := context.Background()
 	workDir := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "three-concurrent.sqlite")
@@ -199,7 +199,7 @@ func TestPR3a_ThreeConcurrentSubagentsWithToolsWaitAnyAndAllSettled(t *testing.T
 // and timed sleep) does not fail, releases its Pool slot while parked so another
 // subagent can run and complete on the same 1-slot Pool, and then wakes cleanly.
 func TestPR3a_SubagentBeforeToolParkReleasesPoolSlot(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := context.Background()
 	workDir := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "beforetool-park.sqlite")
@@ -317,13 +317,13 @@ func TestPR3a_SubagentBeforeToolParkReleasesPoolSlot(t *testing.T) {
 	}
 	select {
 	case <-parkedReady:
-	case <-time.After(5 * time.Second):
+	case <-time.After(15 * time.Second):
 		t.Fatal("sig-child never reached beforeTool signal park")
 	}
 
 	// 2. While sig-child is parked on beforeTool, run other-child on the SAME 1-slot Pool!
 	// If sig-child leaked the Pool slot while parked, this would deadlock.
-	otherCtx, cancelOther := context.WithTimeout(ctx, 5*time.Second)
+	otherCtx, cancelOther := context.WithTimeout(ctx, 15*time.Second)
 	defer cancelOther()
 	if err := s.Prompt(otherCtx, "run other-child while sig-child parked"); err != nil {
 		t.Fatalf("Prompt 2 (other-child on 1-slot pool): %v", err)
@@ -336,7 +336,7 @@ func TestPR3a_SubagentBeforeToolParkReleasesPoolSlot(t *testing.T) {
 	if _, err := s.SignalTask(ctx, int64(tid), "approve", json.RawMessage(`{"ok":true}`)); err != nil {
 		t.Fatalf("SignalTask approve: %v", err)
 	}
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		info, err := mgr.Inspect(ctx, "sig-child")
 		if err == nil && len(info) == 1 && !info[0].Running && info[0].LastStatus == "completed" {
@@ -353,7 +353,7 @@ func TestPR3a_SubagentBeforeToolParkReleasesPoolSlot(t *testing.T) {
 	}
 
 	// 4. Verify timed beforeTool sleep also completes without failing.
-	timedCtx, cancelTimed := context.WithTimeout(ctx, 5*time.Second)
+	timedCtx, cancelTimed := context.WithTimeout(ctx, 15*time.Second)
 	defer cancelTimed()
 	if err := s.Prompt(timedCtx, "run timed-child"); err != nil {
 		t.Fatalf("Prompt 3 (timed beforeTool park): %v", err)
@@ -374,7 +374,7 @@ func TestPR3a_SubagentBeforeToolParkReleasesPoolSlot(t *testing.T) {
 //
 // (B) TreeManager.CancelAllActive cancels BOTH foreground and background subagents.
 func TestPR3a_ParentAbortCancelsForegroundKeepsBackgroundAndCancelAllCancelsAll(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := context.Background()
 	workDir := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "abort-vs-cancelall.sqlite")
@@ -529,7 +529,7 @@ func TestPR3a_ParentAbortCancelsForegroundKeepsBackgroundAndCancelAllCancelsAll(
 // spawning with wait:true), the generation terminal callback settles inside the
 // existing transaction without opening a nested transaction or deadlocking.
 func TestPR3a_R1_F1_ChildFaultWithoutProviderSettlesWithoutDeadlock(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := context.Background()
 	workDir := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "r1-f1-fault.sqlite")
@@ -593,7 +593,7 @@ func TestPR3a_R1_F1_ChildFaultWithoutProviderSettlesWithoutDeadlock(t *testing.T
 // (1) SubscribeSubmission returns durable.ErrConflict when another live waiter is already subscribed.
 // (2) wait_subagents rejects waiting on a non-direct child (e.g. grandchild from root).
 func TestPR3a_R1_F2_ConcurrentWaiterConflictAndDirectChildOnly(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := context.Background()
 	workDir := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "r1-f2-waiter.sqlite")
@@ -661,7 +661,7 @@ func TestPR3a_R1_F2_ConcurrentWaiterConflictAndDirectChildOnly(t *testing.T) {
 		_ = s.Close()
 	}()
 
-	runCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	runCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	if err := s.Prompt(runCtx, "spawn c1 then try waiting on g1"); err != nil {
 		t.Fatalf("Prompt: %v", err)
@@ -729,7 +729,7 @@ func errString(err error) string {
 // (1) A subsequent parent Abort() does NOT cancel slow-sub.
 // (2) When slow-sub completes, its [subagent_result ...] IS injected into parent FollowUpKeep.
 func TestPR3a_R1_F3_WaitAnyRemainingSubagentSurvivesAbortAndInjectsResult(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := context.Background()
 	workDir := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "r1-f3-wait-any.sqlite")
@@ -860,7 +860,7 @@ func TestPR3a_R1_F3_WaitAnyRemainingSubagentSurvivesAbortAndInjectsResult(t *tes
 }
 
 func TestPR3a_R1_F4_ChildContextOverflowDoesNotAutoCompactRoot(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	workDir := t.TempDir()

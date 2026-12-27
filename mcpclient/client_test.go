@@ -14,6 +14,7 @@ import (
 )
 
 func TestClientHandshakePaginationCallsAndSafety(t *testing.T) {
+	t.Parallel()
 	var seenSession string
 	var seenClientName string
 	seenHeaders := make(map[string]http.Header)
@@ -156,6 +157,7 @@ func TestClientHandshakePaginationCallsAndSafety(t *testing.T) {
 }
 
 func TestClientSecurityFailClosedRedirectsRedactionAndUntrusted(t *testing.T) {
+	t.Parallel()
 	// Untrusted endpoint never allows ReplaySafe even if listed.
 	untrusted, err := New(Config{
 		Endpoint:          "http://127.0.0.1:1/mcp",
@@ -205,6 +207,7 @@ func TestClientSecurityFailClosedRedirectsRedactionAndUntrusted(t *testing.T) {
 }
 
 func TestReadOnlyAnnotationAndSameOriginProbe(t *testing.T) {
+	t.Parallel()
 	// Mock gateway-style server exposing /mcp with standard MCP annotations.readOnlyHint.
 	mcpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/mcp" {
@@ -276,6 +279,7 @@ func TestReadOnlyAnnotationAndSameOriginProbe(t *testing.T) {
 }
 
 func TestIsLoopbackEndpointAndClientTrusted(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		rawURL string
 		want   bool

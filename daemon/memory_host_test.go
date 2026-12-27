@@ -19,6 +19,7 @@ import (
 )
 
 func TestDaemonWithoutMemoryHost(t *testing.T) {
+	t.Parallel()
 	prov := &cwScriptedProvider{}
 	d, cwd := startSlashTestDaemon(t, prov, "read-only", false)
 	status, err := daemon.FetchStatus(t.Context(), d.DataDir())
@@ -86,7 +87,7 @@ func (h *stubMemoryHost) Close() error {
 }
 
 func TestDaemonMemoryHostLifecycle(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	dir := shortTempDir(t)
@@ -179,7 +180,7 @@ func TestDaemonMemoryHostLifecycle(t *testing.T) {
 }
 
 func TestDaemonMemoryHostStartupRollback(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	dir := shortTempDir(t)
 	acpPath := daemon.DefaultACPSocketPath(dir)
 	if err := os.Mkdir(acpPath, 0o700); err != nil {
@@ -219,7 +220,7 @@ func TestDaemonMemoryHostStartupRollback(t *testing.T) {
 // daemon does not unlink durad.lock: a waiter that opened the lock file before
 // shutdown cannot flock the old inode concurrently with a newly started daemon.
 func TestDaemonLockStableInodePreventsConcurrentHolders(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := t.Context()
 	dir := shortTempDir(t)
 
@@ -273,7 +274,7 @@ func TestDaemonLockStableInodePreventsConcurrentHolders(t *testing.T) {
 // daemon.Close waits for already-admitted HTTP handlers to exit before closing
 // MemoryHost and daemon.db.
 func TestDaemonCloseDrainsInFlightHTTPHandlerBeforeMemoryHostClose(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	dir := shortTempDir(t)

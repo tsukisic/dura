@@ -21,6 +21,7 @@ import (
 // enforcement, session/close peer preservation, A EOF -> B drives, and
 // incompatible host MCP attach rejection.
 func TestE2E5_DualClientPreMutationSingleDriverAndEOF(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	root := shortTempDir(t)
 	dataDir := filepath.Join(root, "data")
@@ -226,6 +227,7 @@ func TestE2E5_DualClientPreMutationSingleDriverAndEOF(t *testing.T) {
 // E2E-5B: Sole-connection active session/delete succeeds via CloseRetainingOwnership()
 // (never self-deadlocking with ErrOwnerLocked) and cleans all files from disk!
 func TestE2E5_SoleConnectionActiveSessionDeleteViaCloseRetainingOwnership(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	root := shortTempDir(t)
 	dataDir := filepath.Join(root, "data")
@@ -290,6 +292,7 @@ func TestE2E5_SoleConnectionActiveSessionDeleteViaCloseRetainingOwnership(t *tes
 // E2E-5C: --standalone locked session delete refused (ErrOwnerLocked) AND
 // concurrent delete + load never recreates an empty DB!
 func TestE2E5_StandaloneLockedDeleteRefusedAndConcurrentDeleteLoadNoEmptyDB(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	root := shortTempDir(t)
 	dataDir := filepath.Join(root, "data")
@@ -368,7 +371,7 @@ func TestE2E5_StandaloneLockedDeleteRefusedAndConcurrentDeleteLoadNoEmptyDB(t *t
 
 // E2E-5D: Verify memory-writer.lock full lifetime, 0600 sockets, and status/logs HTTP APIs.
 func TestE2E5_WriterLockLifetimeSockets0600AndStatusLogs(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := t.Context()
 	root := shortTempDir(t)
 	dataDir := filepath.Join(root, "data")

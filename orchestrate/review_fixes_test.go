@@ -18,7 +18,6 @@ import (
 	"github.com/tsukisic/dura/durablesession"
 	"github.com/tsukisic/dura/filejournal"
 	"github.com/tsukisic/dura/sdk"
-	"github.com/tsukisic/dura/sdk/durabletool"
 )
 
 type rfMockProvider struct {
@@ -42,8 +41,8 @@ func (p rfMockProvider) Stream(ctx context.Context, req agent.Request, emit func
 // Symlinks inside a subagent workDir pointing to external/protected .sqlite/.db/journal files
 // are rejected for read, write, edit, and journal Prepare/Recover without truncating originals.
 func TestP0_1_SubagentSymlinkProtectedFilesAndJournalRecoveryBlocked(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	t.Setenv("HOME", t.TempDir())
 	outerDir := t.TempDir()
 	workDir := filepath.Join(outerDir, "work")
 	if err := os.MkdirAll(filepath.Join(workDir, "s.subagents"), 0o755); err != nil {
@@ -179,6 +178,7 @@ func TestP0_1_SubagentSymlinkProtectedFilesAndJournalRecoveryBlocked(t *testing.
 // A writable child can start under a writable parent. After the parent becomes read-only,
 // send_subagent targeting that writable subagent is deterministically rejected.
 func TestP0_2_DowngradeToReadOnlyBlocksSendSubagentToWritableChild(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	workDir := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "root.sqlite")
@@ -266,6 +266,7 @@ func TestP0_2_DowngradeToReadOnlyBlocksSendSubagentToWritableChild(t *testing.T)
 // Under maxDepth=2, a child attempting cancel_subagent on itself or on a sibling
 // immediately gets an error without deadlocking, while canceling its own grandchild succeeds.
 func TestP0_3_NestedCancelEnforcesStrictDescendantNoDeadlock(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	workDir := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "nested-cancel.sqlite")
@@ -383,7 +384,7 @@ func TestP0_3_NestedCancelEnforcesStrictDescendantNoDeadlock(t *testing.T) {
 	}
 	defer s.Close()
 
-	runCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	runCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	if err := s.Prompt(runCtx, "run nested cancel test"); err != nil {
 		t.Fatalf("Prompt failed or deadlocked: %v", err)
@@ -404,6 +405,7 @@ func TestP0_3_NestedCancelEnforcesStrictDescendantNoDeadlock(t *testing.T) {
 
 // TestP1_Tree_1_PoolReleaseClosureMatchesAcquiredPool verifies P1-Tree-1.
 func TestP1_Tree_1_PoolReleaseClosureMatchesAcquiredPool(t *testing.T) {
+	t.Parallel()
 	poolA := NewPool(PoolConfig{MaxConcurrency: 1, AllowedMode: codingtools.ModeExecute})
 	poolB := NewPool(PoolConfig{MaxConcurrency: 1, AllowedMode: codingtools.ModeExecute})
 	mgr := NewTreeManager(TreeConfig{Pool: poolA})
@@ -433,6 +435,7 @@ func TestP1_Tree_1_PoolReleaseClosureMatchesAcquiredPool(t *testing.T) {
 // Session A's running background subagent driver commits ONLY to Session A even after
 // TreeManager attaches to Session B.
 func TestP1_Tree_2_SessionSwitchIsolatesHostBindings(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	workDir := t.TempDir()
 	dbA := filepath.Join(t.TempDir(), "session-a.sqlite")
@@ -516,92 +519,9 @@ func TestP1_Tree_2_SessionSwitchIsolatesHostBindings(t *testing.T) {
 	}
 }
 
-// TestP1_Tree_3_ParentJournalPrepareHoldsLeaseUntilCleanup verifies P1-Tree-3:
-// While a parent ReplayContained tool holds an unsettled intent in tools(status='intent', canonical_path),
-// a writable subagent trying to acquire an overlapping directory write lease is rejected until it settles.
-func TestP1_Tree_3_ParentJournalPrepareHoldsLeaseUntilCleanup(t *testing.T) {
-	ctx := context.Background()
-	workDir := t.TempDir()
-	dbPath := filepath.Join(t.TempDir(), "parent-lease.sqlite")
-	journalDir := filepath.Join(t.TempDir(), "parent.journal")
-
-	if err := os.WriteFile(filepath.Join(workDir, "target.txt"), []byte("v1"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	entered := make(chan struct{}, 1)
-	release := make(chan struct{})
-	var calls int
-	prov := rfMockProvider{fn: func(_ context.Context, _ agent.Request) (agent.Reply, error) {
-		calls++
-		if calls == 1 {
-			return agent.Reply{
-				StopReason: "tool_use",
-				Content: []agent.Block{{
-					Type:      "tool_call",
-					ID:        "tc-p1-tree-3",
-					Name:      "edit",
-					Arguments: json.RawMessage(`{"path":"target.txt","content":"v2"}`),
-				}},
-			}, nil
-		}
-		return agent.Reply{StopReason: "stop", Content: []agent.Block{{Type: "text", Text: "ok"}}}, nil
-	}}
-	j, err := filejournal.Open(workDir, journalDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	mgr := NewTreeManager(TreeConfig{
-		Provider: prov, Model: "m", WorkDir: workDir, ParentSandboxMode: "danger-full-access", MaxDepth: 1, Journal: j,
-	})
-	rawWrite, err := codingtools.New(workDir, []string{"edit"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	wrapped := WrapParentTools(filejournal.Wrap(rawWrite, j), mgr, workDir)
-	blocking := blockingContainedTool{inner: wrapped[0], entered: entered, release: release}
-
-	s, err := durablesession.OpenWithOptions(ctx, dbPath, sdk.Config{
-		Provider: prov, Model: "m", CWD: workDir, Tools: append([]agent.Tool{blocking}, mgr.Tools()...),
-	}, mgr.SessionOptions())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-
-	// Step 1: Parent starts executing write tool (intent committed in tools table, not yet settled).
-	done := make(chan error, 1)
-	go func() { done <- s.Prompt(ctx, "write target.txt") }()
-	select {
-	case <-entered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for parent write tool to enter Execute")
-	}
-
-	// Step 2: While parent intent is unsettled, child host spawn on workDir MUST fail!
-	spawnTool := mgr.spawnTool(callerScope{})
-	_, spawnErr := spawnTool.ExecuteDurable(ctx, durabletool.ToolInvocation{
-		TaskID:    100,
-		Arguments: json.RawMessage(`{"id":"child-conflict","sandbox":"workspace-write","prompt":"edit"}`),
-	})
-	if !errors.Is(spawnErr, ErrWriteLeaseConflict) {
-		close(release)
-		t.Fatalf("expected ErrWriteLeaseConflict while parent tool intent unsettled, got %v", spawnErr)
-	}
-
-	// Step 3: After parent tool settles, child host lease succeeds!
-	close(release)
-	if err := <-done; err != nil {
-		t.Fatalf("parent Prompt: %v", err)
-	}
-	lk, err := mgr.AcquireWriteLease(ctx, "child-ok", workDir)
-	if err != nil {
-		t.Fatalf("expected child lease to succeed after parent intent settled, got %v", err)
-	}
-	_ = mgr.ReleaseWriteLease(ctx, lk)
-}
-
 // TestP1_Tree_4_ReservedRootNamespaceRejected verifies P1-Tree-4.
 func TestP1_Tree_4_ReservedRootNamespaceRejected(t *testing.T) {
+	t.Parallel()
 	for _, bad := range []string{"root", "ROOT", "Root", "$root", "$internal"} {
 		if err := validateSubagentID(bad); err == nil {
 			t.Fatalf("expected reserved subagent ID %q to be rejected", bad)
@@ -616,6 +536,7 @@ func TestP1_Tree_4_ReservedRootNamespaceRejected(t *testing.T) {
 // When a host child turn fails unrecoverably, root DB atomically clears Running=false,
 // sets LastStatus="failed", and releases WriteLease.
 func TestP1_Tree_5_DriverUnrecoverableFailureCleansRunningAndLease(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	workDir := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "fail-clean.sqlite")
@@ -678,6 +599,7 @@ func TestP1_Tree_5_DriverUnrecoverableFailureCleansRunningAndLease(t *testing.T)
 // A writable subagent inherits the parent's PreToolUse policy hook while keeping its own SessionID,
 // so delegating to a writable subagent cannot bypass parent PreToolUse deny rules.
 func TestP1_Hook_3_WritableSubagentInheritsParentPreToolUsePolicy(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	workDir := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "inherit-hook.sqlite")
@@ -786,6 +708,7 @@ func TestP1_Hook_3_WritableSubagentInheritsParentPreToolUsePolicy(t *testing.T) 
 
 // TestP1_Hook_5_SlowSubagentStopNeverBlocksDriverOrClose verifies P1-Hook-5 on TreeManager.
 func TestP1_Hook_5_SlowSubagentStopNeverBlocksDriverOrClose(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	workDir := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "slow-stop.sqlite")

@@ -158,6 +158,7 @@ func runSIGKILLCrashAndRecover(t *testing.T, scenario string) (dbPath, logPath s
 }
 
 func TestSubagentSIGKILLWindow1RootAdmittedBeforeChildTurnKey(t *testing.T) {
+	t.Parallel()
 	dbPath, logPath := runSIGKILLCrashAndRecover(t, "window1")
 
 	subDB := filepath.Join(filepath.Dir(dbPath), "root.subagents", "w1.sqlite")
@@ -177,6 +178,7 @@ func TestSubagentSIGKILLWindow1RootAdmittedBeforeChildTurnKey(t *testing.T) {
 }
 
 func TestSubagentSIGKILLWindow2ChildADoneChildBInFlight(t *testing.T) {
+	t.Parallel()
 	dbPath, logPath := runSIGKILLCrashAndRecover(t, "window2")
 
 	if got := countCallLog(t, logPath, "child:a"); got != 1 {
@@ -202,6 +204,7 @@ func TestSubagentSIGKILLWindow2ChildADoneChildBInFlight(t *testing.T) {
 }
 
 func TestSubagentSIGKILLWindow3ChildDoneBeforeRootBackfill(t *testing.T) {
+	t.Parallel()
 	dbPath, logPath := runSIGKILLCrashAndRecover(t, "window3")
 
 	if got := countCallLog(t, logPath, "child:w3"); got != 1 {
@@ -218,6 +221,7 @@ func TestSubagentSIGKILLWindow3ChildDoneBeforeRootBackfill(t *testing.T) {
 
 // TestSubagentSIGKILLHelper is executed only inside spawned child test processes.
 func TestSubagentSIGKILLHelper(t *testing.T) {
+	t.Parallel()
 	if os.Getenv("DURA_SIGKILL_HELPER") != "1" {
 		t.Skip("helper subprocess only")
 	}
@@ -444,7 +448,7 @@ func TestSubagentSIGKILLHelper(t *testing.T) {
 // When a process is SIGKILL'd while a writable subagent holds a write_leases row,
 // restarting recovers the subagent to completion and releases the write lease with zero residue.
 func TestW3B3b_SIGKILLDuringWriteLeaseReleasesOnRecovery(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	dbPath, logPath := runSIGKILLCrashAndRecover(t, "lease_held")
 	if got := countCallLog(t, logPath, "lease_held_before_kill"); got != 1 {
 		t.Fatalf("expected lw1 to hold write lease before SIGKILL, got %d", got)

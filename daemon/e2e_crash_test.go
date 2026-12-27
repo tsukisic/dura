@@ -271,7 +271,7 @@ func TestE2E1SubprocessHelper(t *testing.T) {
 
 // E2E-1A: Real subprocess SIGKILL during ReplayContained tool -> single-lock takeover & auto-resume success.
 func TestE2E1_SIGKILLReplayContainedAutoResume(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := context.Background()
 	root := shortTempDir(t)
 	dataDir := filepath.Join(root, "data")

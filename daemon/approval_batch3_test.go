@@ -18,7 +18,7 @@ import (
 )
 
 func TestStoreUpsertSupervisedRunApprovalMode(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := t.Context()
 	dbPath := filepath.Join(t.TempDir(), "daemon.db")
 
@@ -99,7 +99,7 @@ func TestStoreUpsertSupervisedRunApprovalMode(t *testing.T) {
 }
 
 func TestStoreLegacyDaemonDBMigrationRebuildsApprovalCheck(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := t.Context()
 	dbPath := filepath.Join(t.TempDir(), "legacy-daemon.db")
 
@@ -255,6 +255,7 @@ func TestStoreLegacyDaemonDBMigrationRebuildsApprovalCheck(t *testing.T) {
 }
 
 func TestACPForkSessionInheritsApprovalMode(t *testing.T) {
+	t.Parallel()
 	d, workDir := startSlashTestDaemon(t, echoProvider(), "workspace-write", false)
 	c := dialSlashACPClient(t, d.ACPSocketPath())
 	defer c.close()
@@ -301,6 +302,7 @@ func TestACPForkSessionInheritsApprovalMode(t *testing.T) {
 }
 
 func TestACPExternalModeTightensOnDangerFullAccessAndBashHasTwoButtons(t *testing.T) {
+	t.Parallel()
 	var seq atomic.Int64
 	prov := &cwScriptedProvider{
 		cw: 128000,

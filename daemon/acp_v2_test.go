@@ -66,6 +66,7 @@ func lastUserText(req agent.Request) string {
 }
 
 func TestACPDaemonV2SessionNegotiationPromptAndResume(t *testing.T) {
+	t.Parallel()
 	d, workDir := startSlashTestDaemon(t, echoProvider(), "workspace-write", false)
 	c := dialSlashACPClient(t, d.ACPSocketPath())
 	defer c.close()
@@ -221,6 +222,7 @@ func TestACPDaemonV2SessionNegotiationPromptAndResume(t *testing.T) {
 }
 
 func TestACPDaemonV2MidRunPromptQueuesFollowUp(t *testing.T) {
+	t.Parallel()
 	entered := make(chan struct{})
 	gate := make(chan struct{})
 	var once sync.Once
@@ -328,6 +330,7 @@ func TestACPDaemonV2MidRunPromptQueuesFollowUp(t *testing.T) {
 }
 
 func TestACPDaemonV2SubagentLifecycleAndBackground(t *testing.T) {
+	t.Parallel()
 	childEntered := make(chan struct{})
 	releaseChild := make(chan struct{})
 	var childOnce sync.Once
@@ -470,6 +473,7 @@ func TestACPDaemonV2SubagentLifecycleAndBackground(t *testing.T) {
 }
 
 func TestACPDaemonV2PipelinedPromptsAndCancelDropsFollowUp(t *testing.T) {
+	t.Parallel()
 	t.Run("pipelined_prompts_succeed", func(t *testing.T) {
 		d, workDir := startSlashTestDaemon(t, echoProvider(), "workspace-write", false)
 		c := dialSlashACPClient(t, d.ACPSocketPath())

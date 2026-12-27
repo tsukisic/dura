@@ -11,6 +11,7 @@ import (
 // rebuilding that child's tool catalog during recovery (its workspace may be gone);
 // only unsettled intents and live child generations do.
 func TestChildConversationsNeedingFingerprintSkipsInterruptedReceipts(t *testing.T) {
+	t.Parallel()
 	raw := durable.RawInspection{
 		Tools: []durable.RawToolRecord{
 			{ConversationID: "sub-interrupted", Status: durable.ToolInterrupted},

@@ -70,6 +70,7 @@ func countDuraEvents(t *testing.T, store *Store, sessionID string) (int, []strin
 }
 
 func TestDuraSessionReader_ActiveOwnerLockAndWALOnlyGrowth(t *testing.T) {
+	t.Parallel()
 	engine, store, _ := sessionEngine(t)
 	ctx := context.Background()
 
@@ -194,6 +195,7 @@ func TestDuraSessionReader_ActiveOwnerLockAndWALOnlyGrowth(t *testing.T) {
 }
 
 func TestDuraSessionReader_BranchedConversationAttribution(t *testing.T) {
+	t.Parallel()
 	engine, store, _ := sessionEngine(t)
 	ctx := context.Background()
 
@@ -276,7 +278,7 @@ func TestDuraSessionReader_BranchedConversationAttribution(t *testing.T) {
 }
 
 func TestDuraSessionReader_V0SkippedV8ScannedLegacyRejected(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	engine, store, _ := sessionEngine(t)
 	ctx := context.Background()
 
@@ -378,7 +380,7 @@ func TestDuraSessionReader_V0SkippedV8ScannedLegacyRejected(t *testing.T) {
 // writes into a non-root conversation never advance the root watermark, so the
 // memory scanner does not rescan the session.
 func TestDuraSessionReader_ChildConversationDoesNotMoveRootWatermark(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := context.Background()
 	sessionsRoot := t.TempDir()
 	workDir := filepath.Join(t.TempDir(), "repo-child")
@@ -442,7 +444,7 @@ func TestDuraSessionReader_ChildConversationDoesNotMoveRootWatermark(t *testing.
 }
 
 func TestDuraSessionScanExcludesPromptContext(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := context.Background()
 	engine, store, _ := sessionEngine(t)
 
@@ -520,7 +522,7 @@ func TestDuraSessionScanExcludesPromptContext(t *testing.T) {
 }
 
 func TestDuraSessionScanGivesUpImmediatelyOnUnsupportedSchema(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := context.Background()
 	engine, store, _ := sessionEngine(t)
 

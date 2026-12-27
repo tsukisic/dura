@@ -30,6 +30,7 @@ const (
 //
 // Run with: MCP_LIVE_TEST=1 go test -v ./mcpclient -run TestLiveThreeWayMCP
 func TestLiveThreeWayMCP(t *testing.T) {
+	t.Parallel()
 	if os.Getenv("MCP_LIVE_TEST") != "1" {
 		t.Skip("set MCP_LIVE_TEST=1 to run live three-way MCP integration test")
 	}

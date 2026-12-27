@@ -12,6 +12,7 @@ import (
 )
 
 func TestDocumentRollbackAndMigration(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	r, err := durable.Open(filepath.Join(t.TempDir(), "documents.sqlite"))

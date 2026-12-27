@@ -17,6 +17,7 @@ import (
 )
 
 func TestPromptWithKeyIdempotentResumeAndConflict(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "child.sqlite")
 
@@ -94,6 +95,7 @@ func (f ctxProviderFunc) Stream(ctx context.Context, req agent.Request, emit fun
 }
 
 func TestPromptWithKeyResumesInterruptedGenerationWithoutDuplicateUserEntry(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "interrupted.sqlite")
 
@@ -153,6 +155,7 @@ func TestPromptWithKeyResumesInterruptedGenerationWithoutDuplicateUserEntry(t *t
 }
 
 func TestBackgroundChildAutoWakeAndExternalParkSemanticsPreserved(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "bg-wake.sqlite")
 

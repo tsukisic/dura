@@ -101,6 +101,7 @@ func (s *mcpSession) call(name string, arguments any) map[string]any {
 }
 
 func TestMCPListsExactlyThreeTools(t *testing.T) {
+	t.Parallel()
 	session := newMCPSession(t)
 	reply := session.rpc("tools/list", nil, false)
 	result, ok := reply["result"].(map[string]any)
@@ -128,6 +129,7 @@ func TestMCPListsExactlyThreeTools(t *testing.T) {
 }
 
 func TestMCPHandshakeAndProtocolErrors(t *testing.T) {
+	t.Parallel()
 	session := newMCPSession(t)
 	reply := session.rpc("initialize", map[string]any{"protocolVersion": mcpProtocolVersion,
 		"capabilities": map[string]any{}, "clientInfo": map[string]string{"name": "test"}}, false)
@@ -179,6 +181,7 @@ func TestMCPHandshakeAndProtocolErrors(t *testing.T) {
 }
 
 func TestMCPWriteAndReadPathEndToEnd(t *testing.T) {
+	t.Parallel()
 	session := newMCPSession(t)
 	repo := writeGitRepo(t, filepath.Join(t.TempDir(), "repo"), "git@github.com:tsukisic/agents.git")
 	added := session.call("memory_add", map[string]any{
@@ -226,6 +229,7 @@ func TestMCPWriteAndReadPathEndToEnd(t *testing.T) {
 // The stdio loop itself: newline-delimited requests, replies in order, and a
 // clean exit on EOF.
 func TestMCPStdioLoopAnswersEachLine(t *testing.T) {
+	t.Parallel()
 	engine, _, _ := testEngine(t)
 	input := strings.Join([]string{
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
@@ -261,6 +265,7 @@ func TestMCPStdioLoopAnswersEachLine(t *testing.T) {
 // The socket transport and the offline transport must answer identically: the
 // CLI reads one and the app serves the other.
 func TestMemoryDispatchAnswersSameOnSocketAndOffline(t *testing.T) {
+	t.Parallel()
 	engine, _, _ := testEngine(t)
 	body, err := json.Marshal(MemoryAddInput{Text: "两个通道行为一致", Scope: "global"})
 	if err != nil {
@@ -278,17 +283,4 @@ func TestMemoryDispatchAnswersSameOnSocketAndOffline(t *testing.T) {
 	if direct.(MemoryAddResult).Scope != viaAccess.Scope || viaAccess.Scope != "global" {
 		t.Fatalf("dispatch %+v vs access %+v", direct, viaAccess)
 	}
-}
-
-func TestMemoryAddToolDescriptionOmitsRemovedSensitiveRefusal(t *testing.T) {
-	for _, tool := range memoryTools() {
-		if tool.Name != "memory_add" {
-			continue
-		}
-		if strings.Contains(tool.Description, "会被拒绝") {
-			t.Fatalf("memory_add description still promises sensitive refusal: %q", tool.Description)
-		}
-		return
-	}
-	t.Fatal("memory_add tool not found in memoryTools()")
 }

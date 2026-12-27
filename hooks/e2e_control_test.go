@@ -67,6 +67,7 @@ func (f *e2eFuncTool) Execute(ctx context.Context, args json.RawMessage, _ func(
 
 type memoryE2EEnv struct {
 	binPath string
+	home    string
 	dataDir string
 	memDir  string
 	workDir string
@@ -74,20 +75,47 @@ type memoryE2EEnv struct {
 	envMap  map[string]string
 }
 
+var (
+	duraBinOnce sync.Once
+	duraBinDir  string
+	duraBinPath string
+	duraBinErr  error
+)
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if duraBinDir != "" {
+		_ = os.RemoveAll(duraBinDir)
+	}
+	os.Exit(code)
+}
+
 func buildDuraBinary(t *testing.T) string {
 	t.Helper()
-	repoRoot, err := filepath.Abs("..")
-	if err != nil {
-		t.Fatalf("resolve repo root: %v", err)
+	duraBinOnce.Do(func() {
+		repoRoot, err := filepath.Abs("..")
+		if err != nil {
+			duraBinErr = fmt.Errorf("resolve repo root: %w", err)
+			return
+		}
+		duraBinDir, duraBinErr = os.MkdirTemp("", "dura-e2e-bin-*")
+		if duraBinErr != nil {
+			return
+		}
+		binPath := filepath.Join(duraBinDir, "dura")
+		cmd := exec.Command("go", "build", "-o", binPath, "./cmd/dura")
+		cmd.Dir = repoRoot
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			duraBinErr = fmt.Errorf("go build dura binary failed: %w\n%s", err, string(out))
+			return
+		}
+		duraBinPath = binPath
+	})
+	if duraBinErr != nil {
+		t.Fatal(duraBinErr)
 	}
-	binPath := filepath.Join(t.TempDir(), "dura")
-	cmd := exec.Command("go", "build", "-o", binPath, "./cmd/dura")
-	cmd.Dir = repoRoot
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("go build dura binary failed: %v\n%s", err, string(out))
-	}
-	return binPath
+	return duraBinPath
 }
 
 func newMemoryE2EEnv(t *testing.T, binPath string) memoryE2EEnv {
@@ -118,6 +146,7 @@ func newMemoryE2EEnv(t *testing.T, binPath string) memoryE2EEnv {
 	}
 
 	envMap := map[string]string{
+		"HOME":            root,
 		"DURA_DATA_DIR":   dataDir,
 		"DURA_MEMORY_DIR": memDir,
 	}
@@ -142,6 +171,7 @@ func newMemoryE2EEnv(t *testing.T, binPath string) memoryE2EEnv {
 	// Bootstrap isolated SQLite schema and memory directory layout via the real binary.
 	initCmd := exec.Command(binPath, "memory", "context", "--cwd", workDir)
 	initCmd.Env = append(os.Environ(),
+		"HOME="+root,
 		"DURA_DATA_DIR="+dataDir,
 		"DURA_MEMORY_DIR="+memDir,
 	)
@@ -178,6 +208,7 @@ func newMemoryE2EEnv(t *testing.T, binPath string) memoryE2EEnv {
 
 	return memoryE2EEnv{
 		binPath: binPath,
+		home:    root,
 		dataDir: dataDir,
 		memDir:  memDir,
 		workDir: workDir,
@@ -191,6 +222,7 @@ func runMemoryHookScenarios(t *testing.T, binPath string) {
 
 	// Scenario 1: SessionStart injects thin core, and Turn 2 model request STILL includes thin core.
 	t.Run("1_SessionStart_persists_thin_core_to_turn_2", func(t *testing.T) {
+		t.Parallel()
 		env := newMemoryE2EEnv(t, binPath)
 		adapter, err := hooks.NewCommandAdapter(hooks.ControlConfig(env.binPath, env.envMap), hooks.WithCWD(env.workDir))
 		if err != nil {
@@ -241,6 +273,7 @@ func runMemoryHookScenarios(t *testing.T, binPath string) {
 	// event_id, gets cached topic card, injects into actual model request, and does NOT re-trigger
 	// BeforePrompt when tool loop returns to phasePrepare.
 	t.Run("2_BeforePrompt_crash_replay_and_no_tool_loop_retrigger", func(t *testing.T) {
+		t.Parallel()
 		env := newMemoryE2EEnv(t, binPath)
 		var jevCalls atomic.Int32
 		jev := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -377,6 +410,7 @@ func runMemoryHookScenarios(t *testing.T, binPath string) {
 	// Scenario 3: PreToolUse (failPolicy="closed") denies dangerous tool args + timeout fail-closed,
 	// generates single error receipt, underlying tool never executes, tool fingerprint unchanged.
 	t.Run("3_PreToolUse_fail_closed_policy_and_fingerprint", func(t *testing.T) {
+		t.Parallel()
 		env := newMemoryE2EEnv(t, binPath)
 		tracePath := filepath.Join(t.TempDir(), "s3-trace.jsonl")
 		rec, err := trace.OpenRecorder(tracePath)
@@ -476,6 +510,7 @@ func runMemoryHookScenarios(t *testing.T, binPath string) {
 	// Scenario 6: Real subagent execution via orchestrate.TreeManager -> SubagentStop command hook receives
 	// accurate subagent_id, turn, status, and event_id.
 	t.Run("6_Real_subagent_SubagentStop_notification", func(t *testing.T) {
+		t.Parallel()
 		env := newMemoryE2EEnv(t, binPath)
 		stopLog := filepath.Join(t.TempDir(), "subagent-stops.jsonl")
 
@@ -581,7 +616,6 @@ func runMemoryHookScenarios(t *testing.T, binPath string) {
 }
 
 func testQueueAllRouteReplay(t *testing.T, duraBin string) {
-	t.Setenv("HOME", t.TempDir())
 	env := newMemoryE2EEnv(t, duraBin)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -622,6 +656,7 @@ func testQueueAllRouteReplay(t *testing.T, duraBin string) {
 	}
 	cmd := exec.CommandContext(ctx, testBin, "-test.run=^TestQueueAllRouteCrashChild$")
 	cmd.Env = append(os.Environ(),
+		"HOME="+env.home,
 		"DURA_E2E_CRASH_DB="+dbPath, "DURA_E2E_CRASH_BIN="+duraBin, "DURA_E2E_CRASH_CWD="+env.workDir,
 		"DURA_DATA_DIR="+env.dataDir, "DURA_MEMORY_DIR="+env.memDir,
 	)
@@ -766,13 +801,14 @@ func TestDuraMemoryE2E(t *testing.T) {
 		t.Skip("skipping slow subprocess/e2e test in -short mode")
 	}
 	duraBin := buildDuraBinary(t)
-	t.Setenv("HOME", t.TempDir())
 	t.Run("QueueAll_BeforePrompt_SIGKILL_replay", func(t *testing.T) {
+		t.Parallel()
 		testQueueAllRouteReplay(t, duraBin)
 	})
 	runMemoryHookScenarios(t, duraBin)
 
 	t.Run("7_Dura_MCP_stdio_3_tools_roundtrip", func(t *testing.T) {
+		t.Parallel()
 		env := newMemoryE2EEnv(t, duraBin)
 		requests := strings.Join([]string{
 			`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`,
@@ -784,6 +820,7 @@ func TestDuraMemoryE2E(t *testing.T) {
 
 		cmd := exec.Command(duraBin, "mcp")
 		cmd.Env = append(os.Environ(),
+			"HOME="+env.home,
 			"DURA_DATA_DIR="+env.dataDir,
 			"DURA_MEMORY_DIR="+env.memDir,
 		)

@@ -339,8 +339,8 @@ func TestE2E4_SameCWDSerializedAndDefaultSandboxMode(t *testing.T) {
 // TestOpenLegacyDaemonDBWithOutboxTable verifies that opening an existing
 // daemon.db containing the retired outbox_notifications table succeeds cleanly.
 func TestOpenLegacyDaemonDBWithOutboxTable(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	t.Setenv("HOME", t.TempDir())
 	dbPath := filepath.Join(t.TempDir(), daemon.DaemonDBFilename)
 
 	rawDB, err := sql.Open("sqlite", dbPath)
@@ -404,8 +404,8 @@ INSERT INTO outbox_notifications (
 //  3. ClaimNextQueuedEvent does not claim another task in the same CWD while a
 //     source="queue" supervised run is active or in backoff.
 func TestApproveRetryBudgetAndSameCWDQueueSerialization(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	t.Setenv("HOME", t.TempDir())
 	dbPath := filepath.Join(t.TempDir(), daemon.DaemonDBFilename)
 	store, err := daemon.OpenStore(ctx, dbPath)
 	if err != nil {

@@ -14,6 +14,7 @@ import (
 const modelReplyFixture = `{"id":"completion","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"你好"}}]}`
 
 func TestChatClientCompletesAndStreamsToolCallFragments(t *testing.T) {
+	t.Parallel()
 	var paths []string
 	var auth []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -108,6 +109,7 @@ func TestChatClientCompletesAndStreamsToolCallFragments(t *testing.T) {
 }
 
 func TestChatClientRejectsTruncatedLengthFinishReason(t *testing.T) {
+	t.Parallel()
 	var seenEffort string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -156,6 +158,7 @@ func fmtSSE(w http.ResponseWriter, payload string) {
 }
 
 func TestRunToolLoopStopsAtMaxStepAndRejectsUnknownTools(t *testing.T) {
+	t.Parallel()
 	step := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		step++
@@ -188,6 +191,7 @@ func TestRunToolLoopStopsAtMaxStepAndRejectsUnknownTools(t *testing.T) {
 }
 
 func TestReadChatStreamRejectsPrematureEOF(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		// Stream drops mid-response without finish_reason or [DONE].
@@ -202,10 +206,14 @@ func TestReadChatStreamRejectsPrematureEOF(t *testing.T) {
 }
 
 func TestRunToolLoopHonoursCancellation(t *testing.T) {
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		fmtSSE(w, `{"choices":[{"index":0,"delta":{"content":"慢"}}]}`)
-		time.Sleep(2 * time.Second)
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+		}
 	}))
 	defer server.Close()
 	client := newChatClient(server.URL+"/v1", "", "test/chat")
@@ -222,6 +230,7 @@ func TestRunToolLoopHonoursCancellation(t *testing.T) {
 }
 
 func TestJevDecideChoicesAndScores(t *testing.T) {
+	t.Parallel()
 	var asked map[string]any
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/systemone" || r.Header.Get("Authorization") != "Bearer fixture" {
@@ -261,6 +270,7 @@ func TestJevDecideChoicesAndScores(t *testing.T) {
 }
 
 func TestNewChatClientDefaultsAndEndpointDerivation(t *testing.T) {
+	t.Parallel()
 	client := newChatClient("", "", "")
 	if client.BaseURL != defaultAPIBaseURL || client.Model != defaultAgentModel || client.endpoint() != defaultAPIBaseURL+"/chat/completions" {
 		t.Fatalf("defaults: %+v", client)

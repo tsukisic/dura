@@ -3,29 +3,39 @@ go = "1.27.5"
 golangci-lint = "2.15.0"
 "go:golang.org/x/vuln/cmd/govulncheck" = "1.10.0"
 
-[tasks.check]
-description = "Fast local verification loop (format, vet, lint, short race tests)"
+[tasks."check:lint"]
+description = "Format diff and lint (golangci-lint includes govet)"
 run = [
   "golangci-lint fmt --diff ./...",
-  "go vet ./...",
+  "golangci-lint run ./...",
+]
+
+[tasks."check:test"]
+description = "Full race test suite with shuffle"
+run = [
+  "go test -race -shuffle=on -count=1 ./...",
+]
+
+[tasks.check]
+description = "Fast local verification loop (format, lint, short race tests)"
+run = [
+  "golangci-lint fmt --diff ./...",
   "golangci-lint run ./...",
   "go test -short -race -shuffle=on -count=1 ./...",
 ]
 
 [tasks."check:pr"]
-description = "PR verification loop (format, vet, lint, full race tests; skips mod/vuln scan when deps unchanged)"
+description = "PR verification loop (format, lint, full race tests; skips mod/vuln scan when deps unchanged)"
 run = [
   "golangci-lint fmt --diff ./...",
-  "go vet ./...",
   "golangci-lint run ./...",
   "go test -race -shuffle=on -count=1 ./...",
 ]
 
 [tasks."check:full"]
-description = "Full CI verification loop (format, vet, lint, full race tests, mod tidy/verify, govulncheck)"
+description = "Full CI verification loop (format, lint, full race tests, mod tidy/verify, govulncheck)"
 run = [
   "golangci-lint fmt --diff ./...",
-  "go vet ./...",
   "golangci-lint run ./...",
   "go test -race -shuffle=on -count=1 ./...",
   "go mod tidy -diff",

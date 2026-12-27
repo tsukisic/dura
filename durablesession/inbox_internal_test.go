@@ -16,7 +16,6 @@ import (
 
 func openInboxTestSession(t *testing.T, prov agent.Provider) (*Session, string) {
 	t.Helper()
-	t.Setenv("HOME", t.TempDir())
 	path := filepath.Join(t.TempDir(), "inbox.sqlite")
 	s, err := Open(t.Context(), path, sdk.Config{Model: "m", Provider: prov})
 	if err != nil {
@@ -70,6 +69,7 @@ func makeCompactionWrite(tail, firstKept, summary string) compactionWrite {
 }
 
 func TestInboxWriteReceipts(t *testing.T) {
+	t.Parallel()
 	s, path := openInboxTestSession(t, inboxTestProvider())
 	ctx := t.Context()
 	convID := durable.RootConversationID
@@ -154,6 +154,7 @@ func inboxTestProvider() agent.Provider {
 }
 
 func TestPromptWithKeyConflictAndChildIndependentPlacement(t *testing.T) {
+	t.Parallel()
 	s, path := openInboxTestSession(t, inboxTestProvider())
 	ctx := t.Context()
 
@@ -252,6 +253,7 @@ func TestPromptWithKeyConflictAndChildIndependentPlacement(t *testing.T) {
 }
 
 func TestInboxWithdrawalKeepsProtectedInputs(t *testing.T) {
+	t.Parallel()
 	for _, reason := range []string{"queue cleared", "aborted"} {
 		t.Run(reason, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -329,7 +331,7 @@ func TestInboxWithdrawalKeepsProtectedInputs(t *testing.T) {
 }
 
 func TestEnqueueWriteReportsSubmissionID(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := t.Context()
 	s, _ := openInboxTestSession(t, inboxTestProvider())
 	convID := durable.RootConversationID

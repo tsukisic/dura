@@ -68,6 +68,7 @@ func mockHTTPMCPServer(t *testing.T, name, instructions string, tools []ToolDefi
 }
 
 func TestManagerNamespaceCollisionDegradationAndClose(t *testing.T) {
+	t.Parallel()
 	var delA, delB atomic.Int64
 	srvA := mockHTTPMCPServer(t, "alpha", "Alpha instructions.", []ToolDefinition{
 		{Name: "search", Description: "alpha search", Annotations: &ToolAnnotations{ReadOnlyHint: true}},
@@ -153,6 +154,7 @@ func TestManagerNamespaceCollisionDegradationAndClose(t *testing.T) {
 }
 
 func TestManagerCollisionDetectionNeverOverwrites(t *testing.T) {
+	t.Parallel()
 	srvA := mockHTTPMCPServer(t, "a", "", []ToolDefinition{{Name: "dup"}}, nil)
 	defer srvA.Close()
 	srvB := mockHTTPMCPServer(t, "b", "", []ToolDefinition{{Name: "dup"}}, nil)
@@ -204,7 +206,7 @@ func TestManagerCollisionDetectionNeverOverwrites(t *testing.T) {
 }
 
 func TestManagerToolsGlobalSortedOrderAcrossCustomPrefixes(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	srvA := mockHTTPMCPServer(t, "a", "", []ToolDefinition{{Name: "zeta"}}, nil)
 	defer srvA.Close()
 	srvB := mockHTTPMCPServer(t, "b", "", []ToolDefinition{{Name: "alpha"}}, nil)
@@ -232,6 +234,7 @@ func TestManagerToolsGlobalSortedOrderAcrossCustomPrefixes(t *testing.T) {
 }
 
 func TestManagerInstructionsTrustGateAndUTF8Truncation(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 
 	// 1. Untrusted servers must be excluded from Manager.Instructions().

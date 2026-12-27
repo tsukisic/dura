@@ -9,6 +9,7 @@ import (
 )
 
 func TestTerminalTaskRetiresLegacyOwnedDocumentRecords(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	path := filepath.Join(t.TempDir(), "owned-retire.sqlite")
@@ -68,6 +69,7 @@ func TestTerminalTaskRetiresLegacyOwnedDocumentRecords(t *testing.T) {
 }
 
 func TestGetOrCreateDocumentAcrossReopen(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "policies.sqlite")
 	r, err := Open(path)

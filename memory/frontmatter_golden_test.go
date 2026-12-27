@@ -9,6 +9,7 @@ import (
 )
 
 func TestFrontmatterGoldenTopicCardRoundTrip(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		slug string
@@ -106,6 +107,7 @@ func TestFrontmatterGoldenTopicCardRoundTrip(t *testing.T) {
 }
 
 func TestFrontmatterGoldenSummaryMarkdownRoundTrip(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		raw  string

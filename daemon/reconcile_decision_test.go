@@ -11,6 +11,7 @@ import (
 )
 
 func TestDecideReconcileAction(t *testing.T) {
+	t.Parallel()
 	now := time.Unix(100, 0).UTC()
 	acp := SupervisedRun{State: RunStateActive, Source: "acp", ActiveAttemptKey: "turn"}
 	interactive := acp
@@ -56,7 +57,7 @@ func TestDecideReconcileAction(t *testing.T) {
 }
 
 func TestReconcilePendingPolicyOnly(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	d, _, run := newTurnReconcileFixture(t)
 	run.ActiveExecMode = "workspace-write"
 	run.ActiveSandboxPolicyJSON = "{}"
@@ -85,7 +86,7 @@ func TestReconcilePendingPolicyOnly(t *testing.T) {
 }
 
 func TestReconcilePendingModeSwitchRollbackAndErrors(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	d, _, run := newTurnReconcileFixture(t)
 	run.ActiveExecMode = "workspace-write"
 	run.ActiveSandboxPolicyJSON = `{"active":true}`

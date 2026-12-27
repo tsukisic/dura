@@ -42,6 +42,7 @@ func (f *failingCatalogFactory) BuildToolCatalog(_ context.Context, _ daemon.Ses
 }
 
 func TestRecoveryPrecheckEmptyCandidatesNeedsAttention(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	root := shortTempDir(t)
 	dataDir := filepath.Join(root, "data")
@@ -133,6 +134,7 @@ func startMockMixedMCPServer(t *testing.T) *httptest.Server {
 }
 
 func TestDaemonReadOnlyFiltersNonReadOnlyMCPTools(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	root := shortTempDir(t)
 	homeDir := filepath.Join(root, "home")
@@ -230,7 +232,7 @@ func TestDaemonReadOnlyFiltersNonReadOnlyMCPTools(t *testing.T) {
 }
 
 func TestDaemonACPAdditionalDirectoriesAndPeerCompatibility(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := context.Background()
 	root := shortTempDir(t)
 	dataDir := filepath.Join(root, "data")
@@ -400,6 +402,7 @@ func TestDaemonACPAdditionalDirectoriesAndPeerCompatibility(t *testing.T) {
 }
 
 func TestDaemonUnifiedUserSettingsAndQueueIsolation(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	root := shortTempDir(t)
 	dataDir := filepath.Join(root, "data")
@@ -551,6 +554,7 @@ func TestDaemonUnifiedUserSettingsAndQueueIsolation(t *testing.T) {
 }
 
 func TestDaemonStoreMigratesLegacySupervisedRunsSchema(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dbPath := filepath.Join(shortTempDir(t), "legacy-daemon.db")
 
@@ -609,7 +613,7 @@ func TestDaemonStoreMigratesLegacySupervisedRunsSchema(t *testing.T) {
 }
 
 func TestDaemonStoreRejectsRetiredImageColumns(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "daemon.db")
 	store, err := daemon.OpenStore(t.Context(), dbPath)
 	if err != nil {
@@ -637,6 +641,7 @@ func TestDaemonStoreRejectsRetiredImageColumns(t *testing.T) {
 }
 
 func TestDaemonResolvesModelsJSONFromHomeDir(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	homeDir := t.TempDir()
 	workDir := t.TempDir()
@@ -812,8 +817,8 @@ func TestDaemonACPExcludesUnconfiguredBuiltinsAndNonChatModels(t *testing.T) {
 }
 
 func TestDaemonExplicitSystemPromptOverridePreserved(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
-	t.Setenv("HOME", t.TempDir())
 	homeDir := t.TempDir()
 	workDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(homeDir, "AGENTS.md"), []byte("SHOULD_NOT_OVERRIDE"), 0o600); err != nil {
@@ -889,8 +894,8 @@ func (noopSandboxRunner) Run(_ context.Context, _, _ string, _ time.Duration, _ 
 func (noopSandboxRunner) Close() error { return nil }
 
 func TestLegacyDaemonDBRowsDecodeToOrthogonalPolicyWithSubagentTools(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
-	t.Setenv("HOME", t.TempDir())
 	root := shortTempDir(t)
 	homeDir := filepath.Join(root, "home")
 	workDir := filepath.Join(root, "work")

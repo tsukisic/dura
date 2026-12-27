@@ -10,7 +10,7 @@ import (
 // SessionStart must honor the caller's deadline even if the sole DB connection
 // is occupied while it tries to record the admitted cards.
 func TestContextForSessionPropagatesCancellationToRouteState(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	engine, store, _ := testEngine(t)
 	conn, err := store.db.Conn(t.Context())
 	if err != nil {

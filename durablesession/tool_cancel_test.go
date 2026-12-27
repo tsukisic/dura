@@ -17,6 +17,7 @@ import (
 )
 
 func TestAbortKeepsSuccessfulToolResults(t *testing.T) {
+	t.Parallel()
 	for _, replay := range []durable.ReplayPolicy{durable.ReplaySafe, durable.ReplayUnsafe} {
 		for _, round := range []string{"ordinary-only", "with-park"} {
 			t.Run(string(replay)+"/"+round, func(t *testing.T) {

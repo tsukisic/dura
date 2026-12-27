@@ -121,8 +121,8 @@ func (c *acpRPCClient) notify(method string, params any) {
 }
 
 func TestE2E3_Transient429RetriesInlineOnACP(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	t.Setenv("HOME", t.TempDir())
 	root := shortTempDir(t)
 	srv, attempts := newFakeOpenAIHTTPServer(t, func(attempt int32) (int, string) {
 		if attempt == 1 {
@@ -170,8 +170,8 @@ func TestE2E3_Transient429RetriesInlineOnACP(t *testing.T) {
 }
 
 func TestE2E3_Transient503RetryAcrossRestart_QueuePath(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	t.Setenv("HOME", t.TempDir())
 	root := shortTempDir(t)
 	dataDir := filepath.Join(root, "data")
 
@@ -271,7 +271,7 @@ func TestE2E3_Transient503RetryAcrossRestart_QueuePath(t *testing.T) {
 
 // E2E-3C: Permanent 401 -> immediate needs_attention on supervised_runs (zero retries!).
 func TestE2E3_Permanent401ImmediateNeedsAttention(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := context.Background()
 	root := shortTempDir(t)
 	dataDir := filepath.Join(root, "data")

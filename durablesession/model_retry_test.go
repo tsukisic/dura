@@ -15,7 +15,7 @@ import (
 )
 
 func TestModelCloseClearsOnlyInFlight(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	path := filepath.Join(t.TempDir(), "session.sqlite")
@@ -80,7 +80,7 @@ func TestModelCloseClearsOnlyInFlight(t *testing.T) {
 }
 
 func TestRestartLimitSettlesRunFailureAndSubmission(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "session.sqlite")
 	provider := terminalRecoveryProvider(func(context.Context, agent.Request) (agent.Reply, error) {

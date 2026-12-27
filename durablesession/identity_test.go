@@ -34,6 +34,7 @@ func (f fnProvider) Stream(ctx context.Context, req agent.Request, emit func(age
 }
 
 func TestIdentityBridgedToToolsAndPersistedAcrossReopen(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "session.sqlite")
 	var modelIdentities []agent.RequestIdentity
 	calls := 0

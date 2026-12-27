@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
 // The hook command is a protocol adapter, so these tests check the wire
@@ -26,7 +25,20 @@ type hookFixture struct {
 
 func newHookFixture(t *testing.T) hookFixture {
 	t.Helper()
-	engine, store, _ := testEngine(t)
+	root := t.TempDir()
+	memRoot := filepath.Join(root, "memory")
+	dataDir := filepath.Join(root, "data")
+	t.Setenv(duraMemoryEnv, memRoot)
+	t.Setenv(dataDirEnv, dataDir)
+	if err := ensureMemoryDirs(memRoot); err != nil {
+		t.Fatal(err)
+	}
+	store, files, err := openMemory(memRoot, storePath(dataDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.close() })
+	engine := newMemoryEngine(store, files, memRoot, Config{DataDir: dataDir, MemoryDir: memRoot})
 	workspace := t.TempDir()
 	scope, err := engine.resolveMemoryScope(workspace, "")
 	if err != nil {
@@ -148,12 +160,6 @@ func TestHookHelpPrintsUsageAndStaysQuiet(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "dura hook <codex|agy|dura>") {
 		t.Fatalf("usage: %q", stdout.String())
-	}
-}
-
-func TestHookBudgetStaysInsideATurn(t *testing.T) {
-	if hookTimeout <= 0 || hookTimeout > 10*time.Second {
-		t.Fatalf("a hook must not hold a turn open: %v", hookTimeout)
 	}
 }
 

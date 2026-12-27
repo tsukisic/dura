@@ -22,7 +22,7 @@ type countingSessionFactory struct {
 }
 
 func TestApproveRetryRequiresClosedACPSession(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := t.Context()
 	root := shortTempDir(t)
 	server, attempts := newFakeOpenAIHTTPServer(t, func(attempt int32) (int, string) {
@@ -90,7 +90,7 @@ func (factory *countingSessionFactory) OpenSession(ctx context.Context, params d
 }
 
 func TestACPParkedTaskResumeAndSupervisorHandoff(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := t.Context()
 	root := shortTempDir(t)
 	var cancels atomic.Int32

@@ -39,86 +39,82 @@ func (t tool) Execute(context.Context, json.RawMessage, func(string)) ([]agent.B
 }
 
 func TestSwitchPreservesConfigurationAndSubscription(t *testing.T) {
-	for _, engine := range []string{"durable"} {
-		t.Run(engine, func(t *testing.T) {
-			ctx := t.Context()
-			path := filepath.Join(t.TempDir(), "first")
-			next := filepath.Join(t.TempDir(), "second")
-			started, gate := make(chan struct{}), make(chan struct{})
-			cfg := sdk.Config{Model: "first", Provider: providerFunc(func(ctx context.Context, request agent.Request, emit func(agent.Block) error) (agent.Reply, error) {
-				if request.Model == "first" {
-					close(started)
-					select {
-					case <-gate:
-					case <-ctx.Done():
-						return agent.Reply{}, ctx.Err()
-					}
-				}
-				return reply(ctx, request, emit)
-			})}
-			w, err := workspace.Open(ctx, path, engine, cfg)
-			if err != nil {
-				t.Fatal(err)
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "first")
+	next := filepath.Join(t.TempDir(), "second")
+	started, gate := make(chan struct{}), make(chan struct{})
+	cfg := sdk.Config{Model: "first", Provider: providerFunc(func(ctx context.Context, request agent.Request, emit func(agent.Block) error) (agent.Reply, error) {
+		if request.Model == "first" {
+			close(started)
+			select {
+			case <-gate:
+			case <-ctx.Done():
+				return agent.Reply{}, ctx.Err()
 			}
-			defer w.Close()
-			var events []agent.EventType
-			var deltas []string
-			unsubscribe := w.Subscribe(func(event agent.Event) {
-				events = append(events, event.Type)
-				if event.Type == agent.EventMessageDelta {
-					deltas = append(deltas, event.Block.Text)
-				}
-			})
-			done := make(chan error, 1)
-			go func() { done <- w.Prompt(ctx, "before switch") }()
-			<-started
-			if err := w.Switch(ctx, next); !errors.Is(err, sdk.ErrBusy) {
-				t.Fatalf("busy Switch error = %v", err)
-			}
-			close(gate)
-			if err := <-done; err != nil {
-				t.Fatal(err)
-			}
-			if err := w.SetModel("second"); err != nil {
-				t.Fatal(err)
-			}
-			w.SetSystemPrompt("updated")
-			if _, err := w.SetTools([]agent.Tool{tool{"registered"}}); err != nil {
-				t.Fatal(err)
-			}
-			if err := w.Switch(ctx, filepath.Join(next, "missing-parent")); err == nil || w.Path() != path {
-				t.Fatalf("failed Switch error = %v, path = %s", err, w.Path())
-			}
-			if err := w.Switch(ctx, next); err != nil {
-				t.Fatal(err)
-			}
-			if w.Model() != "second" || w.Path() != next || len(w.Messages()) != 0 {
-				t.Fatalf("switched: model=%s path=%s messages=%+v", w.Model(), w.Path(), w.Messages())
-			}
-			if err := w.Prompt(ctx, "after switch"); err != nil {
-				t.Fatal(err)
-			}
+		}
+		return reply(ctx, request, emit)
+	})}
+	w, err := workspace.Open(ctx, path, "durable", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	var events []agent.EventType
+	var deltas []string
+	unsubscribe := w.Subscribe(func(event agent.Event) {
+		events = append(events, event.Type)
+		if event.Type == agent.EventMessageDelta {
+			deltas = append(deltas, event.Block.Text)
+		}
+	})
+	done := make(chan error, 1)
+	go func() { done <- w.Prompt(ctx, "before switch") }()
+	<-started
+	if err := w.Switch(ctx, next); !errors.Is(err, sdk.ErrBusy) {
+		t.Fatalf("busy Switch error = %v", err)
+	}
+	close(gate)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if err := w.SetModel("second"); err != nil {
+		t.Fatal(err)
+	}
+	w.SetSystemPrompt("updated")
+	if _, err := w.SetTools([]agent.Tool{tool{"registered"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Switch(ctx, filepath.Join(next, "missing-parent")); err == nil || w.Path() != path {
+		t.Fatalf("failed Switch error = %v, path = %s", err, w.Path())
+	}
+	if err := w.Switch(ctx, next); err != nil {
+		t.Fatal(err)
+	}
+	if w.Model() != "second" || w.Path() != next || len(w.Messages()) != 0 {
+		t.Fatalf("switched: model=%s path=%s messages=%+v", w.Model(), w.Path(), w.Messages())
+	}
+	if err := w.Prompt(ctx, "after switch"); err != nil {
+		t.Fatal(err)
+	}
 
-			var lifecycle []agent.EventType
-			for _, event := range events {
-				switch event {
-				case agent.EventAgentStart, agent.EventAgentEnd, agent.EventBranchChanged:
-					lifecycle = append(lifecycle, event)
-				}
-			}
-			want := []agent.EventType{agent.EventAgentStart, agent.EventAgentEnd, agent.EventBranchChanged, agent.EventAgentStart, agent.EventAgentEnd}
-			if !slices.Equal(lifecycle, want) || !slices.Equal(deltas, []string{"answer", "second/updated/registered"}) {
-				t.Fatalf("events = %v, deltas = %v", lifecycle, deltas)
-			}
-			unsubscribe()
-			n := len(events)
-			if err := w.Switch(ctx, path); err != nil {
-				t.Fatal(err)
-			}
-			if len(events) != n || len(w.Messages()) != 2 {
-				t.Fatalf("detached switch delivered %d new events, restored %d messages", len(events)-n, len(w.Messages()))
-			}
-		})
+	var lifecycle []agent.EventType
+	for _, event := range events {
+		switch event {
+		case agent.EventAgentStart, agent.EventAgentEnd, agent.EventBranchChanged:
+			lifecycle = append(lifecycle, event)
+		}
+	}
+	want := []agent.EventType{agent.EventAgentStart, agent.EventAgentEnd, agent.EventBranchChanged, agent.EventAgentStart, agent.EventAgentEnd}
+	if !slices.Equal(lifecycle, want) || !slices.Equal(deltas, []string{"answer", "second/updated/registered"}) {
+		t.Fatalf("events = %v, deltas = %v", lifecycle, deltas)
+	}
+	unsubscribe()
+	n := len(events)
+	if err := w.Switch(ctx, path); err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != n || len(w.Messages()) != 2 {
+		t.Fatalf("detached switch delivered %d new events, restored %d messages", len(events)-n, len(w.Messages()))
 	}
 }
 
@@ -146,49 +142,45 @@ func TestCloneAndImportPreserveTranscriptTree(t *testing.T) {
 		t.Fatal(err)
 	}
 	entries, messages, head := source.Entries(), source.Messages(), source.Head()
-	for _, engine := range []string{"durable"} {
-		t.Run(engine, func(t *testing.T) {
-			initial := filepath.Join(dir, engine+"-initial")
-			w, err := workspace.Open(ctx, initial, engine, cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer w.Close()
-			clonedFromSrc := filepath.Join(dir, engine+"-cloned-from-src")
-			if err := workspace.CloneTranscript(ctx, srcPath, clonedFromSrc, engine, cfg); err != nil {
-				t.Fatal(err)
-			}
-			if w.Path() != initial {
-				t.Fatalf("CloneTranscript selected another session: %s", w.Path())
-			}
-			if err := workspace.CloneTranscript(ctx, srcPath, clonedFromSrc, engine, cfg); !errors.Is(err, os.ErrExist) {
-				t.Fatalf("clone over existing file: %v", err)
-			}
-			if err := w.Switch(ctx, clonedFromSrc); err != nil {
-				t.Fatal(err)
-			}
-			cloned := filepath.Join(dir, engine+"-cloned")
-			if err := w.Clone(ctx, cloned); err != nil {
-				t.Fatal(err)
-			}
-			for _, path := range []string{cloned, clonedFromSrc} {
-				if err := w.Switch(ctx, path); err != nil {
-					t.Fatal(err)
-				}
-				if w.Head() != head || !reflect.DeepEqual(w.Entries(), entries) || !reflect.DeepEqual(w.Messages(), messages) {
-					t.Fatalf("unexpected restored transcript in %s", path)
-				}
-			}
-			if err := w.Fork(ctx, oldHead); err != nil {
-				t.Fatal(err)
-			}
-			if got := w.Messages(); len(got) != 2 || got[0].Content[0].Text != "original branch" {
-				t.Fatalf("fork on imported tree=%+v", got)
-			}
-			if err := w.Prompt(ctx, "after fork"); err != nil {
-				t.Fatal(err)
-			}
-		})
+	initial := filepath.Join(dir, "durable"+"-initial")
+	w, err := workspace.Open(ctx, initial, "durable", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	clonedFromSrc := filepath.Join(dir, "durable"+"-cloned-from-src")
+	if err := workspace.CloneTranscript(ctx, srcPath, clonedFromSrc, "durable", cfg); err != nil {
+		t.Fatal(err)
+	}
+	if w.Path() != initial {
+		t.Fatalf("CloneTranscript selected another session: %s", w.Path())
+	}
+	if err := workspace.CloneTranscript(ctx, srcPath, clonedFromSrc, "durable", cfg); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("clone over existing file: %v", err)
+	}
+	if err := w.Switch(ctx, clonedFromSrc); err != nil {
+		t.Fatal(err)
+	}
+	cloned := filepath.Join(dir, "durable"+"-cloned")
+	if err := w.Clone(ctx, cloned); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{cloned, clonedFromSrc} {
+		if err := w.Switch(ctx, path); err != nil {
+			t.Fatal(err)
+		}
+		if w.Head() != head || !reflect.DeepEqual(w.Entries(), entries) || !reflect.DeepEqual(w.Messages(), messages) {
+			t.Fatalf("unexpected restored transcript in %s", path)
+		}
+	}
+	if err := w.Fork(ctx, oldHead); err != nil {
+		t.Fatal(err)
+	}
+	if got := w.Messages(); len(got) != 2 || got[0].Content[0].Text != "original branch" {
+		t.Fatalf("fork on imported tree=%+v", got)
+	}
+	if err := w.Prompt(ctx, "after fork"); err != nil {
+		t.Fatal(err)
 	}
 }
 

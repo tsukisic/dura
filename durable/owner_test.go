@@ -17,6 +17,7 @@ import (
 )
 
 func TestOwnerHandleAcquireInspectConsumeAndRetain(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "session.sqlite")
@@ -132,6 +133,7 @@ func TestOwnerHandleAcquireInspectConsumeAndRetain(t *testing.T) {
 }
 
 func TestReleaseOwnerSameFileGuard(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "samefile.sqlite")
 	owner, err := durable.AcquireOwnership(dbPath)
@@ -159,7 +161,7 @@ func TestReleaseOwnerSameFileGuard(t *testing.T) {
 }
 
 func TestInspectRawTerminalSchemaAndNoMutation(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("v0_uninitialized", func(t *testing.T) {
@@ -323,7 +325,6 @@ func TestInspectRawTerminalSchemaAndNoMutation(t *testing.T) {
 	})
 
 	t.Run("unsupported_versions_rejected", func(t *testing.T) {
-		t.Setenv("HOME", t.TempDir())
 		for _, version := range []int{1, 4, 6, 7, 8, 10} {
 			p := filepath.Join(t.TempDir(), "legacy.sqlite")
 			db, err := sql.Open("sqlite", p)

@@ -62,6 +62,7 @@ func (u *unsafeSideEffectTool) Execute(_ context.Context, raw json.RawMessage, _
 
 // TestE2E2SubprocessHelper runs a real process for SIGKILL during ReplayUnsafe tool execution.
 func TestE2E2SubprocessHelper(t *testing.T) {
+	t.Parallel()
 	if os.Getenv("DURA_E2E2_SUBPROC") != "1" {
 		return
 	}
@@ -136,6 +137,7 @@ func runUnsafeSIGKILLSubproc(t *testing.T, workDir, dbPath, logFile, tag, turnKe
 // E2E-2A: ReplayUnsafe SIGKILL -> needs_attention (tool strictly executed once),
 // --intent approve unblocks ID1 while a NEW unsafe intent ID2 still blocks!
 func TestE2E2_ReplayUnsafeSIGKILLAndIntentApprove(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	root := shortTempDir(t)
 	dataDir := filepath.Join(root, "data")
@@ -278,6 +280,7 @@ func TestE2E2_ReplayUnsafeSIGKILLAndIntentApprove(t *testing.T) {
 // ephemeral_mcp_bound & tool_fingerprint_mismatch -> needs_attention;
 // pending_* mode switch recovery promotes matching pending_* candidate!
 func TestE2E2_FailedCanceledEphemeralMCPAndFingerprintMismatch(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	root := shortTempDir(t)
 	dataDir := filepath.Join(root, "data")
@@ -396,6 +399,7 @@ func TestE2E2_FailedCanceledEphemeralMCPAndFingerprintMismatch(t *testing.T) {
 //   - Valid mode switch promotes pending_* -> active_* and clears pending_*.
 //   - Crash recovery with non-empty pending_* matches saved fingerprints and promotes pending_*.
 func TestE2E2_PendingModeSwitchAndRecoveryPromotion(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	root := shortTempDir(t)
 	dataDir := filepath.Join(root, "data")
@@ -509,6 +513,7 @@ func seedLiveSessionWithHostTools(t *testing.T, workDir, dbPath string) {
 // E2E-2D: Legacy DB artifacts are rejected outright by the terminal schema;
 // a v0 file stays uninitialized and the read paths never mutate user_version.
 func TestE2E2_LegacySchemasRejectedAndV0Uninitialized(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for ver := 1; ver <= 7; ver++ {
 		t.Run(fmt.Sprintf("v%d", ver), func(t *testing.T) {

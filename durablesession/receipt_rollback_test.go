@@ -21,7 +21,7 @@ import (
 )
 
 func TestContainedToolRewindsAfterReceiptCommitFails(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	workDir, journalDir := t.TempDir(), t.TempDir()

@@ -18,6 +18,7 @@ import (
 
 // TestHelperStdioMCPProcess is invoked as a subprocess by stdio transport tests.
 func TestHelperStdioMCPProcess(t *testing.T) {
+	t.Parallel()
 	mode := os.Getenv("DURA_TEST_STDIO_MCP")
 	if mode == "" {
 		return
@@ -281,6 +282,7 @@ func TestStdioFullLifecycleConcurrencyTimeoutAndClose(t *testing.T) {
 }
 
 func TestStdioOversizedLineCrashWakesAllWaitersAndStubbornKill(t *testing.T) {
+	t.Parallel()
 	t.Run("oversized response line returns size limit error", func(t *testing.T) {
 		cfg := helperStdioConfig(t, "normal")
 		cfg.MaxResponseBytes = 1024

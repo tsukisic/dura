@@ -8,6 +8,7 @@ import (
 )
 
 func TestConvertAndMergeMCPServersTrustTiers(t *testing.T) {
+	t.Parallel()
 	cwd := t.TempDir()
 	hostServers := []acp.MCPServerConfig{
 		{Name: "local-stdio", Type: "stdio", Command: "/bin/echo", Args: []string{"hi"}},

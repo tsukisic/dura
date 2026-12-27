@@ -30,7 +30,7 @@ func (provider terminalRecoveryProvider) Stream(
 }
 
 func TestTerminalGenerationRecovery(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	for _, tc := range []struct {
 		task   durable.TaskStatus
 		status durable.SubmissionStatus
@@ -185,7 +185,7 @@ func seedTerminalGeneration(t *testing.T, ctx context.Context, path string, stat
 }
 
 func TestChildFaultSettlementRollsBackSignalAndLease(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	dir := t.TempDir()
@@ -351,7 +351,7 @@ func TestChildFaultSettlementRollsBackSignalAndLease(t *testing.T) {
 }
 
 func TestRetryAndQueueAllUseNativeSubmissionsAfterReopen(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	path := filepath.Join(t.TempDir(), "turns.sqlite")
@@ -513,7 +513,7 @@ func TestRetryAndQueueAllUseNativeSubmissionsAfterReopen(t *testing.T) {
 }
 
 func TestKeyedParkedAbortReplaysCommittedCancellation(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	path := filepath.Join(t.TempDir(), "park.sqlite")
@@ -573,13 +573,13 @@ func TestKeyedParkedAbortReplaysCommittedCancellation(t *testing.T) {
 }
 
 func TestRetryRejectsSamePromptFromAnotherTurn(t *testing.T) {
+	t.Parallel()
 	for _, park := range []bool{false, true} {
 		name := "completed"
 		if park {
 			name = "running"
 		}
 		t.Run(name, func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir())
 			ctx := t.Context()
 			calls := 0
 			cfg := sdk.Config{
@@ -629,7 +629,7 @@ func TestRetryRejectsSamePromptFromAnotherTurn(t *testing.T) {
 }
 
 func TestSubmissionSummaryRejectsDanglingAnswer(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "answer.sqlite")
 	rt, err := durable.Open(path)
@@ -674,10 +674,10 @@ func TestSubmissionSummaryRejectsDanglingAnswer(t *testing.T) {
 }
 
 func TestRetryFailedTurnRejectsStaleContext(t *testing.T) {
+	t.Parallel()
 	cases := []string{"switched_branch", "compacted_anchor", "later_user_turn"}
 	for _, tc := range cases {
 		t.Run(tc, func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir())
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			path := filepath.Join(t.TempDir(), tc+".sqlite")
@@ -844,7 +844,7 @@ var testPromptEchoTool = durabletool.ToolRegistration{
 }
 
 func TestRetryFailedTurnKeepsBeforePromptContextAcrossGenerations(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	path := filepath.Join(t.TempDir(), "retained-prompt-context.sqlite")
@@ -914,7 +914,7 @@ func TestRetryFailedTurnKeepsBeforePromptContextAcrossGenerations(t *testing.T) 
 }
 
 func TestAutoRetryKeepsBeforePromptContextWithinGeneration(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	path := filepath.Join(t.TempDir(), "auto-retry-prompt-context.sqlite")
@@ -966,7 +966,7 @@ func TestAutoRetryKeepsBeforePromptContextWithinGeneration(t *testing.T) {
 }
 
 func TestRetryFailedTurnRejectsFreshKeyAfterSuccess(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	path := filepath.Join(t.TempDir(), "retry-succeeded.sqlite")
@@ -1016,7 +1016,7 @@ func TestRetryFailedTurnRejectsFreshKeyAfterSuccess(t *testing.T) {
 }
 
 func TestCorruptInboxDocumentFailsValidation(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := t.Context()
 	for name, raw := range map[string]string{
 		"non_positive_id": `{"inbox":[{"submissionId":0,"mode":"steer","input":{"role":"user","content":[{"type":"text","text":"x"}]}}]}`,
@@ -1127,7 +1127,7 @@ func rootSubmissionSummary(t *testing.T, ctx context.Context, s *Session, sub du
 // the answer that already completed keeps its completed receipt when the
 // follow-up fails afterwards.
 func TestRootFollowUpSettlesInOwnGenerationAfterCompletedPrompt(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
@@ -1190,7 +1190,7 @@ func TestRootFollowUpSettlesInOwnGenerationAfterCompletedPrompt(t *testing.T) {
 // returns the completed outcome of its own generation while the queued
 // follow-up stays queued until Resume drives it in a fresh generation.
 func TestPromptWithKeyLeavesQueuedFollowUpForResume(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
@@ -1264,7 +1264,7 @@ func TestPromptWithKeyLeavesQueuedFollowUpForResume(t *testing.T) {
 // in-turn steer is absorbed by the running generation while a queued follow-up
 // still settles in its own generation.
 func TestRootSteerStaysInGenerationWhileFollowUpSettlesAlone(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 

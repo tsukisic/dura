@@ -26,6 +26,7 @@ func (dirTestProvider) Stream(_ context.Context, _ agent.Request, emit func(agen
 }
 
 func TestSessionDirectoryNormalizationAndRegistryLookup(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	root := shortTempDir(t)
 	home := filepath.Join(root, "home")
@@ -149,8 +150,8 @@ func TestSessionDirectoryNormalizationAndRegistryLookup(t *testing.T) {
 }
 
 func TestDeleteSessionRemovesEmptyBucketDirAndPreservesNonEmptyDir(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
-	t.Setenv("HOME", t.TempDir())
 	root := shortTempDir(t)
 	home := filepath.Join(root, "home")
 	workSingle := filepath.Join(root, "work-single")
@@ -259,8 +260,8 @@ func TestDeleteSessionRemovesEmptyBucketDirAndPreservesNonEmptyDir(t *testing.T)
 }
 
 func TestDeleteSessionDirSafetyAndConcurrentCreateDelete(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
-	t.Setenv("HOME", t.TempDir())
 	root := shortTempDir(t)
 	home := filepath.Join(root, "home")
 	work := filepath.Join(root, "work")

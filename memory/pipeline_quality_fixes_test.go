@@ -13,6 +13,7 @@ import (
 )
 
 func TestParseTopicMapBulletHandlesNestedParensAndHealsCorruptedColons(t *testing.T) {
+	t.Parallel()
 	cards := []MemoryTopicCard{
 		{Slug: "gateway", Title: "CapGate 网关（功能已冻结）", Preview: "origin/main v1.3.0 基线"},
 		{Slug: "gopi", Title: "Dura 执行与守护层（原 gopi）", Preview: "Phase 0 租约止血"},
@@ -51,6 +52,7 @@ func TestParseTopicMapBulletHandlesNestedParensAndHealsCorruptedColons(t *testin
 }
 
 func TestSectionBoardInsertsNewSectionBeforeTrailingOpenItems(t *testing.T) {
+	t.Parallel()
 	initial := strings.Join([]string{
 		"# VisLearn",
 		"",
@@ -87,7 +89,7 @@ func TestSectionBoardInsertsNewSectionBeforeTrailingOpenItems(t *testing.T) {
 }
 
 func TestSessionScanSkipsDelegatedSubagentSessions(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	engine, store, _ := sessionEngine(t)
 
 	piRoot := filepath.Join(t.TempDir(), "pi-sessions")
@@ -167,6 +169,7 @@ func TestSessionScanSkipsDelegatedSubagentSessions(t *testing.T) {
 }
 
 func TestSessionStartTrimsPrimaryTopicAtByteBudget(t *testing.T) {
+	t.Parallel()
 	summary := "# Memory Summary\n\n## User Profile\n" + strings.Repeat("这是常驻全局记忆总览文本用于测试预算边界。", 220) + "\n"
 	var cardBody strings.Builder
 	cardBody.WriteString("# LabSim 实验主线\n\n")
@@ -202,7 +205,7 @@ func TestSessionStartTrimsPrimaryTopicAtByteBudget(t *testing.T) {
 }
 
 func TestSelectContextTopicsPreservesDeclaredRelatedOrder(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	engine, _, _ := sessionEngine(t)
 	cards := []MemoryTopicCard{
 		{Slug: "gateway", Title: "CapGate", Scopes: []string{"project:github.com/tsukisic/capgate"}, Related: []string{"gopi", "control"}, UpdatedAt: "2026-12-08T10:00:00Z", Body: "# gateway"},
@@ -254,7 +257,7 @@ func TestResolveMemoryScopeMapsUserHomeToGlobal(t *testing.T) {
 }
 
 func TestSnapshotStage2StateCancelsWhileLockHeld(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	engine, _, memRoot := sessionEngine(t)
 
 	topicsDir := filepath.Join(memRoot, filepath.FromSlash(memoryTopicsDir))

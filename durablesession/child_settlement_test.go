@@ -14,9 +14,9 @@ import (
 )
 
 func TestChildTurnLimitPreservesFollowUpAndDrainsHooks(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []sdk.QueueMode{sdk.QueueOne, sdk.QueueAll} {
 		t.Run(mode, func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir())
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			path := filepath.Join(t.TempDir(), "child.sqlite")

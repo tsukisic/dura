@@ -105,6 +105,7 @@ func TestWriterLockContentionPreventsOfflineSplitBrain(t *testing.T) {
 }
 
 func TestFileActivitySummaryReader(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// Empty or missing directory returns empty slice with nil error.
@@ -172,7 +173,7 @@ func TestFileActivitySummaryReader(t *testing.T) {
 }
 
 func TestOfflineMemoryCloseLogsUnlockFailure(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	lock, err := AcquireWriterLock(t.TempDir())
 	if err != nil {
 		t.Fatal(err)

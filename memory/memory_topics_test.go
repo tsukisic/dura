@@ -16,6 +16,7 @@ import (
 )
 
 func TestStage2ThinCoreTopicCardsAndSelectiveWorkspaceLoading(t *testing.T) {
+	t.Parallel()
 	engine, store, memRoot := sessionEngine(t)
 
 	// Seed two Stage 1 summaries from distinct domains (dura + lab-sim).
@@ -196,6 +197,7 @@ func TestStage2ThinCoreTopicCardsAndSelectiveWorkspaceLoading(t *testing.T) {
 }
 
 func TestStage2NeverSilentlyTruncatesOverHardBudget(t *testing.T) {
+	t.Parallel()
 	engine, store, memRoot := sessionEngine(t)
 	existingPath := filepath.Join(memRoot, memorySummaryFile)
 	existingContent := "# Memory Summary\n\n## User Profile\n- 原有完整薄核不可被静默截断。\n\n## User Preferences\n- ok\n\n## General Tips\n- ok\n\n## Topic Map\n- ok\n"
@@ -258,6 +260,7 @@ func TestStage2NeverSilentlyTruncatesOverHardBudget(t *testing.T) {
 }
 
 func TestStage1MisplacedCwdRoutesLessonToTopicScopeNotWrongRepo(t *testing.T) {
+	t.Parallel()
 	engine, store, _ := sessionEngine(t)
 	if _, err := engine.writeTopicCard(MemoryTopicCard{
 		Slug:      "algo-notes",
@@ -307,6 +310,7 @@ func TestStage1MisplacedCwdRoutesLessonToTopicScopeNotWrongRepo(t *testing.T) {
 }
 
 func TestHookSessionContextAdmitsWholeBlocksWithoutMidCardTruncation(t *testing.T) {
+	t.Parallel()
 	bigCardA := MemoryTopicCard{
 		Slug:     "gopi",
 		Title:    "gopi 执行引擎",
@@ -343,6 +347,7 @@ func TestHookSessionContextAdmitsWholeBlocksWithoutMidCardTruncation(t *testing.
 }
 
 func TestNormalizeStage2TopicUpdatesEnforcesMaxTopicsCap(t *testing.T) {
+	t.Parallel()
 	existing := make(map[string]MemoryTopicCard)
 	for i := 0; i < memoryMaxTopics-1; i++ {
 		slug := "topic-" + string(rune('a'+i))
@@ -360,6 +365,7 @@ func TestNormalizeStage2TopicUpdatesEnforcesMaxTopicsCap(t *testing.T) {
 }
 
 func TestStage2PaginationConsumesAllSameSecondSummariesAndExplicitEvents(t *testing.T) {
+	t.Parallel()
 	engine, store, memRoot := sessionEngine(t)
 	sumDir := filepath.Join(memRoot, memorySummariesDir)
 	if err := os.MkdirAll(sumDir, 0o700); err != nil {
@@ -440,6 +446,7 @@ func itoa2(n int) string {
 }
 
 func TestBrokenJSONIsRejectedInStage1AndStage2(t *testing.T) {
+	t.Parallel()
 	// Stage 2: broken JSON whose string value contains the 4 headings must NOT pass markdown fallback.
 	broken := `{"memory_summary":"# Memory Summary\n\n## User Profile\n- a\n\n## User Preferences\n- b\n\n## General Tips\n- c\n\n## Topic Map\n- d","topic_updates":[{"slug":"gopi"`
 	if _, err := parseStage2PlanReply(broken); err == nil {
@@ -469,6 +476,7 @@ func TestBrokenJSONIsRejectedInStage1AndStage2(t *testing.T) {
 }
 
 func TestSelectContextTopicsRespectsDeclaredRelatedPriorityAndReadFragments(t *testing.T) {
+	t.Parallel()
 	engine, _, memRoot := sessionEngine(t)
 	cards := []MemoryTopicCard{
 		{Slug: "algo-notes", Title: "算法与笔记", Scopes: []string{"project:github.com/example/notes-vault"}, Related: []string{"gateway", "gopi", "control"}, UpdatedAt: "2026-11-28T10:00:00Z", Body: "# algo-notes"},
@@ -505,6 +513,7 @@ func TestSelectContextTopicsRespectsDeclaredRelatedPriorityAndReadFragments(t *t
 }
 
 func TestStage2ActivityDigestLightCouplingAndPagination(t *testing.T) {
+	t.Parallel()
 	engine, store, _ := sessionEngine(t)
 	now := time.Date(2026, 11, 29, 4, 0, 0, 0, time.Local)
 	base := time.Date(2026, 11, 28, 0, 0, 0, 0, time.Local)

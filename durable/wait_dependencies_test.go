@@ -34,6 +34,7 @@ func dependencySleeper() durable.TaskDefinition {
 }
 
 func TestWaitTasksWakesWithTerminalDependencies(t *testing.T) {
+	t.Parallel()
 	for _, policy := range []durable.WaitPolicy{durable.WaitAny, durable.WaitAllSettled} {
 		t.Run(string(policy), func(t *testing.T) {
 			ctx := t.Context()
@@ -113,6 +114,7 @@ func TestWaitTasksWakesWithTerminalDependencies(t *testing.T) {
 }
 
 func TestWaitTasksChecksCyclesAndOwnership(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	r, err := durable.OpenMemory()
 	if err != nil {
@@ -189,6 +191,7 @@ func TestWaitTasksChecksCyclesAndOwnership(t *testing.T) {
 }
 
 func TestCancelWaiterLeavesUnownedDependencyLive(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	r, err := durable.OpenMemory()
 	if err != nil {
@@ -231,6 +234,7 @@ func TestCancelWaiterLeavesUnownedDependencyLive(t *testing.T) {
 }
 
 func TestWaitFailFastCancelsOtherOwnedDependencies(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	r, err := durable.OpenMemory()
 	if err != nil {
@@ -306,7 +310,7 @@ func TestWaitFailFastCancelsOtherOwnedDependencies(t *testing.T) {
 }
 
 func TestForegroundStopTracksOnlyEffectiveDependencies(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	r := openRuntime(t, filepath.Join(t.TempDir(), "foreground.sqlite"))
@@ -371,7 +375,7 @@ func TestForegroundStopTracksOnlyEffectiveDependencies(t *testing.T) {
 }
 
 func TestForegroundStopIgnoresUnrelatedTimers(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	now := time.Now()

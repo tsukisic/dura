@@ -39,6 +39,7 @@ func historyTexts(messages []agent.Message) []string {
 }
 
 func TestNativeEntriesHistoryForkAndCompactReopen(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "session.sqlite")
 	seeded := []transcript.Entry{
@@ -125,7 +126,7 @@ func TestNativeEntriesHistoryForkAndCompactReopen(t *testing.T) {
 }
 
 func TestSQLiteHistoryEditsPublishCommittedProjection(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "session.sqlite")
 	cfg := sdk.Config{Model: "default", Provider: historyProvider(func(_ context.Context, r agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
@@ -191,6 +192,7 @@ func TestSQLiteHistoryEditsPublishCommittedProjection(t *testing.T) {
 }
 
 func TestNavigateTreeRejectsChangedSQLiteHead(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "session.sqlite")
 	var s *Session
@@ -230,7 +232,6 @@ func TestNavigateTreeRejectsChangedSQLiteHead(t *testing.T) {
 
 func openHistoryTest(t *testing.T, path string, config sdk.Config) *Session {
 	t.Helper()
-	t.Setenv("HOME", t.TempDir())
 	s, err := Open(t.Context(), path, config)
 	if err != nil {
 		t.Fatal(err)
@@ -253,6 +254,7 @@ func (t *historyTool) Execute(_ context.Context, _ json.RawMessage, _ func(strin
 }
 
 func TestForkInsideToolTurnPreservesModelProtocol(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	tool := &historyTool{}
 	var requests []agent.Request
@@ -295,6 +297,7 @@ func TestForkInsideToolTurnPreservesModelProtocol(t *testing.T) {
 }
 
 func TestConversationConfigurationAppliesToNextRequest(t *testing.T) {
+	t.Parallel()
 	var requests []agent.Request
 	var conversation *Session
 	cfg := sdk.Config{Model: "first", System: "old instructions", Provider: historyProvider(
@@ -328,6 +331,7 @@ func TestConversationConfigurationAppliesToNextRequest(t *testing.T) {
 }
 
 func TestReopenKeepsCheckpointModelAndLaterSelection(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "session.sqlite")
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -384,7 +388,7 @@ func TestReopenKeepsCheckpointModelAndLaterSelection(t *testing.T) {
 }
 
 func TestReadSavedModelRecoversGenerationBeforeFirstTranscriptEntry(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "pending.sqlite")
 	const want = "gateway/pending"
@@ -425,7 +429,7 @@ func TestReadSavedModelRecoversGenerationBeforeFirstTranscriptEntry(t *testing.T
 }
 
 func TestAppendRecalledContextPersistsAndParticipatesInNextTurnAndFork(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "session.sqlite")
 	var seen []agent.Request
@@ -472,7 +476,7 @@ func TestAppendRecalledContextPersistsAndParticipatesInNextTurnAndFork(t *testin
 }
 
 func TestAppendRecalledContextOnUserLeafAndForkFromConflict(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "session.sqlite")
 	config := sdk.Config{Model: "test", Provider: historyProvider(func(_ context.Context, _ agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
@@ -516,7 +520,7 @@ func TestAppendRecalledContextOnUserLeafAndForkFromConflict(t *testing.T) {
 }
 
 func TestOpenRejectsDivergedEntriesAndStateHead(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "diverged.sqlite")
 	cfg := sdk.Config{
@@ -565,6 +569,7 @@ func TestOpenRejectsDivergedEntriesAndStateHead(t *testing.T) {
 }
 
 func TestTurnEndEventCarriesReplyCost(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	cost := 0.125
 	var events []agent.Event

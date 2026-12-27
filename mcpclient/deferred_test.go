@@ -57,7 +57,7 @@ func deferredToolNames(tools []agent.Tool) []string {
 }
 
 func TestPartitionAndApplyDeferredProxyThresholds(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	var tools []agent.Tool
 	for i := 9; i >= 1; i-- {
 		tools = append(tools, deferredTool("count", fmt.Sprint(i), true))
@@ -90,7 +90,7 @@ func TestPartitionAndApplyDeferredProxyThresholds(t *testing.T) {
 }
 
 func TestDeferredCallResolution(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	update, colliding := deferredTool("ops", "update", true), deferredTool("ops", "x_update", true)
 	update.fullName, colliding.fullName = "x_update", "x_x_update"
 	status, duplicate := deferredTool("ops", "status", true), deferredTool("other", "status", true)
@@ -135,7 +135,7 @@ func TestDeferredCallResolution(t *testing.T) {
 }
 
 func TestDeferredCallForwardsContextProgressAndResult(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	target := deferredTool("srv", "target", false)
@@ -161,7 +161,7 @@ func TestDeferredCallForwardsContextProgressAndResult(t *testing.T) {
 }
 
 func TestDeferredProxyReadOnlyDefenseInDepth(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	read := deferredTool("large", "read", true)
 	write := deferredTool("large", "write", false)
 	unknown := deferredTool("large", "unknown", true)
@@ -230,7 +230,7 @@ func searchDeferred(t *testing.T, tool agent.Tool, args string) searchResponse {
 }
 
 func TestDeferredSearchOrderingAndLimit(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	var tools []agent.Tool
 	for i := 29; i >= 1; i-- {
 		tool := deferredTool("srv", fmt.Sprintf("item_%02d", i), true)
@@ -262,7 +262,7 @@ func TestDeferredSearchOrderingAndLimit(t *testing.T) {
 }
 
 func TestDeferredSearchSerializedBudget(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	for _, tc := range []struct {
 		name, description, schemaPad string
 		tools, returned              int
@@ -306,7 +306,7 @@ func TestDeferredSearchSerializedBudget(t *testing.T) {
 }
 
 func TestWithDeferredCatalogReplacesInheritedBlock(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	const inherited = "Keep this.\n\n<deferred_mcp_tools>\n- parent: private\n</deferred_mcp_tools>\nUse mcp_tool_search to inspect input schemas and mcp_tool_call to execute tools listed in <deferred_mcp_tools>.\n\nKeep this too."
 	tool := deferredTool("child", "visible", true)
 	proxy := ApplyDeferredProxy([]agent.Tool{tool}, true, DeferredOptions{MaxEagerSchemaBytes: 1})

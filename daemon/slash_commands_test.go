@@ -202,9 +202,6 @@ func startSlashTestDaemon(t *testing.T, prov agent.Provider, defaultMode string,
 			t.Fatal(err)
 		}
 	}
-	t.Setenv("HOME", home)
-	t.Setenv("DURA_DATA_DIR", dataDir)
-	t.Setenv("DURA_MEMORY_DIR", memDir)
 	var openMemoryHost func(context.Context, string) (daemon.MemoryHost, error)
 	if withMemory {
 		openMemoryHost = memoryhost.Opener(memoryhost.Options{MemoryDir: memDir})
@@ -243,6 +240,7 @@ func startSlashTestDaemon(t *testing.T, prov agent.Provider, defaultMode string,
 }
 
 func TestACPSlashCommandsAdvertiseAndModePolicyHotSwitch(t *testing.T) {
+	t.Parallel()
 	var seenTools []agent.ToolSpec
 	var mu sync.Mutex
 	prov := &cwScriptedProvider{
@@ -375,6 +373,7 @@ func TestACPSlashCommandsAdvertiseAndModePolicyHotSwitch(t *testing.T) {
 }
 
 func TestACPSlashCommandsLoopAndDaemonApprove(t *testing.T) {
+	t.Parallel()
 	prov := &cwScriptedProvider{
 		cw: 64000,
 		fn: func(_ context.Context, _ agent.Request) (agent.Reply, error) {
@@ -497,6 +496,7 @@ func TestACPSlashCommandsLoopAndDaemonApprove(t *testing.T) {
 }
 
 func TestACPSlashCommandsBtwAndContext(t *testing.T) {
+	t.Parallel()
 	var (
 		mu       sync.Mutex
 		requests []agent.Request
@@ -580,6 +580,7 @@ func TestACPSlashCommandsBtwAndContext(t *testing.T) {
 }
 
 func TestACPSlashCommandsRecallMinimalPrivilegeBoundsAndInjection(t *testing.T) {
+	t.Parallel()
 	var (
 		mu             sync.Mutex
 		recallStep     int
@@ -750,6 +751,7 @@ func TestACPSlashCommandsRecallMinimalPrivilegeBoundsAndInjection(t *testing.T) 
 }
 
 func TestACPSlashCommandsRewindNonDestructiveProjectionTree(t *testing.T) {
+	t.Parallel()
 	prov := &cwScriptedProvider{
 		cw: 64000,
 		fn: func(_ context.Context, req agent.Request) (agent.Reply, error) {
@@ -844,6 +846,7 @@ func TestACPSlashCommandsRewindNonDestructiveProjectionTree(t *testing.T) {
 }
 
 func TestACPSlashCommandsConcurrentModeAndPendingReconcile(t *testing.T) {
+	t.Parallel()
 	prov := &cwScriptedProvider{
 		cw: 64000,
 		fn: func(_ context.Context, _ agent.Request) (agent.Reply, error) {
@@ -954,6 +957,7 @@ func TestACPSlashCommandsConcurrentModeAndPendingReconcile(t *testing.T) {
 }
 
 func TestACPSlashCommandsLoopPolicyInheritanceOnExecution(t *testing.T) {
+	t.Parallel()
 	var (
 		mu             sync.Mutex
 		queueToolNames []string
@@ -1045,6 +1049,7 @@ func TestACPSlashCommandsLoopPolicyInheritanceOnExecution(t *testing.T) {
 }
 
 func TestACPSlashCommandsDaemonApproveGuardsAndChildJournalUnfreeze(t *testing.T) {
+	t.Parallel()
 	prov := &cwScriptedProvider{
 		cw: 64000,
 		fn: func(_ context.Context, _ agent.Request) (agent.Reply, error) {
@@ -1082,6 +1087,7 @@ func TestACPSlashCommandsDaemonApproveGuardsAndChildJournalUnfreeze(t *testing.T
 }
 
 func TestACPSlashCommandsBtwCancelDuringPeerTurnAndRecallFallbackCap(t *testing.T) {
+	t.Parallel()
 	mainStarted := make(chan struct{}, 1)
 	releaseMain := make(chan struct{})
 	btwStarted := make(chan struct{}, 1)

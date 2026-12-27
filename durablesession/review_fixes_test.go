@@ -57,6 +57,7 @@ func (t rfSimpleTool) Execute(ctx context.Context, args json.RawMessage, _ func(
 // Querying a terminal key or hitting ErrBusy on PromptWithKey must NOT clobber
 // the existing s.pin belonging to a parked generation.
 func TestPromptWithKeyPreservesParkedPinOnDedupAndBusy(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "pin.sqlite")
 
@@ -162,7 +163,7 @@ func TestPromptWithKeyPreservesParkedPinOnDedupAndBusy(t *testing.T) {
 // When a foreground generation waits on a subscribed child submission and the
 // background scheduler exits with an error, Prompt must return that error immediately rather than hanging.
 func TestForegroundWaitObservesBackgroundSchedulerExit(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	dbPath := filepath.Join(t.TempDir(), "bg-exit.sqlite")
@@ -287,6 +288,7 @@ func TestForegroundWaitObservesBackgroundSchedulerExit(t *testing.T) {
 // Both persisted PreToolDeny and persisted UpdatedInput overwrite remain strictly
 // enforced when reopening a session with Hooks == nil.
 func TestPreToolUsePersistedDecisionEnforcedWithoutHooksOnReopen(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "pretool-reopen.sqlite")
 
@@ -422,7 +424,7 @@ func TestPreToolUsePersistedDecisionEnforcedWithoutHooksOnReopen(t *testing.T) {
 // receives every new user entry in submission order, merges returned contexts,
 // and commits each submission route with its checkpoint.
 func TestBeforePromptRoutesAllQueueAllEntriesInOrder(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	dbPath := filepath.Join(t.TempDir(), "queueall-hooks.sqlite")
@@ -599,7 +601,7 @@ func TestBeforePromptRoutesAllQueueAllEntriesInOrder(t *testing.T) {
 // Prompt returns immediately, Close returns within the bounded drain (<1s),
 // and queue overflow drops non-blockingly with hook_notify_dropped trace events.
 func TestAsyncNotifyHooksNeverBlockPromptOrClose(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	dbPath := filepath.Join(t.TempDir(), "notify-nonblock.sqlite")

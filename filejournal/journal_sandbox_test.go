@@ -20,6 +20,7 @@ func (stubRunner) Run(_ context.Context, _, _ string, _ time.Duration, _ func(st
 func (stubRunner) Close() error { return nil }
 
 func TestFileJournalSandboxRelativeReopenAndParentSymlinkSubstitution(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	root := t.TempDir()
 	canonRoot, err := filepath.EvalSymlinks(root)

@@ -63,7 +63,7 @@ func (f fakeReadOnlyMCPTool) Execute(context.Context, json.RawMessage, func(stri
 }
 
 func TestSendSubagentMultiTurnMemoryAndWaitAny(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	workDir := t.TempDir()
@@ -248,6 +248,7 @@ func TestSendSubagentMultiTurnMemoryAndWaitAny(t *testing.T) {
 }
 
 func TestMaxDepth1HardBlockAndReadOnlyParentDeniesWritableChild(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	workDir := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "depth1.sqlite")
@@ -335,6 +336,7 @@ func TestMaxDepth1HardBlockAndReadOnlyParentDeniesWritableChild(t *testing.T) {
 }
 
 func TestMaxDepth2MaxConcurrency1NestedWaitAndSignalRecovery(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	workDir := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "nested.sqlite")
@@ -480,6 +482,7 @@ func TestMaxDepth2MaxConcurrency1NestedWaitAndSignalRecovery(t *testing.T) {
 }
 
 func TestUnifiedWriteDirectoryLeasesAliasesAndFileJournalRecovery(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	workDir := t.TempDir()
 	dirA := filepath.Join(workDir, "dirA")
@@ -713,8 +716,8 @@ func TestUnifiedWriteDirectoryLeasesAliasesAndFileJournalRecovery(t *testing.T) 
 }
 
 func TestCancelAbortCloseResumeAndLockFreeInspect(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	t.Setenv("HOME", t.TempDir())
 	workDir := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "lifecycle.sqlite")
 	tracePath := filepath.Join(t.TempDir(), "trace.jsonl")
@@ -933,6 +936,7 @@ func TestCancelAbortCloseResumeAndLockFreeInspect(t *testing.T) {
 }
 
 func TestCancelVsCompleteRaceConsistency(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	workDir := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "race.sqlite")

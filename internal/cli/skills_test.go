@@ -73,59 +73,55 @@ func TestSkillCLIRequestsAcrossEngines(t *testing.T) {
 		fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
 	}))
 	defer server.Close()
-	for _, engine := range []string{"durable"} {
-		t.Run(engine, func(t *testing.T) {
-			for _, tc := range []struct {
-				name, input, wantInput string
-				flags, want, absent    []string
-			}{
-				{"untrusted", "/skill:personal patch", "Personal skill body\n</skill>\n\npatch",
-					[]string{"--no-approve"}, []string{"Personal system marker", "Personal append marker", "Context marker", "Personal skill marker", "<cwd>"},
-					[]string{"Project system marker", "Project append marker", "Project skill marker", "Private skill marker"}},
-				{"trusted", "/skill:project sample patch", "Project skill body\n</skill>\n\nsample patch",
-					[]string{"--approve"}, []string{"Project system marker", "Project append marker", "Context marker", "Project skill marker", "Personal skill marker"},
-					[]string{"Personal system marker", "Personal append marker", "Private skill marker"}},
-				{"cli", "/skill:private", "Private skill body\n</skill>",
-					[]string{"--approve", "-nc", "-ns", "--skill", privateSkill, "--system-prompt", "cli-system.txt", "--append-system-prompt", "cli-append.txt", "--append-system-prompt", "inline append"},
-					[]string{"CLI system marker", "CLI append marker", "inline append", "<cwd>"},
-					[]string{"Project system marker", "Project append marker", "Context marker", "Project skill marker", "Personal skill marker", "Private skill marker"}},
-				{"no-reader", "/skill:private", "Private skill body\n</skill>", []string{"--approve", "--no-builtin-tools"},
-					[]string{"Project system marker", "Context marker"}, []string{"<available_skills>"}},
-			} {
-				t.Run(tc.name, func(t *testing.T) {
-					base := []string{"--mode", "text", "--no-session", "--offline",
-						"--api", "openai-completions", "--base-url", server.URL + "/v1", "--model", "fixture", "--api-key", "fixture"}
-					if err := Run(t.Context(), append(append(base, tc.flags...), tc.input), in, out, io.Discard); err != nil {
-						t.Fatal(err)
+	for _, tc := range []struct {
+		name, input, wantInput string
+		flags, want, absent    []string
+	}{
+		{"untrusted", "/skill:personal patch", "Personal skill body\n</skill>\n\npatch",
+			[]string{"--no-approve"}, []string{"Personal system marker", "Personal append marker", "Context marker", "Personal skill marker", "<cwd>"},
+			[]string{"Project system marker", "Project append marker", "Project skill marker", "Private skill marker"}},
+		{"trusted", "/skill:project sample patch", "Project skill body\n</skill>\n\nsample patch",
+			[]string{"--approve"}, []string{"Project system marker", "Project append marker", "Context marker", "Project skill marker", "Personal skill marker"},
+			[]string{"Personal system marker", "Personal append marker", "Private skill marker"}},
+		{"cli", "/skill:private", "Private skill body\n</skill>",
+			[]string{"--approve", "-nc", "-ns", "--skill", privateSkill, "--system-prompt", "cli-system.txt", "--append-system-prompt", "cli-append.txt", "--append-system-prompt", "inline append"},
+			[]string{"CLI system marker", "CLI append marker", "inline append", "<cwd>"},
+			[]string{"Project system marker", "Project append marker", "Context marker", "Project skill marker", "Personal skill marker", "Private skill marker"}},
+		{"no-reader", "/skill:private", "Private skill body\n</skill>", []string{"--approve", "--no-builtin-tools"},
+			[]string{"Project system marker", "Context marker"}, []string{"<available_skills>"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := []string{"--mode", "text", "--no-session", "--offline",
+				"--api", "openai-completions", "--base-url", server.URL + "/v1", "--model", "fixture", "--api-key", "fixture"}
+			if err := Run(t.Context(), append(append(base, tc.flags...), tc.input), in, out, io.Discard); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case req := <-wire:
+				var system, user string
+				for _, msg := range req.Messages {
+					if msg.Role == "system" {
+						_ = json.Unmarshal(msg.Content, &system)
 					}
-					select {
-					case req := <-wire:
-						var system, user string
-						for _, msg := range req.Messages {
-							if msg.Role == "system" {
-								_ = json.Unmarshal(msg.Content, &system)
-							}
-							if msg.Role == "user" {
-								_ = json.Unmarshal(msg.Content, &user)
-							}
-						}
-						if !strings.Contains(user, tc.wantInput) {
-							t.Fatalf("user prompt = %q, want %q", user, tc.wantInput)
-						}
-						for _, want := range tc.want {
-							if !strings.Contains(system, want) {
-								t.Errorf("system prompt missing %q: %s", want, system)
-							}
-						}
-						for _, absent := range tc.absent {
-							if strings.Contains(system, absent) {
-								t.Errorf("system prompt contains %q: %s", absent, system)
-							}
-						}
-					default:
-						t.Fatal("CLI made no provider request")
+					if msg.Role == "user" {
+						_ = json.Unmarshal(msg.Content, &user)
 					}
-				})
+				}
+				if !strings.Contains(user, tc.wantInput) {
+					t.Fatalf("user prompt = %q, want %q", user, tc.wantInput)
+				}
+				for _, want := range tc.want {
+					if !strings.Contains(system, want) {
+						t.Errorf("system prompt missing %q: %s", want, system)
+					}
+				}
+				for _, absent := range tc.absent {
+					if strings.Contains(system, absent) {
+						t.Errorf("system prompt contains %q: %s", absent, system)
+					}
+				}
+			default:
+				t.Fatal("CLI made no provider request")
 			}
 		})
 	}
