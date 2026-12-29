@@ -484,6 +484,11 @@ func TestDurableTUICancellationScopes(t *testing.T) {
 	ui := startDurableTUI(t, convo)
 	ui.submit("Wait for two approvals.")
 	ui.until(func() bool { return ui.m.activity == "Waiting for model" })
+	select {
+	case <-started:
+	case <-ui.ctx.Done():
+		t.Fatal(ui.ctx.Err())
+	}
 	ui.press(tea.KeyEsc)
 	ui.until(func() bool { return strings.Contains(ui.view(), "Work saved for /resume") })
 	if !ui.observedError(context.Canceled) || !ui.m.sessionStatus.HasPending || ui.m.busy() || len(cleanups) != 0 {

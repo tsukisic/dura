@@ -325,7 +325,7 @@ func (h *toolHost) publishHooks(adapter *hooks.CommandAdapter, diags []hooks.Dia
 	if h.approvalPrompter != nil {
 		prompter = h.approvalPrompter
 	} else if h.ui != nil {
-		prompter = toolruntime.NewTUIApprovalPrompter(h.ui)
+		prompter = newTUIApprovalPrompter(h.ui)
 	}
 	var mw durablesession.HookMiddleware
 	if h.runtime != nil && h.runtime.approvalState != nil {

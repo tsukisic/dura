@@ -25,6 +25,13 @@ func (s *Store) AddScheduledJob(ctx context.Context, job ScheduledJob) (Schedule
 	if job.CreatedAt == "" {
 		job.CreatedAt = formatTS(now)
 	}
+	if strings.TrimSpace(job.NextRunAt) == "" {
+		nextAt, err := ParseSchedule(job.Schedule, now)
+		if err != nil {
+			return ScheduledJob{}, fmt.Errorf("scheduled job %s: %w", job.ID, err)
+		}
+		job.NextRunAt = formatTS(nextAt)
+	}
 	job.UpdatedAt = formatTS(now)
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO scheduled_jobs (
@@ -44,6 +51,9 @@ func (s *Store) AddScheduledJob(ctx context.Context, job ScheduledJob) (Schedule
 		job.ID, job.Name, job.Schedule, job.CWD, job.Prompt, job.ExecMode,
 		job.Model, job.PolicyJSON, boolToInt(job.Enabled), job.NextRunAt, job.LastRunAt, job.CreatedAt, job.UpdatedAt,
 	)
+	if err == nil {
+		s.markJobsMutatedLocked()
+	}
 	return job, err
 }
 
@@ -80,6 +90,9 @@ func (s *Store) DeleteScheduledJob(ctx context.Context, id string) (bool, error)
 		return false, err
 	}
 	n, _ := res.RowsAffected()
+	if n > 0 {
+		s.markJobsMutatedLocked()
+	}
 	return n > 0, nil
 }
 
@@ -88,13 +101,36 @@ func (s *Store) DeleteScheduledJob(ctx context.Context, id string) (bool, error)
 func (s *Store) AdvanceDueJobs(ctx context.Context, now time.Time, computeNext func(schedule string, from time.Time) (time.Time, error)) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	nowStr := formatTS(now)
+	dv, err := s.dataVersionLocked(ctx)
+	if err != nil {
+		return 0, err
+	}
+	curVer := dbTableVersion{localSeq: s.jobsSeq, dataVersion: dv}
+	if s.jobsNextValid && s.jobsNextVer == curVer {
+		if !s.jobsHasEnabled || nowStr < s.jobsEarliestTS {
+			return 0, nil
+		}
+	} else {
+		var minNext sql.NullString
+		if err := s.db.QueryRowContext(ctx, `SELECT MIN(next_run_at) FROM scheduled_jobs WHERE enabled != 0`).Scan(&minNext); err != nil {
+			return 0, err
+		}
+		s.jobsNextValid = true
+		s.jobsNextVer = curVer
+		s.jobsHasEnabled = minNext.Valid
+		s.jobsEarliestTS = minNext.String
+		if !s.jobsHasEnabled || nowStr < s.jobsEarliestTS {
+			return 0, nil
+		}
+	}
+
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	nowStr := formatTS(now)
 	rows, err := tx.QueryContext(ctx, `
 		SELECT id, name, schedule, cwd, prompt, exec_mode, model, policy_json, next_run_at
 		FROM scheduled_jobs
@@ -117,6 +153,9 @@ func (s *Store) AdvanceDueJobs(ctx context.Context, now time.Time, computeNext f
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return 0, err
+	}
+	if len(due) == 0 {
+		return 0, nil
 	}
 
 	inserted := 0
@@ -149,7 +188,14 @@ func (s *Store) AdvanceDueJobs(ctx context.Context, now time.Time, computeNext f
 			return 0, err
 		}
 	}
-	return inserted, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	s.markJobsMutatedLocked()
+	if inserted > 0 {
+		s.markQueueMutatedLocked()
+	}
+	return inserted, nil
 }
 
 // EnqueueEvent idempotently inserts one event into event_queue (default exec_mode = workspace-write).
@@ -174,6 +220,9 @@ func (s *Store) EnqueueEvent(ctx context.Context, ev QueueEvent) (bool, error) {
 		return false, err
 	}
 	n, _ := res.RowsAffected()
+	if n > 0 {
+		s.markQueueMutatedLocked()
+	}
 	return n > 0, nil
 }
 
@@ -201,6 +250,14 @@ func (s *Store) ClaimNextQueuedEvent(
 ) (QueueEvent, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	dv, err := s.dataVersionLocked(ctx)
+	if err != nil {
+		return QueueEvent{}, false, err
+	}
+	curVer := dbTableVersion{localSeq: s.queueSeq, dataVersion: dv}
+	if s.claimEmptyOK && s.claimEmptyVer == curVer && s.claimEmptyRuns == s.runsSeq {
+		return QueueEvent{}, false, nil
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return QueueEvent{}, false, err
@@ -222,6 +279,9 @@ func (s *Store) ClaimNextQueuedEvent(
 		LIMIT 1`, QueueStatusQueued, QueueStatusRunning, RunStateActive, RunStateBackoff, RunStateParked)
 	ev, err := scanQueueEvent(row)
 	if errors.Is(err, sql.ErrNoRows) {
+		s.claimEmptyOK = true
+		s.claimEmptyVer = curVer
+		s.claimEmptyRuns = s.runsSeq
 		return QueueEvent{}, false, nil
 	}
 	if err != nil {
@@ -257,6 +317,7 @@ func (s *Store) ClaimNextQueuedEvent(
 	if err := tx.Commit(); err != nil {
 		return QueueEvent{}, false, err
 	}
+	s.markQueueMutatedLocked()
 	return ev, true, nil
 }
 
@@ -278,6 +339,18 @@ func (s *Store) GetQueueEvent(ctx context.Context, id string) (QueueEvent, bool,
 func (s *Store) ListQueueEvents(ctx context.Context, statuses ...string) ([]QueueEvent, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	onlyRunning := len(statuses) == 1 && statuses[0] == QueueStatusRunning
+	var curVer dbTableVersion
+	if onlyRunning {
+		dv, err := s.dataVersionLocked(ctx)
+		if err != nil {
+			return nil, err
+		}
+		curVer = dbTableVersion{localSeq: s.queueSeq, dataVersion: dv}
+		if s.runningEmptyOK && s.runningEmptyVer == curVer {
+			return nil, nil
+		}
+	}
 	query := `SELECT ` + queueEventCols + ` FROM event_queue`
 	var args []any
 	if len(statuses) > 0 {
@@ -302,7 +375,14 @@ func (s *Store) ListQueueEvents(ctx context.Context, statuses ...string) ([]Queu
 		}
 		out = append(out, ev)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if onlyRunning && len(out) == 0 {
+		s.runningEmptyOK = true
+		s.runningEmptyVer = curVer
+	}
+	return out, nil
 }
 
 // SettleQueueEvent settles a running queue event at most once.
@@ -320,6 +400,9 @@ func (s *Store) SettleQueueEvent(ctx context.Context, id, finalStatus, summary, 
 		return false, err
 	}
 	n, _ := res.RowsAffected()
+	if n > 0 {
+		s.markQueueMutatedLocked()
+	}
 	return n > 0, nil
 }
 

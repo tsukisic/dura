@@ -155,7 +155,11 @@ func (c *commandSet) Run(ctx context.Context, name, args string) (string, error)
 			}
 			return dst, nil
 		}
-		return dst, c.session.ForkSession(ctx, dst, "", "at")
+		if err := c.session.ForkSession(ctx, dst, "", "at"); err != nil {
+			return "", err
+		}
+		c.syncTreeModel()
+		return dst, nil
 	case "session":
 		return c.sessionInfo()
 	case "export":
@@ -238,7 +242,20 @@ func (c *commandSet) rewindCommand(ctx context.Context, args string) (string, er
 	if err := c.session.Fork(ctx, plan.TargetEntryID); err != nil {
 		return "", err
 	}
+	c.syncTreeModel()
 	return transcript.FormatRewindResult(plan, c.session.Head()), nil
+}
+
+// NavigateTree selects a transcript branch without holding the host/model-control
+// locks across the durable session mutation, then syncs the restored model into
+// the subagent TreeManager.
+func (c *commandSet) NavigateTree(ctx context.Context, id string, options transcript.TreeOptions) (string, error) {
+	draft, err := c.session.NavigateTree(ctx, id, options)
+	if err != nil {
+		return "", err
+	}
+	c.syncTreeModel()
+	return draft, nil
 }
 
 func (c *commandSet) ForkAt(ctx context.Context, id string) (string, error) {
@@ -253,7 +270,11 @@ func (c *commandSet) ForkAt(ctx context.Context, id string) (string, error) {
 			return "", err
 		}
 		dst := filepath.Join(dir, time.Now().Format("20060102-150405")+"-"+rand.Text()+c.suffix())
-		return dst, c.session.ForkSession(ctx, dst, entry.ID, "before")
+		if err := c.session.ForkSession(ctx, dst, entry.ID, "before"); err != nil {
+			return "", err
+		}
+		c.syncTreeModel()
+		return dst, nil
 	}
 	return "", fmt.Errorf("unknown user message %q", id)
 }

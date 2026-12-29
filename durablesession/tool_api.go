@@ -43,6 +43,13 @@ type Options struct {
 	// child conversation's submission. The callback must not block the writer
 	// or open a runtime transaction.
 	OnChildSettled func(sub durable.TurnSubmission, summary string)
+	// MaxTurns bounds consecutive model turns for the root conversation.
+	// Zero applies DefaultRootMaxTurns; negative disables the bound.
+	MaxTurns int
+	// DoomLoopThreshold stops a conversation after this many consecutive
+	// identical all-error tool rounds. Zero applies DefaultDoomLoopThreshold;
+	// negative disables the guard.
+	DoomLoopThreshold int
 }
 
 // OpenWithOptions opens a durable session with application task definitions.

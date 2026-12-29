@@ -3,6 +3,7 @@ package durable
 import "testing"
 
 func TestSubmissionInputIdentity(t *testing.T) {
+	t.Parallel()
 	original := []byte(`{"id":9007199254740992,"items":[1,2]}`)
 	for _, tc := range []struct {
 		input string

@@ -41,6 +41,7 @@ func (r *fakeChildSandboxRunner) Close() error {
 }
 
 func TestSandboxParentVsSubagentWriteLeasesAndBashEditSameTurnRetention(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	workDir := t.TempDir()
 	canonWork, err := filepath.EvalSymlinks(workDir)
@@ -229,6 +230,7 @@ func (h *capturePolicyHooks) SubagentStop(context.Context, durablesession.Subage
 }
 
 func TestSandboxSubagentInheritsPreToolPolicyHooksAndProtectedPaths(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	workDir := t.TempDir()
 	canonWork, err := filepath.EvalSymlinks(workDir)

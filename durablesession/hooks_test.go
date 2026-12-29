@@ -39,6 +39,7 @@ func (f *funcTool) Execute(ctx context.Context, args json.RawMessage, _ func(str
 }
 
 func TestHooksSessionStartPersistsAcrossTurnsAndReopen(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "session-start.sqlite")
 
@@ -117,7 +118,7 @@ func TestHooksSessionStartPersistsAcrossTurnsAndReopen(t *testing.T) {
 }
 
 func TestHooksBeforePromptDeduplicatesToolLoopsAndReplaysAfterCrash(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	afterRouteCtx, cancelAfterRoute := context.WithCancel(ctx)
@@ -269,6 +270,7 @@ func TestHooksBeforePromptDeduplicatesToolLoopsAndReplaysAfterCrash(t *testing.T
 }
 
 func TestHooksPreToolUseDenyOverwriteFailPoliciesAndFingerprint(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("deny and fail-closed never execute underlying tool and preserve fingerprint", func(t *testing.T) {
@@ -286,16 +288,6 @@ func TestHooksPreToolUseDenyOverwriteFailPoliciesAndFingerprint(t *testing.T) {
 				return []agent.Block{{Type: "text", Text: "SHOULD_NOT_RUN"}}, nil
 			},
 		}
-		// Compute pre-Phase-4 fingerprint formula to verify tool is never wrapped.
-		wantDesc, _ := json.Marshal(struct {
-			Spec    agent.ToolSpec
-			Type    string
-			Version string
-			Replay  durable.ReplayPolicy
-		}{tool.Spec(), fmt.Sprintf("%T", tool), "", durable.ReplayUnsafe})
-		wantFP := sha256.Sum256(wantDesc)
-		_ = wantFP
-
 		var mode atomic.Int32 // 1 = explicit deny, 2 = fail-closed error
 		mode.Store(1)
 		hooks := durablesession.HookFuncs{
@@ -511,6 +503,7 @@ func TestHooksPreToolUseDenyOverwriteFailPoliciesAndFingerprint(t *testing.T) {
 }
 
 func TestHooksPostToolUseOrderingAndTurnEndStatuses(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "post-tool.sqlite")
 
@@ -635,7 +628,7 @@ func TestHooksPostToolUseOrderingAndTurnEndStatuses(t *testing.T) {
 }
 
 func TestPromptCacheVariantBConstantSystemAnchorAndNoTranscriptPollution(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "prompt-cache-b.sqlite")
 

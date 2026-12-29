@@ -448,6 +448,19 @@ func (f *StandardSessionFactory) OpenSession(ctx context.Context, params Session
 		sOpts.Trace = rt.traceRec
 	}
 
+	prevOnOpen := sOpts.OnOpen
+	sOpts.OnOpen = func(ds *durablesession.Session) error {
+		// The background scheduler starts after OnOpen. Restore the persisted
+		// model into TreeManager before AttachSession/startup so recovered
+		// background subagents cannot resolve an empty child model and fault.
+		if restored := ds.Model(); restored != "" && restored != rt.model {
+			rt.treeMgr.UpdateConfig(rt.prov, restored, "", nil)
+		}
+		if prevOnOpen != nil {
+			return prevOnOpen(ds)
+		}
+		return nil
+	}
 	var ds *durablesession.Session
 	if params.Owner != nil {
 		ds, err = durablesession.OpenWithOwner(ctx, params.Owner, cfg, sOpts)
@@ -471,6 +484,15 @@ func (f *StandardSessionFactory) OpenSession(ctx context.Context, params Session
 
 	backend, journal, _, _ := rt.cand.TakeResources()
 	session.ds = ds
+	// A restored session may carry a persisted model even when the open call
+	// supplied no model (for example DuraLocal sessions with deferred model
+	// selection). Seed the TreeManager from the restored selection before the
+	// session becomes visible to callers.
+	if restored := ds.Model(); restored != "" && restored != rt.model {
+		session.mu.Lock()
+		session.syncTreeConfigLocked()
+		session.mu.Unlock()
+	}
 	session.backend = backend
 	session.journal = journal
 	return session, nil

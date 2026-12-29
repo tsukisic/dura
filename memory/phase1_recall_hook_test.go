@@ -9,7 +9,6 @@ import (
 )
 
 func TestHookDuraEventsAndHostAlias(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
 	fixture := newHookFixture(t)
 	if err := SaveConfig(os.Getenv(dataDirEnv), Config{JevEndpoint: "http://127.0.0.1:1"}); err != nil {
 		t.Fatal(err)

@@ -165,7 +165,11 @@ func (c *commandSet) OpenSession(ctx context.Context, path string) error {
 	}
 	if c.openProjectSession == nil {
 		if target == cwd {
-			return c.session.Switch(ctx, path)
+			if err := c.session.Switch(ctx, path); err != nil {
+				return err
+			}
+			c.syncTreeModel()
+			return nil
 		}
 		return errors.New("project session switching is unavailable")
 	}

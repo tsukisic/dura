@@ -407,6 +407,121 @@ type sessionScanner struct {
 	force              bool
 	baselineOnFirstRun bool
 	filterTransient    bool
+	duraSource         DuraSessionSource
+	agMetaCache        map[string]map[string]string
+	scopeCache         map[string]string
+	watermarks         map[string]watermark
+	watermarksLoaded   bool
+	pendingRoutes      map[string]struct{}
+	routesLoaded       bool
+}
+
+func (s *sessionScanner) preloadScanState(ctx context.Context) error {
+	if s.engine == nil || s.engine.store == nil {
+		return nil
+	}
+	rows, err := s.engine.store.db.QueryContext(ctx, `SELECT key, COALESCE(cursor_ts, ''), COALESCE(cursor_offset, 0),
+			COALESCE(prefix_fingerprint, ''), status, COALESCE(retry_count, 0),
+			COALESCE(last_error, ''), COALESCE(updated_at, '')
+		FROM watermarks WHERE job_id = ?`, sessionScanJob)
+	if err != nil {
+		return err
+	}
+	wms := make(map[string]watermark)
+	for rows.Next() {
+		row := watermark{JobID: sessionScanJob}
+		if err := rows.Scan(&row.Key, &row.CursorTS, &row.CursorOffset, &row.PrefixFingerprint,
+			&row.Status, &row.RetryCount, &row.LastError, &row.UpdatedAt); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		wms[row.Key] = row
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	s.watermarks = wms
+	s.watermarksLoaded = true
+
+	rRows, err := s.engine.store.db.QueryContext(ctx, `SELECT DISTINCT session_id FROM route_events`)
+	if err != nil {
+		return err
+	}
+	pending := make(map[string]struct{})
+	for rRows.Next() {
+		var sid string
+		if err := rRows.Scan(&sid); err != nil {
+			_ = rRows.Close()
+			return err
+		}
+		pending[sid] = struct{}{}
+	}
+	if err := errors.Join(rRows.Err(), rRows.Close()); err != nil {
+		return err
+	}
+	s.pendingRoutes = pending
+	s.routesLoaded = true
+	return nil
+}
+
+func (s *sessionScanner) getWatermark(ctx context.Context, key string) (watermark, bool, error) {
+	if s.watermarksLoaded {
+		wm, ok := s.watermarks[key]
+		return wm, ok, nil
+	}
+	return loadWatermark(ctx, s.engine.store, sessionScanJob, key)
+}
+
+func (s *sessionScanner) putWatermark(ctx context.Context, row watermark) error {
+	if err := saveWatermark(ctx, s.engine.store, row); err != nil {
+		return err
+	}
+	if s.watermarksLoaded && row.JobID == sessionScanJob {
+		s.watermarks[row.Key] = row
+	}
+	return nil
+}
+
+func (s *sessionScanner) hasPendingRouteEvents(ctx context.Context, sessionID string) (bool, error) {
+	if s.routesLoaded {
+		_, ok := s.pendingRoutes[sessionID]
+		return ok, nil
+	}
+	var pending bool
+	err := s.engine.store.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM route_events WHERE session_id = ?)`,
+		sessionID).Scan(&pending)
+	return pending, err
+}
+
+func (s *sessionScanner) lookupAgMetaCwd(metaPath, sessionID string) string {
+	if metaPath == "" || sessionID == "" {
+		return ""
+	}
+	if s.agMetaCache == nil {
+		s.agMetaCache = make(map[string]map[string]string)
+	}
+	table, loaded := s.agMetaCache[metaPath]
+	if !loaded {
+		table = loadAntigravityMetaMap(metaPath)
+		s.agMetaCache[metaPath] = table
+	}
+	return table[sessionID]
+}
+
+func (s *sessionScanner) lookupScopeForCwd(cwd string) string {
+	cwd = strings.TrimSpace(cwd)
+	if cwd == "" {
+		return ""
+	}
+	if s.scopeCache == nil {
+		s.scopeCache = make(map[string]string)
+	}
+	if cached, ok := s.scopeCache[cwd]; ok {
+		return cached
+	}
+	resolved := scopeForCwd(cwd)
+	s.scopeCache[cwd] = resolved
+	return resolved
 }
 
 func (s *sessionScanner) scan(ctx context.Context) (SessionScanReport, error) {
@@ -415,8 +530,16 @@ func (s *sessionScanner) scan(ctx context.Context) (SessionScanReport, error) {
 	if err != nil {
 		return report, err
 	}
+	if s.duraSessionSource() == nil {
+		sources = slices.DeleteFunc(sources, func(source sessionSource) bool {
+			return source.Agent == "dura"
+		})
+	}
+	if err := s.preloadScanState(ctx); err != nil {
+		return report, fmt.Errorf("预加载会话扫描状态: %w", err)
+	}
 	if s.baselineOnFirstRun && !s.force {
-		_, found, err := loadWatermark(ctx, s.engine.store, sessionScanJob, sessionBaselineKey)
+		_, found, err := s.getWatermark(ctx, sessionBaselineKey)
 		if err != nil {
 			return report, fmt.Errorf("读取会话扫描基线: %w", err)
 		}
@@ -464,6 +587,9 @@ func (s *sessionScanner) establishBaseline(ctx context.Context, sources []sessio
 			return report, err
 		}
 		if source.Agent == "dura" {
+			if s.duraSessionSource() == nil {
+				continue
+			}
 			item, ok, err := s.baselineDuraSession(ctx, source, stamp)
 			if err != nil {
 				return report, err
@@ -571,6 +697,9 @@ func isTransientSessionPath(cwd, scope string) bool {
 // scanFile is the whole double-key protocol for one file.
 func (s *sessionScanner) scanFile(ctx context.Context, source sessionSource) SessionScanItem {
 	if source.Agent == "dura" {
+		if s.duraSessionSource() == nil {
+			return SessionScanItem{Agent: "dura", Path: source.Path, SessionID: sessionIDForPath("dura", source.Path)}
+		}
 		return s.scanDuraSession(ctx, source)
 	}
 	item := SessionScanItem{Agent: source.Agent, Path: source.Path, SessionID: sessionIDForPath(source.Agent, source.Path)}
@@ -593,7 +722,7 @@ func (s *sessionScanner) scanFile(ctx context.Context, source sessionSource) Ses
 		return failItem(err, true)
 	}
 	key := source.Agent + "/" + item.SessionID
-	previous, found, err := loadWatermark(ctx, s.engine.store, sessionScanJob, key)
+	previous, found, err := s.getWatermark(ctx, key)
 	if err != nil {
 		return failItem(err, false)
 	}
@@ -616,7 +745,7 @@ func (s *sessionScanner) scanFile(ctx context.Context, source sessionSource) Ses
 			Status:            sessionStatusDelegated,
 			UpdatedAt:         s.now.UTC().Format(time.RFC3339),
 		}
-		if err := saveWatermark(ctx, s.engine.store, next); err != nil {
+		if err := s.putWatermark(ctx, next); err != nil {
 			return failItem(err, false)
 		}
 		item.Status = sessionStatusDelegated
@@ -633,7 +762,7 @@ func (s *sessionScanner) scanFile(ctx context.Context, source sessionSource) Ses
 		item.Status = sessionStatusSame
 		return item
 	}
-	transcript, err := readSessionWithMeta(source.Agent, source.Path, source.Meta, startAt)
+	transcript, err := readSessionWithMetaCached(source.Agent, source.Path, source.Meta, startAt, info, fingerprint, s.lookupAgMetaCwd, s.lookupScopeForCwd)
 	if err != nil {
 		return failItem(err, true)
 	}
@@ -651,7 +780,7 @@ func (s *sessionScanner) scanFile(ctx context.Context, source sessionSource) Ses
 			Status:            sessionStatusDelegated,
 			UpdatedAt:         s.now.UTC().Format(time.RFC3339),
 		}
-		if err := saveWatermark(ctx, s.engine.store, next); err != nil {
+		if err := s.putWatermark(ctx, next); err != nil {
 			return failItem(err, false)
 		}
 		item.Status = sessionStatusDelegated
@@ -685,7 +814,7 @@ func (s *sessionScanner) scanFile(ctx context.Context, source sessionSource) Ses
 		CursorTS: lastTurnAt.UTC().Format(time.RFC3339), PrefixFingerprint: fingerprint,
 		Status: sessionStatusOK, UpdatedAt: s.now.UTC().Format(time.RFC3339)}
 	if s.filterTransient && isTransientSessionPath(transcript.Cwd, transcript.Scope) {
-		if err := saveWatermark(ctx, s.engine.store, next); err != nil {
+		if err := s.putWatermark(ctx, next); err != nil {
 			return failItem(err, false)
 		}
 		item.Status = sessionStatusTransient
@@ -699,22 +828,52 @@ func (s *sessionScanner) scanFile(ctx context.Context, source sessionSource) Ses
 		}
 		item.Events = events
 	}
-	if err := saveWatermark(ctx, s.engine.store, next); err != nil {
+	if err := s.putWatermark(ctx, next); err != nil {
 		return failItem(err, false)
 	}
 	item.Status = sessionStatusScanned
 	return item
 }
 
+type txRollbacker interface {
+	Rollback() error
+}
+
+func rollbackTx(tx txRollbacker, retErr *error) {
+	if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+		*retErr = errors.Join(*retErr, fmt.Errorf("rollback event write transaction: %w", rbErr))
+	}
+}
+
 // writeEvents turns new turns into journal events. Each event is one chunk of
 // turns and its id is derived from (session, fingerprint, offset), so the same
 // span is never journaled twice.
-func (s *sessionScanner) writeEvents(ctx context.Context, transcript SessionTranscript, startOffset int64) (int, error) {
+func (s *sessionScanner) writeEvents(ctx context.Context, transcript SessionTranscript, startOffset int64) (written int, retErr error) {
 	chunks := slices.Collect(slices.Chunk(transcript.Turns, sessionTurnsPerEvent))
-	written := 0
+	if len(chunks) == 0 {
+		return 0, nil
+	}
+	tx, err := s.engine.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			rollbackTx(tx, &retErr)
+		}
+	}()
+	stmt, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO events
+			(id, source, kind, scope, repo, cwd, branch, commit_sha, session_id, turn_seq, ts, payload_ref, body, created_at)
+		VALUES (?, ?, 'transcript', ?, ?, ?, '', '', ?, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = stmt.Close() }()
+
 	for index, turns := range chunks {
 		if err := ctx.Err(); err != nil {
-			return written, err
+			return 0, err
 		}
 		body := renderSessionSnippet(transcript, turns)
 		if body == "" {
@@ -739,22 +898,22 @@ func (s *sessionScanner) writeEvents(ctx context.Context, transcript SessionTran
 		}
 		repo := strings.TrimPrefix(scope, "project:")
 		repo = strings.TrimPrefix(repo, "dir:")
-		result, err := s.engine.store.db.ExecContext(ctx, `INSERT OR IGNORE INTO events
-				(id, source, kind, scope, repo, cwd, branch, commit_sha, session_id, turn_seq, ts, payload_ref, body, created_at)
-			VALUES (?, ?, 'transcript', ?, ?, ?, '', '', ?, ?, ?, ?, ?, ?)`,
+		result, err := stmt.ExecContext(ctx,
 			id, "session:"+transcript.Agent, scope, repo, transcript.Cwd,
 			transcript.SessionID, turns[len(turns)-1].TurnSeq, stamp, payloadRef, body, stamp)
 		if err != nil {
-			return written, err
+			return 0, err
 		}
-		// The id already existed when an overlapping read saw this span, so the
-		// report counts only what was actually written.
 		affected, err := result.RowsAffected()
 		if err != nil {
-			return written, err
+			return 0, err
 		}
 		written += int(affected)
 	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	committed = true
 	return written, nil
 }
 
@@ -852,18 +1011,33 @@ func readSession(agent, path string, offset int64) (SessionTranscript, error) {
 
 // readSessionWithMeta is readSession plus the optional sidecar metadata file.
 func readSessionWithMeta(agent, path, metaPath string, offset int64) (SessionTranscript, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return SessionTranscript{}, err
+	return readSessionWithMetaCached(agent, path, metaPath, offset, nil, "", antigravityMetaCwd, scopeForCwd)
+}
+
+func readSessionWithMetaCached(
+	agent, path, metaPath string,
+	offset int64,
+	info os.FileInfo,
+	fingerprint string,
+	lookupAgMeta func(metaPath, sessionID string) string,
+	lookupScope func(cwd string) string,
+) (SessionTranscript, error) {
+	if info == nil {
+		var err error
+		info, err = os.Stat(path)
+		if err != nil {
+			return SessionTranscript{}, err
+		}
 	}
-	fingerprint, err := prefixFingerprint(path)
-	if err != nil {
-		return SessionTranscript{}, err
+	if fingerprint == "" {
+		var err error
+		fingerprint, err = prefixFingerprint(path)
+		if err != nil {
+			return SessionTranscript{}, err
+		}
 	}
 	transcript := SessionTranscript{Agent: agent, SessionID: sessionIDForPath(agent, path), Path: path,
 		FileSize: info.Size(), PrefixFingerprint: fingerprint}
-	// The turn numbers of a tail read continue the file's own numbering, so a
-	// session read in two passes still has one sequence.
 	priorLines, err := lineNumberAtOffset(path, offset)
 	if err != nil {
 		return transcript, err
@@ -873,20 +1047,28 @@ func readSessionWithMeta(agent, path, metaPath string, offset int64) (SessionTra
 		return transcript, fmt.Errorf("未知的会话来源 %q", agent)
 	}
 	builder := newTurnBuilder(priorLines)
+	var headLines [][]byte
+	captureHead := offset == 0
 	consumed, err := scanJSONLines(path, offset, func(line []byte) error {
+		if captureHead && len(headLines) < 7 {
+			headLines = append(headLines, bytes.Clone(line))
+		}
 		return lineHandler(line, builder, &transcript)
 	})
 	if err != nil {
 		return transcript, err
 	}
-	// The stored cursor is where the last complete line ends, so a torn trailing
-	// line stays for the next scan instead of being skipped as consumed bytes.
 	transcript.FileSize = consumed
 	transcript.Turns = builder.finished()
 	transcript.LastTurnAt = lastTurnTime(transcript.Turns)
-	meta, err := readSessionMeta(agent, path)
-	if err != nil {
-		return transcript, err
+	var meta sessionMeta
+	if captureHead {
+		meta = parseSessionMetaLines(agent, headLines)
+	} else {
+		meta, err = readSessionMeta(agent, path)
+		if err != nil {
+			return transcript, err
+		}
 	}
 	transcript.SessionID = meta.sessionID
 	if transcript.SessionID == "" {
@@ -896,22 +1078,16 @@ func readSessionWithMeta(agent, path, metaPath string, offset int64) (SessionTra
 		transcript.Cwd = meta.cwd
 	}
 	if transcript.Cwd == "" && metaPath != "" && agent == "antigravity" {
-		transcript.Cwd = antigravityMetaCwd(metaPath, transcript.SessionID)
+		transcript.Cwd = lookupAgMeta(metaPath, transcript.SessionID)
 	}
-	transcript.Scope = scopeForCwd(transcript.Cwd)
+	transcript.Scope = lookupScope(transcript.Cwd)
 	return transcript, nil
 }
 
-// antigravityMetaCwd reads one conversation's workspace from the metadata
-// cache. A metadata file that is missing or unreadable is not an error: the
-// session still has its turns, it simply has no scope.
-func antigravityMetaCwd(metaPath, sessionID string) string {
-	if sessionID == "" {
-		return ""
-	}
+func loadAntigravityMetaMap(metaPath string) map[string]string {
 	data, err := os.ReadFile(metaPath)
 	if err != nil {
-		return ""
+		return nil
 	}
 	var meta struct {
 		Conversations map[string]struct {
@@ -921,18 +1097,28 @@ func antigravityMetaCwd(metaPath, sessionID string) string {
 		} `json:"conversations"`
 	}
 	if json.Unmarshal(data, &meta) != nil {
-		return ""
+		return nil
 	}
-	entry, ok := meta.Conversations[sessionID]
-	if !ok {
-		return ""
-	}
-	for _, uri := range entry.Summary.WorkspaceURIs {
-		if path, ok := strings.CutPrefix(uri, "file://"); ok && path != "" {
-			return path
+	out := make(map[string]string, len(meta.Conversations))
+	for id, entry := range meta.Conversations {
+		for _, uri := range entry.Summary.WorkspaceURIs {
+			if path, ok := strings.CutPrefix(uri, "file://"); ok && path != "" {
+				out[id] = path
+				break
+			}
 		}
 	}
-	return ""
+	return out
+}
+
+// antigravityMetaCwd reads one conversation's workspace from the metadata
+// cache. A metadata file that is missing or unreadable is not an error: the
+// session still has its turns, it simply has no scope.
+func antigravityMetaCwd(metaPath, sessionID string) string {
+	if sessionID == "" {
+		return ""
+	}
+	return loadAntigravityMetaMap(metaPath)[sessionID]
 }
 
 // scopeForCwd resolves a session's scope with the same rules `memory add` uses,
@@ -1015,43 +1201,51 @@ func readSessionMeta(agent, path string) (sessionMeta, error) {
 		return sessionMeta{}, err
 	}
 	defer func() { _ = file.Close() }()
-	reader := bufio.NewReaderSize(file, 128<<10)
-	line, err := reader.ReadBytes('\n')
-	if err != nil && !errors.Is(err, io.EOF) {
-		return sessionMeta{}, err
+	reader := bufio.NewReaderSize(file, 64<<10)
+	maxLines := 1
+	if agent == "antigravity" {
+		maxLines = 7
 	}
-	line = bytes.TrimSpace(line)
-	if len(line) == 0 {
-		return sessionMeta{}, nil
+	var lines [][]byte
+	for len(lines) < maxLines {
+		line, readErr := reader.ReadBytes('\n')
+		if len(line) > 0 {
+			if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
+				lines = append(lines, trimmed)
+			}
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			return sessionMeta{}, readErr
+		}
 	}
+	return parseSessionMetaLines(agent, lines), nil
+}
+
+func parseSessionMetaLines(agent string, lines [][]byte) sessionMeta {
+	if len(lines) == 0 {
+		return sessionMeta{}
+	}
+	line := lines[0]
 	switch agent {
 	case "antigravity":
-		// Decode the first few JSON lines to recover <workspace_folders> even
-		// when the main pass is an incremental tail read past offset 0.
 		extractLineCwd := func(raw []byte) string {
 			var rec struct {
 				Content string `json:"content"`
 			}
-			if json.Unmarshal(bytes.TrimSpace(raw), &rec) != nil || rec.Content == "" {
+			if json.Unmarshal(raw, &rec) != nil || rec.Content == "" {
 				return ""
 			}
 			return antigravityCwd(rec.Content)
 		}
-		if cwd := extractLineCwd(line); cwd != "" {
-			return sessionMeta{cwd: cwd}, nil
-		}
-		for i := 0; i < 6; i++ {
-			next, readErr := reader.ReadBytes('\n')
-			if len(next) > 0 {
-				if cwd := extractLineCwd(next); cwd != "" {
-					return sessionMeta{cwd: cwd}, nil
-				}
-			}
-			if readErr != nil {
-				break
+		for _, raw := range lines {
+			if cwd := extractLineCwd(raw); cwd != "" {
+				return sessionMeta{cwd: cwd}
 			}
 		}
-		return sessionMeta{}, nil
+		return sessionMeta{}
 	case "codex":
 		var record struct {
 			Type    string `json:"type"`
@@ -1067,7 +1261,7 @@ func readSessionMeta(agent, path string) (sessionMeta, error) {
 			if id == "" {
 				id = record.Payload.ID
 			}
-			return sessionMeta{sessionID: id, cwd: strings.TrimSpace(record.Payload.Cwd)}, nil
+			return sessionMeta{sessionID: id, cwd: strings.TrimSpace(record.Payload.Cwd)}
 		}
 	case "pi":
 		var header struct {
@@ -1077,11 +1271,10 @@ func readSessionMeta(agent, path string) (sessionMeta, error) {
 			Timestamp string `json:"timestamp"`
 		}
 		if json.Unmarshal(line, &header) == nil && header.Type == "session" {
-			return sessionMeta{sessionID: header.ID, cwd: strings.TrimSpace(header.Cwd)}, nil
+			return sessionMeta{sessionID: header.ID, cwd: strings.TrimSpace(header.Cwd)}
 		}
-
 	}
-	return sessionMeta{}, nil
+	return sessionMeta{}
 }
 
 func parseSessionTime(value string) time.Time {
@@ -1642,18 +1835,26 @@ func lineNumberAtOffset(path string, offset int64) (int, error) {
 		return 0, err
 	}
 	defer func() { _ = file.Close() }()
-	reader := bufio.NewReaderSize(io.LimitReader(file, offset), 64<<10)
+	buf := make([]byte, 32<<10)
+	remaining := offset
 	lines := 0
-	for {
-		line, err := reader.ReadBytes('\n')
-		if len(line) > 0 && line[len(line)-1] == '\n' {
-			lines++
+	nl := []byte{'\n'}
+	for remaining > 0 {
+		toRead := len(buf)
+		if int64(toRead) > remaining {
+			toRead = int(remaining)
 		}
-		if err != nil {
-			if errors.Is(err, io.EOF) {
+		n, readErr := file.Read(buf[:toRead])
+		if n > 0 {
+			lines += bytes.Count(buf[:n], nl)
+			remaining -= int64(n)
+		}
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
 				return lines, nil
 			}
-			return lines, err
+			return lines, readErr
 		}
 	}
+	return lines, nil
 }

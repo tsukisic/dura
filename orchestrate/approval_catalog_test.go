@@ -219,7 +219,7 @@ func (p childShellProvider) Stream(ctx context.Context, req agent.Request, _ fun
 }
 
 func TestChildSandboxApprovalAndConcurrentReadOnlyShell(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	workDir := t.TempDir()

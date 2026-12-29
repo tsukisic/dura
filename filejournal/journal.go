@@ -19,8 +19,8 @@ import (
 	"sync"
 
 	"github.com/tsukisic/dura/agent"
-	"github.com/tsukisic/dura/codingtools"
 	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/sdk"
 )
 
 // ErrJournalFrozen is returned when recovery cannot verify pre-image integrity.
@@ -246,11 +246,11 @@ func (j *Journal) ResolveTargetPath(rawPath string) (string, error) {
 	if validator := j.targetValidator(); validator != nil {
 		return validator(rawPath)
 	}
-	return codingtools.ResolvePath(j.cwd, rawPath), nil
+	return sdk.ResolvePath(j.cwd, rawPath), nil
 }
 
 // PrepareFile captures the pre-image and SHA-256 of the single target file
-// resolved via codingtools.ResolvePath(j.cwd, rawPath) (and validated via the
+// resolved via sdk.ResolvePath(j.cwd, rawPath) (and validated via the
 // configured target validator, if any).
 func (j *Journal) PrepareFile(ctx context.Context, rawPath string) (snapID string, retErr error) {
 	if err := ctx.Err(); err != nil {
@@ -266,8 +266,8 @@ func (j *Journal) PrepareFile(ctx context.Context, rawPath string) (snapID strin
 	if err != nil {
 		return "", err
 	}
-	if bound, ok := codingtools.BoundMutationTarget(ctx); ok {
-		resolved, err := codingtools.CanonicalMutationKey(target)
+	if bound, ok := sdk.BoundMutationTarget(ctx); ok {
+		resolved, err := sdk.CanonicalMutationKey(target)
 		if err != nil {
 			return "", err
 		}
@@ -426,7 +426,7 @@ func (j *Journal) restoreFile(ctx context.Context, snapID, expectedRawPath strin
 	}
 
 	target := meta.Target
-	if bound, ok := codingtools.BoundMutationTarget(ctx); ok && target != bound {
+	if bound, ok := sdk.BoundMutationTarget(ctx); ok && target != bound {
 		return fmt.Errorf("filejournal: snapshot target %q differs from locked path %q", target, bound)
 	}
 	validator := j.targetValidator()
@@ -446,7 +446,7 @@ func (j *Journal) restoreFile(ctx context.Context, snapID, expectedRawPath strin
 		}
 		target = validatedMeta
 	} else if expectedRawPath != "" {
-		expectedTarget := codingtools.ResolvePath(j.cwd, expectedRawPath)
+		expectedTarget := sdk.ResolvePath(j.cwd, expectedRawPath)
 		if canonicalizeTarget(expectedTarget) != canonicalizeTarget(meta.Target) {
 			return j.freezeError(
 				fmt.Sprintf("file journal target mismatch: intent %q != snapshot %q", expectedTarget, meta.Target),

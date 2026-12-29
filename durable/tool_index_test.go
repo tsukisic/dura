@@ -9,7 +9,7 @@ import (
 )
 
 func TestToolIndexRecordSettleAndConflict(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := context.Background()
 	rt, err := Open(filepath.Join(t.TempDir(), "tools.sqlite"))
 	if err != nil {
@@ -102,7 +102,7 @@ func TestToolIndexRecordSettleAndConflict(t *testing.T) {
 }
 
 func TestToolIndexDeleteUnsettledIntent(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := context.Background()
 	rt, err := OpenMemory()
 	if err != nil {

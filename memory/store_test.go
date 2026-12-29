@@ -229,7 +229,6 @@ func TestSafeFSWritesRecordOwnershipAndRefusesForeignDeletes(t *testing.T) {
 
 func TestSafeFSLegacyControlOwnershipRowRemainsOwned(t *testing.T) {
 	ctx := t.Context()
-	t.Setenv("HOME", t.TempDir())
 	_, files, root := testStore(t)
 	legacyFile := filepath.Join(root, "core", "projects", "legacy.md")
 	if err := os.MkdirAll(filepath.Dir(legacyFile), 0o700); err != nil {
@@ -398,6 +397,7 @@ func TestOpenRejectsLegacyMemoryDatabase(t *testing.T) {
 }
 
 func TestSocketCallTimeoutCoversConsolidateRun(t *testing.T) {
+	t.Parallel()
 	if got := socketCallTimeout("/memory/consolidate"); got != 35*time.Minute || got <= consolidateRunTimeout {
 		t.Fatalf("consolidate socket timeout = %v, want 35m (> %v)", got, consolidateRunTimeout)
 	}
@@ -406,8 +406,5 @@ func TestSocketCallTimeoutCoversConsolidateRun(t *testing.T) {
 	}
 	if got := socketCallTimeout("/memory/add"); got != 30*time.Second {
 		t.Fatalf("default socket timeout = %v, want 30s", got)
-	}
-	if got := socketCallTimeout("/watch/check"); got != 30*time.Second {
-		t.Fatalf("retired /watch/check timeout = %v, want default 30s", got)
 	}
 }

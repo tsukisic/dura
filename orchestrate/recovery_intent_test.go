@@ -19,8 +19,8 @@ import (
 // guardedSubagentFileTool rollback a file that was modified before receipt
 // settlement (simulating crash between file write and receipt commit).
 func TestParentAndChildStaleIntentRollback(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	t.Setenv("HOME", t.TempDir())
 	workDir := t.TempDir()
 	canonWork, err := filepath.EvalSymlinks(workDir)
 	if err != nil {

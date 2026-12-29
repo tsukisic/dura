@@ -9,6 +9,7 @@ import (
 )
 
 func TestSessionScanBaselineSkipsExistingOnlyReadsNew(t *testing.T) {
+	t.Parallel()
 	engine, store, _ := sessionEngine(t)
 	root := t.TempDir()
 	piDir := filepath.Join(root, "pi")
@@ -61,6 +62,7 @@ func TestSessionScanBaselineSkipsExistingOnlyReadsNew(t *testing.T) {
 }
 
 func TestSessionScanFiltersTransientPaths(t *testing.T) {
+	t.Parallel()
 	engine, store, _ := sessionEngine(t)
 	root := t.TempDir()
 	piDir := filepath.Join(root, "pi")
@@ -96,6 +98,7 @@ func TestSessionScanFiltersTransientPaths(t *testing.T) {
 }
 
 func TestResolveMemoryScopeOpenBotAgentDefaultsToGlobal(t *testing.T) {
+	t.Parallel()
 	engine, _, _ := sessionEngine(t)
 	agentDir := filepath.Join(t.TempDir(), "OpenBot", "Agents", "agent-1234")
 	if err := os.MkdirAll(agentDir, 0o755); err != nil {

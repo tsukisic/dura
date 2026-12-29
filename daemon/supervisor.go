@@ -253,6 +253,15 @@ func (d *Daemon) ReconcileSupervisedRuns(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
+	ver, verErr := d.store.SupervisedRunsVersion(ctx)
+	if verErr == nil {
+		d.reconcileCacheMu.Lock()
+		idleSkip := d.reconcileIdleValid && d.reconcileIdleVer == ver
+		d.reconcileCacheMu.Unlock()
+		if idleSkip {
+			return
+		}
+	}
 	runs, err := d.store.ListSupervisedRunsForReconcile(ctx)
 	if err != nil {
 		d.store.RecordEvent(ctx, "supervisor", "list_error", "", "failed to list supervised runs", err.Error(), nil)
@@ -266,42 +275,65 @@ func (d *Daemon) ReconcileSupervisedRuns(ctx context.Context) {
 		seen[run.SessionID] = true
 		d.reconcileRun(ctx, run, false)
 	}
-	allRuns, err := d.store.ListSupervisedRuns(ctx)
-	if err != nil {
-		d.store.RecordEvent(ctx, "supervisor", "list_error", "", "failed to list terminal runs for background recovery", err.Error(), nil)
-		return
+	skipTerminalSweep := false
+	if verErr == nil {
+		d.reconcileCacheMu.Lock()
+		skipTerminalSweep = d.terminalSweepValid && d.terminalSweepVer == ver
+		d.reconcileCacheMu.Unlock()
 	}
-	for _, run := range allRuns {
-		if ctx.Err() != nil {
+	allTerminalChecked := skipTerminalSweep
+	if !skipTerminalSweep {
+		allRuns, err := d.store.ListSupervisedRuns(ctx)
+		if err != nil {
+			d.store.RecordEvent(ctx, "supervisor", "list_error", "", "failed to list terminal runs for background recovery", err.Error(), nil)
 			return
 		}
-		if seen[run.SessionID] || isSupervisedRunLive(run.State) || hasPendingPolicySwitch(run) {
-			continue
-		}
-		checkedKey := terminalBgCheckKey(run)
-		if _, done := d.terminalBgChecked.Load(checkedKey); done {
-			continue
-		}
-		if strings.TrimSpace(run.SessionDB) == "" {
-			d.terminalBgChecked.Store(checkedKey, struct{}{})
-			continue
-		}
-		if _, statErr := os.Stat(run.SessionDB); errors.Is(statErr, os.ErrNotExist) {
-			d.terminalBgChecked.Store(checkedKey, struct{}{})
-			continue
-		}
-		hasLive, liveErr := durable.HasLiveTasks(ctx, run.SessionDB)
-		if liveErr != nil {
-			if errors.Is(liveErr, os.ErrNotExist) {
-				d.terminalBgChecked.Store(checkedKey, struct{}{})
+		allTerminalChecked = true
+		for _, run := range allRuns {
+			if ctx.Err() != nil {
+				return
 			}
-			continue
+			if seen[run.SessionID] || isSupervisedRunLive(run.State) || hasPendingPolicySwitch(run) {
+				continue
+			}
+			checkedKey := terminalBgCheckKey(run)
+			if _, done := d.terminalBgChecked.Load(checkedKey); done {
+				continue
+			}
+			if strings.TrimSpace(run.SessionDB) == "" {
+				d.terminalBgChecked.Store(checkedKey, struct{}{})
+				continue
+			}
+			if _, statErr := os.Stat(run.SessionDB); errors.Is(statErr, os.ErrNotExist) {
+				d.terminalBgChecked.Store(checkedKey, struct{}{})
+				continue
+			}
+			hasLive, liveErr := durable.HasLiveTasks(ctx, run.SessionDB)
+			if liveErr != nil {
+				if errors.Is(liveErr, os.ErrNotExist) {
+					d.terminalBgChecked.Store(checkedKey, struct{}{})
+					continue
+				}
+				allTerminalChecked = false
+				continue
+			}
+			if !hasLive {
+				d.terminalBgChecked.Store(checkedKey, struct{}{})
+				continue
+			}
+			allTerminalChecked = false
+			d.reconcileRun(ctx, run, true)
 		}
-		if !hasLive {
-			d.terminalBgChecked.Store(checkedKey, struct{}{})
-			continue
+	}
+	if verErr == nil && ctx.Err() == nil && allTerminalChecked {
+		if verAfter, afterErr := d.store.SupervisedRunsVersion(ctx); afterErr == nil && verAfter == ver {
+			d.reconcileCacheMu.Lock()
+			d.terminalSweepValid = true
+			d.terminalSweepVer = ver
+			d.reconcileIdleValid = len(runs) == 0
+			d.reconcileIdleVer = ver
+			d.reconcileCacheMu.Unlock()
 		}
-		d.reconcileRun(ctx, run, true)
 	}
 }
 
@@ -319,12 +351,15 @@ func (d *Daemon) backgroundCtx(fallback context.Context) context.Context {
 // handoffBackgroundSession transfers an already-claimed background worker and
 // open session handle to a tracked goroutine that drives detached background
 // tasks to completion and closes the session.
-func (d *Daemon) handoffBackgroundSession(ctx context.Context, sessionID, checkedKey string, sess ManagedSession) {
+func (d *Daemon) handoffBackgroundSession(ctx context.Context, sessionID, checkedKey string, sess ManagedSession, releaseQueueSlot func()) {
 	bgCtx := d.backgroundCtx(ctx)
 	d.wg.Add(1)
 	go func() {
 		defer d.wg.Done()
 		defer d.releaseBackgroundWorker(sessionID)
+		if releaseQueueSlot != nil {
+			defer releaseQueueSlot()
+		}
 		err := sess.WaitForBackgroundIdle(bgCtx)
 		if err != nil && bgCtx.Err() == nil {
 			d.recordPersistError(bgCtx, "supervisor", "WaitForBackgroundIdle", sessionID, err, nil)
@@ -361,6 +396,28 @@ func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTermi
 			d.releaseBackgroundWorker(run.SessionID)
 		}
 	}()
+	var releaseQueueSlot func()
+	defer func() {
+		if releaseQueueSlot != nil {
+			releaseQueueSlot()
+		}
+	}()
+	claimQueueSlot := func() bool {
+		if run.Source != "queue" || releaseQueueSlot != nil {
+			return true
+		}
+		key := queueSessionSlotKey(run.SessionID)
+		if !d.claimQueueSlot(key, run.SessionID) {
+			return false
+		}
+		releaseQueueSlot = func() { d.releaseQueueSlot(key) }
+		return true
+	}
+	handoffQueueSlot := func() func() {
+		release := releaseQueueSlot
+		releaseQueueSlot = nil
+		return release
+	}
 
 	// Re-read fresh row under worker claim.
 	fresh, ok, err := d.store.GetSupervisedRun(ctx, run.SessionID)
@@ -562,6 +619,9 @@ func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTermi
 	case reconcileActionResumeDetachedBackground:
 		// If this run is already terminal/idle, only take over detached background
 		// tasks (without mutating the settled root run or event_queue).
+		if !claimQueueSlot() {
+			return
+		}
 		sess, openErr := d.factory.OpenSession(ctx, sessionOpenParamsForRun(run, raw, run.ActiveExecMode, activePol, owner))
 		if openErr != nil {
 			d.store.RecordEvent(ctx, "supervisor", "open_error", run.SessionID, "OpenSession for detached background recovery failed", openErr.Error(), nil)
@@ -570,7 +630,7 @@ func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTermi
 		owner = nil // consumed by sess
 		d.store.RecordEvent(ctx, "supervisor", "resume_background", run.SessionID, "resuming detached durable background tasks", "", map[string]any{"liveTasks": len(raw.LiveTasks)})
 		backgroundOwnsSession = true
-		d.handoffBackgroundSession(ctx, run.SessionID, checkedKey, sess)
+		d.handoffBackgroundSession(ctx, run.SessionID, checkedKey, sess, handoffQueueSlot())
 		return
 
 	case reconcileActionNoop, reconcileActionWaitBackoff:
@@ -579,6 +639,9 @@ func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTermi
 	case reconcileActionSkipUnadmittedQueueBackground:
 		return
 	case reconcileActionResumeLiveForeground, reconcileActionResumeLiveBackgroundOnly:
+		if !claimQueueSlot() {
+			return
+		}
 		sess, openErr := d.factory.OpenSession(ctx, sessionOpenParamsForRun(run, raw, run.ActiveExecMode, activePol, owner))
 		if openErr != nil {
 			d.store.RecordEvent(ctx, "supervisor", "open_error", run.SessionID, "OpenSession for Resume failed", openErr.Error(), nil)
@@ -589,7 +652,7 @@ func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTermi
 		if action == reconcileActionResumeLiveBackgroundOnly {
 			d.classifySettledRun(ctx, run, raw)
 			backgroundOwnsSession = true
-			d.handoffBackgroundSession(ctx, run.SessionID, "", sess)
+			d.handoffBackgroundSession(ctx, run.SessionID, "", sess, handoffQueueSlot())
 			return
 		}
 		// The live session now owns the DB. ACP attach should not wait for
@@ -609,6 +672,9 @@ func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTermi
 		return
 	case reconcileActionRetryBackoff:
 		// Admit a due retry using the same OwnerHandle.
+		if !claimQueueSlot() {
+			return
+		}
 		if run.BaseTurnKey == "" {
 			if tErr := d.store.TransitionTerminal(ctx, run.SessionID, RunStateFailed, "missing_base_turn_key", "cannot retry backoff without base_turn_key"); tErr != nil {
 				d.recordPersistError(ctx, "supervisor", "TransitionTerminal", run.SessionID, tErr, map[string]any{"state": RunStateFailed, "reason": "missing_base_turn_key"})

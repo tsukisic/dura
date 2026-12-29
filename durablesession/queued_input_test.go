@@ -27,15 +27,13 @@ type queuedInputSession interface {
 
 func testQueuedInputEngines(t *testing.T, test func(*testing.T, func(context.Context, agent.Provider) queuedInputSession)) {
 	t.Helper()
-	t.Run("durable", func(t *testing.T) {
-		test(t, func(ctx context.Context, provider agent.Provider) queuedInputSession {
-			s, err := durablesession.OpenMemory(ctx, sdk.Config{Provider: provider, Model: "fixture"})
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = s.Close() })
-			return s
-		})
+	test(t, func(ctx context.Context, provider agent.Provider) queuedInputSession {
+		s, err := durablesession.OpenMemory(ctx, sdk.Config{Provider: provider, Model: "fixture"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		return s
 	})
 }
 
@@ -56,6 +54,7 @@ func queuedUserMessage(text string) agent.Message {
 }
 
 func TestAcceptedQueuedInput(t *testing.T) {
+	t.Parallel()
 	testQueuedInputEngines(t, func(t *testing.T, open func(context.Context, agent.Provider) queuedInputSession) {
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
@@ -108,6 +107,7 @@ func TestAcceptedQueuedInput(t *testing.T) {
 }
 
 func TestQueuedInputSurvivesParkedReopen(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	path := filepath.Join(t.TempDir(), "session.sqlite")
@@ -181,7 +181,7 @@ func TestQueuedInputSurvivesParkedReopen(t *testing.T) {
 }
 
 func TestQueuedMessageFlatJSON(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	encoded, err := json.Marshal(durablesession.QueuedMessage{
 		Message: queuedUserMessage("queued"), OnAbort: durablesession.QueueOnAbortKeep,
 	})
@@ -203,7 +203,7 @@ func TestQueuedMessageFlatJSON(t *testing.T) {
 }
 
 func TestFailedTurnRetainsQueueAndResumeConsumes(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
@@ -267,7 +267,7 @@ func TestFailedTurnRetainsQueueAndResumeConsumes(t *testing.T) {
 }
 
 func TestAbortPrunesNormalQueueAndRetainsKeepEntries(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
@@ -331,7 +331,7 @@ func TestAbortPrunesNormalQueueAndRetainsKeepEntries(t *testing.T) {
 }
 
 func TestParkedAbortCancelsPersistedGenerationAndRetainsKeep(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
@@ -402,7 +402,7 @@ func TestParkedAbortCancelsPersistedGenerationAndRetainsKeep(t *testing.T) {
 }
 
 func TestParkedAbortFollowedBySinglePromptRunsFreshInput(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
@@ -459,7 +459,7 @@ func TestParkedAbortFollowedBySinglePromptRunsFreshInput(t *testing.T) {
 }
 
 func TestParkedAbortWithoutKeepReturnsCanceled(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 

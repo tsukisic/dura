@@ -79,6 +79,21 @@ func normalizeTopicSlug(raw string) string {
 // ListTopicCards reads all topic cards under core/topics/, sorted
 // deterministically by slug so prompts and SessionStart prefixes stay stable.
 func (e *MemoryEngine) ListTopicCards() ([]MemoryTopicCard, error) {
+	entries, err := e.listCachedTopicCards()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]MemoryTopicCard, len(entries))
+	for i, entry := range entries {
+		out[i] = cloneTopicCard(entry.card)
+	}
+	return out, nil
+}
+
+// listCachedTopicCards returns sorted topic card cache records (with
+// precomputed lowercased title/body). Callers MUST treat returned records as
+// read-only.
+func (e *MemoryEngine) listCachedTopicCards() ([]*cachedTopicCard, error) {
 	if e == nil || e.root == "" {
 		return nil, nil
 	}
@@ -93,25 +108,82 @@ func (e *MemoryEngine) ListTopicCards() ([]MemoryTopicCard, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return []MemoryTopicCard{}, nil
+			return []*cachedTopicCard{}, nil
 		}
 		return nil, err
 	}
-	var out []MemoryTopicCard
+	live := make(map[string]struct{}, len(entries))
+	out := make([]*cachedTopicCard, 0, len(entries))
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".md") {
 			continue
 		}
-		card, err := e.readTopicCardFile(filepath.Join(dir, entry.Name()))
+		path := filepath.Join(dir, name)
+		if entry.Type().IsRegular() {
+			info, infoErr := entry.Info()
+			if infoErr == nil && info.Mode().IsRegular() {
+				stamp := stampFromFileInfo(info)
+				live[name] = struct{}{}
+				if cached, ok := e.recallCache.getTopic(name, stamp); ok {
+					out = append(out, cached)
+					continue
+				}
+				card, rErr := e.readTopicCardRegularAt(path, memoryTopicsDir, "topics/", info)
+				if rErr != nil {
+					continue
+				}
+				rec := &cachedTopicCard{
+					stamp:      stamp,
+					card:       card,
+					lowerTitle: strings.ToLower(card.Title),
+					lowerBody:  strings.ToLower(card.Body),
+				}
+				rec.approxSize = recallTopicApproxSize(rec)
+				rec.bigrams.addText(rec.lowerTitle)
+				rec.bigrams.addText(rec.lowerBody)
+				e.recallCache.putTopic(name, rec)
+				out = append(out, rec)
+				continue
+			}
+		}
+		card, err := e.readTopicCardFile(path)
 		if err != nil {
 			continue
 		}
-		out = append(out, card)
+		rec := &cachedTopicCard{
+			card:       card,
+			lowerTitle: strings.ToLower(card.Title),
+			lowerBody:  strings.ToLower(card.Body),
+		}
+		rec.bigrams.addText(rec.lowerTitle)
+		rec.bigrams.addText(rec.lowerBody)
+		out = append(out, rec)
 	}
+	e.recallCache.pruneTopics(live)
 	sort.Slice(out, func(i, j int) bool {
-		return out[i].Slug < out[j].Slug
+		return out[i].card.Slug < out[j].card.Slug
 	})
 	return out, nil
+}
+
+func (e *MemoryEngine) readTopicCardRegularAt(path, relDir, readPrefix string, info os.FileInfo) (MemoryTopicCard, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return MemoryTopicCard{}, err
+	}
+	name := filepath.Base(path)
+	fallbackSlug := normalizeTopicSlug(strings.TrimSuffix(name, ".md"))
+	card := parseTopicCardMarkdown(string(data), fallbackSlug)
+	if card.Slug == "" {
+		return MemoryTopicCard{}, fmt.Errorf("无效主题卡文件名 %q", name)
+	}
+	card.Path = filepath.ToSlash(filepath.Join(relDir, name))
+	card.ReadKey = readPrefix + name
+	if card.UpdatedAt == "" && info != nil {
+		card.UpdatedAt = info.ModTime().UTC().Format(time.RFC3339)
+	}
+	return card, nil
 }
 
 func (e *MemoryEngine) readTopicCardFile(path string) (MemoryTopicCard, error) {

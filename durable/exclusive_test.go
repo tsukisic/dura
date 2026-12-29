@@ -15,6 +15,7 @@ import (
 )
 
 func TestDatabaseExclusiveAcrossProcesses(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	dir := t.TempDir()
@@ -65,6 +66,7 @@ func TestDatabaseExclusiveAcrossProcesses(t *testing.T) {
 }
 
 func TestDatabaseLockProcess(t *testing.T) {
+	t.Parallel()
 	path := os.Getenv("DURA_LOCK_DATABASE")
 	if path == "" {
 		t.Skip("subprocess helper")
@@ -80,6 +82,7 @@ func TestDatabaseLockProcess(t *testing.T) {
 }
 
 func TestDatabaseOwnershipAcrossAliases(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "db.sqlite")
 	owner, err := durable.Open(path)
@@ -127,7 +130,7 @@ func TestDatabaseOwnershipAcrossAliases(t *testing.T) {
 }
 
 func TestDatabaseProtectedPathsResolveNewFileAndRejectInvalidLinks(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	dir := t.TempDir()
 	realDir := t.TempDir()
 	aliasDir := filepath.Join(dir, "parent-link")

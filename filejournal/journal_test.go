@@ -16,6 +16,7 @@ import (
 )
 
 func TestJournalPrepareRestoreAndFreeze(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	cwd := t.TempDir()
 	stateDir := t.TempDir()
@@ -116,6 +117,7 @@ func TestJournalPrepareRestoreAndFreeze(t *testing.T) {
 }
 
 func TestWrapThreeTierReplayPolicies(t *testing.T) {
+	t.Parallel()
 	cwd := t.TempDir()
 	j, err := Open(cwd, t.TempDir())
 	if err != nil {
@@ -166,7 +168,7 @@ func TestWrapThreeTierReplayPolicies(t *testing.T) {
 }
 
 func TestSingleFileEditCrashRecoveryReplay(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := context.Background()
 	cwd := t.TempDir()
 	stateDir := t.TempDir()
@@ -302,7 +304,7 @@ func TestSingleFileEditCrashRecoveryReplay(t *testing.T) {
 }
 
 func TestFileJournalTamperedPreimageFreezesAndPropagatesFreezeError(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := context.Background()
 	cwd := t.TempDir()
 	stateDir := t.TempDir()
@@ -367,7 +369,7 @@ func TestFileJournalTamperedPreimageFreezesAndPropagatesFreezeError(t *testing.T
 }
 
 func TestFileJournalNonExistentTargetRollbackRemovesFile(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	for _, validated := range []bool{false, true} {
 		t.Run(fmt.Sprintf("validated=%t", validated), func(t *testing.T) {
 			ctx := context.Background()
@@ -414,7 +416,7 @@ func TestFileJournalNonExistentTargetRollbackRemovesFile(t *testing.T) {
 }
 
 func TestFileJournalMultiLevelOpenAndZeroModeRestore(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := context.Background()
 	cwd := t.TempDir()
 	// Non-existent multi-level stateDir exercises mkdirAllSynced in Open.
@@ -489,7 +491,6 @@ func TestFileJournalMultiLevelOpenAndZeroModeRestore(t *testing.T) {
 }
 
 func TestFileJournalOpenRetryAfterSyncDirFailurePersistsAncestors(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
 	cwd := t.TempDir()
 	base := t.TempDir()
 	realBase, err := filepath.EvalSymlinks(base)
@@ -586,7 +587,7 @@ func TestFileJournalOpenRetryAfterSyncDirFailurePersistsAncestors(t *testing.T) 
 }
 
 func TestContentEditRollsBackUnreceiptedCreateAndOverwrite(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	for _, exists := range []bool{true, false} {
 		cwd, journalDir := t.TempDir(), t.TempDir()
 		target := filepath.Join(cwd, "target.txt")

@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime/debug"
 	"strings"
 	"time"
 
@@ -84,11 +83,7 @@ func run(ctx context.Context, args []string, in, out *os.File, stderr io.Writer,
 		}
 	}
 	if options.version {
-		version := "devel"
-		if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" {
-			version = info.Main.Version
-		}
-		_, err := fmt.Fprintln(out, "dura", version)
+		_, err := fmt.Fprintln(out, "dura", duraBuildVersion())
 		return err
 	}
 	mode := options.frontendMode(in, out)

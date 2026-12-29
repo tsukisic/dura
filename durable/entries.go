@@ -127,16 +127,21 @@ func (tx *Tx) AppendEntry(convID string, entry EntryRecord) (EntryRecord, error)
 	if data == nil {
 		data = []byte{}
 	}
-	if _, err := tx.exec(`INSERT INTO entries
+	res, err := tx.exec(`INSERT INTO entries
 		(conversation_id, id, parent_id, type, data, commit_seq)
-		VALUES (?, ?, ?, ?, ?, ?)`, convID, entry.ID, entry.ParentID, entry.Type, data, seq); err != nil {
-		return EntryRecord{}, err
-	}
-	stored, err := tx.EntryByID(convID, entry.ID)
+		VALUES (?, ?, ?, ?, ?, ?)`, convID, entry.ID, entry.ParentID, entry.Type, data, seq)
 	if err != nil {
 		return EntryRecord{}, err
 	}
-	entry.Seq = stored.Seq
+	insertedSeq, err := res.LastInsertId()
+	if err != nil {
+		stored, lookupErr := tx.EntryByID(convID, entry.ID)
+		if lookupErr != nil {
+			return EntryRecord{}, lookupErr
+		}
+		insertedSeq = stored.Seq
+	}
+	entry.Seq = insertedSeq
 	entry.ConversationID, entry.CommitSeq, entry.Data = convID, seq, data
 	if _, err := tx.exec(`UPDATE conversations
 		SET head_entry_id = ?, entry_count = entry_count + 1, updated_at = ?

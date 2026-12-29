@@ -54,7 +54,7 @@ func queryWriteLeaseCount(t *testing.T, dbPath string) int {
 }
 
 func TestSubagentsDocumentHistorySnapshotAndNoWriteWithoutSubagents(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := context.Background()
 	workDir := t.TempDir()
 	canonWork, err := filepath.EvalSymlinks(workDir)
@@ -204,7 +204,7 @@ func TestSubagentsDocumentHistorySnapshotAndNoWriteWithoutSubagents(t *testing.T
 //  2. While a root tool holds an unsettled intent in tools(status='intent', canonical_path),
 //     a subagent cannot acquire a lease on an overlapping path until the intent settles.
 func TestW3B3b_WriteLeaseConflictAndParentIntentBlocksSubagent(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := context.Background()
 	workDir := t.TempDir()
 	canonWork, err := filepath.EvalSymlinks(workDir)
@@ -399,7 +399,7 @@ func (b blockingContainedTool) Execute(ctx context.Context, args json.RawMessage
 // Parent and subagents share one root *filejournal.Journal (no per-subagent journal dirs),
 // and tampering with a pre-image triggers freeze that blocks both parent and subagent writes.
 func TestW3B3b_SharedRootJournalFreezeBlocksParentAndSubagent(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := context.Background()
 	workDir := t.TempDir()
 	canonWork, err := filepath.EvalSymlinks(workDir)
@@ -510,7 +510,7 @@ func TestW3B3b_SharedRootJournalFreezeBlocksParentAndSubagent(t *testing.T) {
 // AttachSession again on an already-open session does not wipe an active root
 // ephemeral write lease (e.g. held by an in-flight root bash tool).
 func TestReattachSessionPreservesActiveEphemeralWriteLease(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := context.Background()
 	workDir := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "reattach.sqlite")
@@ -611,7 +611,7 @@ func (t *prepareWindowRaceTool) Execute(_ context.Context, _ json.RawMessage, _ 
 // tool's Prepare returning and RecordToolIntent committing, the commit transaction
 // rejects the intent, cleans up the pre-image, and leaves no unsettled tool intent.
 func TestParentToolIntentCommitRechecksWriteLeaseOverlap(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := context.Background()
 	workDir := t.TempDir()
 	dbPath := filepath.Join(t.TempDir(), "intent-race.sqlite")

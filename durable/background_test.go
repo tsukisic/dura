@@ -10,6 +10,7 @@ import (
 )
 
 func TestForegroundIdleAndCancellationSkipBackgroundSubtree(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	r, err := durable.OpenMemory()

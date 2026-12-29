@@ -18,7 +18,7 @@ import (
 )
 
 func TestGoldenCheckpointBytes(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	fixedTime := time.Date(2026, 12, 4, 14, 0, 0, 0, time.UTC)
 	retryTime := fixedTime.Add(5 * time.Second)
 	var fp [sha256.Size]byte
@@ -151,7 +151,7 @@ func TestGoldenCheckpointBytes(t *testing.T) {
 }
 
 func TestGoldenReopenRecovery(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	t.Run("model_retry_reopen", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
@@ -208,7 +208,6 @@ func TestGoldenReopenRecovery(t *testing.T) {
 	})
 
 	t.Run("native_entries_transcript_reopen", func(t *testing.T) {
-		t.Setenv("HOME", t.TempDir())
 		ctx := t.Context()
 		path := filepath.Join(t.TempDir(), "native-entries.sqlite")
 		seed := []transcript.Entry{

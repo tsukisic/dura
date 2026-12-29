@@ -8,6 +8,7 @@ import (
 )
 
 func TestDeferredCallToolResolveDeferredTarget(t *testing.T) {
+	t.Parallel()
 	trustedClient, err := New(Config{
 		ServerName: "trusted_srv",
 		Endpoint:   "http://127.0.0.1:9999/mcp",

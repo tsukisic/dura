@@ -5,7 +5,7 @@ Dura 是一个用 Go 从零独立实现的持久化 Agent 运行时与本机常�
 核心能力覆盖五层：
 
 1. **Durable 会话与崩溃恢复**：统一使用 SQLite WAL 持久化任务树、工具意图（Intent）与回执（Receipt）；受控文件写入/编辑由 `FileJournal` 在落盘前保存原像与 SHA-256 校验，崩溃后先验校验和再逐字节还原重放，原像遭篡改时触发 `ErrJournalFrozen` 冻结保护现场。
-2. **树形子代理编排**：在单一 SQLite WAL 库中以多 Conversation 共享事务结算并按稳定轮次键去重，支持 `explorer`（只读）与 `worker`（继承执行策略与写租约）角色，崩溃恢复时零已完成步骤重做、零父会话重复投递。
+2. **树形子代理编排**：在单一 SQLite WAL 库中以多 Conversation 共享事务结算并按稳定轮次键去重，通过无角色枚举的正交能力组合（`sandbox`：`read-only` / `workspace-write` / `inherit` 与 `network`）配合写租约隔离，崩溃恢复时零已完成步骤重做、零父会话重复投递。
 3. **常驻守护与标准 ACP v1/v2**：`durad` 统一持有会话与记忆单写者锁（`durad.lock` / `memory-writer.lock`），提供 `OwnerHandle` 单消费接管、启动崩溃监督器、确定性幂等 Event Queue / Scheduler，通过 `acp.sock` 为多客户端并发提供标准 ACP v1/v2 协议协商、非阻塞排队 prompt、交互审批、表单提问与内置斜杠命令。
 4. **分层 OS 沙箱、审批降噪与客户端 Deferred MCP Proxy**：跨 CLI / `dura-acp` / `durad` 共用 `internal/policy`，正交拆分 `sandboxMode`、`networkAccess` 与子代理权限；支持 macOS Seatbelt（联网模式仅放行 IPv4/IPv6 与 DNS，持续阻断 `AF_UNIX` 本机套接字提权）与 Linux `bwrap`；内置高危 Bash 拦截（`bash_guard`）、策略审批中间件与按 server 折叠的客户端 Deferred MCP Proxy（静态裸名目录稳定上游 Prompt Cache）。
 5. **跨会话长期记忆**：纯 Markdown 一等公民 + 两阶段增量整理（静置会话归档 → 薄核总览与主题卡画板原子演进），通过 `dura mcp`（3 工具：`memory_add` / `memory_context` / `memory_recall`）与 `dura hook` 向多宿主提供按需上下文注入与精准召回。
@@ -80,7 +80,7 @@ Dura 是一个用 Go 从零独立实现的持久化 Agent 运行时与本机常�
 
 ### 1. 安装与多入口软链
 
-在 macOS / Linux 上使用 Go `1.27.5` 或更新版本构建。启用 `grep` / `find` 工具时需 `PATH` 中有 `rg` 与 `fd`（或 `fdfind`）：
+在 macOS / Linux 上使用 Go `1.27.5` 或更新版本构建（内置编码工具为 `read` / `edit` / `bash` / `bash_io`）：
 
 ```sh
 bin="$HOME/.local/bin"
@@ -231,7 +231,7 @@ dura hook <host> ...
 | `internal/policy` | 跨 CLI / `dura-acp` / `durad` 统一的权限快照、`settings.json` 分层合并与项目信任天花板 |
 | `agent` / `provider` | 通用 Agent 循环、事件流与重试接口；OpenAI Responses / Chat Completions 协议适配与 `models.json` 目录发现 |
 | `durable` / `durablesession` / `filejournal` | 独立 SQLite WAL 任务调度器、意图/回执与单消费接管；可恢复会话内核与投影树；写前原像 SHA-256 校验与冻结 |
-| `codingtools` / `orchestrate` | 内建编码工具、macOS Seatbelt / Linux `bwrap` 沙箱与 `bash_guard`；树形子代理编排（`explorer`/`worker`）与写租约 |
+| `codingtools` / `orchestrate` | 内建编码工具（`read` / `edit` / `bash` / `bash_io`）、macOS Seatbelt / Linux `bwrap` 沙箱与 `bash_guard`；树形子代理编排（正交能力组合）与写租约 |
 | `daemon` / `acp` | `durad` 单写者守护进程、崩溃监督器、幂等 Event Queue / Scheduler；标准 ACP v1/v2 协议协商与交互审批 |
 | `memory` | 跨会话长期记忆引擎（两阶段 Markdown 整理、薄核与主题卡画板、词法/锚点召回、可选 `/systemone` 精排、3 工具 MCP 与 Hook） |
 | `mcpclient` / `hooks` / `internal/inspect` | 多源外部 MCP 客户端与 Deferred MCP Proxy；生命周期有序 Hook；只读 SQLite WAL 会话观测与 CapGate 调用链关联 |

@@ -13,8 +13,8 @@ import (
 
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/tsukisic/dura/agent"
-	"github.com/tsukisic/dura/codingtools"
 	"github.com/tsukisic/dura/durable"
+	"github.com/tsukisic/dura/sdk"
 	"github.com/tsukisic/dura/sdk/durabletool"
 	"github.com/tsukisic/dura/trace"
 	"github.com/tsukisic/dura/transcript"
@@ -279,12 +279,12 @@ func (s *Session) enterExecute(ctx context.Context, task *durable.TaskContext, p
 			if err != nil {
 				return s.failToolTask(ctx, task, input, err.Error())
 			}
-			intent.CanonicalPath, err = codingtools.CanonicalMutationKey(path)
+			intent.CanonicalPath, err = sdk.CanonicalMutationKey(path)
 			if err != nil {
 				return s.failToolTask(ctx, task, input, err.Error())
 			}
 		}
-		locked, release, err := codingtools.LockMutationPath(ctx, intent.CanonicalPath)
+		locked, release, err := sdk.LockMutationPath(ctx, intent.CanonicalPath)
 		if err != nil {
 			return err
 		}
@@ -455,6 +455,9 @@ func (s *Session) rewindRolledBack(ctx context.Context, recovery *durable.ToolRe
 
 func (s *Session) finishEffect(ctx context.Context, task *durable.TaskContext, prep preparedToolTask, intent durable.ToolIntent, status durable.ToolStatus, receipt toolTaskResult, reason string) error {
 	receipt.EffectiveArgs = intent.Arguments
+	if status == durable.ToolInterrupted {
+		receipt.Interrupted = true
+	}
 	if status != durable.ToolCompleted {
 		receipt.Result = durabletool.ToolResult{Output: toolError(prep.input.CallID, reason).Content, IsError: true}
 	}
@@ -718,7 +721,7 @@ func (s *Session) abortToolTask(ctx context.Context, task *durable.TaskContext) 
 	var recovery *durable.ToolRecovery
 	if hasRecord && record.Intent.Replay == durable.ReplayContained {
 		recovery = binding.tool.(containedTool).ToolRecovery()
-		locked, release, err := codingtools.LockMutationPath(ctx, record.Intent.CanonicalPath)
+		locked, release, err := sdk.LockMutationPath(ctx, record.Intent.CanonicalPath)
 		if err != nil {
 			return err
 		}
@@ -736,7 +739,7 @@ func (s *Session) abortToolTask(ctx context.Context, task *durable.TaskContext) 
 		reason = withCleanupError(reason, cleanupErr)
 	}
 	result := durabletool.ToolResult{IsError: true, Output: toolError(block.ID, reason).Content}
-	receipt := toolTaskResult{Result: result, EffectiveArgs: point.EffectiveArguments}
+	receipt := toolTaskResult{Result: result, EffectiveArgs: point.EffectiveArguments, Interrupted: true}
 	err = task.Commit(ctx, func(tx *durable.Tx) error {
 		if hasRecord {
 			raw, err := json.Marshal(receipt)
@@ -813,6 +816,7 @@ type toolTaskResult struct {
 	EffectiveArgs json.RawMessage        `json:"effectiveArgs,omitempty"`
 	PreToolDenied bool                   `json:"preToolDenied,omitempty"`
 	Skipped       bool                   `json:"skipped,omitempty"`
+	Interrupted   bool                   `json:"interrupted,omitempty"`
 }
 
 func (s *Session) settleToolTaskMeta(ctx context.Context, task *durable.TaskContext, input toolTaskInput, result durabletool.ToolResult, status durable.TaskStatus, meta toolExecMeta) error {
@@ -821,6 +825,7 @@ func (s *Session) settleToolTaskMeta(ctx context.Context, task *durable.TaskCont
 		EffectiveArgs: meta.EffectiveArgs,
 		PreToolDenied: meta.PreToolDenied,
 		Skipped:       meta.Skipped,
+		Interrupted:   meta.Interrupted,
 	}
 	err := task.Commit(ctx, func(tx *durable.Tx) error {
 		s.clearToolProgress(tx, input.RequestID, input.Index)

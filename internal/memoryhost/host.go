@@ -52,23 +52,23 @@ func Open(ctx context.Context, dataDir string, opts Options) (*Host, error) {
 }
 
 func openEngine(dataDir string, opts Options) (*memory.Engine, error) {
+	var cfg memory.Config
 	if opts.Config != nil {
-		cfg := *opts.Config
-		cfg.DataDir = dataDir
-		if cfg.MemoryDir == "" {
-			cfg.MemoryDir = opts.MemoryDir
+		cfg = *opts.Config
+	} else {
+		loaded, err := memory.LoadConfig(dataDir)
+		if err != nil {
+			return nil, err
 		}
-		return memory.Open(cfg)
-	}
-	if strings.TrimSpace(opts.MemoryDir) == "" {
-		return memory.OpenFromDataDir(dataDir)
-	}
-	cfg, err := memory.LoadConfig(dataDir)
-	if err != nil {
-		return nil, err
+		cfg = loaded
 	}
 	cfg.DataDir = dataDir
-	cfg.MemoryDir = opts.MemoryDir
+	if strings.TrimSpace(opts.MemoryDir) != "" {
+		cfg.MemoryDir = opts.MemoryDir
+	}
+	if strings.TrimSpace(cfg.SocketPath) == "" {
+		cfg.SocketPath = memory.DefaultMemorySocketPath(dataDir)
+	}
 	return memory.Open(cfg)
 }
 

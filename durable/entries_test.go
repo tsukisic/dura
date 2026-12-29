@@ -8,7 +8,7 @@ import (
 )
 
 func TestEntriesAppendOrderUniqueIDsAndConversationIsolation(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := context.Background()
 	r, err := Open(filepath.Join(t.TempDir(), "entries.sqlite"))
 	if err != nil {
@@ -113,7 +113,7 @@ func TestEntriesAppendOrderUniqueIDsAndConversationIsolation(t *testing.T) {
 }
 
 func TestAppendEntryValidation(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := context.Background()
 	r, err := Open(filepath.Join(t.TempDir(), "entries-validate.sqlite"))
 	if err != nil {
@@ -148,7 +148,7 @@ func TestAppendEntryValidation(t *testing.T) {
 }
 
 func TestConversationForeignKeysAndEmptyConversationDocNormalization(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := context.Background()
 	r, err := Open(filepath.Join(t.TempDir(), "fk-and-norm.sqlite"))
 	if err != nil {

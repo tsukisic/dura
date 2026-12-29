@@ -408,9 +408,11 @@ func (request requestState) toolMode(name string) agent.ToolExecutionMode {
 }
 
 type toolExecMeta struct {
-	EffectiveArgs json.RawMessage
-	Skipped       bool
-	PreToolDenied bool
+	EffectiveArgs  json.RawMessage
+	Skipped        bool
+	PreToolDenied  bool
+	Interrupted    bool
+	SyntheticError bool
 }
 
 func toolError(id, reason string) agent.Message {

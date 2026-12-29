@@ -96,6 +96,7 @@ func submitTimed(t *testing.T, ctx context.Context, r *durable.Runtime, deadline
 }
 
 func TestSchedulerUsesHostClockAndTimer(t *testing.T) {
+	t.Parallel()
 	for _, backend := range []string{"memory", "file"} {
 		t.Run(backend, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -158,6 +159,7 @@ func TestSchedulerUsesHostClockAndTimer(t *testing.T) {
 }
 
 func TestReopenUsesHostClockForSleepAndSignals(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	clock := newVirtualClock()
 	path := filepath.Join(t.TempDir(), "reopen.sqlite")

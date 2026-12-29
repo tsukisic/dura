@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/tsukisic/dura/agent"
+	"github.com/tsukisic/dura/sdk"
 )
 
 func TestWriteAndEditSharePathQueue(t *testing.T) {
@@ -25,7 +26,7 @@ func TestWriteAndEditSharePathQueue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	key, err := mutationKey(same, 0)
+	key, err := sdk.CanonicalMutationKey(same)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,10 +66,7 @@ func TestWriteAndEditSharePathQueue(t *testing.T) {
 		ticker := time.NewTicker(time.Millisecond)
 		defer ticker.Stop()
 		for {
-			mutations.Lock()
-			queue := mutations.queues[key]
-			ready := queue != nil && queue.Len() == count
-			mutations.Unlock()
+			ready := sdk.MutationQueueLen(key) == count
 			if ready {
 				return
 			}

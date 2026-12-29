@@ -11,7 +11,7 @@ import (
 )
 
 func TestReadTurnScopesKeyAndAnswerToConversation(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "session.sqlite")
 	rt, err := durable.Open(path)
@@ -74,7 +74,7 @@ func TestReadTurnScopesKeyAndAnswerToConversation(t *testing.T) {
 }
 
 func TestReadTurnRejectsOldSchemaAndAcceptsEmptyDatabase(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "session.sqlite")
 	if err := os.WriteFile(path, nil, 0o600); err != nil {

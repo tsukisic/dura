@@ -97,10 +97,22 @@ func (s *standardManagedSession) TranscriptStateSnapshot() durablesession.Transc
 	return s.ds.TranscriptStateSnapshot()
 }
 func (s *standardManagedSession) Fork(ctx context.Context, entryID string) error {
-	return s.ds.Fork(ctx, entryID)
+	if err := s.ds.Fork(ctx, entryID); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.syncTreeConfigLocked()
+	s.mu.Unlock()
+	return nil
 }
 func (s *standardManagedSession) ForkFrom(ctx context.Context, expectedHead, entryID string) error {
-	return s.ds.ForkFrom(ctx, expectedHead, entryID)
+	if err := s.ds.ForkFrom(ctx, expectedHead, entryID); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.syncTreeConfigLocked()
+	s.mu.Unlock()
+	return nil
 }
 func (s *standardManagedSession) AppendRecalledContext(ctx context.Context, query, summary string) error {
 	return s.ds.AppendRecalledContext(ctx, query, summary)

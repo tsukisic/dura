@@ -129,6 +129,7 @@ func (t *testTool) Execute(
 }
 
 func TestReplaySafeAndUnsafeAcrossProcessCrash(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name          string
 		policy        durable.ReplayPolicy
@@ -209,6 +210,7 @@ func TestReplaySafeAndUnsafeAcrossProcessCrash(t *testing.T) {
 }
 
 func TestDurableSessionCrashProcess(t *testing.T) {
+	t.Parallel()
 	dir := os.Getenv("DURA_DURABLE_CRASH_DIR")
 	if dir == "" {
 		t.Skip("subprocess helper")
@@ -240,6 +242,7 @@ func TestDurableSessionCrashProcess(t *testing.T) {
 }
 
 func TestSetToolsDrainsPinnedRequest(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	gate := make(chan struct{})
@@ -298,6 +301,7 @@ func TestSetToolsDrainsPinnedRequest(t *testing.T) {
 }
 
 func TestOpenMemoryAllowsEmptyModel(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	if _, err := durablesession.OpenMemory(ctx, sdk.Config{}); err == nil {
 		t.Fatal("OpenMemory without provider should fail")

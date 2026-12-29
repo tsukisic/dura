@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/tsukisic/dura/sdk"
 )
 
 func TestRestrictedBackendBlocksPathAndSymlinkEscapes(t *testing.T) {
@@ -402,7 +404,7 @@ func TestRestrictedHostBackendPreservesExactPermsAndSymlinkBinding(t *testing.T)
 		editDone <- err
 	}()
 
-	keyA, err := mutationKey(fileA, 0)
+	keyA, err := sdk.CanonicalMutationKey(fileA)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -434,10 +436,7 @@ func waitMutationQueueLen(t *testing.T, key string, want int, earlyDone <-chan e
 	ticker := time.NewTicker(2 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		mutations.Lock()
-		q := mutations.queues[key]
-		queued := q != nil && q.Len() >= want
-		mutations.Unlock()
+		queued := sdk.MutationQueueLen(key) >= want
 		if queued {
 			return
 		}
@@ -503,7 +502,7 @@ func TestBackendWriteAndEditRejectInPlaceSymlinkSwapAfterLock(t *testing.T) {
 				opDone <- err
 			}()
 
-			keyA, err := mutationKey(fileA, 0)
+			keyA, err := sdk.CanonicalMutationKey(fileA)
 			if err != nil {
 				t.Fatal(err)
 			}

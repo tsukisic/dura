@@ -117,8 +117,14 @@ func (d *Daemon) TickScheduler(ctx context.Context) {
 		d.reconcileRunningEvent(ctx, ev)
 	}
 
-	// Claim queued events (per-cwd serialized).
+	// Claim queued events (per-cwd serialized) while worker slots remain.
+	// Events left queued by the global cap stay pending for a later tick once
+	// a worker releases its slot; the claim fast-path cache is only trusted for
+	// the actual DB rows, never for capacity deferrals.
 	for ctx.Err() == nil {
+		if d.queueWorkerSlotsExhausted() {
+			break
+		}
 		ev, claimed, err := d.store.ClaimNextQueuedEvent(ctx, d.deriveQueuePaths)
 		if err != nil {
 			d.store.RecordEvent(ctx, "scheduler", "claim_error", "", "ClaimNextQueuedEvent failed", err.Error(), nil)
@@ -149,8 +155,18 @@ func (d *Daemon) launchQueueEventWorker(ctx context.Context, ev QueueEvent) {
 	d.wg.Add(1)
 	go func() {
 		defer d.wg.Done()
-		defer d.releaseQueueEventWorker(ev.ID)
-		d.executeQueueEvent(ctx, ev)
+		releaseQueueSlot := func() { d.releaseQueueEventWorker(ev.ID) }
+		defer func() {
+			if releaseQueueSlot != nil {
+				releaseQueueSlot()
+			}
+		}()
+		handoffQueueSlot := func() func() {
+			r := releaseQueueSlot
+			releaseQueueSlot = nil
+			return r
+		}
+		d.executeQueueEvent(ctx, ev, handoffQueueSlot)
 	}()
 }
 
@@ -231,11 +247,16 @@ func (d *Daemon) readEventTurnSummary(ctx context.Context, sessionDB, attemptKey
 	return rec.Summary, err
 }
 
-func (d *Daemon) executeQueueEvent(ctx context.Context, ev QueueEvent) {
+func (d *Daemon) executeQueueEvent(ctx context.Context, ev QueueEvent, handoffQueueSlot func() func()) {
 	if !d.claimBackgroundWorker(ev.SessionID) {
 		return
 	}
-	defer d.releaseBackgroundWorker(ev.SessionID)
+	backgroundOwnsSession := false
+	defer func() {
+		if !backgroundOwnsSession {
+			d.releaseBackgroundWorker(ev.SessionID)
+		}
+	}()
 
 	if err := os.MkdirAll(filepath.Dir(ev.SessionDB), 0o700); err != nil {
 		d.store.RecordEvent(ctx, "scheduler", "mkdir_error", ev.SessionID, "failed to create queue session dir", err.Error(), nil)
@@ -443,10 +464,11 @@ func (d *Daemon) executeQueueEvent(ctx context.Context, ev QueueEvent) {
 		if _, sErr := d.store.SettleQueueEvent(ctx, ev.ID, updatedRun.State, summary, updatedRun.LastError); sErr != nil {
 			d.recordPersistError(ctx, "scheduler", "SettleQueueEvent", ev.SessionID, sErr, map[string]any{"eventId": ev.ID, "status": updatedRun.State})
 		}
-		if hasBg && sess != nil && d.claimBackgroundWorker(ev.SessionID) {
+		if hasBg && sess != nil {
+			backgroundOwnsSession = true
 			handed := sess
 			sess = nil
-			d.handoffBackgroundSession(ctx, ev.SessionID, terminalBgCheckKey(updatedRun), handed)
+			d.handoffBackgroundSession(ctx, ev.SessionID, terminalBgCheckKey(updatedRun), handed, handoffQueueSlot())
 		}
 	}
 }

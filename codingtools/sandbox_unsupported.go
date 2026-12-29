@@ -5,8 +5,6 @@ package codingtools
 import (
 	"context"
 	"errors"
-	"os/exec"
-	"strings"
 	"time"
 )
 
@@ -27,11 +25,9 @@ func (r *fallbackHostRunner) Policy() NormalizedSandboxPolicy { return r.policy 
 func (r *fallbackHostRunner) Close() error                    { return nil }
 
 func (r *fallbackHostRunner) Run(ctx context.Context, cwd, command string, timeout time.Duration, update func(string)) (CommandResult, error) {
-	cmd := exec.Command("bash", "-c", command)
-	if strings.TrimSpace(cwd) != "" {
-		cmd.Dir = cwd
-	} else {
-		cmd.Dir = r.policy.Root
+	cmd, err := prepareFallbackHostCommand(ctx, r.policy.Root, cwd, command)
+	if err != nil {
+		return CommandResult{}, err
 	}
 	return runExecCmd(ctx, cmd, timeout, update)
 }

@@ -34,7 +34,7 @@ func (t safetyVersionTool) Execute(_ context.Context, _ json.RawMessage, _ func(
 // RawInspection groups tasks by conversation_id and verifies root and child tool
 // catalogs independently.
 func TestCheckRecoverySafetyGroupsToolFingerprintsByConversation(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "grouped.sqlite")
 
@@ -170,7 +170,7 @@ func (f *childDriftTestFactory) BuildToolCandidate(_ context.Context, name strin
 // checks active subagent tool catalogs and transitions the run to needs_attention
 // when a child tool version drifts (even when the root tool catalog still matches).
 func TestSupervisorBlocksDriftedSubagentToolCatalog(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := context.Background()
 	dataDir, err := os.MkdirTemp("/tmp", "dura-sup-*")
 	if err != nil {

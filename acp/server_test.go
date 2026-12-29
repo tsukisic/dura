@@ -14,7 +14,7 @@ import (
 
 	"github.com/tsukisic/dura/acp"
 	"github.com/tsukisic/dura/agent"
-	"github.com/tsukisic/dura/codingtools"
+	"github.com/tsukisic/dura/sdk"
 )
 
 type fakeSession struct {
@@ -1122,7 +1122,7 @@ func TestACPToolCallLocationsAndDiff(t *testing.T) {
 			Role: "tool", ToolCallID: "tc-read", Content: []agent.Block{{Type: "text", Text: "l3"}},
 		}))
 
-		editPreview, err := json.Marshal(codingtools.ToolPreview{
+		editPreview, err := json.Marshal(sdk.ToolPreview{
 			Name: "edit", Path: "src/main.go", StartLine: 2, Diff: "- 2 old line\n+ 2 new line",
 			OldText: &oldText, NewText: &newText,
 		})
@@ -1137,7 +1137,7 @@ func TestACPToolCallLocationsAndDiff(t *testing.T) {
 		end.ToolPreview = editPreview
 		s.emit(end)
 
-		writePreview, err := json.Marshal(codingtools.ToolPreview{
+		writePreview, err := json.Marshal(sdk.ToolPreview{
 			Name: "edit", Path: "notes.txt", StartLine: 1, NewText: &emptyText,
 		})
 		if err != nil {

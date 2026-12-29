@@ -32,9 +32,9 @@ func (p progressProvider) Stream(ctx context.Context, req agent.Request, emit fu
 func progressText(text string) agent.Block { return agent.Block{Type: "text", Text: text} }
 
 func TestPublicProgressWatchAndAtomicCleanup(t *testing.T) {
+	t.Parallel()
 	for _, resumable := range []bool{false, true} {
 		t.Run(fmt.Sprintf("resumable=%t", resumable), func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir())
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 			assistantRelease := make(chan struct{})
@@ -199,12 +199,12 @@ func (t progressTestTool) Execute(ctx context.Context, _ json.RawMessage, progre
 const liveProgressCrashExit = 89
 
 func TestLiveProgressProcessRecovery(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("skipping slow subprocess/e2e test in -short mode")
 	}
 	for _, mode := range []string{"assistant", "tool", "retry"} {
 		t.Run(mode, func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir())
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
 			file := filepath.Join(t.TempDir(), "progress.sqlite")
@@ -279,11 +279,11 @@ func TestLiveProgressProcessRecovery(t *testing.T) {
 }
 
 func TestLiveProgressCrashProcess(t *testing.T) {
+	t.Parallel()
 	file := os.Getenv("DURA_LIVE_PROGRESS_FILE")
 	if file == "" {
 		t.Skip("crash subprocess helper")
 	}
-	t.Setenv("HOME", t.TempDir())
 	mode := os.Getenv("DURA_LIVE_PROGRESS_CRASH")
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -338,7 +338,7 @@ func TestLiveProgressCrashProcess(t *testing.T) {
 }
 
 func TestAbortedAssistantClearsProgress(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	provider := progressProvider(func(ctx context.Context, _ agent.Request, emit func(agent.Block) error) (agent.Reply, error) {
@@ -381,7 +381,7 @@ func TestAbortedAssistantClearsProgress(t *testing.T) {
 }
 
 func TestConversationStateDocumentSnapshotRetention50Turns(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
 	dbPath := filepath.Join(t.TempDir(), "retention-50.sqlite")
@@ -431,7 +431,7 @@ func TestConversationStateDocumentSnapshotRetention50Turns(t *testing.T) {
 }
 
 func TestLiveProgressZeroSQLiteWritesDuringStreamingAndClose(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	dbPath := filepath.Join(t.TempDir(), "streaming-zero-tx.sqlite")

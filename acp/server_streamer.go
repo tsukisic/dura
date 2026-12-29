@@ -12,7 +12,7 @@ import (
 	"sync"
 
 	"github.com/tsukisic/dura/agent"
-	"github.com/tsukisic/dura/codingtools"
+	"github.com/tsukisic/dura/sdk"
 	"github.com/tsukisic/dura/transcript"
 )
 
@@ -383,7 +383,7 @@ func (ts *turnStreamer) announceToolCallPending(toolCallID, toolName string, raw
 
 // sendPlan reports a plan preview. Callers must hold ts.mu (it is emitted from
 // onEvent) so plan updates stay ordered with tool_call updates.
-func (ts *turnStreamer) sendPlan(plan codingtools.PlanPreview) {
+func (ts *turnStreamer) sendPlan(plan sdk.PlanPreview) {
 	entries := make([]PlanEntry, 0, len(plan.Entries))
 	for _, entry := range plan.Entries {
 		entries = append(entries, PlanEntry{Content: entry.Content, Priority: entry.Priority, Status: entry.Status})
@@ -473,14 +473,14 @@ func (ts *turnStreamer) usage() *Usage {
 }
 
 // decodeToolPreview reads the presentation preview attached to a tool end event.
-func decodeToolPreview(ev agent.Event) (codingtools.ToolPreview, bool) {
+func decodeToolPreview(ev agent.Event) (sdk.ToolPreview, bool) {
 	if len(ev.ToolPreview) == 0 {
-		return codingtools.ToolPreview{}, false
+		return sdk.ToolPreview{}, false
 	}
-	if preview, ok := codingtools.DecodeToolPreview(ev.ToolPreview, ev.ToolName); ok {
+	if preview, ok := sdk.DecodeToolPreview(ev.ToolPreview, ev.ToolName); ok {
 		return preview, true
 	}
-	return codingtools.ToolPreview{}, false
+	return sdk.ToolPreview{}, false
 }
 
 // toolCallLocations extracts a file path and 1-based line from raw tool input.

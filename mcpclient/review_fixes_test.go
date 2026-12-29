@@ -18,6 +18,7 @@ import (
 // When a stdio subprocess stops draining stdin and the OS pipe fills up,
 // request context cancellation and Close() both return promptly without deadlocking.
 func TestStdioBackpressureCancelAndCloseUnblocked(t *testing.T) {
+	t.Parallel()
 	// Spawn a shell process that never reads stdin and ignores SIGTERM.
 	client, err := New(Config{
 		Command: "/bin/sh",
@@ -59,6 +60,7 @@ func TestStdioBackpressureCancelAndCloseUnblocked(t *testing.T) {
 // Even if a descendant process escapes the process group or holds stdout/stderr open,
 // Close() hard-kills the process group and closes local pipes so Wait/reaper exits promptly.
 func TestStdioCloseWithLeakedDescendantPipe(t *testing.T) {
+	t.Parallel()
 	if _, err := os.Stat("/bin/sh"); err != nil {
 		t.Skip("requires /bin/sh")
 	}
@@ -88,6 +90,7 @@ func TestStdioCloseWithLeakedDescendantPipe(t *testing.T) {
 // A writable (non-idempotent) tool invoked at epoch 1 must NEVER be retried on a late 404
 // even if a concurrent reconnect updated the server's tool catalog to mark it readOnlyHint=true.
 func TestCallTool404SnapshotsReplayEligibilityBeforeFirstSend(t *testing.T) {
+	t.Parallel()
 	var (
 		mu              sync.Mutex
 		sessionEpoch    = 0
@@ -238,6 +241,7 @@ func TestCallTool404SnapshotsReplayEligibilityBeforeFirstSend(t *testing.T) {
 //  2. If a reconnect attempt fails before obtaining a new SID, needsReconnect stays set so the
 //     next request cleanly reconnects instead of getting trapped with an empty SID.
 func TestReconnectHandshakeGatingAndFailureRecovery(t *testing.T) {
+	t.Parallel()
 	var (
 		mu                  sync.Mutex
 		initAttempts        int
@@ -431,6 +435,7 @@ func TestReconnectHandshakeGatingAndFailureRecovery(t *testing.T) {
 
 // TestManagerAttachClientAfterCloseRejected verifies P2-MCP-4.
 func TestManagerAttachClientAfterCloseRejected(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	mgr, err := NewManager(ctx, nil)
 	if err != nil {

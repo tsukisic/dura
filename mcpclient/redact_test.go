@@ -11,6 +11,7 @@ type mcpSentinelErr struct{ raw string }
 func (e *mcpSentinelErr) Error() string { return "mcp err: " + e.raw }
 
 func TestRedactSecretsPreservesErrorChain(t *testing.T) {
+	t.Parallel()
 	orig := &mcpSentinelErr{raw: "Authorization: Bearer tok-secret-9"}
 	wrapped := fmt.Errorf("call failed: %w", orig)
 	redacted := redactSecrets(wrapped, "tok-secret-9")

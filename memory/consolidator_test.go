@@ -19,6 +19,7 @@ func strconvQuote(value string) string {
 }
 
 func TestConsolidatorLoopOffUnlessEnabled(t *testing.T) {
+	t.Parallel()
 	if consolidateInterval(0) != 0 {
 		t.Fatal("the loop is on with no preference")
 	}
@@ -50,6 +51,7 @@ func TestConsolidatorLoopOffUnlessEnabled(t *testing.T) {
 }
 
 func TestConsolidateOnceRespectsSchedule(t *testing.T) {
+	t.Parallel()
 	engine, _, _ := sessionEngine(t)
 	if _, err := engine.AddMemory(t.Context(), MemoryAddInput{Text: "计划使用 WAL", Scope: "global"}); err != nil {
 		t.Fatal(err)

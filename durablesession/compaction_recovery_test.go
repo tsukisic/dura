@@ -58,6 +58,7 @@ func openCompactionSession(t *testing.T, path string, config sdk.Config) *durabl
 }
 
 func TestCompactionRestoresPinnedRequest(t *testing.T) {
+	t.Parallel()
 	for _, reason := range []string{"manual", "threshold", "overflow"} {
 		t.Run(reason, func(t *testing.T) {
 			ctx := t.Context()
@@ -236,6 +237,7 @@ func TestCompactionRestoresPinnedRequest(t *testing.T) {
 }
 
 func TestCompactionSelectionSurvivesProcessCrash(t *testing.T) {
+	t.Parallel()
 	if path := os.Getenv("DURA_COMPACTION_CRASH_DB"); path != "" {
 		cfg := sdk.Config{Model: "pinned", Provider: &compactionProvider{stream: func(_ context.Context, r agent.Request) (agent.Reply, error) {
 			if r.System == summarySystem {
@@ -287,6 +289,7 @@ func TestCompactionSelectionSurvivesProcessCrash(t *testing.T) {
 }
 
 func TestCompactionFailureAndEmptySelection(t *testing.T) {
+	t.Parallel()
 	for _, reason := range []string{"manual", "threshold", "overflow"} {
 		t.Run(reason, func(t *testing.T) {
 			summarizations, overflows := 0, 0

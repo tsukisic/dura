@@ -19,17 +19,16 @@ func testEngine(t *testing.T) (*MemoryEngine, *Store, string) {
 	t.Helper()
 	root := t.TempDir()
 	memRoot := filepath.Join(root, "memory")
-	t.Setenv(duraMemoryEnv, memRoot)
-	t.Setenv(dataDirEnv, filepath.Join(root, "data"))
+	dataDir := filepath.Join(root, "data")
 	if err := ensureMemoryDirs(memRoot); err != nil {
 		t.Fatal(err)
 	}
-	store, files, err := openMemory(memRoot, storePath(filepath.Join(root, "data")))
+	store, files, err := openMemory(memRoot, storePath(dataDir))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { store.close() })
-	return newMemoryEngine(store, files, memRoot, Config{}), store, memRoot
+	return newMemoryEngine(store, files, memRoot, Config{DataDir: dataDir, MemoryDir: memRoot}), store, memRoot
 }
 
 // writeGitRepo builds a checkout whose .git entry is real enough for the scope
@@ -92,6 +91,7 @@ func addLinkedWorktree(t *testing.T, repo, branch string) string {
 }
 
 func TestMemoryScopeIsIdenticalAcrossWorktrees(t *testing.T) {
+	t.Parallel()
 	engine, _, _ := testEngine(t)
 	repo := writeGitRepo(t, filepath.Join(t.TempDir(), "repo"), "git@github.com:tsukisic/agents.git")
 	worktree := addLinkedWorktree(t, repo, "feat/memory")
@@ -136,6 +136,7 @@ func TestMemoryScopeIsIdenticalAcrossWorktrees(t *testing.T) {
 }
 
 func TestMemoryScopeNormalizesRemoteSpellings(t *testing.T) {
+	t.Parallel()
 	cases := map[string]string{
 		"git@github.com:tsukisic/agents.git":           "project:github.com/tsukisic/agents",
 		"https://github.com/tsukisic/agents.git":       "project:github.com/tsukisic/agents",
@@ -158,6 +159,7 @@ func TestMemoryScopeNormalizesRemoteSpellings(t *testing.T) {
 }
 
 func TestMemoryScopeFallsBackToDirectory(t *testing.T) {
+	t.Parallel()
 	engine, _, _ := testEngine(t)
 	repo := writeGitRepo(t, filepath.Join(t.TempDir(), "repo"), "")
 	worktree := addLinkedWorktree(t, repo, "feat/no-remote")
@@ -193,6 +195,7 @@ func TestMemoryScopeFallsBackToDirectory(t *testing.T) {
 }
 
 func TestMemoryAllowsChineseTechnicalTermsInAddAndTopicCard(t *testing.T) {
+	t.Parallel()
 	engine, _, _ := testEngine(t)
 	ctx := context.Background()
 
@@ -237,6 +240,7 @@ func TestMemoryAllowsChineseTechnicalTermsInAddAndTopicCard(t *testing.T) {
 }
 
 func TestAddMemoryAppendsDailyFileAndJournalsEvent(t *testing.T) {
+	t.Parallel()
 	engine, store, memRoot := testEngine(t)
 	day := "2026-11-27"
 	engine.now = func() time.Time {
@@ -295,6 +299,7 @@ func TestAddMemoryAppendsDailyFileAndJournalsEvent(t *testing.T) {
 }
 
 func TestAddMemoryRefusesBadInput(t *testing.T) {
+	t.Parallel()
 	engine, store, memRoot := testEngine(t)
 	for _, in := range []MemoryAddInput{
 		{Text: "   "},
@@ -331,6 +336,7 @@ func mustTime(t *testing.T, value string) time.Time {
 }
 
 func TestReadOnlyServesWhitelistedMemoryFiles(t *testing.T) {
+	t.Parallel()
 	engine, _, memRoot := testEngine(t)
 	engine.now = func() time.Time { return mustTime(t, "2026-11-27T02:45:00Z") }
 	result, err := engine.AddMemory(context.Background(), MemoryAddInput{Text: "一条记忆", Cwd: memRoot})
@@ -363,12 +369,18 @@ func TestReadOnlyServesWhitelistedMemoryFiles(t *testing.T) {
 // database itself, and closes it.
 func TestMemoryAccessFallsBackOfflineAndSharesState(t *testing.T) {
 	engine, _, memRoot := testEngine(t)
+	dataDir := filepath.Join(filepath.Dir(memRoot), "data")
+	t.Setenv("DURA_DATA_DIR", dataDir)
+	t.Setenv("DURA_MEMORY_DIR", memRoot)
+	if err := os.MkdirAll(dataDir, 0700); err != nil {
+		t.Fatal(err)
+	}
 	root, err := dataRoot()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(root, 0700); err != nil {
-		t.Fatal(err)
+	if root != dataDir {
+		t.Fatalf("dataRoot() = %q, want %q", root, dataDir)
 	}
 	if _, running := runningSocket(); running {
 		t.Fatal("a socket appeared in a temporary data directory")
@@ -392,7 +404,7 @@ func TestMemoryAccessFallsBackOfflineAndSharesState(t *testing.T) {
 		t.Fatalf("offline access: %+v", access)
 	}
 	var recalled MemoryRecallResult
-	if err := access.call(t.Context(), "/memory/recall", MemoryRecallInput{Target: seeded.Path}, &recalled); err != nil || recalled.Path != seeded.Path {
+	if err := access.call(t.Context(), "/memory/recall", MemoryRecallInput{Target: seeded.Path}, &recalled); err != nil || recalled.Path != seeded.Path || !strings.Contains(recalled.Content, "共享记忆条目") {
 		t.Fatalf("offline recall: %+v err=%v", recalled, err)
 	}
 	var added MemoryAddResult
@@ -406,9 +418,14 @@ func TestMemoryAccessFallsBackOfflineAndSharesState(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(memRoot, added.Path)); err != nil {
 		t.Fatalf("daily file: %v", err)
 	}
+	readBack, err := engine.Recall(t.Context(), MemoryRecallInput{Target: added.PayloadRef})
+	if err != nil || !strings.Contains(readBack.Content, added.ID) || !strings.Contains(readBack.Content, "离线也能记记忆") {
+		t.Fatalf("offline add not visible to original engine.Recall: %+v err=%v", readBack, err)
+	}
 }
 
 func TestMemoryDispatchRejectsUnknownPathsAndBadJSON(t *testing.T) {
+	t.Parallel()
 	engine, _, _ := testEngine(t)
 	if _, err := engine.memoryDispatch(context.Background(), "/memory/nope", nil); err == nil {
 		t.Fatal("unknown path accepted")
@@ -425,7 +442,10 @@ func TestMemoryDispatchRejectsUnknownPathsAndBadJSON(t *testing.T) {
 // The CLI is what a harness actually runs, so the command layer is exercised
 // end to end, offline, and against a real daily file.
 func TestMemoryCLIAddContextRecallAndRead(t *testing.T) {
-	testEngine(t)
+	_, _, memRoot := testEngine(t)
+	dataDir := filepath.Join(filepath.Dir(memRoot), "data")
+	t.Setenv("DURA_DATA_DIR", dataDir)
+	t.Setenv("DURA_MEMORY_DIR", memRoot)
 	repo := writeGitRepo(t, filepath.Join(t.TempDir(), "repo"), "git@github.com:tsukisic/agents.git")
 	scope := "project:github.com/tsukisic/agents"
 	var stdout, stderr strings.Builder
@@ -505,7 +525,7 @@ func TestMemoryAccessUsesTheRunningSocket(t *testing.T) {
 	if err := os.MkdirAll(root, 0700); err != nil {
 		t.Fatal(err)
 	}
-	socket := DefaultSocketPath(root)
+	socket := DefaultMemorySocketPath(root)
 	listener, err := net.Listen("unix", socket)
 	if err != nil {
 		t.Fatal(err)
@@ -559,6 +579,7 @@ func TestMemoryAccessUsesTheRunningSocket(t *testing.T) {
 }
 
 func TestRecallV2AnchorsFiltersAndWindowing(t *testing.T) {
+	t.Parallel()
 	engine, _, memRoot := testEngine(t)
 	engine.now = func() time.Time { return mustTime(t, "2026-12-10T09:00:00Z") }
 	added, err := engine.AddMemory(t.Context(), MemoryAddInput{Text: "alpha_anchor 原始结论", Scope: "global", Origin: "codex", Session: "sess-daily-1"})

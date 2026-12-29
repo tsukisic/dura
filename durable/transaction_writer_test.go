@@ -15,6 +15,7 @@ import (
 )
 
 func TestCommitGroupSavepointVisibility(t *testing.T) {
+	t.Parallel()
 	for _, backend := range []string{"memory", "file"} {
 		t.Run(backend, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -141,6 +142,7 @@ func waitCommitRequests(t *testing.T, ctx context.Context, r *Runtime, n int) {
 }
 
 func TestCommitGroupProcessExitBoundary(t *testing.T) {
+	t.Parallel()
 	for _, boundary := range []string{"open", "stored"} {
 		t.Run(boundary, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -179,6 +181,7 @@ func TestCommitGroupProcessExitBoundary(t *testing.T) {
 }
 
 func TestCommitGroupProcess(t *testing.T) {
+	t.Parallel()
 	file := os.Getenv("DURA_GROUP_CRASH_FILE")
 	if file == "" {
 		t.Skip("crash subprocess helper")
@@ -235,6 +238,7 @@ func TestCommitGroupProcess(t *testing.T) {
 }
 
 func TestStorageFailureSealsRuntime(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	file := filepath.Join(t.TempDir(), "failed-commit.sqlite")
 	r, err := Open(file)
@@ -267,7 +271,7 @@ func TestStorageFailureSealsRuntime(t *testing.T) {
 }
 
 func TestTxAfterCommitDiscardedOnRollbackAndOrderedOnCommit(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := t.Context()
 	r, err := OpenMemory()
 	if err != nil {
@@ -303,7 +307,7 @@ func TestTxAfterCommitDiscardedOnRollbackAndOrderedOnCommit(t *testing.T) {
 }
 
 func TestTxAfterCommitRunsBeforeConflictingSplitTx(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
@@ -367,7 +371,7 @@ func TestTxAfterCommitRunsBeforeConflictingSplitTx(t *testing.T) {
 }
 
 func TestTerminalCallbackUsesLiveTransactionAndRollsBackItsJob(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	r, err := Open(filepath.Join(t.TempDir(), "terminal.sqlite"))

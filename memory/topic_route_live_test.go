@@ -10,7 +10,7 @@ import (
 
 // The caller provides an isolated Markdown snapshot and labeled queries.
 func TestLiveJevTopicRouting(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	root, fixture := os.Getenv("DURA_JEV_EVAL_MEMORY"), os.Getenv("DURA_JEV_EVAL_CASES")
 	if root == "" || fixture == "" {
 		t.Skip("set DURA_JEV_EVAL_MEMORY and DURA_JEV_EVAL_CASES")

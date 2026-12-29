@@ -97,6 +97,7 @@ func configOption(t *testing.T, resp map[string]any, id string) map[string]any {
 }
 
 func TestACPToolApprovalAskMode(t *testing.T) {
+	t.Parallel()
 	var toolSeq atomic.Int64
 	prov := &cwScriptedProvider{
 		cw: 128000,
@@ -311,6 +312,7 @@ func observingProvider() (*cwScriptedProvider, *sync.Mutex, *[]string) {
 }
 
 func TestACPElicitationAskUserExposure(t *testing.T) {
+	t.Parallel()
 	prov, mu, names := observingProvider()
 	d, workDir := startSlashTestDaemon(t, prov, "workspace-write", false)
 
@@ -379,6 +381,7 @@ func TestACPElicitationAskUserExposure(t *testing.T) {
 }
 
 func TestACPUpdatePlanEndToEnd(t *testing.T) {
+	t.Parallel()
 	prov, _, _ := observingProvider()
 	d, workDir := startSlashTestDaemon(t, prov, "workspace-write", false)
 

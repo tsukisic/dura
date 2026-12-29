@@ -16,7 +16,7 @@ import (
 )
 
 func TestChildBackgroundCompactionRetryReopenAndScopedCancel(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	path := filepath.Join(t.TempDir(), "children.sqlite")
@@ -33,7 +33,7 @@ func TestChildBackgroundCompactionRetryReopenAndScopedCancel(t *testing.T) {
 			mu.Unlock()
 			if attempt == 1 {
 				return agent.Reply{Usage: agent.Usage{Input: 3}}, &provider.APIError{
-					StatusCode: 503, RetryAfter: 5 * time.Second, Message: "retry summary",
+					StatusCode: 503, RetryAfter: 3 * time.Second, Message: "retry summary",
 				}
 			}
 			text, usage = "summary", agent.Usage{Input: 7, Output: 2}
@@ -68,7 +68,7 @@ func TestChildBackgroundCompactionRetryReopenAndScopedCancel(t *testing.T) {
 		return s
 	}
 	s := open()
-	for _, child := range []string{"cancel", "resume", "disabled"} {
+	for _, child := range []string{"disabled", "cancel", "resume"} {
 		for _, key := range []string{"one", "two"} {
 			if err := s.Transaction(ctx, func(tx *durable.Tx) error {
 				_, err := s.SubmitChildTurnTx(tx, ChildTurnRequest{ConversationID: child, TurnKey: child + ":" + key, Prompt: key})
@@ -174,7 +174,7 @@ func pollChildCompaction(t *testing.T, ctx context.Context, ready func() bool) {
 }
 
 func TestBackgroundCompactionPublishesToReloadedChild(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	path := filepath.Join(t.TempDir(), "child.sqlite")

@@ -30,7 +30,7 @@ func (tool observedContainedTool) ResolveContainedPath(args json.RawMessage) (st
 }
 
 func TestContainedToolReleasesLockAfterIntentCommitFails(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	workDir, journalDir := t.TempDir(), t.TempDir()
@@ -115,7 +115,7 @@ func TestContainedToolReleasesLockAfterIntentCommitFails(t *testing.T) {
 }
 
 func TestBeforeToolGateReopenPreservesMemoAndDeadline(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	workDir, journalDir := t.TempDir(), t.TempDir()
@@ -223,9 +223,9 @@ func TestBeforeToolGateReopenPreservesMemoAndDeadline(t *testing.T) {
 }
 
 func TestBeforeToolGateReevaluatesAfterConfigurationChanges(t *testing.T) {
+	t.Parallel()
 	for _, change := range []string{"tools", "execution", "hooks"} {
 		t.Run(change, func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir())
 			ctx := t.Context()
 			var executions int
 			tool := batchTool{spec: agent.ToolSpec{Name: "effect"}, replay: durable.ReplaySafe, run: func(context.Context) ([]agent.Block, error) {

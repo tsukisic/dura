@@ -58,7 +58,17 @@ type persistedState struct {
 	LastToolTasks                []durable.TaskID `json:"lastToolTasks,omitempty"`
 	Aborted                      bool             `json:"aborted,omitempty"`
 	TurnCount                    int              `json:"turnCount,omitempty"`
+	LastFailedToolSig            string           `json:"lastFailedToolSig,omitempty"`
+	ConsecutiveToolFailures      int              `json:"consecutiveToolFailures,omitempty"`
 }
+
+const (
+	// DefaultRootMaxTurns bounds root task turns when no explicit limit is set.
+	DefaultRootMaxTurns = 100
+	// DefaultDoomLoopThreshold is the consecutive identical failed tool-round
+	// count that trips the runtime guard.
+	DefaultDoomLoopThreshold = 3
+)
 
 func (state persistedState) head() string {
 	return state.Head
@@ -68,6 +78,8 @@ func (state persistedState) idle() persistedState {
 	state.Active = 0
 	state.Aborted = false
 	state.TurnCount = 0
+	state.LastFailedToolSig = ""
+	state.ConsecutiveToolFailures = 0
 	state.ActivePromptContext, state.PromptContextEntryID = "", ""
 	return state
 }
@@ -245,6 +257,54 @@ func (s *Session) restoreConversation(ctx context.Context) error {
 		}
 		return nil
 	})
+}
+
+// TranscriptMeta is a lightweight atomic read-only view of a saved Dura
+// session's schema version, commit watermark, head entry ID, and session
+// metadata, captured without loading or decoding transcript entries.
+type TranscriptMeta struct {
+	SchemaVersion int
+	WatermarkSeq  int64
+	HeadEntryID   string
+	SessionID     string
+	Metadata      transcript.TranscriptMetadata
+	Uninitialized bool
+}
+
+// ReadTranscriptMeta reads only the schema version, commit watermark, and
+// root transcript documents in one read-only SQLite WAL transaction without
+// loading entries or submissions.
+func ReadTranscriptMeta(ctx context.Context, path string) (TranscriptMeta, error) {
+	var meta TranscriptMeta
+	err := durable.ReadSnapshotWithMeta(ctx, path, func(sm durable.SnapshotMeta, doc func(durable.DocumentDefinition) (durable.Document, error)) error {
+		meta.SchemaVersion = sm.SchemaVersion
+		meta.WatermarkSeq = sm.WatermarkSeq
+		meta.Uninitialized = sm.Uninitialized
+		if sm.Uninitialized {
+			return nil
+		}
+		state, err := transcriptState(doc)
+		if err != nil {
+			return err
+		}
+		if d, err := doc(transcriptMetadataDocument); err == nil {
+			if err := json.Unmarshal(d.Value, &meta.Metadata); err != nil {
+				return err
+			}
+		} else if !errors.Is(err, durable.ErrNotFound) {
+			return err
+		}
+		meta.HeadEntryID = state.head()
+		meta.SessionID = state.SessionID
+		if meta.SessionID == "" {
+			meta.SessionID = meta.Metadata.ID
+		}
+		return nil
+	})
+	if err != nil {
+		return TranscriptMeta{}, err
+	}
+	return meta, nil
 }
 
 // TranscriptSnapshot is an atomic read-only view of a saved Dura session

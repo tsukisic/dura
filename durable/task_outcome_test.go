@@ -11,6 +11,7 @@ import (
 )
 
 func TestMissingDefinitionRemainsLiveUntilOrphaned(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	path := filepath.Join(t.TempDir(), "orphan.sqlite")
@@ -50,7 +51,7 @@ func TestMissingDefinitionRemainsLiveUntilOrphaned(t *testing.T) {
 }
 
 func TestFaultWaitsForOwnedCleanupBeforeRetirement(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	r, err := durable.OpenMemory()

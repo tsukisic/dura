@@ -75,6 +75,10 @@ type MemoryEngine struct {
 	// topicMu serializes topic card lifecycle commits inside one process
 	// alongside the cross-process flock on core/topics/.lifecycle.lock.
 	topicMu sync.Mutex
+
+	// recallCache holds (size, mtime, inode)-validated parsed markdown metadata
+	// and pre-lowercased text for fast repeated Recall / ListTopicCards calls.
+	recallCache *recallIndexCache
 }
 
 func newMemoryEngine(store *Store, files *SafeFS, root string, cfg Config) *MemoryEngine {
@@ -89,6 +93,7 @@ func newMemoryEngine(store *Store, files *SafeFS, root string, cfg Config) *Memo
 		JevAPIKey:      cfg.APIKey,
 		OnEvent:        cfg.OnEvent,
 		ActivityReader: cfg.ActivityReader,
+		recallCache:    newRecallIndexCache(),
 	}
 	if e.ActivityReader == nil && strings.TrimSpace(cfg.ActivitySummaryDir) != "" {
 		e.ActivityReader = FileActivitySummaryReader{Dir: cfg.ActivitySummaryDir}

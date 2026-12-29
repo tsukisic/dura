@@ -31,6 +31,7 @@ func abortRecoveryTask(abort durable.PhaseFunc) durable.TaskDefinition {
 }
 
 func TestAbortHandlerCrashRecovery(t *testing.T) {
+	t.Parallel()
 	for _, limit := range []int{1, 2} {
 		t.Run(fmt.Sprintf("limit-%d", limit), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -111,6 +112,7 @@ func TestAbortHandlerCrashRecovery(t *testing.T) {
 }
 
 func TestAbortCrashProcess(t *testing.T) {
+	t.Parallel()
 	path := os.Getenv("DURA_ABORT_CRASH_DB")
 	if path == "" {
 		t.Skip("crash subprocess helper")
@@ -143,6 +145,7 @@ func TestAbortCrashProcess(t *testing.T) {
 }
 
 func TestClosingAnAbortHandlerDoesNotChargeRestart(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	path := filepath.Join(t.TempDir(), "graceful.sqlite")

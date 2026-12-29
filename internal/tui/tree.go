@@ -167,7 +167,10 @@ func (m *model) chooseTreeEntry(tree *panel, history treeConversation, item tree
 		m.notice = "Already at this point"
 		return nil
 	}
-	navigator, ok := history.(treeNavigator)
+	navigator, ok := findCommandHost[treeNavigator](m.commands)
+	if !ok {
+		navigator, ok = history.(treeNavigator)
+	}
 	if !ok {
 		m.panel = nil
 		return m.startOperation("Selecting branch", func(ctx context.Context) error {

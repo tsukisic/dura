@@ -17,6 +17,7 @@ func (f providerFunc) Stream(ctx context.Context, req agent.Request, emit func(a
 }
 
 func TestPoolDefaultsCeilingAndTrace(t *testing.T) {
+	t.Parallel()
 	p := NewPool(PoolConfig{})
 	if cap(p.sem) != 4 {
 		t.Fatalf("default semaphore cap = %d, want 4", cap(p.sem))

@@ -103,8 +103,31 @@ jobs:
             echo "macos_seatbelt=$MACOS_SEATBELT"
           } >> "$GITHUB_OUTPUT"
 
-  check:
-    name: check:full
+  lint:
+    name: lint
+    needs: scope
+    if: needs.scope.outputs.run_check == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GOFLAGS: -mod=readonly
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jdx/mise-action@v2.4.0
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+            ~/.cache/golangci-lint
+          key: dura-go-${{ runner.os }}-${{ hashFiles('go.sum', '.golangci.yml') }}
+          restore-keys: |
+            dura-go-${{ runner.os }}-
+      - name: Run lint
+        run: mise run check:lint
+
+  test:
+    name: test
     needs: scope
     if: needs.scope.outputs.run_check == 'true'
     runs-on: ubuntu-latest
@@ -123,12 +146,14 @@ jobs:
           key: dura-go-${{ runner.os }}-${{ hashFiles('go.sum', '.golangci.yml') }}
           restore-keys: |
             dura-go-${{ runner.os }}-
-      - name: Run full checks (main push or dependency change)
+      - name: Run tests
+        run: mise run check:test
+      - name: Run module and vulnerability checks (main push or dependency change)
         if: needs.scope.outputs.run_vuln == 'true'
-        run: mise run check:full
-      - name: Run PR checks (skip redundant mod/vuln scan)
-        if: needs.scope.outputs.run_vuln != 'true'
-        run: mise run check:pr
+        run: |
+          go mod tidy -diff
+          go mod verify
+          govulncheck ./...
 
   macos-seatbelt:
     name: macos-seatbelt
@@ -186,7 +211,7 @@ jobs:
   acceptance:
     name: CI acceptance
     if: always()
-    needs: [scope, check, macos-seatbelt, secrets]
+    needs: [scope, lint, test, macos-seatbelt, secrets]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -194,7 +219,8 @@ jobs:
         env:
           SCOPE_RESULT: ${{ needs.scope.result }}
           RUN_CHECK: ${{ needs.scope.outputs.run_check }}
-          CHECK_RESULT: ${{ needs.check.result }}
+          LINT_RESULT: ${{ needs.lint.result }}
+          TEST_RESULT: ${{ needs.test.result }}
           MACOS_SEATBELT: ${{ needs.scope.outputs.macos_seatbelt }}
           MACOS_RESULT: ${{ needs.macos-seatbelt.result }}
           SECRETS_RESULT: ${{ needs.secrets.result }}
@@ -222,6 +248,7 @@ jobs:
             esac
           }
 
-          check_job "check:full" "$RUN_CHECK" "$CHECK_RESULT"
+          check_job "lint" "$RUN_CHECK" "$LINT_RESULT"
+          check_job "test" "$RUN_CHECK" "$TEST_RESULT"
           check_job "macos-seatbelt" "$MACOS_SEATBELT" "$MACOS_RESULT"
-          echo "CI acceptance passed (check=$CHECK_RESULT macos=$MACOS_RESULT secrets=$SECRETS_RESULT)"
+          echo "CI acceptance passed (lint=$LINT_RESULT test=$TEST_RESULT macos=$MACOS_RESULT secrets=$SECRETS_RESULT)"

@@ -50,7 +50,7 @@ func registerNoopGen(t *testing.T, r *Runtime) {
 }
 
 func TestSettleSubmissionNotifiesWaiterBeforeItSleeps(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := context.Background()
 	r, err := Open(filepath.Join(t.TempDir(), "submissions-early.sqlite"))
 	if err != nil {
@@ -114,7 +114,7 @@ func TestSettleSubmissionNotifiesWaiterBeforeItSleeps(t *testing.T) {
 }
 
 func TestSubmissionItemsSettleWithPrimaryReceipt(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "items.sqlite")
 	r, err := Open(path)
@@ -272,7 +272,7 @@ func TestSubmissionItemsSettleWithPrimaryReceipt(t *testing.T) {
 }
 
 func TestSettleSubmissionIsIdempotentAndUnknownGenerationsAreNoOps(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := context.Background()
 	r, err := Open(filepath.Join(t.TempDir(), "submissions-idempotent.sqlite"))
 	if err != nil {
@@ -352,6 +352,7 @@ func TestSettleSubmissionIsIdempotentAndUnknownGenerationsAreNoOps(t *testing.T)
 }
 
 func TestSettleSubmissionSurvivesUnavailableNotifyTask(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name      string
 		cancel    bool
@@ -365,7 +366,6 @@ func TestSettleSubmissionSurvivesUnavailableNotifyTask(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir())
 			ctx := t.Context()
 			r, err := Open(filepath.Join(t.TempDir(), "submissions-"+tc.name+".sqlite"))
 			if err != nil {
@@ -425,7 +425,7 @@ func TestSettleSubmissionSurvivesUnavailableNotifyTask(t *testing.T) {
 }
 
 func TestSubmissionGuardsInvalidPrimaryAndSettlementStatus(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := t.Context()
 	r, err := Open(filepath.Join(t.TempDir(), "submissions-guards.sqlite"))
 	if err != nil {

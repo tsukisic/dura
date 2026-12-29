@@ -47,6 +47,7 @@ func compactionUpdates(notifs []map[string]any) []map[string]any {
 }
 
 func TestACPSlashCompactAdvertiseAndNotify(t *testing.T) {
+	t.Parallel()
 	d, workDir := startSlashTestDaemon(t, echoProvider(), "workspace-write", false)
 	c := dialSlashACPClient(t, d.ACPSocketPath())
 	defer c.close()
@@ -136,6 +137,7 @@ func TestACPSlashCompactAdvertiseAndNotify(t *testing.T) {
 }
 
 func TestACPSessionForkFromOpenAndClosedSessions(t *testing.T) {
+	t.Parallel()
 	d, workDir := startSlashTestDaemon(t, echoProvider(), "workspace-write", false)
 	c := dialSlashACPClient(t, d.ACPSocketPath())
 	defer c.close()

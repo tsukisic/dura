@@ -40,17 +40,18 @@ type conversationExecution struct {
 // delivery under emitMu. deliver briefly retakes mu to snapshot listeners.
 type Session struct {
 	conversationExecution
-	rt              *durable.Runtime
-	path            string
-	cwd             string
-	root            *Session
-	maxTurns        int
-	childCloser     func() error
-	childResolver   ChildResolver
-	slotAcquire     func(context.Context) (func(), error)
-	onChildSettleTx func(*durable.Tx, durable.TurnSubmission, string) error
-	onChildSettled  func(durable.TurnSubmission, string)
-	testHook        func(event string) error
+	rt                *durable.Runtime
+	path              string
+	cwd               string
+	root              *Session
+	maxTurns          int
+	doomLoopThreshold int
+	childCloser       func() error
+	childResolver     ChildResolver
+	slotAcquire       func(context.Context) (func(), error)
+	onChildSettleTx   func(*durable.Tx, durable.TurnSubmission, string) error
+	onChildSettled    func(durable.TurnSubmission, string)
+	testHook          func(event string) error
 
 	childrenMu  sync.Mutex
 	children    map[string]*Session
@@ -138,17 +139,27 @@ func openSession(ctx context.Context, path string, config sdk.Config, opts Optio
 	if err != nil {
 		return nil, err
 	}
+	maxTurns := opts.MaxTurns
+	if maxTurns == 0 {
+		maxTurns = DefaultRootMaxTurns
+	}
+	doomLoopThreshold := opts.DoomLoopThreshold
+	if doomLoopThreshold == 0 {
+		doomLoopThreshold = DefaultDoomLoopThreshold
+	}
 	s := &Session{
 		path: path, cwd: config.CWD, provider: config.Provider, model: config.Model, baseModel: config.Model,
 		system:                config.System,
 		conversationExecution: conversationExecution{autoCompaction: config.AutoCompaction, controls: controls},
 		hooks:                 opts.Hooks, traceRec: opts.Trace, testHook: opts.TestHook,
-		childResolver:   opts.ChildResolver,
-		slotAcquire:     opts.SlotAcquire,
-		onChildSettleTx: opts.OnChildSettleTx,
-		onChildSettled:  opts.OnChildSettled,
-		children:        make(map[string]*Session),
-		childInitMu:     make(map[string]*sync.Mutex),
+		childResolver:     opts.ChildResolver,
+		slotAcquire:       opts.SlotAcquire,
+		onChildSettleTx:   opts.OnChildSettleTx,
+		onChildSettled:    opts.OnChildSettled,
+		maxTurns:          maxTurns,
+		doomLoopThreshold: doomLoopThreshold,
+		children:          make(map[string]*Session),
+		childInitMu:       make(map[string]*sync.Mutex),
 	}
 	if _, err := s.SetTools(config.Tools); err != nil {
 		return nil, err

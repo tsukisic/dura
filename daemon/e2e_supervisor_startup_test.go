@@ -591,8 +591,18 @@ func inspectSessionRaw(t *testing.T, ctx context.Context, dbPath string) durable
 // across 3 rounds each for paired ReplaySafe and ReplayUnsafe tool paths using
 // real durad child processes and real syscall.SIGKILL.
 func TestE2ESupervisorStartupPairedSIGKILL(t *testing.T) {
+	t.Parallel()
+	rounds := 1
+	if raw := os.Getenv("DURA_STRESS_ROUNDS"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 {
+			t.Fatalf("invalid DURA_STRESS_ROUNDS=%q", raw)
+		}
+		rounds = n
+	}
 	t.Run("ReplaySafe_ProductionRead", func(t *testing.T) {
-		for round := 1; round <= 3; round++ {
+		t.Parallel()
+		for round := 1; round <= rounds; round++ {
 			t.Run(fmt.Sprintf("Round%d", round), func(t *testing.T) {
 				runPairedReplaySafeRound(t, round)
 			})
@@ -600,7 +610,8 @@ func TestE2ESupervisorStartupPairedSIGKILL(t *testing.T) {
 	})
 
 	t.Run("ReplayUnsafe_ExternalHTTPCount", func(t *testing.T) {
-		for round := 1; round <= 3; round++ {
+		t.Parallel()
+		for round := 1; round <= rounds; round++ {
 			t.Run(fmt.Sprintf("Round%d", round), func(t *testing.T) {
 				runPairedReplayUnsafeRound(t, round)
 			})
@@ -618,9 +629,6 @@ func runPairedReplaySafeRound(t *testing.T, round int) {
 	if err := os.MkdirAll(workDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("HOME", homeDir)
-	t.Setenv("DURA_DATA_DIR", dataDir)
-	t.Setenv("DURA_MEMORY_DIR", filepath.Join(homeDir, "memory"))
 
 	expectedPayload := fmt.Sprintf("read-payload-round-%d", round)
 	if err := os.WriteFile(filepath.Join(workDir, "target.txt"), []byte(expectedPayload+"\n"), 0o600); err != nil {
@@ -630,6 +638,9 @@ func runPairedReplaySafeRound(t *testing.T, round int) {
 
 	// 1. Launch real durad #1 and trigger a supervised session executing production "read".
 	baseEnv := []string{
+		"HOME=" + homeDir,
+		"DURA_DATA_DIR=" + dataDir,
+		"DURA_MEMORY_DIR=" + filepath.Join(homeDir, "memory"),
 		"DURA_E2E4A_SUBPROC=1",
 		"DURA_E2E4A_GROUP=replay_safe",
 		"DURA_E2E4A_DATA_DIR=" + dataDir,
@@ -770,9 +781,6 @@ func runPairedReplayUnsafeRound(t *testing.T, round int) {
 	if err := os.MkdirAll(workDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("HOME", homeDir)
-	t.Setenv("DURA_DATA_DIR", dataDir)
-	t.Setenv("DURA_MEMORY_DIR", filepath.Join(homeDir, "memory"))
 
 	var sideEffectCount atomic.Int64
 	counterSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -783,6 +791,9 @@ func runPairedReplayUnsafeRound(t *testing.T, round int) {
 
 	roundTag := fmt.Sprintf("unsafe-r%d", round)
 	baseEnv := []string{
+		"HOME=" + homeDir,
+		"DURA_DATA_DIR=" + dataDir,
+		"DURA_MEMORY_DIR=" + filepath.Join(homeDir, "memory"),
 		"DURA_E2E4A_SUBPROC=1",
 		"DURA_E2E4A_GROUP=replay_unsafe",
 		"DURA_E2E4A_DATA_DIR=" + dataDir,

@@ -209,15 +209,15 @@ func (m *TreeManager) AttachSession(s *durablesession.Session) error {
 }
 
 // UpdateConfig dynamically updates provider, model, workDir, and MCP tools.
+// An empty model clears the configured child model so a deferred-model
+// session never inherits a stale selection from a previous session.
 func (m *TreeManager) UpdateConfig(provider agent.Provider, model, workDir string, mcpTools []agent.Tool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if provider != nil {
 		m.cfg.Provider = provider
 	}
-	if strings.TrimSpace(model) != "" {
-		m.cfg.Model = model
-	}
+	m.cfg.Model = model
 	if strings.TrimSpace(workDir) != "" {
 		m.cfg.WorkDir = workDir
 	}

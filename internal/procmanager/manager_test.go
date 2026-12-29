@@ -16,7 +16,6 @@ import (
 
 func testManager(t *testing.T) *Manager {
 	t.Helper()
-	t.Setenv("HOME", t.TempDir())
 	m := New(nil)
 	m.grace = 50 * time.Millisecond
 	t.Cleanup(func() {
@@ -39,6 +38,7 @@ func startTestProcess(t *testing.T, m *Manager, root, command string) Result {
 }
 
 func TestProcessOutputOwnershipAndGroupKill(t *testing.T) {
+	t.Parallel()
 	m := testManager(t)
 	res := startTestProcess(t, m, "root", `trap '' TERM; sleep 30 & child=$!; printf '%s\n' "$child"; sleep 0.6; printf second; wait`)
 	if res.Status != Running {
@@ -65,6 +65,7 @@ func TestProcessOutputOwnershipAndGroupKill(t *testing.T) {
 }
 
 func TestTerminalNotificationsAndRestartID(t *testing.T) {
+	t.Parallel()
 	m := testManager(t)
 	fast := startTestProcess(t, m, "root", "printf fast; exit 7")
 	if fast.Status != Exited || fast.ExitCode == nil || *fast.ExitCode != 7 || fast.Output != "fast" {
@@ -104,6 +105,7 @@ func TestTerminalNotificationsAndRestartID(t *testing.T) {
 }
 
 func TestOutputRingRetainsTail(t *testing.T) {
+	t.Parallel()
 	m := testManager(t)
 	res := startTestProcess(t, m, "root", "head -c 300000 /dev/zero | tr '\\000' X; printf end")
 	all := res.Output
@@ -166,6 +168,7 @@ func TestEscapedChildCannotHoldOutputOpen(t *testing.T) {
 }
 
 func TestPollWakesOnExit(t *testing.T) {
+	t.Parallel()
 	m := testManager(t)
 	res := startTestProcess(t, m, "root", "sleep 0.6; exit 0")
 	if res.Status != Running {
@@ -182,6 +185,7 @@ func TestPollWakesOnExit(t *testing.T) {
 }
 
 func TestProcessWriteAdmissionAcrossRoots(t *testing.T) {
+	t.Parallel()
 	m := testManager(t)
 	path := t.TempDir()
 	conflict := errors.New("active lease in another session")

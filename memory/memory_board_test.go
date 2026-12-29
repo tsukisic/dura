@@ -74,6 +74,7 @@ func writeBoardTextSSE(w http.ResponseWriter, text string) {
 }
 
 func TestSectionDocRoundTripAndFenceAwareness(t *testing.T) {
+	t.Parallel()
 	raw := strings.Join([]string{
 		"# Memory Summary",
 		"",
@@ -141,6 +142,7 @@ func TestSectionDocRoundTripAndFenceAwareness(t *testing.T) {
 }
 
 func TestBoardLatchedHysteresisAndPreambleEditing(t *testing.T) {
+	t.Parallel()
 	// Initial card exceeds 10,000B trigger with a bloated preamble and two sections.
 	bloatedInitial := "# 运维卡\n\n" +
 		strings.Repeat("前导历史流水账", 200) + "\n\n" +
@@ -226,6 +228,7 @@ func TestBoardLatchedHysteresisAndPreambleEditing(t *testing.T) {
 }
 
 func TestBoardFinalStepDegradedFinishAllowsUnderHardButRejectsOverHard(t *testing.T) {
+	t.Parallel()
 	// Card at 10,800B (> Trigger 10KB, <= Hard 12KB): on final step (MaxSteps=1),
 	// finish() may accept with degraded warning, whereas > 12KB must still fail.
 	underHard := "# 降级卡\n\n## 主干\n\n" + strings.Repeat("甲", 3600) // ~10,820B
@@ -282,6 +285,7 @@ func TestBoardFinalStepDegradedFinishAllowsUnderHardButRejectsOverHard(t *testin
 }
 
 func TestBoardRejectsPlainTextFinishAndProtectsMergeSource(t *testing.T) {
+	t.Parallel()
 	engine, _, _ := sessionEngine(t)
 	for _, card := range []MemoryTopicCard{
 		{Slug: "src-only", Title: "唯一来源卡", Body: "# 唯一来源卡\n\n## 独有事实\n\n- 只存在于源卡的关键决策。"},
@@ -343,6 +347,7 @@ func TestBoardRejectsPlainTextFinishAndProtectsMergeSource(t *testing.T) {
 }
 
 func TestBoardFreezesAfterFinishAndSkipsSameTurnDelete(t *testing.T) {
+	t.Parallel()
 	initial := "# 冻结测试\n\n## 核心\n\n- 不可被同批后续 delete_section 删除。\n\n## 次要\n\n- 辅助说明。"
 	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -383,6 +388,7 @@ func TestBoardFreezesAfterFinishAndSkipsSameTurnDelete(t *testing.T) {
 }
 
 func TestStage2SnapshotDetectsConcurrentSummaryAndNewTopicCard(t *testing.T) {
+	t.Parallel()
 	runCase := func(t *testing.T, mutate func(engine *MemoryEngine, memRoot string)) {
 		t.Helper()
 		engine, store, memRoot := sessionEngine(t)
@@ -454,6 +460,7 @@ func TestStage2SnapshotDetectsConcurrentSummaryAndNewTopicCard(t *testing.T) {
 }
 
 func TestStage2UpdateSummaryFalseStillSyncsTopicMapAndClearsLastArchived(t *testing.T) {
+	t.Parallel()
 	engine, store, memRoot := sessionEngine(t)
 	summaryPath := filepath.Join(memRoot, filepath.FromSlash(memorySummaryFile))
 	if err := os.MkdirAll(filepath.Dir(summaryPath), 0o700); err != nil {
@@ -510,6 +517,7 @@ func TestStage2UpdateSummaryFalseStillSyncsTopicMapAndClearsLastArchived(t *test
 }
 
 func TestStage2ParallelCompileZeroPublishOnPartialFailure(t *testing.T) {
+	t.Parallel()
 	engine, store, memRoot := sessionEngine(t)
 	summaryPath := filepath.Join(memRoot, filepath.FromSlash(memorySummaryFile))
 	if err := os.MkdirAll(filepath.Dir(summaryPath), 0o700); err != nil {
@@ -606,6 +614,7 @@ func TestStage2ParallelCompileZeroPublishOnPartialFailure(t *testing.T) {
 }
 
 func TestConsolidateClientOmitsMaxTokensAndReasoningEffort(t *testing.T) {
+	t.Parallel()
 	var rawBody map[string]any
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewDecoder(r.Body).Decode(&rawBody)
@@ -634,6 +643,7 @@ func TestConsolidateClientOmitsMaxTokensAndReasoningEffort(t *testing.T) {
 }
 
 func TestBoardGrantsFinishOnlyFinalStepWhenEditedUnderHardLimit(t *testing.T) {
+	t.Parallel()
 	// Simulate a model that spends its final edit step shrinking from >10KB down to
 	// ~7,800B (>7,000B target, <=12KB hard) without bundling finish in the same turn.
 	initial := "# 压线卡\n\n## 主干\n\n" + strings.Repeat("甲", 3500) // ~10,520B > Trigger

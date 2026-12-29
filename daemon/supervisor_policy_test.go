@@ -33,7 +33,7 @@ func (noopRunner) Run(_ context.Context, _, _ string, _ time.Duration, _ func(st
 func (noopRunner) Close() error { return nil }
 
 func TestDecodeRunPoliciesRejectsRetiredActiveAndPendingModes(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	for _, run := range []SupervisedRun{
 		{ActiveExecMode: "container"},
 		{ActiveExecMode: "host", ActivePolicyJSON: `{"version":1,"sandboxMode":"workspace-write","sandboxBackend":"docker"}`},
@@ -48,7 +48,7 @@ func TestDecodeRunPoliciesRejectsRetiredActiveAndPendingModes(t *testing.T) {
 }
 
 func TestDaemonHTTPRejectsRetiredSandboxInputs(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	mux := http.NewServeMux()
 	new(Daemon).registerDaemonHTTPHandlers(mux)
 
@@ -74,7 +74,7 @@ func TestDaemonHTTPRejectsRetiredSandboxInputs(t *testing.T) {
 }
 
 func TestCommitModeSwitchRollsBackExecutionOnPersistFailureAndExplicitPolicyDisablesAgents(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := t.Context()
 	root := t.TempDir()
 	workDir := filepath.Join(root, "work")
@@ -174,7 +174,7 @@ func (r countingRunner) Close() error {
 }
 
 func TestCommitModeSwitchTaintsAndClosesSessionWhenRollbackFails(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := t.Context()
 	root := t.TempDir()
 	workDir := filepath.Join(root, "work")

@@ -35,98 +35,92 @@ func messageText(m agent.Message) string {
 }
 
 func TestOverflowRetriesOnceAndRetainsLiveToolBatch(t *testing.T) {
-	for _, engine := range []string{"durable"} {
-		for _, retrySucceeds := range []bool{true, false} {
-			name := engine + "/success"
-			if !retrySucceeds {
-				name = engine + "/overflow-again"
-			}
-			t.Run(name, func(t *testing.T) {
-				tool := &countingTool{}
-				var modelAttempts int
-				var recoveryInputs [][]agent.Message
-				provider := providerFunc(func(ctx context.Context, request agent.Request, emit func(agent.Block) error) (agent.Reply, error) {
-					if len(request.Tools) == 0 {
-						return reply(ctx, request, emit)
-					}
-					modelAttempts++
-					switch modelAttempts {
-					case 1:
-						return reply(ctx, request, emit)
-					case 2:
-						return agent.Reply{Content: []agent.Block{
-							{Type: "tool_call", ID: "first", Name: "effect"},
-							{Type: "tool_call", ID: "second", Name: "effect"},
-						}, StopReason: "tool_use"}, nil
-					default:
-						recoveryInputs = append(recoveryInputs, request.Messages)
-						if modelAttempts == 3 || !retrySucceeds {
-							return agent.Reply{}, transcript.ErrContextOverflow
-						}
-						return reply(ctx, request, emit)
-					}
-				})
-				w, err := workspace.Open(t.Context(), filepath.Join(t.TempDir(), "test"), engine, sdk.Config{
-					Model: "test", Provider: provider, Tools: []agent.Tool{tool},
-				})
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer w.Close()
-				if err := w.Prompt(t.Context(), "earlier prompt"); err != nil {
-					t.Fatal(err)
-				}
-				err = w.Prompt(t.Context(), "latest prompt")
-				if (err == nil) != retrySucceeds {
-					t.Fatalf("prompt returned %v, success expected: %t", err, retrySucceeds)
-				}
-				if calls := tool.calls.Load(); modelAttempts != 4 || calls != 2 {
-					t.Fatalf("model called %d times and tool %d times", modelAttempts, calls)
-				}
-				retained := recoveryInputs[1]
-				if len(retained) != 4 || !strings.HasPrefix(messageText(retained[0]), "Summary of earlier conversation:") ||
-					retained[1].Role != "assistant" || len(retained[1].Content) != 2 ||
-					retained[2].ToolCallID != "first" || retained[3].ToolCallID != "second" {
-					t.Fatalf("recovery model input = %+v", retained)
-				}
-				entries := w.Entries()
-				got := slices.IndexFunc(entries, func(entry transcript.Entry) bool { return entry.Type == transcript.EntryCompaction })
-				if got < 0 || entries[got].Compaction.FirstKeptID != entries[3].ID {
-					t.Fatalf("compaction entry = %+v", entries)
-				}
-			})
+	for _, retrySucceeds := range []bool{true, false} {
+		name := "durable" + "/success"
+		if !retrySucceeds {
+			name = "durable" + "/overflow-again"
 		}
-	}
-}
-
-func TestProactiveCompactionUsesConfiguredThreshold(t *testing.T) {
-	for _, engine := range []string{"durable"} {
-		t.Run(engine, func(t *testing.T) {
-			var contexts [][]agent.Message
-			cfg := sdk.Config{
-				Model: "test", AutoCompaction: sdk.AutoCompactionConfig{ThresholdTokens: 1, KeepLast: 1},
-				Provider: providerFunc(func(ctx context.Context, request agent.Request, emit func(agent.Block) error) (agent.Reply, error) {
-					if request.System == "" {
-						contexts = append(contexts, request.Messages)
+		t.Run(name, func(t *testing.T) {
+			tool := &countingTool{}
+			var modelAttempts int
+			var recoveryInputs [][]agent.Message
+			provider := providerFunc(func(ctx context.Context, request agent.Request, emit func(agent.Block) error) (agent.Reply, error) {
+				if len(request.Tools) == 0 {
+					return reply(ctx, request, emit)
+				}
+				modelAttempts++
+				switch modelAttempts {
+				case 1:
+					return reply(ctx, request, emit)
+				case 2:
+					return agent.Reply{Content: []agent.Block{
+						{Type: "tool_call", ID: "first", Name: "effect"},
+						{Type: "tool_call", ID: "second", Name: "effect"},
+					}, StopReason: "tool_use"}, nil
+				default:
+					recoveryInputs = append(recoveryInputs, request.Messages)
+					if modelAttempts == 3 || !retrySucceeds {
+						return agent.Reply{}, transcript.ErrContextOverflow
 					}
 					return reply(ctx, request, emit)
-				}),
-			}
-			w, err := workspace.Open(t.Context(), filepath.Join(t.TempDir(), "test"), engine, cfg)
+				}
+			})
+			w, err := workspace.Open(t.Context(), filepath.Join(t.TempDir(), "test"), "durable", sdk.Config{
+				Model: "test", Provider: provider, Tools: []agent.Tool{tool},
+			})
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer w.Close()
-			for _, text := range []string{"first", "second"} {
-				if err := w.Prompt(t.Context(), text); err != nil {
-					t.Fatal(err)
-				}
+			if err := w.Prompt(t.Context(), "earlier prompt"); err != nil {
+				t.Fatal(err)
 			}
-			if len(contexts) != 2 || len(contexts[1]) != 2 || messageText(contexts[1][1]) != "second" ||
-				!strings.HasPrefix(messageText(contexts[1][0]), "Summary of earlier conversation:") {
-				t.Fatalf("proactive model inputs = %+v", contexts)
+			err = w.Prompt(t.Context(), "latest prompt")
+			if (err == nil) != retrySucceeds {
+				t.Fatalf("prompt returned %v, success expected: %t", err, retrySucceeds)
+			}
+			if calls := tool.calls.Load(); modelAttempts != 4 || calls != 2 {
+				t.Fatalf("model called %d times and tool %d times", modelAttempts, calls)
+			}
+			retained := recoveryInputs[1]
+			if len(retained) != 4 || !strings.HasPrefix(messageText(retained[0]), "Summary of earlier conversation:") ||
+				retained[1].Role != "assistant" || len(retained[1].Content) != 2 ||
+				retained[2].ToolCallID != "first" || retained[3].ToolCallID != "second" {
+				t.Fatalf("recovery model input = %+v", retained)
+			}
+			entries := w.Entries()
+			got := slices.IndexFunc(entries, func(entry transcript.Entry) bool { return entry.Type == transcript.EntryCompaction })
+			if got < 0 || entries[got].Compaction.FirstKeptID != entries[3].ID {
+				t.Fatalf("compaction entry = %+v", entries)
 			}
 		})
+	}
+}
+
+func TestProactiveCompactionUsesConfiguredThreshold(t *testing.T) {
+	var contexts [][]agent.Message
+	cfg := sdk.Config{
+		Model: "test", AutoCompaction: sdk.AutoCompactionConfig{ThresholdTokens: 1, KeepLast: 1},
+		Provider: providerFunc(func(ctx context.Context, request agent.Request, emit func(agent.Block) error) (agent.Reply, error) {
+			if request.System == "" {
+				contexts = append(contexts, request.Messages)
+			}
+			return reply(ctx, request, emit)
+		}),
+	}
+	w, err := workspace.Open(t.Context(), filepath.Join(t.TempDir(), "test"), "durable", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	for _, text := range []string{"first", "second"} {
+		if err := w.Prompt(t.Context(), text); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(contexts) != 2 || len(contexts[1]) != 2 || messageText(contexts[1][1]) != "second" ||
+		!strings.HasPrefix(messageText(contexts[1][0]), "Summary of earlier conversation:") {
+		t.Fatalf("proactive model inputs = %+v", contexts)
 	}
 }
 

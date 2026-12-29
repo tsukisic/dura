@@ -15,6 +15,7 @@ import (
 )
 
 func TestTwoStagePipelineEndToEndSummaryRecallAndSessionStart(t *testing.T) {
+	t.Parallel()
 	engine, store, memRoot := sessionEngine(t)
 
 	// Seed one non-code infra session in events (as ScanSessions would write).
@@ -142,6 +143,7 @@ func TestTwoStagePipelineEndToEndSummaryRecallAndSessionStart(t *testing.T) {
 }
 
 func TestSessionScanUnchangedIgnoresSubsecondMtime(t *testing.T) {
+	t.Parallel()
 	engine, _, _ := sessionEngine(t)
 	root := t.TempDir()
 	piDir := filepath.Join(root, "pi")
@@ -185,6 +187,7 @@ func TestSessionScanUnchangedIgnoresSubsecondMtime(t *testing.T) {
 }
 
 func TestPrioritizeStage1BodiesKeepsUserAndErrorsFirst(t *testing.T) {
+	t.Parallel()
 	toolNoise := strings.Repeat("turn 2 assistant [tools: read_file]: reading file...\n", 80)
 	body := "[session agy/s1] cwd=/repo\nturn 1 user: 决定用两阶段记忆架构\n" + toolNoise +
 		"turn 90 assistant: ERROR exit status 1: nil pointer\nturn 91 assistant: 最终结论是保留双索引\n"
@@ -195,6 +198,7 @@ func TestPrioritizeStage1BodiesKeepsUserAndErrorsFirst(t *testing.T) {
 }
 
 func TestSessionScanFallsBackToRouteScope(t *testing.T) {
+	t.Parallel()
 	engine, store, _ := sessionEngine(t)
 	if _, err := store.db.Exec(`INSERT INTO route_state (session_id, scope, injected_json, last_prompt_hash, degraded_noticed, updated_at)
 		VALUES ('sess-ag-1', 'project:github.com/tsukisic/dura', '[]', '', 0, '2026-11-27T10:00:00Z')`); err != nil {
@@ -228,7 +232,7 @@ func TestSessionScanFallsBackToRouteScope(t *testing.T) {
 }
 
 func TestStage2RejectsUnreadableSummaryAndRetriesWithSnapshot(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	engine, store, root := sessionEngine(t)
 	ctx := t.Context()
 	now := mustTime(t, "2026-11-27T12:00:00Z")
@@ -313,7 +317,7 @@ func TestStage2RejectsUnreadableSummaryAndRetriesWithSnapshot(t *testing.T) {
 }
 
 func TestStage2ReportsBothEvidenceErrorAndFailedRetryWrite(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	engine, store, root := sessionEngine(t)
 	ctx := t.Context()
 	now := mustTime(t, "2026-11-27T12:00:00Z")
@@ -339,6 +343,7 @@ func TestStage2ReportsBothEvidenceErrorAndFailedRetryWrite(t *testing.T) {
 }
 
 func TestStage2CompactsWhenOverBudget(t *testing.T) {
+	t.Parallel()
 	engine, store, memRoot := sessionEngine(t)
 	if _, err := store.db.Exec(`INSERT INTO events (id, source, kind, scope, ts, body, created_at)
 		VALUES ('ev_big', 'cli', 'fact', 'global', '2026-11-27T10:00:00Z', '新增一条需要进入总览的事实', '2026-11-27T10:00:00Z')`); err != nil {
@@ -397,6 +402,7 @@ func TestStage2CompactsWhenOverBudget(t *testing.T) {
 }
 
 func TestStage2TruncatedReplyDoesNotOverwriteSummaryOrWatermark(t *testing.T) {
+	t.Parallel()
 	engine, store, memRoot := sessionEngine(t)
 	existingPath := filepath.Join(memRoot, memorySummaryFile)
 	existingContent := "# Memory Summary\n\n## User Profile\n- 原有完整内容不可被截断覆盖。\n"
@@ -439,7 +445,7 @@ func TestStage2TruncatedReplyDoesNotOverwriteSummaryOrWatermark(t *testing.T) {
 }
 
 func TestStage1ConsumesLateEventsByIngestOrder(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	engine, store, _ := sessionEngine(t)
 	ctx := t.Context()
 	stamp := "2026-11-27T10:00:00Z"
@@ -502,7 +508,7 @@ func TestStage1ConsumesLateEventsByIngestOrder(t *testing.T) {
 }
 
 func TestStage1SummaryFilesKeepSessionIdentity(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	engine, _, root := sessionEngine(t)
 	ctx := t.Context()
 	now := mustTime(t, "2026-11-27T10:00:00Z")
@@ -543,6 +549,7 @@ func TestStage1SummaryFilesKeepSessionIdentity(t *testing.T) {
 }
 
 func TestStage1FollowUpMergesInPlaceWithoutDuplicatingPitfalls(t *testing.T) {
+	t.Parallel()
 	engine, store, memRoot := sessionEngine(t)
 	if _, err := store.db.Exec(`INSERT INTO events (id, source, kind, scope, cwd, session_id, ts, body, created_at)
 		VALUES ('ev_m1', 'session:antigravity', 'session_trace', 'global', '/home/dev/doc-indexer', 'sess-merge-01',
@@ -683,6 +690,7 @@ func TestStage1FollowUpMergesInPlaceWithoutDuplicatingPitfalls(t *testing.T) {
 }
 
 func TestStage1FollowUpSkipPreservesPriorSummary(t *testing.T) {
+	t.Parallel()
 	engine, store, memRoot := sessionEngine(t)
 	if _, err := store.db.Exec(`INSERT INTO events (id, source, kind, scope, session_id, ts, body, created_at)
 		VALUES ('ev_k1', 'session:codex', 'session_trace', 'global', 'sess-skip-01',
@@ -733,6 +741,7 @@ func TestStage1FollowUpSkipPreservesPriorSummary(t *testing.T) {
 }
 
 func TestConsolidatorSchedulePersistsAcrossRestartAndBacksOff(t *testing.T) {
+	t.Parallel()
 	engine, _, _ := sessionEngine(t)
 	emptyRoots := &SessionSourceRoots{}
 

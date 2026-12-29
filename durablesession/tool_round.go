@@ -173,6 +173,7 @@ func roundToolReceiptWithMeta(tx *durable.Tx, turn turnState, index int) (durabl
 				meta.EffectiveArgs = value.EffectiveArgs
 				meta.PreToolDenied = value.PreToolDenied
 				meta.Skipped = value.Skipped
+				meta.Interrupted = value.Interrupted
 			}
 		}
 		if receipt.Result == nil {
@@ -181,6 +182,7 @@ func roundToolReceiptWithMeta(tx *durable.Tx, turn turnState, index int) (durabl
 				reason = "tool task ended without a result"
 			}
 			receipt.Result = &durabletool.ToolResult{Output: toolError(receipt.CallID, reason).Content, IsError: true}
+			meta.SyntheticError = true
 		}
 		return receipt, meta, nil
 	}

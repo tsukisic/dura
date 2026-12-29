@@ -79,15 +79,9 @@ func (r *SeatbeltRunner) Run(ctx context.Context, cwd, command string, timeout t
 }
 
 func (r *SeatbeltRunner) PrepareCommand(ctx context.Context, cwd, command string) (_ *exec.Cmd, _ func() error, retErr error) {
-	workDir := r.policy.Root
-	if strings.TrimSpace(cwd) != "" {
-		rel, err := ConfineRelativePath(r.policy.Root, cwd)
-		if err != nil {
-			return nil, nil, err
-		}
-		if rel != "." {
-			workDir = filepath.Join(r.policy.Root, rel)
-		}
+	workDir, err := resolveSandboxWorkDir(r.policy.Root, cwd)
+	if err != nil {
+		return nil, nil, err
 	}
 	if info, err := os.Stat(workDir); err != nil || !info.IsDir() {
 		return nil, nil, fmt.Errorf("working directory does not exist: %s\ncannot execute bash commands", workDir)

@@ -534,12 +534,46 @@ func (s *Session) advance(ctx context.Context, task *durable.TaskContext) error 
 			return s.finishTask(tx, &state, context.Canceled.Error())
 		}
 		state.TurnCount++
+		sig, allFailed, err := toolRoundFailureSignature(tx, turn)
+		if err != nil {
+			return err
+		}
+		if allFailed {
+			if state.LastFailedToolSig == sig {
+				state.ConsecutiveToolFailures++
+			} else {
+				state.LastFailedToolSig = sig
+				state.ConsecutiveToolFailures = 1
+			}
+		} else {
+			state.LastFailedToolSig = ""
+			state.ConsecutiveToolFailures = 0
+		}
+		if s.doomLoopThreshold > 0 && allFailed && state.ConsecutiveToolFailures >= s.doomLoopThreshold {
+			failure := RunFailure{
+				Code:        "doom_loop",
+				Category:    "guard",
+				Recoverable: false,
+				Message: fmt.Sprintf("durablesession: doom loop detected after %d consecutive identical failed tool rounds (threshold %d)",
+					state.ConsecutiveToolFailures, s.doomLoopThreshold),
+			}
+			if err := setRunFailureTx(tx, s.conversationID(), failure); err != nil {
+				return err
+			}
+			return s.finishTask(tx, &state, failure.Message)
+		}
 		if turn.Handoff != nil {
 			entry, err := s.appendHandoff(tx, &state, *turn.Handoff, s.rt.Now())
 			if err != nil {
 				return err
 			}
 			handoff = &entry
+			h := entry
+			tx.AfterCommit(func() {
+				if target := s.loadedConversation(s.conversationID()); target != nil {
+					target.cacheHandoff(h)
+				}
+			})
 		}
 		res, err = placeInbox(ctx, tx, s.conversationID(), &state, inboxOptions{
 			Boundary:      boundaryTurnAdvance,
@@ -551,15 +585,12 @@ func (s *Session) advance(ctx context.Context, task *durable.TaskContext) error 
 		if err != nil {
 			return err
 		}
-		if handoff != nil || len(res.Placements) > 0 || len(res.Entries) > 0 {
-			h, placements, entries := handoff, res.Placements, res.Entries
+		if len(res.Placements) > 0 || len(res.Entries) > 0 {
+			placements, entries := res.Placements, res.Entries
 			tx.AfterCommit(func() {
 				target := s.loadedConversation(s.conversationID())
 				if target == nil {
 					return
-				}
-				if h != nil {
-					target.cacheHandoff(*h)
 				}
 				target.cacheCompactionPlacements(placements)
 				target.cacheCommittedMessages(entries, false)
@@ -569,6 +600,18 @@ func (s *Session) advance(ctx context.Context, task *durable.TaskContext) error 
 			return s.finishTask(tx, &state, "")
 		}
 		if res.MaxTurnsHit {
+			if !s.isChild() {
+				failure := RunFailure{
+					Code:        "max_turns_exceeded",
+					Category:    "guard",
+					Recoverable: false,
+					Message:     fmt.Sprintf("durablesession: root task exceeded maxTurns (%d)", s.maxTurns),
+				}
+				if err := setRunFailureTx(tx, s.conversationID(), failure); err != nil {
+					return err
+				}
+				return s.finishTask(tx, &state, failure.Message)
+			}
 			return s.finishTask(tx, &state, fmt.Sprintf("orchestrate: subagent %s exceeded maxTurns (%d)", s.conversationID(), s.maxTurns))
 		}
 		if len(res.Entries) == 0 {

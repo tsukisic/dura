@@ -90,6 +90,7 @@ func parkCrashConfig(dir string, safe, crash bool, model agent.Provider) sdk.Con
 }
 
 func TestDurableToolParkProcess(t *testing.T) {
+	t.Parallel()
 	if mode := os.Getenv("DURA_DURABLE_TOOL_CHILD"); mode != "" {
 		dir := os.Getenv("DURA_DURABLE_TOOL_DIR")
 		model := &scriptedProvider{handler: func(agent.Request) (agent.Reply, []agent.Block) {
@@ -224,6 +225,7 @@ func checkAttempts(t *testing.T, dir, name string, count int) []string {
 }
 
 func TestDurableToolRoundControls(t *testing.T) {
+	t.Parallel()
 	for _, end := range []bool{false, true} {
 		t.Run(fmt.Sprintf("terminate=%t", end), func(t *testing.T) {
 			ctx := t.Context()
@@ -300,6 +302,7 @@ func TestDurableToolRoundControls(t *testing.T) {
 }
 
 func TestDurableToolWaitsOnOwnedTask(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	var attempts int
 	work := durable.TaskDefinition{
@@ -346,6 +349,7 @@ func TestDurableToolWaitsOnOwnedTask(t *testing.T) {
 }
 
 func TestDurableToolCancelRacingPark(t *testing.T) {
+	t.Parallel()
 	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
 	defer stop()
 	started := make(chan durable.TaskID, 1)
@@ -390,6 +394,7 @@ func TestDurableToolCancelRacingPark(t *testing.T) {
 }
 
 func TestDurableToolWorkspaceRecovery(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "session.sqlite")
@@ -443,6 +448,7 @@ func TestDurableToolWorkspaceRecovery(t *testing.T) {
 }
 
 func TestDurableToolHandoffWithParkedSteering(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	requests := make(chan agent.Request, 2)
 	provider := &scriptedProvider{handler: func(req agent.Request) (agent.Reply, []agent.Block) {

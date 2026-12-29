@@ -18,6 +18,7 @@ import (
 )
 
 func TestApprovalStatusAndTaskControl(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	dir := t.TempDir()
@@ -116,6 +117,7 @@ func TestApprovalStatusAndTaskControl(t *testing.T) {
 }
 
 func TestCancelTaskAndAbortPendingCleanUpApprovalSiblings(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	dir := t.TempDir()
 	siblingDir := t.TempDir()
@@ -176,6 +178,7 @@ func TestCancelTaskAndAbortPendingCleanUpApprovalSiblings(t *testing.T) {
 }
 
 func TestAbortPendingFencesGenerationAndEmitsNoStaleEvents(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	dir := t.TempDir()
 	p := compactionStream(func(_ context.Context, req agent.Request) (agent.Reply, error) {

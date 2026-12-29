@@ -22,7 +22,7 @@ import (
 )
 
 func TestSupervisorRejectsTerminalTaskWithRunningSubmission(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := t.Context()
 	d, ev, run := newTurnReconcileFixture(t)
 	run.Model, run.ActiveExecMode, run.JournalDir = "fixture", "host", ev.JournalDir
@@ -68,7 +68,7 @@ func TestSupervisorRejectsTerminalTaskWithRunningSubmission(t *testing.T) {
 }
 
 func TestReconcileQueueDoesNotLaunchWorkerOnTurnReadError(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := t.Context()
 	d, ev, run := newTurnReconcileFixture(t)
 	if err := os.WriteFile(ev.SessionDB, []byte("corrupt SQLite file"), 0o600); err != nil {
@@ -94,7 +94,7 @@ func TestReconcileQueueDoesNotLaunchWorkerOnTurnReadError(t *testing.T) {
 }
 
 func TestReconcileTerminalQueueRetriesReadErrorAndFallsBackToBaseSummary(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := t.Context()
 	d, ev, run := newTurnReconcileFixture(t)
 	if err := os.WriteFile(ev.SessionDB, []byte("corrupt SQLite file"), 0o600); err != nil {
@@ -175,7 +175,7 @@ func TestReconcileTerminalQueueRetriesReadErrorAndFallsBackToBaseSummary(t *test
 }
 
 func TestClassifySettledRunUsesNativeSubmissionForUnkeyedGeneration(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx := t.Context()
 	for _, tc := range []struct {
 		name, wantState, wantReason string
@@ -258,7 +258,7 @@ func newTurnReconcileFixture(t *testing.T) (*Daemon, QueueEvent, SupervisedRun) 
 	if err != nil || !ok {
 		t.Fatalf("claimed=%t, %v", ok, err)
 	}
-	d := &Daemon{store: store, activeWorkers: make(map[string]bool), activeQueueEvs: make(map[string]string)}
+	d := &Daemon{store: store, activeWorkers: make(map[string]bool), activeQueueSlots: make(map[string]string)}
 	run := SupervisedRun{
 		SessionID: ev.SessionID, SessionDB: ev.SessionDB, CWD: ev.CWD, Source: "queue",
 		State: RunStateActive, BaseTurnKey: ev.ID, ActiveAttemptKey: ev.ID,
@@ -315,6 +315,7 @@ func (s recoverySessionCloseProbe) Close() error {
 }
 
 func TestSupervisorRecoverySerializesACPAttachment(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{approvalModeAsk, approvalModeExternal, approvalModeAuto} {
 		t.Run(mode, func(t *testing.T) {
 			checkACPRecoveryHandoff(t, mode)
@@ -324,7 +325,6 @@ func TestSupervisorRecoverySerializesACPAttachment(t *testing.T) {
 
 func checkACPRecoveryHandoff(t *testing.T, mode string) {
 	t.Helper()
-	t.Setenv("HOME", t.TempDir())
 	ctx := t.Context()
 	d, _, run := newTurnReconcileFixture(t)
 	run.Source, run.Model, run.ActiveExecMode = "acp", "fixture", "host"
@@ -403,10 +403,10 @@ func checkACPRecoveryHandoff(t *testing.T, mode string) {
 }
 
 func TestSupervisorSettlesRootWhileBackgroundRecovers(t *testing.T) {
+	t.Parallel()
 	for _, want := range []string{RunStateFailed, RunStateCanceled} {
 		for _, work := range []string{"child", "compaction"} {
 			t.Run(want+"/"+work, func(t *testing.T) {
-				t.Setenv("HOME", t.TempDir())
 				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 				d, ev, run := newTurnReconcileFixture(t)
 				defer func() {
@@ -472,6 +472,7 @@ func TestSupervisorSettlesRootWhileBackgroundRecovers(t *testing.T) {
 }
 
 func TestSupervisorRestartRecoversDetachedBackgroundAfterRootSettled(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		want string
 		work string
@@ -481,7 +482,6 @@ func TestSupervisorRestartRecoversDetachedBackgroundAfterRootSettled(t *testing.
 	}
 	for _, tc := range cases {
 		t.Run(tc.want+"/"+tc.work, func(t *testing.T) {
-			t.Setenv("HOME", t.TempDir())
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			d1, ev, run := newTurnReconcileFixture(t)
@@ -506,10 +506,10 @@ func TestSupervisorRestartRecoversDetachedBackgroundAfterRootSettled(t *testing.
 			// already terminal and has no pending policy switch.
 			f2 := &recoveryTestFactory{config: config}
 			d2 := &Daemon{
-				store:          d1.store,
-				factory:        f2,
-				activeWorkers:  make(map[string]bool),
-				activeQueueEvs: make(map[string]string),
+				store:            d1.store,
+				factory:          f2,
+				activeWorkers:    make(map[string]bool),
+				activeQueueSlots: make(map[string]string),
 			}
 			d2.registry = newSessionRegistry(d2, f2)
 			d2.loopCtx, d2.loopCancel = context.WithCancel(ctx)
@@ -647,7 +647,7 @@ func seedSleepingBackground(t *testing.T, ctx context.Context, s *durablesession
 }
 
 func TestCandidateCloseErrorStopsSupervisorOpen(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	d, ev, run := newTurnReconcileFixture(t)

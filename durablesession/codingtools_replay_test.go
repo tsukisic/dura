@@ -10,6 +10,7 @@ import (
 )
 
 func TestCodingToolReplayFingerprint(t *testing.T) {
+	t.Parallel()
 	// Fingerprints captured with ReplayPolicy before codingtools was decoupled.
 	tests := []struct {
 		name        string
@@ -47,6 +48,7 @@ func (dualReplayPolicyTool) ReplayPolicy() durable.ReplayPolicy { return durable
 func (dualReplayPolicyTool) ReplaySafe() bool                   { return true }
 
 func TestBindToolReplayPolicyPrecedence(t *testing.T) {
+	t.Parallel()
 	tools, err := codingtools.New(t.TempDir(), []string{"read"})
 	if err != nil {
 		t.Fatal(err)

@@ -74,114 +74,110 @@ func TestSessionInfoUsageSurvivesReopenAndFork(t *testing.T) {
 		fmt.Fprint(w, "data: [DONE]\n\n")
 	}))
 	t.Cleanup(server.Close)
-	for _, engine := range []string{"durable"} {
-		t.Run(engine, func(t *testing.T) {
-			dir := t.TempDir()
-			configPath := filepath.Join(dir, "models.json")
-			writeResourceJSON(t, configPath, map[string]any{"providers": map[string]any{
-				"gateway": map[string]any{
-					"api": provider.OpenAIChatCompletions, "baseUrl": server.URL + "/v1",
-					"models": []map[string]any{
-						{"id": "auto", "cost": provider.TokenCost{Input: 99}},
-						{"id": "concrete", "cost": provider.TokenCost{Input: 2, Output: 4, CacheRead: 1, CacheWrite: 3}},
-						{"id": "unpriced"},
-					},
-				},
-			}})
-			reg, err := provider.LoadRegistry(configPath)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(dir, "fixture.txt"), []byte("fixture contents"), 0600); err != nil {
-				t.Fatal(err)
-			}
-			tools, err := codingtools.New(dir, []string{"read"})
-			if err != nil {
-				t.Fatal(err)
-			}
-			routes := newModelRoutes(reg)
-			cfg := sdk.Config{CWD: dir, Provider: routes, Model: "gateway/auto", Tools: tools}
-			ext := ".sqlite"
-			ctx := t.Context()
-			open := func(path string) *workspace.Workspace {
-				w, err := workspace.Open(ctx, path, engine, cfg)
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { _ = w.Close() })
-				return w
-			}
-			info := func(w *workspace.Workspace) string {
-				commands := &commandSet{session: w, res: &resources.Resources{}}
-				got, err := commands.Run(ctx, "session", "")
-				if err != nil {
-					t.Fatal(err)
-				}
-				return got
-			}
-			path := filepath.Join(dir, "main"+ext)
-			w := open(path)
-			if err := w.Prompt(ctx, "use read"); err != nil {
-				t.Fatal(err)
-			}
-			forkAt := w.Head()
-			initial := info(w)
-			assertSessionInfo(t, initial,
-				"Messages: 4 total, 1 user, 2 assistant",
-				"Tools: 1 calls, 1 results",
-				"Tokens: 185 total, 160 input, 25 output",
-				"Cache: 40 read, 10 written (25.0% hit rate)",
-				"Cost: $0.000210",
-				"gateway/concrete: $0.000210 (185 tokens)",
-			)
-			if err := w.SetModel("gateway/unpriced"); err != nil {
-				t.Fatal(err)
-			}
-			if err := w.Prompt(ctx, "cost is unknown"); err != nil {
-				t.Fatal(err)
-			}
-			if err := w.Fork(ctx, forkAt); err != nil {
-				t.Fatal(err)
-			}
-			all := info(w)
-			assertSessionInfo(t, all,
-				"Messages: 6 total, 2 user, 3 assistant",
-				"Tokens: 240 total, 210 input, 30 output",
-				"Cache: 60 read, 10 written (28.6% hit rate)",
-				"Cost: unknown (known subtotal $0.000210)",
-				"gateway/another: unknown (55 tokens)",
-			)
-			if strings.Contains(all, "gateway/auto:") || strings.Contains(all, "gateway/unpriced:") {
-				t.Fatalf("grouped by selected route instead of response model:\n%s", all)
-			}
-			fork := filepath.Join(dir, "fork"+ext)
-			if err := w.CloneAt(ctx, forkAt, fork); err != nil {
-				t.Fatal(err)
-			}
-			if err := w.SetModel("gateway/auto"); err != nil {
-				t.Fatal(err)
-			}
-			if err := w.Compact(ctx, 0); err != nil {
-				t.Fatal(err)
-			}
-			all = info(w)
-			assertSessionInfo(t, all,
-				"Messages: 6 total, 2 user, 3 assistant",
-				"Tools: 1 calls, 1 results",
-				"Tokens: 270 total, 235 input, 35 output",
-				"Cost: unknown (known subtotal $0.001210)",
-				"gateway/concrete: $0.001210 (215 tokens)",
-			)
-			if err := w.Close(); err != nil {
-				t.Fatal(err)
-			}
-			if reopened := info(open(path)); reopened != all {
-				t.Fatalf("reopened session usage changed:\n%s\nwant:\n%s", reopened, all)
-			}
-			if cloned := info(open(fork)); cloned != strings.Replace(initial, path, fork, 1) {
-				t.Fatalf("fork usage changed:\n%s\nwant ancestry only:\n%s", cloned, initial)
-			}
-		})
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "models.json")
+	writeResourceJSON(t, configPath, map[string]any{"providers": map[string]any{
+		"gateway": map[string]any{
+			"api": provider.OpenAIChatCompletions, "baseUrl": server.URL + "/v1",
+			"models": []map[string]any{
+				{"id": "auto", "cost": provider.TokenCost{Input: 99}},
+				{"id": "concrete", "cost": provider.TokenCost{Input: 2, Output: 4, CacheRead: 1, CacheWrite: 3}},
+				{"id": "unpriced"},
+			},
+		},
+	}})
+	reg, err := provider.LoadRegistry(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "fixture.txt"), []byte("fixture contents"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	tools, err := codingtools.New(dir, []string{"read"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	routes := newModelRoutes(reg)
+	cfg := sdk.Config{CWD: dir, Provider: routes, Model: "gateway/auto", Tools: tools}
+	ext := ".sqlite"
+	ctx := t.Context()
+	open := func(path string) *workspace.Workspace {
+		w, err := workspace.Open(ctx, path, "durable", cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = w.Close() })
+		return w
+	}
+	info := func(w *workspace.Workspace) string {
+		commands := &commandSet{session: w, res: &resources.Resources{}}
+		got, err := commands.Run(ctx, "session", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	path := filepath.Join(dir, "main"+ext)
+	w := open(path)
+	if err := w.Prompt(ctx, "use read"); err != nil {
+		t.Fatal(err)
+	}
+	forkAt := w.Head()
+	initial := info(w)
+	assertSessionInfo(t, initial,
+		"Messages: 4 total, 1 user, 2 assistant",
+		"Tools: 1 calls, 1 results",
+		"Tokens: 185 total, 160 input, 25 output",
+		"Cache: 40 read, 10 written (25.0% hit rate)",
+		"Cost: $0.000210",
+		"gateway/concrete: $0.000210 (185 tokens)",
+	)
+	if err := w.SetModel("gateway/unpriced"); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Prompt(ctx, "cost is unknown"); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Fork(ctx, forkAt); err != nil {
+		t.Fatal(err)
+	}
+	all := info(w)
+	assertSessionInfo(t, all,
+		"Messages: 6 total, 2 user, 3 assistant",
+		"Tokens: 240 total, 210 input, 30 output",
+		"Cache: 60 read, 10 written (28.6% hit rate)",
+		"Cost: unknown (known subtotal $0.000210)",
+		"gateway/another: unknown (55 tokens)",
+	)
+	if strings.Contains(all, "gateway/auto:") || strings.Contains(all, "gateway/unpriced:") {
+		t.Fatalf("grouped by selected route instead of response model:\n%s", all)
+	}
+	fork := filepath.Join(dir, "fork"+ext)
+	if err := w.CloneAt(ctx, forkAt, fork); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.SetModel("gateway/auto"); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Compact(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	all = info(w)
+	assertSessionInfo(t, all,
+		"Messages: 6 total, 2 user, 3 assistant",
+		"Tools: 1 calls, 1 results",
+		"Tokens: 270 total, 235 input, 35 output",
+		"Cost: unknown (known subtotal $0.001210)",
+		"gateway/concrete: $0.001210 (215 tokens)",
+	)
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if reopened := info(open(path)); reopened != all {
+		t.Fatalf("reopened session usage changed:\n%s\nwant:\n%s", reopened, all)
+	}
+	if cloned := info(open(fork)); cloned != strings.Replace(initial, path, fork, 1) {
+		t.Fatalf("fork usage changed:\n%s\nwant ancestry only:\n%s", cloned, initial)
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 )
 
 func TestCancelOwnedTreeDrainsActivePhase(t *testing.T) {
+	t.Parallel()
 	r, err := durable.Open(filepath.Join(t.TempDir(), "cancel.sqlite"))
 	if err != nil {
 		t.Fatal(err)
@@ -164,6 +165,7 @@ func TestCancelOwnedTreeDrainsActivePhase(t *testing.T) {
 }
 
 func TestSQLiteOwnerExcludesConcurrentOpen(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "owner.sqlite")
 	type opened struct {
 		r   *durable.Runtime

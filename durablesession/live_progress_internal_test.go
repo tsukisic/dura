@@ -23,7 +23,7 @@ func (fn whiteboxProvider) Stream(ctx context.Context, req agent.Request, emit f
 }
 
 func TestLiveProgressRollbackDoesNotLeakUncommittedState(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	s := openProgressFixture(t, ctx)
@@ -66,7 +66,7 @@ func TestLiveProgressRollbackDoesNotLeakUncommittedState(t *testing.T) {
 }
 
 func TestLiveProgressParallelSiblingMergePreservesInFlightStreamingOutput(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	s := openProgressFixture(t, ctx)
@@ -102,7 +102,7 @@ func TestLiveProgressParallelSiblingMergePreservesInFlightStreamingOutput(t *tes
 }
 
 func TestLiveProgressReadsUnloadedChildRecoveryFacts(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	openCtx, finishOpen := context.WithCancel(ctx)
@@ -184,7 +184,7 @@ func openProgressFixture(t *testing.T, ctx context.Context) *Session {
 }
 
 func TestInjectPromptContextRequiresMatchingUserAnchor(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	msgs := []agent.Message{
 		textMessage("user", "first question"),
 		textMessage("assistant", "ack"),
@@ -209,7 +209,7 @@ func TestInjectPromptContextRequiresMatchingUserAnchor(t *testing.T) {
 }
 
 func TestAbortIfCanceledReReadsStatePreservingKeepAndClear(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 
 	t.Run("preserves_concurrent_keep_enqueue", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -316,7 +316,7 @@ func TestAbortIfCanceledReReadsStatePreservingKeepAndClear(t *testing.T) {
 }
 
 func TestAbortIfCanceledPropagatesPreSettlementError(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
@@ -360,7 +360,7 @@ func TestAbortIfCanceledPropagatesPreSettlementError(t *testing.T) {
 }
 
 func TestUnsettledExternalCancelReasonNotSwallowedAfterParkedAbort(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	t.Parallel()
 	for _, mode := range []string{"prompt", "resume_with_keep", "prompt_with_key"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)

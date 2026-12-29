@@ -19,7 +19,6 @@ import (
 	"github.com/tsukisic/dura/internal/policy"
 	"github.com/tsukisic/dura/mcpclient"
 	"github.com/tsukisic/dura/trace"
-	"github.com/tsukisic/dura/tui"
 )
 
 // ErrApprovalPrompterUnavailable indicates that interactive tool approval is
@@ -522,78 +521,4 @@ func truncateOneLine(s string, maxRunes int) string {
 	}
 	runes := []rune(s)
 	return string(runes[:maxRunes]) + "..."
-}
-
-type tuiApprovalPrompter struct {
-	ui *tui.UI
-}
-
-// NewTUIApprovalPrompter adapts a live tui.UI select dialog into an ApprovalPrompter.
-func NewTUIApprovalPrompter(ui *tui.UI) ApprovalPrompter {
-	if ui == nil {
-		return nil
-	}
-	return &tuiApprovalPrompter{ui: ui}
-}
-
-func (p *tuiApprovalPrompter) RequestApproval(ctx context.Context, req ApprovalRequest) (ApprovalDecision, error) {
-	if p == nil || p.ui == nil {
-		return ApprovalCancelled, ErrApprovalPrompterUnavailable
-	}
-	if err := ctx.Err(); err != nil {
-		return ApprovalCancelled, err
-	}
-	const (
-		optAllowOnce  = "Allow once"
-		optRejectOnce = "Reject once"
-	)
-	optAllowAlways := "Always allow"
-	optRejectAlways := "Always reject"
-	if label := strings.TrimSpace(req.RememberLabel); label != "" {
-		optAllowAlways = "Always allow (" + label + ")"
-		optRejectAlways = "Always reject (" + label + ")"
-	}
-	var opts []string
-	if req.DisallowRemember {
-		opts = []string{optAllowOnce, optRejectOnce}
-	} else {
-		opts = []string{optAllowOnce, optAllowAlways, optRejectOnce, optRejectAlways}
-	}
-	title := "Approve tool: " + req.ToolName
-	if s := strings.TrimSpace(req.Summary); s != "" {
-		title += " — " + s
-	}
-	call, err := p.ui.Submit(ctx, tui.UIRequest{
-		Method:  tui.UISelect,
-		Title:   title,
-		Options: opts,
-	})
-	if err != nil {
-		return ApprovalCancelled, err
-	}
-	resp := call.Wait()
-	if resp.Cancelled || resp.Value == nil {
-		if err := ctx.Err(); err != nil {
-			return ApprovalCancelled, err
-		}
-		return ApprovalCancelled, nil
-	}
-	switch *resp.Value {
-	case optAllowOnce:
-		return ApprovalAllowOnce, nil
-	case optAllowAlways:
-		if req.DisallowRemember {
-			return ApprovalAllowOnce, nil
-		}
-		return ApprovalAllowAlways, nil
-	case optRejectOnce:
-		return ApprovalRejectOnce, nil
-	case optRejectAlways:
-		if req.DisallowRemember {
-			return ApprovalRejectOnce, nil
-		}
-		return ApprovalRejectAlways, nil
-	default:
-		return ApprovalCancelled, nil
-	}
 }
