@@ -835,10 +835,20 @@ func (s *sessionScanner) scanFile(ctx context.Context, source sessionSource) Ses
 	return item
 }
 
+type txRollbacker interface {
+	Rollback() error
+}
+
+func rollbackTx(tx txRollbacker, retErr *error) {
+	if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+		*retErr = errors.Join(*retErr, fmt.Errorf("rollback event write transaction: %w", rbErr))
+	}
+}
+
 // writeEvents turns new turns into journal events. Each event is one chunk of
 // turns and its id is derived from (session, fingerprint, offset), so the same
 // span is never journaled twice.
-func (s *sessionScanner) writeEvents(ctx context.Context, transcript SessionTranscript, startOffset int64) (int, error) {
+func (s *sessionScanner) writeEvents(ctx context.Context, transcript SessionTranscript, startOffset int64) (written int, retErr error) {
 	chunks := slices.Collect(slices.Chunk(transcript.Turns, sessionTurnsPerEvent))
 	if len(chunks) == 0 {
 		return 0, nil
@@ -850,7 +860,7 @@ func (s *sessionScanner) writeEvents(ctx context.Context, transcript SessionTran
 	committed := false
 	defer func() {
 		if !committed {
-			_ = tx.Rollback()
+			rollbackTx(tx, &retErr)
 		}
 	}()
 	stmt, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO events
@@ -861,7 +871,6 @@ func (s *sessionScanner) writeEvents(ctx context.Context, transcript SessionTran
 	}
 	defer func() { _ = stmt.Close() }()
 
-	written := 0
 	for index, turns := range chunks {
 		if err := ctx.Err(); err != nil {
 			return 0, err

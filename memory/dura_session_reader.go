@@ -421,7 +421,7 @@ func normalizeDuraTurns(turns []DuraTurn) []DuraTurn {
 
 // writeDuraEvents inserts one deterministic event per entry keyed strictly by
 // (session_id, entry_id) via INSERT OR IGNORE, recording the active branch ID.
-func (s *sessionScanner) writeDuraEvents(ctx context.Context, sessionID, cwd, scope string, snap DuraTranscriptSnapshot, turns []DuraTurn) (int, error) {
+func (s *sessionScanner) writeDuraEvents(ctx context.Context, sessionID, cwd, scope string, snap DuraTranscriptSnapshot, turns []DuraTurn) (written int, retErr error) {
 	if len(turns) == 0 {
 		return 0, nil
 	}
@@ -434,7 +434,7 @@ func (s *sessionScanner) writeDuraEvents(ctx context.Context, sessionID, cwd, sc
 	committed := false
 	defer func() {
 		if !committed {
-			_ = tx.Rollback()
+			rollbackTx(tx, &retErr)
 		}
 	}()
 	stmt, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO events
@@ -445,7 +445,6 @@ func (s *sessionScanner) writeDuraEvents(ctx context.Context, sessionID, cwd, sc
 	}
 	defer func() { _ = stmt.Close() }()
 
-	written := 0
 	st := SessionTranscript{
 		Agent:     "dura",
 		SessionID: sessionID,

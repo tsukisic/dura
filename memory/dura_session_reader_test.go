@@ -2,6 +2,8 @@ package memory
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -546,4 +548,43 @@ func TestDuraSessionReader_WriteEventsIdempotent(t *testing.T) {
 	if ids[0] != wantID {
 		t.Fatalf("event id = %q, want deterministic %q", ids[0], wantID)
 	}
+}
+
+type fakeTxRollbacker struct {
+	err error
+}
+
+func (f fakeTxRollbacker) Rollback() error { return f.err }
+
+func TestRollbackTxReportsUnexpectedErrors(t *testing.T) {
+	t.Parallel()
+	primaryErr := errors.New("insert failed")
+	rollbackErr := errors.New("disk I/O error")
+
+	t.Run("joins unexpected rollback error with primary error", func(t *testing.T) {
+		t.Parallel()
+		err := primaryErr
+		rollbackTx(fakeTxRollbacker{err: rollbackErr}, &err)
+		if !errors.Is(err, primaryErr) || !errors.Is(err, rollbackErr) {
+			t.Fatalf("joined err = %v, want both %v and %v", err, primaryErr, rollbackErr)
+		}
+	})
+
+	t.Run("ignores sql.ErrTxDone", func(t *testing.T) {
+		t.Parallel()
+		err := primaryErr
+		rollbackTx(fakeTxRollbacker{err: sql.ErrTxDone}, &err)
+		if !errors.Is(err, primaryErr) || errors.Is(err, sql.ErrTxDone) || err.Error() != primaryErr.Error() {
+			t.Fatalf("err = %v, want only %v", err, primaryErr)
+		}
+	})
+
+	t.Run("ignores nil rollback error", func(t *testing.T) {
+		t.Parallel()
+		err := primaryErr
+		rollbackTx(fakeTxRollbacker{err: nil}, &err)
+		if !errors.Is(err, primaryErr) || err.Error() != primaryErr.Error() {
+			t.Fatalf("err = %v, want only %v", err, primaryErr)
+		}
+	})
 }
