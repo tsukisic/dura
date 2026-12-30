@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -32,6 +33,10 @@ import (
 
 // PolicySnapshotVersion is the current schema version persisted in daemon.db.
 const PolicySnapshotVersion = 2
+
+// OpenSandboxToolName is the built-in name of the optional remote OpenSandbox
+// execution tool (disabled by default).
+const OpenSandboxToolName = "sandbox_exec"
 
 // SandboxMode is the standard top-level execution mode aligned with Codex/agy.
 type SandboxMode string
@@ -95,18 +100,186 @@ type ToolFilter struct {
 	ExcludeTools  []string `json:"excludeTools,omitempty"`
 }
 
+// OpenSandboxPolicy records snapshot-safe enablement and config fingerprint for
+// the optional sandbox_exec tool. Connection targets and secret env var names
+// are never stored in or accepted from EffectivePolicy snapshots.
+type OpenSandboxPolicy struct {
+	Enabled    bool   `json:"enabled"`
+	ConfigHash string `json:"configHash,omitempty"`
+}
+
+// OpenSandboxConnection holds user-level OpenSandbox connection settings loaded
+// strictly from ~/.dura/settings.json.
+type OpenSandboxConnection struct {
+	Domain              string            `json:"domain,omitempty"`
+	Protocol            string            `json:"protocol,omitempty"`
+	APIKeyEnv           string            `json:"apiKeyEnv,omitempty"`
+	Image               string            `json:"image,omitempty"`
+	TimeoutSeconds      int               `json:"timeoutSeconds,omitempty"`
+	EndpointHostRewrite map[string]string `json:"endpointHostRewrite,omitempty"`
+}
+
+// DefaultOpenSandboxTimeoutSeconds is the default upper bound for sandbox_exec
+// command execution when timeoutSeconds is omitted from user settings.
+const (
+	DefaultOpenSandboxTimeoutSeconds = 180
+	MaxOpenSandboxTimeoutSeconds     = 3600
+)
+
+// Clone returns a deep copy of c.
+func (c *OpenSandboxConnection) Clone() *OpenSandboxConnection {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	if len(c.EndpointHostRewrite) > 0 {
+		cp.EndpointHostRewrite = make(map[string]string, len(c.EndpointHostRewrite))
+		for k, v := range c.EndpointHostRewrite {
+			cp.EndpointHostRewrite[k] = v
+		}
+	}
+	return &cp
+}
+
+// NormalizeAndValidate validates and canonicalizes user-level OpenSandbox
+// connection settings.
+func (c OpenSandboxConnection) NormalizeAndValidate() (OpenSandboxConnection, error) {
+	domainRaw := strings.TrimSpace(c.Domain)
+	if domainRaw == "" {
+		return OpenSandboxConnection{}, errors.New("openSandbox.domain is required")
+	}
+	if hasControlOrSpace(domainRaw) {
+		return OpenSandboxConnection{}, fmt.Errorf("openSandbox.domain %q contains whitespace or control characters", domainRaw)
+	}
+	proto := strings.ToLower(strings.TrimSpace(c.Protocol))
+	if proto != "" && proto != "http" && proto != "https" {
+		return OpenSandboxConnection{}, fmt.Errorf("openSandbox.protocol %q must be http or https", c.Protocol)
+	}
+	var host string
+	if strings.Contains(domainRaw, "://") {
+		u, err := url.Parse(domainRaw)
+		if err != nil {
+			return OpenSandboxConnection{}, fmt.Errorf("openSandbox.domain %q: %w", domainRaw, err)
+		}
+		scheme := strings.ToLower(u.Scheme)
+		if scheme != "http" && scheme != "https" {
+			return OpenSandboxConnection{}, fmt.Errorf("openSandbox.domain scheme %q must be http or https", u.Scheme)
+		}
+		if proto != "" && proto != scheme {
+			return OpenSandboxConnection{}, fmt.Errorf("openSandbox.protocol %q conflicts with domain scheme %q", proto, scheme)
+		}
+		if u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+			return OpenSandboxConnection{}, fmt.Errorf("openSandbox.domain %q must be a host[:port] without path, query, or userinfo", domainRaw)
+		}
+		proto = scheme
+		host = u.Host
+	} else {
+		u, err := url.Parse("http://" + domainRaw)
+		if err != nil {
+			return OpenSandboxConnection{}, fmt.Errorf("openSandbox.domain %q: %w", domainRaw, err)
+		}
+		if u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Path != "" {
+			return OpenSandboxConnection{}, fmt.Errorf("openSandbox.domain %q must be a host[:port] without path, query, or userinfo", domainRaw)
+		}
+		if proto == "" {
+			proto = "http"
+		}
+		host = u.Host
+	}
+
+	image := strings.TrimSpace(c.Image)
+	if image == "" {
+		return OpenSandboxConnection{}, errors.New("openSandbox.image is required")
+	}
+	if hasControlOrSpace(image) {
+		return OpenSandboxConnection{}, fmt.Errorf("openSandbox.image %q contains whitespace or control characters", image)
+	}
+
+	apiKeyEnv := strings.TrimSpace(c.APIKeyEnv)
+	if apiKeyEnv != "" && !isValidEnvVarName(apiKeyEnv) {
+		return OpenSandboxConnection{}, fmt.Errorf("openSandbox.apiKeyEnv %q is not a valid environment variable name", apiKeyEnv)
+	}
+
+	timeoutSec := c.TimeoutSeconds
+	if timeoutSec <= 0 || timeoutSec > MaxOpenSandboxTimeoutSeconds {
+		return OpenSandboxConnection{}, fmt.Errorf("openSandbox.timeoutSeconds must be between 1 and %d (got %d)", MaxOpenSandboxTimeoutSeconds, timeoutSec)
+	}
+
+	var rewrite map[string]string
+	if len(c.EndpointHostRewrite) > 0 {
+		rewrite = make(map[string]string, len(c.EndpointHostRewrite))
+		for k, v := range c.EndpointHostRewrite {
+			tk := strings.TrimSpace(k)
+			tv := strings.TrimSpace(v)
+			if tk == "" || tv == "" || hasControlOrSpace(tk) || hasControlOrSpace(tv) {
+				return OpenSandboxConnection{}, fmt.Errorf("openSandbox.endpointHostRewrite contains invalid mapping %q -> %q", k, v)
+			}
+			rewrite[tk] = tv
+		}
+	}
+
+	return OpenSandboxConnection{
+		Domain:              host,
+		Protocol:            proto,
+		APIKeyEnv:           apiKeyEnv,
+		Image:               image,
+		TimeoutSeconds:      timeoutSec,
+		EndpointHostRewrite: rewrite,
+	}, nil
+}
+
+// ConfigHash computes a deterministic 32-hex SHA-256 fingerprint over the
+// normalized OpenSandbox connection settings.
+func (c OpenSandboxConnection) ConfigHash() string {
+	norm, err := c.NormalizeAndValidate()
+	if err != nil {
+		norm = c
+	}
+	b, _ := json.Marshal(norm)
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:16])
+}
+
+func hasControlOrSpace(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] <= 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func isValidEnvVarName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		isLetter := (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '_'
+		isDigit := ch >= '0' && ch <= '9'
+		if i == 0 && !isLetter {
+			return false
+		}
+		if i > 0 && !isLetter && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
 // EffectivePolicy is the resolved, versioned execution policy snapshot shared
 // across CLI, dura-acp, durad, and crash recovery.
 type EffectivePolicy struct {
-	Version       int         `json:"version"`
-	SandboxMode   SandboxMode `json:"sandboxMode"`
-	NetworkAccess bool        `json:"networkAccess"`
-	ReadableRoots []string    `json:"readableRoots,omitempty"`
-	AgentsEnabled bool        `json:"agentsEnabled"`
-	ToolFilter    ToolFilter  `json:"toolFilter,omitempty"`
-	TraceFile     string      `json:"traceFile,omitempty"`
-	MCPURL        string      `json:"mcpUrl,omitempty"`
-	MCPTokenEnv   string      `json:"mcpTokenEnv,omitempty"`
+	Version       int                `json:"version"`
+	SandboxMode   SandboxMode        `json:"sandboxMode"`
+	NetworkAccess bool               `json:"networkAccess"`
+	ReadableRoots []string           `json:"readableRoots,omitempty"`
+	AgentsEnabled bool               `json:"agentsEnabled"`
+	ToolFilter    ToolFilter         `json:"toolFilter,omitempty"`
+	TraceFile     string             `json:"traceFile,omitempty"`
+	MCPURL        string             `json:"mcpUrl,omitempty"`
+	MCPTokenEnv   string             `json:"mcpTokenEnv,omitempty"`
+	OpenSandbox   *OpenSandboxPolicy `json:"openSandbox,omitempty"`
 }
 
 // StoredModeString returns the canonical SandboxMode persisted in active_exec_mode.
@@ -301,6 +474,17 @@ func UnmarshalSnapshot(raw string) (EffectivePolicy, error) {
 	if err := rejectRetiredPolicyFields(fields, "policy snapshot"); err != nil {
 		return EffectivePolicy{}, err
 	}
+	if rawOS, ok := fields["openSandbox"]; ok && len(bytes.TrimSpace(rawOS)) > 0 && !bytes.Equal(bytes.TrimSpace(rawOS), []byte("null")) {
+		var osp OpenSandboxPolicy
+		dec := json.NewDecoder(bytes.NewReader(rawOS))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&osp); err != nil {
+			return EffectivePolicy{}, fmt.Errorf("policy snapshot openSandbox: %w", err)
+		}
+		if osp.Enabled && strings.TrimSpace(osp.ConfigHash) == "" {
+			return EffectivePolicy{}, errors.New("policy snapshot openSandbox: configHash is required when enabled")
+		}
+	}
 	var p EffectivePolicy
 	if err := json.Unmarshal([]byte(raw), &p); err != nil {
 		return EffectivePolicy{}, err
@@ -313,6 +497,9 @@ func UnmarshalSnapshot(raw string) (EffectivePolicy, error) {
 		return EffectivePolicy{}, err
 	}
 	p.SandboxMode = mode
+	if p.OpenSandbox != nil && !p.OpenSandbox.Enabled {
+		p.OpenSandbox = nil
+	}
 	return p, nil
 }
 
@@ -351,15 +538,16 @@ type ResolveInput struct {
 
 // ResolvedConfig is the complete resolved security policy and extension config.
 type ResolvedConfig struct {
-	Policy          EffectivePolicy
-	ApprovalMode    ApprovalMode
-	UserSettings    map[string]json.RawMessage
-	ProjectSettings map[string]json.RawMessage
-	ProjectTrusted  bool
-	MCPServers      map[string]mcpclient.Config
-	MCPDiagnostics  []mcpclient.Diagnostic
-	HooksConfig     hooks.Config
-	HookDiagnostics []hooks.Diagnostic
+	Policy                EffectivePolicy
+	ApprovalMode          ApprovalMode
+	UserSettings          map[string]json.RawMessage
+	ProjectSettings       map[string]json.RawMessage
+	ProjectTrusted        bool
+	MCPServers            map[string]mcpclient.Config
+	MCPDiagnostics        []mcpclient.Diagnostic
+	HooksConfig           hooks.Config
+	HookDiagnostics       []hooks.Diagnostic
+	OpenSandboxConnection *OpenSandboxConnection
 }
 
 // Resolve loads user and (if trusted and not queue) project settings separately
@@ -597,6 +785,21 @@ func Resolve(in ResolveInput) (ResolvedConfig, error) {
 		return ResolvedConfig{}, err
 	}
 
+	// 11. Resolve optional OpenSandbox connection strictly from user settings.
+	// Project settings may only narrow enabled -> false; queue, non-interactive,
+	// and ApprovalAuto runs never enable sandbox_exec.
+	openSandboxConn, err := resolveOpenSandboxConnection(userSettings, projectSettings, isQueue)
+	if err != nil {
+		return ResolvedConfig{}, err
+	}
+	var openSandboxPol *OpenSandboxPolicy
+	if openSandboxConn != nil && !isQueue && !in.NonInteractive && (approvalMode == ApprovalExternal || approvalMode == ApprovalAsk) {
+		openSandboxPol = &OpenSandboxPolicy{
+			Enabled:    true,
+			ConfigHash: openSandboxConn.ConfigHash(),
+		}
+	}
+
 	eff := EffectivePolicy{
 		Version:       PolicySnapshotVersion,
 		SandboxMode:   sandboxMode,
@@ -607,18 +810,20 @@ func Resolve(in ResolveInput) (ResolvedConfig, error) {
 		TraceFile:     traceFile,
 		MCPURL:        mcpURL,
 		MCPTokenEnv:   mcpTokenEnv,
+		OpenSandbox:   openSandboxPol,
 	}
 
 	return ResolvedConfig{
-		Policy:          eff,
-		ApprovalMode:    approvalMode,
-		UserSettings:    userSettings,
-		ProjectSettings: projectSettings,
-		ProjectTrusted:  projectTrusted,
-		MCPServers:      mcpServers,
-		MCPDiagnostics:  mcpDiags,
-		HooksConfig:     hooksCfg,
-		HookDiagnostics: hookDiags,
+		Policy:                eff,
+		ApprovalMode:          approvalMode,
+		UserSettings:          userSettings,
+		ProjectSettings:       projectSettings,
+		ProjectTrusted:        projectTrusted,
+		MCPServers:            mcpServers,
+		MCPDiagnostics:        mcpDiags,
+		HooksConfig:           hooksCfg,
+		HookDiagnostics:       hookDiags,
+		OpenSandboxConnection: openSandboxConn,
 	}, nil
 }
 
@@ -711,7 +916,7 @@ func FilterBuiltinToolNames(allowedNames, defaultNames []string, filter ToolFilt
 
 	// Build full universe of known built-in names so unknown tool names still error
 	// cleanly while valid write tools requested in read-only mode are safely intersected out.
-	allKnown := []string{"read", "edit", "bash"}
+	allKnown := []string{"read", "edit", "bash", OpenSandboxToolName}
 	selection := filter.Tools
 	if selection == nil && !filter.ToolsExplicit {
 		if len(defaultNames) > 0 {
@@ -876,6 +1081,64 @@ func parseDefaultTools(m map[string]json.RawMessage) ([]string, bool, error) {
 		return nil, false, nil
 	}
 	return configured, true, nil
+}
+
+func resolveOpenSandboxConnection(userSettings, projectSettings map[string]json.RawMessage, isQueue bool) (*OpenSandboxConnection, error) {
+	if isQueue || len(userSettings) == 0 {
+		return nil, nil
+	}
+	raw, ok := userSettings["openSandbox"]
+	if !ok || len(bytes.TrimSpace(raw)) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return nil, nil
+	}
+	var cfg struct {
+		Enabled             bool              `json:"enabled"`
+		Domain              string            `json:"domain"`
+		Protocol            string            `json:"protocol"`
+		APIKeyEnv           string            `json:"apiKeyEnv"`
+		Image               string            `json:"image"`
+		TimeoutSeconds      *int              `json:"timeoutSeconds"`
+		EndpointHostRewrite map[string]string `json:"endpointHostRewrite"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&cfg); err != nil {
+		return nil, fmt.Errorf("user settings openSandbox: %w", err)
+	}
+	if !cfg.Enabled {
+		return nil, nil
+	}
+	timeoutSec := DefaultOpenSandboxTimeoutSeconds
+	if cfg.TimeoutSeconds != nil {
+		timeoutSec = *cfg.TimeoutSeconds
+	}
+	norm, err := (OpenSandboxConnection{
+		Domain:              cfg.Domain,
+		Protocol:            cfg.Protocol,
+		APIKeyEnv:           cfg.APIKeyEnv,
+		Image:               cfg.Image,
+		TimeoutSeconds:      timeoutSec,
+		EndpointHostRewrite: cfg.EndpointHostRewrite,
+	}).NormalizeAndValidate()
+	if err != nil {
+		return nil, fmt.Errorf("user settings %w", err)
+	}
+	// Project settings may only narrow enabled -> false; connection settings in
+	// project config are never honored.
+	if len(projectSettings) > 0 {
+		if projRaw, ok := projectSettings["openSandbox"]; ok && len(bytes.TrimSpace(projRaw)) > 0 && !bytes.Equal(bytes.TrimSpace(projRaw), []byte("null")) {
+			var proj struct {
+				Enabled *bool `json:"enabled"`
+			}
+			if err := json.Unmarshal(projRaw, &proj); err != nil {
+				return nil, fmt.Errorf("project settings openSandbox: %w", err)
+			}
+			if proj.Enabled != nil && !*proj.Enabled {
+				return nil, nil
+			}
+		}
+	}
+	return &norm, nil
 }
 
 // --- Shared MCP & Hooks config loaders ---

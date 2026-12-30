@@ -49,6 +49,7 @@ type modeRuntime struct {
 	processes       *procmanager.Manager
 	systemPrompt    string
 	effPolicy       *policy.EffectivePolicy
+	openSandboxConn *policy.OpenSandboxConnection
 	approvalState   *toolruntime.ApprovalState
 	tools           []agent.Tool
 	sandboxBackend  *codingtools.RestrictedHostBackend
@@ -210,10 +211,14 @@ func (h *toolHost) initRuntimeFromSettings(ctx context.Context, res *resources.R
 	if !h.runtimeInitialized || h.runtime.effPolicy == nil {
 		effCopy := eff
 		h.runtime.effPolicy = &effCopy
+		h.runtime.openSandboxConn = resolved.OpenSandboxConnection.Clone()
 		h.runtime.subagents = eff.AgentsEnabled
 	} else {
-		// On project switch, refresh toolFilter (e.g. trusted project defaultTools) while preserving active mode.
+		// On project switch, refresh toolFilter and OpenSandbox settings (e.g.
+		// trusted project disabling sandbox_exec) while preserving active mode.
 		h.runtime.effPolicy.ToolFilter = eff.ToolFilter
+		h.runtime.effPolicy.OpenSandbox = eff.OpenSandbox
+		h.runtime.openSandboxConn = resolved.OpenSandboxConnection.Clone()
 	}
 	if !h.runtimeInitialized || h.runtime.approvalState == nil {
 		approvalState, err := toolruntime.NewApprovalState(resolved.ApprovalMode)
@@ -438,14 +443,20 @@ func (h *toolHost) buildCandidatePolicyTools(ctx context.Context, res *resources
 		eff.ToolFilter.NoTools = true
 	}
 	var (
-		mcpTools  []agent.Tool
-		treeMgr   *orchestrate.TreeManager
-		processes *procmanager.Manager
+		mcpTools        []agent.Tool
+		treeMgr         *orchestrate.TreeManager
+		processes       *procmanager.Manager
+		openSandboxConn *policy.OpenSandboxConnection
+		approvalMode    = policy.ApprovalAuto
 	)
 	if h.runtime != nil {
 		mcpTools = h.runtime.mcpTools
 		treeMgr = h.runtime.treeMgr
 		processes = h.runtime.processes
+		openSandboxConn = h.runtime.openSandboxConn
+		if h.runtime.approvalState != nil {
+			approvalMode = h.runtime.approvalState.Mode()
+		}
 	}
 	protectedPaths, err := h.sessionProtectedPaths(ctx, res.CWD)
 	if err != nil {
@@ -454,6 +465,8 @@ func (h *toolHost) buildCandidatePolicyTools(ctx context.Context, res *resources
 	return toolruntime.Build(ctx, toolruntime.BuildRequest{
 		CWD:               res.CWD,
 		Policy:            eff,
+		ApprovalMode:      approvalMode,
+		OpenSandbox:       openSandboxConn,
 		ProtectedPaths:    protectedPaths,
 		OptionalDenyRead:  codingtools.DuraRuntimeDenyReadPaths(res.Home, ""),
 		ProtectJournalDir: true,

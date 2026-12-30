@@ -229,6 +229,15 @@ func (f *StandardSessionFactory) resolveSessionPolicy(params SessionOpenParams, 
 		if eff.Version <= 0 {
 			eff.Version = policy.PolicySnapshotVersion
 		}
+		// Never trust OpenSandbox targets from snapshots or allow queue runs
+		// to enable sandbox_exec; reconcile strictly against user settings.
+		isQueue := strings.EqualFold(source, "queue")
+		if isQueue || eff.OpenSandbox == nil || !eff.OpenSandbox.Enabled || res.OpenSandboxConnection == nil {
+			eff.OpenSandbox = nil
+			res.OpenSandboxConnection = nil
+		} else if eff.OpenSandbox.ConfigHash != res.OpenSandboxConnection.ConfigHash() {
+			return policy.ResolvedConfig{}, errors.New("daemon: persisted openSandbox configHash does not match current user settings")
+		}
 		res.Policy = eff
 		return res, nil
 	}
@@ -244,6 +253,8 @@ func (f *StandardSessionFactory) buildCandidate(
 	ctx context.Context,
 	params SessionOpenParams,
 	eff policy.EffectivePolicy,
+	approvalMode policy.ApprovalMode,
+	openSandbox *policy.OpenSandboxConnection,
 	treeMgr *orchestrate.TreeManager,
 	mcpTools []agent.Tool,
 	createJournal bool,
@@ -294,9 +305,19 @@ func (f *StandardSessionFactory) buildCandidate(
 		return nil, err
 	}
 
+	effectiveApproval := approvalMode
+	// Fingerprint catalogs are built without persisted approval mode; for
+	// non-queue sessions whose reconciled policy enables OpenSandbox, keep the
+	// catalog a superset of interactive sessions so recovery verifies cleanly.
+	if !createJournal && !strings.EqualFold(params.Source, "queue") && effectiveApproval == policy.ApprovalAuto && eff.OpenSandbox != nil && eff.OpenSandbox.Enabled {
+		effectiveApproval = policy.ApprovalExternal
+	}
+
 	return toolruntime.Build(ctx, toolruntime.BuildRequest{
 		CWD:              params.CWD,
 		Policy:           eff,
+		ApprovalMode:     effectiveApproval,
+		OpenSandbox:      openSandbox,
 		ProtectedPaths:   protectedPaths,
 		OptionalDenyRead: f.runtimeDenyReadPaths(),
 		TreeManager:      treeMgr,
