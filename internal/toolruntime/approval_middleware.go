@@ -491,7 +491,7 @@ func buildApprovalSummary(toolName, originalToolName string, args json.RawMessag
 	case policy.IsShellTool(toolName):
 		raw, _ = fields["command"].(string)
 	case toolName == policy.OpenSandboxToolName:
-		raw = formatOpenSandboxApprovalSummary(fields)
+		return formatOpenSandboxApprovalSummary(fields)
 	case policy.IsWorkspaceWriteTool(toolName):
 		raw, _ = fields["path"].(string)
 	case policy.IsSubagentControlTool(toolName):
@@ -521,6 +521,7 @@ func buildApprovalSummary(toolName, originalToolName string, args json.RawMessag
 
 func formatOpenSandboxApprovalSummary(fields map[string]any) string {
 	cmd, _ := fields["command"].(string)
+	cmd = strings.TrimSpace(cmd)
 	var uploads []string
 	if rawList, ok := fields["upload_files"].([]any); ok {
 		for _, item := range rawList {
@@ -530,12 +531,15 @@ func formatOpenSandboxApprovalSummary(fields map[string]any) string {
 		}
 	}
 	if len(uploads) == 0 {
-		return cmd
+		return truncateOneLine(cmd, 120)
 	}
+	joinedUploads := strings.Join(uploads, ", ")
 	if cmd == "" {
-		return fmt.Sprintf("[upload: %s]", strings.Join(uploads, ", "))
+		return truncateOneLine(fmt.Sprintf("[upload(%d): %s]", len(uploads), joinedUploads), 120)
 	}
-	return fmt.Sprintf("[upload: %s] %s", strings.Join(uploads, ", "), cmd)
+	cmdPart := truncateOneLine(cmd, 80)
+	uploadPart := truncateOneLine(joinedUploads, 60)
+	return fmt.Sprintf("%s [upload(%d): %s]", cmdPart, len(uploads), uploadPart)
 }
 
 func truncateOneLine(s string, maxRunes int) string {

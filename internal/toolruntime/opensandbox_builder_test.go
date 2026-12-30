@@ -183,6 +183,25 @@ func TestApprovalMiddleware_OpenSandboxSingleShotSummaryAndAutoDeny(t *testing.T
 		}
 	}
 
+	// Long upload lists (>120 chars) must never truncate away the command itself.
+	longArgs := json.RawMessage(`{"command":"pytest -q tests/smoke_test.py","upload_files":["very/long/nested/directory/path/one/alpha_module.py","very/long/nested/directory/path/two/beta_module.py","very/long/nested/directory/path/three/gamma_module.py"]}`)
+	resLong, err := mw.PreToolUse(context.Background(), durablesession.PreToolUseEvent{
+		ToolName:  policy.OpenSandboxToolName,
+		Arguments: longArgs,
+	})
+	if err != nil {
+		t.Fatalf("PreToolUse(long uploads): %v", err)
+	}
+	if resLong.Decision != durablesession.PreToolAllow {
+		t.Fatalf("Decision(long uploads) = %q, want allow", resLong.Decision)
+	}
+	if !strings.Contains(prompter.lastReq.Summary, "pytest -q tests/smoke_test.py") {
+		t.Errorf("long upload summary %q truncated command", prompter.lastReq.Summary)
+	}
+	if !strings.Contains(prompter.lastReq.Summary, "upload(3)") {
+		t.Errorf("long upload summary %q missing upload count", prompter.lastReq.Summary)
+	}
+
 	// Switching mid-session to ApprovalAuto must still fail-closed for sandbox_exec.
 	if err := state.SetMode(policy.ApprovalAuto); err != nil {
 		t.Fatalf("SetMode(auto): %v", err)
