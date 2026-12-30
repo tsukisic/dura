@@ -51,22 +51,23 @@ var (
 )
 
 type standardManagedSession struct {
-	factory        *StandardSessionFactory
-	id             string
-	cwd            string
-	path           string
-	journalDir     string
-	provider       agent.Provider
-	registry       *provider.Registry
-	system         string
-	projectTrusted bool
-	ds             *durablesession.Session
-	setExecutionFn func(agent.Provider, string, []agent.Tool) (<-chan struct{}, error)
-	treeMgr        *orchestrate.TreeManager
-	mcpMgr         *mcpclient.Manager
-	mcpTools       []agent.Tool
-	traceRec       *trace.Recorder
-	params         SessionOpenParams
+	factory         *StandardSessionFactory
+	id              string
+	cwd             string
+	path            string
+	journalDir      string
+	provider        agent.Provider
+	registry        *provider.Registry
+	system          string
+	projectTrusted  bool
+	ds              *durablesession.Session
+	setExecutionFn  func(agent.Provider, string, []agent.Tool) (<-chan struct{}, error)
+	treeMgr         *orchestrate.TreeManager
+	mcpMgr          *mcpclient.Manager
+	mcpTools        []agent.Tool
+	openSandboxConn *policy.OpenSandboxConnection
+	traceRec        *trace.Recorder
+	params          SessionOpenParams
 
 	mu                 sync.Mutex
 	policyVersion      uint64
@@ -414,7 +415,7 @@ func (s *standardManagedSession) preparePolicyCandidate(ctx context.Context, nex
 	if err != nil {
 		return nil, err
 	}
-	cand, err := s.factory.buildCandidate(ctx, s.params, nextPol, s.treeMgr, s.mcpTools, true)
+	cand, err := s.factory.buildCandidate(ctx, s.params, nextPol, policy.ApprovalMode(s.ApprovalMode()), s.openSandboxConn, s.treeMgr, s.mcpTools, true)
 	if err != nil {
 		return nil, err
 	}

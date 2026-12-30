@@ -271,6 +271,12 @@ func (m *ApprovalMiddleware) PreToolUse(ctx context.Context, ev durablesession.P
 		approvalMode = m.state.Mode()
 	}
 	if approvalMode == policy.ApprovalAuto {
+		if ev.ToolName == policy.OpenSandboxToolName {
+			return durablesession.PreToolUseResult{
+				Decision: durablesession.PreToolDeny,
+				Reason:   "sandbox_exec requires interactive approval (external or ask mode)",
+			}, nil
+		}
 		return allow, nil
 	}
 
@@ -484,6 +490,8 @@ func buildApprovalSummary(toolName, originalToolName string, args json.RawMessag
 	switch {
 	case policy.IsShellTool(toolName):
 		raw, _ = fields["command"].(string)
+	case toolName == policy.OpenSandboxToolName:
+		raw = formatOpenSandboxApprovalSummary(fields)
 	case policy.IsWorkspaceWriteTool(toolName):
 		raw, _ = fields["path"].(string)
 	case policy.IsSubagentControlTool(toolName):
@@ -509,6 +517,25 @@ func buildApprovalSummary(toolName, originalToolName string, args json.RawMessag
 		}
 	}
 	return truncateOneLine(raw, 120)
+}
+
+func formatOpenSandboxApprovalSummary(fields map[string]any) string {
+	cmd, _ := fields["command"].(string)
+	var uploads []string
+	if rawList, ok := fields["upload_files"].([]any); ok {
+		for _, item := range rawList {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				uploads = append(uploads, strings.TrimSpace(s))
+			}
+		}
+	}
+	if len(uploads) == 0 {
+		return cmd
+	}
+	if cmd == "" {
+		return fmt.Sprintf("[upload: %s]", strings.Join(uploads, ", "))
+	}
+	return fmt.Sprintf("[upload: %s] %s", strings.Join(uploads, ", "), cmd)
 }
 
 func truncateOneLine(s string, maxRunes int) string {

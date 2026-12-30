@@ -103,6 +103,8 @@ func appendToolRules(b *strings.Builder, tools []agent.Tool) {
 			usage = "Run shell commands. Synchronous commands default to a 120-second timeout."
 		case "bash_io":
 			usage = "Start explicitly with bash background: true, then poll, kill, or list with bash_io."
+		case policy.OpenSandboxToolName:
+			usage = "Run an isolated command in a remote OpenSandbox container (deny-all egress, optional one-way workspace file uploads)."
 		case mcpclient.DeferredToolSearchName:
 			usage = "Find a deferred MCP tool and inspect its schema."
 		case mcpclient.DeferredToolCallName:

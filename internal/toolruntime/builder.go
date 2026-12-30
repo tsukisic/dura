@@ -19,6 +19,7 @@ import (
 	"github.com/tsukisic/dura/codingtools"
 	"github.com/tsukisic/dura/durable"
 	"github.com/tsukisic/dura/filejournal"
+	"github.com/tsukisic/dura/internal/opensandboxtool"
 	"github.com/tsukisic/dura/internal/policy"
 	"github.com/tsukisic/dura/internal/procmanager"
 	"github.com/tsukisic/dura/internal/sandboxfactory"
@@ -39,6 +40,8 @@ type SandboxRunnerFunc func(eff policy.EffectivePolicy, norm codingtools.Normali
 type BuildRequest struct {
 	CWD               string
 	Policy            policy.EffectivePolicy
+	ApprovalMode      policy.ApprovalMode
+	OpenSandbox       *policy.OpenSandboxConnection
 	ProtectedPaths    []string
 	OptionalDenyRead  []string
 	ProtectJournalDir bool
@@ -130,7 +133,7 @@ func ReservedBuiltinToolNames() []string {
 	names, _ := codingtools.ToolNames(codingtools.ModeExecute)
 	names = append(names, orchestrate.ReservedSubagentToolNames()...)
 	names = append(names, mcpclient.DeferredToolNames()...)
-	return append(names, AskUserToolName, UpdatePlanToolName, "bash_io")
+	return append(names, AskUserToolName, UpdatePlanToolName, "bash_io", policy.OpenSandboxToolName)
 }
 
 // TreeRuntimePolicy maps an EffectivePolicy and its computed allowed built-in
@@ -206,6 +209,8 @@ func Build(ctx context.Context, req BuildRequest) (_ *Candidate, err error) {
 	}
 
 	var tools []agent.Tool
+	includeOpenSandbox := false
+	openSandboxEligible := isOpenSandboxEligible(eff, req.OpenSandbox, req.ApprovalMode)
 
 	switch eff.SandboxMode {
 	case policy.SandboxReadOnly, policy.SandboxWorkspaceWrite:
@@ -225,17 +230,22 @@ func Build(ctx context.Context, req BuildRequest) (_ *Candidate, err error) {
 		if err != nil {
 			return nil, err
 		}
+		if openSandboxEligible {
+			all = append(all, policy.OpenSandboxToolName)
+		}
 		names, err := policy.FilterBuiltinToolNames(all, all, eff.ToolFilter)
 		if err != nil {
 			return nil, err
 		}
+		codingNames, wantOpenSandbox := splitOpenSandboxToolName(names)
+		includeOpenSandbox = wantOpenSandbox
 		sandbox.ProtectedPaths = append(sandbox.ProtectedPaths, req.ProtectedPaths...)
 		sandbox.OptionalDenyRead = append(sandbox.OptionalDenyRead, req.OptionalDenyRead...)
 		if req.ProtectJournalDir && cand.Journal != nil {
 			sandbox.ProtectedPaths = append(sandbox.ProtectedPaths, cand.Journal.StateDir())
 		}
 		built, err := sandboxfactory.Build(ctx, sandboxfactory.Config{
-			Policy: sandbox, Names: names, Journal: cand.Journal,
+			Policy: sandbox, Names: codingNames, Journal: cand.Journal,
 			Runner: func(norm codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
 				return newSandboxRunner(req, eff, norm)
 			},
@@ -258,13 +268,18 @@ func Build(ctx context.Context, req BuildRequest) (_ *Candidate, err error) {
 		if err != nil {
 			return nil, err
 		}
+		if openSandboxEligible {
+			allExec = append(allExec, policy.OpenSandboxToolName)
+		}
 		names, err := policy.FilterBuiltinToolNames(allExec, allExec, eff.ToolFilter)
 		if err != nil {
 			return nil, err
 		}
-		cand.AllowedBuiltins = names
-		if len(names) > 0 {
-			base, err := codingtools.New(cwd, names)
+		codingNames, wantOpenSandbox := splitOpenSandboxToolName(names)
+		includeOpenSandbox = wantOpenSandbox
+		cand.AllowedBuiltins = codingNames
+		if len(codingNames) > 0 {
+			base, err := codingtools.New(cwd, codingNames)
 			if err != nil {
 				return nil, err
 			}
@@ -301,6 +316,22 @@ func Build(ctx context.Context, req BuildRequest) (_ *Candidate, err error) {
 		}
 		tools = codingtools.WithBackground(tools, cand.SandboxBackend, scope)
 	}
+	if includeOpenSandbox {
+		protected := slices.Clone(req.ProtectedPaths)
+		if req.ProtectJournalDir && cand.Journal != nil {
+			protected = append(protected, cand.Journal.StateDir())
+		}
+		osTool, err := opensandboxtool.New(opensandboxtool.Config{
+			CWD:              cwd,
+			Connection:       *req.OpenSandbox,
+			ProtectedPaths:   protected,
+			OptionalDenyRead: req.OptionalDenyRead,
+		})
+		if err != nil {
+			return nil, err
+		}
+		tools = append(tools, osTool)
+	}
 	effectiveMCP := mcpclient.ApplyDeferredProxy(
 		req.MCPTools,
 		eff.SandboxMode == policy.SandboxReadOnly,
@@ -322,4 +353,32 @@ func newSandboxRunner(req BuildRequest, eff policy.EffectivePolicy, norm codingt
 		return req.SandboxRunner(eff, norm)
 	}
 	return codingtools.NewOSSandboxRunner(norm)
+}
+
+func isOpenSandboxEligible(eff policy.EffectivePolicy, conn *policy.OpenSandboxConnection, approval policy.ApprovalMode) bool {
+	if eff.SandboxMode == policy.SandboxReadOnly {
+		return false
+	}
+	if eff.OpenSandbox == nil || !eff.OpenSandbox.Enabled || conn == nil {
+		return false
+	}
+	if approval != policy.ApprovalExternal && approval != policy.ApprovalAsk {
+		return false
+	}
+	return eff.OpenSandbox.ConfigHash != "" && eff.OpenSandbox.ConfigHash == conn.ConfigHash()
+}
+
+func splitOpenSandboxToolName(names []string) (codingNames []string, hasOpenSandbox bool) {
+	if len(names) == 0 {
+		return nil, false
+	}
+	codingNames = make([]string, 0, len(names))
+	for _, name := range names {
+		if name == policy.OpenSandboxToolName {
+			hasOpenSandbox = true
+			continue
+		}
+		codingNames = append(codingNames, name)
+	}
+	return codingNames, hasOpenSandbox
 }

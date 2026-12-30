@@ -247,7 +247,7 @@ func (f *StandardSessionFactory) prepareRuntime(ctx context.Context, params Sess
 	}
 	treeMgr := orchestrate.NewTreeManager(treeCfg)
 
-	cand, err := f.buildCandidate(ctx, params, eff, treeMgr, mcpTools, createJournal)
+	cand, err := f.buildCandidate(ctx, params, eff, resolved.ApprovalMode, resolved.OpenSandboxConnection, treeMgr, mcpTools, createJournal)
 	if err != nil {
 		failed := preparedRuntime{mcpMgr: mcpMgr, traceRec: traceRec}
 		return nil, errors.Join(err, failed.closeResources(ctx))
@@ -412,6 +412,7 @@ func (f *StandardSessionFactory) OpenSession(ctx context.Context, params Session
 		treeMgr:            rt.treeMgr,
 		mcpMgr:             rt.mcpMgr,
 		mcpTools:           rt.mcpTools,
+		openSandboxConn:    rt.resolved.OpenSandboxConnection.Clone(),
 		traceRec:           rt.traceRec,
 		params:             params,
 		mode:               rt.effPolicy.StoredModeString(),
