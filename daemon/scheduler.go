@@ -405,7 +405,10 @@ func (d *Daemon) executeQueueEvent(ctx context.Context, ev QueueEvent, handoffQu
 
 	if len(autoContinuedTools) > 0 {
 		if ackErr := d.handleAutoContinuedTools(ctx, ev.SessionID, "scheduler", interruptedPolicy, hasRun, &autoAckRun, ackIntents, autoContinuedTools); ackErr != nil {
-			_ = sess.Close()
+			if closeErr := sess.Close(); closeErr != nil {
+				d.recordPersistError(ctx, "scheduler", "CloseSession", ev.SessionID, closeErr, map[string]any{"eventId": ev.ID})
+				ackErr = errors.Join(ackErr, closeErr)
+			}
 			if _, sErr := d.store.SettleQueueEvent(ctx, ev.ID, QueueStatusFailed, "", ackErr.Error()); sErr != nil {
 				d.recordPersistError(ctx, "scheduler", "SettleQueueEvent", ev.SessionID, sErr, map[string]any{"eventId": ev.ID, "status": QueueStatusFailed})
 			}

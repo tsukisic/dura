@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tsukisic/dura/internal/policy"
@@ -446,9 +447,9 @@ func (s *Store) SetEventObserver(fn func(DaemonEvent)) {
 	if s == nil {
 		return
 	}
-	s.mu.Lock()
+	s.eventPubMu.Lock()
 	s.onEvent = fn
-	s.mu.Unlock()
+	s.eventPubMu.Unlock()
 }
 
 // RecordEvent appends a structured operational event into daemon_events.
@@ -486,24 +487,84 @@ func (s *Store) RecordEvent(ctx context.Context, component, kind, sessionID, mes
 		return
 	}
 	id, idErr := res.LastInsertId()
-	obs := s.onEvent
+	var publishSeq uint64
+	if idErr == nil {
+		s.eventPubMu.Lock()
+		if s.onEvent != nil {
+			if s.eventPubCond == nil {
+				s.eventPubCond = sync.NewCond(&s.eventPubMu)
+			}
+			s.enqueuedEventSeq++
+			publishSeq = s.enqueuedEventSeq
+			s.pendingEvents = append(s.pendingEvents, pendingDaemonEvent{
+				seq: publishSeq,
+				event: DaemonEvent{
+					ID:        id,
+					At:        at,
+					Component: component,
+					Kind:      kind,
+					SessionID: sessionID,
+					Message:   message,
+					Error:     errMsg,
+					MetaJSON:  metaJSON,
+				},
+			})
+		}
+		s.eventPubMu.Unlock()
+	}
 	s.mu.Unlock()
 
 	if idErr != nil {
 		slog.Warn("daemon: read event last_insert_id", "component", component, "kind", kind, "session_id", sessionID, "error", idErr)
 		return
 	}
-	if obs != nil {
-		obs(DaemonEvent{
-			ID:        id,
-			At:        at,
-			Component: component,
-			Kind:      kind,
-			SessionID: sessionID,
-			Message:   message,
-			Error:     errMsg,
-			MetaJSON:  metaJSON,
-		})
+	if publishSeq != 0 {
+		s.drainPendingEvents(publishSeq)
+	}
+}
+
+// drainPendingEvents publishes enqueued DaemonEvents in strict SQLite
+// insertion order while invoking s.onEvent outside both s.mu and s.eventPubMu.
+func (s *Store) drainPendingEvents(targetSeq uint64) {
+	s.eventPubMu.Lock()
+	for s.drainingEvents && s.publishedEventSeq < targetSeq {
+		s.eventPubCond.Wait()
+	}
+	if s.publishedEventSeq >= targetSeq {
+		s.eventPubMu.Unlock()
+		return
+	}
+	s.drainingEvents = true
+	locked := true
+	defer func() {
+		if !locked {
+			s.eventPubMu.Lock()
+		}
+		s.drainingEvents = false
+		if s.eventPubCond != nil {
+			s.eventPubCond.Broadcast()
+		}
+		s.eventPubMu.Unlock()
+	}()
+
+	for len(s.pendingEvents) > 0 {
+		item := s.pendingEvents[0]
+		s.pendingEvents[0] = pendingDaemonEvent{}
+		s.pendingEvents = s.pendingEvents[1:]
+		if len(s.pendingEvents) == 0 {
+			s.pendingEvents = nil
+		}
+		obs := s.onEvent
+		locked = false
+		s.eventPubMu.Unlock()
+
+		if obs != nil {
+			obs(item.event)
+		}
+
+		s.eventPubMu.Lock()
+		locked = true
+		s.publishedEventSeq = item.seq
 	}
 }
 

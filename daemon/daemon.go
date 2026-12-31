@@ -361,7 +361,7 @@ func Start(ctx context.Context, cfg Config) (_ *Daemon, err error) {
 		gatewayToken string
 	)
 	if cfg.GatewayAddr != "" {
-		gatewayToken, err = resolveGatewayToken(cfg.DataDir, cfg.GatewayToken)
+		gatewayToken, err = resolveGatewayToken(ctx, cfg.DataDir, cfg.GatewayToken)
 		if err != nil {
 			return nil, errors.Join(err, cleanupListeners())
 		}

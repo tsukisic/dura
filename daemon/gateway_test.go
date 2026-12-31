@@ -1412,3 +1412,62 @@ func TestGatewayWSPrettyPrintedMultilineJSON(t *testing.T) {
 		t.Fatalf("response id = %v, want 42", frame["id"])
 	}
 }
+
+func TestRecordEventPublishesInStrictInsertionOrder(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	store, err := daemon.OpenStore(t.Context(), filepath.Join(dir, "daemon.db"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("Close store: %v", err)
+		}
+	}()
+
+	var (
+		mu       sync.Mutex
+		observed []int64
+	)
+	store.SetEventObserver(func(ev daemon.DaemonEvent) {
+		// Querying store inside observer proves observer executes outside s.mu
+		// without deadlocking while still preserving strict insertion order.
+		if _, err := store.ListDaemonEventsAfter(t.Context(), ev.ID-1, 1, ""); err != nil {
+			t.Errorf("ListDaemonEventsAfter(%d): %v", ev.ID, err)
+		}
+		if ev.ID%2 == 1 {
+			time.Sleep(time.Millisecond)
+		}
+		mu.Lock()
+		observed = append(observed, ev.ID)
+		mu.Unlock()
+	})
+
+	const workers = 8
+	const perWorker = 10
+	var wg sync.WaitGroup
+	for w := range workers {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			for i := range perWorker {
+				store.RecordEvent(t.Context(), "test", "ordered", "", fmt.Sprintf("w%d-i%d", workerID, i), "", nil)
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	wantTotal := workers * perWorker
+	mu.Lock()
+	defer mu.Unlock()
+	if len(observed) != wantTotal {
+		t.Fatalf("observed %d events, want %d", len(observed), wantTotal)
+	}
+	for i := range observed {
+		wantID := int64(i + 1)
+		if observed[i] != wantID {
+			t.Fatalf("out-of-order event publication at index %d: got ID %d, want %d (all=%v)", i, observed[i], wantID, observed)
+		}
+	}
+}

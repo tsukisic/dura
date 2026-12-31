@@ -247,8 +247,7 @@ func (r *SessionRegistry) OpenSession(ctx context.Context, connID string, req ac
 		}
 		if !verdict.Safe {
 			r.recordOpenBlockedNeedsAttention(ctx, hasRun, id, path, journalDir, resolvedCWD, model, verdict)
-			_ = owner.Close()
-			return nil, verdict.Err()
+			return nil, errors.Join(verdict.Err(), owner.Close())
 		}
 		ackIntents = run.AcknowledgedIntentSet()
 	} else {
@@ -274,14 +273,12 @@ func (r *SessionRegistry) OpenSession(ctx context.Context, connID string, req ac
 			var fpErr error
 			verdict, fpErr = r.daemon.verifyReadOnlyBashAutoContinue(ctx, run, raw, activePol, resolvedCWD, journalDir, model, ackIntents, interruptedPolicy, verdict)
 			if fpErr != nil {
-				_ = owner.Close()
-				return nil, fpErr
+				return nil, errors.Join(fpErr, owner.Close())
 			}
 		}
 		if !verdict.Safe {
 			r.recordOpenBlockedNeedsAttention(ctx, hasRun, id, path, journalDir, resolvedCWD, model, verdict)
-			_ = owner.Close()
-			return nil, verdict.Err()
+			return nil, errors.Join(verdict.Err(), owner.Close())
 		}
 		autoContinuedTools = verdict.AutoContinuedTools
 		autoContinuePolicy = interruptedPolicy
@@ -332,8 +329,7 @@ func (r *SessionRegistry) OpenSession(ctx context.Context, connID string, req ac
 
 	if len(autoContinuedTools) > 0 {
 		if ackErr := r.daemon.handleAutoContinuedTools(ctx, id, "acp", autoContinuePolicy, hasRun, &run, ackIntents, autoContinuedTools); ackErr != nil {
-			_ = sess.Close()
-			return nil, ackErr
+			return nil, errors.Join(ackErr, sess.Close())
 		}
 	}
 

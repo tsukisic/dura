@@ -260,12 +260,26 @@ type dbTableVersion struct {
 	dataVersion int64
 }
 
+type pendingDaemonEvent struct {
+	seq   uint64
+	event DaemonEvent
+}
+
 // Store owns the SQLite WAL daemon.db state for durad.
 type Store struct {
-	mu      sync.Mutex
-	path    string
-	db      *sql.DB
-	onEvent func(DaemonEvent)
+	mu   sync.Mutex
+	path string
+	db   *sql.DB
+
+	// Ordered in-process event observer state. Lock hierarchy is strictly
+	// s.mu -> s.eventPubMu; observer callbacks always run outside both locks.
+	eventPubMu        sync.Mutex
+	eventPubCond      *sync.Cond
+	onEvent           func(DaemonEvent)
+	pendingEvents     []pendingDaemonEvent
+	enqueuedEventSeq  uint64
+	publishedEventSeq uint64
+	drainingEvents    bool
 
 	// In-process table mutation counters (guarded by mu).
 	runsSeq  uint64

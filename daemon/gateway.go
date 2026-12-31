@@ -65,13 +65,19 @@ func validateGatewayListenAddr(addr string, allowRemote bool) error {
 	}
 }
 
-func resolveGatewayToken(dataDir, configured string) (string, error) {
+func resolveGatewayToken(ctx context.Context, dataDir, configured string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if tok := strings.TrimSpace(configured); tok != "" {
 		return tok, nil
 	}
 	tokenPath := DefaultGatewayTokenPath(dataDir)
 	raw, err := os.ReadFile(tokenPath)
 	if err == nil {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		if chmodErr := os.Chmod(tokenPath, 0o600); chmodErr != nil {
 			return "", fmt.Errorf("daemon: enforce 0600 on %s: %w", tokenPath, chmodErr)
 		}
@@ -82,19 +88,28 @@ func resolveGatewayToken(dataDir, configured string) (string, error) {
 		return "", fmt.Errorf("daemon: read gateway token %s: %w", tokenPath, err)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	tok, err := generateRandomHex(32)
 	if err != nil {
 		return "", err
 	}
-	if err := writeFileAtomic0600(tokenPath, []byte(tok+"\n")); err != nil {
+	if err := writeFileAtomic0600(ctx, tokenPath, []byte(tok+"\n")); err != nil {
 		return "", fmt.Errorf("daemon: write gateway token %s: %w", tokenPath, err)
 	}
 	return tok, nil
 }
 
-func writeFileAtomic0600(path string, data []byte) error {
+func writeFileAtomic0600(ctx context.Context, path string, data []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".tmp.*")
@@ -111,7 +126,13 @@ func writeFileAtomic0600(path string, data []byte) error {
 	if err := tmp.Chmod(0o600); err != nil {
 		return cleanupTmp(errors.Join(err, tmp.Close()))
 	}
+	if err := ctx.Err(); err != nil {
+		return cleanupTmp(errors.Join(err, tmp.Close()))
+	}
 	if _, err := tmp.Write(data); err != nil {
+		return cleanupTmp(errors.Join(err, tmp.Close()))
+	}
+	if err := ctx.Err(); err != nil {
 		return cleanupTmp(errors.Join(err, tmp.Close()))
 	}
 	if err := tmp.Sync(); err != nil {
@@ -120,8 +141,14 @@ func writeFileAtomic0600(path string, data []byte) error {
 	if err := tmp.Close(); err != nil {
 		return cleanupTmp(err)
 	}
+	if err := ctx.Err(); err != nil {
+		return cleanupTmp(err)
+	}
 	if err := os.Rename(tmpPath, path); err != nil {
 		return cleanupTmp(err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	return os.Chmod(path, 0o600)
 }
