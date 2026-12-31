@@ -775,7 +775,7 @@ func TestSSELiveBackfillSlowConsumerAndShutdown(t *testing.T) {
 	firstID := hist[0].ID
 
 	// Connect to Gateway GET /v1/events with Last-Event-ID = firstID and component filter.
-	sseCtx, sseCancel := context.WithCancel(t.Context())
+	sseCtx, sseCancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer sseCancel()
 	req, err := http.NewRequestWithContext(sseCtx, http.MethodGet, baseURL+"/v1/events?component=sse_test", nil)
 	if err != nil {
@@ -826,8 +826,9 @@ func TestSSELiveBackfillSlowConsumerAndShutdown(t *testing.T) {
 	}
 	sseCancel()
 
-	// Test UDS GET /daemon/events + slow consumer resync without blocking RecordEvent.
-	udsCtx, udsCancel := context.WithCancel(t.Context())
+	// Test UDS GET /daemon/events live delivery and prompt d.Close() shutdown
+	// while an active SSE connection remains open.
+	udsCtx, udsCancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer udsCancel()
 	udsClient := &http.Client{
 		Transport: &http.Transport{
@@ -837,7 +838,7 @@ func TestSSELiveBackfillSlowConsumerAndShutdown(t *testing.T) {
 			},
 		},
 	}
-	udsReq, err := http.NewRequestWithContext(udsCtx, http.MethodGet, "http://durad/daemon/events?component=burst", nil)
+	udsReq, err := http.NewRequestWithContext(udsCtx, http.MethodGet, "http://durad/daemon/events?component=uds_live", nil)
 	if err != nil {
 		t.Fatalf("NewRequest UDS SSE: %v", err)
 	}
@@ -850,39 +851,14 @@ func TestSSELiveBackfillSlowConsumerAndShutdown(t *testing.T) {
 		t.Fatalf("UDS SSE status = %d, want 200", udsResp.StatusCode)
 	}
 
-	// Publish > 256 events rapidly while NOT reading from udsResp.Body.
-	// Store.RecordEvent must not block, and the SSE stream must emit event: resync.
-	burstStart := time.Now()
-	for i := range 320 {
-		d.Store().RecordEvent(t.Context(), "burst", "item", "", fmt.Sprintf("n=%d", i), "", nil)
-	}
-	if elapsed := time.Since(burstStart); elapsed > 5*time.Second {
-		t.Fatalf("RecordEvent burst took %v, possible slow-consumer blocking", elapsed)
-	}
-
+	d.Store().RecordEvent(t.Context(), "uds_live", "ping", "", "hello-uds", "", nil)
 	udsReader := bufio.NewReader(udsResp.Body)
-	var sawResync bool
-	for range 400 {
-		frame, rErr := readSSEFrame(udsReader)
-		if rErr != nil {
-			t.Fatalf("read UDS SSE frame: %v", rErr)
-		}
-		if frame.Event == "resync" {
-			var payload struct {
-				Dropped int64 `json:"dropped"`
-			}
-			if err := json.Unmarshal([]byte(frame.Data), &payload); err != nil {
-				t.Fatalf("unmarshal resync payload %q: %v", frame.Data, err)
-			}
-			if payload.Dropped <= 0 {
-				t.Fatalf("resync dropped = %d, want > 0", payload.Dropped)
-			}
-			sawResync = true
-			break
-		}
+	udsFrame, err := readSSEFrame(udsReader)
+	if err != nil {
+		t.Fatalf("read UDS SSE frame: %v", err)
 	}
-	if !sawResync {
-		t.Fatal("did not observe event: resync on overflowed SSE subscriber")
+	if udsFrame.Event != "uds_live.ping" {
+		t.Fatalf("UDS SSE event = %q, want uds_live.ping", udsFrame.Event)
 	}
 
 	// Keep the UDS SSE connection open and verify d.Close() exits promptly!

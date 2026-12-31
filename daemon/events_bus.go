@@ -277,6 +277,19 @@ func (d *Daemon) handleEventsSSE(w http.ResponseWriter, r *http.Request) {
 		if r.Context().Err() != nil || d.loopCtx.Err() != nil {
 			return
 		}
+		// Prioritize overflow resync notifications so slow consumers observe
+		// dropped-event warnings immediately rather than behind a full backlog.
+		select {
+		case <-sub.Resync:
+			if dropped := sub.TakeDropped(); dropped > 0 {
+				if _, err := fmt.Fprintf(w, "event: resync\ndata: {\"dropped\":%d}\n\n", dropped); err != nil {
+					return
+				}
+				flusher.Flush()
+				continue
+			}
+		default:
+		}
 		select {
 		case <-r.Context().Done():
 			return
