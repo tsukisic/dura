@@ -211,7 +211,7 @@ func runMemoryCommand(ctx context.Context, args []string, stdout, stderr io.Writ
 			bindCwdScopeFlags(flags, &in.Cwd, &in.Scope)
 			flags.StringVar(&in.Prompt, "prompt", "", "用户提问正文")
 			flags.Float64Var(&in.Threshold, "threshold", topicRouteDefaultThreshold, "Jev noul 命中阈值")
-			flags.IntVar(&in.TimeoutMs, "timeout-ms", topicRouteDefaultTimeoutMS, "Jev 路由超时毫秒")
+			flags.IntVar(&in.TimeoutMs, "timeout-ms", 0, "路由超时毫秒（0 按模式取默认：Jev 2500 / Chat 5000）")
 			if err := parseFlags(flags, rest); err != nil {
 				return "", nil, false, err
 			}

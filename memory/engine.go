@@ -162,6 +162,7 @@ type Config struct {
 	APIKey                  string                `json:"apiKey,omitempty"`
 	JevEndpoint             string                `json:"jevEndpoint,omitempty"`
 	JevModel                string                `json:"jevModel,omitempty"`
+	RouteModel              string                `json:"routeModel,omitempty"`
 	ConsolidateHours        int                   `json:"consolidateHours,omitempty"`
 	ConsolidateScanSessions bool                  `json:"consolidateScanSessions,omitempty"`
 	OnEvent                 func(EventRecord)     `json:"-"`
@@ -177,6 +178,7 @@ type StatusSnapshot struct {
 	AgentModel              string    `json:"agentModel"`
 	APIBaseURL              string    `json:"apiBaseURL"`
 	JevEndpoint             string    `json:"jevEndpoint"`
+	RouteModel              string    `json:"routeModel,omitempty"`
 	ConsolidateHours        int       `json:"consolidateHours"`
 	ConsolidateScanSessions bool      `json:"consolidateScanSessions"`
 	Consolidating           bool      `json:"consolidating"`
@@ -428,6 +430,7 @@ func (e *MemoryEngine) StatusSnapshot(ctx context.Context) (StatusSnapshot, erro
 		AgentModel:              model,
 		APIBaseURL:              baseURL,
 		JevEndpoint:             jev,
+		RouteModel:              strings.TrimSpace(cfg.RouteModel),
 		ConsolidateHours:        cfg.ConsolidateHours,
 		ConsolidateScanSessions: cfg.ConsolidateScanSessions,
 		Consolidating:           e.consolidating.Load(),

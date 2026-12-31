@@ -1123,3 +1123,125 @@ func TestMultiArchiveVersionSelectsLatest(t *testing.T) {
 		t.Fatalf("expected RestoreTopicCard to restore newest archive VERSION_TWO, got card=%+v err=%v", restored, err)
 	}
 }
+
+func TestTopicRoutingOptionalChatModel(t *testing.T) {
+	engine, _, _ := sessionEngine(t)
+	if _, err := engine.writeTopicCard(MemoryTopicCard{
+		Slug: "alpha", Title: "Alpha Topic", Body: "# Alpha\n\n- alpha body",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.writeTopicCard(MemoryTopicCard{
+		Slug: "beta", Title: "Beta Topic", Body: "# Beta\n\n- beta body",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotPath string
+	var gotReq map[string]any
+	replyMode := "ok"
+	chatSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		if err := json.NewDecoder(r.Body).Decode(&gotReq); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch replyMode {
+		case "ok":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"model": "opencode-go/deepseek-v4.1-flash",
+				"choices": []map[string]any{
+					{"message": map[string]any{"content": "```json\n{\"alpha\": 0.91, \"beta\": 0.12}\n```"}},
+				},
+			})
+		case "missing_key":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"model": "opencode-go/deepseek-v4.1-flash",
+				"choices": []map[string]any{
+					{"message": map[string]any{"content": `{"alpha": 0.91}`}},
+				},
+			})
+		case "out_of_range":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"model": "opencode-go/deepseek-v4.1-flash",
+				"choices": []map[string]any{
+					{"message": map[string]any{"content": `{"alpha": 1.5, "beta": 0.1}`}},
+				},
+			})
+		}
+	}))
+	defer chatSrv.Close()
+
+	// Unreachable Jev endpoint guarantees chat routing does not touch Jev.
+	engine.UpdateConfig(Config{
+		APIBaseURL:  chatSrv.URL + "/v1",
+		JevEndpoint: "http://127.0.0.1:1/v1/systemone",
+		RouteModel:  "opencode-go/deepseek-v4.1-flash",
+	})
+
+	snap, err := engine.StatusSnapshot(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.RouteModel != "opencode-go/deepseek-v4.1-flash" {
+		t.Fatalf("StatusSnapshot.RouteModel = %q, want opencode-go/deepseek-v4.1-flash", snap.RouteModel)
+	}
+
+	res, err := engine.RouteTopics(t.Context(), TopicRouteInput{
+		SessionID: "sess-chat-route",
+		Scope:     memoryGlobalScope,
+		Prompt:    "check alpha details",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotPath != "/v1/chat/completions" {
+		t.Fatalf("chat route path = %q, want /v1/chat/completions", gotPath)
+	}
+	if gotReq["model"] != "opencode-go/deepseek-v4.1-flash" {
+		t.Fatalf("chat route model = %v", gotReq["model"])
+	}
+	thinking, _ := gotReq["thinking"].(map[string]any)
+	if thinking["type"] != "disabled" {
+		t.Fatalf("expected thinking.type=disabled, got %#v", gotReq["thinking"])
+	}
+	rf, _ := gotReq["response_format"].(map[string]any)
+	if rf["type"] != "json_object" {
+		t.Fatalf("expected response_format.type=json_object, got %#v", gotReq["response_format"])
+	}
+	if !res.JevUsed || res.JevDegraded != "" || !res.ShouldInject || len(res.Hits) != 1 {
+		t.Fatalf("unexpected chat route result: %+v", res)
+	}
+	if res.Hits[0].Slug != "alpha" || res.Hits[0].Source != "chat" {
+		t.Fatalf("unexpected hit: %+v", res.Hits[0])
+	}
+
+	// Missing slug in JSON response must degrade cleanly without injecting cards.
+	replyMode = "missing_key"
+	badRes, err := engine.RouteTopics(t.Context(), TopicRouteInput{
+		SessionID: "sess-chat-missing",
+		Scope:     memoryGlobalScope,
+		Prompt:    "check missing key",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if badRes.JevUsed || !strings.Contains(badRes.JevDegraded, "缺少主题卡 beta") || len(badRes.Hits) != 0 {
+		t.Fatalf("expected missing key degradation, got %+v", badRes)
+	}
+
+	// Out-of-range score must degrade cleanly.
+	replyMode = "out_of_range"
+	rangeRes, err := engine.RouteTopics(t.Context(), TopicRouteInput{
+		SessionID: "sess-chat-range",
+		Scope:     memoryGlobalScope,
+		Prompt:    "check out of range",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rangeRes.JevUsed || !strings.Contains(rangeRes.JevDegraded, "非法分数") || len(rangeRes.Hits) != 0 {
+		t.Fatalf("expected out-of-range degradation, got %+v", rangeRes)
+	}
+}
