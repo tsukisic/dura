@@ -71,9 +71,10 @@ func TestDangerFullAccessThreeTools(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer cand.Cleanup()
-	want := []string{"read", "edit", "bash"}
-	if !slices.Equal(toolNames(cand.Tools), want) || !slices.Equal(cand.AllowedBuiltins, want) {
-		t.Fatalf("tools = %v, builtins = %v, want %v", toolNames(cand.Tools), cand.AllowedBuiltins, want)
+	wantTools := []string{"read", "edit", "bash", UpdatePlanToolName}
+	wantBuiltins := []string{"read", "edit", "bash"}
+	if !slices.Equal(toolNames(cand.Tools), wantTools) || !slices.Equal(cand.AllowedBuiltins, wantBuiltins) {
+		t.Fatalf("tools = %v, builtins = %v, want tools=%v builtins=%v", toolNames(cand.Tools), cand.AllowedBuiltins, wantTools, wantBuiltins)
 	}
 }
 
@@ -105,10 +106,10 @@ func TestReadOnlyMCPFilterAndTreeRuntimePolicyMapping(t *testing.T) {
 	}
 	defer candRO.Cleanup()
 
-	if got := toolNames(candRO.Tools); !slices.Equal(got, []string{"read", "bash", "mcp__ro_1", "mcp__ro_2"}) {
+	if got := toolNames(candRO.Tools); !slices.Equal(got, []string{"read", "bash", UpdatePlanToolName, "mcp__ro_1", "mcp__ro_2"}) {
 		t.Fatalf("read-only tools = %v", got)
 	}
-	if candRO.Tools[2] != ro1 || candRO.Tools[3] != ro2 {
+	if candRO.Tools[3] != ro1 || candRO.Tools[4] != ro2 {
 		t.Fatalf("read-only MCP tools were not preserved by identity")
 	}
 
@@ -558,12 +559,12 @@ func TestReadOnlyBashRunnerAndUnsupportedFallback(t *testing.T) {
 		}
 		t.Cleanup(cand.Cleanup)
 		if unavailable {
-			if !cand.ReadOnlySandboxUnavailable || !slices.Equal(toolNames(cand.Tools), []string{"read"}) {
+			if !cand.ReadOnlySandboxUnavailable || !slices.Equal(toolNames(cand.Tools), []string{"read", UpdatePlanToolName}) {
 				t.Fatalf("fallback tools = %v, unavailable = %t", toolNames(cand.Tools), cand.ReadOnlySandboxUnavailable)
 			}
 			continue
 		}
-		if !slices.Equal(toolNames(cand.Tools), []string{"read", "bash"}) {
+		if !slices.Equal(toolNames(cand.Tools), []string{"read", "bash", UpdatePlanToolName}) {
 			t.Fatalf("read-only tools = %v", toolNames(cand.Tools))
 		}
 		bash := cand.Tools[1]
@@ -641,4 +642,177 @@ func TestConnectExplicitMCPZeroToolsDiagnostic(t *testing.T) {
 	if diags := mgr.Diagnostics(); !ok || len(diags) != 1 || diags[0].Server != srv.URL || diags[0].Stage != "list_tools" || !strings.Contains(diags[0].Error(), "0 tools") {
 		t.Fatalf("diagnostics = %+v, attached = %t", diags, ok)
 	}
+}
+
+func TestBuildUpdatePlanAcrossModesAndFilters(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx := t.Context()
+	cwd := t.TempDir()
+	fakeSandbox := func(policy.EffectivePolicy, codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
+		return &fakeRunner{kind: "os"}, nil
+	}
+
+	// Default builds across all sandbox modes include update_plan exactly once
+	// while keeping AllowedBuiltins strictly codingtools-only.
+	for _, mode := range []policy.SandboxMode{
+		policy.SandboxReadOnly,
+		policy.SandboxWorkspaceWrite,
+		policy.SandboxDangerFullAccess,
+	} {
+		t.Run("default_"+string(mode), func(t *testing.T) {
+			cand, err := Build(ctx, BuildRequest{
+				CWD:           cwd,
+				Policy:        policy.EffectivePolicy{SandboxMode: mode},
+				SandboxRunner: fakeSandbox,
+			})
+			if err != nil {
+				t.Fatalf("Build(%s): %v", mode, err)
+			}
+			defer cand.Cleanup()
+			names := toolNames(cand.Tools)
+			count := 0
+			for _, name := range names {
+				if name == UpdatePlanToolName {
+					count++
+				}
+			}
+			if count != 1 {
+				t.Fatalf("mode %s update_plan count = %d in %v, want 1", mode, count, names)
+			}
+			if slices.Contains(cand.AllowedBuiltins, UpdatePlanToolName) {
+				t.Fatalf("AllowedBuiltins must exclude %s: %v", UpdatePlanToolName, cand.AllowedBuiltins)
+			}
+		})
+	}
+
+	// Filter permutations.
+	filterCases := []struct {
+		name         string
+		filter       policy.ToolFilter
+		wantPlan     bool
+		wantTools    []string
+		wantBuiltins []string
+	}{
+		{
+			name:         "no_tools",
+			filter:       policy.ToolFilter{NoTools: true},
+			wantPlan:     false,
+			wantTools:    []string{},
+			wantBuiltins: nil,
+		},
+		{
+			name:         "no_builtins",
+			filter:       policy.ToolFilter{NoBuiltins: true},
+			wantPlan:     false,
+			wantTools:    []string{},
+			wantBuiltins: nil,
+		},
+		{
+			name:         "exclude_exact",
+			filter:       policy.ToolFilter{ExcludeTools: []string{UpdatePlanToolName}},
+			wantPlan:     false,
+			wantTools:    []string{"read", "edit", "bash"},
+			wantBuiltins: []string{"read", "edit", "bash"},
+		},
+		{
+			name:         "exclude_glob",
+			filter:       policy.ToolFilter{ExcludeTools: []string{"update_*"}},
+			wantPlan:     false,
+			wantTools:    []string{"read", "edit", "bash"},
+			wantBuiltins: []string{"read", "edit", "bash"},
+		},
+		{
+			name:         "explicit_without_plan",
+			filter:       policy.ToolFilter{ToolsExplicit: true, Tools: []string{"read"}},
+			wantPlan:     false,
+			wantTools:    []string{"read"},
+			wantBuiltins: []string{"read"},
+		},
+		{
+			name:         "explicit_only_plan",
+			filter:       policy.ToolFilter{ToolsExplicit: true, Tools: []string{UpdatePlanToolName}},
+			wantPlan:     true,
+			wantTools:    []string{UpdatePlanToolName},
+			wantBuiltins: []string{},
+		},
+		{
+			name:         "explicit_read_and_plan",
+			filter:       policy.ToolFilter{ToolsExplicit: true, Tools: []string{"read", UpdatePlanToolName}},
+			wantPlan:     true,
+			wantTools:    []string{"read", UpdatePlanToolName},
+			wantBuiltins: []string{"read"},
+		},
+		{
+			name:         "delta_remove_plan",
+			filter:       policy.ToolFilter{Tools: []string{"-" + UpdatePlanToolName}},
+			wantPlan:     false,
+			wantTools:    []string{"read", "edit", "bash"},
+			wantBuiltins: []string{"read", "edit", "bash"},
+		},
+		{
+			name:         "delta_remove_bash_keeps_plan",
+			filter:       policy.ToolFilter{Tools: []string{"-bash"}},
+			wantPlan:     true,
+			wantTools:    []string{"read", "edit", UpdatePlanToolName},
+			wantBuiltins: []string{"read", "edit"},
+		},
+		{
+			name:         "wildcard_all_includes_plan",
+			filter:       policy.ToolFilter{ToolsExplicit: true, Tools: []string{"*"}},
+			wantPlan:     true,
+			wantTools:    []string{"read", "edit", "bash", UpdatePlanToolName},
+			wantBuiltins: []string{"read", "edit", "bash"},
+		},
+	}
+
+	for _, tc := range filterCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cand, err := Build(ctx, BuildRequest{
+				CWD: cwd,
+				Policy: policy.EffectivePolicy{
+					SandboxMode: policy.SandboxWorkspaceWrite,
+					ToolFilter:  tc.filter,
+				},
+				SandboxRunner: fakeSandbox,
+			})
+			if err != nil {
+				t.Fatalf("Build(%s): %v", tc.name, err)
+			}
+			defer cand.Cleanup()
+			gotTools := toolNames(cand.Tools)
+			if got := slices.Contains(gotTools, UpdatePlanToolName); got != tc.wantPlan {
+				t.Fatalf("contains(%s) = %t, want %t (tools=%v)", UpdatePlanToolName, got, tc.wantPlan, gotTools)
+			}
+			if !slices.Equal(gotTools, tc.wantTools) {
+				t.Fatalf("tools = %v, want %v", gotTools, tc.wantTools)
+			}
+			if !slices.Equal(cand.AllowedBuiltins, tc.wantBuiltins) {
+				t.Fatalf("AllowedBuiltins = %v, want %v", cand.AllowedBuiltins, tc.wantBuiltins)
+			}
+		})
+	}
+
+	// ExtraTools providing a custom update_plan must not produce a duplicate.
+	t.Run("no_duplicate_with_extra_tools", func(t *testing.T) {
+		cand, err := Build(ctx, BuildRequest{
+			CWD:           cwd,
+			Policy:        policy.EffectivePolicy{SandboxMode: policy.SandboxWorkspaceWrite},
+			ExtraTools:    []agent.Tool{codingtools.NewUpdatePlanTool()},
+			SandboxRunner: fakeSandbox,
+		})
+		if err != nil {
+			t.Fatalf("Build: %v", err)
+		}
+		defer cand.Cleanup()
+		names := toolNames(cand.Tools)
+		count := 0
+		for _, name := range names {
+			if name == UpdatePlanToolName {
+				count++
+			}
+		}
+		if count != 1 {
+			t.Fatalf("update_plan count with ExtraTools = %d in %v, want 1", count, names)
+		}
+	})
 }

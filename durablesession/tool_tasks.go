@@ -335,10 +335,19 @@ func (s *Session) prepareOrRecoverToolIntent(ctx context.Context, task *durable.
 		switch intent.Replay {
 		case durable.ReplayUnsafe:
 			reason := "external outcome unknown after interrupted execution"
+			var cleanupErr error
 			if point.Park != nil || point.Wake != nil {
-				reason = withCleanupError(reason, s.cancelToolInvocation(ctx, task, input, point, prep.binding))
+				cleanupErr = s.cancelToolInvocation(ctx, task, input, point, prep.binding)
+				reason = withCleanupError(reason, cleanupErr)
 			}
-			return intent, point, true, s.finishEffect(ctx, task, prep, intent, durable.ToolInterrupted, toolTaskResult{}, reason)
+			text := formatInterruptedToolResult(intent.Name, record.PartialOutput, cleanupErr)
+			receipt := toolTaskResult{
+				Result: durabletool.ToolResult{
+					Output:  toolError(input.CallID, text).Content,
+					IsError: true,
+				},
+			}
+			return intent, point, true, s.finishEffect(ctx, task, prep, intent, durable.ToolInterrupted, receipt, reason)
 		case durable.ReplayContained:
 			if err := recovery.Recover(ctx, intent); err != nil {
 				return intent, point, false, fmt.Errorf("rollback pre-image: %w", err)
@@ -412,7 +421,10 @@ func (s *Session) executeAndSettleBoundTool(ctx context.Context, task *durable.T
 			return fmt.Errorf("rollback pre-image: %w", err)
 		}
 	}
-	receipt := toolTaskResult{Result: durabletool.ToolResult{Output: message.Content, IsError: message.IsError}}
+	var receipt toolTaskResult
+	if status == durable.ToolCompleted {
+		receipt.Result = durabletool.ToolResult{Output: message.Content, IsError: message.IsError}
+	}
 	err := s.finishEffect(ctx, task, prep, intent, status, receipt, reason)
 	switch {
 	case err == nil:
@@ -458,7 +470,7 @@ func (s *Session) finishEffect(ctx context.Context, task *durable.TaskContext, p
 	if status == durable.ToolInterrupted {
 		receipt.Interrupted = true
 	}
-	if status != durable.ToolCompleted {
+	if status != durable.ToolCompleted && len(receipt.Result.Output) == 0 {
 		receipt.Result = durabletool.ToolResult{Output: toolError(prep.input.CallID, reason).Content, IsError: true}
 	}
 	raw, err := json.Marshal(receipt)
@@ -512,6 +524,11 @@ func (s *Session) executeBoundTool(ctx context.Context, prep preparedToolTask, i
 	execCtx := agent.WithToolIdentity(s.identityContext(ctx), block.ID, intent.ID)
 	execCtx = s.observeTool(durable.WithToolIntent(execCtx, intent), prep.snapshot.ID, prep.input)
 	started := time.Now()
+	var flusher *unsafePartialFlusher
+	if intent.Replay == durable.ReplayUnsafe {
+		flusher = s.newUnsafePartialFlusher(execCtx, intent, block)
+		defer flusher.Stop()
+	}
 	var (
 		content []agent.Block
 		err     error
@@ -524,8 +541,12 @@ func (s *Session) executeBoundTool(ctx context.Context, prep preparedToolTask, i
 		}()
 		content, err = prep.binding.tool.Execute(execCtx, bytes.Clone(intent.Arguments), func(update string) {
 			s.reportToolProgress(ctx, prep.input.RequestID, prep.input.Index, block, update)
+			if flusher != nil {
+				flusher.Append(update)
+			}
 		})
 	}()
+	flusher.Stop()
 	trace.Observe(execCtx, "tool", observationStatus(err), started)
 	if err != nil {
 		var resultErr *agent.ToolResultError
@@ -539,7 +560,14 @@ func (s *Session) executeBoundTool(ctx context.Context, prep preparedToolTask, i
 
 func (s *Session) runDurableTool(ctx context.Context, task *durable.TaskContext, prep preparedToolTask, intent durable.ToolIntent, tool durabletool.DurableTool) error {
 	input, point := prep.input, prep.point
-	invocation := s.toolInvocation(ctx, task, input, point)
+	execCtx := durable.WithToolIntent(agent.WithToolIdentity(s.identityContext(ctx), input.CallID, intent.ID), intent)
+	execCtx = s.observeTool(execCtx, prep.snapshot.ID, input)
+	var flusher *unsafePartialFlusher
+	if intent.Replay == durable.ReplayUnsafe {
+		flusher = s.newUnsafePartialFlusher(execCtx, intent, input.Call.Block)
+		defer flusher.Stop()
+	}
+	invocation := s.toolInvocation(ctx, task, input, point, flusher)
 
 	submit := invocation.SubmitChild
 	var admission sync.Mutex
@@ -552,10 +580,9 @@ func (s *Session) runDurableTool(ctx context.Context, task *durable.TaskContext,
 		}
 		return submit(ctx, submission)
 	}
-	execCtx := durable.WithToolIntent(agent.WithToolIdentity(s.identityContext(ctx), input.CallID, intent.ID), intent)
-	execCtx = s.observeTool(execCtx, prep.snapshot.ID, input)
 	started := time.Now()
 	execution, err := callDurableTool(execCtx, tool.ExecuteDurable, invocation)
+	flusher.Stop()
 	status := observationStatus(err)
 	if err == nil && execution.Park != nil {
 		status = "parked"
@@ -600,7 +627,7 @@ func callDurableTool(ctx context.Context, run func(context.Context, durabletool.
 	return run(ctx, invocation)
 }
 
-func (s *Session) toolInvocation(ctx context.Context, task *durable.TaskContext, input toolTaskInput, point toolCheckpoint) durabletool.ToolInvocation {
+func (s *Session) toolInvocation(ctx context.Context, task *durable.TaskContext, input toolTaskInput, point toolCheckpoint, flusher *unsafePartialFlusher) durabletool.ToolInvocation {
 	block := input.Call.Block
 	args := point.EffectiveArguments
 	if len(args) == 0 {
@@ -611,6 +638,9 @@ func (s *Session) toolInvocation(ctx context.Context, task *durable.TaskContext,
 		Arguments: bytes.Clone(args), Checkpoint: bytes.Clone(point.Park), Wake: cloneToolWake(point.Wake),
 		Progress: func(update string) {
 			s.reportToolProgress(ctx, input.RequestID, input.Index, block, update)
+			if flusher != nil {
+				flusher.Append(update)
+			}
 		},
 		SubmitChild: func(ctx context.Context, submission durable.Submission) (durable.TaskID, error) {
 			var id durable.TaskID
@@ -769,7 +799,7 @@ func (s *Session) cancelToolInvocation(ctx context.Context, task *durable.TaskCo
 		return nil
 	}
 	point.Wake = nil
-	invocation := s.toolInvocation(ctx, task, input, point)
+	invocation := s.toolInvocation(ctx, task, input, point, nil)
 	invocation.SubmitChild = nil
 	_, err := callDurableTool(ctx, func(ctx context.Context, invocation durabletool.ToolInvocation) (durabletool.ToolExecution, error) {
 		return durabletool.ToolExecution{}, canceler.CancelDurable(ctx, invocation)

@@ -6,13 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"sync"
 
 	"github.com/tsukisic/dura/acp"
 	"github.com/tsukisic/dura/agent"
-	"github.com/tsukisic/dura/codingtools"
 	"github.com/tsukisic/dura/internal/policy"
 	"github.com/tsukisic/dura/internal/toolruntime"
 )
@@ -156,98 +154,6 @@ func (p acpApprovalPrompter) RequestApproval(ctx context.Context, req toolruntim
 	default:
 		return toolruntime.ApprovalCancelled, nil
 	}
-}
-
-const updatePlanParameters = `{
-  "type": "object",
-  "properties": {
-    "entries": {
-      "type": "array",
-      "description": "Ordered plan steps; an empty list clears the plan.",
-      "items": {
-        "type": "object",
-        "properties": {
-          "content": {"type": "string", "description": "One-line step description"},
-          "priority": {"type": "string", "enum": ["high", "medium", "low"], "description": "Step priority (default: medium)"},
-          "status": {"type": "string", "enum": ["pending", "in_progress", "completed"], "description": "Step status"}
-        },
-        "required": ["content", "status"],
-        "additionalProperties": false
-      }
-    },
-    "clear": {"type": "boolean", "description": "Remove the current plan"}
-  },
-  "additionalProperties": false
-}`
-
-// validPlanPriorities are the accepted plan priorities.
-var validPlanPriorities = []string{"high", "medium", "low"}
-
-// validPlanStatuses are the accepted plan step statuses.
-var validPlanStatuses = []string{"pending", "in_progress", "completed"}
-
-type planEntryArg struct {
-	Content  string `json:"content"`
-	Priority string `json:"priority"`
-	Status   string `json:"status"`
-}
-
-type updatePlanArgs struct {
-	Entries []planEntryArg `json:"entries"`
-	Clear   bool           `json:"clear"`
-}
-
-// updatePlanTool reports the plan the session is following so hosts can render
-// it as a plan update instead of plain chat text.
-type updatePlanTool struct{}
-
-func (updatePlanTool) Spec() agent.ToolSpec {
-	return agent.ToolSpec{
-		Name:        toolruntime.UpdatePlanToolName,
-		Description: "Report the current task plan. Call it whenever the plan changes; send an empty list or clear=true to remove it.",
-		Parameters:  json.RawMessage(updatePlanParameters),
-	}
-}
-
-// ReplaySafe keeps a repeated plan report harmless after an interrupted attempt.
-func (updatePlanTool) ReplaySafe() bool { return true }
-
-func (updatePlanTool) Execute(ctx context.Context, args json.RawMessage, _ func(string)) ([]agent.Block, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	var in updatePlanArgs
-	decoder := json.NewDecoder(bytes.NewReader(args))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&in); err != nil {
-		return nil, fmt.Errorf("update_plan: invalid arguments: %w", err)
-	}
-	if in.Clear || len(in.Entries) == 0 {
-		return codingtools.NewPlanToolResult("Plan cleared.", codingtools.PlanPreview{Clear: true}), nil
-	}
-	entries := make([]codingtools.PlanEntry, 0, len(in.Entries))
-	var summary strings.Builder
-	summary.WriteString("Plan updated:")
-	for i, raw := range in.Entries {
-		content := strings.TrimSpace(raw.Content)
-		if content == "" {
-			return nil, fmt.Errorf("update_plan: entries[%d].content is required", i)
-		}
-		priority := strings.ToLower(strings.TrimSpace(raw.Priority))
-		if priority == "" {
-			priority = "medium"
-		}
-		if !slices.Contains(validPlanPriorities, priority) {
-			return nil, fmt.Errorf("update_plan: entries[%d].priority %q must be one of high, medium, low", i, raw.Priority)
-		}
-		status := strings.ToLower(strings.TrimSpace(raw.Status))
-		if !slices.Contains(validPlanStatuses, status) {
-			return nil, fmt.Errorf("update_plan: entries[%d].status %q must be one of pending, in_progress, completed", i, raw.Status)
-		}
-		entries = append(entries, codingtools.PlanEntry{Content: content, Priority: priority, Status: status})
-		fmt.Fprintf(&summary, "\n- [%s] %s (%s)", status, content, priority)
-	}
-	return codingtools.NewPlanToolResult(summary.String(), codingtools.PlanPreview{Entries: entries}), nil
 }
 
 const askUserParameters = `{

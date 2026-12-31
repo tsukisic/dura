@@ -198,14 +198,14 @@ func (h *connSessionHandle) SignalTask(ctx context.Context, taskID int64, key st
 	return string(result), err
 }
 
-// FollowUp queues user input behind the turn this connection is driving. The
-// kernel answers it in a separate generation once the running one settles, so
-// the in-flight request is never retried or rewound.
+// FollowUp queues user input behind the active turn from any attached
+// connection. The kernel answers it in a separate generation once the running
+// one settles, so the in-flight request is never retried or rewound.
 func (h *connSessionHandle) FollowUp(ctx context.Context, msg agent.Message) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := h.requireDriverForQueue(); err != nil {
+	if err := h.requireAttached(); err != nil {
 		return err
 	}
 	queuer, ok := h.entry.session.(followUpSession)

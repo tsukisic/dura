@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -530,6 +531,15 @@ func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTermi
 		d.needsAttention(ctx, run.SessionID, "invalid_policy_snapshot", err.Error())
 		return
 	}
+	interruptedPolicy, ipErr := d.effectiveInterruptedPolicy(run.InterruptedPolicy)
+	if ipErr != nil {
+		if terminalBgOnly {
+			d.store.RecordEvent(ctx, "supervisor", "background_recovery_blocked", run.SessionID, "invalid_interrupted_policy", ipErr.Error(), nil)
+			return
+		}
+		d.needsAttention(ctx, run.SessionID, "invalid_interrupted_policy", ipErr.Error())
+		return
+	}
 	hasLiveTasks := len(raw.LiveTasks) > 0
 	hasPendingChildIntents := len(childConversationsNeedingFingerprint(raw)) > 0
 	hasPendingMode := hasPendingPolicySwitch(run)
@@ -559,32 +569,35 @@ func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTermi
 	}
 
 	verdict := CheckRecoverySafety(ctx, SafetyCheckInput{
-		SessionDB:               run.SessionDB,
-		JournalDir:              run.JournalDir,
-		Raw:                     raw,
-		AcknowledgedIntents:     run.AcknowledgedIntentSet(),
-		EphemeralMCPBound:       run.EphemeralMCPBound,
-		PendingRetry:            run.State == RunStateBackoff,
-		LiveToolsCandidates:     candidates,
-		CheckLatestWhenIdle:     hasPendingMode,
-		RequireFingerprintCheck: requireFPCheck,
-		CandidateBuildErrors:    candidateBuildErrs,
+		SessionDB:                run.SessionDB,
+		JournalDir:               run.JournalDir,
+		Raw:                      raw,
+		AcknowledgedIntents:      run.AcknowledgedIntentSet(),
+		EphemeralMCPBound:        run.EphemeralMCPBound,
+		PendingRetry:             run.State == RunStateBackoff,
+		LiveToolsCandidates:      candidates,
+		CheckLatestWhenIdle:      hasPendingMode,
+		RequireFingerprintCheck:  requireFPCheck,
+		CandidateBuildErrors:     candidateBuildErrs,
+		InterruptedPolicy:        interruptedPolicy,
+		ConversationSandboxModes: buildConversationSandboxModes(run, raw),
 	})
 	if !verdict.Safe {
-		if terminalBgOnly {
-			d.store.RecordEvent(ctx, "supervisor", "background_recovery_blocked", run.SessionID, "blocked detached background recovery", verdict.Details, map[string]any{
-				"reason":          verdict.Reason,
-				"blockingIntents": verdict.BlockingIntents,
-			})
-			return
-		}
-		if _, _, tErr := d.store.TransitionNeedsAttention(ctx, run.SessionID, verdict.Reason, verdict.Details); tErr != nil {
-			d.recordPersistError(ctx, "supervisor", "TransitionNeedsAttention", run.SessionID, tErr, map[string]any{"reason": verdict.Reason})
-		}
-		d.store.RecordEvent(ctx, "supervisor", "needs_attention", run.SessionID, "blocked recovery", verdict.Details, map[string]any{
+		meta := map[string]any{
 			"reason":          verdict.Reason,
 			"blockingIntents": verdict.BlockingIntents,
-		})
+		}
+		if len(verdict.InterruptedTools) > 0 {
+			meta["interruptedTools"] = verdict.InterruptedTools
+		}
+		if terminalBgOnly {
+			d.store.RecordEvent(ctx, "supervisor", "background_recovery_blocked", run.SessionID, "blocked detached background recovery", verdict.Details, meta)
+			return
+		}
+		if _, _, tErr := d.store.TransitionNeedsAttention(ctx, run.SessionID, verdict.Reason, verdict.Details, verdict.InterruptedTools...); tErr != nil {
+			d.recordPersistError(ctx, "supervisor", "TransitionNeedsAttention", run.SessionID, tErr, map[string]any{"reason": verdict.Reason})
+		}
+		d.store.RecordEvent(ctx, "supervisor", "needs_attention", run.SessionID, "blocked recovery", verdict.Details, meta)
 		return
 	}
 
@@ -598,6 +611,11 @@ func (d *Daemon) reconcileRun(ctx context.Context, run SupervisedRun, checkTermi
 		var modeErr error
 		run, activePol, modeErr = d.reconcilePendingModeSwitch(ctx, "supervisor", run, verdict, activePol, pendingPol)
 		if modeErr != nil {
+			return
+		}
+	}
+	if len(verdict.AutoContinuedTools) > 0 {
+		if err := d.handleAutoContinuedTools(ctx, run.SessionID, "supervisor", interruptedPolicy, true, &run, nil, verdict.AutoContinuedTools); err != nil {
 			return
 		}
 	}
@@ -1032,6 +1050,144 @@ func (d *Daemon) classifySettledRun(ctx context.Context, run SupervisedRun, raw 
 // switch on a run being opened from disk (for example after a crash between
 // BeginModeSwitchPendingWithPolicy and CommitModeSwitchPending on an idle
 // session), sharing the exact same fingerprint triage contract as the supervisor.
+func (d *Daemon) effectiveInterruptedPolicy(overrides ...InterruptedRecoveryPolicy) (InterruptedRecoveryPolicy, error) {
+	for _, raw := range overrides {
+		if strings.TrimSpace(string(raw)) == "" {
+			continue
+		}
+		return ParseInterruptedRecoveryPolicy(string(raw))
+	}
+	if d != nil && strings.TrimSpace(string(d.cfg.InterruptedPolicy)) != "" {
+		return ParseInterruptedRecoveryPolicy(string(d.cfg.InterruptedPolicy))
+	}
+	return InterruptedPolicyFailClosed, nil
+}
+
+func (d *Daemon) handleAutoContinuedTools(
+	ctx context.Context,
+	sessionID, source string,
+	effectivePolicy InterruptedRecoveryPolicy,
+	persistAck bool,
+	run *SupervisedRun,
+	ackSet map[string]bool,
+	tools []InterruptedToolSummary,
+) error {
+	if len(tools) == 0 {
+		return nil
+	}
+	intentIDs := make([]string, 0, len(tools))
+	descs := make([]string, 0, len(tools))
+	for _, t := range tools {
+		if t.IntentID != "" {
+			intentIDs = append(intentIDs, t.IntentID)
+		}
+		descs = append(descs, fmt.Sprintf("%s (%s:%s)", t.IntentID, t.ToolName, t.AutoContinueKind))
+	}
+	if len(intentIDs) > 0 {
+		if persistAck {
+			updatedJSON, err := d.store.AcknowledgeIntents(ctx, sessionID, intentIDs)
+			if err != nil {
+				d.recordPersistError(ctx, source, "AcknowledgeIntents", sessionID, err, map[string]any{"intents": intentIDs})
+				return err
+			}
+			if run != nil {
+				run.AcknowledgedIntentsJSON = updatedJSON
+			}
+		} else if run != nil {
+			merged := run.AcknowledgedIntentSet()
+			for _, id := range intentIDs {
+				merged[id] = true
+			}
+			sorted := make([]string, 0, len(merged))
+			for id := range merged {
+				sorted = append(sorted, id)
+			}
+			slices.Sort(sorted)
+			rawJSON, err := json.Marshal(sorted)
+			if err != nil {
+				d.recordPersistError(ctx, source, "MarshalAcknowledgedIntents", sessionID, err, map[string]any{"intents": intentIDs})
+				return err
+			}
+			run.AcknowledgedIntentsJSON = string(rawJSON)
+		}
+		if ackSet != nil {
+			for _, id := range intentIDs {
+				ackSet[id] = true
+			}
+		}
+	}
+	d.store.RecordEvent(ctx, "supervisor", "replay_unsafe_auto_continued", sessionID,
+		fmt.Sprintf("auto-continued %d interrupted ReplayUnsafe tool(s): %s", len(tools), strings.Join(descs, ", ")),
+		"",
+		map[string]any{
+			"source":            source,
+			"interruptedPolicy": string(effectivePolicy),
+			"count":             len(tools),
+			"tools":             tools,
+		},
+	)
+	return nil
+}
+
+// verifyReadOnlyBashAutoContinue proves via tool fingerprint verification that
+// the on-disk intent(s) matched by read_only_bash were pinned against the
+// active read-only tool catalog rather than a mismatched write-mode catalog.
+func (d *Daemon) verifyReadOnlyBashAutoContinue(
+	ctx context.Context,
+	run SupervisedRun,
+	raw durable.RawInspection,
+	activePol *policy.EffectivePolicy,
+	cwd, journalDir, model string,
+	ackIntents map[string]bool,
+	interruptedPolicy InterruptedRecoveryPolicy,
+	verdict SafetyCheckResult,
+) (SafetyCheckResult, error) {
+	if !verdict.Safe || !hasReadOnlyBashAutoContinue(verdict.AutoContinuedTools) {
+		return verdict, nil
+	}
+	var candidates []ToolCandidate
+	var candidateClosers []toolCandidateCloser
+	var candidateBuildErrs []error
+
+	activeCand, activeCloser, err := d.buildToolCandidate(ctx, "active", SessionOpenParams{
+		SessionID:           run.SessionID,
+		SessionDB:           run.SessionDB,
+		JournalDir:          journalDir,
+		CWD:                 cwd,
+		Source:              run.Source,
+		ExecMode:            run.ActiveExecMode,
+		Model:               model,
+		Policy:              activePol,
+		AcknowledgedIntents: ackIntents,
+		EnableSubagents:     activePol == nil && hasSubagentDocument(raw),
+	}, raw)
+	if err == nil {
+		candidates = append(candidates, activeCand)
+		if activeCloser != nil {
+			candidateClosers = append(candidateClosers, toolCandidateCloser{name: "active", close: activeCloser})
+		}
+	} else {
+		candidateBuildErrs = append(candidateBuildErrs, fmt.Errorf("active candidate: %w", err))
+	}
+
+	rechecked := CheckRecoverySafety(ctx, SafetyCheckInput{
+		SessionDB:                run.SessionDB,
+		JournalDir:               journalDir,
+		Raw:                      raw,
+		AcknowledgedIntents:      ackIntents,
+		EphemeralMCPBound:        run.EphemeralMCPBound,
+		PendingRetry:             run.State == RunStateBackoff,
+		LiveToolsCandidates:      candidates,
+		CheckLatestWhenIdle:      true,
+		RequireFingerprintCheck:  true,
+		CandidateBuildErrors:     candidateBuildErrs,
+		InterruptedPolicy:        interruptedPolicy,
+		ConversationSandboxModes: buildConversationSandboxModes(run, raw),
+	})
+	closeErr := d.closeToolCandidates(ctx, run.SessionID, "read_only_bash verify", &candidateClosers)
+	return rechecked, closeErr
+}
+
 func (d *Daemon) reconcilePendingPolicyForOpen(
 	ctx context.Context,
 	run SupervisedRun,
@@ -1039,6 +1195,10 @@ func (d *Daemon) reconcilePendingPolicyForOpen(
 	cwd, journalDir, model string,
 ) (SupervisedRun, *policy.EffectivePolicy, SafetyCheckResult, error) {
 	activePol, pendingPol, err := decodeRunPolicies(run)
+	if err != nil {
+		return run, nil, SafetyCheckResult{}, err
+	}
+	interruptedPolicy, err := d.effectiveInterruptedPolicy(run.InterruptedPolicy)
 	if err != nil {
 		return run, nil, SafetyCheckResult{}, err
 	}
@@ -1091,16 +1251,18 @@ func (d *Daemon) reconcilePendingPolicyForOpen(
 	}
 
 	verdict := CheckRecoverySafety(ctx, SafetyCheckInput{
-		SessionDB:               run.SessionDB,
-		JournalDir:              journalDir,
-		Raw:                     raw,
-		AcknowledgedIntents:     run.AcknowledgedIntentSet(),
-		EphemeralMCPBound:       run.EphemeralMCPBound,
-		PendingRetry:            run.State == RunStateBackoff,
-		LiveToolsCandidates:     candidates,
-		CheckLatestWhenIdle:     true,
-		RequireFingerprintCheck: requireFPCheck,
-		CandidateBuildErrors:    candidateBuildErrs,
+		SessionDB:                run.SessionDB,
+		JournalDir:               journalDir,
+		Raw:                      raw,
+		AcknowledgedIntents:      run.AcknowledgedIntentSet(),
+		EphemeralMCPBound:        run.EphemeralMCPBound,
+		PendingRetry:             run.State == RunStateBackoff,
+		LiveToolsCandidates:      candidates,
+		CheckLatestWhenIdle:      true,
+		RequireFingerprintCheck:  requireFPCheck,
+		CandidateBuildErrors:     candidateBuildErrs,
+		InterruptedPolicy:        interruptedPolicy,
+		ConversationSandboxModes: buildConversationSandboxModes(run, raw),
 	})
 	closeErr := d.closeToolCandidates(ctx, run.SessionID, "session load", &candidateClosers)
 	if !verdict.Safe || closeErr != nil {
@@ -1108,6 +1270,9 @@ func (d *Daemon) reconcilePendingPolicyForOpen(
 	}
 
 	run, activePol, err = d.reconcilePendingModeSwitch(ctx, "acp", run, verdict, activePol, pendingPol)
+	if err == nil && len(verdict.AutoContinuedTools) > 0 {
+		err = d.handleAutoContinuedTools(ctx, run.SessionID, "acp", interruptedPolicy, true, &run, nil, verdict.AutoContinuedTools)
+	}
 	return run, activePol, verdict, err
 }
 
@@ -1155,14 +1320,20 @@ func (d *Daemon) Approve(ctx context.Context, req ApproveRequest) (SupervisedRun
 		}
 	}
 	if action == "ack-interrupted" && len(intents) == 0 {
+		interruptedPolicy, ipErr := d.effectiveInterruptedPolicy(run.InterruptedPolicy)
+		if ipErr != nil {
+			return SupervisedRun{}, ipErr
+		}
 		// Auto-collect currently blocking unsafe intents under OwnerHandle.
 		if owner, lockErr := durable.AcquireOwnership(run.SessionDB); lockErr == nil {
 			if raw, inspErr := owner.InspectRaw(ctx); inspErr == nil {
 				verdict := CheckRecoverySafety(ctx, SafetyCheckInput{
-					SessionDB:           run.SessionDB,
-					JournalDir:          run.JournalDir,
-					Raw:                 raw,
-					AcknowledgedIntents: run.AcknowledgedIntentSet(),
+					SessionDB:                run.SessionDB,
+					JournalDir:               run.JournalDir,
+					Raw:                      raw,
+					AcknowledgedIntents:      run.AcknowledgedIntentSet(),
+					InterruptedPolicy:        interruptedPolicy,
+					ConversationSandboxModes: buildConversationSandboxModes(run, raw),
 				})
 				intents = verdict.BlockingIntents
 			}

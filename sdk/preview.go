@@ -2,6 +2,7 @@ package sdk
 
 import (
 	"encoding/json"
+	"slices"
 	"time"
 
 	"github.com/tsukisic/dura/agent"
@@ -56,4 +57,25 @@ func DecodeToolPreview(raw json.RawMessage, name string) (ToolPreview, bool) {
 		return ToolPreview{}, false
 	}
 	return preview, true
+}
+
+// DecodePlanPreview decodes a raw update_plan ToolPreview payload.
+func DecodePlanPreview(raw json.RawMessage) (PlanPreview, bool) {
+	preview, ok := DecodeToolPreview(raw, "update_plan")
+	if !ok || preview.Plan == nil {
+		return PlanPreview{}, false
+	}
+	plan := *preview.Plan
+	plan.Entries = slices.Clone(plan.Entries)
+	return plan, true
+}
+
+// ExtractPlanPreview reads the update_plan preview from tool result blocks.
+func ExtractPlanPreview(blocks []agent.Block) (PlanPreview, bool) {
+	for _, block := range blocks {
+		if plan, ok := DecodePlanPreview(block.ToolPreview); ok {
+			return plan, true
+		}
+	}
+	return PlanPreview{}, false
 }

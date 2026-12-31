@@ -16,6 +16,10 @@ import (
 // ErrSessionNotFound indicates an unknown session ID.
 var ErrSessionNotFound = errors.New("acp: session not found")
 
+// ErrNotActiveDriver indicates another connection currently owns the active
+// driver turn for a shared session.
+var ErrNotActiveDriver = errors.New("acp: another connection is actively driving this session")
+
 // CreateSessionRequest carries inputs from ACP session/new.
 type CreateSessionRequest struct {
 	Local                 *LocalSessionOptions
@@ -248,6 +252,7 @@ func (s *Server) shutdownAll(ctx context.Context) {
 		if setter, ok := ms.handle.(ClientBridgeSetter); ok {
 			setter.BindClientBridge(nil)
 		}
+		ms.releaseObserver()
 		ms.releaseSubagentWatch()
 		if hasRunDetacher && s.ClientCapabilities().DetachOnDisconnect {
 			if err := runDetacher.DetachRunningSession(ctx, ms.handle.ID(), ms.runningDone()); err != nil {
@@ -519,6 +524,7 @@ func (s *Server) putSession(handle SessionHandle) {
 	s.sessions[handle.ID()] = ms
 	s.mu.Unlock()
 	if prev != nil && prev != ms {
+		prev.releaseObserver()
 		prev.releaseSubagentWatch()
 	}
 	if setter, ok := handle.(ClientBridgeSetter); ok {
@@ -528,18 +534,13 @@ func (s *Server) putSession(handle SessionHandle) {
 		// ACP v2 reports subagent lifecycles for the session's whole lifetime.
 		ms.watchSubagents(s)
 	}
+	ms.watchObserver(s)
 	if s.ClientCapabilities().DuraLocal {
-		ms.localOff = handle.Subscribe(func(ev agent.Event) {
-			if err := s.sendUpdate(handle.ID(), LocalEvent{SessionUpdate: "dura_event", Event: ev, ToolPreview: ev.ToolPreview}, nil); err != nil && !errors.Is(err, io.ErrClosedPipe) {
-				_, _ = fmt.Fprintf(s.stderr, "acp event stream: %v\n", err)
-			}
-		})
 		if turn, ok := handle.(interface{ TurnDone() <-chan struct{} }); ok {
 			if done := turn.TurnDone(); done != nil {
 				go s.watchAttachedTurn(handle.ID(), done)
 			}
 		}
-
 	}
 }
 
@@ -558,6 +559,7 @@ func (s *Server) takeSession(id string) *managedSession {
 		if setter, ok := ms.handle.(ClientBridgeSetter); ok {
 			setter.BindClientBridge(nil)
 		}
+		ms.releaseObserver()
 		ms.releaseSubagentWatch()
 	}
 	return ms

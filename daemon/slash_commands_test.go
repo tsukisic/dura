@@ -268,7 +268,7 @@ func TestACPSlashCommandsAdvertiseAndModePolicyHotSwitch(t *testing.T) {
 	}
 	sessionID := newResp["result"].(map[string]any)["sessionId"].(string)
 
-	// Right after session/new response, server must push available_commands_update with all 8 commands.
+	// Right after session/new response, server must push available_commands_update with all 9 commands.
 	cmdNotif := c.readNextNotification()
 	upd := cmdNotif["params"].(map[string]any)["update"].(map[string]any)
 	if upd["sessionUpdate"] != "available_commands_update" {
@@ -279,7 +279,7 @@ func TestACPSlashCommandsAdvertiseAndModePolicyHotSwitch(t *testing.T) {
 	for _, rc := range rawCmds {
 		cmdNames = append(cmdNames, rc.(map[string]any)["name"].(string))
 	}
-	for _, want := range []string{"mode", "loop", "daemon", "btw", "context", "recall", "rewind"} {
+	for _, want := range []string{"mode", "goal", "loop", "daemon", "btw", "context", "recall", "rewind", "compact"} {
 		if !slices.Contains(cmdNames, want) {
 			t.Fatalf("missing advertised command %q in %v", want, cmdNames)
 		}
@@ -400,7 +400,7 @@ func TestACPSlashCommandsLoopAndDaemonApprove(t *testing.T) {
 		t.Fatalf("ListScheduledJobs: len=%d err=%v", len(jobs), err)
 	}
 	jobID := jobs[0].ID
-	if jobs[0].CWD != workDir || jobs[0].ExecMode != "workspace-write" || jobs[0].Model != "test-model" {
+	if jobs[0].CWD != daemon.NormalizeSessionCWD(workDir) || jobs[0].ExecMode != "workspace-write" || jobs[0].Model != "test-model" {
 		t.Fatalf("job did not inherit session settings: %+v", jobs[0])
 	}
 
@@ -1204,5 +1204,414 @@ func TestACPSlashCommandsBtwCancelDuringPeerTurnAndRecallFallbackCap(t *testing.
 	}
 	if !strings.HasPrefix(body, "No relevant memories found for:") {
 		t.Fatalf("unexpected fallback body prefix: %q", body[:min(len(body), 60)])
+	}
+}
+
+func startSlashTestDaemonCustom(
+	t *testing.T,
+	prov agent.Provider,
+	defaultMode string,
+	gatewayAddr string,
+	disableAutoLoopTick bool,
+) (*daemon.Daemon, string) {
+	t.Helper()
+	root := shortTempDir(t)
+	home := t.TempDir()
+	dataDir := filepath.Join(root, "data")
+	memDir := filepath.Join(root, "mem")
+	workDir := filepath.Join(root, "work")
+	for _, dir := range []string{dataDir, workDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("DURA_HOME", filepath.Join(home, ".dura"))
+	t.Setenv("DURA_DATA_DIR", dataDir)
+	t.Setenv("DURA_MEMORY_DIR", memDir)
+
+	factory := daemon.NewStandardSessionFactory(daemon.StandardFactoryConfig{
+		HomeDir:            filepath.Join(home, ".dura"),
+		Provider:           prov,
+		Model:              "test-model",
+		DefaultSandboxMode: defaultMode,
+		AutoRetry:          false,
+		SandboxRunnerFactory: func(_ codingtools.NormalizedSandboxPolicy) (codingtools.CommandRunner, error) {
+			return &noopSandboxRunner{}, nil
+		},
+	})
+	d, err := daemon.Start(t.Context(), daemon.Config{
+		DataDir:            dataDir,
+		HomeDir:            filepath.Join(home, ".dura"),
+		DefaultCWD:         workDir,
+		DefaultSandboxMode: defaultMode,
+		Model:              "test-model",
+		SessionFactory:     factory,
+		DisableMemoryLoops: true,
+		TickInterval:       50 * time.Millisecond,
+		GatewayAddr:        gatewayAddr,
+		TestHooks: daemon.TestHooks{
+			DisableAutoLoopTick: disableAutoLoopTick,
+		},
+	})
+	if err != nil {
+		t.Fatalf("daemon.Start: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return d, workDir
+}
+
+func TestGoalSlashCommandCreateInheritanceAndValidation(t *testing.T) {
+	prov := &cwScriptedProvider{
+		cw: 64000,
+		fn: func(_ context.Context, _ agent.Request) (agent.Reply, error) {
+			return agent.Reply{Content: []agent.Block{{Type: "text", Text: "ok"}}, StopReason: "stop"}, nil
+		},
+	}
+	d, workDir := startSlashTestDaemonCustom(t, prov, "workspace-write", "", true)
+	c := dialSlashACPClient(t, d.ACPSocketPath())
+	defer c.close()
+
+	_, _ = c.call("initialize", map[string]any{"protocolVersion": 1})
+	sessionID := c.newSession(workDir)
+
+	// Switch session policy so we verify /goal inherits full 4D policy.
+	if swResp, _, _ := c.promptText(sessionID, "/mode read-only net=on agents=off"); swResp["error"] != nil {
+		t.Fatalf("/mode switch failed: %v", swResp["error"])
+	}
+
+	// 1. Default /goal (maxRuns=10, no verifyCmd, apostrophe in prompt).
+	resp1, text1, _ := c.promptText(sessionID, "/goal fix user's failing tests")
+	if resp1["error"] != nil {
+		t.Fatalf("/goal default failed: %v", resp1["error"])
+	}
+	for _, want := range []string{"trigger=immediate", "scope=same_session", "state=sleeping", "maxRuns=10", "mode: read-only", "net=on", "agents=off", "test-model", "fix user's failing tests"} {
+		if !strings.Contains(text1, want) {
+			t.Fatalf("/goal default reply missing %q:\n%s", want, text1)
+		}
+	}
+
+	// 2. Explicit --max-runs and --verify with double quotes.
+	resp2, text2, _ := c.promptText(sessionID, `/goal --max-runs 3 --verify "go test ./..." repair build pipeline`)
+	if resp2["error"] != nil {
+		t.Fatalf("/goal explicit flags failed: %v", resp2["error"])
+	}
+	for _, want := range []string{"maxRuns=3", "verify: go test ./...", "repair build pipeline"} {
+		if !strings.Contains(text2, want) {
+			t.Fatalf("/goal explicit reply missing %q:\n%s", want, text2)
+		}
+	}
+
+	// 3. Inline = syntax, single quotes, and -- delimiter.
+	resp3, text3, _ := c.promptText(sessionID, `/goal --max-runs=4 --verify='go test -run "Foo"' -- --dash-prompt`)
+	if resp3["error"] != nil {
+		t.Fatalf("/goal inline/-- failed: %v", resp3["error"])
+	}
+	for _, want := range []string{"maxRuns=4", `verify: go test -run "Foo"`, "prompt: --dash-prompt"} {
+		if !strings.Contains(text3, want) {
+			t.Fatalf("/goal inline/-- reply missing %q:\n%s", want, text3)
+		}
+	}
+
+	loops, err := d.Store().ListLoops(t.Context())
+	if err != nil {
+		t.Fatalf("ListLoops: %v", err)
+	}
+	if len(loops) != 3 {
+		t.Fatalf("expected 3 goal loops, got %d", len(loops))
+	}
+	if loops[0].TriggerKind != daemon.LoopTriggerImmediate || loops[0].Scope != daemon.LoopScopeSameSession || loops[0].MaxRuns != 10 {
+		t.Fatalf("loops[0] = %+v, want immediate/same_session/maxRuns=10", loops[0])
+	}
+	if loops[0].CWD != daemon.NormalizeSessionCWD(workDir) || loops[0].Model != "test-model" || loops[0].ExecMode != "read-only" {
+		t.Fatalf("loops[0] did not inherit cwd/model/execMode: %+v", loops[0])
+	}
+	pol, err := policy.UnmarshalSnapshot(loops[0].PolicyJSON)
+	if err != nil {
+		t.Fatalf("UnmarshalSnapshot(%q): %v", loops[0].PolicyJSON, err)
+	}
+	if pol.SandboxMode != policy.SandboxReadOnly || !pol.NetworkAccess || pol.AgentsEnabled {
+		t.Fatalf("loops[0] policy = %+v, want read-only net=true agents=false", pol)
+	}
+	if loops[1].MaxRuns != 3 || loops[1].VerifyCmd != "go test ./..." || loops[1].Prompt != "repair build pipeline" {
+		t.Fatalf("loops[1] = %+v", loops[1])
+	}
+	if loops[2].MaxRuns != 4 || loops[2].VerifyCmd != `go test -run "Foo"` || loops[2].Prompt != "--dash-prompt" {
+		t.Fatalf("loops[2] = %+v", loops[2])
+	}
+
+	// 4. Validation rejections.
+	invalidCmds := []string{
+		"/goal",
+		"/goal --max-runs 3",
+		"/goal --max-runs 0 fix",
+		"/goal --max-runs -2 fix",
+		"/goal --max-runs abc fix",
+		`/goal --verify "unterminated fix`,
+		`/goal --verify "" fix`,
+		"/goal --unknown fix",
+		"/goal --same-session fix",
+	}
+	for _, cmd := range invalidCmds {
+		r, _, _ := c.promptText(sessionID, cmd)
+		if r["error"] == nil {
+			t.Fatalf("expected error for invalid command %q, got %v", cmd, r)
+		}
+	}
+}
+
+func TestACPSlashCommandsLoopCronDurableSignalAndLifecycle(t *testing.T) {
+	prov := &cwScriptedProvider{
+		cw: 64000,
+		fn: func(_ context.Context, _ agent.Request) (agent.Reply, error) {
+			return agent.Reply{Content: []agent.Block{{Type: "text", Text: "ok"}}, StopReason: "stop"}, nil
+		},
+	}
+	d, workDir := startSlashTestDaemonCustom(t, prov, "workspace-write", "", true)
+	c := dialSlashACPClient(t, d.ACPSocketPath())
+	defer c.close()
+
+	_, _ = c.call("initialize", map[string]any{"protocolVersion": 1})
+	sessionID := c.newSession(workDir)
+	ctx := t.Context()
+
+	// 1. Plain /loop with quoted 5-field Cron + @hourly + @weekly + bare @daily -> ScheduledJobs.
+	cronResp, cronText, _ := c.promptText(sessionID, `/loop "*/15 * * * *" check ci`)
+	if cronResp["error"] != nil {
+		t.Fatalf("plain 5-field cron /loop failed: %v", cronResp["error"])
+	}
+	if !strings.Contains(cronText, "Scheduled job job-") || !strings.Contains(cronText, "*/15 * * * *") {
+		t.Fatalf("unexpected plain cron reply:\n%s", cronText)
+	}
+	for _, cmd := range []string{"/loop @hourly check logs", "/loop @weekly run weekly audit", "/loop @daily summarize status"} {
+		r, _, _ := c.promptText(sessionID, cmd)
+		if r["error"] != nil {
+			t.Fatalf("%q failed: %v", cmd, r["error"])
+		}
+	}
+	jobs, err := d.Store().ListScheduledJobs(ctx)
+	if err != nil || len(jobs) != 4 {
+		t.Fatalf("ListScheduledJobs: len=%d err=%v", len(jobs), err)
+	}
+	cronJobID := jobs[0].ID
+	if jobs[0].Schedule != "*/15 * * * *" || jobs[0].Prompt != "check ci" {
+		t.Fatalf("jobs[0] = %+v", jobs[0])
+	}
+
+	// Reject unquoted 5-field cron with helpful guidance.
+	if r, _, _ := c.promptText(sessionID, "/loop */15 * * * * check ci"); r["error"] == nil {
+		t.Fatalf("expected error for unquoted 5-field cron, got %v", r)
+	}
+
+	// 2. Durable schedule loop with --same-session --max-runs --verify and 5-field cron.
+	durResp, durText, _ := c.promptText(sessionID, `/loop --same-session --max-runs 4 --verify "true" "*/5 * * * *" check ci`)
+	if durResp["error"] != nil {
+		t.Fatalf("durable schedule /loop failed: %v", durResp["error"])
+	}
+	for _, want := range []string{"Durable loop loop-", "trigger=schedule", "scope=same_session", "schedule=*/5 * * * *", "maxRuns=4", "verify: true", "check ci"} {
+		if !strings.Contains(durText, want) {
+			t.Fatalf("durable schedule reply missing %q:\n%s", want, durText)
+		}
+	}
+
+	// Reject mutually exclusive scope flags.
+	if r, _, _ := c.promptText(sessionID, "/loop --same-session --fresh-session @hourly hi"); r["error"] == nil {
+		t.Fatalf("expected mutually exclusive scope error, got %v", r)
+	}
+
+	// 3. Signal durable loop: one-time webhook secret shown ONLY on creation.
+	sigResp, sigText, _ := c.promptText(sessionID, "/loop --signal handle github push")
+	if sigResp["error"] != nil {
+		t.Fatalf("/loop --signal failed: %v", sigResp["error"])
+	}
+	loops, err := d.Store().ListLoops(ctx)
+	if err != nil || len(loops) != 2 {
+		t.Fatalf("ListLoops: len=%d err=%v", len(loops), err)
+	}
+	schedLoop := loops[0]
+	sigLoop := loops[1]
+	if schedLoop.TriggerKind != daemon.LoopTriggerSchedule || schedLoop.Schedule != "*/5 * * * *" || schedLoop.Scope != daemon.LoopScopeSameSession || schedLoop.MaxRuns != 4 || schedLoop.VerifyCmd != "true" {
+		t.Fatalf("schedLoop = %+v", schedLoop)
+	}
+	if sigLoop.TriggerKind != daemon.LoopTriggerSignal || sigLoop.Scope != daemon.LoopScopeSameSession || !sigLoop.HasWebhookSecret || len(sigLoop.WebhookSecret) != 64 {
+		t.Fatalf("sigLoop = %+v (secretLen=%d)", sigLoop, len(sigLoop.WebhookSecret))
+	}
+	secret := sigLoop.WebhookSecret
+	if !strings.Contains(sigText, "/daemon/webhooks/"+sigLoop.ID) || !strings.Contains(sigText, secret) {
+		t.Fatalf("signal create reply must include webhook path and one-time secret:\n%s", sigText)
+	}
+
+	// Verify secret NEVER leaks in /loop list, /loop status, or daemon_events.
+	listResp, listText, _ := c.promptText(sessionID, "/loop list")
+	if listResp["error"] != nil {
+		t.Fatalf("/loop list failed: %v", listResp["error"])
+	}
+	for _, want := range []string{"Scheduled jobs (4):", cronJobID, "Durable loops (2):", schedLoop.ID, sigLoop.ID, "runs=0/4", `verify="true"`} {
+		if !strings.Contains(listText, want) {
+			t.Fatalf("/loop list missing %q:\n%s", want, listText)
+		}
+	}
+	if strings.Contains(listText, secret) {
+		t.Fatalf("webhook secret leaked in /loop list:\n%s", listText)
+	}
+
+	// /loop status <loopID>
+	stLoopResp, stLoopText, _ := c.promptText(sessionID, "/loop status "+sigLoop.ID)
+	if stLoopResp["error"] != nil {
+		t.Fatalf("/loop status <loopID> failed: %v", stLoopResp["error"])
+	}
+	for _, want := range []string{sigLoop.ID, "waiting_signal", "trigger: signal", "scope: same_session", "hasWebhookSecret: true", "signalPending: false", "handle github push"} {
+		if !strings.Contains(stLoopText, want) {
+			t.Fatalf("/loop status <loopID> missing %q:\n%s", want, stLoopText)
+		}
+	}
+	if strings.Contains(stLoopText, secret) {
+		t.Fatalf("webhook secret leaked in /loop status:\n%s", stLoopText)
+	}
+
+	// /loop status <jobID>
+	stJobResp, stJobText, _ := c.promptText(sessionID, "/loop status "+cronJobID)
+	if stJobResp["error"] != nil {
+		t.Fatalf("/loop status <jobID> failed: %v", stJobResp["error"])
+	}
+	for _, want := range []string{cronJobID, "*/15 * * * *", "check ci"} {
+		if !strings.Contains(stJobText, want) {
+			t.Fatalf("/loop status <jobID> missing %q:\n%s", want, stJobText)
+		}
+	}
+
+	// Check daemon_events contain NO webhook secret.
+	events, err := d.Store().ListDaemonEvents(ctx, 200, "")
+	if err != nil {
+		t.Fatalf("ListDaemonEvents: %v", err)
+	}
+	for _, ev := range events {
+		rawEv, _ := json.Marshal(ev)
+		if strings.Contains(string(rawEv), secret) {
+			t.Fatalf("webhook secret leaked in daemon_events: %s", string(rawEv))
+		}
+	}
+
+	// 4. Pause -> Resume -> Signal lifecycle.
+	pauseResp, pauseText, _ := c.promptText(sessionID, "/loop pause "+schedLoop.ID)
+	if pauseResp["error"] != nil || !strings.Contains(pauseText, "state=paused") {
+		t.Fatalf("/loop pause failed: resp=%v text=%q", pauseResp, pauseText)
+	}
+	resumeResp, resumeText, _ := c.promptText(sessionID, "/loop resume "+schedLoop.ID)
+	if resumeResp["error"] != nil || !strings.Contains(resumeText, "state=sleeping") || !strings.Contains(resumeText, "nextRunAt=") {
+		t.Fatalf("/loop resume failed: resp=%v text=%q", resumeResp, resumeText)
+	}
+	signalResp, signalText, _ := c.promptText(sessionID, "/loop signal "+sigLoop.ID+" hello payload")
+	if signalResp["error"] != nil || !strings.Contains(signalText, "accepted=true") || !strings.Contains(signalText, "duplicate=false") {
+		t.Fatalf("/loop signal failed: resp=%v text=%q", signalResp, signalText)
+	}
+	gotSig, found, err := d.Store().GetLoop(ctx, sigLoop.ID)
+	if err != nil || !found || !gotSig.SignalPending || gotSig.PendingSignalPayload != "hello payload" {
+		t.Fatalf("after /loop signal: found=%v err=%v loop=%+v", found, err, gotSig)
+	}
+	_, stAfterSig, _ := c.promptText(sessionID, "/loop status "+sigLoop.ID)
+	if !strings.Contains(stAfterSig, "signalPending: true") {
+		t.Fatalf("expected signalPending: true in /loop status:\n%s", stAfterSig)
+	}
+
+	// 5. Delete both jobs and durable loops, then verify empty list retains "No scheduled jobs".
+	for _, j := range jobs {
+		delResp, delText, _ := c.promptText(sessionID, "/loop delete "+j.ID)
+		if delResp["error"] != nil || !strings.Contains(delText, "Deleted scheduled job "+j.ID) {
+			t.Fatalf("/loop delete job %s failed: resp=%v text=%q", j.ID, delResp, delText)
+		}
+	}
+	for _, l := range loops {
+		delResp, delText, _ := c.promptText(sessionID, "/loop delete "+l.ID)
+		if delResp["error"] != nil || !strings.Contains(delText, "Deleted durable loop "+l.ID) {
+			t.Fatalf("/loop delete loop %s failed: resp=%v text=%q", l.ID, delResp, delText)
+		}
+	}
+	if r, _, _ := c.promptText(sessionID, "/loop delete missing-id"); r["error"] == nil {
+		t.Fatalf("expected error deleting missing id, got %v", r)
+	}
+	if r, _, _ := c.promptText(sessionID, "/loop status missing-id"); r["error"] == nil {
+		t.Fatalf("expected error for status of missing id, got %v", r)
+	}
+	_, emptyText, _ := c.promptText(sessionID, "/loop list")
+	if !strings.Contains(emptyText, "No scheduled jobs") {
+		t.Fatalf("empty /loop list = %q, must retain 'No scheduled jobs'", emptyText)
+	}
+}
+
+func TestACPSlashCommandsDaemonStatusLoopsGatewayAndInterruptedTools(t *testing.T) {
+	prov := &cwScriptedProvider{
+		cw: 64000,
+		fn: func(_ context.Context, _ agent.Request) (agent.Reply, error) {
+			return agent.Reply{Content: []agent.Block{{Type: "text", Text: "ok"}}, StopReason: "stop"}, nil
+		},
+	}
+	d, workDir := startSlashTestDaemonCustom(t, prov, "workspace-write", "127.0.0.1:0", true)
+	c := dialSlashACPClient(t, d.ACPSocketPath())
+	defer c.close()
+
+	_, _ = c.call("initialize", map[string]any{"protocolVersion": 1})
+	sessionID := c.newSession(workDir)
+	ctx := t.Context()
+
+	if r, _, _ := c.promptText(sessionID, "/goal check daemon status count"); r["error"] != nil {
+		t.Fatalf("/goal failed: %v", r["error"])
+	}
+
+	if err := d.Store().UpsertSupervisedRun(ctx, daemon.SupervisedRun{
+		SessionID: "sess-interrupted-preview",
+		SessionDB: filepath.Join(workDir, "interrupted.sqlite"),
+		CWD:       workDir,
+		Source:    "acp",
+		State:     daemon.RunStateActive,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := d.Store().TransitionNeedsAttention(
+		ctx,
+		"sess-interrupted-preview",
+		"replay_unsafe_interrupted",
+		"interrupted bash command",
+		daemon.InterruptedToolSummary{
+			IntentID:      "intent-1",
+			ToolName:      "bash",
+			Command:       "go test ./...",
+			PartialOutput: "running tests\nsecond line output",
+			Status:        "interrupted",
+		},
+		daemon.InterruptedToolSummary{
+			IntentID:         "intent-2",
+			ToolName:         "mcp_write",
+			ArgumentsPreview: `{"path":"a.txt"}`,
+			Status:           "intent",
+		},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	stResp, stText, _ := c.promptText(sessionID, "/daemon")
+	if stResp["error"] != nil {
+		t.Fatalf("/daemon failed: %v", stResp["error"])
+	}
+	for _, want := range []string{
+		"loops=1",
+		"gateway=" + d.GatewayAddr(),
+		"sess-interrupted-preview",
+		"interrupted: bash",
+		`cmd="go test ./..."`,
+		`output="running tests second line output"`,
+		"interrupted: mcp_write",
+		`args="{\"path\":\"a.txt\"}"`,
+	} {
+		if !strings.Contains(stText, want) {
+			t.Fatalf("/daemon status missing %q:\n%s", want, stText)
+		}
+	}
+	if tok := d.GatewayToken(); tok != "" && strings.Contains(stText, tok) {
+		t.Fatalf("gateway token leaked in /daemon status")
 	}
 }

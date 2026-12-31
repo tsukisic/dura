@@ -65,6 +65,7 @@ func DefaultMemorySocketPath(dataDir string) string {
 type TestHooks struct {
 	AfterQueueClaimBeforeDBCreate      func(ev QueueEvent) error
 	AfterPromptSubmitBeforeQueueUpdate func(ev QueueEvent) error
+	DisableAutoLoopTick                bool
 	HTTPShutdownTimeout                time.Duration
 	Build                              *BuildIdentity
 }
@@ -75,9 +76,10 @@ type Config struct {
 	HomeDir              string
 	SessionDir           string
 	DefaultCWD           string
-	DefaultSandboxMode   string // --sandbox override (empty = use settings.json or workspace-write)
-	DefaultNetworkAccess *bool  // --network-access override (nil = use settings.json or false)
-	DefaultSubagents     *bool  // --subagents override (nil = use settings.json or default)
+	DefaultSandboxMode   string                    // --sandbox override (empty = use settings.json or workspace-write)
+	DefaultNetworkAccess *bool                     // --network-access override (nil = use settings.json or false)
+	DefaultSubagents     *bool                     // --subagents override (nil = use settings.json or default)
+	InterruptedPolicy    InterruptedRecoveryPolicy // "fail-closed" (default) | "auto-continue"
 	Model                string
 	API                  string
 	BaseURL              string
@@ -89,6 +91,10 @@ type Config struct {
 	// MaxConcurrentQueueWorkers limits active queue event workers. Values <= 0
 	// use DefaultMaxConcurrentQueueWorkers.
 	MaxConcurrentQueueWorkers int
+	GatewayAddr               string // optional TCP HTTP+WS+SSE gateway listen address (empty = disabled)
+	GatewayToken              string
+	GatewayAllowRemote        bool
+	GatewayAllowedOrigins     []string
 	Stderr                    io.Writer
 	TestHooks                 TestHooks
 }
@@ -96,24 +102,27 @@ type Config struct {
 // StatusResponse is the JSON payload returned by GET /daemon/status.
 type StatusResponse struct {
 	BuildIdentity
-	ActiveCount         int                `json:"activeCount"`
-	PID                 int                `json:"pid"`
-	StartedAt           string             `json:"startedAt"`
-	DataDir             string             `json:"dataDir"`
-	DaemonSocket        string             `json:"daemonSocket"`
-	ACPSocket           string             `json:"acpSocket"`
-	MemorySocket        string             `json:"memorySocket,omitempty"`
-	DaemonDB            string             `json:"daemonDb"`
-	WriterLockHeld      bool               `json:"writerLockHeld"`
-	OpenACPSessions     int                `json:"openAcpSessions"`
-	ActiveACPConns      int                `json:"activeAcpConns"`
-	SupervisedRuns      []SupervisedRun    `json:"supervisedRuns"`
-	RunCounts           map[string]int     `json:"runCounts"`
-	ScheduledJobs       int                `json:"scheduledJobs"`
-	QueueCounts         map[string]int     `json:"queueCounts"`
-	ActiveProcesses     int                `json:"activeProcesses"`
-	BackgroundProcesses []procmanager.Info `json:"backgroundProcesses"`
-	Memory              json.RawMessage    `json:"memory,omitempty"`
+	ActiveCount         int                       `json:"activeCount"`
+	PID                 int                       `json:"pid"`
+	StartedAt           string                    `json:"startedAt"`
+	DataDir             string                    `json:"dataDir"`
+	DaemonSocket        string                    `json:"daemonSocket"`
+	ACPSocket           string                    `json:"acpSocket"`
+	MemorySocket        string                    `json:"memorySocket,omitempty"`
+	GatewayAddr         string                    `json:"gatewayAddr,omitempty"`
+	DaemonDB            string                    `json:"daemonDb"`
+	WriterLockHeld      bool                      `json:"writerLockHeld"`
+	OpenACPSessions     int                       `json:"openAcpSessions"`
+	ActiveACPConns      int                       `json:"activeAcpConns"`
+	InterruptedPolicy   InterruptedRecoveryPolicy `json:"interruptedPolicy,omitempty"`
+	SupervisedRuns      []SupervisedRun           `json:"supervisedRuns"`
+	RunCounts           map[string]int            `json:"runCounts"`
+	ScheduledJobs       int                       `json:"scheduledJobs"`
+	LoopsCount          int                       `json:"loopsCount"`
+	QueueCounts         map[string]int            `json:"queueCounts"`
+	ActiveProcesses     int                       `json:"activeProcesses"`
+	BackgroundProcesses []procmanager.Info        `json:"backgroundProcesses"`
+	Memory              json.RawMessage           `json:"memory,omitempty"`
 }
 
 // MemoryActiveRevisions is the revision count reported by the optional host.
@@ -144,11 +153,16 @@ type Daemon struct {
 	factory    SessionFactory
 	registry   *SessionRegistry
 
-	httpServer   *http.Server
-	httpGate     httpShutdownGate
-	memoryServer *http.Server
-	memoryGate   httpShutdownGate
-	acpListener  net.Listener
+	httpServer    *http.Server
+	httpGate      httpShutdownGate
+	memoryServer  *http.Server
+	memoryGate    httpShutdownGate
+	gatewayServer *http.Server
+	gatewayGate   httpShutdownGate
+	gatewayAddr   string
+	gatewayToken  string
+	eventBus      *EventBus
+	acpListener   net.Listener
 
 	loopCtx    context.Context
 	loopCancel context.CancelFunc
@@ -231,6 +245,17 @@ func Start(ctx context.Context, cfg Config) (_ *Daemon, err error) {
 	}
 	if cfg.TickInterval <= 0 {
 		cfg.TickInterval = time.Second
+	}
+	interruptedPolicy, err := ParseInterruptedRecoveryPolicy(string(cfg.InterruptedPolicy))
+	if err != nil {
+		return nil, fmt.Errorf("daemon: invalid interrupted policy: %w", err)
+	}
+	cfg.InterruptedPolicy = interruptedPolicy
+	cfg.GatewayAddr = strings.TrimSpace(cfg.GatewayAddr)
+	if cfg.GatewayAddr != "" {
+		if err := validateGatewayListenAddr(cfg.GatewayAddr, cfg.GatewayAllowRemote); err != nil {
+			return nil, err
+		}
 	}
 
 	daemonLock, err := acquireDaemonLock(filepath.Join(cfg.DataDir, DaemonLockFilename))
@@ -321,9 +346,37 @@ func Start(ctx context.Context, cfg Config) (_ *Daemon, err error) {
 			)
 		}
 	}
+	cleanupListeners := func() error {
+		var errs []error
+		if memLis != nil {
+			errs = append(errs, memLis.Close(), removeSocket(memSock))
+		}
+		errs = append(errs, acpLis.Close(), httpLis.Close(), removeSocket(acpSock), removeSocket(duradSock))
+		return errors.Join(errs...)
+	}
+
+	var (
+		gatewayLis   net.Listener
+		gatewayAddr  string
+		gatewayToken string
+	)
+	if cfg.GatewayAddr != "" {
+		gatewayToken, err = resolveGatewayToken(cfg.DataDir, cfg.GatewayToken)
+		if err != nil {
+			return nil, errors.Join(err, cleanupListeners())
+		}
+		var lc net.ListenConfig
+		gatewayLis, err = lc.Listen(ctx, "tcp", cfg.GatewayAddr)
+		if err != nil {
+			return nil, errors.Join(fmt.Errorf("daemon: listen gateway %s: %w", cfg.GatewayAddr, err), cleanupListeners())
+		}
+		gatewayAddr = gatewayLis.Addr().String()
+	}
 
 	// Run owns the daemon lifetime after setup.
 	loopCtx, loopCancel := context.WithCancel(context.WithoutCancel(ctx))
+	eventBus := NewEventBus(defaultEventBusBuffer)
+	store.SetEventObserver(eventBus.Publish)
 	d := &Daemon{
 		cfg:              cfg,
 		build:            build,
@@ -333,6 +386,9 @@ func Start(ctx context.Context, cfg Config) (_ *Daemon, err error) {
 		store:            store,
 		processes:        processes,
 		factory:          factory,
+		eventBus:         eventBus,
+		gatewayAddr:      gatewayAddr,
+		gatewayToken:     gatewayToken,
 		acpListener:      acpLis,
 		loopCtx:          loopCtx,
 		loopCancel:       loopCancel,
@@ -366,14 +422,26 @@ func Start(ctx context.Context, cfg Config) (_ *Daemon, err error) {
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
+	if gatewayLis != nil {
+		d.gatewayServer = &http.Server{
+			Handler:           d.gatewayGate.wrap(d.newGatewayHandler()),
+			BaseContext:       func(net.Listener) context.Context { return loopCtx },
+			ReadHeaderTimeout: 5 * time.Second,
+			IdleTimeout:       120 * time.Second,
+		}
+	}
 
-	d.store.RecordEvent(ctx, "daemon", "started", "", "durad started", "", map[string]any{
+	startMeta := map[string]any{
 		"pid":        os.Getpid(),
 		"dataDir":    cfg.DataDir,
 		"duradSock":  duradSock,
 		"acpSock":    acpSock,
 		"memorySock": memSock,
-	})
+	}
+	if gatewayAddr != "" {
+		startMeta["gatewayAddr"] = gatewayAddr
+	}
+	d.store.RecordEvent(ctx, "daemon", "started", "", "durad started", "", startMeta)
 
 	// Launch HTTP server on durad.sock.
 	d.wg.Add(1)
@@ -383,6 +451,16 @@ func Start(ctx context.Context, cfg Config) (_ *Daemon, err error) {
 			d.store.RecordEvent(context.WithoutCancel(loopCtx), "http", "serve_error", "", "durad.sock server error", err.Error(), nil)
 		}
 	}()
+
+	if d.gatewayServer != nil {
+		d.wg.Add(1)
+		go func() {
+			defer d.wg.Done()
+			if err := d.gatewayServer.Serve(gatewayLis); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+				d.store.RecordEvent(context.WithoutCancel(loopCtx), "gateway", "serve_error", "", "gateway server error", err.Error(), nil)
+			}
+		}()
+	}
 
 	if d.memoryServer != nil {
 		// Launch the dedicated memory HTTP server on memory.sock.
@@ -461,6 +539,32 @@ func (d *Daemon) MemorySocketPath() string {
 	return DefaultMemorySocketPath(d.cfg.DataDir)
 }
 
+// GatewayAddr returns the bound TCP address of the optional HTTP+WS+SSE
+// gateway, or "" when disabled.
+func (d *Daemon) GatewayAddr() string {
+	if d == nil {
+		return ""
+	}
+	return d.gatewayAddr
+}
+
+// GatewayToken returns the active bearer token for the optional gateway, or ""
+// when disabled. Callers must never expose this value in logs or StatusResponse.
+func (d *Daemon) GatewayToken() string {
+	if d == nil {
+		return ""
+	}
+	return d.gatewayToken
+}
+
+// EventBus returns the daemon's in-process event bus.
+func (d *Daemon) EventBus() *EventBus {
+	if d == nil {
+		return nil
+	}
+	return d.eventBus
+}
+
 // Status builds a point-in-time operational snapshot of the daemon.
 func (d *Daemon) Status(ctx context.Context) (StatusResponse, error) {
 	runs, err := d.store.ListSupervisedRuns(ctx)
@@ -472,6 +576,10 @@ func (d *Daemon) Status(ctx context.Context) (StatusResponse, error) {
 		runCounts[r.State]++
 	}
 	jobs, err := d.store.ListScheduledJobs(ctx)
+	if err != nil {
+		return StatusResponse{}, err
+	}
+	loopsCount, err := d.store.CountLoops(ctx)
 	if err != nil {
 		return StatusResponse{}, err
 	}
@@ -516,13 +624,16 @@ func (d *Daemon) Status(ctx context.Context) (StatusResponse, error) {
 		DaemonSocket:        d.DaemonSocketPath(),
 		ACPSocket:           d.ACPSocketPath(),
 		MemorySocket:        d.MemorySocketPath(),
+		GatewayAddr:         d.gatewayAddr,
 		DaemonDB:            d.store.Path(),
 		WriterLockHeld:      writerLockHeld,
 		OpenACPSessions:     openSess,
 		ActiveACPConns:      activeConns,
+		InterruptedPolicy:   d.cfg.InterruptedPolicy,
 		SupervisedRuns:      runs,
 		RunCounts:           runCounts,
 		ScheduledJobs:       len(jobs),
+		LoopsCount:          loopsCount,
 		QueueCounts:         queueCounts,
 		Memory:              memoryStatus,
 	}, nil
@@ -539,7 +650,9 @@ func (d *Daemon) Close() error {
 
 		d.httpGate.closeGate()
 		d.memoryGate.closeGate()
+		d.gatewayGate.closeGate()
 		d.loopCancel()
+		d.eventBus.Close()
 		acpCloseErr := d.acpListener.Close()
 		connCloseErr := d.closeActiveACPConns()
 		shutTimeout := d.cfg.TestHooks.HTTPShutdownTimeout
@@ -560,12 +673,14 @@ func (d *Daemon) Close() error {
 		}
 		httpCloseErr := shutdownHTTP(d.httpServer)
 		memoryCloseErr := shutdownHTTP(d.memoryServer)
+		gatewayCloseErr := shutdownHTTP(d.gatewayServer)
 		d.httpGate.wait()
 		d.memoryGate.wait()
+		d.gatewayGate.wait()
 		d.wg.Wait()
 		registryCloseErr := d.registry.CloseAll()
 
-		errs := []error{acpCloseErr, connCloseErr, httpCloseErr, memoryCloseErr, registryCloseErr, d.processes.Stop(cleanupCtx, "", nil),
+		errs := []error{acpCloseErr, connCloseErr, httpCloseErr, memoryCloseErr, gatewayCloseErr, registryCloseErr, d.processes.Stop(cleanupCtx, "", nil),
 			removeSocket(d.DaemonSocketPath()), removeSocket(d.ACPSocketPath())}
 		if memSock := d.MemorySocketPath(); memSock != "" {
 			errs = append(errs, removeSocket(memSock))
@@ -573,6 +688,7 @@ func (d *Daemon) Close() error {
 		if d.memoryHost != nil {
 			errs = append(errs, d.memoryHost.Close())
 		}
+		d.store.SetEventObserver(nil)
 		d.closeErr = errors.Join(append(errs, d.store.Close(), releaseDaemonLock(d.daemonLock))...)
 	})
 	return d.closeErr

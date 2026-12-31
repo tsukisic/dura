@@ -224,13 +224,19 @@ func (r *SessionRegistry) OpenSession(ctx context.Context, connID string, req ac
 	var ackIntents map[string]bool
 	if hasRun {
 		ackIntents = run.AcknowledgedIntentSet()
+	} else {
+		ackIntents = make(map[string]bool)
 	}
 	model := r.daemon.cfg.Model
 	if savedModel := durablesession.ReadSavedModelFromRaw(raw); savedModel != "" {
 		model = savedModel
 	}
 
-	var activePol *policy.EffectivePolicy
+	var (
+		activePol          *policy.EffectivePolicy
+		autoContinuedTools []InterruptedToolSummary
+		autoContinuePolicy InterruptedRecoveryPolicy
+	)
 	if hasRun && hasPendingPolicySwitch(run) {
 		var verdict SafetyCheckResult
 		var recErr error
@@ -240,26 +246,45 @@ func (r *SessionRegistry) OpenSession(ctx context.Context, connID string, req ac
 			return nil, recErr
 		}
 		if !verdict.Safe {
+			r.recordOpenBlockedNeedsAttention(ctx, hasRun, id, path, journalDir, resolvedCWD, model, verdict)
 			_ = owner.Close()
 			return nil, verdict.Err()
 		}
+		ackIntents = run.AcknowledgedIntentSet()
 	} else {
-		verdict := CheckRecoverySafety(ctx, SafetyCheckInput{
-			SessionDB:           path,
-			JournalDir:          journalDir,
-			Raw:                 raw,
-			AcknowledgedIntents: ackIntents,
-		})
-		if !verdict.Safe {
-			_ = owner.Close()
-			return nil, verdict.Err()
-		}
 		if hasRun {
 			activePol, _, err = decodeRunPolicies(run)
 			if err != nil {
 				return nil, errors.Join(err, owner.Close())
 			}
 		}
+		interruptedPolicy, ipErr := r.daemon.effectiveInterruptedPolicy(run.InterruptedPolicy)
+		if ipErr != nil {
+			return nil, errors.Join(ipErr, owner.Close())
+		}
+		verdict := CheckRecoverySafety(ctx, SafetyCheckInput{
+			SessionDB:                path,
+			JournalDir:               journalDir,
+			Raw:                      raw,
+			AcknowledgedIntents:      ackIntents,
+			InterruptedPolicy:        interruptedPolicy,
+			ConversationSandboxModes: buildConversationSandboxModes(run, raw),
+		})
+		if verdict.Safe && hasRun && hasReadOnlyBashAutoContinue(verdict.AutoContinuedTools) {
+			var fpErr error
+			verdict, fpErr = r.daemon.verifyReadOnlyBashAutoContinue(ctx, run, raw, activePol, resolvedCWD, journalDir, model, ackIntents, interruptedPolicy, verdict)
+			if fpErr != nil {
+				_ = owner.Close()
+				return nil, fpErr
+			}
+		}
+		if !verdict.Safe {
+			r.recordOpenBlockedNeedsAttention(ctx, hasRun, id, path, journalDir, resolvedCWD, model, verdict)
+			_ = owner.Close()
+			return nil, verdict.Err()
+		}
+		autoContinuedTools = verdict.AutoContinuedTools
+		autoContinuePolicy = interruptedPolicy
 	}
 
 	if hasRun {
@@ -282,6 +307,7 @@ func (r *SessionRegistry) OpenSession(ctx context.Context, connID string, req ac
 		}
 	}
 
+	openAckIntents := mergeAcknowledgedIntents(ackIntents, autoContinuedTools)
 	sess, err := r.factory.OpenSession(ctx, SessionOpenParams{
 		SessionID:             id,
 		SessionDB:             path,
@@ -297,11 +323,18 @@ func (r *SessionRegistry) OpenSession(ctx context.Context, connID string, req ac
 		approvalMode:          firstNonEmpty(run.ApprovalMode, approvalModeAuto),
 		Policy:                activePol,
 		Owner:                 owner,
-		AcknowledgedIntents:   ackIntents,
+		AcknowledgedIntents:   openAckIntents,
 	})
 	if err != nil {
 		_ = owner.Close()
 		return nil, err
+	}
+
+	if len(autoContinuedTools) > 0 {
+		if ackErr := r.daemon.handleAutoContinuedTools(ctx, id, "acp", autoContinuePolicy, hasRun, &run, ackIntents, autoContinuedTools); ackErr != nil {
+			_ = sess.Close()
+			return nil, ackErr
+		}
 	}
 
 	mcpHash := canonicalMCPHash(req.MCPServers)
@@ -338,6 +371,44 @@ func (r *SessionRegistry) OpenSession(ctx context.Context, connID string, req ac
 		entry:    entry,
 		connID:   connID,
 	}, nil
+}
+
+func (r *SessionRegistry) recordOpenBlockedNeedsAttention(
+	ctx context.Context,
+	hasRun bool,
+	id, path, journalDir, cwd, model string,
+	verdict SafetyCheckResult,
+) {
+	if !hasRun {
+		if err := r.daemon.store.UpsertSupervisedRun(ctx, SupervisedRun{
+			SessionID:      id,
+			SessionDB:      path,
+			JournalDir:     journalDir,
+			CWD:            cwd,
+			Source:         "acp",
+			State:          RunStateActive,
+			Model:          model,
+			ActiveExecMode: r.daemon.cfg.DefaultSandboxMode,
+		}); err != nil {
+			r.daemon.recordPersistError(ctx, "acp", "UpsertSupervisedRun", id, err, map[string]any{"reason": verdict.Reason})
+			return
+		}
+	}
+	_, transitioned, err := r.daemon.store.TransitionNeedsAttention(ctx, id, verdict.Reason, verdict.Details, verdict.InterruptedTools...)
+	if err != nil {
+		r.daemon.recordPersistError(ctx, "acp", "TransitionNeedsAttention", id, err, map[string]any{"reason": verdict.Reason})
+		return
+	}
+	if transitioned {
+		meta := map[string]any{
+			"reason":          verdict.Reason,
+			"blockingIntents": verdict.BlockingIntents,
+		}
+		if len(verdict.InterruptedTools) > 0 {
+			meta["interruptedTools"] = verdict.InterruptedTools
+		}
+		r.daemon.store.RecordEvent(ctx, "acp", "needs_attention", id, "blocked session open", verdict.Details, meta)
+	}
 }
 
 // Close detaches connID from sessionID, canceling ONLY connID's active turn

@@ -28,13 +28,19 @@ func (s *Server) steerV2(ctx context.Context, req inboundFrame, ms *managedSessi
 	steerer, ok := ms.handle.(interface {
 		Steer(context.Context, agent.Message) error
 	})
-	var err error
+	var (
+		err    error
+		echoFP [32]byte
+		hasFP  bool
+	)
 	if !ok {
 		err = errors.New("session does not accept steering input")
 	} else {
+		echoFP, hasFP = ms.recordEchoedUserMessage(msg)
 		err = steerer.Steer(ctx, msg)
 	}
 	if err != nil {
+		ms.discardEchoedUserFingerprint(echoFP, hasFP)
 		code := ErrCodeInternalError
 		if errors.Is(err, sdk.ErrIdle) {
 			code = ErrCodeInvalidParams

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/tsukisic/dura/daemon"
 	"github.com/tsukisic/dura/internal/duraenv"
@@ -99,6 +100,10 @@ type runOptions struct {
 	networkAccess         bool
 	subagents             bool
 	noMemory              bool
+	listenAddr            string
+	gatewayToken          string
+	allowRemote           bool
+	interruptedPolicy     string
 	model                 string
 	api                   string
 	baseURL               string
@@ -121,6 +126,10 @@ func parseRunFlags(args []string, stderr io.Writer) (runOptions, error) {
 	fs.BoolVar(&o.networkAccess, "network-access", false, "allow network access inside workspace-write sandbox")
 	fs.BoolVar(&o.subagents, "subagents", false, "override default subagents enabled state")
 	fs.BoolVar(&o.noMemory, "no-memory", false, "disable the hosted memory service (no memory-writer.lock or memory.sock)")
+	fs.StringVar(&o.listenAddr, "listen", "", "optional loopback HTTP/WS/SSE gateway listen address (e.g. 127.0.0.1:8787, empty disables)")
+	fs.StringVar(&o.gatewayToken, "gateway-token", "", "explicit gateway bearer token (empty auto-generates 0600 <dataDir>/gateway.token)")
+	fs.BoolVar(&o.allowRemote, "allow-remote", false, "allow --listen to bind non-loopback addresses")
+	fs.StringVar(&o.interruptedPolicy, "interrupted-policy", "", "interrupted ReplayUnsafe recovery policy (fail-closed or auto-continue)")
 	fs.StringVar(&o.model, "model", os.Getenv("DURA_MODEL"), "default model selector")
 	fs.StringVar(&o.api, "api", os.Getenv("DURA_API"), "provider API (openai-completions or openai-responses)")
 	fs.StringVar(&o.baseURL, "base-url", os.Getenv("DURA_BASE_URL"), "provider base URL")
@@ -133,6 +142,13 @@ func parseRunFlags(args []string, stderr io.Writer) (runOptions, error) {
 	}
 	if fs.NArg() > 0 {
 		return o, fmt.Errorf("unexpected argument %q (usage: durad <subcommand> [flags])", fs.Arg(0))
+	}
+	if strings.TrimSpace(o.interruptedPolicy) != "" {
+		parsedPolicy, err := daemon.ParseInterruptedRecoveryPolicy(o.interruptedPolicy)
+		if err != nil {
+			return o, err
+		}
+		o.interruptedPolicy = string(parsedPolicy)
 	}
 	fs.Visit(func(fl *flag.Flag) {
 		if fl.Name == "network-access" {
@@ -183,11 +199,15 @@ func daemonRunCommand(ctx context.Context, args []string, out, stderr io.Writer)
 		SessionDir:         opts.sessionDir,
 		DefaultCWD:         cwd,
 		DefaultSandboxMode: opts.sandboxMode,
+		InterruptedPolicy:  daemon.InterruptedRecoveryPolicy(opts.interruptedPolicy),
 		Model:              opts.model,
 		API:                opts.api,
 		BaseURL:            opts.baseURL,
 		APIKey:             opts.apiKey,
 		TickInterval:       opts.tick,
+		GatewayAddr:        strings.TrimSpace(opts.listenAddr),
+		GatewayToken:       strings.TrimSpace(opts.gatewayToken),
+		GatewayAllowRemote: opts.allowRemote,
 		Stderr:             stderr,
 	}
 	if !opts.noMemory {
@@ -206,9 +226,24 @@ func daemonRunCommand(ctx context.Context, args []string, out, stderr io.Writer)
 		return err
 	}
 	if memSock := d.MemorySocketPath(); memSock != "" {
-		_, _ = fmt.Fprintf(out, "durad listening on %s, %s, and %s (pid=%d)\n", d.DaemonSocketPath(), d.ACPSocketPath(), memSock, os.Getpid())
+		if _, err := fmt.Fprintf(out, "durad listening on %s, %s, and %s (pid=%d)\n", d.DaemonSocketPath(), d.ACPSocketPath(), memSock, os.Getpid()); err != nil {
+			return errors.Join(err, d.Close())
+		}
 	} else {
-		_, _ = fmt.Fprintf(out, "durad listening on %s and %s (memory disabled, pid=%d)\n", d.DaemonSocketPath(), d.ACPSocketPath(), os.Getpid())
+		if _, err := fmt.Fprintf(out, "durad listening on %s and %s (memory disabled, pid=%d)\n", d.DaemonSocketPath(), d.ACPSocketPath(), os.Getpid()); err != nil {
+			return errors.Join(err, d.Close())
+		}
+	}
+	if gwAddr := d.GatewayAddr(); gwAddr != "" {
+		if strings.TrimSpace(opts.gatewayToken) == "" {
+			if _, err := fmt.Fprintf(out, "  gateway=http://%s (token file: %s)\n", gwAddr, daemon.DefaultGatewayTokenPath(resolvedData)); err != nil {
+				return errors.Join(err, d.Close())
+			}
+		} else {
+			if _, err := fmt.Fprintf(out, "  gateway=http://%s\n", gwAddr); err != nil {
+				return errors.Join(err, d.Close())
+			}
+		}
 	}
 	return d.Run(ctx)
 }
@@ -239,20 +274,51 @@ func daemonStatusCommand(ctx context.Context, args []string, out, stderr io.Writ
 		enc.SetIndent("", "  ")
 		return enc.Encode(status)
 	}
-	_, _ = fmt.Fprintf(out, "durad pid=%d started=%s version=%s build=%s active=%d\n", status.PID, status.StartedAt, status.Version, status.BuildHash, status.ActiveCount)
-	_, _ = fmt.Fprintf(out, "  data_dir:     %s\n", status.DataDir)
-	_, _ = fmt.Fprintf(out, "  durad.sock:   %s\n", status.DaemonSocket)
-	_, _ = fmt.Fprintf(out, "  acp.sock:     %s\n", status.ACPSocket)
-	if status.MemorySocket != "" {
-		_, _ = fmt.Fprintf(out, "  memory.sock:  %s\n", status.MemorySocket)
-	} else {
-		_, _ = fmt.Fprintln(out, "  memory.sock:  disabled")
+	if _, err := fmt.Fprintf(out, "durad pid=%d started=%s version=%s build=%s active=%d\n", status.PID, status.StartedAt, status.Version, status.BuildHash, status.ActiveCount); err != nil {
+		return err
 	}
-	_, _ = fmt.Fprintf(out, "  writer_lock:  %v\n", status.WriterLockHeld)
-	_, _ = fmt.Fprintf(out, "  acp:          sessions=%d conns=%d\n", status.OpenACPSessions, status.ActiveACPConns)
-	_, _ = fmt.Fprintf(out, "  runs:         total=%d counts=%v\n", len(status.SupervisedRuns), status.RunCounts)
-	_, _ = fmt.Fprintf(out, "  scheduler:    jobs=%d queue=%v\n", status.ScheduledJobs, status.QueueCounts)
-	_, _ = fmt.Fprintf(out, "  memory:       revisions=%d\n", status.MemoryActiveRevisions())
+	if _, err := fmt.Fprintf(out, "  data_dir:     %s\n", status.DataDir); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(out, "  durad.sock:   %s\n", status.DaemonSocket); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(out, "  acp.sock:     %s\n", status.ACPSocket); err != nil {
+		return err
+	}
+	if status.MemorySocket != "" {
+		if _, err := fmt.Fprintf(out, "  memory.sock:  %s\n", status.MemorySocket); err != nil {
+			return err
+		}
+	} else {
+		if _, err := fmt.Fprintln(out, "  memory.sock:  disabled"); err != nil {
+			return err
+		}
+	}
+	if status.GatewayAddr != "" {
+		if _, err := fmt.Fprintf(out, "  gateway:      %s\n", status.GatewayAddr); err != nil {
+			return err
+		}
+	} else {
+		if _, err := fmt.Fprintln(out, "  gateway:      disabled"); err != nil {
+			return err
+		}
+	}
+	if _, err := fmt.Fprintf(out, "  writer_lock:  %v\n", status.WriterLockHeld); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(out, "  acp:          sessions=%d conns=%d\n", status.OpenACPSessions, status.ActiveACPConns); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(out, "  runs:         total=%d counts=%v\n", len(status.SupervisedRuns), status.RunCounts); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(out, "  scheduler:    jobs=%d loops=%d queue=%v\n", status.ScheduledJobs, status.LoopsCount, status.QueueCounts); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(out, "  memory:       revisions=%d\n", status.MemoryActiveRevisions()); err != nil {
+		return err
+	}
 	if _, err := fmt.Fprintf(out, "  background:   active=%d\n", status.ActiveProcesses); err != nil {
 		return err
 	}
@@ -261,7 +327,140 @@ func daemonStatusCommand(ctx context.Context, args []string, out, stderr io.Writ
 			return err
 		}
 	}
+	return writeNeedsAttentionSection(out, status.SupervisedRuns)
+}
+
+const (
+	statusPartialPreviewMaxBytes = 600
+	statusPartialPreviewMaxLines = 10
+)
+
+func writeNeedsAttentionSection(out io.Writer, runs []daemon.SupervisedRun) error {
+	var attention []daemon.SupervisedRun
+	for _, r := range runs {
+		if r.State == daemon.RunStateNeedsAttention {
+			attention = append(attention, r)
+		}
+	}
+	if len(attention) == 0 {
+		return nil
+	}
+	if _, err := fmt.Fprintln(out, "  needs_attention:"); err != nil {
+		return err
+	}
+	for _, r := range attention {
+		if _, err := fmt.Fprintf(out, "    - session=%s reason=%s incidentSeq=%d\n", r.SessionID, r.Reason, r.IncidentSeq); err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(out, "      session_db: %s\n", r.SessionDB); err != nil {
+			return err
+		}
+		if lastErr := strings.TrimSpace(r.LastError); lastErr != "" {
+			if _, err := fmt.Fprintf(out, "      last_error: %s\n", lastErr); err != nil {
+				return err
+			}
+		}
+		for _, tool := range r.InterruptedTools {
+			if tool.ConversationID != "" {
+				if _, err := fmt.Fprintf(out, "      interrupted_tool: intentId=%s toolName=%s status=%s conversationId=%s\n",
+					tool.IntentID, tool.ToolName, tool.Status, tool.ConversationID); err != nil {
+					return err
+				}
+			} else {
+				if _, err := fmt.Fprintf(out, "      interrupted_tool: intentId=%s toolName=%s status=%s\n",
+					tool.IntentID, tool.ToolName, tool.Status); err != nil {
+					return err
+				}
+			}
+			if cmd := strings.TrimSpace(tool.Command); cmd != "" {
+				if _, err := fmt.Fprintf(out, "        command: %s\n", cmd); err != nil {
+					return err
+				}
+			} else if preview := strings.TrimSpace(tool.ArgumentsPreview); preview != "" {
+				if _, err := fmt.Fprintf(out, "        arguments: %s\n", preview); err != nil {
+					return err
+				}
+			}
+			if tool.PartialOutput != "" {
+				preview, folded := foldPartialOutput(tool.PartialOutput, statusPartialPreviewMaxBytes, statusPartialPreviewMaxLines)
+				if folded {
+					if _, err := fmt.Fprintf(out, "        partial_output (%d bytes, folded; use --json for full output):\n", len(tool.PartialOutput)); err != nil {
+						return err
+					}
+				} else {
+					if _, err := fmt.Fprintf(out, "        partial_output (%d bytes):\n", len(tool.PartialOutput)); err != nil {
+						return err
+					}
+				}
+				for _, line := range strings.Split(preview, "\n") {
+					if _, err := fmt.Fprintf(out, "          %s\n", line); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		approveAction := "ack-interrupted"
+		if r.Reason == "journal_frozen" || r.Reason == "child_journal_frozen" {
+			approveAction = "unfreeze"
+		}
+		if _, err := fmt.Fprintf(out, "      approve: durad approve %s --action %s\n", r.SessionDB, approveAction); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+func foldPartialOutput(raw string, maxBytes, maxLines int) (string, bool) {
+	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
+	normalized = strings.TrimRight(normalized, "\n")
+	lines := strings.Split(normalized, "\n")
+	if len(normalized) <= maxBytes && len(lines) <= maxLines {
+		return normalized, false
+	}
+
+	halfBytes := maxBytes / 2
+	if halfBytes <= 0 {
+		halfBytes = 1
+	}
+	var head, tail string
+	if len(lines) > maxLines {
+		headLines := maxLines / 2
+		tailLines := maxLines - headLines
+		head = utf8PrefixBytes(strings.Join(lines[:headLines], "\n"), halfBytes)
+		tail = utf8SuffixBytes(strings.Join(lines[len(lines)-tailLines:], "\n"), halfBytes)
+	} else {
+		head = utf8PrefixBytes(normalized, halfBytes)
+		tail = utf8SuffixBytes(normalized, halfBytes)
+	}
+	return head + "\n... [folded] ...\n" + tail, true
+}
+
+func utf8PrefixBytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
+func utf8SuffixBytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	start := len(s) - maxBytes
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return s[start:]
 }
 
 func daemonLogsCommand(ctx context.Context, args []string, out, stderr io.Writer) error {

@@ -263,11 +263,16 @@ func runExecCmd(ctx context.Context, cmd *exec.Cmd, timeout time.Duration, updat
 	if proc.interrupted != nil {
 		res.TimedOut = errors.Is(context.Cause(ctx), errBashTimeout)
 		res.Canceled = !res.TimedOut
+		res.ExitObserved = proc.exitObserved
+		if proc.exitObserved {
+			res.ExitCode = exitCode(proc.waitErr)
+		}
 		return res, nil
 	}
 	if proc.outputErr != nil {
 		return res, proc.outputErr
 	}
+	res.ExitObserved = proc.exitObserved
 	res.ExitCode = exitCode(proc.waitErr)
 	return res, nil
 }

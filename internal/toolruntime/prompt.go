@@ -105,6 +105,8 @@ func appendToolRules(b *strings.Builder, tools []agent.Tool) {
 			usage = "Start explicitly with bash background: true, then poll, kill, or list with bash_io."
 		case policy.OpenSandboxToolName:
 			usage = "Run an isolated command in a remote OpenSandbox container (deny-all egress, optional one-way workspace file uploads)."
+		case UpdatePlanToolName:
+			usage = "Report the current task plan as ordered steps; send an empty list or clear=true to remove it."
 		case mcpclient.DeferredToolSearchName:
 			usage = "Find a deferred MCP tool and inspect its schema."
 		case mcpclient.DeferredToolCallName:
@@ -135,6 +137,9 @@ func appendToolRules(b *strings.Builder, tools []agent.Tool) {
 	}
 	if enabled["read"] {
 		b.WriteString("Use read to view images.\n")
+	}
+	if enabled[UpdatePlanToolName] {
+		b.WriteString("Use update_plan only for multi-step tasks; keep entries concise and mark steps completed or clear the plan as work progresses.\n")
 	}
 	if enabled["spawn_subagent"] {
 		b.WriteString("Keep subagents read-only and offline by default. Set sandbox and network only as the task requires within the parent limits. Before finishing, use wait_subagents or cancel_subagent to settle any outstanding subagents.\n")

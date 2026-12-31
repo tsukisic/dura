@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -119,12 +120,13 @@ func (c *Candidate) Close() error {
 	return c.cleanupErr
 }
 
-// Host-provided interactive tools. Only ACP sessions expose them, so they stay
-// out of codingtools.ToolNames, but their names are reserved to stop an external
-// MCP server from shadowing them.
+// Built-in interactive and planning tool names. They stay out of
+// codingtools.ToolNames (and subagent AllowedBuiltins), while their names are
+// reserved to stop an external MCP server from shadowing them. ask_user is
+// ACP-only; update_plan is offered across all sessions by Build.
 const (
 	AskUserToolName    = "ask_user"
-	UpdatePlanToolName = "update_plan"
+	UpdatePlanToolName = codingtools.UpdatePlanToolName
 )
 
 // ReservedBuiltinToolNames lists built-in coding, subagent, and deferred MCP
@@ -211,6 +213,10 @@ func Build(ctx context.Context, req BuildRequest) (_ *Candidate, err error) {
 	var tools []agent.Tool
 	includeOpenSandbox := false
 	openSandboxEligible := isOpenSandboxEligible(eff, req.OpenSandbox, req.ApprovalMode)
+	includeUpdatePlan, builtinFilter, err := filterUpdatePlanTool(eff.ToolFilter)
+	if err != nil {
+		return nil, err
+	}
 
 	switch eff.SandboxMode {
 	case policy.SandboxReadOnly, policy.SandboxWorkspaceWrite:
@@ -233,7 +239,7 @@ func Build(ctx context.Context, req BuildRequest) (_ *Candidate, err error) {
 		if openSandboxEligible {
 			all = append(all, policy.OpenSandboxToolName)
 		}
-		names, err := policy.FilterBuiltinToolNames(all, all, eff.ToolFilter)
+		names, err := policy.FilterBuiltinToolNames(all, all, builtinFilter)
 		if err != nil {
 			return nil, err
 		}
@@ -271,7 +277,7 @@ func Build(ctx context.Context, req BuildRequest) (_ *Candidate, err error) {
 		if openSandboxEligible {
 			allExec = append(allExec, policy.OpenSandboxToolName)
 		}
-		names, err := policy.FilterBuiltinToolNames(allExec, allExec, eff.ToolFilter)
+		names, err := policy.FilterBuiltinToolNames(allExec, allExec, builtinFilter)
 		if err != nil {
 			return nil, err
 		}
@@ -332,6 +338,9 @@ func Build(ctx context.Context, req BuildRequest) (_ *Candidate, err error) {
 		}
 		tools = append(tools, osTool)
 	}
+	if includeUpdatePlan && !hasToolNamed(req.ExtraTools, UpdatePlanToolName) {
+		tools = append(tools, codingtools.NewUpdatePlanTool())
+	}
 	effectiveMCP := mcpclient.ApplyDeferredProxy(
 		req.MCPTools,
 		eff.SandboxMode == policy.SandboxReadOnly,
@@ -381,4 +390,78 @@ func splitOpenSandboxToolName(names []string) (codingNames []string, hasOpenSand
 		codingNames = append(codingNames, name)
 	}
 	return codingNames, hasOpenSandbox
+}
+
+// filterUpdatePlanTool evaluates whether update_plan is enabled by filter and
+// returns a ToolFilter suitable for policy.FilterBuiltinToolNames (stripping
+// exact update_plan entries that policy.FilterBuiltinToolNames does not list).
+func filterUpdatePlanTool(filter policy.ToolFilter) (bool, policy.ToolFilter, error) {
+	if filter.NoTools || filter.NoBuiltins {
+		return false, filter, nil
+	}
+	remaining := filter
+	if filter.Tools == nil && !filter.ToolsExplicit {
+		return !matchesAnyPattern(filter.ExcludeTools, UpdatePlanToolName), remaining, nil
+	}
+	if len(filter.Tools) == 0 {
+		return false, remaining, nil
+	}
+	changes := strings.HasPrefix(filter.Tools[0], "+") || strings.HasPrefix(filter.Tools[0], "-")
+	selected := changes
+	kept := make([]string, 0, len(filter.Tools))
+	for _, raw := range filter.Tools {
+		change := strings.HasPrefix(raw, "+") || strings.HasPrefix(raw, "-")
+		if change != changes {
+			return false, remaining, errors.New("use either a tool allowlist or +/- changes")
+		}
+		enable := !strings.HasPrefix(raw, "-")
+		pat := raw
+		if change {
+			pat = raw[1:]
+		}
+		ok, err := path.Match(pat, UpdatePlanToolName)
+		if err != nil {
+			return false, remaining, fmt.Errorf("invalid tool pattern %q: %w", pat, err)
+		}
+		if ok {
+			selected = enable
+		}
+		if pat == UpdatePlanToolName {
+			continue
+		}
+		kept = append(kept, raw)
+	}
+	if selected && matchesAnyPattern(filter.ExcludeTools, UpdatePlanToolName) {
+		selected = false
+	}
+	if changes {
+		if len(kept) == 0 {
+			remaining.Tools = nil
+			remaining.ToolsExplicit = false
+		} else {
+			remaining.Tools = kept
+		}
+	} else {
+		remaining.Tools = kept
+		remaining.ToolsExplicit = true
+	}
+	return selected, remaining, nil
+}
+
+func matchesAnyPattern(patterns []string, name string) bool {
+	for _, pattern := range patterns {
+		if ok, _ := path.Match(pattern, name); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func hasToolNamed(tools []agent.Tool, name string) bool {
+	for _, tl := range tools {
+		if tl != nil && tl.Spec().Name == name {
+			return true
+		}
+	}
+	return false
 }

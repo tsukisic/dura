@@ -38,20 +38,31 @@ func (m *model) resize(width, height int) {
 	m.refresh()
 }
 
-func (m *model) layout() {
+func (m *model) availableBodyHeight() int {
 	dialog := m.currentDialog()
 	anchored := dialog == nil && m.panel != nil && m.panel.anchored
 	editorHeight := m.editor.Height()
 	if anchored {
 		editorHeight = 1
-	} else if search := m.navigation.search; search != nil && dialog == nil {
-		search.input.SetWidth(max(1, m.width-20))
+	} else if m.navigation.search != nil && dialog == nil {
 		editorHeight = 2
 	}
 	height := max(0, m.height-editorHeight-2-1)
 	if m.regularScreen {
 		height = max(0, height-1)
 	}
+	return height
+}
+
+func (m *model) layout() {
+	dialog := m.currentDialog()
+	anchored := dialog == nil && m.panel != nil && m.panel.anchored
+	if !anchored && m.navigation.search != nil && dialog == nil {
+		m.navigation.search.input.SetWidth(max(1, m.width-20))
+	}
+	height := m.availableBodyHeight()
+	planHeight := planBarLineCount(len(m.activePlan), m.planBarBudget(height, dialog == nil && m.panel == nil))
+	height -= planHeight
 	pickerHeight := 0
 	if anchored {
 		pickerHeight = min(height, m.panel.headingHeight()+modelPickerRows)
@@ -177,6 +188,7 @@ func (m *model) view() tea.View {
 	}
 
 	search := m.navigation.search
+	planLines := renderPlanBarLines(m.activePlan, m.width, m.planBarBudget(m.availableBodyHeight(), dialog == nil && m.panel == nil), m.colors)
 	view := tea.NewView("")
 	if m.height > 1 {
 		var content []string
@@ -185,6 +197,9 @@ func (m *model) view() tea.View {
 		}
 		if anchored && m.panel.drawHeight > 0 {
 			content = append(content, m.panel.render(m.width, m.panel.drawHeight, m.colors))
+		}
+		if len(planLines) > 0 {
+			content = append(content, strings.Join(planLines, "\n"))
 		}
 		if m.height > 2 {
 			content = append(content, clipLine(m.colors.text.Render(status), m.width))
@@ -232,7 +247,7 @@ func (m *model) view() tea.View {
 			cursor = search.input.Cursor()
 		}
 		if cursor != nil {
-			cursor.Y += m.viewport.Height()
+			cursor.Y += m.viewport.Height() + len(planLines)
 			if m.height > 2 {
 				cursor.Y++
 			}

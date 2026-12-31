@@ -531,3 +531,59 @@ func TestLiveProgressZeroSQLiteWritesDuringStreamingAndClose(t *testing.T) {
 		t.Fatalf("close wrote a progress document: before=%+v after=%+v", persisted, saved)
 	}
 }
+
+func TestLiveProgressReplaySafeToolZeroPartialOutputPersistence(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	dbPath := filepath.Join(t.TempDir(), "safe-tool-zero-partial.sqlite")
+
+	streamed := make(chan struct{})
+	release := make(chan struct{})
+	provider := progressProvider(func(_ context.Context, req agent.Request, _ func(agent.Block) error) (agent.Reply, error) {
+		if len(req.Messages) > 1 {
+			reply, _ := textReply("done")
+			return reply, nil
+		}
+		reply, _ := toolReply("safe-call", "progress-tool", "{}")
+		return reply, nil
+	})
+	tool := toolForProgressTest(func(callCtx context.Context, progress func(string)) ([]agent.Block, error) {
+		chunk := strings.Repeat("safe-stream-line\n", 512) // > 8 KiB
+		progress(chunk)
+		close(streamed)
+		select {
+		case <-release:
+			return []agent.Block{progressText("ok")}, nil
+		case <-callCtx.Done():
+			return nil, callCtx.Err()
+		}
+	})
+	s, err := durablesession.Open(ctx, dbPath, sdk.Config{
+		Provider: provider, Model: "fixture", Tools: []agent.Tool{tool},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+
+	done := make(chan error, 1)
+	go func() { done <- s.Prompt(ctx, "run safe tool") }()
+	awaitBatch(t, ctx, streamed)
+
+	raw, err := durable.ReadRawSnapshot(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("ReadRawSnapshot: %v", err)
+	}
+	if len(raw.Tools) != 1 || raw.Tools[0].ReplayPolicy != durable.ReplaySafe || raw.Tools[0].PartialOutput != "" {
+		t.Fatalf("ReplaySafe tool must not persist partial_output: %+v", raw.Tools)
+	}
+	close(release)
+	if err := awaitBatch(t, ctx, done); err != nil {
+		t.Fatal(err)
+	}
+}
