@@ -414,13 +414,15 @@ func TestACPSlashCommandsLoopAndDaemonApprove(t *testing.T) {
 	}
 
 	// 2. Seed two needs_attention supervised runs and test /daemon status + /daemon approve retry & resume.
+	// Seed initially as idle so the 50ms background supervisor tick does not race to
+	// reconcile synthetic non-existent session DBs back to idle before TransitionNeedsAttention.
 	retryDB := filepath.Join(workDir, "retry-run.sqlite")
 	if err := d.Store().UpsertSupervisedRun(context.Background(), daemon.SupervisedRun{
 		SessionID: "sess-needs-retry",
 		SessionDB: retryDB,
 		CWD:       workDir,
 		Source:    "acp",
-		State:     daemon.RunStateActive,
+		State:     daemon.RunStateIdle,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -442,7 +444,7 @@ func TestACPSlashCommandsLoopAndDaemonApprove(t *testing.T) {
 		JournalDir: frozenJDir,
 		CWD:        workDir,
 		Source:     "acp",
-		State:      daemon.RunStateActive,
+		State:      daemon.RunStateIdle,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1562,12 +1564,14 @@ func TestACPSlashCommandsDaemonStatusLoopsGatewayAndInterruptedTools(t *testing.
 		t.Fatalf("/goal failed: %v", r["error"])
 	}
 
+	// Seed as idle so the background supervisor loop does not reconcile this
+	// synthetic non-existent session DB back to idle concurrently with TransitionNeedsAttention.
 	if err := d.Store().UpsertSupervisedRun(ctx, daemon.SupervisedRun{
 		SessionID: "sess-interrupted-preview",
 		SessionDB: filepath.Join(workDir, "interrupted.sqlite"),
 		CWD:       workDir,
 		Source:    "acp",
-		State:     daemon.RunStateActive,
+		State:     daemon.RunStateIdle,
 	}); err != nil {
 		t.Fatal(err)
 	}
