@@ -453,6 +453,88 @@ func readChatStream(ctx context.Context, body io.Reader, onText func(string)) (C
 	return reply, nil
 }
 
+// CompleteJSON sends one non-streaming JSON-object chat request with thinking
+// disabled, used by lightweight classifiers such as optional chat topic routing.
+func (c *ChatClient) CompleteJSON(ctx context.Context, messages []ChatMessage, maxTokens int) (string, string, error) {
+	if maxTokens <= 0 {
+		maxTokens = 256
+	}
+	reqBody := map[string]any{
+		"model":           c.Model,
+		"messages":        messages,
+		"temperature":     0,
+		"max_tokens":      maxTokens,
+		"stream":          false,
+		"thinking":        map[string]string{"type": "disabled"},
+		"response_format": map[string]string{"type": "json_object"},
+	}
+	body, err := json.Marshal(reqBody)
+	if err != nil {
+		return "", "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint(), bytes.NewReader(body))
+	if err != nil {
+		return "", "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if c.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.APIKey)
+	}
+	resp, err := c.client().Do(req)
+	if err != nil {
+		return "", "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		rawErr, readErr := io.ReadAll(io.LimitReader(resp.Body, errorBodySize))
+		if readErr != nil {
+			return "", "", fmt.Errorf("chat HTTP %d", resp.StatusCode)
+		}
+		detail := strings.TrimSpace(string(rawErr))
+		if detail == "" {
+			return "", "", fmt.Errorf("chat HTTP %d", resp.StatusCode)
+		}
+		return "", "", fmt.Errorf("chat HTTP %d: %s", resp.StatusCode, truncateBytes(detail, 240))
+	}
+	var decoded struct {
+		Model   string `json:"model"`
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&decoded); err != nil {
+		return "", "", fmt.Errorf("chat 响应无法解析：%w", err)
+	}
+	if len(decoded.Choices) == 0 {
+		return "", "", errors.New("chat 响应缺少 choices")
+	}
+	content := stripJSONCodeFence(decoded.Choices[0].Message.Content)
+	if content == "" {
+		return "", "", errors.New("chat 响应内容为空")
+	}
+	model := strings.TrimSpace(decoded.Model)
+	if model == "" {
+		model = c.Model
+	}
+	return content, model, nil
+}
+
+func stripJSONCodeFence(s string) string {
+	s = strings.TrimSpace(s)
+	if !strings.HasPrefix(s, "```") {
+		return s
+	}
+	if idx := strings.IndexByte(s, '\n'); idx >= 0 {
+		s = s[idx+1:]
+	}
+	if end := strings.LastIndex(s, "```"); end >= 0 {
+		s = s[:end]
+	}
+	return strings.TrimSpace(s)
+}
+
 // JevClient asks a System One decision endpoint, which answers each question
 // with probabilities rather than words.
 type JevClient struct {

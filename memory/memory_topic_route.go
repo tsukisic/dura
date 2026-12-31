@@ -8,17 +8,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
 )
 
 const (
-	topicRouteDefaultThreshold = 0.45
-	topicRouteDefaultTimeoutMS = 2500
-	topicRouteMaxPayloadBytes  = 90000 // safely under the gateway 96 KB guardrail
-	topicRoutePromptBytes      = 2000
-	topicRouteInjectBytes      = 22000
+	topicRouteDefaultThreshold     = 0.45
+	topicRouteDefaultTimeoutMS     = 2500
+	topicRouteChatDefaultTimeoutMS = 5000
+	topicRouteChatMaxTokens        = 256
+	topicRouteMaxPayloadBytes      = 90000 // safely under the gateway 96 KB guardrail
+	topicRoutePromptBytes          = 2000
+	topicRouteInjectBytes          = 22000
 )
 
 // TopicRouteInput asks Jev to score active topic cards against a user prompt.
@@ -109,12 +112,25 @@ func (e *MemoryEngine) RouteTopics(ctx context.Context, in TopicRouteInput) (Top
 	if !(threshold > 0 && threshold < 1) {
 		threshold = topicRouteDefaultThreshold
 	}
+	routeModel := strings.TrimSpace(e.Config().RouteModel)
+	hitSource := "jev"
+	if routeModel != "" {
+		hitSource = "chat"
+	}
 	timeoutMs := in.TimeoutMs
 	if timeoutMs <= 0 {
-		timeoutMs = topicRouteDefaultTimeoutMS
+		if routeModel != "" {
+			timeoutMs = topicRouteChatDefaultTimeoutMS
+		} else {
+			timeoutMs = topicRouteDefaultTimeoutMS
+		}
 	}
 	if len(cards) > 0 {
-		result.Scores, result.JevModel, result.JevDegraded = e.scoreTopicCards(ctx, scope, prompt, cards, timeoutMs)
+		if routeModel != "" {
+			result.Scores, result.JevModel, result.JevDegraded = e.scoreTopicCardsChat(ctx, scope, prompt, cards, routeModel, timeoutMs)
+		} else {
+			result.Scores, result.JevModel, result.JevDegraded = e.scoreTopicCards(ctx, scope, prompt, cards, timeoutMs)
+		}
 		result.JevUsed = result.JevDegraded == ""
 	}
 
@@ -143,7 +159,7 @@ func (e *MemoryEngine) RouteTopics(ctx context.Context, in TopicRouteInput) (Top
 				continue
 			}
 			selected = append(selected, card)
-			hits = append(hits, TopicRouteHit{Slug: card.Slug, Title: card.Title, ReadKey: card.ReadKey, Score: result.Scores[card.Slug], Source: "jev"})
+			hits = append(hits, TopicRouteHit{Slug: card.Slug, Title: card.Title, ReadKey: card.ReadKey, Score: result.Scores[card.Slug], Source: hitSource})
 		}
 		admitted, hits, context := formatRoutedTopicsContext(selected, hits, topicRouteInjectBytes)
 		result.Hits, result.AdditionalContext = hits, context
@@ -330,6 +346,80 @@ func (e *MemoryEngine) scoreTopicCards(
 	}
 
 	return scores, repliedModel, ""
+}
+
+func (e *MemoryEngine) scoreTopicCardsChat(
+	ctx context.Context,
+	scope MemoryScope,
+	prompt string,
+	candidates []MemoryTopicCard,
+	routeModel string,
+	timeoutMs int,
+) (map[string]float64, string, string) {
+	cfg := e.Config()
+	client := newChatClient(cfg.APIBaseURL, cfg.APIKey, routeModel)
+	if e.JevHTTPClient != nil {
+		client.HTTPClient = e.JevHTTPClient
+	}
+	workspace := strings.TrimSpace(scope.Scope + " " + scope.Cwd)
+	trimmedPrompt := truncateBytes(prompt, topicRoutePromptBytes)
+	systemPrompt := buildTopicRouteChatSystemPrompt(workspace, candidates)
+	userPrompt := "当前用户提问：\n" + trimmedPrompt
+
+	routeCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMs)*time.Millisecond)
+	defer cancel()
+
+	content, repliedModel, err := client.CompleteJSON(routeCtx, []ChatMessage{
+		{Role: "system", Content: systemPrompt},
+		{Role: "user", Content: userPrompt},
+	}, topicRouteChatMaxTokens)
+	if err != nil {
+		return nil, "", err.Error()
+	}
+	var rawScores map[string]float64
+	if err := json.Unmarshal([]byte(content), &rawScores); err != nil {
+		return nil, "", fmt.Sprintf("chat 路由 JSON 无法解析：%v", err)
+	}
+	scores := make(map[string]float64, len(candidates))
+	for _, card := range candidates {
+		score, ok := rawScores[card.Slug]
+		if !ok {
+			return nil, "", fmt.Sprintf("chat 路由响应缺少主题卡 %s 的分数", card.Slug)
+		}
+		if math.IsNaN(score) || math.IsInf(score, 0) || score < 0 || score > 1 {
+			return nil, "", fmt.Sprintf("chat 路由对主题卡 %s 返回非法分数 %v", card.Slug, score)
+		}
+		scores[card.Slug] = score
+	}
+	return scores, repliedModel, ""
+}
+
+func buildTopicRouteChatSystemPrompt(workspace string, candidates []MemoryTopicCard) string {
+	var keys strings.Builder
+	keys.WriteByte('[')
+	for i, card := range candidates {
+		if i > 0 {
+			keys.WriteString(", ")
+		}
+		fmt.Fprintf(&keys, "%q", card.Slug)
+	}
+	keys.WriteByte(']')
+
+	var b strings.Builder
+	b.WriteString("你是 Dura 记忆系统的主题卡路由器。根据用户当前提问，判断下列每张主题档案卡是否需要注入到当前对话上下文中。\n")
+	b.WriteString("严格只输出一个 JSON 对象，key 为所有主题卡 slug，value 为 0.00 到 1.00 的相关性概率分数（保留两位小数）：\n")
+	b.WriteString("- >= 0.45 表示该主题卡包含回答当前提问所需的历史决策、踩坑、进度或约束，应注入；\n")
+	b.WriteString("- < 0.45 表示无关或通用问题/寒暄/简短确认，不应注入。\n")
+	b.WriteString("不要输出任何解释、代码块标记或多余文本。\n")
+	fmt.Fprintf(&b, "必须包含且仅包含这些 key: %s\n", keys.String())
+	if workspace != "" {
+		fmt.Fprintf(&b, "当前工作区: %s\n", oneLineText(workspace))
+	}
+	b.WriteString("\n--- 候选主题卡全文 ---\n")
+	for _, card := range candidates {
+		fmt.Fprintf(&b, "\n=== TOPIC: %s ===\n%s\n", card.Slug, formatTopicStateBlock(card, 0))
+	}
+	return b.String()
 }
 
 // packTopicRouteBatches packs full active card bodies into one or more Jev
