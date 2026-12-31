@@ -103,6 +103,9 @@ type SessionSourceRoots struct {
 	AntigravityProvider []string
 	// Pi is ~/.pi/agent/sessions.
 	Pi []string
+	// PiRoam holds Pi Roam data roots (the `pis` parent directory, an individual
+	// instance directory, or a `workers` directory containing `<session>/store.sqlite`).
+	PiRoam []string
 	// Dura holds native Dura durable SQLite session roots (*.sqlite).
 	Dura []string
 }
@@ -134,6 +137,7 @@ func DefaultSessionSourceRoots() (SessionSourceRoots, error) {
 		Antigravity:         antigravity,
 		AntigravityProvider: []string{t3Provider},
 		Pi:                  []string{filepath.Join(home, ".pi", "agent", "sessions")},
+		PiRoam:              []string{defaultPiRoamRoot(home)},
 		Dura:                []string{filepath.Join(home, ".dura", "sessions")},
 	}, nil
 }
@@ -358,6 +362,7 @@ func (r SessionSourceRoots) sessionSources() ([]sessionSource, error) {
 			}
 		}
 	}
+	sources = append(sources, discoverPiRoamSources(r.PiRoam)...)
 	sort.Slice(sources, func(i, j int) bool {
 		if sources[i].Agent != sources[j].Agent {
 			return sources[i].Agent < sources[j].Agent
@@ -409,6 +414,7 @@ type sessionScanner struct {
 	filterTransient    bool
 	duraSource         DuraSessionSource
 	agMetaCache        map[string]map[string]string
+	piRoamMetaCache    map[string]piRoamServerMetaResult
 	scopeCache         map[string]string
 	watermarks         map[string]watermark
 	watermarksLoaded   bool
@@ -547,11 +553,7 @@ func (s *sessionScanner) scan(ctx context.Context) (SessionScanReport, error) {
 			return s.establishBaseline(ctx, sources)
 		}
 	}
-	for _, source := range sources {
-		if err := ctx.Err(); err != nil {
-			return report, err
-		}
-		item := s.scanFile(ctx, source)
+	recordItem := func(item SessionScanItem) {
 		switch item.Status {
 		case sessionStatusScanned:
 			report.Scanned++
@@ -573,6 +575,18 @@ func (s *sessionScanner) scan(ctx context.Context) (SessionScanReport, error) {
 		report.Events += item.Events
 		report.Sessions = append(report.Sessions, item)
 	}
+	for _, source := range sources {
+		if err := ctx.Err(); err != nil {
+			return report, err
+		}
+		if source.Agent == piRoamAgentName {
+			for _, item := range s.scanPiRoamWorker(ctx, source) {
+				recordItem(item)
+			}
+			continue
+		}
+		recordItem(s.scanFile(ctx, source))
+	}
 	return report, nil
 }
 
@@ -585,6 +599,21 @@ func (s *sessionScanner) establishBaseline(ctx context.Context, sources []sessio
 	for _, source := range sources {
 		if err := ctx.Err(); err != nil {
 			return report, err
+		}
+		if source.Agent == piRoamAgentName {
+			items, err := s.baselinePiRoamWorker(ctx, source, stamp)
+			if err != nil {
+				return report, err
+			}
+			for _, item := range items {
+				if item.Status == sessionStatusRetry {
+					report.Retryable++
+				} else {
+					report.SkippedBaseline++
+				}
+				report.Sessions = append(report.Sessions, item)
+			}
+			continue
 		}
 		if source.Agent == "dura" {
 			if s.duraSessionSource() == nil {

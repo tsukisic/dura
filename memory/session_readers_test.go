@@ -655,6 +655,9 @@ func TestSessionSourceRootsDefaults(t *testing.T) {
 	if len(roots.AntigravityProvider) == 0 {
 		t.Fatal("missing T3 provider root")
 	}
+	if len(roots.PiRoam) == 0 {
+		t.Fatal("missing Pi Roam root")
+	}
 }
 
 func TestDuraSQLiteWalkerSkipsStemSubagentsDirectories(t *testing.T) {
