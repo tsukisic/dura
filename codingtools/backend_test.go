@@ -572,35 +572,52 @@ func TestRestrictedHostBackendTimeoutExitObserved(t *testing.T) {
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	t.Setenv("GIT_SSH_COMMAND", "ssh")
 
-	assertTimeoutBehavior := func(t *testing.T, backend Backend, dir string) {
+	assertTimeoutBehavior := func(t *testing.T, backend Backend, dir string, pidNamespaced bool) {
 		t.Helper()
 
 		t.Run("shell exits nonzero while background process holds output open", func(t *testing.T) {
 			raw := json.RawMessage(`{"command":"echo hi; (sleep 0.8; printf leaked > survived_tool) & exit 7","timeout":0.25}`)
 			_, err := backendBash(t.Context(), backend, raw, nil)
 			if err == nil {
-				t.Fatal("expected timeout error from backendBash")
-			}
-			if !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("backendBash err = %v, want context.DeadlineExceeded", err)
+				t.Fatal("expected error from backendBash")
 			}
 			if !strings.Contains(err.Error(), "hi") {
 				t.Fatalf("backendBash err = %q, want captured stdout", err.Error())
 			}
-			if !strings.Contains(err.Error(), "Command timed out after 0.25 seconds") {
-				t.Fatalf("backendBash err = %q, want timeout prefix", err.Error())
-			}
-			const wantDiag = "The shell exited with code 7, but background processes it started kept the output open until the timeout."
-			if !strings.Contains(err.Error(), wantDiag) {
-				t.Fatalf("backendBash err = %q, want %q", err.Error(), wantDiag)
+			if pidNamespaced {
+				// Under Linux bwrap --unshare-pid, exiting PID 1 reaps all children in the
+				// PID namespace immediately so stdout/stderr close without timing out.
+				if errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("bwrap PID-namespaced shell should exit without timeout, got %v", err)
+				}
+				if !strings.Contains(err.Error(), "Command exited with code 7") {
+					t.Fatalf("backendBash err = %q, want exit code 7", err.Error())
+				}
+			} else {
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("backendBash err = %v, want context.DeadlineExceeded", err)
+				}
+				if !strings.Contains(err.Error(), "Command timed out after 0.25 seconds") {
+					t.Fatalf("backendBash err = %q, want timeout prefix", err.Error())
+				}
+				const wantDiag = "The shell exited with code 7, but background processes it started kept the output open until the timeout."
+				if !strings.Contains(err.Error(), wantDiag) {
+					t.Fatalf("backendBash err = %q, want %q", err.Error(), wantDiag)
+				}
 			}
 
 			res, runErr := backend.RunCommand(t.Context(), "echo hi; (sleep 0.8; printf leaked > survived_direct) & exit 7", 250*time.Millisecond, nil)
 			if runErr != nil {
 				t.Fatalf("RunCommand returned unexpected error: %v", runErr)
 			}
-			if !res.TimedOut || res.Canceled || !errors.Is(res.Interrupted, context.DeadlineExceeded) {
-				t.Fatalf("RunCommand timeout flags = %+v, want TimedOut=true Canceled=false DeadlineExceeded", res)
+			if pidNamespaced {
+				if res.TimedOut || res.Canceled || res.Interrupted != nil {
+					t.Fatalf("bwrap PID-namespaced RunCommand flags = %+v, want clean exit without timeout", res)
+				}
+			} else {
+				if !res.TimedOut || res.Canceled || !errors.Is(res.Interrupted, context.DeadlineExceeded) {
+					t.Fatalf("RunCommand timeout flags = %+v, want TimedOut=true Canceled=false DeadlineExceeded", res)
+				}
 			}
 			if !res.ExitObserved || res.ExitCode != 7 {
 				t.Fatalf("RunCommand exit = (observed=%v, code=%d), want (true, 7)", res.ExitObserved, res.ExitCode)
@@ -620,16 +637,25 @@ func TestRestrictedHostBackendTimeoutExitObserved(t *testing.T) {
 
 		t.Run("shell exits zero while background process holds output open", func(t *testing.T) {
 			raw := json.RawMessage(`{"command":"echo ok; (sleep 0.8; printf leaked > survived_zero) & exit 0","timeout":0.25}`)
-			_, err := backendBash(t.Context(), backend, raw, nil)
-			if err == nil {
-				t.Fatal("expected timeout error from backendBash")
-			}
-			if !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("backendBash err = %v, want context.DeadlineExceeded", err)
-			}
-			const wantDiag = "The shell exited with code 0, but background processes it started kept the output open until the timeout."
-			if !strings.Contains(err.Error(), wantDiag) {
-				t.Fatalf("backendBash err = %q, want %q", err.Error(), wantDiag)
+			out, err := backendBash(t.Context(), backend, raw, nil)
+			if pidNamespaced {
+				if err != nil {
+					t.Fatalf("bwrap PID-namespaced backendBash(exit 0) err = %v, want nil", err)
+				}
+				if len(out) == 0 || !strings.Contains(out[0].Text, "ok") {
+					t.Fatalf("bwrap PID-namespaced backendBash(exit 0) out = %+v, want ok", out)
+				}
+			} else {
+				if err == nil {
+					t.Fatal("expected timeout error from backendBash")
+				}
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("backendBash err = %v, want context.DeadlineExceeded", err)
+				}
+				const wantDiag = "The shell exited with code 0, but background processes it started kept the output open until the timeout."
+				if !strings.Contains(err.Error(), wantDiag) {
+					t.Fatalf("backendBash err = %q, want %q", err.Error(), wantDiag)
+				}
 			}
 
 			time.Sleep(700 * time.Millisecond)
@@ -696,7 +722,7 @@ func TestRestrictedHostBackendTimeoutExitObserved(t *testing.T) {
 				t.Errorf("close backend: %v", closeErr)
 			}
 		}()
-		assertTimeoutBehavior(t, backend, dir)
+		assertTimeoutBehavior(t, backend, dir, false)
 	})
 
 	t.Run("OS sandbox runner backend", func(t *testing.T) {
@@ -734,6 +760,6 @@ func TestRestrictedHostBackendTimeoutExitObserved(t *testing.T) {
 				t.Errorf("close backend: %v", closeErr)
 			}
 		}()
-		assertTimeoutBehavior(t, backend, canonDir)
+		assertTimeoutBehavior(t, backend, canonDir, runner.Kind() == "bwrap")
 	})
 }

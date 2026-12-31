@@ -199,10 +199,13 @@ func startLoopTestDaemon(
 		DefaultCWD:     env.workDir,
 		Model:          "fake-loop-model",
 		SessionFactory: tracker,
-		TickInterval:   20 * time.Millisecond,
-		// Step-by-step TickLoops and manual ClaimNextDueLoop crash-simulation
-		// tests invoke d.TickLoops explicitly rather than racing background ticks.
-		TestHooks: TestHooks{DisableAutoLoopTick: true},
+		TickInterval:   time.Hour,
+		// Step-by-step TickLoops and manual ClaimNextDueLoop / ClaimNextQueuedEvent
+		// tests invoke ticks explicitly rather than racing background scheduler loops.
+		TestHooks: TestHooks{
+			DisableAutoLoopTick:      true,
+			DisableAutoSchedulerTick: true,
+		},
 	})
 	if err != nil {
 		t.Fatalf("Start daemon: %v", err)

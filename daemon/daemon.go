@@ -66,6 +66,7 @@ type TestHooks struct {
 	AfterQueueClaimBeforeDBCreate      func(ev QueueEvent) error
 	AfterPromptSubmitBeforeQueueUpdate func(ev QueueEvent) error
 	DisableAutoLoopTick                bool
+	DisableAutoSchedulerTick           bool
 	HTTPShutdownTimeout                time.Duration
 	Build                              *BuildIdentity
 }
@@ -490,15 +491,18 @@ func Start(ctx context.Context, cfg Config) (_ *Daemon, err error) {
 	}
 
 	// Launch Supervisor and Scheduler loops.
-	d.wg.Add(2)
+	d.wg.Add(1)
 	go func() {
 		defer d.wg.Done()
 		d.runSupervisorLoop(loopCtx)
 	}()
-	go func() {
-		defer d.wg.Done()
-		d.runSchedulerLoop(loopCtx)
-	}()
+	if !cfg.TestHooks.DisableAutoSchedulerTick {
+		d.wg.Add(1)
+		go func() {
+			defer d.wg.Done()
+			d.runSchedulerLoop(loopCtx)
+		}()
+	}
 
 	return d, nil
 }
