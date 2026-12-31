@@ -199,7 +199,7 @@ func (c *piRoamReadConn) verifyConsistent() error {
 	}
 	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
 		if _, err := os.Stat(c.resolved + suffix); err == nil || !errors.Is(err, os.ErrNotExist) {
-			return errors.New("Pi Roam SQLite 在只读扫描期间被唤醒，稍后重试")
+			return errors.New("只读扫描期间 Pi Roam SQLite 被唤醒，稍后重试")
 		}
 	}
 	afterInfo, err := os.Stat(c.resolved)
@@ -207,7 +207,7 @@ func (c *piRoamReadConn) verifyConsistent() error {
 		return fmt.Errorf("校验 Pi Roam SQLite 一致性失败：%w", err)
 	}
 	if afterInfo.Size() != c.beforeSize || !afterInfo.ModTime().Equal(c.beforeMod) {
-		return errors.New("Pi Roam SQLite 在只读扫描期间被修改，稍后重试")
+		return errors.New("只读扫描期间 Pi Roam SQLite 被修改，稍后重试")
 	}
 	return nil
 }
@@ -411,7 +411,7 @@ func loadPiRoamServerMeta(ctx context.Context, serverDBPath string) (*piRoamServ
 		return nil, fmt.Errorf("检查 Pi Roam server store 失败：%w", err)
 	}
 	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("Pi Roam server store 不是普通文件：%s", serverDBPath)
+		return nil, fmt.Errorf("非普通文件，无法打开 Pi Roam server store：%s", serverDBPath)
 	}
 	conn, err := openPiRoamSQLiteReadOnly(ctx, serverDBPath)
 	if err != nil {
@@ -1639,113 +1639,117 @@ func parsePiRoamEntry(entryID int64, raw []byte, builder *piRoamTurnBuilder) (ti
 		}
 
 	case "ext.harness.step":
-		if len(entry.Data) == 0 {
-			return latest, nil
-		}
-		var step struct {
-			Variant      string `json:"variant"`
-			Kind         string `json:"kind"`
-			ToolName     string `json:"toolName"`
-			Title        string `json:"title"`
-			Path         string `json:"path"`
-			Command      string `json:"command"`
-			Status       string `json:"status"`
-			ExitCode     *int   `json:"exitCode"`
-			ErrorMessage string `json:"errorMessage"`
-			Output       string `json:"outputPreview"`
-			StartedAt    int64  `json:"startedAt"`
-			FinishedAt   int64  `json:"finishedAt"`
-			Diffs        []struct {
-				Path string `json:"path"`
-			} `json:"diffs"`
-			Items []struct {
-				ToolName string `json:"toolName"`
-				Title    string `json:"title"`
-				Path     string `json:"path"`
-				Status   string `json:"status"`
-			} `json:"items"`
-		}
-		if json.Unmarshal(entry.Data, &step) != nil {
-			return latest, nil
-		}
-		at := piRoamEpochMs(step.FinishedAt)
-		if at.IsZero() {
-			at = piRoamEpochMs(step.StartedAt)
-		}
-		recordAt(at)
-
-		switch step.Variant {
-		case "step":
-			var names, files []string
-			toolLabel := firstNonEmpty(step.ToolName, step.Title, step.Kind)
-			if toolLabel != "" {
-				names = append(names, toolLabel)
-			}
-			if p := strings.TrimSpace(step.Path); p != "" {
-				files = append(files, p)
-			}
-			for _, d := range step.Diffs {
-				if p := strings.TrimSpace(d.Path); p != "" {
-					files = append(files, p)
-				}
-			}
-			if step.Command != "" {
-				files = append(files, pathsFromText(step.Command)...)
-			}
-			builder.addToolsWithFiles(entryID, names, files, at)
-
-			failed := step.Status == "failed" || step.Status == "denied" || (step.ExitCode != nil && *step.ExitCode != 0)
-			snippet := strings.TrimSpace(step.ErrorMessage)
-			if snippet == "" && failed {
-				snippet = errorSnippet(step.Output)
-				if snippet == "" {
-					snippet = firstNonEmptyLine(step.Output)
-				}
-				if snippet == "" && step.ExitCode != nil && *step.ExitCode != 0 {
-					snippet = fmt.Sprintf("%s exit code %d", firstNonEmpty(toolLabel, "tool"), *step.ExitCode)
-				}
-				if snippet == "" {
-					statusLabel := firstNonEmpty(step.Status, "failed")
-					label := firstNonEmpty(toolLabel, "tool")
-					if target := strings.TrimSpace(step.Path); target != "" {
-						snippet = fmt.Sprintf("%s %s (%s)", label, statusLabel, target)
-					} else {
-						snippet = fmt.Sprintf("%s %s", label, statusLabel)
-					}
-				}
-			}
-			if snippet != "" {
-				builder.addError(entryID, "tool", snippet, files, at)
-			}
-
-		case "read_group":
-			var names, files []string
-			for _, item := range step.Items {
-				if name := firstNonEmpty(item.ToolName, item.Title); name != "" {
-					names = append(names, name)
-				}
-				if p := strings.TrimSpace(item.Path); p != "" {
-					files = append(files, p)
-				}
-			}
-			builder.addToolsWithFiles(entryID, names, files, at)
-			for _, item := range step.Items {
-				if item.Status != "failed" && item.Status != "denied" {
-					continue
-				}
-				label := firstNonEmpty(item.ToolName, item.Title, "read")
-				target := firstNonEmpty(item.Path, item.Title)
-				msg := fmt.Sprintf("%s %s", label, item.Status)
-				if target != "" && target != label {
-					msg += ": " + target
-				}
-				var itemFiles []string
-				if p := strings.TrimSpace(item.Path); p != "" {
-					itemFiles = append(itemFiles, p)
-				}
-				builder.addError(entryID, "tool", msg, itemFiles, at)
-			}
-		}
+		recordAt(parsePiRoamExtStep(entryID, entry.Data, builder))
 	}
 	return latest, nil
+}
+
+func parsePiRoamExtStep(entryID int64, raw json.RawMessage, builder *piRoamTurnBuilder) time.Time {
+	if len(raw) == 0 {
+		return time.Time{}
+	}
+	var step struct {
+		Variant      string `json:"variant"`
+		Kind         string `json:"kind"`
+		ToolName     string `json:"toolName"`
+		Title        string `json:"title"`
+		Path         string `json:"path"`
+		Command      string `json:"command"`
+		Status       string `json:"status"`
+		ExitCode     *int   `json:"exitCode"`
+		ErrorMessage string `json:"errorMessage"`
+		Output       string `json:"outputPreview"`
+		StartedAt    int64  `json:"startedAt"`
+		FinishedAt   int64  `json:"finishedAt"`
+		Diffs        []struct {
+			Path string `json:"path"`
+		} `json:"diffs"`
+		Items []struct {
+			ToolName string `json:"toolName"`
+			Title    string `json:"title"`
+			Path     string `json:"path"`
+			Status   string `json:"status"`
+		} `json:"items"`
+	}
+	if json.Unmarshal(raw, &step) != nil {
+		return time.Time{}
+	}
+	at := piRoamEpochMs(step.FinishedAt)
+	if at.IsZero() {
+		at = piRoamEpochMs(step.StartedAt)
+	}
+
+	switch step.Variant {
+	case "step":
+		var names, files []string
+		toolLabel := firstNonEmpty(step.ToolName, step.Title, step.Kind)
+		if toolLabel != "" {
+			names = append(names, toolLabel)
+		}
+		if p := strings.TrimSpace(step.Path); p != "" {
+			files = append(files, p)
+		}
+		for _, d := range step.Diffs {
+			if p := strings.TrimSpace(d.Path); p != "" {
+				files = append(files, p)
+			}
+		}
+		if step.Command != "" {
+			files = append(files, pathsFromText(step.Command)...)
+		}
+		builder.addToolsWithFiles(entryID, names, files, at)
+
+		failed := step.Status == "failed" || step.Status == "denied" || (step.ExitCode != nil && *step.ExitCode != 0)
+		snippet := strings.TrimSpace(step.ErrorMessage)
+		if snippet == "" && failed {
+			snippet = errorSnippet(step.Output)
+			if snippet == "" {
+				snippet = firstNonEmptyLine(step.Output)
+			}
+			if snippet == "" && step.ExitCode != nil && *step.ExitCode != 0 {
+				snippet = fmt.Sprintf("%s exit code %d", firstNonEmpty(toolLabel, "tool"), *step.ExitCode)
+			}
+			if snippet == "" {
+				statusLabel := firstNonEmpty(step.Status, "failed")
+				label := firstNonEmpty(toolLabel, "tool")
+				if target := strings.TrimSpace(step.Path); target != "" {
+					snippet = fmt.Sprintf("%s %s (%s)", label, statusLabel, target)
+				} else {
+					snippet = fmt.Sprintf("%s %s", label, statusLabel)
+				}
+			}
+		}
+		if snippet != "" {
+			builder.addError(entryID, "tool", snippet, files, at)
+		}
+
+	case "read_group":
+		var names, files []string
+		for _, item := range step.Items {
+			if name := firstNonEmpty(item.ToolName, item.Title); name != "" {
+				names = append(names, name)
+			}
+			if p := strings.TrimSpace(item.Path); p != "" {
+				files = append(files, p)
+			}
+		}
+		builder.addToolsWithFiles(entryID, names, files, at)
+		for _, item := range step.Items {
+			if item.Status != "failed" && item.Status != "denied" {
+				continue
+			}
+			label := firstNonEmpty(item.ToolName, item.Title, "read")
+			target := firstNonEmpty(item.Path, item.Title)
+			msg := fmt.Sprintf("%s %s", label, item.Status)
+			if target != "" && target != label {
+				msg += ": " + target
+			}
+			var itemFiles []string
+			if p := strings.TrimSpace(item.Path); p != "" {
+				itemFiles = append(itemFiles, p)
+			}
+			builder.addError(entryID, "tool", msg, itemFiles, at)
+		}
+	}
+	return at
 }

@@ -208,7 +208,7 @@ func TestPiRoamSessionScanUnifiedNativeAndExtHarnessIncremental(t *testing.T) {
 	engine, store, _ := sessionEngine(t)
 	pisRoot := t.TempDir()
 	instanceDir := filepath.Join(pisRoot, "default")
-	repo := writeGitRepo(t, filepath.Join(t.TempDir(), "capgate"), "git@github.com:akane/capgate.git")
+	repo := writeGitRepo(t, filepath.Join(t.TempDir(), "demo-app"), "git@github.com:example/demo-app.git")
 
 	workerID := "01a2cbce-066c-74dc-83a4-67393a56f685"
 	workerDB := filepath.Join(instanceDir, "workers", workerID, "store.sqlite")
@@ -376,7 +376,7 @@ func TestPiRoamSessionScanUnifiedNativeAndExtHarnessIncremental(t *testing.T) {
 	if report.Scanned != 1 || report.Events != 1 || len(report.Sessions) != 1 {
 		t.Fatalf("unexpected scan report: %+v", report)
 	}
-	if report.Sessions[0].SessionID != workerID || report.Sessions[0].Scope != "project:github.com/akane/capgate" {
+	if report.Sessions[0].SessionID != workerID || report.Sessions[0].Scope != "project:github.com/example/demo-app" {
 		t.Fatalf("unexpected session item: %+v", report.Sessions[0])
 	}
 
@@ -384,7 +384,7 @@ func TestPiRoamSessionScanUnifiedNativeAndExtHarnessIncremental(t *testing.T) {
 	if err := store.db.QueryRow(`SELECT source, scope, body FROM events WHERE session_id = ?`, workerID).Scan(&source, &scope, &body); err != nil {
 		t.Fatalf("query event: %v", err)
 	}
-	if source != "session:pi-roam" || scope != "project:github.com/akane/capgate" {
+	if source != "session:pi-roam" || scope != "project:github.com/example/demo-app" {
 		t.Fatalf("unexpected event metadata: source=%q scope=%q", source, scope)
 	}
 	for _, want := range []string{
@@ -582,7 +582,7 @@ func TestPiRoamMultiConversationBindingFallbackAndUninitializedDB(t *testing.T) 
 	t.Parallel()
 	engine, store, _ := sessionEngine(t)
 	instanceDir := t.TempDir()
-	repo := writeGitRepo(t, filepath.Join(t.TempDir(), "dura-repo"), "git@github.com:akane/dura.git")
+	repo := writeGitRepo(t, filepath.Join(t.TempDir(), "dura-repo"), "git@github.com:example/dura.git")
 	t0 := time.Date(2026, 12, 31, 14, 0, 0, 0, time.UTC)
 
 	// Worker 1: no server DB, uses ext.harness.binding cwd for conv 1 and route_state fallback for conv 4.
@@ -610,7 +610,7 @@ func TestPiRoamMultiConversationBindingFallbackAndUninitializedDB(t *testing.T) 
 	)
 	if _, err := store.db.Exec(
 		`INSERT INTO route_state (session_id, scope, injected_json, last_prompt_hash, degraded_noticed, updated_at) VALUES (?, ?, '[]', '', 0, ?)`,
-		workerID+"-c4", "project:github.com/akane/forked", t0.Format(time.RFC3339),
+		workerID+"-c4", "project:github.com/example/forked", t0.Format(time.RFC3339),
 	); err != nil {
 		t.Fatalf("seed route_state: %v", err)
 	}
@@ -653,11 +653,11 @@ func TestPiRoamMultiConversationBindingFallbackAndUninitializedDB(t *testing.T) 
 		}
 		scopes[sid] = sc
 	}
-	if scopes[workerID] != "project:github.com/akane/dura" {
-		t.Fatalf("conv 1 scope = %q, want project:github.com/akane/dura", scopes[workerID])
+	if scopes[workerID] != "project:github.com/example/dura" {
+		t.Fatalf("conv 1 scope = %q, want project:github.com/example/dura", scopes[workerID])
 	}
-	if scopes[workerID+"-c4"] != "project:github.com/akane/forked" {
-		t.Fatalf("conv 4 scope = %q, want project:github.com/akane/forked", scopes[workerID+"-c4"])
+	if scopes[workerID+"-c4"] != "project:github.com/example/forked" {
+		t.Fatalf("conv 4 scope = %q, want project:github.com/example/forked", scopes[workerID+"-c4"])
 	}
 }
 
@@ -671,8 +671,8 @@ func TestPiRoamResetSplitsLogicalSessionsAndHandlesHandoff(t *testing.T) {
 
 	// Seed distinct route_state scopes for pre-reset (S-c4) vs post-reset (S-c4-r30).
 	for sid, sc := range map[string]string{
-		workerID + "-c4":     "project:github.com/akane/before-reset",
-		workerID + "-c4-r30": "project:github.com/akane/after-reset",
+		workerID + "-c4":     "project:github.com/example/before-reset",
+		workerID + "-c4-r30": "project:github.com/example/after-reset",
 	} {
 		if _, err := store.db.Exec(
 			`INSERT INTO route_state (session_id, scope, injected_json, last_prompt_hash, degraded_noticed, updated_at) VALUES (?, ?, '[]', '', 0, ?)`,
@@ -744,11 +744,11 @@ func TestPiRoamResetSplitsLogicalSessionsAndHandlesHandoff(t *testing.T) {
 	}
 
 	pre, ok := got[workerID+"-c4"]
-	if !ok || pre.scope != "project:github.com/akane/before-reset" || !strings.Contains(pre.body, "pre-reset prompt") || strings.Contains(pre.body, "post-reset prompt") {
+	if !ok || pre.scope != "project:github.com/example/before-reset" || !strings.Contains(pre.body, "pre-reset prompt") || strings.Contains(pre.body, "post-reset prompt") {
 		t.Fatalf("unexpected pre-reset event: %+v", pre)
 	}
 	post, ok := got[workerID+"-c4-r30"]
-	if !ok || post.scope != "project:github.com/akane/after-reset" || !strings.Contains(post.body, "post-reset prompt") || strings.Contains(post.body, "pre-reset prompt") {
+	if !ok || post.scope != "project:github.com/example/after-reset" || !strings.Contains(post.body, "post-reset prompt") || strings.Contains(post.body, "pre-reset prompt") {
 		t.Fatalf("unexpected post-reset event: %+v", post)
 	}
 	if !strings.Contains(post.body, "handoff: Handoff summary: continue from schema migration step 2") {
@@ -977,7 +977,7 @@ func TestPiRoamRemoteMachineIsolationAndServerMetaErrorDeferral(t *testing.T) {
 	t.Parallel()
 	engine, store, _ := sessionEngine(t)
 	instanceDir := t.TempDir()
-	localRepo := writeGitRepo(t, filepath.Join(t.TempDir(), "shared-name-repo"), "git@github.com:akane/local-only.git")
+	localRepo := writeGitRepo(t, filepath.Join(t.TempDir(), "shared-name-repo"), "git@github.com:example/local-only.git")
 	t0 := time.Date(2026, 12, 31, 18, 0, 0, 0, time.UTC)
 
 	remoteWorkerID := "01a2remote-0000-7000-8000-000000000008"
@@ -1080,8 +1080,8 @@ func TestPiRoamRemoteMachineIsolationAndServerMetaErrorDeferral(t *testing.T) {
 	if err := store.db.QueryRow(`SELECT scope FROM events WHERE session_id = ?`, localWorkerID).Scan(&localScope); err != nil {
 		t.Fatalf("query local event: %v", err)
 	}
-	if localScope != "project:github.com/akane/local-only" {
-		t.Fatalf("local scope = %q, want project:github.com/akane/local-only", localScope)
+	if localScope != "project:github.com/example/local-only" {
+		t.Fatalf("local scope = %q, want project:github.com/example/local-only", localScope)
 	}
 	var subagentEvents int
 	if err := store.db.QueryRow(`SELECT COUNT(*) FROM events WHERE session_id = ?`, localWorkerID+"-c2").Scan(&subagentEvents); err != nil {
