@@ -2,6 +2,7 @@ package acp
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/tsukisic/dura/agent"
 	"github.com/tsukisic/dura/sdk"
@@ -16,6 +19,12 @@ import (
 
 type managedSession struct {
 	handle SessionHandle
+
+	// drivingTurn is true strictly while this connection owns a foreground turn
+	// (ACP v1 handlePrompt, handleResumeTurn, or ACP v2 runPromptV2). While true,
+	// the persistent observer subscription skips standard session/update emission
+	// so the active foreground turnStreamer never double-emits frames.
+	drivingTurn atomic.Bool
 
 	turnMu           sync.Mutex
 	turnActive       bool
@@ -27,6 +36,20 @@ type managedSession struct {
 	// streamer is the turn currently streaming updates for this session; it is
 	// the only place that knows which tool calls the client already saw.
 	streamer *turnStreamer
+
+	// observerMu serialises read-only live observation of turns driven by other
+	// connections or background workers, including lazy turnStreamer lifecycle.
+	observerMu       sync.Mutex
+	observerOff      func()
+	observerStreamer *turnStreamer
+	observerRunning  bool
+
+	// echoMu tracks user messages already pre-echoed on this connection via
+	// echoUserPromptV2 so live EventMessageEnd{Role:"user"} broadcasts skip
+	// echoing this connection's own prompts twice while still surfacing user
+	// prompts queued from peer connections.
+	echoMu         sync.Mutex
+	echoedUserMsgs [][32]byte
 
 	// stateMu serialises the ACP v2 foreground state machine, the live subagent
 	// set, and the state_update / subagent_update frames both produce. Holding it
@@ -41,20 +64,76 @@ type managedSession struct {
 	subagents           map[string]subagentBackground
 	subagentOff         func()
 	processOff          func()
-	localOff            func()
 }
 
 // queuedPromptV2 is a prompt accepted while the turn slot was active outside a
 // durable generation window (e.g. pipelined prompts or slash commands).
 type queuedPromptV2 struct {
-	params    PromptParams
-	msg       agent.Message
-	messageID string
+	params       PromptParams
+	msg          agent.Message
+	messageID    string
+	echoRecorded bool
+	echoFP       [32]byte
+	hasEchoFP    bool
 	// ackReady closes after the acknowledgement and echo for a deferred prompt
 	// are written. runPromptV2 waits on it before consuming the prompt so the
 	// wire ordering (ack before consumption) is preserved without holding turnMu
 	// across blocking transport writes.
 	ackReady chan struct{}
+}
+
+func userMessageFingerprint(msg agent.Message) ([32]byte, bool) {
+	var blocks []ContentBlock
+	for _, b := range msg.Content {
+		if cb, ok := agentBlockToContentBlock(b); ok {
+			blocks = append(blocks, cb)
+		}
+	}
+	if len(blocks) == 0 {
+		return [32]byte{}, false
+	}
+	raw, err := json.Marshal(blocks)
+	if err != nil {
+		return [32]byte{}, false
+	}
+	return sha256.Sum256(raw), true
+}
+
+func (ms *managedSession) recordEchoedUserMessage(msg agent.Message) ([32]byte, bool) {
+	fp, ok := userMessageFingerprint(msg)
+	if !ok {
+		return [32]byte{}, false
+	}
+	ms.echoMu.Lock()
+	ms.echoedUserMsgs = append(ms.echoedUserMsgs, fp)
+	ms.echoMu.Unlock()
+	return fp, true
+}
+
+func (ms *managedSession) consumeEchoedUserMessage(msg agent.Message) bool {
+	fp, ok := userMessageFingerprint(msg)
+	if !ok {
+		return false
+	}
+	ms.echoMu.Lock()
+	defer ms.echoMu.Unlock()
+	idx := slices.Index(ms.echoedUserMsgs, fp)
+	if idx < 0 {
+		return false
+	}
+	ms.echoedUserMsgs = slices.Delete(ms.echoedUserMsgs, idx, idx+1)
+	return true
+}
+
+func (ms *managedSession) discardEchoedUserFingerprint(fp [32]byte, ok bool) {
+	if !ok {
+		return
+	}
+	ms.echoMu.Lock()
+	defer ms.echoMu.Unlock()
+	if idx := slices.Index(ms.echoedUserMsgs, fp); idx >= 0 {
+		ms.echoedUserMsgs = slices.Delete(ms.echoedUserMsgs, idx, idx+1)
+	}
 }
 
 // subagentBackground is one subagent still running behind the foreground.
@@ -107,6 +186,10 @@ func (s *Server) handlePrompt(ctx context.Context, params json.RawMessage) (Prom
 		return PromptResult{}, rpcErr
 	}
 	defer finishTurn()
+
+	ms.drivingTurn.Store(true)
+	defer ms.drivingTurn.Store(false)
+	ms.resetObserverStreamer()
 
 	// Subscribe before any work so slash commands that drive durable work (such
 	// as /compact) can stream their progress updates to the client.
@@ -235,6 +318,14 @@ func (s *Server) handleResumeTurn(ctx context.Context, params json.RawMessage) (
 	if rpcErr != nil {
 		return PromptResult{}, rpcErr, nil
 	}
+	if active, ok := ms.handle.(interface{ Running() bool }); ok && active.Running() {
+		finishTurn()
+		return PromptResult{}, &RPCError{Code: ErrCodeInternalError, Message: ErrNotActiveDriver.Error()}, nil
+	}
+
+	ms.drivingTurn.Store(true)
+	defer ms.drivingTurn.Store(false)
+	ms.resetObserverStreamer()
 
 	v2 := s.protocolV2()
 	if v2 {
@@ -243,11 +334,27 @@ func (s *Server) handleResumeTurn(ctx context.Context, params json.RawMessage) (
 
 	snapshot := ms.handle.Snapshot()
 	streamer := newTurnStreamer(s, p.SessionID, snapshot.ContextWindow, ms.handle.CWD(), snapshot.SessionCostUSD)
+	if v2 {
+		streamer.emitUserMessages = true
+		streamer.skipUserMessage = ms.consumeEchoedUserMessage
+	}
 	ms.setStreamer(streamer)
 	unsubscribe := ms.handle.Subscribe(streamer.onEvent)
 	resumeErr := resumer.ResumeTurn(turnCtx)
 	unsubscribe()
 	ms.setStreamer(nil)
+
+	if errors.Is(resumeErr, ErrNotActiveDriver) {
+		if v2 {
+			if active, ok := ms.handle.(interface{ Running() bool }); ok && active.Running() {
+				ms.observerMu.Lock()
+				ms.observerRunning = true
+				ms.observerMu.Unlock()
+			}
+		}
+		finishTurn()
+		return PromptResult{}, &RPCError{Code: ErrCodeInternalError, Message: resumeErr.Error()}, nil
+	}
 
 	var (
 		res    PromptResult
@@ -346,12 +453,27 @@ func (s *Server) queueFollowUpV2(ctx context.Context, req inboundFrame, ms *mana
 		_ = s.transport.SendError(req.ID, ErrCodeInternalError, "session already has an active prompt and does not accept follow-up input", nil)
 		return
 	}
+	// Record the echo fingerprint BEFORE calling FollowUp so that even if the
+	// peer driver dequeues and broadcasts EventMessageEnd{Role:"user"} before
+	// echoUserPromptV2 finishes writing below, watchObserver skips the duplicate.
+	echoFP, hasEchoFP := ms.recordEchoedUserMessage(msg)
 	if err := queuer.FollowUp(ctx, msg); err != nil {
 		if errors.Is(err, sdk.ErrIdle) {
 			// The foreground turn either has not entered its durable generation
 			// yet (pipelined prompts, slash command) or just exited it. Defer on
 			// the turn slot or take ownership of a fresh turn atomically.
-			next := queuedPromptV2{params: p, msg: msg, messageID: messageID}
+			var peerDone <-chan struct{}
+			if turn, ok := ms.handle.(interface{ TurnDone() <-chan struct{} }); ok {
+				peerDone = turn.TurnDone()
+			}
+			next := queuedPromptV2{
+				params:       p,
+				msg:          msg,
+				messageID:    messageID,
+				echoRecorded: true,
+				echoFP:       echoFP,
+				hasEchoFP:    hasEchoFP,
+			}
 			queued, turnCtx, finishTurn, ackReady := ms.deferOrBeginTurn(ctx, next, s.ClientCapabilities().DetachOnDisconnect)
 			if err := s.transport.SendResponse(req.ID, PromptResultV2{MessageID: messageID}); err != nil {
 				_, _ = fmt.Fprintf(s.stderr, "acp follow-up acknowledgement: %v\n", err)
@@ -365,53 +487,129 @@ func (s *Server) queueFollowUpV2(ctx context.Context, req inboundFrame, ms *mana
 			go func() {
 				defer s.wg.Done()
 				defer MarkPromptAdmitted(turnCtx)
+				if peerDone != nil {
+					select {
+					case <-peerDone:
+					case <-turnCtx.Done():
+						ms.discardEchoedUserFingerprint(echoFP, hasEchoFP)
+						finishTurn()
+						return
+					case <-s.serveDone:
+						ms.discardEchoedUserFingerprint(echoFP, hasEchoFP)
+						finishTurn()
+						return
+					}
+				}
 				s.runPromptV2(turnCtx, ms, next, true, finishTurn)
 			}()
 			return
 		}
-		_ = s.transport.SendError(req.ID, ErrCodeInternalError, err.Error(), nil)
+		ms.discardEchoedUserFingerprint(echoFP, hasEchoFP)
+		if sendErr := s.transport.SendError(req.ID, ErrCodeInternalError, err.Error(), nil); sendErr != nil && !errors.Is(sendErr, io.ErrClosedPipe) {
+			_, _ = fmt.Fprintf(s.stderr, "acp follow-up error: %v\n", sendErr)
+		}
 		return
 	}
-	_ = s.transport.SendResponse(req.ID, PromptResultV2{MessageID: messageID})
+	if err := s.transport.SendResponse(req.ID, PromptResultV2{MessageID: messageID}); err != nil && !errors.Is(err, io.ErrClosedPipe) {
+		_, _ = fmt.Fprintf(s.stderr, "acp follow-up acknowledgement: %v\n", err)
+	}
 	s.echoUserPromptV2(p.SessionID, messageID, p.Prompt)
 }
 
 // runPromptV2 executes one accepted ACP v2 turn and closes its foreground state.
 func (s *Server) runPromptV2(turnCtx context.Context, ms *managedSession, current queuedPromptV2, echoCurrent bool, finishTurn func()) {
 	defer finishTurn()
+	ms.drivingTurn.Store(true)
+	defer ms.drivingTurn.Store(false)
+	ms.resetObserverStreamer()
 	local := s.ClientCapabilities().DuraLocal
 
 	for turnCtx.Err() == nil {
 		if !waitPromptAckReady(turnCtx, current) {
+			ms.discardEchoedUserFingerprint(current.echoFP, current.hasEchoFP)
 			return
 		}
 		p := current.params
 		if echoCurrent {
+			if !current.echoRecorded {
+				current.echoFP, current.hasEchoFP = ms.recordEchoedUserMessage(current.msg)
+				current.echoRecorded = true
+			}
 			s.echoUserPromptV2(p.SessionID, current.messageID, p.Prompt)
 		}
 		ms.setForeground(s, "running", "", nil, nil)
 
 		snapshot := ms.handle.Snapshot()
 		streamer := newTurnStreamer(s, p.SessionID, snapshot.ContextWindow, ms.handle.CWD(), snapshot.SessionCostUSD)
+		streamer.emitUserMessages = true
+		streamer.skipUserMessage = ms.consumeEchoedUserMessage
 		ms.setStreamer(streamer)
 		unsubscribe := ms.handle.Subscribe(streamer.onEvent)
 
-		outcome := s.drivePromptV2(turnCtx, ms, p, current.msg, streamer)
-		for outcome.err == nil && outcome.stopReason != "cancelled" && outcome.stopReason != "parked" && turnCtx.Err() == nil {
+		outcome := s.drivePromptV2(turnCtx, ms, current, streamer)
+		for !outcome.handedOff && outcome.err == nil && outcome.stopReason != "cancelled" && outcome.stopReason != "parked" && turnCtx.Err() == nil {
 			next, ok := ms.popDeferredPrompt()
 			if !ok {
 				break
 			}
 			if !waitPromptAckReady(turnCtx, next) {
+				ms.discardEchoedUserFingerprint(next.echoFP, next.hasEchoFP)
 				break
 			}
-			outcome = s.drivePromptV2(turnCtx, ms, next.params, next.msg, streamer)
+			outcome = s.drivePromptV2(turnCtx, ms, next, streamer)
 		}
 
-		// Detach the turn streamer before reporting idle so no trailing chunk
-		// or usage update can race after the terminal state_update.
+		// Detach the turn streamer before handoff or reporting idle so no
+		// trailing chunk or usage update can race after state transitions.
 		unsubscribe()
 		ms.setStreamer(nil)
+
+		if outcome.handedOff {
+			var resumeNext *queuedPromptV2
+			for turnCtx.Err() == nil {
+				next, ok := ms.popDeferredPrompt()
+				if !ok {
+					break
+				}
+				if !waitPromptAckReady(turnCtx, next) {
+					ms.discardEchoedUserFingerprint(next.echoFP, next.hasEchoFP)
+					break
+				}
+				if queuer, ok := ms.handle.(FollowUpQueuer); ok {
+					if err := queuer.FollowUp(turnCtx, next.msg); err == nil {
+						continue
+					} else if !errors.Is(err, sdk.ErrIdle) {
+						ms.discardEchoedUserFingerprint(next.echoFP, next.hasEchoFP)
+						ms.setForeground(s, "idle", "error", nil, &RPCError{Code: ErrCodeInternalError, Message: err.Error()})
+						return
+					}
+				}
+				resumeNext = &next
+				break
+			}
+			if resumeNext != nil {
+				current, echoCurrent = *resumeNext, false
+				continue
+			}
+			ms.observerMu.Lock()
+			ms.observerRunning = true
+			ms.observerMu.Unlock()
+			ms.drivingTurn.Store(false)
+			if active, ok := ms.handle.(interface{ Running() bool }); ok && !active.Running() {
+				ms.observerMu.Lock()
+				stillRunning := ms.observerRunning
+				if stillRunning {
+					ms.observerRunning = false
+					ms.observerStreamer = nil
+				}
+				ms.observerMu.Unlock()
+				if stillRunning {
+					ms.setForeground(s, "idle", "end_turn", nil, nil)
+				}
+			}
+			return
+		}
+
 		ms.setForeground(s, "idle", outcome.stopReason, outcome.usage, outcome.err)
 		next, ok := ms.popDeferredOrFinish(turnCtx)
 		if local {
@@ -433,15 +631,19 @@ type promptOutcome struct {
 	stopReason string
 	usage      *Usage
 	err        *RPCError
+	handedOff  bool
 }
 
 // drivePromptV2 runs the turn (slash command or model prompt) and maps its
 // outcome onto the ACP v2 terminal state.
-func (s *Server) drivePromptV2(turnCtx context.Context, ms *managedSession, p PromptParams, msg agent.Message, streamer *turnStreamer) promptOutcome {
+func (s *Server) drivePromptV2(turnCtx context.Context, ms *managedSession, current queuedPromptV2, streamer *turnStreamer) promptOutcome {
+	p := current.params
+	msg := current.msg
 	if slashHandler, ok := ms.handle.(SlashCommandHandler); ok && len(p.Prompt) == 1 && p.Prompt[0].Type == "text" {
 		if trimmed := strings.TrimSpace(p.Prompt[0].Text); strings.HasPrefix(trimmed, "/") {
 			res, handled, cmdErr := slashHandler.ExecuteSlashCommand(turnCtx, trimmed)
 			if handled {
+				ms.discardEchoedUserFingerprint(current.echoFP, current.hasEchoFP)
 				switch {
 				case turnCtx.Err() != nil || errors.Is(cmdErr, context.Canceled):
 					return promptOutcome{stopReason: "cancelled", usage: streamer.usage()}
@@ -463,7 +665,54 @@ func (s *Server) drivePromptV2(turnCtx context.Context, ms *managedSession, p Pr
 		}
 	}
 
-	promptErr := ms.handle.Prompt(turnCtx, msg)
+	var promptErr error
+	for {
+		promptErr = ms.handle.Prompt(turnCtx, msg)
+		if !errors.Is(promptErr, ErrNotActiveDriver) {
+			break
+		}
+		queuer, canQueue := ms.handle.(FollowUpQueuer)
+		if !canQueue {
+			break
+		}
+		if fuErr := queuer.FollowUp(turnCtx, msg); fuErr == nil {
+			// Another connection won the entry/takeover race and accepted our
+			// prompt into its follow-up queue; hand off cleanly to observer mode.
+			return promptOutcome{handedOff: true}
+		} else if !errors.Is(fuErr, sdk.ErrIdle) {
+			promptErr = fuErr
+			break
+		}
+		var peerDone <-chan struct{}
+		if turn, ok := ms.handle.(interface{ TurnDone() <-chan struct{} }); ok {
+			peerDone = turn.TurnDone()
+		}
+		if peerDone == nil {
+			select {
+			case <-turnCtx.Done():
+				promptErr = turnCtx.Err()
+			case <-s.serveDone:
+				promptErr = context.Canceled
+			case <-time.After(5 * time.Millisecond):
+				continue
+			}
+			break
+		}
+		select {
+		case <-peerDone:
+		case <-turnCtx.Done():
+			promptErr = turnCtx.Err()
+		case <-s.serveDone:
+			promptErr = context.Canceled
+		}
+		if turnCtx.Err() != nil || !errors.Is(promptErr, ErrNotActiveDriver) {
+			break
+		}
+	}
+
+	if promptErr != nil {
+		ms.discardEchoedUserFingerprint(current.echoFP, current.hasEchoFP)
+	}
 	switch {
 	case turnCtx.Err() != nil || errors.Is(promptErr, context.Canceled) || streamer.wasAborted():
 		return promptOutcome{stopReason: "cancelled", usage: streamer.usage()}
@@ -762,13 +1011,118 @@ func (ms *managedSession) watchSubagents(s *Server) {
 	ms.stateMu.Unlock()
 }
 
+// watchObserver subscribes the attached session for live updates. DuraLocal
+// clients continue receiving raw dura_event notifications; standard ACP clients
+// receive translated session/update notifications whenever another connection
+// or background worker drives the session (!drivingTurn).
+func (ms *managedSession) watchObserver(s *Server) {
+	local := s.ClientCapabilities().DuraLocal
+	off := ms.handle.Subscribe(func(ev agent.Event) {
+		if local {
+			if err := s.sendUpdate(ms.handle.ID(), LocalEvent{SessionUpdate: "dura_event", Event: ev, ToolPreview: ev.ToolPreview}, nil); err != nil && !errors.Is(err, io.ErrClosedPipe) {
+				_, _ = fmt.Fprintf(s.stderr, "acp event stream: %v\n", err)
+			}
+			return
+		}
+		if ms.drivingTurn.Load() {
+			return
+		}
+		ms.handleObservedEvent(s, ev)
+	})
+	ms.observerMu.Lock()
+	prev := ms.observerOff
+	ms.observerOff = off
+	ms.observerMu.Unlock()
+	if prev != nil {
+		prev()
+	}
+}
+
+// releaseObserver detaches the persistent observer subscription and resets any
+// in-progress observer streaming state.
+func (ms *managedSession) releaseObserver() {
+	ms.observerMu.Lock()
+	off := ms.observerOff
+	ms.observerOff = nil
+	ms.observerStreamer = nil
+	ms.observerRunning = false
+	ms.observerMu.Unlock()
+	ms.echoMu.Lock()
+	ms.echoedUserMsgs = nil
+	ms.echoMu.Unlock()
+	if off != nil {
+		off()
+	}
+}
+
+// resetObserverStreamer clears observer turn state and synchronises with any
+// in-flight observer callback before a foreground turn takes over streaming.
+func (ms *managedSession) resetObserverStreamer() {
+	ms.observerMu.Lock()
+	ms.observerStreamer = nil
+	ms.observerRunning = false
+	ms.observerMu.Unlock()
+}
+
+func (ms *managedSession) handleObservedEvent(s *Server, ev agent.Event) {
+	ms.observerMu.Lock()
+	defer ms.observerMu.Unlock()
+
+	if ms.drivingTurn.Load() {
+		return
+	}
+
+	switch ev.Type {
+	case agent.EventAgentStart:
+		ms.observerStreamer = newObserverTurnStreamer(s, ms)
+		if s.protocolV2() && !ms.observerRunning {
+			ms.observerRunning = true
+			ms.setForeground(s, "running", "", nil, nil)
+		}
+
+	case agent.EventAgentEnd:
+		ts := ms.observerStreamer
+		wasRunning := ms.observerRunning
+		ms.observerStreamer = nil
+		ms.observerRunning = false
+		if ts == nil && !wasRunning {
+			return
+		}
+		if s.protocolV2() {
+			stopReason, usage, rpcErr := observedTurnOutcome(ev, ts)
+			ms.setForeground(s, "idle", stopReason, usage, rpcErr)
+		}
+
+	case agent.EventTurnStart,
+		agent.EventMessageStart,
+		agent.EventMessageDelta,
+		agent.EventMessageEnd,
+		agent.EventToolExecutionStart,
+		agent.EventToolExecutionDelta,
+		agent.EventToolExecutionEnd,
+		agent.EventTurnEnd:
+		if ms.observerStreamer == nil {
+			ms.observerStreamer = newObserverTurnStreamer(s, ms)
+		}
+		if s.protocolV2() && !ms.observerRunning {
+			ms.observerRunning = true
+			ms.setForeground(s, "running", "", nil, nil)
+		}
+		ms.observerStreamer.onEvent(ev)
+
+	case agent.EventCompactionStart, agent.EventCompactionEnd:
+		if ms.observerStreamer == nil {
+			ms.observerStreamer = newObserverTurnStreamer(s, ms)
+		}
+		ms.observerStreamer.onEvent(ev)
+	}
+}
+
 // releaseSubagentWatch detaches the lifecycle subscription.
 func (ms *managedSession) releaseSubagentWatch() {
 	ms.stateMu.Lock()
 	unsubscribe := ms.subagentOff
 	processOff := ms.processOff
-	localOff := ms.localOff
-	ms.localOff = nil
 	ms.subagentOff = nil
 	ms.processOff = nil
 	ms.stateMu.Unlock()
@@ -777,9 +1131,6 @@ func (ms *managedSession) releaseSubagentWatch() {
 	}
 	if processOff != nil {
 		processOff()
-	}
-	if localOff != nil {
-		localOff()
 	}
 }
 

@@ -259,11 +259,10 @@ func (f *StandardSessionFactory) buildCandidate(
 	mcpTools []agent.Tool,
 	createJournal bool,
 ) (*toolruntime.Candidate, error) {
-	extraTools := make([]agent.Tool, 0, len(f.cfg.ExtraTools)+len(params.ExtraTools)+2)
+	extraTools := make([]agent.Tool, 0, len(f.cfg.ExtraTools)+len(params.ExtraTools)+1)
 	extraTools = append(extraTools, f.cfg.ExtraTools...)
 	extraTools = append(extraTools, params.ExtraTools...)
 	if params.Source == "acp" {
-		extraTools = append(extraTools, updatePlanTool{})
 		// Fingerprint catalogs are built without a live journal; they must stay a
 		// superset of the live catalog, and client capabilities are not persisted,
 		// so a recovered session always offers ask_user.

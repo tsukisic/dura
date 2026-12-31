@@ -209,3 +209,31 @@ func TestSystemPromptDeferredMCPCatalog(t *testing.T) {
 		t.Fatalf("expected SYSTEM.md override + deferred catalog block, got:\n%s", gotOverride)
 	}
 }
+
+func TestSystemPromptUpdatePlanRule(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	cwd := t.TempDir()
+	baseTools, err := codingtools.New(cwd, []string{"read"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	withoutPlan := AssembleSystemPrompt(nil, &Candidate{CWD: cwd, Tools: baseTools}, policy.ApprovalAuto, nil)
+	if strings.Contains(withoutPlan, "update_plan") {
+		t.Fatalf("prompt without update_plan tool should not mention update_plan:\n%s", withoutPlan)
+	}
+
+	withPlanTools := append(append([]agent.Tool{}, baseTools...), codingtools.NewUpdatePlanTool())
+	withPlan := AssembleSystemPrompt(nil, &Candidate{CWD: cwd, Tools: withPlanTools}, policy.ApprovalAuto, nil)
+	for _, want := range []string{
+		"- update_plan:",
+		"Use update_plan only for multi-step tasks",
+	} {
+		if !strings.Contains(withPlan, want) {
+			t.Fatalf("prompt with update_plan missing %q:\n%s", want, withPlan)
+		}
+	}
+	if strings.Contains(withPlan, "Additional tools (see their schemas): update_plan") {
+		t.Fatalf("update_plan should be listed as a built-in tool, not Additional tools:\n%s", withPlan)
+	}
+}

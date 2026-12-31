@@ -2,11 +2,13 @@ package acp
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -16,12 +18,14 @@ import (
 	"github.com/tsukisic/dura/transcript"
 )
 
-// turnStreamer translates agent.Event streams into ACP v1 session/update notifications.
+// turnStreamer translates agent.Event streams into ACP session/update notifications.
 type turnStreamer struct {
-	server        *Server
-	sessionID     string
-	contextWindow int64
-	cwd           string
+	server           *Server
+	sessionID        string
+	contextWindow    int64
+	cwd              string
+	emitUserMessages bool
+	skipUserMessage  func(agent.Message) bool
 
 	mu              sync.Mutex
 	currentMsgID    string
@@ -70,6 +74,20 @@ func newTurnStreamer(server *Server, sessionID string, contextWindow int64, cwd 
 	return s
 }
 
+func newObserverTurnStreamer(server *Server, ms *managedSession) *turnStreamer {
+	snapshot := ms.handle.Snapshot()
+	ts := newTurnStreamer(server, ms.handle.ID(), snapshot.ContextWindow, ms.handle.CWD(), snapshot.SessionCostUSD)
+	ts.emitUserMessages = true
+	ts.skipUserMessage = ms.consumeEchoedUserMessage
+	return ts
+}
+
+func (ts *turnStreamer) sendUpdate(update any) {
+	if err := ts.server.sendUpdate(ts.sessionID, update, nil); err != nil && !errors.Is(err, io.ErrClosedPipe) {
+		_, _ = fmt.Fprintf(ts.server.stderr, "acp session update: %v\n", err)
+	}
+}
+
 func (ts *turnStreamer) onEvent(ev agent.Event) {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
@@ -113,7 +131,35 @@ func (ts *turnStreamer) onEvent(ev agent.Event) {
 		}
 
 	case agent.EventMessageEnd:
-		if ev.Message == nil || ev.Message.Role != "assistant" {
+		if ev.Message == nil {
+			return
+		}
+		if ev.Message.Role == "user" {
+			if !ts.emitUserMessages {
+				return
+			}
+			if ts.skipUserMessage != nil && ts.skipUserMessage(*ev.Message) {
+				return
+			}
+			msgID := ev.EntryID
+			if msgID == "" {
+				msgID = ts.currentMsgID
+			}
+			if msgID == "" {
+				msgID = newShortID()
+			}
+			for _, block := range ev.Message.Content {
+				if cb, ok := agentBlockToContentBlock(block); ok {
+					ts.sendUpdate(MessageChunkUpdate{
+						SessionUpdate: "user_message_chunk",
+						MessageID:     msgID,
+						Content:       cb,
+					})
+				}
+			}
+			return
+		}
+		if ev.Message.Role != "assistant" {
 			return
 		}
 		if ts.currentMsgID == "" {
@@ -440,13 +486,43 @@ func (ts *turnStreamer) wasAborted() bool {
 func (ts *turnStreamer) stopReason() string {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
-	switch strings.ToLower(strings.TrimSpace(ts.lastStopReason)) {
+	return normalizeStopReason(ts.lastStopReason)
+}
+
+func normalizeStopReason(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "max_tokens", "length":
 		return "max_tokens"
 	case "refusal", "content_filter":
 		return "refusal"
 	default:
 		return "end_turn"
+	}
+}
+
+func observedTurnOutcome(ev agent.Event, ts *turnStreamer) (string, *Usage, *RPCError) {
+	var (
+		usage      *Usage
+		aborted    = ev.Aborted
+		stopReason = "end_turn"
+	)
+	if ts != nil {
+		usage = ts.usage()
+		aborted = aborted || ts.wasAborted()
+		stopReason = ts.stopReason()
+	}
+	switch {
+	case aborted || ev.Error == context.Canceled.Error() || strings.Contains(ev.Error, context.Canceled.Error()):
+		return "cancelled", usage, nil
+	case ev.Error != "" && strings.Contains(ev.Error, sdk.ErrSessionParked.Error()):
+		return "parked", usage, nil
+	case ev.Error != "":
+		return "error", usage, &RPCError{Code: ErrCodeInternalError, Message: ev.Error}
+	default:
+		if ev.StopReason != "" {
+			return normalizeStopReason(ev.StopReason), usage, nil
+		}
+		return stopReason, usage, nil
 	}
 }
 

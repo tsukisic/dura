@@ -127,14 +127,16 @@ func openReadOnly(ctx context.Context, path string) (*sql.DB, *sql.Tx, error) {
 	return db, tx, nil
 }
 
-// readSchemaVersion reads PRAGMA user_version and rejects every version the
-// terminal schema does not define. A zero version is an empty database.
+const minReadSchemaVersion = 9
+
+// readSchemaVersion reads PRAGMA user_version and accepts an empty database (0)
+// as well as readable schema versions [minReadSchemaVersion, schemaVersion].
 func readSchemaVersion(ctx context.Context, tx *sql.Tx) (int, error) {
 	var version int
 	if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return 0, err
 	}
-	if version == 0 || version == schemaVersion {
+	if version == 0 || (version >= minReadSchemaVersion && version <= schemaVersion) {
 		return version, nil
 	}
 	return 0, unsupportedSchema(version)

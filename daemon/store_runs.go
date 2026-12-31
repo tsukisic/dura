@@ -20,23 +20,75 @@ const supervisedRunCols = `
 	active_exec_mode, active_sandbox_policy_json,
 	pending_exec_mode, pending_sandbox_policy_json,
 	policy_snapshot_version, active_policy_json, pending_policy_json,
+	interrupted_policy, interrupted_tools_json,
 	base_turn_key, active_attempt_key, attempt_count, next_retry_at,
 	ephemeral_mcp_bound, last_error, created_at, updated_at`
 
+func parseOptionalInterruptedPolicy(raw InterruptedRecoveryPolicy) (InterruptedRecoveryPolicy, bool, error) {
+	if strings.TrimSpace(string(raw)) == "" {
+		return "", false, nil
+	}
+	parsed, err := ParseInterruptedRecoveryPolicy(string(raw))
+	if err != nil {
+		return "", false, err
+	}
+	return parsed, true, nil
+}
+
+func marshalInterruptedTools(tools []InterruptedToolSummary) (string, error) {
+	if len(tools) == 0 {
+		return "[]", nil
+	}
+	raw, err := json.Marshal(tools)
+	if err != nil {
+		return "", fmt.Errorf("daemon: marshal interrupted tools: %w", err)
+	}
+	return string(raw), nil
+}
+
+func unmarshalInterruptedTools(raw string) ([]InterruptedToolSummary, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "[]" || trimmed == "null" {
+		return nil, nil
+	}
+	var out []InterruptedToolSummary
+	if err := json.Unmarshal([]byte(trimmed), &out); err != nil {
+		return nil, fmt.Errorf("daemon: decode interrupted_tools_json: %w", err)
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
 func scanSupervisedRun(row interface{ Scan(...any) error }) (SupervisedRun, error) {
-	var r SupervisedRun
-	var eph int
+	var (
+		r                    SupervisedRun
+		interruptedPolicy    string
+		interruptedToolsJSON string
+		eph                  int
+	)
 	err := row.Scan(
 		&r.SessionID, &r.SessionDB, &r.JournalDir, &r.CWD, &r.Source, &r.State, &r.Reason,
 		&r.IncidentSeq, &r.AcknowledgedIntentsJSON, &r.Model, &r.ThinkingLevel, &r.ApprovalMode,
 		&r.ActiveExecMode, &r.ActiveSandboxPolicyJSON,
 		&r.PendingExecMode, &r.PendingSandboxPolicyJSON,
 		&r.PolicySnapshotVersion, &r.ActivePolicyJSON, &r.PendingPolicyJSON,
+		&interruptedPolicy, &interruptedToolsJSON,
 		&r.BaseTurnKey, &r.ActiveAttemptKey, &r.AttemptCount, &r.NextRetryAt,
 		&eph, &r.LastError, &r.CreatedAt, &r.UpdatedAt,
 	)
+	if err != nil {
+		return r, err
+	}
+	r.InterruptedPolicy = InterruptedRecoveryPolicy(interruptedPolicy)
+	tools, err := unmarshalInterruptedTools(interruptedToolsJSON)
+	if err != nil {
+		return r, err
+	}
+	r.InterruptedTools = tools
 	r.EphemeralMCPBound = eph != 0
-	return r, err
+	return r, nil
 }
 
 // UpsertSupervisedRun inserts or updates a supervised_runs row.
@@ -44,6 +96,9 @@ func (s *Store) UpsertSupervisedRun(ctx context.Context, r SupervisedRun) error 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := formatTS(time.Now())
+	if strings.TrimSpace(r.CWD) != "" {
+		r.CWD = NormalizeSessionCWD(r.CWD)
+	}
 	if r.CreatedAt == "" {
 		r.CreatedAt = now
 	}
@@ -69,16 +124,25 @@ func (s *Store) UpsertSupervisedRun(ctx context.Context, r SupervisedRun) error 
 		}
 		approvalMode = string(parsed)
 	}
-	_, err := s.db.ExecContext(ctx, `
+	interruptedPolicy, explicitInterruptedPolicy, err := parseOptionalInterruptedPolicy(r.InterruptedPolicy)
+	if err != nil {
+		return fmt.Errorf("daemon: invalid interrupted_policy %q: %w", r.InterruptedPolicy, err)
+	}
+	toolsJSON, err := marshalInterruptedTools(r.InterruptedTools)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `
 		INSERT INTO supervised_runs (
 			session_id, session_db, journal_dir, cwd, source, state, reason,
 			incident_seq, acknowledged_intents_json, model, thinking_level, approval_mode,
 			active_exec_mode, active_sandbox_policy_json,
 			pending_exec_mode, pending_sandbox_policy_json,
 			policy_snapshot_version, active_policy_json, pending_policy_json,
+			interrupted_policy, interrupted_tools_json,
 			base_turn_key, active_attempt_key, attempt_count, next_retry_at,
 			ephemeral_mcp_bound, last_error, created_at, updated_at
-		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(session_id) DO UPDATE SET
 			session_db = excluded.session_db,
 			journal_dir = excluded.journal_dir,
@@ -96,6 +160,12 @@ func (s *Store) UpsertSupervisedRun(ctx context.Context, r SupervisedRun) error 
 			policy_snapshot_version = excluded.policy_snapshot_version,
 			active_policy_json = excluded.active_policy_json,
 			pending_policy_json = excluded.pending_policy_json,
+			interrupted_policy = CASE WHEN ? <> 0 THEN excluded.interrupted_policy ELSE supervised_runs.interrupted_policy END,
+			interrupted_tools_json = CASE
+				WHEN excluded.state <> 'needs_attention' THEN '[]'
+				WHEN excluded.interrupted_tools_json <> '[]' THEN excluded.interrupted_tools_json
+				ELSE supervised_runs.interrupted_tools_json
+			END,
 			base_turn_key = excluded.base_turn_key,
 			active_attempt_key = excluded.active_attempt_key,
 			attempt_count = excluded.attempt_count,
@@ -108,9 +178,10 @@ func (s *Store) UpsertSupervisedRun(ctx context.Context, r SupervisedRun) error 
 		r.ActiveExecMode, r.ActiveSandboxPolicyJSON,
 		r.PendingExecMode, r.PendingSandboxPolicyJSON,
 		r.PolicySnapshotVersion, r.ActivePolicyJSON, r.PendingPolicyJSON,
+		string(interruptedPolicy), toolsJSON,
 		r.BaseTurnKey, r.ActiveAttemptKey, r.AttemptCount, r.NextRetryAt,
 		boolToInt(r.EphemeralMCPBound), r.LastError, r.CreatedAt, r.UpdatedAt,
-		boolToInt(explicitApproval),
+		boolToInt(explicitApproval), boolToInt(explicitInterruptedPolicy),
 	)
 	if err == nil {
 		s.markRunsMutatedLocked()
@@ -321,7 +392,7 @@ func (s *Store) MarkTurnActive(ctx context.Context, sessionID, baseTurnKey, acti
 	defer s.mu.Unlock()
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE supervised_runs
-		SET state = ?, reason = '', base_turn_key = ?, active_attempt_key = ?,
+		SET state = ?, reason = '', interrupted_tools_json = '[]', base_turn_key = ?, active_attempt_key = ?,
 		    attempt_count = CASE WHEN base_turn_key <> ? THEN 0 ELSE attempt_count END,
 		    next_retry_at = '', last_error = '', ephemeral_mcp_bound = ?, updated_at = ?
 		WHERE session_id = ?`,
@@ -340,7 +411,7 @@ func (s *Store) TransitionParked(ctx context.Context, sessionID, reason string, 
 	defer s.mu.Unlock()
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE supervised_runs
-		SET state = ?, reason = ?, next_retry_at = ?, updated_at = ?
+		SET state = ?, reason = ?, interrupted_tools_json = '[]', next_retry_at = ?, updated_at = ?
 		WHERE session_id = ?`,
 		RunStateParked, reason, formatTS(nextWakeAt), formatTS(time.Now()), sessionID,
 	)
@@ -356,7 +427,7 @@ func (s *Store) TransitionTerminal(ctx context.Context, sessionID, state, reason
 	defer s.mu.Unlock()
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE supervised_runs
-		SET state = ?, reason = ?, next_retry_at = '', last_error = ?, updated_at = ?
+		SET state = ?, reason = ?, interrupted_tools_json = '[]', next_retry_at = '', last_error = ?, updated_at = ?
 		WHERE session_id = ?`,
 		state, reason, errMsg, formatTS(time.Now()), sessionID,
 	)
@@ -373,7 +444,12 @@ func (s *Store) TransitionTerminal(ctx context.Context, sessionID, state, reason
 func (s *Store) TransitionNeedsAttention(
 	ctx context.Context,
 	sessionID, reason, lastErr string,
+	interruptedTools ...InterruptedToolSummary,
 ) (incidentSeq int, transitioned bool, err error) {
+	toolsJSON, err := marshalInterruptedTools(interruptedTools)
+	if err != nil {
+		return 0, false, err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -390,7 +466,7 @@ func (s *Store) TransitionNeedsAttention(
 	}
 	now := formatTS(time.Now())
 	if curState == RunStateNeedsAttention && curReason == reason && incidentSeq > 0 {
-		if _, err := tx.ExecContext(ctx, `UPDATE supervised_runs SET last_error = ?, updated_at = ? WHERE session_id = ?`, lastErr, now, sessionID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE supervised_runs SET interrupted_tools_json = ?, last_error = ?, updated_at = ? WHERE session_id = ?`, toolsJSON, lastErr, now, sessionID); err != nil {
 			return 0, false, err
 		}
 		if err := tx.Commit(); err != nil {
@@ -403,9 +479,9 @@ func (s *Store) TransitionNeedsAttention(
 	nextSeq := incidentSeq + 1
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE supervised_runs
-		SET state = ?, reason = ?, incident_seq = ?, next_retry_at = '', last_error = ?, updated_at = ?
+		SET state = ?, reason = ?, incident_seq = ?, interrupted_tools_json = ?, next_retry_at = '', last_error = ?, updated_at = ?
 		WHERE session_id = ?`,
-		RunStateNeedsAttention, reason, nextSeq, lastErr, now, sessionID,
+		RunStateNeedsAttention, reason, nextSeq, toolsJSON, lastErr, now, sessionID,
 	); err != nil {
 		return 0, false, err
 	}
@@ -414,6 +490,55 @@ func (s *Store) TransitionNeedsAttention(
 	}
 	s.markRunsMutatedLocked()
 	return nextSeq, true, nil
+}
+
+// AcknowledgeIntents atomically merges intentIDs into a supervised run's
+// acknowledged_intents_json without altering its state.
+func (s *Store) AcknowledgeIntents(ctx context.Context, sessionID string, intentIDs []string) (string, error) {
+	if len(intentIDs) == 0 {
+		return "[]", nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var existingJSON string
+	if err := tx.QueryRowContext(ctx, `SELECT acknowledged_intents_json FROM supervised_runs WHERE session_id = ?`, sessionID).Scan(&existingJSON); err != nil {
+		return "", err
+	}
+	ack := (SupervisedRun{AcknowledgedIntentsJSON: existingJSON}).AcknowledgedIntentSet()
+	for _, id := range intentIDs {
+		if id = strings.TrimSpace(id); id != "" {
+			ack[id] = true
+		}
+	}
+	sorted := make([]string, 0, len(ack))
+	for id := range ack {
+		sorted = append(sorted, id)
+	}
+	slices.Sort(sorted)
+	ackBytes, err := json.Marshal(sorted)
+	if err != nil {
+		return "", err
+	}
+	updatedJSON := string(ackBytes)
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE supervised_runs
+		SET acknowledged_intents_json = ?, updated_at = ?
+		WHERE session_id = ?`,
+		updatedJSON, formatTS(time.Now()), sessionID,
+	); err != nil {
+		return "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	s.markRunsMutatedLocked()
+	return updatedJSON, nil
 }
 
 // ApproveRun updates acknowledged_intents_json and transitions a needs_attention
@@ -475,7 +600,7 @@ func (s *Store) ApproveRunForIncident(ctx context.Context, sessionID, action str
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE supervised_runs
-		SET state = ?, reason = '', acknowledged_intents_json = ?, attempt_count = ?, next_retry_at = ?, last_error = '', updated_at = ?
+		SET state = ?, reason = '', interrupted_tools_json = '[]', acknowledged_intents_json = ?, attempt_count = ?, next_retry_at = ?, last_error = '', updated_at = ?
 		WHERE session_id = ?`,
 		nextState, string(ackBytes), attemptCount, nextRetry, now, sessionID,
 	); err != nil {

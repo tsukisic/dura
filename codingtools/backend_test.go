@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -560,4 +562,204 @@ func TestRestrictedHostBackendRejectsReplacedWorkspaceRootIdentity(t *testing.T)
 	if _, err := os.Stat(filepath.Join(other, "pwn.txt")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("replaced root was unexpectedly written: stat err = %v", err)
 	}
+}
+
+func TestRestrictedHostBackendTimeoutExitObserved(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("requires bash")
+	}
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_SSH_COMMAND", "ssh")
+
+	assertTimeoutBehavior := func(t *testing.T, backend Backend, dir string, pidNamespaced bool) {
+		t.Helper()
+
+		t.Run("shell exits nonzero while background process holds output open", func(t *testing.T) {
+			raw := json.RawMessage(`{"command":"echo hi; (sleep 0.8; printf leaked > survived_tool) & exit 7","timeout":0.25}`)
+			_, err := backendBash(t.Context(), backend, raw, nil)
+			if err == nil {
+				t.Fatal("expected error from backendBash")
+			}
+			if !strings.Contains(err.Error(), "hi") {
+				t.Fatalf("backendBash err = %q, want captured stdout", err.Error())
+			}
+			if pidNamespaced {
+				// Under Linux bwrap --unshare-pid, exiting PID 1 reaps all children in the
+				// PID namespace immediately so stdout/stderr close without timing out.
+				if errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("bwrap PID-namespaced shell should exit without timeout, got %v", err)
+				}
+				if !strings.Contains(err.Error(), "Command exited with code 7") {
+					t.Fatalf("backendBash err = %q, want exit code 7", err.Error())
+				}
+			} else {
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("backendBash err = %v, want context.DeadlineExceeded", err)
+				}
+				if !strings.Contains(err.Error(), "Command timed out after 0.25 seconds") {
+					t.Fatalf("backendBash err = %q, want timeout prefix", err.Error())
+				}
+				const wantDiag = "The shell exited with code 7, but background processes it started kept the output open until the timeout."
+				if !strings.Contains(err.Error(), wantDiag) {
+					t.Fatalf("backendBash err = %q, want %q", err.Error(), wantDiag)
+				}
+			}
+
+			res, runErr := backend.RunCommand(t.Context(), "echo hi; (sleep 0.8; printf leaked > survived_direct) & exit 7", 250*time.Millisecond, nil)
+			if runErr != nil {
+				t.Fatalf("RunCommand returned unexpected error: %v", runErr)
+			}
+			if pidNamespaced {
+				if res.TimedOut || res.Canceled || res.Interrupted != nil {
+					t.Fatalf("bwrap PID-namespaced RunCommand flags = %+v, want clean exit without timeout", res)
+				}
+			} else {
+				if !res.TimedOut || res.Canceled || !errors.Is(res.Interrupted, context.DeadlineExceeded) {
+					t.Fatalf("RunCommand timeout flags = %+v, want TimedOut=true Canceled=false DeadlineExceeded", res)
+				}
+			}
+			if !res.ExitObserved || res.ExitCode != 7 {
+				t.Fatalf("RunCommand exit = (observed=%v, code=%d), want (true, 7)", res.ExitObserved, res.ExitCode)
+			}
+			if !strings.Contains(res.Output, "hi") {
+				t.Fatalf("RunCommand output = %q, want hi", res.Output)
+			}
+
+			// Wait past the 0.8s background sleep to confirm both background process groups were killed.
+			time.Sleep(700 * time.Millisecond)
+			for _, marker := range []string{"survived_tool", "survived_direct"} {
+				if _, statErr := os.Stat(filepath.Join(dir, marker)); !errors.Is(statErr, fs.ErrNotExist) {
+					t.Fatalf("background process leaked and created %s (stat err=%v)", marker, statErr)
+				}
+			}
+		})
+
+		t.Run("shell exits zero while background process holds output open", func(t *testing.T) {
+			raw := json.RawMessage(`{"command":"echo ok; (sleep 0.8; printf leaked > survived_zero) & exit 0","timeout":0.25}`)
+			out, err := backendBash(t.Context(), backend, raw, nil)
+			if pidNamespaced {
+				if err != nil {
+					t.Fatalf("bwrap PID-namespaced backendBash(exit 0) err = %v, want nil", err)
+				}
+				if len(out) == 0 || !strings.Contains(out[0].Text, "ok") {
+					t.Fatalf("bwrap PID-namespaced backendBash(exit 0) out = %+v, want ok", out)
+				}
+			} else {
+				if err == nil {
+					t.Fatal("expected timeout error from backendBash")
+				}
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("backendBash err = %v, want context.DeadlineExceeded", err)
+				}
+				const wantDiag = "The shell exited with code 0, but background processes it started kept the output open until the timeout."
+				if !strings.Contains(err.Error(), wantDiag) {
+					t.Fatalf("backendBash err = %q, want %q", err.Error(), wantDiag)
+				}
+			}
+
+			time.Sleep(700 * time.Millisecond)
+			if _, statErr := os.Stat(filepath.Join(dir, "survived_zero")); !errors.Is(statErr, fs.ErrNotExist) {
+				t.Fatalf("background process leaked and created survived_zero (stat err=%v)", statErr)
+			}
+		})
+
+		t.Run("normal timeout when shell hangs without exiting", func(t *testing.T) {
+			res, runErr := backend.RunCommand(t.Context(), "sleep 30", 200*time.Millisecond, nil)
+			if runErr != nil {
+				t.Fatalf("RunCommand returned unexpected error: %v", runErr)
+			}
+			if !res.TimedOut || res.Canceled || !errors.Is(res.Interrupted, context.DeadlineExceeded) {
+				t.Fatalf("RunCommand timeout flags = %+v, want TimedOut=true Canceled=false DeadlineExceeded", res)
+			}
+			if res.ExitObserved || res.ExitCode != 0 {
+				t.Fatalf("RunCommand exit = (observed=%v, code=%d), want (false, 0)", res.ExitObserved, res.ExitCode)
+			}
+
+			raw := json.RawMessage(`{"command":"sleep 30","timeout":0.2}`)
+			_, err := backendBash(t.Context(), backend, raw, nil)
+			if err == nil {
+				t.Fatal("expected timeout error from backendBash")
+			}
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("backendBash err = %v, want context.DeadlineExceeded", err)
+			}
+			if !strings.Contains(err.Error(), "Command timed out after 0.2 seconds") {
+				t.Fatalf("backendBash err = %q, want timeout message", err.Error())
+			}
+			if strings.Contains(err.Error(), "The shell exited with code") {
+				t.Fatalf("backendBash err = %q, must not report shell exit when shell hung", err.Error())
+			}
+		})
+
+		t.Run("normal exit sets ExitObserved", func(t *testing.T) {
+			res, err := backend.RunCommand(t.Context(), "echo done; exit 0", 5*time.Second, nil)
+			if err != nil {
+				t.Fatalf("RunCommand(exit 0): %v", err)
+			}
+			if res.TimedOut || res.Canceled || res.Interrupted != nil || !res.ExitObserved || res.ExitCode != 0 {
+				t.Fatalf("RunCommand(exit 0) = %+v, want ExitObserved=true ExitCode=0", res)
+			}
+
+			res, err = backend.RunCommand(t.Context(), "exit 7", 5*time.Second, nil)
+			if err != nil {
+				t.Fatalf("RunCommand(exit 7): %v", err)
+			}
+			if res.TimedOut || res.Canceled || res.Interrupted != nil || !res.ExitObserved || res.ExitCode != 7 {
+				t.Fatalf("RunCommand(exit 7) = %+v, want ExitObserved=true ExitCode=7", res)
+			}
+		})
+	}
+
+	t.Run("direct host backend", func(t *testing.T) {
+		dir := t.TempDir()
+		backend, err := NewRestrictedHostBackend(dir, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if closeErr := backend.Close(); closeErr != nil {
+				t.Errorf("close backend: %v", closeErr)
+			}
+		}()
+		assertTimeoutBehavior(t, backend, dir, false)
+	})
+
+	t.Run("OS sandbox runner backend", func(t *testing.T) {
+		dir := t.TempDir()
+		canonDir, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		policy := SandboxPolicy{
+			Root:          canonDir,
+			WritableRoots: []string{canonDir, os.TempDir()},
+			AllowNetwork:  false,
+			AllowFallback: false,
+		}
+		norm, err := NormalizeSandboxPolicy(policy)
+		if err != nil {
+			t.Fatalf("NormalizeSandboxPolicy: %v", err)
+		}
+		runner, err := NewOSSandboxRunner(norm)
+		if errors.Is(err, ErrSandboxUnavailable) {
+			t.Skipf("OS sandbox runner unavailable on this host: %v", err)
+		}
+		if err != nil {
+			t.Fatalf("NewOSSandboxRunner: %v", err)
+		}
+		backend, err := NewRestrictedHostBackendWithSandbox(canonDir, false, runner, policy)
+		if err != nil {
+			if closeErr := runner.Close(); closeErr != nil {
+				t.Errorf("close runner: %v", closeErr)
+			}
+			t.Fatalf("NewRestrictedHostBackendWithSandbox: %v", err)
+		}
+		defer func() {
+			if closeErr := backend.Close(); closeErr != nil {
+				t.Errorf("close backend: %v", closeErr)
+			}
+		}()
+		assertTimeoutBehavior(t, backend, canonDir, runner.Kind() == "bwrap")
+	})
 }

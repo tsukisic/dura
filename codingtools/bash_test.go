@@ -1,7 +1,10 @@
 package codingtools
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -288,6 +291,148 @@ func TestNonInteractiveCommandEnv(t *testing.T) {
 		}
 		if strings.TrimSpace(res.Output) != "/custom/git-ssh-wrapper|UNSET" {
 			t.Fatalf("RunBash GIT_SSH output = %q, want /custom/git-ssh-wrapper|UNSET", res.Output)
+		}
+	})
+}
+
+type runExecCmdTestRunner struct {
+	policy NormalizedSandboxPolicy
+}
+
+func (r *runExecCmdTestRunner) Kind() string                    { return "test-run-exec" }
+func (r *runExecCmdTestRunner) Policy() NormalizedSandboxPolicy { return r.policy }
+func (r *runExecCmdTestRunner) Close() error                    { return nil }
+func (r *runExecCmdTestRunner) Run(ctx context.Context, cwd, command string, timeout time.Duration, update func(string)) (CommandResult, error) {
+	cmd, err := prepareHostCommand(ctx, cwd, command)
+	if err != nil {
+		return CommandResult{}, err
+	}
+	return runExecCmd(ctx, cmd, timeout, update)
+}
+
+func TestRunExecCmdTimeoutExitObserved(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("requires bash")
+	}
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_SSH_COMMAND", "ssh")
+
+	t.Run("direct runExecCmd preserves exitObserved and exit code on timeout", func(t *testing.T) {
+		dir := t.TempDir()
+		cmd, err := prepareHostCommand(t.Context(), dir, "echo hi; (sleep 0.8; printf leaked > survived) & exit 7")
+		if err != nil {
+			t.Fatalf("prepareHostCommand: %v", err)
+		}
+		res, err := runExecCmd(t.Context(), cmd, 250*time.Millisecond, nil)
+		if err != nil {
+			t.Fatalf("runExecCmd: %v", err)
+		}
+		if !res.TimedOut || res.Canceled || !errors.Is(res.Interrupted, context.DeadlineExceeded) {
+			t.Fatalf("runExecCmd timeout flags = %+v, want TimedOut=true Canceled=false DeadlineExceeded", res)
+		}
+		if !res.ExitObserved || res.ExitCode != 7 {
+			t.Fatalf("runExecCmd exit = (observed=%v, code=%d), want (true, 7)", res.ExitObserved, res.ExitCode)
+		}
+		if !strings.Contains(res.Output, "hi") {
+			t.Fatalf("runExecCmd output = %q, want hi", res.Output)
+		}
+
+		time.Sleep(700 * time.Millisecond)
+		if _, statErr := os.Stat(filepath.Join(dir, "survived")); !errors.Is(statErr, fs.ErrNotExist) {
+			t.Fatalf("background process leaked and created survived (stat err=%v)", statErr)
+		}
+	})
+
+	t.Run("direct runExecCmd leaves exitObserved false when shell hangs until timeout", func(t *testing.T) {
+		dir := t.TempDir()
+		cmd, err := prepareHostCommand(t.Context(), dir, "sleep 30")
+		if err != nil {
+			t.Fatalf("prepareHostCommand: %v", err)
+		}
+		res, err := runExecCmd(t.Context(), cmd, 200*time.Millisecond, nil)
+		if err != nil {
+			t.Fatalf("runExecCmd: %v", err)
+		}
+		if !res.TimedOut || res.Canceled || !errors.Is(res.Interrupted, context.DeadlineExceeded) {
+			t.Fatalf("runExecCmd timeout flags = %+v, want TimedOut=true Canceled=false DeadlineExceeded", res)
+		}
+		if res.ExitObserved || res.ExitCode != 0 {
+			t.Fatalf("runExecCmd exit = (observed=%v, code=%d), want (false, 0)", res.ExitObserved, res.ExitCode)
+		}
+	})
+
+	t.Run("direct runExecCmd records exitObserved on normal exit", func(t *testing.T) {
+		dir := t.TempDir()
+		cmd, err := prepareHostCommand(t.Context(), dir, "echo ok; exit 5")
+		if err != nil {
+			t.Fatalf("prepareHostCommand: %v", err)
+		}
+		res, err := runExecCmd(t.Context(), cmd, 5*time.Second, nil)
+		if err != nil {
+			t.Fatalf("runExecCmd: %v", err)
+		}
+		if res.TimedOut || res.Canceled || res.Interrupted != nil || !res.ExitObserved || res.ExitCode != 5 {
+			t.Fatalf("runExecCmd normal exit = %+v, want ExitObserved=true ExitCode=5", res)
+		}
+		if !strings.Contains(res.Output, "ok") {
+			t.Fatalf("runExecCmd output = %q, want ok", res.Output)
+		}
+	})
+
+	t.Run("backendBash with runExecCmd runner formats exit-before-timeout diagnostics", func(t *testing.T) {
+		dir := t.TempDir()
+		canonDir, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		policy := SandboxPolicy{Root: canonDir, WritableRoots: []string{canonDir}}
+		norm, err := NormalizeSandboxPolicy(policy)
+		if err != nil {
+			t.Fatalf("NormalizeSandboxPolicy: %v", err)
+		}
+		runner := &runExecCmdTestRunner{policy: norm}
+		backend, err := NewRestrictedHostBackendWithSandbox(canonDir, false, runner, policy)
+		if err != nil {
+			t.Fatalf("NewRestrictedHostBackendWithSandbox: %v", err)
+		}
+		defer func() {
+			if closeErr := backend.Close(); closeErr != nil {
+				t.Errorf("close backend: %v", closeErr)
+			}
+		}()
+
+		raw := json.RawMessage(`{"command":"echo hi; (sleep 0.8; printf leaked > survived_runner) & exit 7","timeout":0.25}`)
+		_, err = backendBash(t.Context(), backend, raw, nil)
+		if err == nil {
+			t.Fatal("expected timeout error from backendBash")
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("backendBash err = %v, want context.DeadlineExceeded", err)
+		}
+		const wantDiag = "The shell exited with code 7, but background processes it started kept the output open until the timeout."
+		if !strings.Contains(err.Error(), wantDiag) {
+			t.Fatalf("backendBash err = %q, want %q", err.Error(), wantDiag)
+		}
+
+		hangRaw := json.RawMessage(`{"command":"sleep 30","timeout":0.2}`)
+		_, err = backendBash(t.Context(), backend, hangRaw, nil)
+		if err == nil {
+			t.Fatal("expected timeout error for hanging shell")
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("backendBash hang err = %v, want context.DeadlineExceeded", err)
+		}
+		if !strings.Contains(err.Error(), "Command timed out after 0.2 seconds") {
+			t.Fatalf("backendBash hang err = %q, want timeout message", err.Error())
+		}
+		if strings.Contains(err.Error(), "The shell exited with code") {
+			t.Fatalf("backendBash hang err = %q, must not claim shell exited", err.Error())
+		}
+
+		time.Sleep(550 * time.Millisecond)
+		if _, statErr := os.Stat(filepath.Join(canonDir, "survived_runner")); !errors.Is(statErr, fs.ErrNotExist) {
+			t.Fatalf("background process leaked and created survived_runner (stat err=%v)", statErr)
 		}
 	})
 }

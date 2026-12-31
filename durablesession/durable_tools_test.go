@@ -180,7 +180,8 @@ func TestDurableToolParkProcess(t *testing.T) {
 			case "unsafe":
 				checkAttempts(t, dir, "wake-attempts", 1)
 				checkAttempts(t, dir, "canceled", 1)
-				if !strings.Contains(receipt.Result.Output[0].Text, "external outcome unknown") {
+				text := receipt.Result.Output[0].Text
+				if !strings.Contains(text, "[Tool execution interrupted]") || !strings.Contains(text, "Do NOT blindly re-run") {
 					t.Fatalf("unsafe result = %+v", receipt.Result)
 				}
 			case "cancel":

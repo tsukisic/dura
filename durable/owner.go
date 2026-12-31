@@ -40,6 +40,7 @@ type RawToolRecord struct {
 	Error          string
 	SnapshotRef    string
 	CanonicalPath  string
+	PartialOutput  string
 }
 
 // RawInspection captures a read-only view of a durable database without
@@ -292,18 +293,33 @@ func readRawSnapshot(ctx context.Context, path string, assessReadiness bool) (in
 		}
 	}
 
-	toolRows, err := tx.QueryContext(ctx, `SELECT task_id, key, conversation_id, intent_id, name, arguments,
-		replay, status, result, error, snapshot_ref, canonical_path FROM tools ORDER BY task_id, key`)
+	toolQuery := `SELECT task_id, key, conversation_id, intent_id, name, arguments,
+		replay, status, result, error, snapshot_ref, canonical_path FROM tools ORDER BY task_id, key`
+	if version >= 10 {
+		toolQuery = `SELECT task_id, key, conversation_id, intent_id, name, arguments,
+			replay, status, result, error, snapshot_ref, canonical_path, partial_output FROM tools ORDER BY task_id, key`
+	}
+	toolRows, err := tx.QueryContext(ctx, toolQuery)
 	if err != nil {
 		return RawInspection{}, err
 	}
 	for toolRows.Next() {
 		var rec RawToolRecord
 		var args, result []byte
-		if scanErr := toolRows.Scan(
-			&rec.TaskID, &rec.Key, &rec.ConversationID, &rec.IntentID, &rec.Name,
-			&args, &rec.ReplayPolicy, &rec.Status, &result, &rec.Error, &rec.SnapshotRef, &rec.CanonicalPath,
-		); scanErr != nil {
+		var scanErr error
+		if version >= 10 {
+			scanErr = toolRows.Scan(
+				&rec.TaskID, &rec.Key, &rec.ConversationID, &rec.IntentID, &rec.Name,
+				&args, &rec.ReplayPolicy, &rec.Status, &result, &rec.Error, &rec.SnapshotRef, &rec.CanonicalPath,
+				&rec.PartialOutput,
+			)
+		} else {
+			scanErr = toolRows.Scan(
+				&rec.TaskID, &rec.Key, &rec.ConversationID, &rec.IntentID, &rec.Name,
+				&args, &rec.ReplayPolicy, &rec.Status, &result, &rec.Error, &rec.SnapshotRef, &rec.CanonicalPath,
+			)
+		}
+		if scanErr != nil {
 			return RawInspection{}, errors.Join(scanErr, toolRows.Close())
 		}
 		rec.Arguments = args

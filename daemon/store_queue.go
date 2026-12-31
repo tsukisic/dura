@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tsukisic/dura/internal/policy"
@@ -19,9 +20,17 @@ func (s *Store) AddScheduledJob(ctx context.Context, job ScheduledJob) (Schedule
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now().UTC()
+	if strings.TrimSpace(job.CWD) != "" {
+		job.CWD = NormalizeSessionCWD(job.CWD)
+	}
 	if job.ExecMode == "" {
 		job.ExecMode = string(policy.SandboxWorkspaceWrite)
 	}
+	interruptedPolicy, _, err := parseOptionalInterruptedPolicy(job.InterruptedPolicy)
+	if err != nil {
+		return ScheduledJob{}, fmt.Errorf("scheduled job %s: invalid interrupted_policy %q: %w", job.ID, job.InterruptedPolicy, err)
+	}
+	job.InterruptedPolicy = interruptedPolicy
 	if job.CreatedAt == "" {
 		job.CreatedAt = formatTS(now)
 	}
@@ -33,10 +42,10 @@ func (s *Store) AddScheduledJob(ctx context.Context, job ScheduledJob) (Schedule
 		job.NextRunAt = formatTS(nextAt)
 	}
 	job.UpdatedAt = formatTS(now)
-	_, err := s.db.ExecContext(ctx, `
+	_, err = s.db.ExecContext(ctx, `
 		INSERT INTO scheduled_jobs (
-			id, name, schedule, cwd, prompt, exec_mode, model, policy_json, enabled, next_run_at, last_run_at, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			id, name, schedule, cwd, prompt, exec_mode, model, policy_json, interrupted_policy, enabled, next_run_at, last_run_at, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
 			schedule = excluded.schedule,
@@ -45,11 +54,12 @@ func (s *Store) AddScheduledJob(ctx context.Context, job ScheduledJob) (Schedule
 			exec_mode = excluded.exec_mode,
 			model = excluded.model,
 			policy_json = excluded.policy_json,
+			interrupted_policy = excluded.interrupted_policy,
 			enabled = excluded.enabled,
 			next_run_at = excluded.next_run_at,
 			updated_at = excluded.updated_at`,
 		job.ID, job.Name, job.Schedule, job.CWD, job.Prompt, job.ExecMode,
-		job.Model, job.PolicyJSON, boolToInt(job.Enabled), job.NextRunAt, job.LastRunAt, job.CreatedAt, job.UpdatedAt,
+		job.Model, job.PolicyJSON, string(job.InterruptedPolicy), boolToInt(job.Enabled), job.NextRunAt, job.LastRunAt, job.CreatedAt, job.UpdatedAt,
 	)
 	if err == nil {
 		s.markJobsMutatedLocked()
@@ -62,7 +72,7 @@ func (s *Store) ListScheduledJobs(ctx context.Context) ([]ScheduledJob, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, name, schedule, cwd, prompt, exec_mode, model, policy_json, enabled, next_run_at, last_run_at, created_at, updated_at
+		SELECT id, name, schedule, cwd, prompt, exec_mode, model, policy_json, interrupted_policy, enabled, next_run_at, last_run_at, created_at, updated_at
 		FROM scheduled_jobs ORDER BY created_at ASC`)
 	if err != nil {
 		return nil, err
@@ -70,11 +80,15 @@ func (s *Store) ListScheduledJobs(ctx context.Context) ([]ScheduledJob, error) {
 	defer func() { _ = rows.Close() }()
 	var out []ScheduledJob
 	for rows.Next() {
-		var j ScheduledJob
-		var en int
-		if err := rows.Scan(&j.ID, &j.Name, &j.Schedule, &j.CWD, &j.Prompt, &j.ExecMode, &j.Model, &j.PolicyJSON, &en, &j.NextRunAt, &j.LastRunAt, &j.CreatedAt, &j.UpdatedAt); err != nil {
+		var (
+			j                 ScheduledJob
+			interruptedPolicy string
+			en                int
+		)
+		if err := rows.Scan(&j.ID, &j.Name, &j.Schedule, &j.CWD, &j.Prompt, &j.ExecMode, &j.Model, &j.PolicyJSON, &interruptedPolicy, &en, &j.NextRunAt, &j.LastRunAt, &j.CreatedAt, &j.UpdatedAt); err != nil {
 			return nil, err
 		}
+		j.InterruptedPolicy = InterruptedRecoveryPolicy(interruptedPolicy)
 		j.Enabled = en != 0
 		out = append(out, j)
 	}
@@ -132,7 +146,7 @@ func (s *Store) AdvanceDueJobs(ctx context.Context, now time.Time, computeNext f
 	defer func() { _ = tx.Rollback() }()
 
 	rows, err := tx.QueryContext(ctx, `
-		SELECT id, name, schedule, cwd, prompt, exec_mode, model, policy_json, next_run_at
+		SELECT id, name, schedule, cwd, prompt, exec_mode, model, policy_json, interrupted_policy, next_run_at
 		FROM scheduled_jobs
 		WHERE enabled != 0 AND next_run_at <= ?
 		ORDER BY next_run_at ASC`, nowStr)
@@ -140,12 +154,12 @@ func (s *Store) AdvanceDueJobs(ctx context.Context, now time.Time, computeNext f
 		return 0, err
 	}
 	type dueJob struct {
-		id, name, schedule, cwd, prompt, execMode, model, policyJSON, nextRunAt string
+		id, name, schedule, cwd, prompt, execMode, model, policyJSON, interruptedPolicy, nextRunAt string
 	}
 	var due []dueJob
 	for rows.Next() {
 		var d dueJob
-		if err := rows.Scan(&d.id, &d.name, &d.schedule, &d.cwd, &d.prompt, &d.execMode, &d.model, &d.policyJSON, &d.nextRunAt); err != nil {
+		if err := rows.Scan(&d.id, &d.name, &d.schedule, &d.cwd, &d.prompt, &d.execMode, &d.model, &d.policyJSON, &d.interruptedPolicy, &d.nextRunAt); err != nil {
 			_ = rows.Close()
 			return 0, err
 		}
@@ -167,9 +181,9 @@ func (s *Store) AdvanceDueJobs(ctx context.Context, now time.Time, computeNext f
 		eventID := fmt.Sprintf("job:%s:%s", j.id, j.nextRunAt)
 		res, err := tx.ExecContext(ctx, `
 			INSERT OR IGNORE INTO event_queue (
-				id, job_id, cwd, prompt, exec_mode, model, policy_json, status, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			eventID, j.id, j.cwd, j.prompt, execMode, j.model, j.policyJSON, QueueStatusQueued, nowStr, nowStr,
+				id, job_id, cwd, prompt, exec_mode, model, policy_json, interrupted_policy, status, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			eventID, j.id, j.cwd, j.prompt, execMode, j.model, j.policyJSON, j.interruptedPolicy, QueueStatusQueued, nowStr, nowStr,
 		)
 		if err != nil {
 			return 0, err
@@ -203,18 +217,26 @@ func (s *Store) EnqueueEvent(ctx context.Context, ev QueueEvent) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := formatTS(time.Now())
+	if strings.TrimSpace(ev.CWD) != "" {
+		ev.CWD = NormalizeSessionCWD(ev.CWD)
+	}
 	if strings.TrimSpace(ev.ExecMode) == "" {
 		ev.ExecMode = string(policy.SandboxWorkspaceWrite)
 	}
+	interruptedPolicy, _, err := parseOptionalInterruptedPolicy(ev.InterruptedPolicy)
+	if err != nil {
+		return false, fmt.Errorf("queue event %s: invalid interrupted_policy %q: %w", ev.ID, ev.InterruptedPolicy, err)
+	}
+	ev.InterruptedPolicy = interruptedPolicy
 	if ev.CreatedAt == "" {
 		ev.CreatedAt = now
 	}
 	ev.UpdatedAt = now
 	res, err := s.db.ExecContext(ctx, `
 		INSERT OR IGNORE INTO event_queue (
-			id, job_id, cwd, prompt, exec_mode, model, policy_json, status, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		ev.ID, ev.JobID, ev.CWD, ev.Prompt, ev.ExecMode, ev.Model, ev.PolicyJSON, QueueStatusQueued, ev.CreatedAt, ev.UpdatedAt,
+			id, job_id, cwd, prompt, exec_mode, model, policy_json, interrupted_policy, status, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		ev.ID, ev.JobID, ev.CWD, ev.Prompt, ev.ExecMode, ev.Model, ev.PolicyJSON, string(ev.InterruptedPolicy), QueueStatusQueued, ev.CreatedAt, ev.UpdatedAt,
 	)
 	if err != nil {
 		return false, err
@@ -227,17 +249,21 @@ func (s *Store) EnqueueEvent(ctx context.Context, ev QueueEvent) (bool, error) {
 }
 
 const queueEventCols = `
-	id, job_id, cwd, prompt, exec_mode, model, policy_json, status,
+	id, job_id, cwd, prompt, exec_mode, model, policy_json, interrupted_policy, status,
 	session_id, session_db, journal_dir, active_attempt_key, result_summary, error,
 	created_at, updated_at, settled_at`
 
 func scanQueueEvent(row interface{ Scan(...any) error }) (QueueEvent, error) {
-	var e QueueEvent
+	var (
+		e                 QueueEvent
+		interruptedPolicy string
+	)
 	err := row.Scan(
-		&e.ID, &e.JobID, &e.CWD, &e.Prompt, &e.ExecMode, &e.Model, &e.PolicyJSON, &e.Status,
+		&e.ID, &e.JobID, &e.CWD, &e.Prompt, &e.ExecMode, &e.Model, &e.PolicyJSON, &interruptedPolicy, &e.Status,
 		&e.SessionID, &e.SessionDB, &e.JournalDir, &e.ActiveAttemptKey, &e.ResultSummary, &e.Error,
 		&e.CreatedAt, &e.UpdatedAt, &e.SettledAt,
 	)
+	e.InterruptedPolicy = InterruptedRecoveryPolicy(interruptedPolicy)
 	return e, err
 }
 
@@ -272,16 +298,25 @@ func (s *Store) ClaimNextQueuedEvent(
 			SELECT 1 FROM event_queue r WHERE r.status = ? AND r.cwd = q.cwd
 		  )
 		  AND NOT EXISTS (
+			SELECT 1 FROM durable_loops dl WHERE dl.state = ? AND dl.cwd = q.cwd
+		  )
+		  AND NOT EXISTS (
 			SELECT 1 FROM supervised_runs sr
-			WHERE sr.source = 'queue' AND sr.cwd = q.cwd AND sr.state IN (?, ?, ?)
+			WHERE sr.source IN ('queue', 'loop') AND sr.cwd = q.cwd AND sr.state IN (?, ?, ?)
 		  )
 		ORDER BY q.created_at ASC, q.id ASC
-		LIMIT 1`, QueueStatusQueued, QueueStatusRunning, RunStateActive, RunStateBackoff, RunStateParked)
+		LIMIT 1`, QueueStatusQueued, QueueStatusRunning, LoopStateActive, RunStateActive, RunStateBackoff, RunStateParked)
 	ev, err := scanQueueEvent(row)
 	if errors.Is(err, sql.ErrNoRows) {
-		s.claimEmptyOK = true
-		s.claimEmptyVer = curVer
-		s.claimEmptyRuns = s.runsSeq
+		var queuedMarker int
+		qErr := tx.QueryRowContext(ctx, `SELECT 1 FROM event_queue WHERE status = ? LIMIT 1`, QueueStatusQueued).Scan(&queuedMarker)
+		if errors.Is(qErr, sql.ErrNoRows) {
+			s.claimEmptyOK = true
+			s.claimEmptyVer = curVer
+			s.claimEmptyRuns = s.runsSeq
+		} else if qErr != nil {
+			return QueueEvent{}, false, qErr
+		}
 		return QueueEvent{}, false, nil
 	}
 	if err != nil {
@@ -406,14 +441,20 @@ func (s *Store) SettleQueueEvent(ctx context.Context, id, finalStatus, summary, 
 	return n > 0, nil
 }
 
-// RecordEvent appends a structured operational event into daemon_events.
-func (s *Store) RecordEvent(ctx context.Context, component, kind, sessionID, message, errMsg string, meta map[string]any) {
+// SetEventObserver registers an in-process observer notified after every
+// persisted RecordEvent insert (always invoked after releasing s.mu).
+func (s *Store) SetEventObserver(fn func(DaemonEvent)) {
 	if s == nil {
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.db == nil {
+	s.eventPubMu.Lock()
+	s.onEvent = fn
+	s.eventPubMu.Unlock()
+}
+
+// RecordEvent appends a structured operational event into daemon_events.
+func (s *Store) RecordEvent(ctx context.Context, component, kind, sessionID, message, errMsg string, meta map[string]any) {
+	if s == nil {
 		return
 	}
 	if ctx == nil {
@@ -421,17 +462,155 @@ func (s *Store) RecordEvent(ctx context.Context, component, kind, sessionID, mes
 	}
 	metaJSON := "{}"
 	if len(meta) > 0 {
-		if b, err := json.Marshal(meta); err == nil {
+		b, err := json.Marshal(meta)
+		if err != nil {
+			slog.Warn("daemon: marshal event meta", "component", component, "kind", kind, "session_id", sessionID, "error", err)
+		} else {
 			metaJSON = string(b)
 		}
 	}
-	if _, err := s.db.ExecContext(ctx, `
+	at := formatTS(time.Now())
+
+	s.mu.Lock()
+	if s.db == nil {
+		s.mu.Unlock()
+		return
+	}
+	res, err := s.db.ExecContext(ctx, `
 		INSERT INTO daemon_events (at, component, kind, session_id, message, error, meta_json)
 		VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		formatTS(time.Now()), component, kind, sessionID, message, errMsg, metaJSON,
-	); err != nil {
+		at, component, kind, sessionID, message, errMsg, metaJSON,
+	)
+	if err != nil {
+		s.mu.Unlock()
 		slog.Warn("daemon: record event", "component", component, "kind", kind, "session_id", sessionID, "error", err)
+		return
 	}
+	id, idErr := res.LastInsertId()
+	var publishSeq uint64
+	if idErr == nil {
+		s.eventPubMu.Lock()
+		if s.onEvent != nil {
+			if s.eventPubCond == nil {
+				s.eventPubCond = sync.NewCond(&s.eventPubMu)
+			}
+			s.enqueuedEventSeq++
+			publishSeq = s.enqueuedEventSeq
+			s.pendingEvents = append(s.pendingEvents, pendingDaemonEvent{
+				seq: publishSeq,
+				event: DaemonEvent{
+					ID:        id,
+					At:        at,
+					Component: component,
+					Kind:      kind,
+					SessionID: sessionID,
+					Message:   message,
+					Error:     errMsg,
+					MetaJSON:  metaJSON,
+				},
+			})
+		}
+		s.eventPubMu.Unlock()
+	}
+	s.mu.Unlock()
+
+	if idErr != nil {
+		slog.Warn("daemon: read event last_insert_id", "component", component, "kind", kind, "session_id", sessionID, "error", idErr)
+		return
+	}
+	if publishSeq != 0 {
+		s.drainPendingEvents(publishSeq)
+	}
+}
+
+// drainPendingEvents publishes enqueued DaemonEvents in strict SQLite
+// insertion order while invoking s.onEvent outside both s.mu and s.eventPubMu.
+func (s *Store) drainPendingEvents(targetSeq uint64) {
+	s.eventPubMu.Lock()
+	for s.drainingEvents && s.publishedEventSeq < targetSeq {
+		s.eventPubCond.Wait()
+	}
+	if s.publishedEventSeq >= targetSeq {
+		s.eventPubMu.Unlock()
+		return
+	}
+	s.drainingEvents = true
+	locked := true
+	defer func() {
+		if !locked {
+			s.eventPubMu.Lock()
+		}
+		s.drainingEvents = false
+		if s.eventPubCond != nil {
+			s.eventPubCond.Broadcast()
+		}
+		s.eventPubMu.Unlock()
+	}()
+
+	for len(s.pendingEvents) > 0 {
+		item := s.pendingEvents[0]
+		s.pendingEvents[0] = pendingDaemonEvent{}
+		s.pendingEvents = s.pendingEvents[1:]
+		if len(s.pendingEvents) == 0 {
+			s.pendingEvents = nil
+		}
+		obs := s.onEvent
+		locked = false
+		s.eventPubMu.Unlock()
+
+		if obs != nil {
+			obs(item.event)
+		}
+
+		s.eventPubMu.Lock()
+		locked = true
+		s.publishedEventSeq = item.seq
+	}
+}
+
+// ListDaemonEventsAfter returns daemon_events with id > afterID in ascending id order.
+func (s *Store) ListDaemonEventsAfter(ctx context.Context, afterID int64, limit int, component string) ([]DaemonEvent, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if limit <= 0 {
+		limit = 200
+	}
+	if limit > 1000 {
+		limit = 1000
+	}
+	component = strings.TrimSpace(component)
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if component != "" {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, at, component, kind, session_id, message, error, meta_json
+			FROM daemon_events WHERE id > ? AND component = ? ORDER BY id ASC LIMIT ?`, afterID, component, limit)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, at, component, kind, session_id, message, error, meta_json
+			FROM daemon_events WHERE id > ? ORDER BY id ASC LIMIT ?`, afterID, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer closeRows(rows, "ListDaemonEventsAfter")
+	var out []DaemonEvent
+	for rows.Next() {
+		var ev DaemonEvent
+		if err := rows.Scan(&ev.ID, &ev.At, &ev.Component, &ev.Kind, &ev.SessionID, &ev.Message, &ev.Error, &ev.MetaJSON); err != nil {
+			return nil, err
+		}
+		out = append(out, ev)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // ListDaemonEvents returns the newest tail daemon_events (oldest-to-newest order).

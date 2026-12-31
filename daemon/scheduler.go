@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
@@ -19,45 +18,10 @@ import (
 )
 
 // ParseSchedule validates and computes the next run time strictly after from
-// for "@every <duration>" or "@daily HH:MM" schedules.
+// using ParseScheduleExpr ("@every <dur>", "@daily HH:MM[Z]", "@hourly",
+// "@daily", "@weekly", or 5-field UTC Cron).
 func ParseSchedule(schedule string, from time.Time) (time.Time, error) {
-	s := strings.TrimSpace(schedule)
-	switch {
-	case strings.HasPrefix(s, "@every "):
-		rawDur := strings.TrimSpace(strings.TrimPrefix(s, "@every "))
-		dur, err := time.ParseDuration(rawDur)
-		if err != nil || dur <= 0 {
-			return time.Time{}, fmt.Errorf("invalid @every duration %q", rawDur)
-		}
-		return from.UTC().Add(dur), nil
-
-	case strings.HasPrefix(s, "@daily "):
-		rawHM := strings.TrimSpace(strings.TrimPrefix(s, "@daily "))
-		useUTC := strings.HasSuffix(rawHM, "Z")
-		rawHM = strings.TrimSuffix(rawHM, "Z")
-		parts := strings.Split(rawHM, ":")
-		if len(parts) != 2 {
-			return time.Time{}, fmt.Errorf("invalid @daily time %q (expected HH:MM)", rawHM)
-		}
-		hour, err1 := strconv.Atoi(parts[0])
-		minute, err2 := strconv.Atoi(parts[1])
-		if err1 != nil || err2 != nil || hour < 0 || hour > 23 || minute < 0 || minute > 59 {
-			return time.Time{}, fmt.Errorf("invalid @daily time %q (expected 00:00..23:59)", rawHM)
-		}
-		loc := time.Local
-		if useUTC {
-			loc = time.UTC
-		}
-		base := from.In(loc)
-		cand := time.Date(base.Year(), base.Month(), base.Day(), hour, minute, 0, 0, loc)
-		if !cand.After(base) {
-			cand = cand.AddDate(0, 0, 1)
-		}
-		return cand.UTC(), nil
-
-	default:
-		return time.Time{}, fmt.Errorf("unsupported schedule %q (use '@every <dur>' or '@daily HH:MM')", schedule)
-	}
+	return ParseScheduleExpr(schedule, from)
 }
 
 func (d *Daemon) deriveQueuePaths(eventID, cwd string) (sessionID, sessionDB, journalDir string) {
@@ -145,6 +109,10 @@ func (d *Daemon) TickScheduler(ctx context.Context) {
 			}
 		}
 		d.launchQueueEventWorker(ctx, ev)
+	}
+
+	if !d.cfg.TestHooks.DisableAutoLoopTick {
+		d.TickLoops(ctx)
 	}
 }
 
@@ -292,6 +260,8 @@ func (d *Daemon) executeQueueEvent(ctx context.Context, ev QueueEvent, handoffQu
 	var ackIntents map[string]bool
 	if hasRun {
 		ackIntents = run.AcknowledgedIntentSet()
+	} else {
+		ackIntents = make(map[string]bool)
 	}
 	var policyErr error
 	if hasRun {
@@ -308,6 +278,10 @@ func (d *Daemon) executeQueueEvent(ctx context.Context, ev QueueEvent, handoffQu
 	if policyErr == nil {
 		evPolicy, policyErr = decodeRunPolicy(ev.PolicyJSON, "", nil)
 	}
+	var interruptedPolicy InterruptedRecoveryPolicy
+	if policyErr == nil {
+		interruptedPolicy, policyErr = d.effectiveInterruptedPolicy(run.InterruptedPolicy, ev.InterruptedPolicy)
+	}
 	if policyErr != nil {
 		closeOwner()
 		d.store.RecordEvent(ctx, "scheduler", "open_error", ev.SessionID, "invalid queue event policy", policyErr.Error(), map[string]any{"eventId": ev.ID})
@@ -317,13 +291,49 @@ func (d *Daemon) executeQueueEvent(ctx context.Context, ev QueueEvent, handoffQu
 		return
 	}
 
+	model := strings.TrimSpace(ev.Model)
+	if model == "" {
+		model = d.cfg.Model
+	}
+
+	var autoAckRun SupervisedRun
+	if hasRun {
+		autoAckRun = run
+	}
+	var autoContinuedTools []InterruptedToolSummary
 	if raw.Exists && !raw.Uninitialized {
+		// Never synthesize sandbox proof from an incoming queue event's ExecMode
+		// when !hasRun: an existing on-disk session DB without a settled
+		// supervised_runs row stays strictly fail-closed for read_only_bash.
 		verdict := CheckRecoverySafety(ctx, SafetyCheckInput{
-			SessionDB:           ev.SessionDB,
-			JournalDir:          ev.JournalDir,
-			Raw:                 raw,
-			AcknowledgedIntents: ackIntents,
+			SessionDB:                ev.SessionDB,
+			JournalDir:               ev.JournalDir,
+			Raw:                      raw,
+			AcknowledgedIntents:      ackIntents,
+			InterruptedPolicy:        interruptedPolicy,
+			ConversationSandboxModes: buildConversationSandboxModes(run, raw),
 		})
+		if verdict.Safe && hasRun && hasReadOnlyBashAutoContinue(verdict.AutoContinuedTools) {
+			runActivePol, _, decErr := decodeRunPolicies(run)
+			if decErr != nil {
+				closeOwner()
+				d.store.RecordEvent(ctx, "scheduler", "open_error", ev.SessionID, "invalid run policy snapshot", decErr.Error(), map[string]any{"eventId": ev.ID})
+				if _, sErr := d.store.SettleQueueEvent(ctx, ev.ID, QueueStatusFailed, "", decErr.Error()); sErr != nil {
+					d.recordPersistError(ctx, "scheduler", "SettleQueueEvent", ev.SessionID, sErr, map[string]any{"eventId": ev.ID, "status": QueueStatusFailed})
+				}
+				return
+			}
+			var fpErr error
+			verdict, fpErr = d.verifyReadOnlyBashAutoContinue(ctx, run, raw, runActivePol, ev.CWD, ev.JournalDir, model, ackIntents, interruptedPolicy, verdict)
+			if fpErr != nil {
+				closeOwner()
+				d.store.RecordEvent(ctx, "scheduler", "open_error", ev.SessionID, "failed to verify read-only bash fingerprints", fpErr.Error(), map[string]any{"eventId": ev.ID})
+				if _, sErr := d.store.SettleQueueEvent(ctx, ev.ID, QueueStatusFailed, "", fpErr.Error()); sErr != nil {
+					d.recordPersistError(ctx, "scheduler", "SettleQueueEvent", ev.SessionID, sErr, map[string]any{"eventId": ev.ID, "status": QueueStatusFailed})
+				}
+				return
+			}
+		}
 		if !verdict.Safe {
 			closeOwner()
 			if !hasRun {
@@ -341,6 +351,7 @@ func (d *Daemon) executeQueueEvent(ctx context.Context, ev QueueEvent, handoffQu
 					ActiveExecMode:        ev.ExecMode,
 					PolicySnapshotVersion: snapVer,
 					ActivePolicyJSON:      ev.PolicyJSON,
+					InterruptedPolicy:     ev.InterruptedPolicy,
 					BaseTurnKey:           ev.ID,
 					ActiveAttemptKey:      ev.ID,
 				}); uErr != nil {
@@ -348,27 +359,28 @@ func (d *Daemon) executeQueueEvent(ctx context.Context, ev QueueEvent, handoffQu
 					return
 				}
 			}
-			if _, _, tErr := d.store.TransitionNeedsAttention(ctx, ev.SessionID, verdict.Reason, verdict.Details); tErr != nil {
+			if _, _, tErr := d.store.TransitionNeedsAttention(ctx, ev.SessionID, verdict.Reason, verdict.Details, verdict.InterruptedTools...); tErr != nil {
 				d.recordPersistError(ctx, "scheduler", "TransitionNeedsAttention", ev.SessionID, tErr, map[string]any{"eventId": ev.ID, "reason": verdict.Reason})
 				return
 			}
-			d.store.RecordEvent(ctx, "scheduler", "needs_attention", ev.SessionID, "queued task blocked recovery", verdict.Details, map[string]any{
+			meta := map[string]any{
 				"eventId":         ev.ID,
 				"reason":          verdict.Reason,
 				"blockingIntents": verdict.BlockingIntents,
-			})
+			}
+			if len(verdict.InterruptedTools) > 0 {
+				meta["interruptedTools"] = verdict.InterruptedTools
+			}
+			d.store.RecordEvent(ctx, "scheduler", "needs_attention", ev.SessionID, "queued task blocked recovery", verdict.Details, meta)
 			if _, sErr := d.store.SettleQueueEvent(ctx, ev.ID, QueueStatusNeedsAttention, "", verdict.Details); sErr != nil {
 				d.recordPersistError(ctx, "scheduler", "SettleQueueEvent", ev.SessionID, sErr, map[string]any{"eventId": ev.ID, "status": QueueStatusNeedsAttention})
 			}
 			return
 		}
+		autoContinuedTools = verdict.AutoContinuedTools
 	}
 
-	model := strings.TrimSpace(ev.Model)
-	if model == "" {
-		model = d.cfg.Model
-	}
-
+	openAckIntents := mergeAcknowledgedIntents(ackIntents, autoContinuedTools)
 	sess, err := d.factory.OpenSession(ctx, SessionOpenParams{
 		SessionID:           ev.SessionID,
 		SessionDB:           ev.SessionDB,
@@ -379,7 +391,7 @@ func (d *Daemon) executeQueueEvent(ctx context.Context, ev QueueEvent, handoffQu
 		Model:               model,
 		Policy:              evPolicy,
 		Owner:               owner,
-		AcknowledgedIntents: ackIntents,
+		AcknowledgedIntents: openAckIntents,
 	})
 	if err != nil {
 		d.store.RecordEvent(ctx, "scheduler", "open_error", ev.SessionID, "failed to open queue session", err.Error(), nil)
@@ -391,6 +403,19 @@ func (d *Daemon) executeQueueEvent(ctx context.Context, ev QueueEvent, handoffQu
 	}
 	owner = nil // consumed by sess
 
+	if len(autoContinuedTools) > 0 {
+		if ackErr := d.handleAutoContinuedTools(ctx, ev.SessionID, "scheduler", interruptedPolicy, hasRun, &autoAckRun, ackIntents, autoContinuedTools); ackErr != nil {
+			if closeErr := sess.Close(); closeErr != nil {
+				d.recordPersistError(ctx, "scheduler", "CloseSession", ev.SessionID, closeErr, map[string]any{"eventId": ev.ID})
+				ackErr = errors.Join(ackErr, closeErr)
+			}
+			if _, sErr := d.store.SettleQueueEvent(ctx, ev.ID, QueueStatusFailed, "", ackErr.Error()); sErr != nil {
+				d.recordPersistError(ctx, "scheduler", "SettleQueueEvent", ev.SessionID, sErr, map[string]any{"eventId": ev.ID, "status": QueueStatusFailed})
+			}
+			return
+		}
+	}
+
 	// Register supervised_runs ONLY AFTER session_db actually exists on disk!
 	snapVer, snapJSON := extractPolicySnapshot(sess)
 	if err := d.store.UpsertSupervisedRun(ctx, SupervisedRun{
@@ -400,11 +425,13 @@ func (d *Daemon) executeQueueEvent(ctx context.Context, ev QueueEvent, handoffQu
 		CWD:                     ev.CWD,
 		Source:                  "queue",
 		State:                   RunStateActive,
+		AcknowledgedIntentsJSON: autoAckRun.AcknowledgedIntentsJSON,
 		Model:                   sess.Model(),
 		ActiveExecMode:          sess.ExecMode(),
 		ActiveSandboxPolicyJSON: sess.SandboxPolicyJSON(),
 		PolicySnapshotVersion:   snapVer,
 		ActivePolicyJSON:        snapJSON,
+		InterruptedPolicy:       ev.InterruptedPolicy,
 		BaseTurnKey:             ev.ID,
 		ActiveAttemptKey:        ev.ID,
 	}); err != nil {

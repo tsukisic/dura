@@ -436,6 +436,7 @@ func (m *model) hostResult(result hostDone) {
 		m.loadInputHistory()
 		m.following = true
 		m.usage = agent.Usage{}
+		m.layout()
 		m.refresh()
 	}
 	m.updateCurrentModel("")

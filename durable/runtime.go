@@ -16,9 +16,9 @@ import (
 	"modernc.org/sqlite"
 )
 
-// Version 9 supports one primary receipt and multiple submissions per generation.
-// Databases at any other version must be rebuilt.
-const schemaVersion = 9
+// Version 10 adds partial_output on tools for bounded ReplayUnsafe crash output.
+// Version 9 databases are migrated in place on Open; older databases must be rebuilt.
+const schemaVersion = 10
 
 const schema = `
 CREATE TABLE conversations (
@@ -86,6 +86,7 @@ CREATE TABLE tools (
 	error TEXT NOT NULL DEFAULT '',
 	snapshot_ref TEXT NOT NULL DEFAULT '',
 	canonical_path TEXT NOT NULL DEFAULT '',
+	partial_output TEXT NOT NULL DEFAULT '',
 	PRIMARY KEY (task_id, key),
 	FOREIGN KEY (task_id, conversation_id) REFERENCES tasks(id, conversation_id)
 );
@@ -414,6 +415,13 @@ func (r *Runtime) initialize(ctx context.Context, journalMode string) error {
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO conversations (id, kind, status, created_at)
 			VALUES ('root', 'root', 'active', 0)`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version=%d", schemaVersion)); err != nil {
+			return err
+		}
+	case 9:
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE tools ADD COLUMN partial_output TEXT NOT NULL DEFAULT ''`); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version=%d", schemaVersion)); err != nil {

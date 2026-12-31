@@ -399,7 +399,8 @@ func TestToolBatchProcessCrashAndReopen(t *testing.T) {
 		if result.ToolCallID != name+"-call" || result.IsError != (name == "unsafe") {
 			t.Fatalf("tool result %d = %v", i, result)
 		}
-		if name == "unsafe" && !strings.Contains(result.Content[0].Text, "external outcome unknown") {
+		if name == "unsafe" && (!strings.Contains(result.Content[0].Text, "[Tool execution interrupted]") ||
+			!strings.Contains(result.Content[0].Text, "Do NOT blindly re-run")) {
 			t.Fatalf("unsafe result = %v", result)
 		}
 	}

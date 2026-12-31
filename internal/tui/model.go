@@ -55,6 +55,7 @@ type model struct {
 	images          []agent.Block
 	viewport        viewport.Model
 	transcript      transcript
+	activePlan      []sdk.PlanEntry
 	panel           *panel
 	sessionStatus   sdk.SessionStatus
 	statusRequest   uint64
@@ -335,6 +336,10 @@ func (m *model) event(ev agent.Event) {
 		m.transcript.toolEvent(ev)
 		if ev.Type == agent.EventToolExecutionEnd {
 			m.activity = "Working"
+			if preview, ok := planPreviewFromToolEnd(ev); ok {
+				m.applyPlanPreview(preview)
+				m.layout()
+			}
 		} else {
 			m.activity = "Running tool"
 		}
@@ -384,6 +389,7 @@ func (m *model) event(ev agent.Event) {
 	case agent.EventBranchChanged:
 		if ev.Error == "" {
 			m.loadHistory()
+			m.layout()
 			m.following = true
 			m.usage = agent.Usage{}
 			m.updateCurrentModel("")

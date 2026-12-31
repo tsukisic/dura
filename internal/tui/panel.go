@@ -167,6 +167,9 @@ func (m *model) panelKey(msg tea.KeyPressMsg) tea.Cmd {
 	}
 	if p.key != nil {
 		if cmd, handled := p.key(key); handled {
+			if m.panel != p {
+				m.layout()
+			}
 			return cmd
 		}
 	}
@@ -316,7 +319,9 @@ func (m *model) selectPanelItem(y int) tea.Cmd {
 		return nil
 	}
 	if index == p.index && p.items[index].action != nil {
-		return p.items[index].action()
+		cmd := p.items[index].action()
+		m.layout()
+		return cmd
 	}
 	p.move(index - p.index)
 	return nil
@@ -324,6 +329,7 @@ func (m *model) selectPanelItem(y int) tea.Cmd {
 
 func (m *model) loadHistory() {
 	m.transcript = newTranscript()
+	m.activePlan = nil
 	m.contextUsed = int64(journal.EstimateInputTokens(agent.Request{Messages: m.convo.Messages()}))
 	if history, ok := m.convo.(treeConversation); ok {
 		entries := history.Entries()
@@ -333,6 +339,9 @@ func (m *model) loadHistory() {
 			for _, entry := range branch {
 				if entry.Message != nil {
 					m.transcript.completeWithPreview(entry.ID, *entry.Message, entry.ToolPreview)
+					if preview, ok := planPreviewFromMessage(*entry.Message, entry.ToolPreview); ok {
+						m.applyPlanPreview(preview)
+					}
 				} else if entry.BranchSummary != nil {
 					m.transcript.appendMessage(entry.ID, entry.BranchSummary.Message(), "Branch summary")
 				} else if entry.Compaction != nil {
@@ -344,6 +353,9 @@ func (m *model) loadHistory() {
 	}
 	for _, message := range m.convo.Messages() {
 		m.transcript.complete("", message)
+		if preview, ok := planPreviewFromMessage(message, nil); ok {
+			m.applyPlanPreview(preview)
+		}
 	}
 }
 

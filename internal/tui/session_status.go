@@ -90,8 +90,12 @@ func (m *model) sessionChanging() {
 	m.statusReady = false
 	m.sessionStatus = sdk.SessionStatus{}
 	m.transcript.recovery = nil
+	hadPlan := len(m.activePlan) > 0
+	m.activePlan = nil
 	if m.panel != nil && m.panel.tasks != nil {
 		m.panel = nil
+		m.layout()
+	} else if hadPlan && m.width > 0 && m.height > 0 {
 		m.layout()
 	}
 }

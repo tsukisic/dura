@@ -37,6 +37,8 @@ const supervisedRunsTableColumnsDDL = `
 	policy_snapshot_version INTEGER NOT NULL DEFAULT 0,
 	active_policy_json TEXT NOT NULL DEFAULT '',
 	pending_policy_json TEXT NOT NULL DEFAULT '',
+	interrupted_policy TEXT NOT NULL DEFAULT '',
+	interrupted_tools_json TEXT NOT NULL DEFAULT '[]',
 	base_turn_key TEXT NOT NULL DEFAULT '',
 	active_attempt_key TEXT NOT NULL DEFAULT '',
 	attempt_count INTEGER NOT NULL DEFAULT 0,
@@ -71,6 +73,7 @@ CREATE TABLE IF NOT EXISTS scheduled_jobs (
 	exec_mode TEXT NOT NULL DEFAULT 'workspace-write',
 	model TEXT NOT NULL DEFAULT '',
 	policy_json TEXT NOT NULL DEFAULT '',
+	interrupted_policy TEXT NOT NULL DEFAULT '',
 	enabled INTEGER NOT NULL DEFAULT 1,
 	next_run_at TEXT NOT NULL,
 	last_run_at TEXT NOT NULL DEFAULT '',
@@ -86,6 +89,7 @@ CREATE TABLE IF NOT EXISTS event_queue (
 	exec_mode TEXT NOT NULL DEFAULT 'workspace-write',
 	model TEXT NOT NULL DEFAULT '',
 	policy_json TEXT NOT NULL DEFAULT '',
+	interrupted_policy TEXT NOT NULL DEFAULT '',
 	status TEXT NOT NULL DEFAULT 'queued',
 	session_id TEXT NOT NULL DEFAULT '',
 	session_db TEXT NOT NULL DEFAULT '',
@@ -147,33 +151,35 @@ func IsTerminalRunState(state string) bool {
 
 // SupervisedRun mirrors one row in daemon.db's supervised_runs table.
 type SupervisedRun struct {
-	SessionID                string `json:"sessionId"`
-	SessionDB                string `json:"sessionDb"`
-	JournalDir               string `json:"journalDir,omitempty"`
-	CWD                      string `json:"cwd,omitempty"`
-	Source                   string `json:"source"`
-	State                    string `json:"state"`
-	Reason                   string `json:"reason,omitempty"`
-	IncidentSeq              int    `json:"incidentSeq"`
-	AcknowledgedIntentsJSON  string `json:"acknowledgedIntentsJson,omitempty"`
-	Model                    string `json:"model,omitempty"`
-	ThinkingLevel            string `json:"thinkingLevel,omitempty"`
-	ApprovalMode             string `json:"approvalMode,omitempty"`
-	ActiveExecMode           string `json:"activeExecMode"`
-	ActiveSandboxPolicyJSON  string `json:"activeSandboxPolicyJson,omitempty"`
-	PendingExecMode          string `json:"pendingExecMode,omitempty"`
-	PendingSandboxPolicyJSON string `json:"pendingSandboxPolicyJson,omitempty"`
-	PolicySnapshotVersion    int    `json:"policySnapshotVersion,omitempty"`
-	ActivePolicyJSON         string `json:"activePolicyJson,omitempty"`
-	PendingPolicyJSON        string `json:"pendingPolicyJson,omitempty"`
-	BaseTurnKey              string `json:"baseTurnKey,omitempty"`
-	ActiveAttemptKey         string `json:"activeAttemptKey,omitempty"`
-	AttemptCount             int    `json:"attemptCount"`
-	NextRetryAt              string `json:"nextRetryAt,omitempty"`
-	EphemeralMCPBound        bool   `json:"ephemeralMcpBound"`
-	LastError                string `json:"lastError,omitempty"`
-	CreatedAt                string `json:"createdAt"`
-	UpdatedAt                string `json:"updatedAt"`
+	SessionID                string                    `json:"sessionId"`
+	SessionDB                string                    `json:"sessionDb"`
+	JournalDir               string                    `json:"journalDir,omitempty"`
+	CWD                      string                    `json:"cwd,omitempty"`
+	Source                   string                    `json:"source"`
+	State                    string                    `json:"state"`
+	Reason                   string                    `json:"reason,omitempty"`
+	IncidentSeq              int                       `json:"incidentSeq"`
+	AcknowledgedIntentsJSON  string                    `json:"acknowledgedIntentsJson,omitempty"`
+	Model                    string                    `json:"model,omitempty"`
+	ThinkingLevel            string                    `json:"thinkingLevel,omitempty"`
+	ApprovalMode             string                    `json:"approvalMode,omitempty"`
+	ActiveExecMode           string                    `json:"activeExecMode"`
+	ActiveSandboxPolicyJSON  string                    `json:"activeSandboxPolicyJson,omitempty"`
+	PendingExecMode          string                    `json:"pendingExecMode,omitempty"`
+	PendingSandboxPolicyJSON string                    `json:"pendingSandboxPolicyJson,omitempty"`
+	PolicySnapshotVersion    int                       `json:"policySnapshotVersion,omitempty"`
+	ActivePolicyJSON         string                    `json:"activePolicyJson,omitempty"`
+	PendingPolicyJSON        string                    `json:"pendingPolicyJson,omitempty"`
+	InterruptedPolicy        InterruptedRecoveryPolicy `json:"interruptedPolicy,omitempty"`
+	InterruptedTools         []InterruptedToolSummary  `json:"interruptedTools,omitempty"`
+	BaseTurnKey              string                    `json:"baseTurnKey,omitempty"`
+	ActiveAttemptKey         string                    `json:"activeAttemptKey,omitempty"`
+	AttemptCount             int                       `json:"attemptCount"`
+	NextRetryAt              string                    `json:"nextRetryAt,omitempty"`
+	EphemeralMCPBound        bool                      `json:"ephemeralMcpBound"`
+	LastError                string                    `json:"lastError,omitempty"`
+	CreatedAt                string                    `json:"createdAt"`
+	UpdatedAt                string                    `json:"updatedAt"`
 }
 
 // AcknowledgedIntentSet decodes acknowledged_intents_json into a lookup map.
@@ -196,40 +202,42 @@ func (r SupervisedRun) AcknowledgedIntentSet() map[string]bool {
 
 // ScheduledJob mirrors one row in daemon.db's scheduled_jobs table.
 type ScheduledJob struct {
-	ID         string `json:"id"`
-	Name       string `json:"name,omitempty"`
-	Schedule   string `json:"schedule"`
-	CWD        string `json:"cwd"`
-	Prompt     string `json:"prompt"`
-	ExecMode   string `json:"execMode"`
-	Model      string `json:"model,omitempty"`
-	PolicyJSON string `json:"policyJson,omitempty"`
-	Enabled    bool   `json:"enabled"`
-	NextRunAt  string `json:"nextRunAt"`
-	LastRunAt  string `json:"lastRunAt,omitempty"`
-	CreatedAt  string `json:"createdAt"`
-	UpdatedAt  string `json:"updatedAt"`
+	ID                string                    `json:"id"`
+	Name              string                    `json:"name,omitempty"`
+	Schedule          string                    `json:"schedule"`
+	CWD               string                    `json:"cwd"`
+	Prompt            string                    `json:"prompt"`
+	ExecMode          string                    `json:"execMode"`
+	Model             string                    `json:"model,omitempty"`
+	PolicyJSON        string                    `json:"policyJson,omitempty"`
+	InterruptedPolicy InterruptedRecoveryPolicy `json:"interruptedPolicy,omitempty"`
+	Enabled           bool                      `json:"enabled"`
+	NextRunAt         string                    `json:"nextRunAt"`
+	LastRunAt         string                    `json:"lastRunAt,omitempty"`
+	CreatedAt         string                    `json:"createdAt"`
+	UpdatedAt         string                    `json:"updatedAt"`
 }
 
 // QueueEvent mirrors one row in daemon.db's event_queue table.
 type QueueEvent struct {
-	ID               string `json:"id"`
-	JobID            string `json:"jobId,omitempty"`
-	CWD              string `json:"cwd"`
-	Prompt           string `json:"prompt"`
-	ExecMode         string `json:"execMode"`
-	Model            string `json:"model,omitempty"`
-	PolicyJSON       string `json:"policyJson,omitempty"`
-	Status           string `json:"status"`
-	SessionID        string `json:"sessionId,omitempty"`
-	SessionDB        string `json:"sessionDb,omitempty"`
-	JournalDir       string `json:"journalDir,omitempty"`
-	ActiveAttemptKey string `json:"activeAttemptKey,omitempty"`
-	ResultSummary    string `json:"resultSummary,omitempty"`
-	Error            string `json:"error,omitempty"`
-	CreatedAt        string `json:"createdAt"`
-	UpdatedAt        string `json:"updatedAt"`
-	SettledAt        string `json:"settledAt,omitempty"`
+	ID                string                    `json:"id"`
+	JobID             string                    `json:"jobId,omitempty"`
+	CWD               string                    `json:"cwd"`
+	Prompt            string                    `json:"prompt"`
+	ExecMode          string                    `json:"execMode"`
+	Model             string                    `json:"model,omitempty"`
+	PolicyJSON        string                    `json:"policyJson,omitempty"`
+	InterruptedPolicy InterruptedRecoveryPolicy `json:"interruptedPolicy,omitempty"`
+	Status            string                    `json:"status"`
+	SessionID         string                    `json:"sessionId,omitempty"`
+	SessionDB         string                    `json:"sessionDb,omitempty"`
+	JournalDir        string                    `json:"journalDir,omitempty"`
+	ActiveAttemptKey  string                    `json:"activeAttemptKey,omitempty"`
+	ResultSummary     string                    `json:"resultSummary,omitempty"`
+	Error             string                    `json:"error,omitempty"`
+	CreatedAt         string                    `json:"createdAt"`
+	UpdatedAt         string                    `json:"updatedAt"`
+	SettledAt         string                    `json:"settledAt,omitempty"`
 }
 
 // DaemonEvent mirrors one row in daemon.db's daemon_events table.
@@ -252,11 +260,26 @@ type dbTableVersion struct {
 	dataVersion int64
 }
 
+type pendingDaemonEvent struct {
+	seq   uint64
+	event DaemonEvent
+}
+
 // Store owns the SQLite WAL daemon.db state for durad.
 type Store struct {
 	mu   sync.Mutex
 	path string
 	db   *sql.DB
+
+	// Ordered in-process event observer state. Lock hierarchy is strictly
+	// s.mu -> s.eventPubMu; observer callbacks always run outside both locks.
+	eventPubMu        sync.Mutex
+	eventPubCond      *sync.Cond
+	onEvent           func(DaemonEvent)
+	pendingEvents     []pendingDaemonEvent
+	enqueuedEventSeq  uint64
+	publishedEventSeq uint64
+	drainingEvents    bool
 
 	// In-process table mutation counters (guarded by mu).
 	runsSeq  uint64
@@ -362,6 +385,9 @@ func OpenStore(ctx context.Context, path string) (*Store, error) {
 	if err := migrateDaemonPolicyColumns(ctx, db); err != nil {
 		return nil, errors.Join(fmt.Errorf("daemon: migrate policy columns: %w", err), db.Close())
 	}
+	if err := ensureLoopsSchema(ctx, db); err != nil {
+		return nil, errors.Join(fmt.Errorf("daemon: initialize durable_loops schema: %w", err), db.Close())
+	}
 	return &Store{path: abs, db: db}, nil
 }
 
@@ -413,6 +439,8 @@ func migrateDaemonPolicyColumns(ctx context.Context, db *sql.DB) error {
 		{"policy_snapshot_version", `ALTER TABLE supervised_runs ADD COLUMN policy_snapshot_version INTEGER NOT NULL DEFAULT 0`},
 		{"active_policy_json", `ALTER TABLE supervised_runs ADD COLUMN active_policy_json TEXT NOT NULL DEFAULT ''`},
 		{"pending_policy_json", `ALTER TABLE supervised_runs ADD COLUMN pending_policy_json TEXT NOT NULL DEFAULT ''`},
+		{"interrupted_policy", `ALTER TABLE supervised_runs ADD COLUMN interrupted_policy TEXT NOT NULL DEFAULT ''`},
+		{"interrupted_tools_json", `ALTER TABLE supervised_runs ADD COLUMN interrupted_tools_json TEXT NOT NULL DEFAULT '[]'`},
 	}); err != nil {
 		return err
 	}
@@ -421,11 +449,13 @@ func migrateDaemonPolicyColumns(ctx context.Context, db *sql.DB) error {
 	}
 	if err := migrateTableColumns(ctx, db, "scheduled_jobs", []columnMigration{
 		{"policy_json", `ALTER TABLE scheduled_jobs ADD COLUMN policy_json TEXT NOT NULL DEFAULT ''`},
+		{"interrupted_policy", `ALTER TABLE scheduled_jobs ADD COLUMN interrupted_policy TEXT NOT NULL DEFAULT ''`},
 	}); err != nil {
 		return err
 	}
 	return migrateTableColumns(ctx, db, "event_queue", []columnMigration{
 		{"policy_json", `ALTER TABLE event_queue ADD COLUMN policy_json TEXT NOT NULL DEFAULT ''`},
+		{"interrupted_policy", `ALTER TABLE event_queue ADD COLUMN interrupted_policy TEXT NOT NULL DEFAULT ''`},
 	})
 }
 
@@ -525,9 +555,14 @@ func boolToInt(v bool) int {
 	return 0
 }
 
+// sortableRFC3339Nano uses fixed 9-digit fractional seconds so SQLite string
+// comparisons (<=, ORDER BY) are strictly monotonic with chronological time
+// (unlike time.RFC3339Nano, which strips trailing zeros and makes ".12345Z" > ".123451Z").
+const sortableRFC3339Nano = "2006-01-02T15:04:05.000000000Z"
+
 func formatTS(t time.Time) string {
 	if t.IsZero() {
 		return ""
 	}
-	return t.UTC().Format(time.RFC3339Nano)
+	return t.UTC().Format(sortableRFC3339Nano)
 }

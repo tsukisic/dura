@@ -332,8 +332,14 @@ func TestACPElicitationAskUserExposure(t *testing.T) {
 	if slices.Contains(plainTools, "ask_user") {
 		t.Fatalf("ask_user must not be offered without elicitation.form: %v", plainTools)
 	}
-	if !slices.Contains(plainTools, "update_plan") {
-		t.Fatalf("update_plan must be offered to ACP sessions: %v", plainTools)
+	planCount := 0
+	for _, name := range plainTools {
+		if name == "update_plan" {
+			planCount++
+		}
+	}
+	if planCount != 1 {
+		t.Fatalf("update_plan must be offered exactly once to ACP sessions, got %d in %v", planCount, plainTools)
 	}
 
 	// 2. A capable client gets ask_user and can answer the form.

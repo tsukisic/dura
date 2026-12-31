@@ -20,7 +20,7 @@ import (
 var (
 	ErrSessionInUseByPeers        = errors.New("daemon: session has other attached connections")
 	ErrSessionOwnedByWorkers      = errors.New("daemon: session is owned by an active supervisor or queue run")
-	ErrNotActiveDriver            = errors.New("daemon: another connection is actively driving this session")
+	ErrNotActiveDriver            = acp.ErrNotActiveDriver
 	ErrIncompatibleHostMCP        = errors.New("daemon: incompatible host MCP configuration for shared session")
 	ErrIncompatibleAdditionalDirs = errors.New("daemon: incompatible additionalDirectories for shared session")
 )

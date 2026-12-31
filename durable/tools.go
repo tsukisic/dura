@@ -59,10 +59,11 @@ const (
 
 // ToolRecord is the durable index row for one logical tool effect.
 type ToolRecord struct {
-	Intent ToolIntent
-	Status ToolStatus
-	Result json.RawMessage
-	Error  string
+	Intent        ToolIntent
+	Status        ToolStatus
+	Result        json.RawMessage
+	Error         string
+	PartialOutput string
 }
 
 // GetToolRecord reads the durable index row for taskID/key.
@@ -76,11 +77,11 @@ func (tx *Tx) GetToolRecord(taskID TaskID, key string) (ToolRecord, error) {
 		result    []byte
 	)
 	err := tx.row(`SELECT task_id, key, conversation_id, intent_id, name, arguments, replay,
-		status, result, error, snapshot_ref, canonical_path
+		status, result, error, snapshot_ref, canonical_path, partial_output
 		FROM tools WHERE task_id = ? AND key = ?`, taskID, key).
 		Scan(&record.Intent.TaskID, &record.Intent.Key, &record.Intent.ConversationID, &record.Intent.ID,
 			&record.Intent.Name, &arguments, &record.Intent.Replay, &record.Status, &result, &record.Error,
-			&record.Intent.SnapshotRef, &record.Intent.CanonicalPath)
+			&record.Intent.SnapshotRef, &record.Intent.CanonicalPath, &record.PartialOutput)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ToolRecord{}, ErrNotFound
 	}
@@ -147,18 +148,49 @@ func (tx *Tx) RecordToolIntent(intent ToolIntent) (ToolIntent, error) {
 	return intent, nil
 }
 
+// UpdateToolPartialOutput persists bounded streaming output for an unsettled
+// tool intent without advancing commit_seq. It returns ErrNotFound when no
+// matching in-flight intent exists (for example, once settled).
+func (tx *Tx) UpdateToolPartialOutput(taskID TaskID, key, partial string) error {
+	if err := tx.check(); err != nil {
+		return err
+	}
+	if err := tx.awaitPublication(nil); err != nil {
+		return err
+	}
+	const query = `UPDATE tools SET partial_output = ? WHERE task_id = ? AND key = ? AND status = 'intent'`
+	result, err := tx.sql.ExecContext(tx.ctx, query, partial, taskID, key)
+	if err != nil {
+		return err
+	}
+	tx.recordSQL(query, []any{partial, taskID, key})
+	count, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 // SettleToolIntent writes the terminal receipt for a recorded intent.
+// Completed, failed, and skipped settlements clear partial_output; interrupted
+// settlements preserve partial_output for post-crash inspection.
 func (tx *Tx) SettleToolIntent(taskID TaskID, key string, status ToolStatus, result json.RawMessage, errMsg string) error {
 	if err := tx.check(); err != nil {
 		return err
 	}
 	switch status {
-	case ToolCompleted, ToolFailed, ToolInterrupted, ToolSkipped:
+	case ToolCompleted, ToolFailed, ToolSkipped:
+		return tx.mutateReturningRowCount(`UPDATE tools SET status = ?, result = ?, error = ?, partial_output = ''
+			WHERE task_id = ? AND key = ? AND status = 'intent'`, status, []byte(result), errMsg, taskID, key)
+	case ToolInterrupted:
+		return tx.mutateReturningRowCount(`UPDATE tools SET status = ?, result = ?, error = ?
+			WHERE task_id = ? AND key = ? AND status = 'intent'`, status, []byte(result), errMsg, taskID, key)
 	default:
 		return fmt.Errorf("durable: invalid terminal tool status %q", status)
 	}
-	return tx.mutateReturningRowCount(`UPDATE tools SET status = ?, result = ?, error = ?
-		WHERE task_id = ? AND key = ? AND status = 'intent'`, status, []byte(result), errMsg, taskID, key)
 }
 
 // DeleteToolIntent removes an unsettled intent, for example when a tool parks

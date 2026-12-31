@@ -114,8 +114,8 @@ func TestOwnerHandleAcquireInspectConsumeAndRetain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("retained.InspectRaw: %v", err)
 	}
-	if !raw2.Exists || raw2.SchemaVersion != 9 {
-		t.Fatalf("retained.InspectRaw = %+v, want Exists=true SchemaVersion=9", raw2)
+	if !raw2.Exists || raw2.SchemaVersion != 10 {
+		t.Fatalf("retained.InspectRaw = %+v, want Exists=true SchemaVersion=10", raw2)
 	}
 	if _, ok := raw2.Document("test.doc"); !ok {
 		t.Fatal("expected test.doc in InspectRaw documents")
@@ -194,8 +194,8 @@ func TestInspectRawTerminalSchemaAndNoMutation(t *testing.T) {
 		}
 	})
 
-	t.Run("v9_full_read", func(t *testing.T) {
-		p := filepath.Join(t.TempDir(), "v9.sqlite")
+	t.Run("v10_full_read", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "v10.sqlite")
 		r, err := durable.Open(p)
 		if err != nil {
 			t.Fatal(err)
@@ -265,21 +265,21 @@ func TestInspectRawTerminalSchemaAndNoMutation(t *testing.T) {
 		}
 		t.Cleanup(func() {
 			if err := owner.Close(); err != nil {
-				t.Errorf("owner.Close v9: %v", err)
+				t.Errorf("owner.Close v10: %v", err)
 			}
 		})
 		raw, err := owner.InspectRaw(ctx)
 		if err != nil {
-			t.Fatalf("InspectRaw v9: %v", err)
+			t.Fatalf("InspectRaw v10: %v", err)
 		}
-		if raw.SchemaVersion != 9 || raw.Uninitialized {
-			t.Fatalf("unexpected v9 header: %+v", raw)
+		if raw.SchemaVersion != 10 || raw.Uninitialized {
+			t.Fatalf("unexpected v10 header: %+v", raw)
 		}
 		if len(raw.Tasks) != 1 || raw.Tasks[0].ConversationID != durable.RootConversationID {
-			t.Fatalf("unexpected v9 tasks: %+v", raw.Tasks)
+			t.Fatalf("unexpected v10 tasks: %+v", raw.Tasks)
 		}
 		if len(raw.Conversations) != 2 {
-			t.Fatalf("unexpected v9 conversations: %+v", raw.Conversations)
+			t.Fatalf("unexpected v10 conversations: %+v", raw.Conversations)
 		}
 		rootEntries := raw.ConversationEntries(durable.RootConversationID)
 		if len(rootEntries) != 1 || rootEntries[0].ID != "e1" {
@@ -319,13 +319,13 @@ func TestInspectRawTerminalSchemaAndNoMutation(t *testing.T) {
 		if err := db2.QueryRow("SELECT status FROM tasks WHERE id = ?", int64(taskID)).Scan(&status); err != nil {
 			t.Fatal(err)
 		}
-		if uv != 9 || status == "running" {
+		if uv != 10 || status == "running" {
 			t.Fatalf("InspectRaw mutated DB: user_version=%d status=%q", uv, status)
 		}
 	})
 
 	t.Run("unsupported_versions_rejected", func(t *testing.T) {
-		for _, version := range []int{1, 4, 6, 7, 8, 10} {
+		for _, version := range []int{1, 4, 6, 7, 8, 11} {
 			p := filepath.Join(t.TempDir(), "legacy.sqlite")
 			db, err := sql.Open("sqlite", p)
 			if err != nil {

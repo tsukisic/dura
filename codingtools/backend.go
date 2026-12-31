@@ -43,12 +43,13 @@ func ToolNames(mode Mode) ([]string, error) {
 
 // CommandResult captures the outcome of running a shell command on a Backend.
 type CommandResult struct {
-	Output      string
-	ExitCode    int
-	TimedOut    bool
-	Canceled    bool
-	Interrupted error
-	Elapsed     time.Duration
+	Output       string
+	ExitCode     int
+	ExitObserved bool
+	TimedOut     bool
+	Canceled     bool
+	Interrupted  error
+	Elapsed      time.Duration
 }
 
 // Backend abstracts confined workspace file and command execution so host-confined
@@ -678,11 +679,16 @@ func (b *RestrictedHostBackend) RunCommand(ctx context.Context, command string, 
 	if proc.interrupted != nil {
 		res.TimedOut = errors.Is(context.Cause(ctx), errBashTimeout)
 		res.Canceled = !res.TimedOut
+		res.ExitObserved = proc.exitObserved
+		if proc.exitObserved {
+			res.ExitCode = exitCode(proc.waitErr)
+		}
 		return res, nil
 	}
 	if proc.outputErr != nil {
 		return res, proc.outputErr
 	}
+	res.ExitObserved = proc.exitObserved
 	res.ExitCode = exitCode(proc.waitErr)
 	return res, nil
 }
@@ -821,6 +827,9 @@ func backendBash(ctx context.Context, b Backend, raw json.RawMessage, update fun
 		status := "Command aborted"
 		if res.TimedOut {
 			status = fmt.Sprintf("Command timed out after %g seconds", timeout.Seconds())
+			if res.ExitObserved {
+				status += fmt.Sprintf(". The shell exited with code %d, but background processes it started kept the output open until the timeout.", res.ExitCode)
+			}
 		}
 		return nil, fmt.Errorf("%s: %w", withStatus(res.Output, status), res.Interrupted)
 	}

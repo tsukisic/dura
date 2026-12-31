@@ -95,29 +95,37 @@ func TestResolveSessionPolicy_OpenSandboxSnapshotReconciliation(t *testing.T) {
 	})
 }
 
-func TestCheckRecoverySafety_BlocksUnsettledSandboxExecReplayUnsafeIntent(t *testing.T) {
+func TestCheckRecoverySafety_AutoContinuesUnsettledSandboxExecReplayUnsafeIntent(t *testing.T) {
 	res := CheckRecoverySafety(context.Background(), SafetyCheckInput{
 		Raw: durable.RawInspection{
 			Exists: true,
 			Tools: []durable.RawToolRecord{
 				{
-					TaskID:       1,
-					Key:          "call-os-1",
-					IntentID:     "intent-sandbox-1",
-					Name:         policy.OpenSandboxToolName,
-					ReplayPolicy: durable.ReplayUnsafe,
-					Status:       durable.ToolIntentStatus,
+					TaskID:        1,
+					Key:           "call-os-1",
+					IntentID:      "intent-sandbox-1",
+					Name:          policy.OpenSandboxToolName,
+					Arguments:     json.RawMessage(`{"command":"pytest -q"}`),
+					PartialOutput: "running test 1...\n",
+					ReplayPolicy:  durable.ReplayUnsafe,
+					Status:        durable.ToolIntentStatus,
 				},
 			},
 		},
 	})
-	if res.Safe {
-		t.Fatal("expected CheckRecoverySafety Safe=false for unsettled sandbox_exec intent")
+	if !res.Safe {
+		t.Fatalf("expected CheckRecoverySafety Safe=true for unsettled sandbox_exec intent, got %+v", res)
 	}
-	if res.Reason != "replay_unsafe_interrupted" {
-		t.Fatalf("Reason = %q, want replay_unsafe_interrupted", res.Reason)
+	if len(res.BlockingIntents) != 0 || len(res.InterruptedTools) != 0 {
+		t.Fatalf("expected no blocking intents/tools, got blocking=%v interrupted=%+v", res.BlockingIntents, res.InterruptedTools)
 	}
-	if len(res.BlockingIntents) != 1 || res.BlockingIntents[0] != "intent-sandbox-1" {
-		t.Fatalf("BlockingIntents = %v, want [intent-sandbox-1]", res.BlockingIntents)
+	if len(res.AutoContinuedTools) != 1 {
+		t.Fatalf("AutoContinuedTools = %+v, want 1 entry", res.AutoContinuedTools)
+	}
+	got := res.AutoContinuedTools[0]
+	if got.IntentID != "intent-sandbox-1" || got.ToolName != policy.OpenSandboxToolName ||
+		got.Command != "pytest -q" || got.PartialOutput != "running test 1...\n" ||
+		got.AutoContinueKind != "opensandbox" || got.Status != string(durable.ToolIntentStatus) {
+		t.Fatalf("unexpected AutoContinuedTools[0] = %+v", got)
 	}
 }
