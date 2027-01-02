@@ -307,7 +307,7 @@ func TestIncrementalTopicRoutingAndAmbiguousSessionDefer(t *testing.T) {
 			score := 0.05
 			switch {
 			case slug == "media-pipeline" && strings.Contains(prompt, "帧对齐"):
-				score = 0.64
+				score = 0.78
 			case slug == "toolchain-ops" && strings.Contains(prompt, "出口 DNS"):
 				score = 0.81
 			}
@@ -358,15 +358,20 @@ func TestIncrementalTopicRoutingAndAmbiguousSessionDefer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if route2.AlreadyRouted || !route2.ShouldInject || len(route2.Hits) != 1 || route2.Hits[0].Slug != "toolchain-ops" || len(route2.Scores) != 4 || jevCalls.Load() != 2 {
+	if route2.AlreadyRouted || !route2.ShouldInject || len(route2.Hits) != 1 || route2.Hits[0].Slug != "toolchain-ops" || len(route2.Scores) != 3 || jevCalls.Load() != 2 {
 		t.Fatalf("expected only one newly relevant card, got route2=%+v calls=%d", route2, jevCalls.Load())
 	}
 
-	for _, prompt := range []string{"在吗", "继续", "好的", "可以", "继续,没看到回复"} {
+	lowSignalCalls := jevCalls.Load()
+	for _, prompt := range []string{"在吗", "继续", "好的", "可以", "收到", "继续吧", "ok", "thanks", "[image]", "[Image #1]"} {
 		route, err := engine.RouteTopics(t.Context(), TopicRouteInput{SessionID: "sess-vault", Scope: ctxRes.Scope, Prompt: prompt})
-		if err != nil || route.ShouldInject || len(route.Scores) != 4 {
-			t.Fatalf("low-scoring prompt %q: %+v err=%v", prompt, route, err)
+		if err != nil || route.ShouldInject || len(route.Scores) != 0 || jevCalls.Load() != lowSignalCalls {
+			t.Fatalf("low-signal prompt %q should skip routing without model call: %+v err=%v calls=%d", prompt, route, err, jevCalls.Load())
 		}
+	}
+	routeNonSignal, err := engine.RouteTopics(t.Context(), TopicRouteInput{SessionID: "sess-vault", Scope: ctxRes.Scope, Prompt: "继续,没看到回复"})
+	if err != nil || routeNonSignal.ShouldInject || len(routeNonSignal.Scores) != 3 {
+		t.Fatalf("low-scoring non-signal prompt: %+v err=%v", routeNonSignal, err)
 	}
 
 	// 2. Unambiguous single-repo workspace (gateway): SessionStart loads gateway,
@@ -416,13 +421,13 @@ func TestIncrementalTopicRoutingAndAmbiguousSessionDefer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fbRoute.JevDegraded == "" || !fbRoute.ShouldInject || len(fbRoute.Hits) != 0 {
-		t.Fatalf("expected only the degradation notice, got %+v", fbRoute)
+	if fbRoute.JevDegraded == "" || fbRoute.ShouldInject || fbRoute.AdditionalContext != "" || len(fbRoute.Hits) != 0 {
+		t.Fatalf("expected silent degradation metadata only, got %+v", fbRoute)
 	}
 
-	again, err := engine.RouteTopics(t.Context(), TopicRouteInput{SessionID: "sess-degraded", Scope: fbRoute.Scope, Prompt: "换个问题"})
-	if err != nil || again.JevDegraded == "" || again.ShouldInject {
-		t.Fatalf("expected degradation without a second notice: %+v err=%v", again, err)
+	again, err := engine.RouteTopics(t.Context(), TopicRouteInput{SessionID: "sess-degraded", Scope: fbRoute.Scope, Prompt: "换个完全不同的问题"})
+	if err != nil || again.JevDegraded == "" || again.ShouldInject || again.AdditionalContext != "" {
+		t.Fatalf("expected repeated silent degradation metadata only: %+v err=%v", again, err)
 	}
 
 	// 4. End-to-end hook wire format for Codex UserPromptSubmit & Antigravity PreInvocation.
@@ -439,9 +444,10 @@ func TestIncrementalTopicRoutingAndAmbiguousSessionDefer(t *testing.T) {
 		t.Fatalf("unexpected codex UserPromptSubmit hook output: %#v stderr=%s", codexOut, stderr.String())
 	}
 
+	agyHome := os.Getenv("HOME")
 	agyOut := hookDispatch(context.Background(), access,
 		hookRequest{host: hookHostAntigravity, event: hookPreInvocation},
-		hookPayload{ConversationID: "conv-agy-hook", WorkspacePaths: []string{"/tmp"}, LastUserInput: "多视角帧对齐"},
+		hookPayload{ConversationID: "conv-agy-hook", WorkspacePaths: []string{agyHome}, LastUserInput: "多视角帧对齐"},
 		&stderr,
 	)
 	steps, _ := agyOut["injectSteps"].([]any)
@@ -454,14 +460,14 @@ func TestIncrementalTopicRoutingAndAmbiguousSessionDefer(t *testing.T) {
 		payload hookPayload
 	}{
 		{hookRequest{host: hookHostCodex, event: hookUserPrompt}, hookPayload{SessionID: "sess-codex-hook", Cwd: "/tmp", Prompt: "出口 DNS 204 超时"}},
-		{hookRequest{host: hookHostAntigravity, event: hookPreInvocation}, hookPayload{ConversationID: "conv-agy-hook", WorkspacePaths: []string{"/tmp"}, EventID: "different-step", LastUserInput: "多视角帧对齐"}},
+		{hookRequest{host: hookHostAntigravity, event: hookPreInvocation}, hookPayload{ConversationID: "conv-agy-hook", WorkspacePaths: []string{agyHome}, EventID: "different-step", LastUserInput: "多视角帧对齐"}},
 	} {
 		if out := hookDispatch(t.Context(), access, sample.req, sample.payload, &stderr); out != nil || jevCalls.Load() != beforeReplay {
 			t.Fatalf("%s prompt replay: output=%v, calls=%d", sample.req.host, out, jevCalls.Load())
 		}
 	}
 	if out := hookDispatch(t.Context(), access, hookRequest{host: hookHostAntigravity, event: hookPreInvocation},
-		hookPayload{ConversationID: "conv-agy-hook", WorkspacePaths: []string{"/tmp"}, LastUserInput: "出口 DNS 204 超时"}, &stderr); out == nil {
+		hookPayload{ConversationID: "conv-agy-hook", WorkspacePaths: []string{agyHome}, LastUserInput: "出口 DNS 204 超时"}, &stderr); out == nil {
 		t.Fatalf("expected a card for the next Antigravity prompt: %v", out)
 	}
 
@@ -910,7 +916,7 @@ func TestSessionBudgetRecordsOnlyAdmittedCardsAndPreservesAlways(t *testing.T) {
 	fullRes, err := engine.RouteTopics(context.Background(), TopicRouteInput{
 		SessionID: "sess-full5",
 		Scope:     "global",
-		Prompt:    "任何问题",
+		Prompt:    "请再补一张相关主题卡",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1092,8 +1098,8 @@ func TestConcurrentRouteTopicsScoresOnceBatchesFullBodiesAndRejectsMalformedJev(
 	if err != nil {
 		t.Fatal(err)
 	}
-	if badRes.JevUsed || badRes.JevDegraded == "" || len(badRes.Hits) != 0 || !badRes.ShouldInject {
-		t.Fatalf("expected malformed HTTP 200 Jev response to report degradation, got %+v", badRes)
+	if badRes.JevUsed || badRes.JevDegraded == "" || len(badRes.Hits) != 0 || badRes.ShouldInject || badRes.AdditionalContext != "" {
+		t.Fatalf("expected malformed HTTP 200 Jev response to degrade silently, got %+v", badRes)
 	}
 }
 
@@ -1227,8 +1233,8 @@ func TestTopicRoutingOptionalChatModel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if badRes.JevUsed || !strings.Contains(badRes.JevDegraded, "缺少主题卡 beta") || len(badRes.Hits) != 0 {
-		t.Fatalf("expected missing key degradation, got %+v", badRes)
+	if badRes.JevUsed || !strings.Contains(badRes.JevDegraded, "缺少主题卡 beta") || len(badRes.Hits) != 0 || badRes.ShouldInject || badRes.AdditionalContext != "" {
+		t.Fatalf("expected missing key silent degradation, got %+v", badRes)
 	}
 
 	// Out-of-range score must degrade cleanly.
@@ -1241,7 +1247,7 @@ func TestTopicRoutingOptionalChatModel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rangeRes.JevUsed || !strings.Contains(rangeRes.JevDegraded, "非法分数") || len(rangeRes.Hits) != 0 {
-		t.Fatalf("expected out-of-range degradation, got %+v", rangeRes)
+	if rangeRes.JevUsed || !strings.Contains(rangeRes.JevDegraded, "非法分数") || len(rangeRes.Hits) != 0 || rangeRes.ShouldInject || rangeRes.AdditionalContext != "" {
+		t.Fatalf("expected out-of-range silent degradation, got %+v", rangeRes)
 	}
 }

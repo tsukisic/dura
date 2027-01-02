@@ -8,7 +8,9 @@ import (
 	"log"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -181,6 +183,189 @@ func (d sectionDoc) Render() string {
 		}
 	}
 	return strings.TrimSpace(strings.Join(parts, "\n\n"))
+}
+
+// sectionMeta is the optional inline metadata comment at the top of a
+// section body: <!-- key: family/kebab-case rev: 2 review_after: 2027-03-01 -->
+type sectionMeta struct {
+	Key         string
+	Rev         int
+	ReviewAfter string
+}
+
+type expiredReviewSection struct {
+	Heading     string
+	Key         string
+	ReviewAfter string
+}
+
+func normalizeSectionTopicKey(raw string) string {
+	raw = strings.ToLower(strings.TrimSpace(raw))
+	if raw == "" {
+		return ""
+	}
+	parts := strings.Split(raw, "/")
+	if len(parts) != 2 {
+		return ""
+	}
+	cleanSegment := func(seg string) string {
+		var b strings.Builder
+		prevDash := false
+		for _, r := range seg {
+			switch {
+			case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
+				b.WriteRune(r)
+				prevDash = false
+			case r == '-' || r == '_' || r == ' ' || r == '.' || r == '\t':
+				if b.Len() > 0 && !prevDash {
+					b.WriteByte('-')
+					prevDash = true
+				}
+			}
+		}
+		return strings.Trim(b.String(), "-")
+	}
+	family := cleanSegment(parts[0])
+	slug := cleanSegment(parts[1])
+	if family == "" || slug == "" {
+		return ""
+	}
+	return family + "/" + slug
+}
+
+func normalizeReviewAfter(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	at, err := time.Parse("2006-01-02", raw)
+	if err != nil {
+		return ""
+	}
+	return at.Format("2006-01-02")
+}
+
+// splitLeadingMetaComment peels one leading metadata HTML comment off body.
+func splitLeadingMetaComment(body string) (inner, rest string, ok bool) {
+	trimmed := strings.TrimLeft(body, "\r\n \t")
+	if !strings.HasPrefix(trimmed, "<!--") {
+		return "", "", false
+	}
+	end := strings.Index(trimmed, "-->")
+	if end < 0 {
+		return "", "", false
+	}
+	inner = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(trimmed[:end+3], "<!--"), "-->"))
+	if !looksLikeSectionMetaInner(inner) {
+		return "", "", false
+	}
+	rest = strings.TrimLeft(trimmed[end+3:], "\r\n \t")
+	return inner, rest, true
+}
+
+func looksLikeSectionMetaInner(inner string) bool {
+	for _, field := range strings.Fields(inner) {
+		label, _, found := strings.Cut(field, ":")
+		if !found {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(label)) {
+		case "key", "rev", "review_after":
+			return true
+		}
+	}
+	return false
+}
+
+func parseSectionMetaInner(inner string) sectionMeta {
+	var meta sectionMeta
+	fields := strings.Fields(inner)
+	for i := 0; i < len(fields); i++ {
+		label, value, found := strings.Cut(fields[i], ":")
+		if !found {
+			continue
+		}
+		label = strings.ToLower(strings.TrimSpace(label))
+		value = strings.TrimSpace(value)
+		if value == "" && i+1 < len(fields) && !strings.Contains(fields[i+1], ":") {
+			value = fields[i+1]
+			i++
+		}
+		switch label {
+		case "key":
+			if key := normalizeSectionTopicKey(value); key != "" {
+				meta.Key = key
+			}
+		case "rev":
+			if n, err := strconv.Atoi(strings.TrimSpace(value)); err == nil && n > 0 {
+				meta.Rev = n
+			}
+		case "review_after":
+			if date := normalizeReviewAfter(value); date != "" {
+				meta.ReviewAfter = date
+			}
+		}
+	}
+	return meta
+}
+
+func parseSectionMeta(body string) sectionMeta {
+	inner, _, ok := splitLeadingMetaComment(body)
+	if !ok {
+		return sectionMeta{}
+	}
+	return parseSectionMetaInner(inner)
+}
+
+func formatSectionMeta(meta sectionMeta) string {
+	var parts []string
+	if key := normalizeSectionTopicKey(meta.Key); key != "" {
+		parts = append(parts, "key: "+key)
+	}
+	if meta.Rev > 0 {
+		parts = append(parts, fmt.Sprintf("rev: %d", meta.Rev))
+	}
+	if date := normalizeReviewAfter(meta.ReviewAfter); date != "" {
+		parts = append(parts, "review_after: "+date)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "<!-- " + strings.Join(parts, " ") + " -->"
+}
+
+func stripSectionMeta(body string) string {
+	current := strings.TrimSpace(body)
+	for {
+		_, rest, ok := splitLeadingMetaComment(current)
+		if !ok {
+			break
+		}
+		current = strings.TrimSpace(rest)
+	}
+	return current
+}
+
+// scanExpiredReviewSections returns sections whose review_after date is
+// strictly before today's date (now in YYYY-MM-DD).
+func scanExpiredReviewSections(md string, now time.Time) []expiredReviewSection {
+	doc := parseSectionDoc(md, "")
+	today := now.Format("2006-01-02")
+	var out []expiredReviewSection
+	for _, sec := range doc.Sections {
+		meta := parseSectionMeta(sec.Body)
+		if meta.ReviewAfter == "" {
+			continue
+		}
+		if meta.ReviewAfter < today {
+			out = append(out, expiredReviewSection{
+				Heading:     sec.Heading,
+				Key:         meta.Key,
+				ReviewAfter: meta.ReviewAfter,
+			})
+		}
+	}
+	return out
 }
 
 func normalizeSectionKey(heading string) string {
@@ -427,7 +612,9 @@ func (b *sectionBoard) tools() []Tool {
 				"properties": {
 					"heading": {"type": "string", "description": "二级标题名（不含 ## 前缀），或 \"_preamble\" 表示前导段"},
 					"body": {"type": "string", "description": "该板块的完整 Markdown 正文（不含 ## 标题行本身）"},
-					"after_heading": {"type": "string", "description": "可选：仅当新建板块时指定插入到哪个已有板块之后"}
+					"after_heading": {"type": "string", "description": "可选：仅当新建板块时指定插入到哪个已有板块之后"},
+					"topic_key": {"type": "string", "description": "可选：稳定节标识（小写 family/kebab-case，如 arch/route-threshold），标题微调时仍按 key 原地演化并递增 rev"},
+					"review_after": {"type": "string", "description": "可选：YYYY-MM-DD 复核日期；传 none/clear 可清除"}
 				},
 				"required": ["heading", "body"]
 			}`),
@@ -464,9 +651,11 @@ func (b *sectionBoard) runUpsertSection(_ context.Context, rawArgs string) (stri
 		return "", errors.New("画板已通过 finish 冻结，禁止继续修改")
 	}
 	var args struct {
-		Heading      string `json:"heading"`
-		Body         string `json:"body"`
-		AfterHeading string `json:"after_heading"`
+		Heading      string  `json:"heading"`
+		Body         string  `json:"body"`
+		AfterHeading string  `json:"after_heading"`
+		TopicKey     string  `json:"topic_key"`
+		ReviewAfter  *string `json:"review_after"`
 	}
 	if err := json.Unmarshal([]byte(rawArgs), &args); err != nil {
 		return "", fmt.Errorf("upsert_section 参数不是合法 JSON：%w", err)
@@ -490,10 +679,103 @@ func (b *sectionBoard) runUpsertSection(_ context.Context, rawArgs string) (stri
 	if heading == "" {
 		return "", errors.New("upsert_section 的 heading 规范化后为空")
 	}
-	if idx := b.doc.findSection(heading, b.cfg.TopicMapAliases); idx >= 0 {
-		b.doc.Sections[idx].Body = body
+	incomingMeta := parseSectionMeta(body)
+	cleanBody := stripSectionMeta(body)
+	explicitKey := normalizeSectionTopicKey(args.TopicKey)
+	if explicitKey == "" {
+		explicitKey = incomingMeta.Key
+	}
+	targetIdx := -1
+	if explicitKey != "" {
+		for i, sec := range b.doc.Sections {
+			if parseSectionMeta(sec.Body).Key == explicitKey {
+				targetIdx = i
+				break
+			}
+		}
+	}
+	if targetIdx < 0 {
+		targetIdx = b.doc.findSection(heading, b.cfg.TopicMapAliases)
+	}
+	var existingMeta sectionMeta
+	existingBody := ""
+	existingHeading := ""
+	if targetIdx >= 0 {
+		existingMeta = parseSectionMeta(b.doc.Sections[targetIdx].Body)
+		existingBody = stripSectionMeta(b.doc.Sections[targetIdx].Body)
+		existingHeading = b.doc.Sections[targetIdx].Heading
+		if explicitKey != "" && existingMeta.Key != "" && existingMeta.Key != explicitKey {
+			return "", fmt.Errorf("板块 %q 已绑定 topic_key=%q，不能以不同的 topic_key=%q 静默覆盖；请先删除旧板块或沿用原 topic_key", existingHeading, existingMeta.Key, explicitKey)
+		}
+	}
+	newKey := explicitKey
+	if newKey == "" {
+		newKey = existingMeta.Key
+	}
+	newReviewAfter := existingMeta.ReviewAfter
+	if targetIdx < 0 {
+		newReviewAfter = incomingMeta.ReviewAfter
+	}
+	if args.ReviewAfter != nil {
+		raw := strings.TrimSpace(*args.ReviewAfter)
+		switch {
+		case raw == "":
+			// Empty string means "no change"; clearing requires none/clear.
+		case strings.EqualFold(raw, "none") || strings.EqualFold(raw, "clear"):
+			newReviewAfter = ""
+		default:
+			if date := normalizeReviewAfter(raw); date != "" {
+				newReviewAfter = date
+			}
+		}
+	} else if incomingMeta.ReviewAfter != "" {
+		newReviewAfter = incomingMeta.ReviewAfter
+	}
+	newRev := existingMeta.Rev
+	hasKey := newKey != ""
+	if targetIdx >= 0 {
+		changed := cleanBody != existingBody || heading != existingHeading
+		switch {
+		case hasKey && existingMeta.Key != newKey:
+			newRev = 1
+		case changed && hasKey:
+			if existingMeta.Rev > 0 {
+				newRev = existingMeta.Rev + 1
+			} else {
+				newRev = 1
+			}
+		case changed && !hasKey:
+			newRev = 0
+		case hasKey && existingMeta.Key == "":
+			// First explicit key write even when body text is unchanged.
+			newRev = 1
+		}
+	} else if hasKey {
+		newRev = 1
 	} else {
-		newSec := docSection{Heading: heading, Body: body}
+		newRev = 0
+	}
+	finalMeta := sectionMeta{Key: newKey, Rev: newRev, ReviewAfter: newReviewAfter}
+	finalBody := cleanBody
+	if metaLine := formatSectionMeta(finalMeta); metaLine != "" {
+		if finalBody != "" {
+			finalBody = metaLine + "\n\n" + finalBody
+		} else {
+			finalBody = metaLine
+		}
+	}
+	if targetIdx >= 0 {
+		if otherIdx := b.doc.findSection(heading, b.cfg.TopicMapAliases); otherIdx >= 0 && otherIdx != targetIdx {
+			return marshalBoardResponse(map[string]any{
+				"ok":     false,
+				"error":  fmt.Sprintf("板块 %q 已存在（与 topic_key %q 匹配的原板块 %q 冲突）；请先 delete_section 合并旧板块，或沿用原标题", heading, newKey, existingHeading),
+				"budget": b.budgetReport(),
+			})
+		}
+		b.doc.Sections[targetIdx].Heading = heading
+		b.doc.Sections[targetIdx].Body = finalBody
+	} else {
+		newSec := docSection{Heading: heading, Body: finalBody}
 		insertAt := len(b.doc.Sections)
 		if after := cleanSectionHeading(args.AfterHeading); after != "" {
 			if afterIdx := b.doc.findSection(after, b.cfg.TopicMapAliases); afterIdx >= 0 {
@@ -510,12 +792,20 @@ func (b *sectionBoard) runUpsertSection(_ context.Context, rawArgs string) (stri
 		b.doc.Sections = slices.Insert(b.doc.Sections, insertAt, newSec)
 	}
 	b.edited = true
-	return marshalBoardResponse(map[string]any{
+	resp := map[string]any{
 		"ok":      true,
 		"action":  "upsert_section",
 		"heading": heading,
 		"budget":  b.budgetReport(),
-	})
+	}
+	if newKey != "" {
+		resp["topic_key"] = newKey
+		resp["rev"] = newRev
+	}
+	if newReviewAfter != "" {
+		resp["review_after"] = newReviewAfter
+	}
+	return marshalBoardResponse(resp)
 }
 
 func (b *sectionBoard) runDeleteSection(_ context.Context, rawArgs string) (string, error) {

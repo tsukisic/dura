@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"time"
 )
@@ -14,6 +15,8 @@ const (
 	hookHostCodex       = "codex"
 	hookHostAntigravity = "agy"
 	hookHostDura        = "dura"
+	hookHostPi          = "pi"
+	hookHostRoam        = "pi-roam"
 
 	// hookTimeout bounds the time a host waits for memory.
 	hookTimeout = 4 * time.Second
@@ -30,6 +33,7 @@ const (
 	hookSessionStart hookEvent = iota
 	hookUserPrompt
 	hookPreInvocation
+	hookStop
 )
 
 // hookEventNames maps the spelling each host uses onto the event.
@@ -42,6 +46,12 @@ var hookEventNames = map[string]hookEvent{
 	"userpromptsubmit":   hookUserPrompt,
 	"pre-invocation":     hookPreInvocation,
 	"preinvocation":      hookPreInvocation,
+	"stop":               hookStop,
+	"turn-end":           hookStop,
+	"turn_end":           hookStop,
+	"turnend":            hookStop,
+	"agent-end":          hookStop,
+	"run-end":            hookStop,
 }
 
 // hookRequest is one parsed command line.
@@ -55,21 +65,54 @@ type hookRequest struct {
 // a host omits stays empty, and the feature extraction below only reads what
 // it finds.
 type hookPayload struct {
-	SessionID      string   `json:"session_id"`
-	ConversationID string   `json:"conversationId"`
-	TurnID         string   `json:"turn_id"`
-	EventID        string   `json:"event_id"`
-	EntryID        string   `json:"entry_id"`
-	Cwd            string   `json:"cwd"`
-	WorkspacePaths []string `json:"workspacePaths"`
-	Prompt         string   `json:"prompt"`
-	UserPrompt     string   `json:"user_prompt"`
-	LastUserInput  string   `json:"lastUserInput"`
+	SessionID            string   `json:"session_id"`
+	ConversationID       string   `json:"conversationId"`
+	TurnID               string   `json:"turn_id"`
+	EventID              string   `json:"event_id"`
+	EntryID              string   `json:"entry_id"`
+	Cwd                  string   `json:"cwd"`
+	WorkspacePaths       []string `json:"workspacePaths"`
+	Prompt               string   `json:"prompt"`
+	UserPrompt           string   `json:"user_prompt"`
+	LastUserInput        string   `json:"lastUserInput"`
+	InvocationNum        *int     `json:"invocationNum"`
+	AgentType            string   `json:"agent_type"`
+	Source               string   `json:"source"`
+	TerminationReason    string   `json:"terminationReason"`
+	FullyIdle            *bool    `json:"fullyIdle"`
+	ContinuationActive   *bool    `json:"continuationActive"`
+	TranscriptPath       string   `json:"transcriptPath"`
+	TranscriptPathSnake  string   `json:"transcript_path"`
+	LastAssistantMessage string   `json:"last_assistant_message"`
+	FinalModelOutput     string   `json:"finalModelOutput"`
+	Error                string   `json:"error"`
+
+	TurnKey            string   `json:"turn_key"`
+	TurnKeyCamel       string   `json:"turnKey"`
+	TaskID             string   `json:"taskId"`
+	TurnSeq            int      `json:"turn_seq"`
+	TurnSeqCamel       int      `json:"turnSeq"`
+	UserText           string   `json:"user_text"`
+	UserTextCamel      string   `json:"userText"`
+	AssistantText      string   `json:"assistant_text"`
+	AssistantTextCamel string   `json:"assistantText"`
+	ToolNames          []string `json:"tool_names"`
+	ToolNamesCamel     []string `json:"toolNames"`
+	ToolLines          []string `json:"tool_lines"`
+	ToolLinesCamel     []string `json:"toolLines"`
+	ErrorSnippet       string   `json:"error_snippet"`
+	ErrorSnippetCamel  string   `json:"errorSnippet"`
+	TS                 string   `json:"ts"`
+	Scope              string   `json:"scope"`
+	SessionEnded       bool     `json:"session_ended"`
+	SessionEndedCamel  bool     `json:"sessionEnded"`
+	IsSubagent         bool     `json:"is_subagent"`
+	IsSubagentCamel    bool     `json:"isSubagent"`
 }
 
-// RunHookCLI is the exported `dura hook <codex|agy|dura> <event>` entry
-// point. It preserves fail-open semantics: any failure writes `{}` to stdout,
-// logs the reason to stderr, and returns nil (exit 0).
+// RunHookCLI is the exported `dura hook <codex|agy|dura|pi|pi-roam> <event>`
+// entry point. It preserves fail-open semantics: any failure writes `{}` to
+// stdout, logs the reason to stderr, and returns nil (exit 0).
 func RunHookCLI(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	return runHookCommand(ctx, args, stdin, stdout, stderr)
 }
@@ -82,6 +125,10 @@ func runHookCommand(ctx context.Context, args []string, stdin io.Reader, stdout,
 		hookUsage(stdout)
 		return nil
 	}
+	if hookEnvGated() {
+		writeHookJSON(stdout, nil)
+		return nil
+	}
 	req, err := parseHookArgs(args)
 	if err != nil {
 		hookFail(stderr, err)
@@ -91,6 +138,10 @@ func runHookCommand(ctx context.Context, args []string, stdin io.Reader, stdout,
 	payload, err := readHookPayload(stdin)
 	if err != nil {
 		hookFail(stderr, err)
+		writeHookJSON(stdout, nil)
+		return nil
+	}
+	if shouldSilentlyDropHook(req, payload) {
 		writeHookJSON(stdout, nil)
 		return nil
 	}
@@ -108,7 +159,7 @@ func runHookCommand(ctx context.Context, args []string, stdin io.Reader, stdout,
 }
 
 func hookUsage(w io.Writer) {
-	_, _ = fmt.Fprintln(w, "usage: dura hook <codex|agy|dura> <event> [--route-topics]")
+	_, _ = fmt.Fprintln(w, "usage: dura hook <codex|agy|dura|pi|pi-roam> <event> [--route-topics]")
 	_, _ = fmt.Fprintln(w)
 	_, _ = fmt.Fprintln(w, "Reads one JSON object on stdin and prints one JSON object in the host's own schema.")
 	_, _ = fmt.Fprintln(w, "Anything it cannot do becomes {} with exit status 0, so a hook never blocks the host:")
@@ -116,15 +167,18 @@ func hookUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "  session-start        facet A: thin core + scope card + head (pass --route-topics when paired with user-prompt/pre-invocation)")
 	_, _ = fmt.Fprintln(w, "  pre-invocation       incremental topic routing for Antigravity")
 	_, _ = fmt.Fprintln(w, "  user-prompt          incremental Jev full-card topic routing (Codex / Dura UserPromptSubmit)")
+	_, _ = fmt.Fprintln(w, "  stop / turn-end      ingest one completed turn or tail an explicit transcriptPath (all hosts; always prints {})")
 }
 
 func parseHookHost(raw string) (string, error) {
 	host := strings.ToLower(strings.TrimSpace(raw))
 	switch host {
-	case hookHostCodex, hookHostAntigravity, hookHostDura:
+	case hookHostCodex, hookHostAntigravity, hookHostDura, hookHostPi, hookHostRoam:
 		return host, nil
+	case "pi_roam", "piroam":
+		return hookHostRoam, nil
 	default:
-		return "", fmt.Errorf("未知宿主 %q，可选 codex、agy、dura", raw)
+		return "", fmt.Errorf("未知宿主 %q，可选 codex、agy、dura、pi、pi-roam", raw)
 	}
 }
 
@@ -132,7 +186,7 @@ func parseHookArgs(args []string) (hookRequest, error) {
 	var request hookRequest
 	var positional []string
 	var flagHost string
-	const usageErr = "用法：dura hook <codex|agy|dura> <event> [--route-topics]"
+	const usageErr = "用法：dura hook <codex|agy|dura|pi|pi-roam> <event> [--route-topics]"
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--route-topics" {
@@ -264,6 +318,8 @@ var (
 	hookHostAdapters = map[string]hookHostAdapter{
 		hookHostCodex:       standardHookAdapter,
 		hookHostDura:        standardHookAdapter,
+		hookHostPi:          standardHookAdapter,
+		hookHostRoam:        standardHookAdapter,
 		hookHostAntigravity: antigravityHookAdapter,
 	}
 )
@@ -293,8 +349,111 @@ func hookRouteTopicsCall(ctx context.Context, access *memoryAccess, host, cwd st
 	return routed.AdditionalContext
 }
 
+// hookEnvGated reports whether memory hooks are disabled for this process.
+func hookEnvGated() bool {
+	for _, name := range []string{"DURA_MEMORY_DISABLED", "DURA_MEMORY_DISABLE", "DURA_MEM_WORKER"} {
+		switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
+		case "1", "true":
+			return true
+		}
+	}
+	return false
+}
+
+func hookCwdBlocked(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	clean := cleanSlashPath(trimmed)
+	if isAlwaysTransientPathString(clean) {
+		return true
+	}
+	if isTempPathString(clean) {
+		return os.Getenv("DURA_HOOK_ALLOW_TEMP_CWD") != "1"
+	}
+	return false
+}
+
+func (p hookPayload) blockedWorkspaceCwd() bool {
+	if hookCwdBlocked(p.Cwd) {
+		return true
+	}
+	for _, path := range p.WorkspacePaths {
+		if hookCwdBlocked(path) {
+			return true
+		}
+	}
+	return false
+}
+
+// shouldSilentlyDropHook is the zero-I/O gate for hook commands: disabled
+// workers, Antigravity intermediate/subagent turns, non-main agents, scratch
+// workspaces, and non-human/system prompts return {} before opening a socket
+// or the database.
+func shouldSilentlyDropHook(req hookRequest, payload hookPayload) bool {
+	if hookEnvGated() || payload.isSubagent() {
+		return true
+	}
+	if req.host == hookHostAntigravity && req.event == hookPreInvocation &&
+		payload.InvocationNum != nil && *payload.InvocationNum > 0 {
+		return true
+	}
+	if req.host == hookHostAntigravity {
+		conversation := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CONVERSATION_ID"))
+		root := strings.TrimSpace(os.Getenv("ANTIGRAVITY_ROOT_CONVERSATION_ID"))
+		if conversation != "" && root != "" && conversation != root {
+			return true
+		}
+	}
+	if req.host == hookHostAntigravity && req.event == hookStop {
+		if strings.TrimSpace(payload.Error) != "" {
+			return true
+		}
+		if payload.FullyIdle != nil && !*payload.FullyIdle {
+			return true
+		}
+		if payload.ContinuationActive != nil && *payload.ContinuationActive {
+			return true
+		}
+		switch strings.ToLower(strings.TrimSpace(payload.TerminationReason)) {
+		case "error", "cancelled", "canceled", "user_canceled", "user_cancelled", "aborted",
+			"terminal_custom_hook", "injected_response":
+			return true
+		}
+	}
+	if isSubagentAgentType(payload.AgentType) {
+		return true
+	}
+	if payload.blockedWorkspaceCwd() {
+		return true
+	}
+	if prompt := payload.userPrompt(); prompt != "" {
+		normalized := normalizeHostPrompt(req.host, prompt)
+		// When a delegated subagent message carries an explicit session_id, let
+		// hookDispatch persist route_state.skipped=1 (zero LLM calls, {} output)
+		// so subsequent plain-text turns in the same child session stay skipped.
+		isDelegated := isDelegatedSubagentMessage(prompt) || isDelegatedSubagentMessage(normalized)
+		if isDelegated && payload.explicitSessionID() != "" &&
+			(req.event == hookUserPrompt || req.event == hookPreInvocation || req.event == hookStop) {
+			return false
+		}
+		if req.event == hookStop {
+			if strings.TrimSpace(normalized) == "" || isSystemOriginPrompt(prompt, normalized) {
+				return true
+			}
+		} else if strings.TrimSpace(normalized) == "" || isNonHumanOrSystemPrompt(prompt, normalized) {
+			return true
+		}
+	}
+	return false
+}
+
 // hookDispatch answers the one question the event asks.
 func hookDispatch(ctx context.Context, access *memoryAccess, req hookRequest, payload hookPayload, stderr io.Writer) map[string]any {
+	if shouldSilentlyDropHook(req, payload) {
+		return nil
+	}
 	adapter := hookHostAdapters[req.host]
 	cwd := payload.workingDir()
 	switch req.event {
@@ -336,6 +495,31 @@ func hookDispatch(ctx context.Context, access *memoryAccess, req hookRequest, pa
 			return nil
 		}
 		return adapter.formatOutput("", []string{text})
+
+	case hookStop:
+		in := IngestTurnInput{
+			Agent:          ingestAgentForHookHost(req.host),
+			SessionID:      payload.explicitSessionID(),
+			TurnKey:        payload.turnKey(),
+			TurnSeq:        payload.turnSeq(),
+			Cwd:            cwd,
+			Scope:          strings.TrimSpace(payload.Scope),
+			UserText:       payload.userText(),
+			AssistantText:  payload.assistantText(),
+			ToolNames:      mergeHookStringSlices(payload.ToolNames, payload.ToolNamesCamel),
+			ToolLines:      mergeHookStringSlices(payload.ToolLines, payload.ToolLinesCamel),
+			ErrorSnippet:   firstNonEmptyHookString(payload.ErrorSnippet, payload.ErrorSnippetCamel),
+			TS:             strings.TrimSpace(payload.TS),
+			SessionEnded:   payload.SessionEnded || payload.SessionEndedCamel,
+			IsSubagent:     payload.isSubagent(),
+			AgentType:      strings.TrimSpace(payload.AgentType),
+			TranscriptPath: payload.transcriptPath(),
+		}
+		var res IngestTurnResult
+		if err := access.call(ctx, "/memory/ingest-turn", in, &res); err != nil {
+			hookFail(stderr, err)
+		}
+		return nil
 	}
 	return nil
 }
@@ -552,12 +736,63 @@ func (p hookPayload) explicitSessionID() string {
 }
 
 func (p hookPayload) userPrompt() string {
-	for _, value := range []string{p.Prompt, p.UserPrompt, p.LastUserInput} {
+	for _, value := range []string{p.Prompt, p.UserPrompt, p.LastUserInput, p.UserText, p.UserTextCamel} {
 		if value = strings.TrimSpace(value); value != "" {
 			return value
 		}
 	}
 	return ""
+}
+
+func (p hookPayload) isSubagent() bool {
+	return p.IsSubagent || p.IsSubagentCamel
+}
+
+func (p hookPayload) turnKey() string {
+	return firstNonEmptyHookString(p.TurnKey, p.TurnKeyCamel, p.TaskID, p.TurnID, p.EventID)
+}
+
+func (p hookPayload) turnSeq() int {
+	if p.TurnSeq != 0 {
+		return p.TurnSeq
+	}
+	return p.TurnSeqCamel
+}
+
+func (p hookPayload) userText() string {
+	return p.userPrompt()
+}
+
+func (p hookPayload) assistantText() string {
+	return firstNonEmptyHookString(p.AssistantText, p.AssistantTextCamel, p.LastAssistantMessage, p.FinalModelOutput)
+}
+
+func firstNonEmptyHookString(values ...string) string {
+	for _, value := range values {
+		if value = strings.TrimSpace(value); value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+func mergeHookStringSlices(groups ...[]string) []string {
+	var out []string
+	for _, group := range groups {
+		for _, item := range group {
+			if item = strings.TrimSpace(item); item != "" {
+				out = append(out, item)
+			}
+		}
+	}
+	return out
+}
+
+func (p hookPayload) transcriptPath() string {
+	if path := strings.TrimSpace(p.TranscriptPath); path != "" {
+		return path
+	}
+	return strings.TrimSpace(p.TranscriptPathSnake)
 }
 
 func (p hookPayload) promptEventID() string {

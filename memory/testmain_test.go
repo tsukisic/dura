@@ -24,6 +24,7 @@ func TestMain(m *testing.M) {
 			_ = os.Setenv("DURA_MEMORY_DIR", filepath.Join(existing, "memory"))
 			_ = os.Setenv("CONTROL_DATA_DIR", filepath.Join(existing, "control-data"))
 			_ = os.Setenv("CONTROL_MEMORY_DIR", filepath.Join(existing, "control-memory"))
+			_ = os.Setenv("DURA_HOOK_ALLOW_TEMP_CWD", "1")
 			os.Exit(m.Run())
 		}
 	}
@@ -44,6 +45,7 @@ func TestMain(m *testing.M) {
 	_ = os.Setenv("DURA_MEMORY_DIR", memDir)
 	_ = os.Setenv("CONTROL_DATA_DIR", filepath.Join(tmp, "control-data"))
 	_ = os.Setenv("CONTROL_MEMORY_DIR", filepath.Join(tmp, "control-memory"))
+	_ = os.Setenv("DURA_HOOK_ALLOW_TEMP_CWD", "1")
 	code := m.Run()
 	_ = os.RemoveAll(tmp)
 	os.Exit(code)

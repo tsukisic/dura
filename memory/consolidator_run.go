@@ -105,7 +105,7 @@ func (e *MemoryEngine) Consolidate(ctx context.Context, opts ConsolidateOptions)
 			return report, fmt.Errorf("扫描会话失败：%w", err)
 		}
 	}
-	if err := e.runTwoStagePipeline(ctx, opts.Chat, now, opts.RebuildSummary, opts.OnProgress, &report); err != nil {
+	if err := e.runTwoStagePipeline(ctx, opts.Chat, now, opts.RebuildSummary, opts.QuietPeriod, opts.OnProgress, &report); err != nil {
 		return report, err
 	}
 	key := consolidateExplicit

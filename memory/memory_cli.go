@@ -132,6 +132,7 @@ func runMemoryCommand(ctx context.Context, args []string, stdout, stderr io.Writ
 			flags.StringVar(&in.After, "after", "", "起始日期或时间（YYYY-MM-DD 或 RFC3339）")
 			flags.StringVar(&in.Before, "before", "", "截止日期或时间（YYYY-MM-DD 或 RFC3339）")
 			flags.StringVar(&in.Agent, "agent", "", "按来源 agent/origin 过滤")
+			flags.BoolVar(&in.AllProjects, "all-projects", false, "跨项目检索全部主题卡")
 			var files string
 			flags.StringVar(&files, "files", "", "相关文件，逗号分隔")
 			if err := parseFlags(flags, rest); err != nil {

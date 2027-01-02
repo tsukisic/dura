@@ -147,9 +147,10 @@ func newMemoryE2EEnv(t *testing.T, binPath string) memoryE2EEnv {
 	}
 
 	envMap := map[string]string{
-		"HOME":            root,
-		"DURA_DATA_DIR":   dataDir,
-		"DURA_MEMORY_DIR": memDir,
+		"HOME":                     root,
+		"DURA_DATA_DIR":            dataDir,
+		"DURA_MEMORY_DIR":          memDir,
+		"DURA_HOOK_ALLOW_TEMP_CWD": "1",
 	}
 
 	// Each command hook has an isolated local endpoint. Scenarios that need a
@@ -660,6 +661,7 @@ func testQueueAllRouteReplay(t *testing.T, duraBin string) {
 		"HOME="+env.home,
 		"DURA_E2E_CRASH_DB="+dbPath, "DURA_E2E_CRASH_BIN="+duraBin, "DURA_E2E_CRASH_CWD="+env.workDir,
 		"DURA_DATA_DIR="+env.dataDir, "DURA_MEMORY_DIR="+env.memDir,
+		"DURA_HOOK_ALLOW_TEMP_CWD=1",
 	)
 	output, err := cmd.CombinedOutput()
 	var exitErr *exec.ExitError

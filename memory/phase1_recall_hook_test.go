@@ -34,16 +34,16 @@ func TestHookDuraEventsAndHostAlias(t *testing.T) {
 	}
 
 	// 2. Control hook dura user-prompt (with event_id replay)
-	// A failed route emits one notice and Dura can replay the completed event.
+	// A failed route stays silent ({} with stderr log) and Dura replays the
+	// completed event with the same empty output.
 	if err := os.WriteFile(filepath.Join(fixture.engine.root, "core", "topics", "dura-topic-2.md"),
 		[]byte("---\nslug: dura-topic-2\ntitle: Dura 主题二\nscopes:\n  - "+fixture.scope+"\nupdated_at: 2026-11-28T00:00:00Z\n---\nDura 主题二正文。\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	promptPayload := `{"session_id":"dura-s2","event_id":"entry-1","cwd":"` + fixture.workspace + `","prompt":"请帮我看 Dura 主题"}`
-	outPrompt1, _ := runHook(t, []string{"dura", "user-prompt"}, promptPayload)
-	p1Obj, ok := hookJSON(t, outPrompt1)["hookSpecificOutput"].(map[string]any)
-	if !ok || p1Obj["hookEventName"] != "UserPromptSubmit" || strings.TrimSpace(fmt.Sprint(p1Obj["additionalContext"])) == "" {
-		t.Fatalf("dura user-prompt unexpected output: %s", outPrompt1)
+	outPrompt1, stderr1 := runHook(t, []string{"dura", "user-prompt"}, promptPayload)
+	if outPrompt1 != "{}" || !strings.Contains(stderr1, "主题路由降级") {
+		t.Fatalf("failed route must silently emit {} and log degradation to stderr: out=%s stderr=%s", outPrompt1, stderr1)
 	}
 	outPrompt2, _ := runHook(t, []string{"--host", "dura", "user-prompt"}, promptPayload)
 	if outPrompt2 != outPrompt1 {

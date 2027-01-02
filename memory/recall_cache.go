@@ -85,6 +85,7 @@ type cachedRecallDoc struct {
 	lowerBody     string
 	sessionID     string
 	agent         string
+	scope         string
 	updatedAt     string
 	updatedAtTime int64 // UnixNano (0 if zero)
 	filenameDate  int64 // UnixNano of YYYY-MM-DD prefix (0 if invalid)
@@ -255,7 +256,7 @@ func recallDocApproxSize(doc *cachedRecallDoc) int64 {
 	size := int64(len(doc.dir) + len(doc.name) + len(doc.key) +
 		len(doc.title) + len(doc.lowerTitle) +
 		len(doc.body)*2 + len(doc.lowerBody)*2 +
-		len(doc.sessionID) + len(doc.agent) + len(doc.updatedAt) +
+		len(doc.sessionID) + len(doc.agent) + len(doc.scope) + len(doc.updatedAt) +
 		bigramBitsetWords*8 + recallCacheRecordOverhead)
 	for _, id := range doc.memIDs {
 		size += int64(len(id))

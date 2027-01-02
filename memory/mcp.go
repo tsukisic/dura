@@ -68,7 +68,8 @@ func memoryTools() []mcpTool {
 		"layer":{"type":"string","enum":["topics","summaries","daily"],"description":"可选，限定检索层：topics、summaries 或 daily"},
 		"after":{"type":"string","description":"可选，起始日期或时间（YYYY-MM-DD 或 RFC3339）"},
 		"before":{"type":"string","description":"可选，截止日期或时间（YYYY-MM-DD 或 RFC3339）"},
-		"agent":{"type":"string","description":"可选，按来源 agent/origin 过滤"}
+		"agent":{"type":"string","description":"可选，按来源 agent/origin 过滤"},
+		"allProjects":{"type":"boolean","description":"可选，跨项目检索全部主题卡（默认在项目工作区仅检索当前项目、常驻域卡与匹配的个人卡）"}
 	},
 	"oneOf":[{"required":["query"]},{"required":["target"]}]
 }`)},

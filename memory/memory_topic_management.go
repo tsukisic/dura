@@ -150,7 +150,7 @@ func (e *MemoryEngine) MergeTopicCards(ctx context.Context, fromSlug, intoSlug, 
 			Scopes: cleanTopicScopes(append(append([]string(nil), dst.Scopes...), src.Scopes...)),
 			Notes:  oneLineText(reason),
 		}
-		mergedBody, calls, err = e.compileTopicCard(ctx, client, upd, dst, true, "", []MemoryTopicCard{src}, nil, nil, nil)
+		mergedBody, calls, err = e.compileTopicCard(ctx, client, upd, dst, true, "", []MemoryTopicCard{src}, nil, nil, nil, now)
 		if err != nil {
 			return MemoryTopicCard{}, MemoryTopicCard{}, calls, err
 		}
@@ -186,6 +186,7 @@ func (e *MemoryEngine) MergeTopicCards(ctx context.Context, fromSlug, intoSlug, 
 	updated := MemoryTopicCard{
 		Slug:      dst.Slug,
 		Title:     dst.Title,
+		ScopeKind: dst.ScopeKind,
 		Scopes:    cleanTopicScopes(append(append([]string(nil), dst.Scopes...), src.Scopes...)),
 		Related:   cleanTopicRelated(dst.Slug, append(append([]string(nil), dst.Related...), src.Related...), allowed),
 		Always:    dst.Always,
@@ -545,7 +546,8 @@ func (e *MemoryEngine) syncSummaryFileTopicMap() error {
 		return fmt.Errorf("同步主题目录后 memory_summary.md 达到 %d 字节，超出硬上限 %d 字节", len(finalCore), memorySummaryHardBytes)
 	}
 	if e.files != nil {
-		return e.files.WriteMarkdown(abs, finalCore, "dura")
+		_, err := e.files.WriteMarkdownIfChanged(abs, finalCore, "dura")
+		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(abs), 0o700); err != nil {
 		return err

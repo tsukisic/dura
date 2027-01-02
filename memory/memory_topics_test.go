@@ -230,7 +230,7 @@ func TestStage2NeverSilentlyTruncatesOverHardBudget(t *testing.T) {
 			})
 			return
 		}
-		// Keep writing an oversized (>12KB) section and trying to finish without shrinking.
+		// Keep writing an oversized (>4,500B hard limit) section and trying to finish without shrinking.
 		writeBoardToolCallsSSE(w,
 			testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "General Tips", "body": oversizedBody}},
 			testToolCallSpec{Name: "finish"},
@@ -299,7 +299,7 @@ func TestStage1MisplacedCwdRoutesLessonToTopicScopeNotWrongRepo(t *testing.T) {
 	defer server.Close()
 	client := newChatClient(server.URL, "", "group/ds-flash")
 
-	files, _, err := engine.runStage1SessionSummaries(context.Background(), client, mustTime(t, "2026-11-28T12:00:00Z"), nil)
+	files, _, err := engine.runStage1SessionSummaries(context.Background(), client, mustTime(t, "2026-11-28T12:00:00Z"), 0, nil)
 	if err != nil || len(files) != 1 {
 		t.Fatalf("stage1 run failed: files=%v err=%v", files, err)
 	}
@@ -467,7 +467,7 @@ func TestBrokenJSONIsRejectedInStage1AndStage2(t *testing.T) {
 	}))
 	defer server.Close()
 	client := newChatClient(server.URL, "", "group/ds-flash")
-	if _, _, err := engine.runStage1SessionSummaries(context.Background(), client, mustTime(t, "2026-11-28T12:00:00Z"), nil); err == nil {
+	if _, _, err := engine.runStage1SessionSummaries(context.Background(), client, mustTime(t, "2026-11-28T12:00:00Z"), 0, nil); err == nil {
 		t.Fatal("expected error for non-JSON Stage 1 reply")
 	}
 	if wm, ok, err := loadWatermark(t.Context(), store, stage1SummaryJob, "antigravity/sess-bad"); err != nil || ok {

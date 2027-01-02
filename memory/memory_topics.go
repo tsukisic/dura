@@ -37,6 +37,7 @@ type MemoryTopicCard struct {
 	Title          string   `json:"title"`
 	Path           string   `json:"path"`
 	ReadKey        string   `json:"readKey"`
+	ScopeKind      string   `json:"scopeKind,omitempty"`
 	Scopes         []string `json:"scopes,omitempty"`
 	Related        []string `json:"related,omitempty"`
 	Always         bool     `json:"always,omitempty"`
@@ -291,6 +292,8 @@ func parseTopicCardMarkdown(raw, fallbackSlug string) MemoryTopicCard {
 				}
 			case "title":
 				card.Title = unquoteFrontmatterScalar(value)
+			case "scope_kind":
+				card.ScopeKind = normalizeScopeKind(unquoteFrontmatterScalar(value))
 			case "updated_at":
 				card.UpdatedAt = unquoteFrontmatterScalar(value)
 			case "archived_at":
@@ -377,6 +380,9 @@ func formatTopicCardMarkdown(card MemoryTopicCard) string {
 	b.WriteString("---\n")
 	fmt.Fprintf(&b, "topic: %s\n", card.Slug)
 	fmt.Fprintf(&b, "title: %s\n", yamlScalar(card.Title))
+	if kind := normalizeScopeKind(card.ScopeKind); kind != "" {
+		fmt.Fprintf(&b, "scope_kind: %s\n", kind)
+	}
 	if len(card.Scopes) > 0 {
 		b.WriteString("scopes:\n")
 		for _, s := range card.Scopes {
@@ -423,6 +429,44 @@ func (e *MemoryEngine) writeTopicCard(card MemoryTopicCard) (string, error) {
 		return "", fmt.Errorf("主题卡 %s 正文为 %d UTF-8 字节，超出硬上限 %d 字节（拒绝写入）", normalizeTopicSlug(card.Slug), n, memoryTopicHardBytes)
 	}
 	return e.writeTopicCardAt(card, memoryTopicsDir, "")
+}
+
+// writeTopicCardIfChanged writes a topic card through the SHA-256 no-op diff
+// path used by Stage 2 commits so byte-identical cards are not rewritten.
+func (e *MemoryEngine) writeTopicCardIfChanged(card MemoryTopicCard) (string, bool, error) {
+	if n := len(strings.TrimSpace(card.Body)); n > memoryTopicHardBytes {
+		return "", false, fmt.Errorf("主题卡 %s 正文为 %d UTF-8 字节，超出硬上限 %d 字节（拒绝写入）", normalizeTopicSlug(card.Slug), n, memoryTopicHardBytes)
+	}
+	slug := normalizeTopicSlug(card.Slug)
+	if slug == "" {
+		return "", false, errors.New("主题卡缺少合法 slug")
+	}
+	card.Slug = slug
+	if strings.TrimSpace(card.Title) == "" {
+		card.Title = slug
+	}
+	fileName := slug + ".md"
+	rel := filepath.ToSlash(filepath.Join(memoryTopicsDir, fileName))
+	content := formatTopicCardMarkdown(card)
+	written, err := e.files.WriteScopedMarkdownIfChanged(e.root, memoryTopicsDir, fileName, content, "dura")
+	if err != nil {
+		return "", false, err
+	}
+	return rel, written, nil
+}
+
+// topicCardSemanticallyEqual reports whether two cards carry the same durable
+// content, ignoring UpdatedAt timestamp jitter.
+func topicCardSemanticallyEqual(a, b MemoryTopicCard) bool {
+	return a.Title == b.Title &&
+		normalizeScopeKind(a.ScopeKind) == normalizeScopeKind(b.ScopeKind) &&
+		slices.Equal(a.Scopes, b.Scopes) &&
+		slices.Equal(a.Related, b.Related) &&
+		a.Always == b.Always &&
+		strings.TrimSpace(a.Body) == strings.TrimSpace(b.Body) &&
+		a.ArchivedAt == b.ArchivedAt &&
+		a.ArchivedReason == b.ArchivedReason &&
+		a.MergedInto == b.MergedInto
 }
 
 func (e *MemoryEngine) writeTopicCardAt(card MemoryTopicCard, relDir, fileName string) (string, error) {
@@ -950,6 +994,95 @@ func (e *MemoryEngine) SelectAlwaysTopicCards(limit int) ([]MemoryTopicCard, err
 	return out, nil
 }
 
+func normalizeScopeKind(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "project":
+		return "project"
+	case "personal":
+		return "personal"
+	case "domain":
+		return "domain"
+	default:
+		return ""
+	}
+}
+
+// effectiveScopeKind resolves a card's isolation class. Legacy cards without
+// an explicit scope_kind are inferred from their scopes/always flag so old
+// topic cards keep working without migration.
+func effectiveScopeKind(card MemoryTopicCard) string {
+	if kind := normalizeScopeKind(card.ScopeKind); kind != "" {
+		return kind
+	}
+	for _, scope := range card.Scopes {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(scope)), "project:") {
+			return "project"
+		}
+	}
+	if card.Always {
+		return "domain"
+	}
+	return "domain"
+}
+
+// isIsolatedProjectWorkspace reports whether scope is a pure coding project
+// workspace: a project scope with no personal card explicitly matching it.
+func isIsolatedProjectWorkspace(scope, cwd string, cards []MemoryTopicCard) bool {
+	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(scope)), "project:") {
+		return false
+	}
+	for _, card := range cards {
+		if effectiveScopeKind(card) == "personal" && topicMatchesScope(card, scope, cwd) {
+			return false
+		}
+	}
+	return true
+}
+
+// filterContextTopicCards enforces orthogonal scope isolation inside pure
+// coding project workspaces:
+//   - cards explicitly matching the workspace scope/cwd are kept;
+//   - domain cards are kept (cross-project conventions/tooling);
+//   - project cards explicitly listed in `related` of a workspace-matching card
+//     are kept (e.g., dura <-> gateway/control);
+//   - non-personal always:true cards are kept;
+//   - unrelated personal and unrelated project cards are filtered out.
+func filterContextTopicCards(cards, all []MemoryTopicCard, scope, cwd string) []MemoryTopicCard {
+	if len(cards) == 0 {
+		return cards
+	}
+	isolated := isIsolatedProjectWorkspace(scope, cwd, all)
+	if !isolated {
+		return cards
+	}
+	primaryRelated := make(map[string]bool)
+	for _, card := range all {
+		if !topicMatchesScope(card, scope, cwd) {
+			continue
+		}
+		for _, rel := range card.Related {
+			if slug := normalizeTopicSlug(rel); slug != "" {
+				primaryRelated[slug] = true
+			}
+		}
+	}
+	out := make([]MemoryTopicCard, 0, len(cards))
+	for _, card := range cards {
+		if topicMatchesScope(card, scope, cwd) {
+			out = append(out, card)
+			continue
+		}
+		kind := effectiveScopeKind(card)
+		if kind == "personal" {
+			continue
+		}
+		if kind == "domain" || card.Always || primaryRelated[card.Slug] {
+			out = append(out, card)
+		}
+	}
+	return out
+}
+
 // topicMatchesScope reports whether a topic card belongs to the current
 // session's scope/cwd. "global" only matches when the session itself is global,
 // preventing global cards from crowding every project workspace unless marked
@@ -1036,6 +1169,8 @@ func (e *MemoryEngine) SelectContextTopicsWithMeta(scope, cwd string, limit int)
 	if err != nil || len(all) == 0 {
 		return nil, 0, err
 	}
+	allForWorkspace := all
+	all = filterContextTopicCards(all, allForWorkspace, scope, cwd)
 	bySlug := make(map[string]MemoryTopicCard, len(all))
 	for _, card := range all {
 		bySlug[card.Slug] = card
@@ -1130,7 +1265,7 @@ func formatTopicsCatalog(cards []MemoryTopicCard) string {
 	}
 	var b strings.Builder
 	for _, c := range cards {
-		fmt.Fprintf(&b, "- slug=%s title=%s", c.Slug, oneLineText(c.Title))
+		fmt.Fprintf(&b, "- slug=%s title=%s scope_kind=%s", c.Slug, oneLineText(c.Title), effectiveScopeKind(c))
 		if len(c.Scopes) > 0 {
 			fmt.Fprintf(&b, " scopes=[%s]", strings.Join(c.Scopes, ", "))
 		}

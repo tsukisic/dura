@@ -627,8 +627,9 @@ func TestConsolidateClientUsesPreferences(t *testing.T) {
 
 // TestSessionReadToolsAreReadOnly covers the two tools the consolidator gives
 // the model: they read the daily archive and refuse a path out of it.
-// TestSessionSourceRootsDefaults keeps the default layout pointed at the four
-// harnesses, derived from the home directory rather than hard-coded.
+// TestSessionSourceRootsDefaults keeps the default layout pointed at the
+// background-scanned harnesses (Codex, Antigravity, Dura), while leaving Pi
+// empty because Pi CLI ingests directly via `dura hook pi turn-end`.
 func TestSessionSourceRootsDefaults(t *testing.T) {
 	t.Parallel()
 	home, err := os.UserHomeDir()
@@ -641,22 +642,20 @@ func TestSessionSourceRootsDefaults(t *testing.T) {
 	}
 	for _, want := range []string{
 		filepath.Join(home, ".codex", "sessions"),
-		filepath.Join(home, ".pi", "agent", "sessions"),
 		filepath.Join(home, ".dura", "sessions"),
 	} {
-		if !containsPath(roots.Codex, want) && !containsPath(roots.Pi, want) &&
-			!containsPath(roots.Dura, want) {
+		if !containsPath(roots.Codex, want) && !containsPath(roots.Dura, want) {
 			t.Fatalf("missing source root %s in %+v", want, roots)
 		}
+	}
+	if len(roots.Pi) != 0 {
+		t.Fatalf("expected Pi default background scan root disabled (direct hook ingest), got %v", roots.Pi)
 	}
 	if !containsPath(roots.Antigravity, filepath.Join(home, ".gemini", "antigravity-cli", "brain")) {
 		t.Fatalf("missing agy brain: %+v", roots.Antigravity)
 	}
 	if len(roots.AntigravityProvider) == 0 {
 		t.Fatal("missing T3 provider root")
-	}
-	if len(roots.PiRoam) == 0 {
-		t.Fatal("missing Pi Roam root")
 	}
 }
 

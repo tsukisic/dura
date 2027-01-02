@@ -78,6 +78,8 @@ func (e *MemoryEngine) memoryDispatch(ctx context.Context, path string, body []b
 		})
 	case "/memory/consolidate":
 		return dispatchJSON(body, func(in ConsolidateInput) (ConsolidateReport, error) { return e.RunConsolidateOnce(ctx, in) })
+	case "/memory/ingest-turn":
+		return dispatchJSON(body, func(in IngestTurnInput) (IngestTurnResult, error) { return e.IngestTurn(ctx, in) })
 
 	}
 	return nil, fmt.Errorf("未知的记忆接口 %s", path)
