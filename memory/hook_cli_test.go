@@ -136,7 +136,7 @@ func TestHookAlwaysAnswersJSONAndExitsZero(t *testing.T) {
 		args  []string
 		stdin string
 	}{
-		{"unknown host", []string{"pi", "session-start"}, `{}`},
+		{"unknown host", []string{"mystery", "session-start"}, `{}`},
 		{"unknown event", []string{"codex", "on-think"}, `{}`},
 		{"one argument", []string{"codex"}, `{}`},
 		{"empty stdin", []string{"codex", "session-start"}, ""},
@@ -158,7 +158,7 @@ func TestHookHelpPrintsUsageAndStaysQuiet(t *testing.T) {
 	if err := runHookCommand(context.Background(), []string{"-h"}, strings.NewReader(""), &stdout, new(bytes.Buffer)); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(stdout.String(), "dura hook <codex|agy|dura>") {
+	if !strings.Contains(stdout.String(), "dura hook <codex|agy|dura|pi|pi-roam>") {
 		t.Fatalf("usage: %q", stdout.String())
 	}
 }

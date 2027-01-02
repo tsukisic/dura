@@ -588,3 +588,53 @@ func TestRollbackTxReportsUnexpectedErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestDuraSessionReader_SnapshotRebindHonorsRouteStateSkippedEvenWhenForced(t *testing.T) {
+	t.Parallel()
+	for _, force := range []bool{false, true} {
+		t.Run(fmt.Sprintf("force=%v", force), func(t *testing.T) {
+			t.Parallel()
+			engine, store, _ := sessionEngine(t)
+			ctx := context.Background()
+			root := t.TempDir()
+			path := writeDuraSQLiteFixture(t, root, "rebind-skipped.sqlite")
+			now := time.Date(2027, 1, 2, 10, 0, 0, 0, time.UTC)
+			const persistentID = "persistent-delegated-id"
+
+			if err := engine.withRouteState(ctx, persistentID, "global", func(st *routeState) bool {
+				st.skipped = true
+				return true
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			src := &fakeDuraSessionSource{
+				meta: map[string]DuraTranscriptMeta{
+					path: {SessionID: "", MetadataID: "", SchemaVersion: 8, WatermarkSeq: 5, HeadEntryID: "e1"},
+				},
+				snap: map[string]DuraTranscriptSnapshot{
+					path: {
+						SessionID: persistentID, MetadataID: persistentID,
+						SchemaVersion: 8, WatermarkSeq: 6, HeadEntryID: "e2", ActiveBranchID: "main",
+						LastTurnTime: now, FirstUserText: "normal follow-up",
+						SelectNewTurns: func(string, bool) []DuraTurn {
+							return []DuraTurn{{EntryID: "e2", Turn: SessionTurn{TurnSeq: 2, Role: "assistant", Text: "must not ingest", At: now}}}
+						},
+					},
+				},
+			}
+			rep := scanWithDuraSource(t, engine, SessionSourceRoots{Dura: []string{root}}, src, SessionScanOptions{
+				QuietPeriod: 0,
+				Force:       force,
+				Now:         now.Add(time.Hour),
+			})
+			if rep.Scanned != 0 || rep.Events != 0 || len(rep.Sessions) != 1 || rep.Sessions[0].Status != sessionStatusDelegated {
+				t.Fatalf("force=%v scan = %+v, want delegated with 0 events", force, rep)
+			}
+			n, _, _ := countDuraEventsForStore(t, store, persistentID)
+			if n != 0 {
+				t.Fatalf("force=%v wrote %d events for skipped persistent session", force, n)
+			}
+		})
+	}
+}

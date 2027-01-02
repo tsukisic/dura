@@ -49,6 +49,9 @@ const (
 	sessionTurnsPerEvent = 25
 	sessionFilesLimit    = 12
 
+	sessionTurnSnippetBytes  = 2048
+	sessionErrorSnippetBytes = 1024
+
 	sessionStatusOK        = "ok"
 	sessionStatusRetry     = "retryable_error"
 	sessionStatusScanned   = "scanned"
@@ -83,15 +86,18 @@ type SessionTranscript struct {
 	Path              string        `json:"path"`
 	Cwd               string        `json:"cwd,omitempty"`
 	Scope             string        `json:"scope,omitempty"`
+	IsSubagent        bool          `json:"isSubagent,omitempty"`
 	LastTurnAt        time.Time     `json:"lastTurnAt,omitempty"`
 	FileSize          int64         `json:"fileSize"`
 	PrefixFingerprint string        `json:"prefixFingerprint"`
 	Turns             []SessionTurn `json:"turns,omitempty"`
 }
 
-// SessionSourceRoots is where the four harnesses keep their transcripts. It is
-// a value, not a hard-coded path list, so a test points it at a temporary
-// directory and never touches the real home directory.
+// SessionSourceRoots is where the four file-backed harnesses keep their
+// transcripts (Codex, Antigravity, Pi, Dura). It is a value, not a hard-coded
+// path list, so a test points it at a temporary directory and never touches the
+// real home directory. Pi Roam writes through /memory/ingest-turn instead of
+// being scanned as a fifth SQLite transcript source.
 type SessionSourceRoots struct {
 	// Codex is ~/.codex/sessions (T3 Codex writes rollout-*.jsonl there too).
 	Codex []string
@@ -133,8 +139,11 @@ func DefaultSessionSourceRoots() (SessionSourceRoots, error) {
 		Codex:               []string{filepath.Join(home, ".codex", "sessions")},
 		Antigravity:         antigravity,
 		AntigravityProvider: []string{t3Provider},
-		Pi:                  []string{filepath.Join(home, ".pi", "agent", "sessions")},
-		Dura:                []string{filepath.Join(home, ".dura", "sessions")},
+		// Pi CLI pushes completed turns directly via `dura hook pi turn-end`
+		// (Mode A /memory/ingest-turn), so default background scans skip
+		// ~/.pi/agent/sessions to avoid duplicate collection. Callers may still
+		// populate SessionSourceRoots.Pi explicitly for manual backfills.
+		Dura: []string{filepath.Join(home, ".dura", "sessions")},
 	}, nil
 }
 
@@ -400,20 +409,21 @@ func (e *MemoryEngine) ScanSessions(ctx context.Context, opts SessionScanOptions
 }
 
 type sessionScanner struct {
-	engine             *MemoryEngine
-	roots              SessionSourceRoots
-	now                time.Time
-	quiet              time.Duration
-	force              bool
-	baselineOnFirstRun bool
-	filterTransient    bool
-	duraSource         DuraSessionSource
-	agMetaCache        map[string]map[string]string
-	scopeCache         map[string]string
-	watermarks         map[string]watermark
-	watermarksLoaded   bool
-	pendingRoutes      map[string]struct{}
-	routesLoaded       bool
+	engine               *MemoryEngine
+	roots                SessionSourceRoots
+	now                  time.Time
+	quiet                time.Duration
+	force                bool
+	baselineOnFirstRun   bool
+	filterTransient      bool
+	filterCacheTransient bool
+	duraSource           DuraSessionSource
+	agMetaCache          map[string]map[string]string
+	scopeCache           map[string]string
+	watermarks           map[string]watermark
+	watermarksLoaded     bool
+	pendingRoutes        map[string]struct{}
+	routesLoaded         bool
 }
 
 func (s *sessionScanner) preloadScanState(ctx context.Context) error {
@@ -547,11 +557,7 @@ func (s *sessionScanner) scan(ctx context.Context) (SessionScanReport, error) {
 			return s.establishBaseline(ctx, sources)
 		}
 	}
-	for _, source := range sources {
-		if err := ctx.Err(); err != nil {
-			return report, err
-		}
-		item := s.scanFile(ctx, source)
+	recordItem := func(item SessionScanItem) {
 		switch item.Status {
 		case sessionStatusScanned:
 			report.Scanned++
@@ -572,6 +578,12 @@ func (s *sessionScanner) scan(ctx context.Context) (SessionScanReport, error) {
 		}
 		report.Events += item.Events
 		report.Sessions = append(report.Sessions, item)
+	}
+	for _, source := range sources {
+		if err := ctx.Err(); err != nil {
+			return report, err
+		}
+		recordItem(s.scanFile(ctx, source))
 	}
 	return report, nil
 }
@@ -652,17 +664,113 @@ func isDelegatedSubagentMessage(text string) bool {
 		strings.Contains(trimmed, "sent this message, not the user.]")
 }
 
+// isSystemOriginPrompt reports whether raw or normalized text came from a
+// delegated subagent, task wakeup, PR/title callback, or subagent notification
+// (not a human prompt). Session-level delegation skips use this predicate so a
+// human session that starts with a bare slash command is never permanently
+// discarded as delegated.
+func isSystemOriginPrompt(raw, normalized string) bool {
+	for _, text := range []string{raw, normalized} {
+		trimmed := strings.TrimSpace(text)
+		if trimmed == "" {
+			continue
+		}
+		if isDelegatedSubagentMessage(trimmed) {
+			return true
+		}
+		lower := strings.ToLower(trimmed)
+		if strings.HasPrefix(lower, "delegated task ") {
+			return true
+		}
+		if strings.Contains(lower, "[completed]") &&
+			(strings.Contains(lower, "t3-thread://") || strings.Contains(lower, "task_status") || strings.Contains(lower, "node:delegated-task:")) {
+			return true
+		}
+		if strings.Contains(lower, "update on pull request #") ||
+			strings.Contains(lower, "generate a title for this conversation:") ||
+			strings.Contains(lower, "<subagent_notification>") {
+			return true
+		}
+	}
+	return false
+}
+
+// isNonHumanOrSystemPrompt recognizes system-origin prompts plus bare single-
+// token slash control commands (e.g. /compact, /clear) that should skip
+// per-turn hook routing without opening memory. Slash commands carrying a
+// request body (e.g. "/plan refactor router") remain human prompts.
+func isNonHumanOrSystemPrompt(raw, normalized string) bool {
+	if isSystemOriginPrompt(raw, normalized) {
+		return true
+	}
+	for _, text := range []string{raw, normalized} {
+		if isSlashControlCommand(text) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSlashControlCommand(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if len(trimmed) < 2 || strings.ContainsAny(trimmed, "\r\n") || trimmed[0] != '/' {
+		return false
+	}
+	next := trimmed[1]
+	if (next < 'a' || next > 'z') && (next < 'A' || next > 'Z') {
+		return false
+	}
+	for i := 2; i < len(trimmed); i++ {
+		ch := trimmed[i]
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 // isDelegatedSubagentTranscript reports whether the session's first non-empty
-// user turn carries an orchestrator delegation header.
+// user turn is a delegated subagent or system callback transcript.
 func isDelegatedSubagentTranscript(turns []SessionTurn) bool {
 	for _, turn := range turns {
 		if turn.Role != "user" {
 			continue
 		}
-		if strings.TrimSpace(turn.Text) == "" {
+		text := strings.TrimSpace(turn.Text)
+		if text == "" {
 			continue
 		}
-		return isDelegatedSubagentMessage(turn.Text)
+		return isSystemOriginPrompt(text, normalizeHostPrompt("", text))
+	}
+	return false
+}
+
+func cleanSlashPath(path string) string {
+	return filepath.ToSlash(filepath.Clean(strings.TrimSpace(path)))
+}
+
+func isAlwaysTransientPathString(clean string) bool {
+	if clean == "" || clean == "." {
+		return false
+	}
+	if strings.Contains(clean, "/scratchpad/") || strings.HasSuffix(clean, "/scratchpad") {
+		return true
+	}
+	if strings.Contains(clean, "/.t3/caches/") || strings.HasSuffix(clean, "/.t3/caches") {
+		return true
+	}
+	if strings.Contains(clean, "/.t3/scratch/") || strings.HasSuffix(clean, "/.t3/scratch") {
+		return true
+	}
+	return false
+}
+
+func isTempPathString(clean string) bool {
+	for _, prefix := range []string{"/tmp", "/private/tmp", "/var/folders", "/private/var/folders"} {
+		if clean == prefix || strings.HasPrefix(clean, prefix+"/") {
+			return true
+		}
 	}
 	return false
 }
@@ -671,19 +779,29 @@ func isDelegatedSubagentTranscript(turns []SessionTurn) bool {
 // become long-term project scopes when scanning real machine transcripts.
 func isTransientSessionPath(cwd, scope string) bool {
 	check := func(p string) bool {
-		if p == "" {
+		if strings.TrimSpace(p) == "" {
 			return false
 		}
-		clean := filepath.ToSlash(filepath.Clean(p))
-		for _, prefix := range []string{"/tmp", "/private/tmp", "/var/folders", "/private/var/folders"} {
-			if clean == prefix || strings.HasPrefix(clean, prefix+"/") {
-				return true
-			}
+		clean := cleanSlashPath(p)
+		return isAlwaysTransientPathString(clean) || isTempPathString(clean)
+	}
+	if check(cwd) {
+		return true
+	}
+	if dir, ok := strings.CutPrefix(scope, "project:dir:"); ok {
+		return check(dir)
+	}
+	return false
+}
+
+// isAlwaysTransientSessionPath matches only scratch/cache workspaces that stay
+// transient even when a hook opts into temp-directory sessions.
+func isAlwaysTransientSessionPath(cwd, scope string) bool {
+	check := func(p string) bool {
+		if strings.TrimSpace(p) == "" {
+			return false
 		}
-		if strings.Contains(clean, "/scratchpad/") || strings.HasSuffix(clean, "/scratchpad") {
-			return true
-		}
-		return false
+		return isAlwaysTransientPathString(cleanSlashPath(p))
 	}
 	if check(cwd) {
 		return true
@@ -696,6 +814,12 @@ func isTransientSessionPath(cwd, scope string) bool {
 
 // scanFile is the whole double-key protocol for one file.
 func (s *sessionScanner) scanFile(ctx context.Context, source sessionSource) SessionScanItem {
+	return s.scanOpenFile(ctx, source, nil, nil)
+}
+
+// scanOpenFile executes the double-key scan protocol using an already-opened
+// *os.File when provided (eliminating re-open TOCTOU for Stop-hook tail reads).
+func (s *sessionScanner) scanOpenFile(ctx context.Context, source sessionSource, openFile *os.File, openInfo os.FileInfo) SessionScanItem {
 	if source.Agent == "dura" {
 		if s.duraSessionSource() == nil {
 			return SessionScanItem{Agent: "dura", Path: source.Path, SessionID: sessionIDForPath("dura", source.Path)}
@@ -703,6 +827,11 @@ func (s *sessionScanner) scanFile(ctx context.Context, source sessionSource) Ses
 		return s.scanDuraSession(ctx, source)
 	}
 	item := SessionScanItem{Agent: source.Agent, Path: source.Path, SessionID: sessionIDForPath(source.Agent, source.Path)}
+	key := source.Agent + "/" + item.SessionID
+	if s.engine != nil {
+		unlock := s.engine.lockSessionScan(key)
+		defer unlock()
+	}
 	failItem := func(err error, record bool) SessionScanItem {
 		item.Status = sessionStatusRetry
 		if record {
@@ -712,16 +841,28 @@ func (s *sessionScanner) scanFile(ctx context.Context, source sessionSource) Ses
 		item.Error = err.Error()
 		return item
 	}
-	info, err := os.Stat(source.Path)
-	if err != nil {
-		return failItem(err, true)
+	file := openFile
+	if file == nil {
+		opened, err := os.Open(source.Path)
+		if err != nil {
+			return failItem(err, true)
+		}
+		defer func() { _ = opened.Close() }()
+		file = opened
+	}
+	info := openInfo
+	if info == nil {
+		var err error
+		info, err = file.Stat()
+		if err != nil {
+			return failItem(err, true)
+		}
 	}
 	size := info.Size()
-	fingerprint, err := prefixFingerprint(source.Path)
+	fingerprint, err := prefixFingerprintFromFile(file, sessionPrefixBytes)
 	if err != nil {
 		return failItem(err, true)
 	}
-	key := source.Agent + "/" + item.SessionID
 	previous, found, err := s.getWatermark(ctx, key)
 	if err != nil {
 		return failItem(err, false)
@@ -731,7 +872,55 @@ func (s *sessionScanner) scanFile(ctx context.Context, source sessionSource) Ses
 		item.Error = previous.LastError
 		return item
 	}
-	if found && previous.Status == sessionStatusDelegated && previous.PrefixFingerprint == fingerprint && !s.force {
+	if s.engine != nil && s.engine.store != nil {
+		skipped, skipErr := s.engine.routeStateSkipped(ctx, item.SessionID)
+		if skipErr != nil {
+			return failItem(skipErr, true)
+		}
+		if skipped {
+			next := watermark{
+				JobID:             sessionScanJob,
+				Key:               key,
+				CursorOffset:      size,
+				CursorTS:          info.ModTime().UTC().Format(time.RFC3339),
+				PrefixFingerprint: fingerprint,
+				Status:            sessionStatusDelegated,
+				UpdatedAt:         s.now.UTC().Format(time.RFC3339),
+			}
+			if err := s.putWatermark(ctx, next); err != nil {
+				return failItem(err, false)
+			}
+			item.Status = sessionStatusDelegated
+			return item
+		}
+		if source.Agent == "pi" {
+			hasDirect, dupErr := s.hasDirectTurnEvents(ctx, "session:pi", item.SessionID)
+			if dupErr != nil {
+				return failItem(dupErr, true)
+			}
+			if hasDirect {
+				next := watermark{
+					JobID:             sessionScanJob,
+					Key:               key,
+					CursorOffset:      size,
+					CursorTS:          info.ModTime().UTC().Format(time.RFC3339),
+					PrefixFingerprint: fingerprint,
+					Status:            sessionStatusOK,
+					UpdatedAt:         s.now.UTC().Format(time.RFC3339),
+				}
+				if err := s.putWatermark(ctx, next); err != nil {
+					return failItem(err, false)
+				}
+				item.Status = sessionStatusSame
+				return item
+			}
+		}
+	}
+	prefixSame, err := prefixMatchesPrevious(file, size, fingerprint, previous)
+	if err != nil {
+		return failItem(err, true)
+	}
+	if found && previous.Status == sessionStatusDelegated && prefixSame && !s.force {
 		if previous.CursorOffset >= size && !info.ModTime().Truncate(time.Second).After(parseSessionTime(previous.CursorTS)) {
 			item.Status = sessionStatusDelegated
 			return item
@@ -752,21 +941,73 @@ func (s *sessionScanner) scanFile(ctx context.Context, source sessionSource) Ses
 		return item
 	}
 	startAt := previous.CursorOffset
-	if !found || previous.PrefixFingerprint != fingerprint || previous.Status == sessionStatusRetry || s.force {
+	if !found || !prefixSame || previous.Status == sessionStatusRetry || s.force {
 		// A new file, a rewritten file or a file that failed before is read from
 		// the beginning: the earlier bytes may say something different now.
 		startAt = 0
 	}
-	if found && previous.Status == sessionStatusOK && previous.PrefixFingerprint == fingerprint &&
+	if found && previous.Status == sessionStatusOK && prefixSame &&
 		previous.CursorOffset >= size && !info.ModTime().Truncate(time.Second).After(parseSessionTime(previous.CursorTS)) {
 		item.Status = sessionStatusSame
 		return item
 	}
-	transcript, err := readSessionWithMetaCached(source.Agent, source.Path, source.Meta, startAt, info, fingerprint, s.lookupAgMetaCwd, s.lookupScopeForCwd)
+	transcript, err := readSessionFromFile(file, source.Agent, source.Path, source.Meta, startAt, info, fingerprint, s.lookupAgMetaCwd, s.lookupScopeForCwd)
 	if err != nil {
 		return failItem(err, true)
 	}
-	if startAt == 0 && isDelegatedSubagentTranscript(transcript.Turns) {
+	if s.engine != nil && s.engine.store != nil && transcript.SessionID != "" && transcript.SessionID != item.SessionID {
+		skipped, skipErr := s.engine.routeStateSkipped(ctx, transcript.SessionID)
+		if skipErr != nil {
+			return failItem(skipErr, true)
+		}
+		if skipped {
+			lastTurnAt := transcript.LastTurnAt
+			if lastTurnAt.IsZero() {
+				lastTurnAt = info.ModTime()
+			}
+			next := watermark{
+				JobID:             sessionScanJob,
+				Key:               key,
+				CursorOffset:      transcript.FileSize,
+				CursorTS:          lastTurnAt.UTC().Format(time.RFC3339),
+				PrefixFingerprint: transcript.PrefixFingerprint,
+				Status:            sessionStatusDelegated,
+				UpdatedAt:         s.now.UTC().Format(time.RFC3339),
+			}
+			if err := s.putWatermark(ctx, next); err != nil {
+				return failItem(err, false)
+			}
+			item.Status = sessionStatusDelegated
+			return item
+		}
+		if source.Agent == "pi" {
+			hasDirect, dupErr := s.hasDirectTurnEvents(ctx, "session:pi", transcript.SessionID)
+			if dupErr != nil {
+				return failItem(dupErr, true)
+			}
+			if hasDirect {
+				lastTurnAt := transcript.LastTurnAt
+				if lastTurnAt.IsZero() {
+					lastTurnAt = info.ModTime()
+				}
+				next := watermark{
+					JobID:             sessionScanJob,
+					Key:               key,
+					CursorOffset:      transcript.FileSize,
+					CursorTS:          lastTurnAt.UTC().Format(time.RFC3339),
+					PrefixFingerprint: transcript.PrefixFingerprint,
+					Status:            sessionStatusOK,
+					UpdatedAt:         s.now.UTC().Format(time.RFC3339),
+				}
+				if err := s.putWatermark(ctx, next); err != nil {
+					return failItem(err, false)
+				}
+				item.Status = sessionStatusSame
+				return item
+			}
+		}
+	}
+	if transcript.IsSubagent || (startAt == 0 && isDelegatedSubagentTranscript(transcript.Turns)) {
 		lastTurnAt := transcript.LastTurnAt
 		if lastTurnAt.IsZero() {
 			lastTurnAt = info.ModTime()
@@ -776,7 +1017,7 @@ func (s *sessionScanner) scanFile(ctx context.Context, source sessionSource) Ses
 			Key:               key,
 			CursorOffset:      transcript.FileSize,
 			CursorTS:          lastTurnAt.UTC().Format(time.RFC3339),
-			PrefixFingerprint: fingerprint,
+			PrefixFingerprint: transcript.PrefixFingerprint,
 			Status:            sessionStatusDelegated,
 			UpdatedAt:         s.now.UTC().Format(time.RFC3339),
 		}
@@ -811,9 +1052,13 @@ func (s *sessionScanner) scanFile(ctx context.Context, source sessionSource) Ses
 		return item
 	}
 	next := watermark{JobID: sessionScanJob, Key: key, CursorOffset: transcript.FileSize,
-		CursorTS: lastTurnAt.UTC().Format(time.RFC3339), PrefixFingerprint: fingerprint,
+		CursorTS: lastTurnAt.UTC().Format(time.RFC3339), PrefixFingerprint: transcript.PrefixFingerprint,
 		Status: sessionStatusOK, UpdatedAt: s.now.UTC().Format(time.RFC3339)}
-	if s.filterTransient && isTransientSessionPath(transcript.Cwd, transcript.Scope) {
+	transient := s.filterTransient && isTransientSessionPath(transcript.Cwd, transcript.Scope)
+	if !transient && s.filterCacheTransient && isAlwaysTransientSessionPath(transcript.Cwd, transcript.Scope) {
+		transient = true
+	}
+	if transient {
 		if err := s.putWatermark(ctx, next); err != nil {
 			return failItem(err, false)
 		}
@@ -821,16 +1066,16 @@ func (s *sessionScanner) scanFile(ctx context.Context, source sessionSource) Ses
 		return item
 	}
 	item.Turns = len(transcript.Turns)
-	if len(transcript.Turns) > 0 {
-		events, err := s.writeEvents(ctx, transcript, startAt)
-		if err != nil {
-			return failItem(err, true)
-		}
-		item.Events = events
+	written, stale, err := s.commitScannedSession(ctx, transcript, startAt, previous, found, next)
+	if err != nil {
+		return failItem(err, true)
 	}
-	if err := s.putWatermark(ctx, next); err != nil {
-		return failItem(err, false)
+	if stale {
+		item.Turns = 0
+		item.Status = sessionStatusSame
+		return item
 	}
+	item.Events = written
 	item.Status = sessionStatusScanned
 	return item
 }
@@ -845,17 +1090,40 @@ func rollbackTx(tx txRollbacker, retErr *error) {
 	}
 }
 
-// writeEvents turns new turns into journal events. Each event is one chunk of
-// turns and its id is derived from (session, fingerprint, offset), so the same
-// span is never journaled twice.
-func (s *sessionScanner) writeEvents(ctx context.Context, transcript SessionTranscript, startOffset int64) (written int, retErr error) {
-	chunks := slices.Collect(slices.Chunk(transcript.Turns, sessionTurnsPerEvent))
-	if len(chunks) == 0 {
-		return 0, nil
+func (s *sessionScanner) hasDirectTurnEvents(ctx context.Context, source, sessionID string) (bool, error) {
+	if s.engine == nil || s.engine.store == nil || sessionID == "" {
+		return false, nil
+	}
+	var exists int
+	err := s.engine.store.db.QueryRowContext(ctx,
+		`SELECT 1 FROM events WHERE source = ? AND session_id = ? AND id LIKE 'turn_%' LIMIT 1`,
+		source, sessionID).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return exists == 1, nil
+}
+
+// commitScannedSession atomically checks that no concurrent scanner advanced
+// past startOffset, writes chunked events, and advances the watermark in one
+// SQLite transaction.
+func (s *sessionScanner) commitScannedSession(
+	ctx context.Context,
+	transcript SessionTranscript,
+	startOffset int64,
+	previous watermark,
+	hadPrevious bool,
+	next watermark,
+) (written int, stale bool, retErr error) {
+	if s.engine == nil || s.engine.store == nil {
+		return 0, false, nil
 	}
 	tx, err := s.engine.store.db.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	committed := false
 	defer func() {
@@ -863,58 +1131,130 @@ func (s *sessionScanner) writeEvents(ctx context.Context, transcript SessionTran
 			rollbackTx(tx, &retErr)
 		}
 	}()
-	stmt, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO events
-			(id, source, kind, scope, repo, cwd, branch, commit_sha, session_id, turn_seq, ts, payload_ref, body, created_at)
-		VALUES (?, ?, 'transcript', ?, ?, ?, '', '', ?, ?, ?, ?, ?, ?)`)
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = stmt.Close() }()
 
-	for index, turns := range chunks {
-		if err := ctx.Err(); err != nil {
-			return 0, err
+	if !s.force {
+		var curStatus, curFP string
+		var curOffset int64
+		rowErr := tx.QueryRowContext(ctx,
+			`SELECT COALESCE(status, ''), COALESCE(cursor_offset, 0), COALESCE(prefix_fingerprint, '') FROM watermarks WHERE job_id = ? AND key = ?`,
+			next.JobID, next.Key).Scan(&curStatus, &curOffset, &curFP)
+		if rowErr != nil && !errors.Is(rowErr, sql.ErrNoRows) {
+			return 0, false, rowErr
 		}
-		body := renderSessionSnippet(transcript, turns)
-		if body == "" {
-			continue
+		if rowErr == nil {
+			if curStatus == sessionStatusDelegated {
+				return 0, true, nil
+			}
+			if curStatus == sessionStatusOK {
+				prevOffset := int64(0)
+				if hadPrevious {
+					prevOffset = previous.CursorOffset
+				}
+				if curOffset > prevOffset && curOffset > startOffset {
+					return 0, true, nil
+				}
+				if curOffset >= next.CursorOffset && curFP == next.PrefixFingerprint && len(transcript.Turns) > 0 && startOffset < curOffset {
+					return 0, true, nil
+				}
+			}
 		}
-		id := sessionEventID(transcript, startOffset, index)
-		scope := transcript.Scope
-		if scope == "" {
-			scope = memoryGlobalScope
-		}
-		ts := turns[len(turns)-1].At
-		if ts.IsZero() {
-			ts = transcript.LastTurnAt
-		}
-		if ts.IsZero() {
-			ts = s.now
-		}
-		stamp := ts.UTC().Format(time.RFC3339)
-		payloadRef := fmt.Sprintf("session:%s/%s#%d", transcript.Agent, transcript.SessionID, startOffset)
-		if len(chunks) > 1 {
-			payloadRef = fmt.Sprintf("%s/%d", payloadRef, index)
-		}
-		repo := strings.TrimPrefix(scope, "project:")
-		repo = strings.TrimPrefix(repo, "dir:")
-		result, err := stmt.ExecContext(ctx,
-			id, "session:"+transcript.Agent, scope, repo, transcript.Cwd,
-			transcript.SessionID, turns[len(turns)-1].TurnSeq, stamp, payloadRef, body, stamp)
+	}
+
+	chunks := chunkTurnsForEvents(transcript)
+	if len(chunks) > 0 {
+		stmt, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO events
+				(id, source, kind, scope, repo, cwd, branch, commit_sha, session_id, turn_seq, ts, payload_ref, body, created_at)
+			VALUES (?, ?, 'transcript', ?, ?, ?, '', '', ?, ?, ?, ?, ?, ?)`)
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
-		affected, err := result.RowsAffected()
-		if err != nil {
-			return 0, err
+		defer func() { _ = stmt.Close() }()
+
+		for index, turns := range chunks {
+			if err := ctx.Err(); err != nil {
+				return 0, false, err
+			}
+			body := renderSessionSnippet(transcript, turns)
+			if body == "" {
+				continue
+			}
+			id := sessionEventID(transcript, startOffset, index)
+			scope := transcript.Scope
+			if scope == "" {
+				scope = memoryGlobalScope
+			}
+			ts := turns[len(turns)-1].At
+			if ts.IsZero() {
+				ts = transcript.LastTurnAt
+			}
+			if ts.IsZero() {
+				ts = s.now
+			}
+			stamp := ts.UTC().Format(time.RFC3339)
+			payloadRef := fmt.Sprintf("session:%s/%s#%d", transcript.Agent, transcript.SessionID, startOffset)
+			if len(chunks) > 1 {
+				payloadRef = fmt.Sprintf("%s/%d", payloadRef, index)
+			}
+			repo := strings.TrimPrefix(scope, "project:")
+			repo = strings.TrimPrefix(repo, "dir:")
+			result, err := stmt.ExecContext(ctx,
+				id, "session:"+transcript.Agent, scope, repo, transcript.Cwd,
+				transcript.SessionID, turns[len(turns)-1].TurnSeq, stamp, payloadRef, body, stamp)
+			if err != nil {
+				return 0, false, err
+			}
+			affected, err := result.RowsAffected()
+			if err != nil {
+				return 0, false, err
+			}
+			written += int(affected)
 		}
-		written += int(affected)
+	}
+
+	if _, err := tx.ExecContext(ctx, `INSERT INTO watermarks
+			(job_id, key, cursor_ts, cursor_offset, prefix_fingerprint, status, retry_count, last_error, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(job_id, key) DO UPDATE SET cursor_ts = excluded.cursor_ts,
+			cursor_offset = excluded.cursor_offset, prefix_fingerprint = excluded.prefix_fingerprint,
+			status = excluded.status, retry_count = excluded.retry_count,
+			last_error = excluded.last_error, updated_at = excluded.updated_at`,
+		next.JobID, next.Key, next.CursorTS, next.CursorOffset, next.PrefixFingerprint,
+		next.Status, next.RetryCount, next.LastError, next.UpdatedAt); err != nil {
+		return 0, false, err
 	}
 	if err := tx.Commit(); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	committed = true
-	return written, nil
+	if s.watermarksLoaded && next.JobID == sessionScanJob {
+		s.watermarks[next.Key] = next
+	}
+	return written, false, nil
+}
+
+// chunkTurnsForEvents groups turns into events bounded by both turn count
+// (sessionTurnsPerEvent) and rendered snippet byte budget (sessionSnippetBytes)
+// so a dense burst of turns does not drop trailing user inputs before Stage 1.
+func chunkTurnsForEvents(transcript SessionTranscript) [][]SessionTurn {
+	if len(transcript.Turns) == 0 {
+		return nil
+	}
+	var chunks [][]SessionTurn
+	start := 0
+	for start < len(transcript.Turns) {
+		end := start + 1
+		limit := min(len(transcript.Turns), start+sessionTurnsPerEvent)
+		for end < limit {
+			candidate := transcript.Turns[start : end+1]
+			if len(renderSessionSnippetRaw(transcript, candidate)) > sessionSnippetBytes {
+				break
+			}
+			end++
+		}
+		chunks = append(chunks, transcript.Turns[start:end])
+		start = end
+	}
+	return chunks
 }
 
 func sessionEventID(transcript SessionTranscript, startOffset int64, chunk int) string {
@@ -926,6 +1266,10 @@ func sessionEventID(transcript SessionTranscript, startOffset int64, chunk int) 
 // renderSessionSnippet is the text a later consolidation reads: who said what,
 // which tools ran and how a turn failed, with the long tool output gone.
 func renderSessionSnippet(transcript SessionTranscript, turns []SessionTurn) string {
+	return truncateBytes(renderSessionSnippetRaw(transcript, turns), sessionSnippetBytes)
+}
+
+func renderSessionSnippetRaw(transcript SessionTranscript, turns []SessionTurn) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "[session %s/%s] cwd=%s\n", transcript.Agent, transcript.SessionID, transcript.Cwd)
 	for _, turn := range turns {
@@ -942,13 +1286,17 @@ func renderSessionSnippet(transcript SessionTranscript, turns []SessionTurn) str
 		}
 		b.WriteString(": ")
 		if turn.Text != "" {
-			b.WriteString(oneLineText(turn.Text))
+			text := sanitizeMemoryPayload(turn.Text)
+			text = truncateHeadTailBytes(text, sessionTurnSnippetBytes)
+			b.WriteString(oneLineText(text))
 		}
 		if turn.ErrorSnippet != "" {
 			if turn.Text != "" {
 				b.WriteString(" ")
 			}
-			b.WriteString("ERROR " + oneLineText(turn.ErrorSnippet))
+			errSnippet := sanitizeMemoryPayload(turn.ErrorSnippet)
+			errSnippet = truncateHeadTailBytes(errSnippet, sessionErrorSnippetBytes)
+			b.WriteString("ERROR " + oneLineText(errSnippet))
 		}
 		b.WriteString("\n")
 	}
@@ -956,7 +1304,7 @@ func renderSessionSnippet(transcript SessionTranscript, turns []SessionTurn) str
 		fmt.Fprintf(&b, "(turns %d-%d, cursor %d)\n", turns[0].TurnSeq, turns[len(turns)-1].TurnSeq,
 			transcript.FileSize)
 	}
-	return truncateBytes(b.String(), sessionSnippetBytes)
+	return b.String()
 }
 
 // prefixFingerprint hashes the first 4 KiB of a file: a rotation or rewrite
@@ -967,13 +1315,42 @@ func prefixFingerprint(path string) (string, error) {
 		return "", err
 	}
 	defer func() { _ = file.Close() }()
-	buffer := make([]byte, sessionPrefixBytes)
-	n, err := io.ReadFull(file, buffer)
+	return prefixFingerprintFromFile(file, sessionPrefixBytes)
+}
+
+func prefixFingerprintFromFile(file *os.File, maxBytes int64) (string, error) {
+	if maxBytes <= 0 || maxBytes > sessionPrefixBytes {
+		maxBytes = sessionPrefixBytes
+	}
+	buffer := make([]byte, maxBytes)
+	r := io.NewSectionReader(file, 0, maxBytes)
+	n, err := io.ReadFull(r, buffer)
 	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
 		return "", err
 	}
 	sum := sha256.Sum256(buffer[:n])
 	return hex.EncodeToString(sum[:]), nil
+}
+
+// prefixMatchesPrevious checks whether the file prefix still matches a saved
+// watermark. When the previous scan ended before sessionPrefixBytes (4 KiB),
+// appending extends the 4 KiB hash, so we verify the previously hashed prefix
+// of length previous.CursorOffset instead of forcing a full re-read from 0.
+func prefixMatchesPrevious(file *os.File, size int64, currentFingerprint string, previous watermark) (bool, error) {
+	if previous.PrefixFingerprint == "" {
+		return false, nil
+	}
+	if previous.PrefixFingerprint == currentFingerprint {
+		return true, nil
+	}
+	if previous.CursorOffset > 0 && previous.CursorOffset < sessionPrefixBytes && size >= previous.CursorOffset {
+		priorPrefix, err := prefixFingerprintFromFile(file, previous.CursorOffset)
+		if err != nil {
+			return false, err
+		}
+		return priorPrefix == previous.PrefixFingerprint, nil
+	}
+	return false, nil
 }
 
 // uuidSuffixPattern is the trailing uuid of a rollout file name.
@@ -996,6 +1373,12 @@ func sessionIDForPath(agent, path string) string {
 			return match
 		}
 		return strings.TrimPrefix(base, "rollout-")
+	case "pi":
+		base := strings.TrimSuffix(filepath.Base(path), ".jsonl")
+		if match := uuidSuffixPattern.FindString(base); match != "" {
+			return match
+		}
+		return base
 	case "dura":
 		return strings.TrimSuffix(filepath.Base(path), ".sqlite")
 	}
@@ -1022,23 +1405,40 @@ func readSessionWithMetaCached(
 	lookupAgMeta func(metaPath, sessionID string) string,
 	lookupScope func(cwd string) string,
 ) (SessionTranscript, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return SessionTranscript{}, err
+	}
+	defer func() { _ = file.Close() }()
+	return readSessionFromFile(file, agent, path, metaPath, offset, info, fingerprint, lookupAgMeta, lookupScope)
+}
+
+func readSessionFromFile(
+	file *os.File,
+	agent, path, metaPath string,
+	offset int64,
+	info os.FileInfo,
+	fingerprint string,
+	lookupAgMeta func(metaPath, sessionID string) string,
+	lookupScope func(cwd string) string,
+) (SessionTranscript, error) {
 	if info == nil {
 		var err error
-		info, err = os.Stat(path)
+		info, err = file.Stat()
 		if err != nil {
 			return SessionTranscript{}, err
 		}
 	}
 	if fingerprint == "" {
 		var err error
-		fingerprint, err = prefixFingerprint(path)
+		fingerprint, err = prefixFingerprintFromFile(file, sessionPrefixBytes)
 		if err != nil {
 			return SessionTranscript{}, err
 		}
 	}
 	transcript := SessionTranscript{Agent: agent, SessionID: sessionIDForPath(agent, path), Path: path,
 		FileSize: info.Size(), PrefixFingerprint: fingerprint}
-	priorLines, err := lineNumberAtOffset(path, offset)
+	priorLines, err := lineNumberAtOffsetFromFile(file, offset)
 	if err != nil {
 		return transcript, err
 	}
@@ -1049,7 +1449,7 @@ func readSessionWithMetaCached(
 	builder := newTurnBuilder(priorLines)
 	var headLines [][]byte
 	captureHead := offset == 0
-	consumed, err := scanJSONLines(path, offset, func(line []byte) error {
+	consumed, err := scanJSONLinesFromFile(file, offset, func(line []byte) error {
 		if captureHead && len(headLines) < 7 {
 			headLines = append(headLines, bytes.Clone(line))
 		}
@@ -1059,13 +1459,22 @@ func readSessionWithMetaCached(
 		return transcript, err
 	}
 	transcript.FileSize = consumed
+	if consumed == 0 {
+		transcript.PrefixFingerprint = ""
+	} else if (consumed < sessionPrefixBytes || info.Size() < sessionPrefixBytes) && consumed != info.Size() {
+		consumedFP, err := prefixFingerprintFromFile(file, min(consumed, sessionPrefixBytes))
+		if err != nil {
+			return transcript, err
+		}
+		transcript.PrefixFingerprint = consumedFP
+	}
 	transcript.Turns = builder.finished()
 	transcript.LastTurnAt = lastTurnTime(transcript.Turns)
 	var meta sessionMeta
 	if captureHead {
 		meta = parseSessionMetaLines(agent, headLines)
 	} else {
-		meta, err = readSessionMeta(agent, path)
+		meta, err = readSessionMetaFromFile(file, agent)
 		if err != nil {
 			return transcript, err
 		}
@@ -1074,6 +1483,7 @@ func readSessionWithMetaCached(
 	if transcript.SessionID == "" {
 		transcript.SessionID = sessionIDForPath(agent, path)
 	}
+	transcript.IsSubagent = meta.isSubagent
 	if meta.cwd != "" {
 		transcript.Cwd = meta.cwd
 	}
@@ -1156,16 +1566,9 @@ func lastTurnTime(turns []SessionTurn) time.Time {
 // returns the offset just past the last complete line. A trailing partial line
 // is not consumed: a session file is written while it grows, and a torn line is
 // not corruption.
-func scanJSONLines(path string, offset int64, handle func(line []byte) error) (int64, error) {
-	file, err := os.Open(path)
-	if err != nil {
+func scanJSONLinesFromFile(file *os.File, offset int64, handle func(line []byte) error) (int64, error) {
+	if _, err := file.Seek(offset, io.SeekStart); err != nil {
 		return offset, err
-	}
-	defer func() { _ = file.Close() }()
-	if offset > 0 {
-		if _, err := file.Seek(offset, io.SeekStart); err != nil {
-			return offset, err
-		}
 	}
 	reader := bufio.NewReaderSize(file, 64<<10)
 	consumed := offset
@@ -1191,16 +1594,63 @@ func scanJSONLines(path string, offset int64, handle func(line []byte) error) (i
 
 // sessionMeta is the file-level identity every schema spells differently.
 type sessionMeta struct {
-	sessionID string
-	cwd       string
+	sessionID  string
+	cwd        string
+	isSubagent bool
 }
 
-func readSessionMeta(agent, path string) (sessionMeta, error) {
-	file, err := os.Open(path)
-	if err != nil {
+func isCodexSubagentSourceRaw(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false
+	}
+	var s string
+	if json.Unmarshal(trimmed, &s) == nil {
+		return isSubagentThreadSource(s)
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(trimmed, &obj) == nil {
+		for key := range obj {
+			if isSubagentThreadSource(key) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func parseCodexSessionMeta(line []byte) sessionMeta {
+	var record struct {
+		Type    string `json:"type"`
+		Payload struct {
+			SessionID    string          `json:"session_id"`
+			ID           string          `json:"id"`
+			Cwd          string          `json:"cwd"`
+			Timestamp    string          `json:"timestamp"`
+			ThreadSource string          `json:"thread_source"`
+			Source       json.RawMessage `json:"source"`
+		} `json:"payload"`
+	}
+	if json.Unmarshal(line, &record) != nil || record.Type != "session_meta" {
+		return sessionMeta{}
+	}
+	id := record.Payload.SessionID
+	if id == "" {
+		id = record.Payload.ID
+	}
+	subagent := isSubagentThreadSource(record.Payload.ThreadSource) ||
+		isCodexSubagentSourceRaw(record.Payload.Source)
+	return sessionMeta{
+		sessionID:  id,
+		cwd:        strings.TrimSpace(record.Payload.Cwd),
+		isSubagent: subagent,
+	}
+}
+
+func readSessionMetaFromFile(file *os.File, agent string) (sessionMeta, error) {
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
 		return sessionMeta{}, err
 	}
-	defer func() { _ = file.Close() }()
 	reader := bufio.NewReaderSize(file, 64<<10)
 	maxLines := 1
 	if agent == "antigravity" {
@@ -1247,22 +1697,7 @@ func parseSessionMetaLines(agent string, lines [][]byte) sessionMeta {
 		}
 		return sessionMeta{}
 	case "codex":
-		var record struct {
-			Type    string `json:"type"`
-			Payload struct {
-				SessionID string `json:"session_id"`
-				ID        string `json:"id"`
-				Cwd       string `json:"cwd"`
-				Timestamp string `json:"timestamp"`
-			} `json:"payload"`
-		}
-		if json.Unmarshal(line, &record) == nil && record.Type == "session_meta" {
-			id := record.Payload.SessionID
-			if id == "" {
-				id = record.Payload.ID
-			}
-			return sessionMeta{sessionID: id, cwd: strings.TrimSpace(record.Payload.Cwd)}
-		}
+		return parseCodexSessionMeta(line)
 	case "pi":
 		var header struct {
 			Type      string `json:"type"`
@@ -1462,38 +1897,10 @@ func parseCodexLine(line []byte, builder *turnBuilder, transcript *SessionTransc
 // cleanCodexUserText drops the injected instruction envelopes Codex records as
 // user messages, keeping only what the person actually typed.
 func cleanCodexUserText(text string) string {
-	value := strings.TrimSpace(text)
-	if value == "" {
-		return ""
-	}
-	const marker = "# My request for Codex:"
-	if index := strings.Index(value, marker); index >= 0 {
-		return strings.TrimSpace(value[index+len(marker):])
-	}
-	value = stripTagBlocks(value, true, "codex_internal_context", "environment_context", "user_instructions")
-	for _, prefix := range []string{"# AGENTS.md instructions", "<environment_context>", "<user_instructions>", "<INSTRUCTIONS>"} {
-		if strings.HasPrefix(strings.TrimSpace(value), prefix) {
-			return ""
-		}
-	}
-	return strings.TrimSpace(value)
+	return normalizeHostPrompt(hookHostCodex, text)
 }
 
 // ---- Antigravity (agy and T3 Gemini) ---------------------------------------
-
-// Tags that carry harness instructions rather than the person's words. They are
-// removed whole, then the real <user_request> body is kept.
-var antigravityNoiseTags = []string{
-	"t3_code_instructions",
-	"ADDITIONAL_METADATA",
-	"SYSTEM_MESSAGE",
-	"runtime_info",
-	"user_rules",
-	"user_settings_change",
-	"workspace_folders",
-	"mcp_servers",
-	"skills",
-}
 
 func parseAntigravityLine(line []byte, builder *turnBuilder, transcript *SessionTranscript) error {
 	var record struct {
@@ -1534,51 +1941,10 @@ func parseAntigravityLine(line []byte, builder *turnBuilder, transcript *Session
 	return nil
 }
 
-// cleanAntigravityUserText keeps the real request and drops the T3 wrappers. It
-// is deliberately deterministic: the memory must not depend on a model deciding
-// which part of a prompt was the person's.
+// cleanAntigravityUserText keeps the real request and drops the T3 wrappers via
+// the shared linear envelope stripper.
 func cleanAntigravityUserText(text string) string {
-	value := strings.TrimSpace(text)
-	if value == "" {
-		return ""
-	}
-	// The workspace block is read for cwd by the caller, then removed with the
-	// other wrappers: it is harness metadata, not something the person said.
-	value = stripTagBlocks(value, false, antigravityNoiseTags...)
-	if inner, ok := tagBlock(value, "user_request"); ok {
-		return strings.TrimSpace(inner)
-	}
-	for _, tag := range []string{"USER_REQUEST", "USER_INPUT", "user_request"} {
-		if inner, ok := tagBlock(value, tag); ok {
-			value = inner
-		}
-	}
-	return strings.TrimSpace(value)
-}
-
-// stripTagBlocks removes every <tag>...</tag> pair (or <tag ...>...</tag> when
-// allowAttrs is true), including multi-line bodies.
-func stripTagBlocks(text string, allowAttrs bool, tags ...string) string {
-	for _, tag := range tags {
-		open, close := "<"+tag+">", "</"+tag+">"
-		if allowAttrs {
-			open = "<" + tag
-		}
-		for {
-			start := strings.Index(text, open)
-			if start < 0 {
-				break
-			}
-			end := strings.Index(text[start:], close)
-			if end < 0 {
-				// An unterminated block is a truncated write; drop the tail.
-				text = strings.TrimSpace(text[:start])
-				break
-			}
-			text = text[:start] + text[start+end+len(close):]
-		}
-	}
-	return text
+	return normalizeHostPrompt(hookHostAntigravity, text)
 }
 
 // tagBlock returns the first <tag>...</tag> body.
@@ -1642,8 +2008,8 @@ func parsePiLine(line []byte, builder *turnBuilder, _ *SessionTranscript) error 
 	parsed := extractMessageContent(message.Content)
 	switch message.Role {
 	case "user":
-		if strings.TrimSpace(parsed.text) != "" {
-			builder.add("user", parsed.text, at)
+		if cleaned := normalizeHostPrompt(hookHostPi, parsed.text); cleaned != "" {
+			builder.add("user", cleaned, at)
 		}
 	case "assistant":
 		builder.addAssistant(parsed.text, parsed.names, parsed.files, at)
@@ -1824,30 +2190,20 @@ func dedupeStrings(values []string) []string {
 	return out
 }
 
-// lineNumberAtOffset counts the complete lines before offset, so a tail read
-// keeps the turn numbers of the whole file.
-func lineNumberAtOffset(path string, offset int64) (int, error) {
+// lineNumberAtOffsetFromFile counts the complete lines before offset on an
+// open descriptor, so a tail read keeps the turn numbers of the whole file.
+func lineNumberAtOffsetFromFile(file *os.File, offset int64) (int, error) {
 	if offset <= 0 {
 		return 0, nil
 	}
-	file, err := os.Open(path)
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = file.Close() }()
+	r := io.NewSectionReader(file, 0, offset)
 	buf := make([]byte, 32<<10)
-	remaining := offset
 	lines := 0
 	nl := []byte{'\n'}
-	for remaining > 0 {
-		toRead := len(buf)
-		if int64(toRead) > remaining {
-			toRead = int(remaining)
-		}
-		n, readErr := file.Read(buf[:toRead])
+	for {
+		n, readErr := r.Read(buf)
 		if n > 0 {
 			lines += bytes.Count(buf[:n], nl)
-			remaining -= int64(n)
 		}
 		if readErr != nil {
 			if errors.Is(readErr, io.EOF) {
@@ -1856,5 +2212,4 @@ func lineNumberAtOffset(path string, offset int64) (int, error) {
 			return lines, readErr
 		}
 	}
-	return lines, nil
 }

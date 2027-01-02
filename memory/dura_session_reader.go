@@ -203,6 +203,33 @@ func (s *sessionScanner) scanDuraSession(ctx context.Context, source sessionSour
 		return item
 	}
 
+	if s.engine != nil && s.engine.store != nil {
+		skipped, skipErr := s.engine.routeStateSkipped(ctx, item.SessionID)
+		if skipErr != nil {
+			return failItem(skipErr, true)
+		}
+		if skipped {
+			nextWM := watermark{
+				JobID:        sessionScanJob,
+				Key:          key,
+				CursorOffset: meta.WatermarkSeq,
+				CursorTS:     s.now.UTC().Format(time.RFC3339),
+				PrefixFingerprint: encodeDuraWatermark(duraWatermarkState{
+					SchemaVersion: meta.SchemaVersion,
+					WatermarkSeq:  meta.WatermarkSeq,
+					LastEntryID:   meta.HeadEntryID,
+				}),
+				Status:    sessionStatusDelegated,
+				UpdatedAt: s.now.UTC().Format(time.RFC3339),
+			}
+			if err := s.putWatermark(ctx, nextWM); err != nil {
+				return failItem(err, false)
+			}
+			item.Status = sessionStatusDelegated
+			return item
+		}
+	}
+
 	prevState, prevOK := decodeDuraWatermark(previous.PrefixFingerprint)
 	// Fast unchanged path: root conversation mutations (entries or documents)
 	// always advance WatermarkSeq, so matching (SchemaVersion, WatermarkSeq,
@@ -256,6 +283,38 @@ func (s *sessionScanner) scanDuraSession(ctx context.Context, source sessionSour
 			item.Status = sessionStatusGaveUp
 			item.Error = previous.LastError
 			return item
+		}
+		if s.engine != nil && s.engine.store != nil {
+			skipped, skipErr := s.engine.routeStateSkipped(ctx, item.SessionID)
+			if skipErr != nil {
+				return failItem(skipErr, true)
+			}
+			if skipped {
+				wmState := duraWatermarkState{
+					SchemaVersion:  snap.SchemaVersion,
+					WatermarkSeq:   snap.WatermarkSeq,
+					LastEntryID:    snap.HeadEntryID,
+					ActiveBranchID: snap.ActiveBranchID,
+				}
+				lastTurnAt := snap.LastTurnTime
+				cursorTS := s.now.UTC().Format(time.RFC3339)
+				if !lastTurnAt.IsZero() {
+					cursorTS = lastTurnAt.UTC().Format(time.RFC3339)
+				}
+				if err := s.putWatermark(ctx, watermark{
+					JobID:             sessionScanJob,
+					Key:               key,
+					CursorOffset:      snap.WatermarkSeq,
+					CursorTS:          cursorTS,
+					PrefixFingerprint: encodeDuraWatermark(wmState),
+					Status:            sessionStatusDelegated,
+					UpdatedAt:         s.now.UTC().Format(time.RFC3339),
+				}); err != nil {
+					return failItem(err, false)
+				}
+				item.Status = sessionStatusDelegated
+				return item
+			}
 		}
 		prevState, prevOK = decodeDuraWatermark(previous.PrefixFingerprint)
 	}
@@ -348,7 +407,7 @@ func (s *sessionScanner) scanDuraSession(ctx context.Context, source sessionSour
 		UpdatedAt:         s.now.UTC().Format(time.RFC3339),
 	}
 
-	if isDelegatedSubagentMessage(snap.FirstUserText) {
+	if isSystemOriginPrompt(snap.FirstUserText, normalizeHostPrompt("", snap.FirstUserText)) {
 		nextWM.Status = sessionStatusDelegated
 		if err := s.putWatermark(ctx, nextWM); err != nil {
 			return failItem(err, false)
@@ -392,8 +451,12 @@ func normalizeDuraTurns(turns []DuraTurn) []DuraTurn {
 	out := make([]DuraTurn, 0, len(turns))
 	for _, item := range turns {
 		turn := item.Turn
-		if text := strings.TrimSpace(turn.Text); text != "" {
-			turn.Text = limitRunes(text, sessionTurnTextLimit)
+		rawText := strings.TrimSpace(turn.Text)
+		if turn.Role == "user" && rawText != "" {
+			rawText = normalizeHostPrompt(hookHostDura, rawText)
+		}
+		if rawText != "" {
+			turn.Text = limitRunes(rawText, sessionTurnTextLimit)
 		} else {
 			turn.Text = ""
 		}

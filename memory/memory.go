@@ -76,6 +76,11 @@ type MemoryEngine struct {
 	// alongside the cross-process flock on core/topics/.lifecycle.lock.
 	topicMu sync.Mutex
 
+	// scanMu protects scanLocks, which serializes concurrent transcript scans
+	// (Stop hook vs background consolidation) targeting the same session key.
+	scanMu    sync.Mutex
+	scanLocks map[string]*sync.Mutex
+
 	// recallCache holds (size, mtime, inode)-validated parsed markdown metadata
 	// and pre-lowercased text for fast repeated Recall / ListTopicCards calls.
 	recallCache *recallIndexCache
@@ -99,6 +104,26 @@ func newMemoryEngine(store *Store, files *SafeFS, root string, cfg Config) *Memo
 		e.ActivityReader = FileActivitySummaryReader{Dir: cfg.ActivitySummaryDir}
 	}
 	return e
+}
+
+// lockSessionScan serializes concurrent scans for the same agent/session key
+// within the process (e.g. a Stop hook overlapping a background scan).
+func (e *MemoryEngine) lockSessionScan(key string) func() {
+	if e == nil || key == "" {
+		return func() {}
+	}
+	e.scanMu.Lock()
+	if e.scanLocks == nil {
+		e.scanLocks = make(map[string]*sync.Mutex)
+	}
+	mu := e.scanLocks[key]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		e.scanLocks[key] = mu
+	}
+	e.scanMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
 }
 
 // jevClient is the decision client for this engine, honouring a test's
@@ -374,6 +399,11 @@ func normalizeRemoteURL(raw string) string {
 		segment = strings.TrimSpace(segment)
 		if segment == "" || segment == "." || segment == ".." {
 			continue
+		}
+		if host != "" {
+			// Remote owner/repo path segments are case-insensitive across
+			// hosts, clones, and worktrees.
+			segment = strings.ToLower(segment)
 		}
 		segments = append(segments, segment)
 	}

@@ -8,17 +8,21 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const (
-	topicRouteDefaultThreshold = 0.45
-	topicRouteDefaultTimeoutMS = 2500
-	topicRouteMaxPayloadBytes  = 90000 // safely under the gateway 96 KB guardrail
-	topicRoutePromptBytes      = 2000
-	topicRouteInjectBytes      = 22000
+	topicRouteDefaultThreshold     = 0.70
+	topicRouteDefaultTimeoutMS     = 2500
+	topicRouteChatDefaultTimeoutMS = 5000
+	topicRouteChatMaxTokens        = 256
+	topicRouteMaxPayloadBytes      = 90000 // safely under the gateway 96 KB guardrail
+	topicRoutePromptBytes          = 2000
+	topicRouteInjectBytes          = 22000
 )
 
 // TopicRouteInput asks Jev to score active topic cards against a user prompt.
@@ -65,11 +69,30 @@ func (e *MemoryEngine) RouteTopics(ctx context.Context, in TopicRouteInput) (Top
 	}
 	session := strings.TrimSpace(in.SessionID)
 	result := TopicRouteResult{SessionID: session, Scope: scope.Scope}
-	prompt := strings.TrimSpace(in.Prompt)
-	if prompt == "" {
+	rawPrompt := strings.TrimSpace(in.Prompt)
+	if rawPrompt == "" {
 		return result, nil
 	}
+	normalized := normalizeHostPrompt(in.Host, rawPrompt)
 	persist := session != "" && e.store != nil
+	if isDelegatedSubagentMessage(rawPrompt) || isDelegatedSubagentMessage(normalized) {
+		if persist {
+			if err := e.withRouteState(ctx, session, scope.Scope, func(state *routeState) bool {
+				if state.skipped {
+					return false
+				}
+				state.skipped = true
+				return true
+			}); err != nil {
+				return TopicRouteResult{}, err
+			}
+		}
+		return result, nil
+	}
+	if normalized == "" || isNonHumanOrSystemPrompt(rawPrompt, normalized) || isLowSignalRoutePrompt(normalized) {
+		return result, nil
+	}
+	prompt := normalized
 	eventID := strings.TrimSpace(in.EventID)
 	replayable := in.Host == hookHostDura && eventID != ""
 	if persist {
@@ -78,7 +101,12 @@ func (e *MemoryEngine) RouteTopics(ctx context.Context, in TopicRouteInput) (Top
 		}
 		if !replayable {
 			hash := fmt.Sprintf("%x", sha256.Sum256([]byte(eventID+"\x00"+prompt)))
+			skipped := false
 			err := e.withRouteState(ctx, session, scope.Scope, func(state *routeState) bool {
+				if state.skipped {
+					skipped = true
+					return false
+				}
 				if state.lastPromptHash == hash {
 					result.AlreadyRouted = true
 					return false
@@ -86,10 +114,20 @@ func (e *MemoryEngine) RouteTopics(ctx context.Context, in TopicRouteInput) (Top
 				state.lastPromptHash = hash
 				return true
 			})
-			if err != nil || result.AlreadyRouted {
+			if err != nil || skipped || result.AlreadyRouted {
 				return result, err
 			}
 		} else {
+			skipped := false
+			if err := e.withRouteState(ctx, session, scope.Scope, func(state *routeState) bool {
+				skipped = state.skipped
+				return false
+			}); err != nil {
+				return result, err
+			}
+			if skipped {
+				return result, nil
+			}
 			cached, err := readRouteEvent(ctx, e.store.db, session, scope.Scope, eventID)
 			if err != nil {
 				return result, err
@@ -105,28 +143,39 @@ func (e *MemoryEngine) RouteTopics(ctx context.Context, in TopicRouteInput) (Top
 		return result, err
 	}
 	slices.SortFunc(cards, func(a, b MemoryTopicCard) int { return strings.Compare(a.Slug, b.Slug) })
+	cards = filterContextTopicCards(cards, cards, scope.Scope, scope.Cwd)
 	threshold := in.Threshold
 	if !(threshold > 0 && threshold < 1) {
 		threshold = topicRouteDefaultThreshold
 	}
+	routeModel := strings.TrimSpace(e.Config().RouteModel)
+	hitSource := "jev"
+	if routeModel != "" {
+		hitSource = "chat"
+	}
 	timeoutMs := in.TimeoutMs
 	if timeoutMs <= 0 {
-		timeoutMs = topicRouteDefaultTimeoutMS
+		if routeModel != "" {
+			timeoutMs = topicRouteChatDefaultTimeoutMS
+		} else {
+			timeoutMs = topicRouteDefaultTimeoutMS
+		}
 	}
 	if len(cards) > 0 {
-		result.Scores, result.JevModel, result.JevDegraded = e.scoreTopicCards(ctx, scope, prompt, cards, timeoutMs)
+		if routeModel != "" {
+			result.Scores, result.JevModel, result.JevDegraded = e.scoreTopicCardsChat(ctx, scope, prompt, cards, routeModel, timeoutMs)
+		} else {
+			result.Scores, result.JevModel, result.JevDegraded = e.scoreTopicCards(ctx, scope, prompt, cards, timeoutMs)
+		}
 		result.JevUsed = result.JevDegraded == ""
 	}
 
 	finish := func(state *routeState) bool {
-		if result.JevDegraded != "" {
-			if state.degradedNoticed {
-				return false
-			}
-			state.degradedNoticed = true
-			result.AdditionalContext = "<dura-memory>主题路由降级：" + oneLineText(result.JevDegraded) + "，本轮未自动补卡</dura-memory>"
-			result.ShouldInject = true
-			return true
+		if state.skipped || result.JevDegraded != "" {
+			result.ShouldInject = false
+			result.AdditionalContext = ""
+			result.Hits = nil
+			return false
 		}
 
 		slices.SortStableFunc(cards, func(a, b MemoryTopicCard) int {
@@ -143,7 +192,7 @@ func (e *MemoryEngine) RouteTopics(ctx context.Context, in TopicRouteInput) (Top
 				continue
 			}
 			selected = append(selected, card)
-			hits = append(hits, TopicRouteHit{Slug: card.Slug, Title: card.Title, ReadKey: card.ReadKey, Score: result.Scores[card.Slug], Source: "jev"})
+			hits = append(hits, TopicRouteHit{Slug: card.Slug, Title: card.Title, ReadKey: card.ReadKey, Score: result.Scores[card.Slug], Source: hitSource})
 		}
 		admitted, hits, context := formatRoutedTopicsContext(selected, hits, topicRouteInjectBytes)
 		result.Hits, result.AdditionalContext = hits, context
@@ -182,6 +231,7 @@ type routeState struct {
 	lastPromptHash  string
 	eventResult     *TopicRouteResult
 	degradedNoticed bool
+	skipped         bool
 }
 
 // withRouteState serializes the read and write of one session across processes.
@@ -209,8 +259,8 @@ func (e *MemoryEngine) withRouteEvent(ctx context.Context, session, scope, event
 
 	state := routeState{}
 	raw := "[]"
-	err = conn.QueryRowContext(ctx, `SELECT injected_json, last_prompt_hash, degraded_noticed
-		FROM route_state WHERE session_id = ?`, session).Scan(&raw, &state.lastPromptHash, &state.degradedNoticed)
+	err = conn.QueryRowContext(ctx, `SELECT injected_json, last_prompt_hash, degraded_noticed, skipped
+		FROM route_state WHERE session_id = ?`, session).Scan(&raw, &state.lastPromptHash, &state.degradedNoticed, &state.skipped)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
@@ -229,11 +279,12 @@ func (e *MemoryEngine) withRouteEvent(ctx context.Context, session, scope, event
 			return err
 		}
 		_, err = conn.ExecContext(ctx, `INSERT INTO route_state
-   (session_id, scope, injected_json, last_prompt_hash, degraded_noticed, updated_at)
-   VALUES (?, ?, ?, ?, ?, ?)
+   (session_id, scope, injected_json, last_prompt_hash, degraded_noticed, skipped, updated_at)
+   VALUES (?, ?, ?, ?, ?, ?, ?)
    ON CONFLICT(session_id) DO UPDATE SET scope = excluded.scope, injected_json = excluded.injected_json,
-    last_prompt_hash = excluded.last_prompt_hash, degraded_noticed = excluded.degraded_noticed, updated_at = excluded.updated_at`,
-			session, scope, string(raw), state.lastPromptHash, state.degradedNoticed, e.now().UTC().Format(time.RFC3339Nano))
+    last_prompt_hash = excluded.last_prompt_hash, degraded_noticed = excluded.degraded_noticed,
+    skipped = excluded.skipped, updated_at = excluded.updated_at`,
+			session, scope, string(raw), state.lastPromptHash, state.degradedNoticed, state.skipped, e.now().UTC().Format(time.RFC3339Nano))
 		if err != nil {
 			return err
 		}
@@ -330,6 +381,222 @@ func (e *MemoryEngine) scoreTopicCards(
 	}
 
 	return scores, repliedModel, ""
+}
+
+func (e *MemoryEngine) scoreTopicCardsChat(
+	ctx context.Context,
+	scope MemoryScope,
+	prompt string,
+	candidates []MemoryTopicCard,
+	routeModel string,
+	timeoutMs int,
+) (map[string]float64, string, string) {
+	cfg := e.Config()
+	client := newChatClient(cfg.APIBaseURL, cfg.APIKey, routeModel)
+	if e.JevHTTPClient != nil {
+		client.HTTPClient = e.JevHTTPClient
+	}
+	workspace := strings.TrimSpace(scope.Scope + " " + scope.Cwd)
+	trimmedPrompt := truncateBytes(prompt, topicRoutePromptBytes)
+	systemPrompt := buildTopicRouteChatSystemPrompt(workspace, candidates)
+	userPrompt := "当前用户提问：\n" + trimmedPrompt
+
+	routeCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMs)*time.Millisecond)
+	defer cancel()
+
+	content, repliedModel, err := client.CompleteJSON(routeCtx, []ChatMessage{
+		{Role: "system", Content: systemPrompt},
+		{Role: "user", Content: userPrompt},
+	}, topicRouteChatMaxTokens)
+	if err != nil {
+		return nil, "", err.Error()
+	}
+	var rawScores map[string]float64
+	if err := json.Unmarshal([]byte(content), &rawScores); err != nil {
+		return nil, "", fmt.Sprintf("chat 路由 JSON 无法解析：%v", err)
+	}
+	scores := make(map[string]float64, len(candidates))
+	for _, card := range candidates {
+		score, ok := rawScores[card.Slug]
+		if !ok {
+			return nil, "", fmt.Sprintf("chat 路由响应缺少主题卡 %s 的分数", card.Slug)
+		}
+		if math.IsNaN(score) || math.IsInf(score, 0) || score < 0 || score > 1 {
+			return nil, "", fmt.Sprintf("chat 路由对主题卡 %s 返回非法分数 %v", card.Slug, score)
+		}
+		scores[card.Slug] = score
+	}
+	return scores, repliedModel, ""
+}
+
+func buildTopicRouteChatSystemPrompt(workspace string, candidates []MemoryTopicCard) string {
+	var keys strings.Builder
+	keys.WriteByte('[')
+	for i, card := range candidates {
+		if i > 0 {
+			keys.WriteString(", ")
+		}
+		fmt.Fprintf(&keys, "%q", card.Slug)
+	}
+	keys.WriteByte(']')
+
+	var b strings.Builder
+	b.WriteString("你是 Dura 记忆系统的主题卡路由器。根据用户当前提问，判断下列每张主题档案卡是否需要注入到当前对话上下文中。\n")
+	b.WriteString("严格只输出一个 JSON 对象，key 为所有主题卡 slug，value 为 0.00 到 1.00 的相关性概率分数（保留两位小数）：\n")
+	b.WriteString("- >= 0.70 表示该主题卡包含回答当前提问所需的历史决策、踩坑、进度或约束，应注入；\n")
+	b.WriteString("- < 0.70 表示无关或通用问题/寒暄/简短确认，不应注入。\n")
+	b.WriteString("不要输出任何解释、代码块标记或多余文本。\n")
+	fmt.Fprintf(&b, "必须包含且仅包含这些 key: %s\n", keys.String())
+	if workspace != "" {
+		fmt.Fprintf(&b, "当前工作区: %s\n", oneLineText(workspace))
+	}
+	b.WriteString("\n--- 候选主题卡速览 ---\n")
+	for _, card := range candidates {
+		b.WriteByte('\n')
+		b.WriteString(buildTopicRouteChatCardProfile(card))
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+const topicRouteChatCardBytes = 500
+
+// buildTopicRouteChatCardProfile renders a compact routing profile for one
+// card. The whole profile is strictly bounded to topicRouteChatCardBytes
+// UTF-8 bytes so chat routing stays cheap even when the full card is ~10 KB.
+func buildTopicRouteChatCardProfile(card MemoryTopicCard) string {
+	var b strings.Builder
+	b.WriteString("=== TOPIC: " + card.Slug + " ===")
+	appendField := func(label, value string, maxFieldBytes int) {
+		value = oneLineText(value)
+		if value == "" {
+			return
+		}
+		prefix := "\n" + label + ": "
+		remaining := topicRouteChatCardBytes - b.Len() - len(prefix)
+		if remaining <= 0 {
+			return
+		}
+		limit := remaining
+		if maxFieldBytes > 0 && limit > maxFieldBytes {
+			limit = maxFieldBytes
+		}
+		value = truncateBytes(value, limit)
+		if value == "" {
+			return
+		}
+		b.WriteString(prefix)
+		b.WriteString(value)
+	}
+	appendField("title", card.Title, 70)
+	appendField("scope_kind", effectiveScopeKind(card), 20)
+	appendField("scopes", strings.Join(card.Scopes, ", "), 70)
+	appendField("related", strings.Join(card.Related, ", "), 50)
+	preview := card.Preview
+	if strings.TrimSpace(preview) == "" {
+		preview = card.Body
+	}
+	appendField("preview", preview, 110)
+	appendField("headings", strings.Join(topicSectionHeadings(card.Body), "；"), 0)
+	out := b.String()
+	if len(out) > topicRouteChatCardBytes {
+		out = strings.TrimSpace(truncateBytes(out, topicRouteChatCardBytes))
+	}
+	return out
+}
+
+func topicSectionHeadings(body string) []string {
+	var out []string
+	for _, raw := range strings.Split(body, "\n") {
+		line := strings.TrimSpace(raw)
+		if !strings.HasPrefix(line, "## ") {
+			continue
+		}
+		heading := strings.TrimSpace(strings.TrimPrefix(line, "## "))
+		if heading == "" || slices.Contains(out, heading) {
+			continue
+		}
+		out = append(out, heading)
+	}
+	return out
+}
+
+func isLowSignalRoutePrompt(prompt string) bool {
+	compact := strings.Join(strings.Fields(strings.TrimSpace(prompt)), " ")
+	if compact == "" {
+		return true
+	}
+	nonSpace := 0
+	for _, r := range compact {
+		if !unicode.IsSpace(r) {
+			nonSpace++
+		}
+	}
+	if nonSpace < 6 {
+		return true
+	}
+	if isConfirmationPrompt(compact) {
+		return true
+	}
+	return isOnlyImagePlaceholders(compact)
+}
+
+var confirmationPrompts = map[string]struct{}{
+	"ok": {}, "okay": {}, "yes": {}, "no": {}, "lgtm": {}, "continue": {}, "go": {}, "done": {}, "thanks": {},
+	"收到": {}, "好的": {}, "好": {}, "行": {}, "继续": {}, "嗯": {}, "可以": {}, "没问题": {}, "谢谢": {},
+	"继续吧": {}, "开始吧": {},
+}
+
+func isConfirmationPrompt(text string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(text))
+	normalized = strings.TrimRightFunc(normalized, func(r rune) bool {
+		switch r {
+		case '.', ',', '!', '?', '~', '。', '，', '！', '？', '～', ';', '；', ':', '：':
+			return true
+		default:
+			return false
+		}
+	})
+	normalized = strings.TrimSpace(normalized)
+	_, ok := confirmationPrompts[normalized]
+	return ok
+}
+
+func isOnlyImagePlaceholders(text string) bool {
+	s := strings.TrimSpace(text)
+	if s == "" {
+		return false
+	}
+	found := false
+	for len(s) > 0 {
+		if s[0] != '[' {
+			return false
+		}
+		closeIndex := strings.IndexByte(s, ']')
+		if closeIndex < 0 {
+			return false
+		}
+		token := strings.ToLower(strings.TrimSpace(s[1:closeIndex]))
+		switch {
+		case token == "image":
+			found = true
+		case strings.HasPrefix(token, "image #"):
+			rest := strings.TrimSpace(strings.TrimPrefix(token, "image #"))
+			if rest == "" {
+				return false
+			}
+			for _, r := range rest {
+				if r < '0' || r > '9' {
+					return false
+				}
+			}
+			found = true
+		default:
+			return false
+		}
+		s = strings.TrimSpace(s[closeIndex+1:])
+	}
+	return found
 }
 
 // packTopicRouteBatches packs full active card bodies into one or more Jev

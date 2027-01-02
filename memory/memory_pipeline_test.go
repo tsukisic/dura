@@ -367,7 +367,7 @@ func TestStage2CompactsWhenOverBudget(t *testing.T) {
 			return
 		}
 		if n == 2 {
-			// Step 1 on summary board writes an oversized section (>10KB trigger) and tries to finish.
+			// Step 1 on summary board writes an oversized section (>3,600B trigger) and tries to finish.
 			writeBoardToolCallsSSE(w,
 				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Profile", "body": "- ok"}},
 				testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "User Preferences", "body": "- ok"}},
@@ -377,7 +377,7 @@ func TestStage2CompactsWhenOverBudget(t *testing.T) {
 			)
 			return
 		}
-		// Step 2 compacts General Tips under hysteresis target (<=7.5KB) and finishes.
+		// Step 2 compacts General Tips under hysteresis target (<=2,800B) and finishes.
 		writeBoardToolCallsSSE(w,
 			testToolCallSpec{Name: "upsert_section", Args: map[string]any{"heading": "General Tips", "body": "- compacted"}},
 			testToolCallSpec{Name: "finish"},
@@ -500,7 +500,7 @@ func TestStage1ConsumesLateEventsByIngestOrder(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		_, calls, err := engine.runStage1SessionSummaries(ctx, client, now, nil)
+		_, calls, err := engine.runStage1SessionSummaries(ctx, client, now, 0, nil)
 		if calls != want || err != nil {
 			t.Fatalf("pass %d: calls=%d want=%d err=%v", i, calls, want, err)
 		}
@@ -712,7 +712,7 @@ func TestStage1FollowUpSkipPreservesPriorSummary(t *testing.T) {
 	defer server.Close()
 	client := newChatClient(server.URL, "", "group/ds-flash")
 
-	first, _, err := engine.runStage1SessionSummaries(context.Background(), client, mustTime(t, "2026-11-27T08:30:00Z"), nil)
+	first, _, err := engine.runStage1SessionSummaries(context.Background(), client, mustTime(t, "2026-11-27T08:30:00Z"), 0, nil)
 	if err != nil || len(first) != 1 {
 		t.Fatalf("first pass failed: %v err=%v", first, err)
 	}
@@ -727,7 +727,7 @@ func TestStage1FollowUpSkipPreservesPriorSummary(t *testing.T) {
 		'2026-11-27T09:00:00Z', '好的谢谢', '2026-11-27T09:00:00Z')`); err != nil {
 		t.Fatal(err)
 	}
-	second, calls, err := engine.runStage1SessionSummaries(context.Background(), client, mustTime(t, "2026-11-27T09:30:00Z"), nil)
+	second, calls, err := engine.runStage1SessionSummaries(context.Background(), client, mustTime(t, "2026-11-27T09:30:00Z"), 0, nil)
 	if err != nil || len(second) != 0 || calls != 1 {
 		t.Fatalf("second skip pass unexpected: written=%v calls=%d err=%v", second, calls, err)
 	}

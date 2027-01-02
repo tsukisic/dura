@@ -128,6 +128,7 @@ CREATE TABLE IF NOT EXISTS route_state (
 	injected_json TEXT NOT NULL,
 	last_prompt_hash TEXT NOT NULL,
 	degraded_noticed INTEGER NOT NULL,
+	skipped INTEGER NOT NULL DEFAULT 0,
 	updated_at TEXT NOT NULL
 );
 
@@ -176,6 +177,9 @@ func (s *Store) initSchema() (err error) {
 	if err := migrateLastRouteResult(ctx, conn); err != nil {
 		return fmt.Errorf("迁移会话路由回执: %w", err)
 	}
+	if err := migrateRouteStateSkipped(ctx, conn); err != nil {
+		return fmt.Errorf("迁移会话跳过列: %w", err)
+	}
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
 		return err
 	}
@@ -202,6 +206,23 @@ func migrateLastRouteResult(ctx context.Context, conn *sql.Conn) error {
   ALTER TABLE route_state DROP COLUMN last_event_id;
   ALTER TABLE route_state DROP COLUMN last_result_json;
  `)
+	return err
+}
+
+// migrateRouteStateSkipped adds the sticky subagent-skip column to databases
+// created before the column existed. It is idempotent inside initSchema's
+// transaction.
+func migrateRouteStateSkipped(ctx context.Context, conn *sql.Conn) error {
+	var exists bool
+	if err := conn.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM pragma_table_info('route_state') WHERE name = 'skipped'
+	)`).Scan(&exists); err != nil {
+		return err
+	}
+	if exists {
+		return nil
+	}
+	_, err := conn.ExecContext(ctx, `ALTER TABLE route_state ADD COLUMN skipped INTEGER NOT NULL DEFAULT 0`)
 	return err
 }
 
@@ -301,15 +322,20 @@ func evalExistingPrefix(path string) (string, error) {
 // ownedHash is the hash recorded when Dura wrote path. The path is resolved
 // the same way as on the write, so another spelling of it still matches.
 func (f *SafeFS) ownedHash(path string) (string, bool, error) {
+	return f.ownedHashContext(context.Background(), path)
+}
+
+func (f *SafeFS) ownedHashContext(ctx context.Context, path string) (string, bool, error) {
 	if f.store == nil {
 		return "", false, nil
 	}
+	ctx = contextOrBackground(ctx)
 	target, err := f.resolve(path, false)
 	if err != nil {
 		return "", false, err
 	}
 	var sha string
-	err = f.store.db.QueryRow(`SELECT sha256 FROM file_ownership WHERE path = ?`, target).Scan(&sha)
+	err = f.store.db.QueryRowContext(ctx, `SELECT sha256 FROM file_ownership WHERE path = ?`, target).Scan(&sha)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
 	}
@@ -345,6 +371,65 @@ func (f *SafeFS) WriteMarkdown(path, content, owner string) error {
 		ON CONFLICT(path) DO UPDATE SET sha256 = excluded.sha256, updated_at = excluded.updated_at`,
 		target, sum, owner, now, now)
 	return err
+}
+
+// WriteMarkdownIfChanged skips rewriting path when the on-disk bytes already
+// match content AND file_ownership records the same SHA-256. It returns
+// written=true only when it actually rewrote the file and refreshed ownership.
+func (f *SafeFS) WriteMarkdownIfChanged(ctx context.Context, path, content, owner string) (bool, error) {
+	ctx = contextOrBackground(ctx)
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	target, err := f.resolve(path, false)
+	if err != nil {
+		return false, err
+	}
+	data := []byte(content)
+	sum := hashOf(data)
+	if f.store != nil {
+		info, statErr := os.Stat(target)
+		switch {
+		case statErr == nil && info.Mode().IsRegular():
+			existing, readErr := os.ReadFile(target)
+			if readErr != nil {
+				return false, readErr
+			}
+			if string(existing) == content {
+				recorded, owned, ownErr := f.ownedHashContext(ctx, target)
+				if ownErr != nil {
+					return false, ownErr
+				}
+				if owned && recorded == sum {
+					return false, nil
+				}
+			}
+		case errors.Is(statErr, os.ErrNotExist):
+			// New file: fall through to atomic write.
+		case statErr != nil:
+			return false, statErr
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
+		return false, err
+	}
+	if err := atomicWrite(target, data); err != nil {
+		return false, err
+	}
+	if f.store == nil {
+		return true, nil
+	}
+	now := f.now().UTC().Format(time.RFC3339)
+	if _, err := f.store.db.ExecContext(ctx, `INSERT INTO file_ownership (path, sha256, created_by, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(path) DO UPDATE SET sha256 = excluded.sha256, updated_at = excluded.updated_at`,
+		target, sum, owner, now, now); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // DeleteFile removes a file Dura created and nobody has edited since. An
@@ -496,6 +581,56 @@ func (f *SafeFS) WriteScopedMarkdown(baseRoot, relDir, fileName, content, owner 
 		return err
 	}
 	return atomicWrite(target, []byte(content))
+}
+
+// WriteScopedMarkdownIfChanged is WriteScopedMarkdown plus the SHA-256 no-op
+// diff skip from WriteMarkdownIfChanged.
+func (f *SafeFS) WriteScopedMarkdownIfChanged(ctx context.Context, baseRoot, relDir, fileName, content, owner string) (bool, error) {
+	ctx = contextOrBackground(ctx)
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if fileName == "" || fileName == "." || fileName == ".." || strings.ContainsAny(fileName, `/\`) {
+		return false, errOutsideRoots
+	}
+	dir, err := resolveNoSymlinkDir(baseRoot, relDir)
+	if err != nil {
+		return false, err
+	}
+	if f != nil {
+		if _, err := f.resolve(dir, false); err != nil {
+			return false, err
+		}
+	}
+	target := filepath.Join(dir, fileName)
+	if info, err := os.Lstat(target); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return false, errSymlinkPath
+		}
+		if !info.Mode().IsRegular() {
+			return false, errNotRegular
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	if f != nil {
+		return f.WriteMarkdownIfChanged(ctx, target, content, owner)
+	}
+	if existing, err := os.ReadFile(target); err == nil && string(existing) == content {
+		return false, nil
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return false, err
+	}
+	if err := atomicWrite(target, []byte(content)); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // RemoveScopedRegularFile removes a verified direct regular file inside

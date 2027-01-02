@@ -74,6 +74,15 @@ func (e *MemoryEngine) ContextForSessionWithContext(ctx context.Context, in Cont
 	}
 	result := MemoryContextResult{Scope: scope.Scope, Origin: scope.Origin, Cwd: scope.Cwd,
 		Branch: scope.Branch, Commit: scope.Commit}
+	if session := strings.TrimSpace(in.SessionID); session != "" && e.store != nil {
+		skipped, skipErr := e.routeStateSkipped(ctx, session)
+		if skipErr != nil {
+			return MemoryContextResult{}, skipErr
+		}
+		if skipped {
+			return result, nil
+		}
+	}
 	result.MemorySummary = e.readCoreFile(memorySummaryFile, memorySummaryReadMaxBytes)
 	if err := ctx.Err(); err != nil {
 		return MemoryContextResult{}, err
@@ -86,6 +95,9 @@ func (e *MemoryEngine) ContextForSessionWithContext(ctx context.Context, in Cont
 			// card that also matched scope (labeled "primary") or ranked past
 			// the top 3 is never dropped in the deferred branch.
 			if alwaysCards, aErr := e.SelectAlwaysTopicCards(memoryContextMaxTopics); aErr == nil {
+				if allCards, lErr := e.ListTopicCards(); lErr == nil {
+					alwaysCards = filterContextTopicCards(alwaysCards, allCards, scope.Scope, scope.Cwd)
+				}
 				result.Topics = alwaysCards
 			}
 		} else if len(topics) > 0 {
@@ -150,6 +162,7 @@ type MemoryRecallInput struct {
 	After        string   `json:"after,omitempty"`
 	Before       string   `json:"before,omitempty"`
 	Agent        string   `json:"agent,omitempty"`
+	AllProjects  bool     `json:"allProjects,omitempty"`
 }
 
 type MemoryHit struct {
@@ -252,6 +265,12 @@ func (e *MemoryEngine) Recall(ctx context.Context, in MemoryRecallInput) (Memory
 			}
 		}
 	}
+	isolatedProject := !in.AllProjects && strings.TrimSpace(in.Scope) == "" &&
+		strings.HasPrefix(strings.ToLower(scope.Scope), "project:")
+	explicitProjectScope := !in.AllProjects && strings.TrimSpace(in.Scope) != "" &&
+		strings.HasPrefix(strings.ToLower(strings.TrimSpace(in.Scope)), "project:")
+	enforceProjectScope := isolatedProject || explicitProjectScope
+	normActiveScope := strings.ToLower(strings.TrimSpace(scope.Scope))
 	if filter.layer == "" || filter.layer == "topics" {
 		topics, err := e.listCachedTopicCards()
 		if err != nil {
@@ -259,6 +278,12 @@ func (e *MemoryEngine) Recall(ctx context.Context, in MemoryRecallInput) (Memory
 		}
 		for _, rec := range topics {
 			card := rec.card
+			if isolatedProject {
+				kind := effectiveScopeKind(card)
+				if (kind == "project" || kind == "personal") && !topicMatchesScope(card, scope.Scope, scope.Cwd) {
+					continue
+				}
+			}
 			if !filter.allow("topics", "", "", "", card.UpdatedAt) {
 				continue
 			}
@@ -367,6 +392,7 @@ func (e *MemoryEngine) Recall(ctx context.Context, in MemoryRecallInput) (Memory
 					lowerBody:     lowerBody,
 					sessionID:     fm["session_id"],
 					agent:         strings.ToLower(fm["agent"]),
+					scope:         strings.ToLower(strings.TrimSpace(fm["scope"])),
 					updatedAt:     updStr,
 					updatedAtTime: updNano,
 					filenameDate:  fnameNano,
@@ -378,6 +404,10 @@ func (e *MemoryEngine) Recall(ctx context.Context, in MemoryRecallInput) (Memory
 				e.recallCache.putDoc(doc)
 			}
 			if !filter.allowCachedDoc(doc) {
+				continue
+			}
+			if dir == memorySummariesDir && enforceProjectScope &&
+				strings.HasPrefix(doc.scope, "project:") && doc.scope != normActiveScope {
 				continue
 			}
 			add(dir, key, doc.title, doc.body, doc.lowerTitle, doc.lowerBody, doc.sessionID, doc.memIDs, &doc.bigrams, 0)

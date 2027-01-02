@@ -68,7 +68,7 @@ func (e *MemoryEngine) ManageTopic(ctx context.Context, in TopicManageInput) (To
 		if err := e.rewriteTopicRelatedLinks(map[string]string{card.Slug: ""}); err != nil {
 			return TopicManageResult{}, err
 		}
-		if err := e.syncSummaryFileTopicMap(); err != nil {
+		if err := e.syncSummaryFileTopicMap(ctx); err != nil {
 			return TopicManageResult{}, err
 		}
 		return TopicManageResult{Action: "retire", Card: &card}, nil
@@ -82,7 +82,7 @@ func (e *MemoryEngine) ManageTopic(ctx context.Context, in TopicManageInput) (To
 		if err != nil {
 			return TopicManageResult{}, err
 		}
-		if err := e.syncSummaryFileTopicMap(); err != nil {
+		if err := e.syncSummaryFileTopicMap(ctx); err != nil {
 			return TopicManageResult{}, err
 		}
 		return TopicManageResult{Action: "restore", Card: &card}, nil
@@ -150,7 +150,7 @@ func (e *MemoryEngine) MergeTopicCards(ctx context.Context, fromSlug, intoSlug, 
 			Scopes: cleanTopicScopes(append(append([]string(nil), dst.Scopes...), src.Scopes...)),
 			Notes:  oneLineText(reason),
 		}
-		mergedBody, calls, err = e.compileTopicCard(ctx, client, upd, dst, true, "", []MemoryTopicCard{src}, nil, nil, nil)
+		mergedBody, calls, err = e.compileTopicCard(ctx, client, upd, dst, true, "", []MemoryTopicCard{src}, nil, nil, nil, now)
 		if err != nil {
 			return MemoryTopicCard{}, MemoryTopicCard{}, calls, err
 		}
@@ -186,6 +186,7 @@ func (e *MemoryEngine) MergeTopicCards(ctx context.Context, fromSlug, intoSlug, 
 	updated := MemoryTopicCard{
 		Slug:      dst.Slug,
 		Title:     dst.Title,
+		ScopeKind: dst.ScopeKind,
 		Scopes:    cleanTopicScopes(append(append([]string(nil), dst.Scopes...), src.Scopes...)),
 		Related:   cleanTopicRelated(dst.Slug, append(append([]string(nil), dst.Related...), src.Related...), allowed),
 		Always:    dst.Always,
@@ -210,7 +211,7 @@ func (e *MemoryEngine) MergeTopicCards(ctx context.Context, fromSlug, intoSlug, 
 	if err := e.rewriteTopicRelatedLinks(map[string]string{fromSlug: dst.Slug}); err != nil {
 		return updated, archived, calls, err
 	}
-	if err := e.syncSummaryFileTopicMap(); err != nil {
+	if err := e.syncSummaryFileTopicMap(ctx); err != nil {
 		return updated, archived, calls, err
 	}
 	return updated, archived, calls, nil
@@ -512,7 +513,11 @@ func validateMemorySummaryTopicMap(md string, activeCards []MemoryTopicCard) err
 
 // syncSummaryFileTopicMap updates core/memory_summary.md's ## Topic Map section
 // to match the current active topic cards on disk (used by CLI retire/merge/restore).
-func (e *MemoryEngine) syncSummaryFileTopicMap() error {
+func (e *MemoryEngine) syncSummaryFileTopicMap(ctx context.Context) error {
+	ctx = contextOrBackground(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	abs := filepath.Join(e.root, filepath.FromSlash(memorySummaryFile))
 	readPath := abs
 	if e.files != nil {
@@ -545,7 +550,8 @@ func (e *MemoryEngine) syncSummaryFileTopicMap() error {
 		return fmt.Errorf("同步主题目录后 memory_summary.md 达到 %d 字节，超出硬上限 %d 字节", len(finalCore), memorySummaryHardBytes)
 	}
 	if e.files != nil {
-		return e.files.WriteMarkdown(abs, finalCore, "dura")
+		_, err := e.files.WriteMarkdownIfChanged(ctx, abs, finalCore, "dura")
+		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(abs), 0o700); err != nil {
 		return err
