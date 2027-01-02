@@ -1296,7 +1296,7 @@ func (st *stage2State) commitFiles(ctx context.Context) error {
 	}
 	writeCards := func(cards []MemoryTopicCard) error {
 		for _, card := range cards {
-			rel, written, err := e.writeTopicCardIfChanged(card)
+			rel, written, err := e.writeTopicCardIfChanged(ctx, card)
 			if err != nil {
 				return err
 			}
@@ -1336,7 +1336,7 @@ func (st *stage2State) commitFiles(ctx context.Context) error {
 	finalCore := strings.TrimSpace(st.coreContent) + "\n"
 	abs := filepath.Join(e.root, filepath.FromSlash(memorySummaryFile))
 	if e.files != nil {
-		_, err := e.files.WriteMarkdownIfChanged(abs, finalCore, "dura")
+		_, err := e.files.WriteMarkdownIfChanged(ctx, abs, finalCore, "dura")
 		return err
 	}
 	if data, readErr := os.ReadFile(abs); readErr == nil && string(data) == finalCore {

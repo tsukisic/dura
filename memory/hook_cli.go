@@ -1,6 +1,8 @@
 package memory
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -78,6 +80,10 @@ type hookPayload struct {
 	InvocationNum        *int     `json:"invocationNum"`
 	AgentType            string   `json:"agent_type"`
 	Source               string   `json:"source"`
+	ThreadSource         string   `json:"thread_source"`
+	ThreadSourceCamel    string   `json:"threadSource"`
+	ThreadID             string   `json:"thread_id"`
+	ThreadIDCamel        string   `json:"threadId"`
 	TerminationReason    string   `json:"terminationReason"`
 	FullyIdle            *bool    `json:"fullyIdle"`
 	ContinuationActive   *bool    `json:"continuationActive"`
@@ -349,15 +355,63 @@ func hookRouteTopicsCall(ctx context.Context, access *memoryAccess, host, cwd st
 	return routed.AdditionalContext
 }
 
+const codexSessionMetaHeadBytes = 512 << 10
+
+func isDelegatedT3ThreadID(raw string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(raw)), "thread:delegated-task:")
+}
+
+func isSubagentThreadSource(raw string) bool {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	return v == "subagent" ||
+		strings.HasPrefix(v, "subagent_") ||
+		strings.HasPrefix(v, "subagent-") ||
+		strings.HasPrefix(v, "subagent:")
+}
+
+// codexTranscriptIsSubagent peeks only the first non-empty JSON line of a
+// Codex rollout file (already written before SessionStart fires) to detect
+// subagent threads launched through a shared codex app-server (such as T3 Code
+// delegate_task with thread_source="subagent" or native Codex subagents).
+// Missing or unreadable files fail open so normal sessions are unaffected.
+func codexTranscriptIsSubagent(rawPath string) bool {
+	if strings.TrimSpace(rawPath) == "" {
+		return false
+	}
+	file, _, _, _, err := openSafeTranscriptFile(rawPath)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = file.Close() }()
+	reader := bufio.NewReaderSize(io.LimitReader(file, codexSessionMetaHeadBytes), 64<<10)
+	for {
+		line, readErr := reader.ReadBytes('\n')
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) > 0 {
+			return parseCodexSessionMeta(trimmed).isSubagent
+		}
+		if readErr != nil {
+			return false
+		}
+	}
+}
+
 // hookEnvGated reports whether memory hooks are disabled for this process.
 func hookEnvGated() bool {
-	for _, name := range []string{"DURA_MEMORY_DISABLED", "DURA_MEMORY_DISABLE", "DURA_MEM_WORKER"} {
+	for _, name := range []string{
+		"DURA_MEMORY_DISABLED",
+		"DURA_MEMORY_DISABLE",
+		"DURA_MEM_WORKER",
+		"CODEX_SUBAGENT",
+		"DURA_SUBAGENT",
+		"PI_SUBAGENT",
+	} {
 		switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
 		case "1", "true":
 			return true
 		}
 	}
-	return false
+	return isDelegatedT3ThreadID(os.Getenv("T3CODE_THREAD_ID"))
 }
 
 func hookCwdBlocked(raw string) bool {
@@ -395,6 +449,12 @@ func shouldSilentlyDropHook(req hookRequest, payload hookPayload) bool {
 	if hookEnvGated() || payload.isSubagent() {
 		return true
 	}
+	if isSubagentThreadSource(payload.threadSource()) || isSubagentThreadSource(payload.Source) {
+		return true
+	}
+	if isDelegatedT3ThreadID(payload.threadID()) || isDelegatedT3ThreadID(payload.explicitSessionID()) {
+		return true
+	}
 	if req.host == hookHostAntigravity && req.event == hookPreInvocation &&
 		payload.InvocationNum != nil && *payload.InvocationNum > 0 {
 		return true
@@ -426,6 +486,9 @@ func shouldSilentlyDropHook(req hookRequest, payload hookPayload) bool {
 		return true
 	}
 	if payload.blockedWorkspaceCwd() {
+		return true
+	}
+	if req.host == hookHostCodex && codexTranscriptIsSubagent(payload.transcriptPath()) {
 		return true
 	}
 	if prompt := payload.userPrompt(); prompt != "" {
@@ -746,6 +809,14 @@ func (p hookPayload) userPrompt() string {
 
 func (p hookPayload) isSubagent() bool {
 	return p.IsSubagent || p.IsSubagentCamel
+}
+
+func (p hookPayload) threadSource() string {
+	return firstNonEmptyHookString(p.ThreadSource, p.ThreadSourceCamel)
+}
+
+func (p hookPayload) threadID() string {
+	return firstNonEmptyHookString(p.ThreadID, p.ThreadIDCamel)
 }
 
 func (p hookPayload) turnKey() string {

@@ -200,7 +200,7 @@ func (e *MemoryEngine) ingestDirectTurn(ctx context.Context, agent, sessionID, c
 	toolNames := cleanIngestToolNames(in.ToolNames)
 	toolSummary := renderIngestToolSummary(toolNames, in.ToolLines)
 
-	if cleanUser == "" && cleanAssistant == "" && cleanErr == "" && len(toolNames) == 0 {
+	if cleanUser == "" && cleanAssistant == "" && cleanErr == "" && toolSummary == "" {
 		return IngestTurnResult{Skipped: true, Reason: ingestReasonEmpty}, nil
 	}
 

@@ -836,3 +836,48 @@ func TestMemorySQLiteRemainsFiveTableWhitelist(t *testing.T) {
 		t.Fatalf("unexpected extra sqlite tables: %d", extra)
 	}
 }
+
+func TestIngestTurnPreservesToolLinesOnlyTurn(t *testing.T) {
+	engine, store, _ := sessionEngine(t)
+	now := mustTime(t, "2026-12-08T12:00:00Z")
+	engine.now = func() time.Time { return now }
+	repo := writeGitRepo(t, filepath.Join(t.TempDir(), "repo"), "git@github.com:example/demo.git")
+
+	res, err := engine.IngestTurn(context.Background(), IngestTurnInput{
+		Agent:     "pi-roam",
+		SessionID: "sess-tool-lines-only",
+		TurnKey:   "tl-1",
+		TurnSeq:   2,
+		Cwd:       repo,
+		ToolLines: []string{"bash: go test ./... FAIL exit 1"},
+		TS:        "2026-12-08T11:59:30Z",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Written != 1 || res.Skipped || res.Duplicate {
+		t.Fatalf("tool-lines-only turn should persist, got %+v", res)
+	}
+	var body string
+	if err := store.db.QueryRow(`SELECT body FROM events WHERE id = ?`, res.EventID).Scan(&body); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(body, "[tools: bash: go test ./... FAIL exit 1]:") {
+		t.Fatalf("persisted body missing tool line summary:\n%s", body)
+	}
+
+	// Whitespace-only ToolLines still collapse to empty and are skipped.
+	emptyRes, err := engine.IngestTurn(context.Background(), IngestTurnInput{
+		Agent:     "pi-roam",
+		SessionID: "sess-tool-lines-only",
+		TurnKey:   "tl-empty",
+		Cwd:       repo,
+		ToolLines: []string{"   ", "\t"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !emptyRes.Skipped || emptyRes.Reason != ingestReasonEmpty || emptyRes.Written != 0 {
+		t.Fatalf("whitespace-only ToolLines should skip as empty, got %+v", emptyRes)
+	}
+}

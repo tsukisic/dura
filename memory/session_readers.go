@@ -86,6 +86,7 @@ type SessionTranscript struct {
 	Path              string        `json:"path"`
 	Cwd               string        `json:"cwd,omitempty"`
 	Scope             string        `json:"scope,omitempty"`
+	IsSubagent        bool          `json:"isSubagent,omitempty"`
 	LastTurnAt        time.Time     `json:"lastTurnAt,omitempty"`
 	FileSize          int64         `json:"fileSize"`
 	PrefixFingerprint string        `json:"prefixFingerprint"`
@@ -1006,7 +1007,7 @@ func (s *sessionScanner) scanOpenFile(ctx context.Context, source sessionSource,
 			}
 		}
 	}
-	if startAt == 0 && isDelegatedSubagentTranscript(transcript.Turns) {
+	if transcript.IsSubagent || (startAt == 0 && isDelegatedSubagentTranscript(transcript.Turns)) {
 		lastTurnAt := transcript.LastTurnAt
 		if lastTurnAt.IsZero() {
 			lastTurnAt = info.ModTime()
@@ -1482,6 +1483,7 @@ func readSessionFromFile(
 	if transcript.SessionID == "" {
 		transcript.SessionID = sessionIDForPath(agent, path)
 	}
+	transcript.IsSubagent = meta.isSubagent
 	if meta.cwd != "" {
 		transcript.Cwd = meta.cwd
 	}
@@ -1592,8 +1594,57 @@ func scanJSONLinesFromFile(file *os.File, offset int64, handle func(line []byte)
 
 // sessionMeta is the file-level identity every schema spells differently.
 type sessionMeta struct {
-	sessionID string
-	cwd       string
+	sessionID  string
+	cwd        string
+	isSubagent bool
+}
+
+func isCodexSubagentSourceRaw(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false
+	}
+	var s string
+	if json.Unmarshal(trimmed, &s) == nil {
+		return isSubagentThreadSource(s)
+	}
+	var obj map[string]json.RawMessage
+	if json.Unmarshal(trimmed, &obj) == nil {
+		for key := range obj {
+			if isSubagentThreadSource(key) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func parseCodexSessionMeta(line []byte) sessionMeta {
+	var record struct {
+		Type    string `json:"type"`
+		Payload struct {
+			SessionID    string          `json:"session_id"`
+			ID           string          `json:"id"`
+			Cwd          string          `json:"cwd"`
+			Timestamp    string          `json:"timestamp"`
+			ThreadSource string          `json:"thread_source"`
+			Source       json.RawMessage `json:"source"`
+		} `json:"payload"`
+	}
+	if json.Unmarshal(line, &record) != nil || record.Type != "session_meta" {
+		return sessionMeta{}
+	}
+	id := record.Payload.SessionID
+	if id == "" {
+		id = record.Payload.ID
+	}
+	subagent := isSubagentThreadSource(record.Payload.ThreadSource) ||
+		isCodexSubagentSourceRaw(record.Payload.Source)
+	return sessionMeta{
+		sessionID:  id,
+		cwd:        strings.TrimSpace(record.Payload.Cwd),
+		isSubagent: subagent,
+	}
 }
 
 func readSessionMetaFromFile(file *os.File, agent string) (sessionMeta, error) {
@@ -1646,22 +1697,7 @@ func parseSessionMetaLines(agent string, lines [][]byte) sessionMeta {
 		}
 		return sessionMeta{}
 	case "codex":
-		var record struct {
-			Type    string `json:"type"`
-			Payload struct {
-				SessionID string `json:"session_id"`
-				ID        string `json:"id"`
-				Cwd       string `json:"cwd"`
-				Timestamp string `json:"timestamp"`
-			} `json:"payload"`
-		}
-		if json.Unmarshal(line, &record) == nil && record.Type == "session_meta" {
-			id := record.Payload.SessionID
-			if id == "" {
-				id = record.Payload.ID
-			}
-			return sessionMeta{sessionID: id, cwd: strings.TrimSpace(record.Payload.Cwd)}
-		}
+		return parseCodexSessionMeta(line)
 	case "pi":
 		var header struct {
 			Type      string `json:"type"`

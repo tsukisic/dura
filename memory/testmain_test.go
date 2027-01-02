@@ -46,6 +46,19 @@ func TestMain(m *testing.M) {
 	_ = os.Setenv("CONTROL_DATA_DIR", filepath.Join(tmp, "control-data"))
 	_ = os.Setenv("CONTROL_MEMORY_DIR", filepath.Join(tmp, "control-memory"))
 	_ = os.Setenv("DURA_HOOK_ALLOW_TEMP_CWD", "1")
+	for _, hostGateEnv := range []string{
+		"DURA_MEMORY_DISABLED",
+		"DURA_MEMORY_DISABLE",
+		"DURA_MEM_WORKER",
+		"CODEX_SUBAGENT",
+		"DURA_SUBAGENT",
+		"PI_SUBAGENT",
+		"T3CODE_THREAD_ID",
+		"ANTIGRAVITY_CONVERSATION_ID",
+		"ANTIGRAVITY_ROOT_CONVERSATION_ID",
+	} {
+		_ = os.Unsetenv(hostGateEnv)
+	}
 	code := m.Run()
 	_ = os.RemoveAll(tmp)
 	os.Exit(code)

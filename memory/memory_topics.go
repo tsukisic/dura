@@ -433,7 +433,7 @@ func (e *MemoryEngine) writeTopicCard(card MemoryTopicCard) (string, error) {
 
 // writeTopicCardIfChanged writes a topic card through the SHA-256 no-op diff
 // path used by Stage 2 commits so byte-identical cards are not rewritten.
-func (e *MemoryEngine) writeTopicCardIfChanged(card MemoryTopicCard) (string, bool, error) {
+func (e *MemoryEngine) writeTopicCardIfChanged(ctx context.Context, card MemoryTopicCard) (string, bool, error) {
 	if n := len(strings.TrimSpace(card.Body)); n > memoryTopicHardBytes {
 		return "", false, fmt.Errorf("主题卡 %s 正文为 %d UTF-8 字节，超出硬上限 %d 字节（拒绝写入）", normalizeTopicSlug(card.Slug), n, memoryTopicHardBytes)
 	}
@@ -448,7 +448,7 @@ func (e *MemoryEngine) writeTopicCardIfChanged(card MemoryTopicCard) (string, bo
 	fileName := slug + ".md"
 	rel := filepath.ToSlash(filepath.Join(memoryTopicsDir, fileName))
 	content := formatTopicCardMarkdown(card)
-	written, err := e.files.WriteScopedMarkdownIfChanged(e.root, memoryTopicsDir, fileName, content, "dura")
+	written, err := e.files.WriteScopedMarkdownIfChanged(ctx, e.root, memoryTopicsDir, fileName, content, "dura")
 	if err != nil {
 		return "", false, err
 	}

@@ -872,7 +872,7 @@ func TestRound2Regressions_Stage2CatalogAndNewCardPersistScopeKind(t *testing.T)
 	if err := os.MkdirAll(filepath.Dir(summaryAbs), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := engine.files.WriteMarkdownIfChanged(summaryAbs, summary, "dura"); err != nil {
+	if _, err := engine.files.WriteMarkdownIfChanged(context.Background(), summaryAbs, summary, "dura"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.db.Exec(`INSERT INTO events (id, source, kind, scope, ts, body, created_at)

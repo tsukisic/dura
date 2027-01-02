@@ -1,7 +1,9 @@
 package memory
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -42,14 +44,24 @@ func TestHookEnvGatesReturnEmptyBeforeTouchingMemory(t *testing.T) {
 	for _, tc := range []struct {
 		name, value string
 	}{
+		{"DURA_MEMORY_DISABLED", "1"},
 		{"DURA_MEMORY_DISABLE", "1"},
 		{"DURA_MEMORY_DISABLE", " TRUE "},
 		{"DURA_MEM_WORKER", "1"},
 		{"DURA_MEM_WORKER", "true"},
+		{"CODEX_SUBAGENT", "1"},
+		{"DURA_SUBAGENT", "true"},
+		{"PI_SUBAGENT", "1"},
+		{"T3CODE_THREAD_ID", "thread:delegated-task:command%3Amcp%3Aabc%3Adelegate-task%3A123"},
+		{"T3CODE_THREAD_ID", "  THREAD:DELEGATED-TASK:foo  "},
 	} {
 		t.Run(tc.name+"="+tc.value, func(t *testing.T) {
-			t.Setenv("DURA_MEMORY_DISABLE", "")
-			t.Setenv("DURA_MEM_WORKER", "")
+			for _, env := range []string{
+				"DURA_MEMORY_DISABLED", "DURA_MEMORY_DISABLE", "DURA_MEM_WORKER",
+				"CODEX_SUBAGENT", "DURA_SUBAGENT", "PI_SUBAGENT", "T3CODE_THREAD_ID",
+			} {
+				t.Setenv(env, "")
+			}
 			t.Setenv(tc.name, tc.value)
 			out, stderr := runHook(t, []string{"codex", "session-start"}, `{"session_id":"s","cwd":"/repo"}`)
 			if out != "{}" || stderr != "" {
@@ -80,6 +92,11 @@ func TestHookPayloadGatesReturnEmptyWithoutOpeningStore(t *testing.T) {
 	}{
 		{"agy intermediate turn", []string{"agy", "pre-invocation"}, `{"conversationId":"c","workspacePaths":["/repo"],"invocationNum":2,"lastUserInput":"请检查主题路由"}`},
 		{"non-main agent type", []string{"codex", "user-prompt"}, `{"session_id":"s","cwd":"/repo","agent_type":"Explorer","prompt":"请检查主题路由"}`},
+		{"thread_source subagent", []string{"codex", "session-start"}, `{"session_id":"s","cwd":"/repo","thread_source":"subagent"}`},
+		{"threadSource subagent", []string{"codex", "session-start"}, `{"session_id":"s","cwd":"/repo","threadSource":"subagent"}`},
+		{"source subagent", []string{"codex", "session-start"}, `{"session_id":"s","cwd":"/repo","source":"subagent"}`},
+		{"delegated thread_id", []string{"codex", "session-start"}, `{"session_id":"s","thread_id":"thread:delegated-task:abc","cwd":"/repo"}`},
+		{"delegated threadId", []string{"agy", "session-start"}, `{"conversationId":"c","threadId":"thread:delegated-task:abc","workspacePaths":["/repo"]}`},
 		{"t3 cache cwd", []string{"codex", "session-start"}, `{"session_id":"s","cwd":"/home/u/.t3/caches/abc"}`},
 		{"t3 scratch cwd", []string{"codex", "session-start"}, `{"session_id":"s","workspacePaths":["/home/u/.t3/scratch/run"]}`},
 		{"scratchpad cwd", []string{"codex", "session-start"}, `{"session_id":"s","cwd":"/work/scratchpad/run"}`},
@@ -211,5 +228,94 @@ func TestHookPayloadExtendedFieldsAndGateEdgeCases(t *testing.T) {
 		{Role: "user", Text: "真正的人类任务"},
 	}) {
 		t.Fatal("human transcript starting with /compact must not be marked delegated")
+	}
+}
+
+func TestHookT3MainThreadAllowedAndCodexSubagentRolloutBlocked(t *testing.T) {
+	fixture := newHookFixture(t)
+	if err := os.WriteFile(filepath.Join(fixture.engine.root, memorySummaryFile), []byte("# 总览\n\n- 主会话应可见的记忆"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DURA_HOOK_ALLOW_TEMP_CWD", "1")
+
+	// Normal T3 main thread UUID must NOT be gated by T3CODE_THREAD_ID.
+	t.Setenv("T3CODE_THREAD_ID", "68fd4817-80bc-4f73-888f-0fa0dc1e6c45")
+	out, stderr := runHook(t, []string{"agy", "session-start"},
+		fmt.Sprintf(`{"conversationId":"main-conv","workspacePaths":[%q]}`, fixture.workspace))
+	if stderr != "" || !strings.Contains(out, "主会话应可见的记忆") {
+		t.Fatalf("main T3 thread should receive memory: out=%q stderr=%q", out, stderr)
+	}
+
+	// T3 delegated AGY task sets T3CODE_THREAD_ID=thread:delegated-task:... and gets zero injection.
+	t.Setenv("T3CODE_THREAD_ID", "thread:delegated-task:command%3Amcp%3Aabc%3Adelegate-task%3Aworker-1")
+	out, stderr = runHook(t, []string{"agy", "session-start"},
+		fmt.Sprintf(`{"conversationId":"child-conv","workspacePaths":[%q]}`, fixture.workspace))
+	if out != "{}" || stderr != "" {
+		t.Fatalf("delegated T3 AGY session-start must return {}: out=%q stderr=%q", out, stderr)
+	}
+
+	// Clear T3CODE_THREAD_ID to simulate shared codex app-server where the hook
+	// process only inherits session_meta via transcript_path.
+	t.Setenv("T3CODE_THREAD_ID", "")
+	rolloutDir := filepath.Join(t.TempDir(), "codex-sessions")
+	if err := os.MkdirAll(rolloutDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeRollout := func(name, metaLine string) string {
+		t.Helper()
+		p := filepath.Join(rolloutDir, name)
+		userLine := `{"timestamp":"2027-01-02T07:12:36.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"普通用户文本，不带委派头"}]}}`
+		if err := os.WriteFile(p, []byte(metaLine+"\n"+userLine+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	t3SubagentRollout := writeRollout("rollout-2027-01-02T15-12-33-t3sub.jsonl",
+		fmt.Sprintf(`{"timestamp":"2027-01-02T07:12:33.403Z","type":"session_meta","payload":{"session_id":"t3sub","cwd":%q,"source":"vscode","thread_source":"subagent"}}`, fixture.workspace))
+	nativeSubagentRollout := writeRollout("rollout-2027-01-02T15-12-34-nativesub.jsonl",
+		fmt.Sprintf(`{"timestamp":"2027-01-02T07:12:34.403Z","type":"session_meta","payload":{"session_id":"nativesub","cwd":%q,"source":{"subagent":"review"},"thread_source":"user"}}`, fixture.workspace))
+	mainRollout := writeRollout("rollout-2027-01-02T15-12-35-main.jsonl",
+		fmt.Sprintf(`{"timestamp":"2027-01-02T07:12:35.403Z","type":"session_meta","payload":{"session_id":"main-s","cwd":%q,"source":"vscode","thread_source":"user"}}`, fixture.workspace))
+
+	for _, tc := range []struct {
+		name, path string
+		wantInject bool
+	}{
+		{"T3 codex subagent rollout", t3SubagentRollout, false},
+		{"native codex subagent rollout", nativeSubagentRollout, false},
+		{"codex main user rollout", mainRollout, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stdin := fmt.Sprintf(`{"session_id":"s","cwd":%q,"source":"startup","transcript_path":%q}`, fixture.workspace, tc.path)
+			gotOut, gotErr := runHook(t, []string{"codex", "session-start", "--route-topics"}, stdin)
+			if gotErr != "" {
+				t.Fatalf("unexpected stderr: %q", gotErr)
+			}
+			hasMemory := strings.Contains(gotOut, "主会话应可见的记忆")
+			if tc.wantInject && !hasMemory {
+				t.Fatalf("expected memory injection, got %q", gotOut)
+			}
+			if !tc.wantInject && gotOut != "{}" {
+				t.Fatalf("expected {} for subagent rollout, got %q", gotOut)
+			}
+		})
+	}
+
+	// Offline Codex scanner also skips subagent rollouts even with Force:true.
+	scanner := sessionScanner{
+		engine: fixture.engine,
+		now:    mustTime(t, "2027-01-02T12:00:00Z"),
+		force:  true,
+	}
+	for _, p := range []string{t3SubagentRollout, nativeSubagentRollout} {
+		item := scanner.scanFile(context.Background(), sessionSource{Agent: "codex", Path: p})
+		if item.Status != sessionStatusDelegated || item.Events != 0 {
+			t.Fatalf("subagent rollout %s should be skipped_delegated with 0 events, got %+v", filepath.Base(p), item)
+		}
+	}
+	mainItem := scanner.scanFile(context.Background(), sessionSource{Agent: "codex", Path: mainRollout})
+	if mainItem.Status != sessionStatusScanned || mainItem.Events == 0 {
+		t.Fatalf("main rollout should scan normally, got %+v", mainItem)
 	}
 }

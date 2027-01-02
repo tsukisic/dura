@@ -322,15 +322,20 @@ func evalExistingPrefix(path string) (string, error) {
 // ownedHash is the hash recorded when Dura wrote path. The path is resolved
 // the same way as on the write, so another spelling of it still matches.
 func (f *SafeFS) ownedHash(path string) (string, bool, error) {
+	return f.ownedHashContext(context.Background(), path)
+}
+
+func (f *SafeFS) ownedHashContext(ctx context.Context, path string) (string, bool, error) {
 	if f.store == nil {
 		return "", false, nil
 	}
+	ctx = contextOrBackground(ctx)
 	target, err := f.resolve(path, false)
 	if err != nil {
 		return "", false, err
 	}
 	var sha string
-	err = f.store.db.QueryRow(`SELECT sha256 FROM file_ownership WHERE path = ?`, target).Scan(&sha)
+	err = f.store.db.QueryRowContext(ctx, `SELECT sha256 FROM file_ownership WHERE path = ?`, target).Scan(&sha)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
 	}
@@ -371,7 +376,11 @@ func (f *SafeFS) WriteMarkdown(path, content, owner string) error {
 // WriteMarkdownIfChanged skips rewriting path when the on-disk bytes already
 // match content AND file_ownership records the same SHA-256. It returns
 // written=true only when it actually rewrote the file and refreshed ownership.
-func (f *SafeFS) WriteMarkdownIfChanged(path, content, owner string) (bool, error) {
+func (f *SafeFS) WriteMarkdownIfChanged(ctx context.Context, path, content, owner string) (bool, error) {
+	ctx = contextOrBackground(ctx)
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	target, err := f.resolve(path, false)
 	if err != nil {
 		return false, err
@@ -387,7 +396,7 @@ func (f *SafeFS) WriteMarkdownIfChanged(path, content, owner string) (bool, erro
 				return false, readErr
 			}
 			if string(existing) == content {
-				recorded, owned, ownErr := f.ownedHash(target)
+				recorded, owned, ownErr := f.ownedHashContext(ctx, target)
 				if ownErr != nil {
 					return false, ownErr
 				}
@@ -401,6 +410,9 @@ func (f *SafeFS) WriteMarkdownIfChanged(path, content, owner string) (bool, erro
 			return false, statErr
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
 		return false, err
 	}
@@ -411,7 +423,7 @@ func (f *SafeFS) WriteMarkdownIfChanged(path, content, owner string) (bool, erro
 		return true, nil
 	}
 	now := f.now().UTC().Format(time.RFC3339)
-	if _, err := f.store.db.Exec(`INSERT INTO file_ownership (path, sha256, created_by, created_at, updated_at)
+	if _, err := f.store.db.ExecContext(ctx, `INSERT INTO file_ownership (path, sha256, created_by, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT(path) DO UPDATE SET sha256 = excluded.sha256, updated_at = excluded.updated_at`,
 		target, sum, owner, now, now); err != nil {
@@ -573,7 +585,11 @@ func (f *SafeFS) WriteScopedMarkdown(baseRoot, relDir, fileName, content, owner 
 
 // WriteScopedMarkdownIfChanged is WriteScopedMarkdown plus the SHA-256 no-op
 // diff skip from WriteMarkdownIfChanged.
-func (f *SafeFS) WriteScopedMarkdownIfChanged(baseRoot, relDir, fileName, content, owner string) (bool, error) {
+func (f *SafeFS) WriteScopedMarkdownIfChanged(ctx context.Context, baseRoot, relDir, fileName, content, owner string) (bool, error) {
+	ctx = contextOrBackground(ctx)
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	if fileName == "" || fileName == "." || fileName == ".." || strings.ContainsAny(fileName, `/\`) {
 		return false, errOutsideRoots
 	}
@@ -598,11 +614,14 @@ func (f *SafeFS) WriteScopedMarkdownIfChanged(baseRoot, relDir, fileName, conten
 		return false, err
 	}
 	if f != nil {
-		return f.WriteMarkdownIfChanged(target, content, owner)
+		return f.WriteMarkdownIfChanged(ctx, target, content, owner)
 	}
 	if existing, err := os.ReadFile(target); err == nil && string(existing) == content {
 		return false, nil
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	if err := ctx.Err(); err != nil {
 		return false, err
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {

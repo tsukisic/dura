@@ -3,6 +3,7 @@ package memory
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -245,7 +246,8 @@ func TestSafeFSWriteMarkdownIfChangedSkipsNoOpAndValidatesOwnershipSHA(t *testin
 		t.Fatal(err)
 	}
 
-	written, err := engine.files.WriteMarkdownIfChanged(path, content, "dura")
+	ctx := context.Background()
+	written, err := engine.files.WriteMarkdownIfChanged(ctx, path, content, "dura")
 	if err != nil || !written {
 		t.Fatalf("first write written=%v err=%v", written, err)
 	}
@@ -266,7 +268,7 @@ func TestSafeFSWriteMarkdownIfChangedSkipsNoOpAndValidatesOwnershipSHA(t *testin
 	if err := os.Chtimes(path, oldTime, oldTime); err != nil {
 		t.Fatal(err)
 	}
-	written, err = engine.files.WriteMarkdownIfChanged(path, content, "dura")
+	written, err = engine.files.WriteMarkdownIfChanged(ctx, path, content, "dura")
 	if err != nil || written {
 		t.Fatalf("identical write must skip: written=%v err=%v", written, err)
 	}
@@ -282,7 +284,7 @@ func TestSafeFSWriteMarkdownIfChangedSkipsNoOpAndValidatesOwnershipSHA(t *testin
 	if _, err := store.db.Exec(`UPDATE file_ownership SET sha256 = 'tampered' WHERE path = ?`, target); err != nil {
 		t.Fatal(err)
 	}
-	written, err = engine.files.WriteMarkdownIfChanged(path, content, "dura")
+	written, err = engine.files.WriteMarkdownIfChanged(ctx, path, content, "dura")
 	if err != nil || !written {
 		t.Fatalf("ownership mismatch must rewrite: written=%v err=%v", written, err)
 	}
@@ -292,7 +294,7 @@ func TestSafeFSWriteMarkdownIfChangedSkipsNoOpAndValidatesOwnershipSHA(t *testin
 	if _, err := store.db.Exec(`DELETE FROM file_ownership WHERE path = ?`, target); err != nil {
 		t.Fatal(err)
 	}
-	written, err = engine.files.WriteMarkdownIfChanged(path, content, "dura")
+	written, err = engine.files.WriteMarkdownIfChanged(ctx, path, content, "dura")
 	if err != nil || !written {
 		t.Fatalf("missing ownership must rewrite: written=%v err=%v", written, err)
 	}
@@ -302,20 +304,37 @@ func TestSafeFSWriteMarkdownIfChangedSkipsNoOpAndValidatesOwnershipSHA(t *testin
 	if err := os.WriteFile(path, []byte("manual edit\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	written, err = engine.files.WriteMarkdownIfChanged(path, content, "dura")
+	written, err = engine.files.WriteMarkdownIfChanged(ctx, path, content, "dura")
 	if err != nil || !written {
 		t.Fatalf("disk change must rewrite: written=%v err=%v", written, err)
 	}
 
 	// Scoped variant shares the same no-op semantics.
 	scopedRel := "scoped.md"
-	w1, err := engine.files.WriteScopedMarkdownIfChanged(memRoot, memoryTopicsDir, scopedRel, "# Scoped\n", "dura")
+	w1, err := engine.files.WriteScopedMarkdownIfChanged(ctx, memRoot, memoryTopicsDir, scopedRel, "# Scoped\n", "dura")
 	if err != nil || !w1 {
 		t.Fatalf("first scoped write: written=%v err=%v", w1, err)
 	}
-	w2, err := engine.files.WriteScopedMarkdownIfChanged(memRoot, memoryTopicsDir, scopedRel, "# Scoped\n", "dura")
+	w2, err := engine.files.WriteScopedMarkdownIfChanged(ctx, memRoot, memoryTopicsDir, scopedRel, "# Scoped\n", "dura")
 	if err != nil || w2 {
 		t.Fatalf("identical scoped write must skip: written=%v err=%v", w2, err)
+	}
+
+	// Canceled contexts must abort before writing files or updating ownership.
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	canceledPath := filepath.Join(memRoot, "core", "canceled.md")
+	if written, err := engine.files.WriteMarkdownIfChanged(canceledCtx, canceledPath, "never\n", "dura"); !errors.Is(err, context.Canceled) || written {
+		t.Fatalf("canceled WriteMarkdownIfChanged: written=%v err=%v", written, err)
+	}
+	if _, statErr := os.Stat(canceledPath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("canceled WriteMarkdownIfChanged created file: %v", statErr)
+	}
+	if written, err := engine.files.WriteScopedMarkdownIfChanged(canceledCtx, memRoot, memoryTopicsDir, "canceled-scoped.md", "# Never\n", "dura"); !errors.Is(err, context.Canceled) || written {
+		t.Fatalf("canceled WriteScopedMarkdownIfChanged: written=%v err=%v", written, err)
+	}
+	if _, statErr := os.Stat(filepath.Join(memRoot, memoryTopicsDir, "canceled-scoped.md")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("canceled WriteScopedMarkdownIfChanged created file: %v", statErr)
 	}
 }
 
@@ -329,7 +348,7 @@ func TestStage2SemanticNoOpSkipsTopicAndSummaryRewrite(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(summaryAbs), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if written, err := engine.files.WriteMarkdownIfChanged(summaryAbs, summary, "dura"); err != nil || !written {
+	if written, err := engine.files.WriteMarkdownIfChanged(context.Background(), summaryAbs, summary, "dura"); err != nil || !written {
 		t.Fatalf("seed summary written=%v err=%v", written, err)
 	}
 	cardBody := "# 架构\n\n## 现状\n\n- 稳定基线。"
@@ -345,7 +364,7 @@ func TestStage2SemanticNoOpSkipsTopicAndSummaryRewrite(t *testing.T) {
 	syncedSummary := strings.TrimSpace(syncMemorySummaryTopicMap(summary, cards)) + "\n"
 	if syncedSummary != summary {
 		summary = syncedSummary
-		if _, err := engine.files.WriteMarkdownIfChanged(summaryAbs, summary, "dura"); err != nil {
+		if _, err := engine.files.WriteMarkdownIfChanged(context.Background(), summaryAbs, summary, "dura"); err != nil {
 			t.Fatal(err)
 		}
 	}
